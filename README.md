@@ -77,14 +77,17 @@ Windows, use WSL2.
 uv tool install cruxible             # or: pip install cruxible
 cd your-project
 cruxible init --principal-id owner
-npx skills add cruxible-ai/cruxible  # then ask your agent to run /survey
+cruxible skills install              # offline (.agents/skills/; add --claude for .claude/skills/), or: npx skills add cruxible-ai/cruxible
 cruxible console                     # inspect the live State graph in your browser
 ```
 
 `cruxible init` starts a local daemon if none is running and creates this
-project's instance. Prefer a ready-made starter vocabulary instead of `/survey`?
-Run `cruxible kit add project-state --commit` (or `security`, `iot-fleet`), then
-`cruxible orient && cruxible next`.
+project's instance. Ask your agent to run `/survey` to design a minimal
+vocabulary and seed your first cited State graph, or install a ready-made
+starter kit with `cruxible kit add project-state --commit` (or `security`,
+`iot-fleet`), then `cruxible orient && cruxible next`. To inject compact state
+context automatically when a Claude Code session starts, run
+`cruxible hook install`.
 
 For two-principal **cosign** (where a second agent or person must approve every
 proposal before it counts), initialize with independent approval:
@@ -143,6 +146,7 @@ with Cruxible.connect() as cx:
     ).set(
         justification="vulnerable_code_not_in_execute_path",
         evidence=FileEvidence(
+            # Single-line quote (`PATH#TEXT`) or 1-indexed line range (`file="...", lines=(12, 18)`)
             file="dockerized_labs/a9_uckv_lab/app.py#data = yaml.load(file.stream, Loader=yaml.Loader)"
         ),
     ).write(
@@ -270,13 +274,16 @@ they work best:
 - **CLI & local files:** `orient`, `query`, `get`, `next`, `set`, `write`, and
   `authoring` (with `--json`), plus readable YAML mirrors in `.cruxible/floor/`
   to grep alongside your Markdown docs ([CLI reference](docs/cli-reference.md)).
-- **MCP:** `uvx cruxible mcp` for agents without a shell or code environment
-  ([MCP tools](docs/mcp-tools.md)).
+- **MCP:** `uvx cruxible mcp` for agents without a shell or code environment;
+  also serves core and installed kit skills over the MCP Skills extension
+  (SEP-2640) ([MCP tools](docs/mcp-tools.md)).
 
-Add the five core skills across Claude Code, Codex, Cursor, and 75+ agents with
-`npx skills add cruxible-ai/cruxible` (`survey`, `adopt-kit`, `create-state`,
-`automate-state`, `review-state`), or kit skills with
-`npx skills add cruxible-ai/cruxible-kits`. See [For AI agents](docs/for-ai-agents.md)
+Install the five core skills (`survey`, `adopt-kit`, `create-state`,
+`automate-state`, `review-state`) directly from the installed CLI with no Node
+or network (`cruxible skills install`, or `--claude` for `.claude/skills/`), or
+across 75+ agents with `npx skills add cruxible-ai/cruxible` (kit skills:
+`npx skills add cruxible-ai/cruxible-kits`). Optional `SessionStart` orientation
+hooks install via `cruxible hook install`. See [For AI agents](docs/for-ai-agents.md)
 (optional plugin bundles live in [plugins/README.md](plugins/README.md)).
 
 ## How it works

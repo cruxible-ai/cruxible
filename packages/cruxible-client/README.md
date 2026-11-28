@@ -577,7 +577,7 @@ verdict other than `supported` comes with a warning in `outcome.warnings`.
 | `field` | Required | A field of the kind as `orient` names it, or the full predicate. |
 | `value` | Required | An enum member, text, number or boolean; a Subject for a Subject-valued field; the text itself for exact content. |
 | `because` | Required | Why; also the default self evidence. |
-| `evidence` | `None` | `SelfEvidence`, `FileEvidence` (`PATH#ANCHOR`, read from this workspace), `SectionEvidence`, `CaptureEvidence` or `ContractEvidence` (a shaped payload under a named CaptureContract), or a `cx.section(...)` that writes the section it cites. File and section citations are admitted wherever own words are. |
+| `evidence` | `None` | `SelfEvidence`, `FileEvidence` (`PATH#ANCHOR`, or `file=PATH, lines=N` / `lines=(START, END)`, read from this workspace), `SectionEvidence`, `CaptureEvidence` or `ContractEvidence` (a shaped payload under a named CaptureContract), or a `cx.section(...)` that writes the section it cites. File and section citations are admitted wherever own words are. |
 | `role` | `None` | Only when the field permits more than one role. |
 | `contend` | `False` | Contest the live value instead of replacing it. |
 | `expect` | `None` | Compare-and-set by value: refuse unless the field holds this value now (a list for several, `[]` for none). |

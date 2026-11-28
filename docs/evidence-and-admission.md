@@ -21,13 +21,17 @@ A Claim rests on one or more of these:
 - **A passage you wrote**: a section of a Markdown document written in the
   same `write` as the Claim that cites it. It is still your own words, with a
   location people can read.
-- **A citation**: a passage quoted from a workspace file, such as a
-  supplier's catalog saved in the repository (`--evidence-file PATH#ANCHOR`).
-  A file the catalog does not name yet is catalogued when the write is
-  admitted, so there is no need to catalogue it first. The anchor is text on
-  one line, found exactly once in the file: for a multi-line passage, anchor
-  the line that decides it; a line repeated in the file cannot be anchored
-  ([write](cli-reference.md#set-add-retire-rebind-and-write)).
+- **A citation**: a passage from a workspace file, such as a supplier's
+  catalog saved in the repository, quoted by text (`--evidence-file
+  PATH#ANCHOR`) or selected by 1-indexed line or inclusive line range
+  (`--evidence-file PATH:LINE` or `PATH:START-END`; SDK `FileEvidence(file=PATH,
+  lines=N)` or `lines=(START, END)`). A file the catalog does not name yet is
+  catalogued when the write is admitted, so there is no need to catalogue it
+  first. The selected text must occur exactly once in the file (widen a line
+  range if it repeats); the Claim commits to those exact bytes rather than line
+  numbers, so edits above the passage never cause false drift ([Documents and
+  notes](documents-and-notes.md#citing-whats-already-written),
+  [write](cli-reference.md#set-add-retire-rebind-and-write)).
 - **A Capture**: retained bytes recorded under a CaptureContract, typically a
   response that a Procedure fetched from the outside world, or a file it read
   from the workspace or from an upload (a hosted instance's way in for scans and
