@@ -443,6 +443,58 @@ def test_mcp_write_catalogues_the_workspace_file_it_cites(monkeypatch, tmp_path)
     assert "doc-app-forms.py" in (workspace / ".cruxible/files.yaml").read_text()
 
 
+def test_mcp_write_cites_a_line_range_read_by_the_adapter(monkeypatch, tmp_path):
+    """cruxible_write file evidence takes lines; the adapter reads them, never the daemon."""
+
+    from cruxible_core.service.authoring.write_verbs import service_playbill_write
+    from tests.core_support._write_support import KIND, caller, seed_write_surface
+
+    (tmp_path / "state").mkdir()
+    instance, _ = seed_write_surface(tmp_path / "state")
+    workspace = tmp_path / "workspace"
+    (workspace / "app").mkdir(parents=True)
+    (workspace / "app" / "forms.py").write_text(
+        "def handler(request):\n    check(request)\n    return None\n"
+    )
+    monkeypatch.setenv("CRUXIBLE_MCP_WORKSPACE_ROOT", str(workspace))
+    sent = []
+
+    class Client:
+        def write(self, instance_id, *, request):
+            sent.append(request)
+            return service_playbill_write(instance, request=request, caller=caller())
+
+    monkeypatch.setattr(handlers, "_get_client", lambda: Client())
+    outcome = handlers.handle_playbill_write(
+        "inst_write",
+        because="Read the handler",
+        changes=[
+            {
+                "op": "set",
+                "subject": f"{KIND}/wi-1",
+                "field": "status",
+                "value": "ready",
+                "evidence": {"kind": "file", "file": "app/forms.py", "lines": [1, 2]},
+            }
+        ],
+    )
+    assert outcome.status == "accepted", outcome
+    (request,) = sent
+    observation = request.changes[0].evidence.observation
+    assert observation.selected_content == b"def handler(request):\n    check(request)"
+    assert "app/forms.py" not in observation.model_dump_json()
+    set_outcome = handlers.handle_playbill_set(
+        "inst_write",
+        subject=f"{KIND}/wi-2",
+        field="status",
+        value="ready",
+        because="Read the handler",
+        evidence={"kind": "file", "file": "app/forms.py", "lines": 2},
+    )
+    assert set_outcome.status == "accepted", set_outcome
+    assert sent[-1].changes[0].evidence.observation.selected_content == b"    check(request)"
+
+
 def test_mcp_set_catalogues_the_workspace_file_it_cites(monkeypatch, tmp_path):
     """cruxible_set with file evidence goes through the same workspace write."""
 

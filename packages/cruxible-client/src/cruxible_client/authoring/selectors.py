@@ -196,6 +196,74 @@ class FileSelector:
             path,
         )
 
+    def lines(self, start: int, end: int) -> EvidenceSelection:
+        """Select lines START..END (1-indexed, inclusive) by their content.
+
+        The lines' text (leading blank lines and trailing whitespace dropped, as
+        a quoted anchor drops them) must occur exactly once in the file: the
+        citation is anchored on those bytes, so an edit elsewhere never drifts
+        it and an edit inside it does. Past ``FILE_EVIDENCE_MAX_BYTES`` the
+        passage refuses: cite its section, or propose the file as a Document.
+        """
+
+        from cruxible_client.contracts.write import (
+            FILE_EVIDENCE_MAX_BYTES,
+            FILE_EVIDENCE_MAX_LINES,
+        )
+
+        if start < 1 or end < start or end - start + 1 > FILE_EVIDENCE_MAX_LINES:
+            raise SourceSelectionError(
+                f"lines {start}-{end}: lines count from 1, END is at least START, and a "
+                f"line citation takes at most {FILE_EVIDENCE_MAX_LINES} lines"
+            )
+        starts = [0]
+        cursor = self.content.find(b"\n")
+        while cursor >= 0 and len(starts) <= end:
+            starts.append(cursor + 1)
+            cursor = self.content.find(b"\n", cursor + 1)
+        total = self.content.count(b"\n") + (0 if self.content.endswith(b"\n") else 1)
+        if not self.content or end > total:
+            raise SourceSelectionError(
+                f"lines {start}-{end}: the file has {total if self.content else 0} lines; "
+                "repair: cite lines that exist"
+            )
+        stop = starts[end] if end < len(starts) else len(self.content)
+        span = self.content[starts[start - 1] : stop]
+        try:
+            text = span.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise SourceSelectionError(
+                f"lines {start}-{end} are not UTF-8 text; repair: cite a text passage"
+            ) from exc
+        if not text.strip():
+            raise SourceSelectionError(
+                f"lines {start}-{end} are blank; repair: cite lines that hold text"
+            )
+        anchor = working_anchor(text)
+        size = len(anchor.encode("utf-8"))
+        if size > FILE_EVIDENCE_MAX_BYTES:
+            raise SourceSelectionError(
+                f"lines {start}-{end} hold {size} bytes; a line citation takes at most "
+                f"{FILE_EVIDENCE_MAX_BYTES}: cite the section, or propose the file as a "
+                "governed Document"
+            )
+        found = _offsets(self.content, anchor.encode("utf-8"))
+        if len(found) > 1:
+            wider = f"{max(1, start - 1)}-{min(total, end + 1)}"
+            raise SourceAnchorNotUnique(
+                f"lines {start}-{end} occur {len(found)} times in the file; repair: widen "
+                f"the range (for example {wider}) until the lines occur once"
+            )
+        offset = found[0]
+        return EvidenceSelection(
+            path=self.path,
+            source_id=self.source_id,
+            content=self.content,
+            anchor_text=anchor,
+            start_byte=offset,
+            end_byte=offset + len(anchor.encode("utf-8")),
+        )
+
     def anchor(self, text: str) -> EvidenceSelection:
         """Select the one occurrence of ``text``; leading indentation is matched as given."""
 

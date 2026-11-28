@@ -1591,7 +1591,11 @@ def _subject_card(
     write its fields: proposals are operational state, read only unpinned.
     """
 
-    from cruxible_core.service.discovery.backlinks import card_notes, subject_has_backlinks
+    from cruxible_core.service.discovery.backlinks import (
+        card_cited_sections,
+        card_notes,
+        subject_has_backlinks,
+    )
 
     subject = _name(resolved.identity)
     kind = subject.split("/", 1)[0]
@@ -1634,6 +1638,20 @@ def _subject_card(
             subject,
             limit=GET_CARD_LINKS,
             access=access,
+        )
+        # The sections its live Claims cite, deduplicated (never prose): one
+        # bounded range of this Subject's citation rows, only when it has any.
+        cited, cited_total = (
+            card_cited_sections(
+                instance,
+                coordinate,
+                projection.typed.connection,
+                subject,
+                limit=GET_CARD_LINKS,
+                access=access,
+            )
+            if linked
+            else ((), None)
         )
     pending = _pending_proposals(instance, coordinate, path) if at_head else ()
     # Candidates only propose: each is listed when one of its facts is visible.
@@ -1798,6 +1816,8 @@ def _subject_card(
             for link in notes
         ),
         notes_total=notes_total,
+        cited=cited,
+        cited_total=cited_total,
         next=(
             *dict.fromkeys(evidence_steps),
             # See the matching note in _claim_card: suggest ``why`` only when

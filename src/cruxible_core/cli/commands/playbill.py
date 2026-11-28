@@ -209,6 +209,7 @@ from cruxible_client.contracts.write import (
     Change,
     ContractEvidence,
     DocOp,
+    FileEvidence,
     RetireRequest,
     SetChange,
     SetRequest,
@@ -6525,8 +6526,9 @@ def run_action(
     "--evidence-file",
     default=None,
     help=(
-        "PATH#ANCHOR: cite text found once in a workspace file; the write catalogues "
-        "the file if it is not yet."
+        "PATH#ANCHOR: cite text found once in a workspace file; or PATH:LINE / "
+        "PATH:START-END: cite those lines, read here and checked to occur once. The "
+        "write catalogues the file if it is not yet."
     ),
 )
 @click.option(
@@ -7324,7 +7326,14 @@ def _evidence_option_value(
     if evidence_file is None:
         return None
     # Read on this side by the workspace write (_workspace_write), as write does.
-    return {"kind": "file", "file": evidence_file}
+    try:
+        cited = FileEvidence.parse(evidence_file)
+    except ValidationError as exc:
+        raise click.UsageError(
+            f"--evidence-file {evidence_file!r}: PATH#ANCHOR, PATH:LINE or PATH:START-END "
+            f"({exc.errors(include_url=False)[0]['msg']})"
+        ) from None
+    return cited.model_dump(mode="json", exclude={"observation"})
 
 
 _NONE_HELP = (
@@ -7420,8 +7429,9 @@ def _section_option_value(
     "--evidence-file",
     default=None,
     help=(
-        "PATH#ANCHOR: cite text found once in a workspace file; the write catalogues "
-        "the file if it is not yet."
+        "PATH#ANCHOR: cite text found once in a workspace file; or PATH:LINE / "
+        "PATH:START-END: cite those lines, read here and checked to occur once. The "
+        "write catalogues the file if it is not yet."
     ),
 )
 @click.option(
@@ -7580,8 +7590,9 @@ def set_value(
     "--evidence-file",
     default=None,
     help=(
-        "PATH#ANCHOR: cite text found once in a workspace file; the write catalogues "
-        "the file if it is not yet."
+        "PATH#ANCHOR: cite text found once in a workspace file; or PATH:LINE / "
+        "PATH:START-END: cite those lines, read here and checked to occur once. The "
+        "write catalogues the file if it is not yet."
     ),
 )
 @click.option(
@@ -8720,6 +8731,7 @@ def _emit_get_text(result: Any, *, evidence_erased: bool = False) -> None:
         or result.backlinks is not None
         or getattr(result, "notes", None) is not None
         or bool(getattr(result.card, "notes", ()))
+        or bool(getattr(result.card, "cited", ()))
     )
     text = render_get(
         result,

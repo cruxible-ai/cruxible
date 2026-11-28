@@ -80,7 +80,9 @@ def test_replace_cas_dry_run_docs_only_and_document_followup(playbill_http, tmp_
         .replace_section("notes.md", ("Decision",), "# Decision\nnew", expect=digest)
         .write()
     )
-    assert replaced.docs[0].written and (workspace / "notes.md").read_text() == "# Decision\nnew\n"
+    # The appended section ended with a blank line; its replacement keeps it.
+    assert replaced.docs[0].written
+    assert (workspace / "notes.md").read_text() == "# Decision\nnew\n\n"
     # Walkthrough W12: a replaced section may be cited, so the write claims nothing.
     assert replaced.hint is None
     source = created.docs[0].source_id
@@ -257,7 +259,7 @@ def test_typed_section_names_its_heading_once_and_leaves_a_blank_line(playbill_h
         ),
     )
     assert replaced.docs[0].written
-    assert (workspace / "notes.md").read_text().endswith("## wi-2\n\nReviewed.\n")
+    assert (workspace / "notes.md").read_text().endswith("## wi-2\n\nReviewed.\n\n")
     with pytest.raises(TypeError):
         cx.section("notes.md", ("Notes", "x"), heading="x", body="both forms")
 
@@ -446,7 +448,7 @@ def test_typed_carried_replace_and_stale_expect(playbill_http, tmp_path):
                 "notes.md", ("Decision",), text="# Decision\nBlocked", replace=True, expect=digest
             ),
         )
-    assert (workspace / "notes.md").read_text() == "# Decision\nDone\n"
+    assert (workspace / "notes.md").read_text() == "# Decision\nDone\n\n"
 
 
 def test_typed_carried_section_reports_post_admission_cas_conflict(
@@ -528,3 +530,176 @@ def test_http_file_history_refuses_a_historical_coordinate(playbill_http, tmp_pa
     )
     assert result.status_code == 400, result.text
     assert result.json()["error_code"] == "cruxible.get.historical_read_unsupported"
+
+
+def test_sdk_cli_ergonomics_062(playbill_http, tmp_path):
+    """under= takes a bare heading; get takes at= as query does; no notes is no error."""
+
+    from cruxible_client.contracts.get_reads import GetNotes
+
+    cx, _instance, workspace = _context(playbill_http, tmp_path)
+    w = cx.world()
+    top = cx.section("notes.md", heading="Notes", body="Why items moved.")
+    assert w.project.work_item["wi-1"].set(title="One", evidence=top, because="Titled").docs
+    bare = cx.section("notes.md", heading="wi-1", under="Notes", body="The checks passed.")
+    assert bare.citation.section == ("Notes", "wi-1")
+    assert bare.operation.under == ("Notes",)
+    assert w.section("notes.md", heading="x", under="Notes").operation.under == ("Notes",)
+    ready = w.project.work_item["wi-1"].set(status="ready", evidence=bare, because="Ready")
+    assert ready.status == "accepted" and ready.docs[0].written, ready
+    assert "## wi-1\n" in (workspace / "notes.md").read_text()
+
+    # get(at=) reads back at the write's coordinate, in every form query takes.
+    cx.refresh()
+    later = cx.set(f"{KIND}/wi-1", "status", "blocked", because="Blocked")
+    assert later.status == "accepted"
+    for at in (ready.accepted_coordinate, ready.coordinate, ready.coordinate.git_oid):
+        card = cx.get(f"{KIND}/wi-1", at=at)
+        assert card.coordinate == ready.accepted_coordinate, at
+        assert "ready" in str(card) and "blocked" not in str(card)
+        page = cx.query(KIND, at=at)
+        assert page.receipt.coordinate.git_oid == ready.accepted_coordinate.git_oid
+    assert "blocked" in str(cx.get(f"{KIND}/wi-1"))
+
+    # detail="notes" on a Subject with no notes answers an empty page.
+    empty = cx.get(f"{KIND}/wi-2", detail="notes")
+    assert isinstance(empty.value, GetNotes) and empty.value.notes == ()
+    noted = cx.note(
+        "notes.md",
+        heading="Aside",
+        under="Notes",
+        text="An aside.",
+        about=[f"{KIND}/wi-2"],
+        because="Noted",
+    )
+    assert noted.status == "accepted" and noted.docs[0].written, noted
+    page = cx.get(f"{KIND}/wi-2", detail="notes").value
+    assert isinstance(page, GetNotes)
+    assert [note.section for note in page.notes] == [("Notes", "Aside")]
+
+
+def test_a_kind_refuses_collection_methods_with_how_to_list(playbill_http, tmp_path):
+    cx, _instance, _workspace = _context(playbill_http, tmp_path)
+    kind = cx.world().project.work_item
+    with pytest.raises(AttributeError) as refused:
+        kind.list()
+    assert 'cx.query("project.work_item"' in str(refused.value)
+    assert "no method list()" in str(refused.value)
+    assert not hasattr(kind, "items")
+    # Subject IDs still read by index.
+    assert kind["wi-1"].address == f"{KIND}/wi-1"
+
+
+def test_prose_surface_062_default_under_and_cited_refs_on_the_card(
+    playbill_http, tmp_path, monkeypatch
+):
+    """No under=: a file's one H1 takes the section; the card lists cited sections, capped."""
+
+    from cruxible_client.contracts.get_reads import GET_CARD_LINKS, GetCitedSection
+
+    cx, _instance, workspace = _context(playbill_http, tmp_path)
+    w = cx.world()
+    (workspace / "notes.md").write_text("# Notes\n\nWhy items moved.\n")
+    add_catalog_entry(workspace, name="doc-notes.md", path=workspace / "notes.md", fields={})
+    placed = cx.section("notes.md", heading="wi-1", body="The checks passed.")
+    ready = w.project.work_item["wi-1"].set(status="ready", evidence=placed, because="Ready")
+    assert ready.status == "accepted" and ready.docs[0].written, ready
+    assert ready.docs[0].section == ("Notes", "wi-1")
+    assert ready.changes[0].verdict == "supported"
+    # Hand-written text keeps its bytes (a cited section never drifts from an
+    # append after it); the new heading sits at the title's next depth.
+    assert (workspace / "notes.md").read_text() == (
+        "# Notes\n\nWhy items moved.\n## wi-1\n\nThe checks passed.\n\n"
+    )
+    noted = cx.note(
+        "notes.md", heading="Aside", text="An aside.", about=[f"{KIND}/wi-1"], because="Noted"
+    )
+    assert noted.docs[0].section == ("Notes", "Aside")
+    # The title itself, or a file with two H1s, appends at the root as before.
+    (workspace / "two.md").write_text("# One\n\nx\n\n# Two\n\ny\n")
+    add_catalog_entry(workspace, name="doc-two.md", path=workspace / "two.md", fields={})
+    cx.refresh()
+    root = cx.set(
+        f"{KIND}/wi-2",
+        "status",
+        "blocked",
+        evidence=cx.section("two.md", heading="Three", body="z"),
+        because="Blocked",
+    )
+    assert root.docs[0].section == ("Three",)
+
+    # The card points at the sections wi-1's live Claims cite, deduplicated.
+    card = cx.get(f"{KIND}/wi-1").value
+    assert card.cited == (GetCitedSection(file="doc-notes.md", section=("Notes", "wi-1")),)
+    assert card.cited_total is None
+    assert "cited notes.md#Notes/wi-1" in str(cx.get(f"{KIND}/wi-1"))
+
+    # Many cited sections: the card stops at its cap and says how many in all
+    # (the cap is lowered here; GET_CARD_LINKS is 5).
+    assert GET_CARD_LINKS == 5
+    for field, value in (("title", "One"), ("priority", "high"), ("ruling", "Keep it.")):
+        cx.refresh()
+        outcome = cx.set(
+            f"{KIND}/wi-1",
+            field,
+            value,
+            evidence=cx.section("notes.md", heading=field, body=f"Why {field}."),
+            role=None if field == "title" else "normative",
+            because="Cited",
+        )
+        assert outcome.status == "accepted", outcome
+    monkeypatch.setattr("cruxible_core.service.discovery.get.GET_CARD_LINKS", 2)
+    card = cx.get(f"{KIND}/wi-1").value
+    assert len(card.cited) == 2 and card.cited_total == 4
+    assert "(+2 more cited sections: --detail backlinks)" in str(cx.get(f"{KIND}/wi-1"))
+
+
+def test_line_range_citation_is_content_anchored(playbill_http, tmp_path):
+    """FileEvidence(lines=...) cites the lines' bytes: earlier edits never drift it."""
+
+    from cruxible_client.contracts.write import FileEvidence
+
+    cx, instance, workspace = _context(playbill_http, tmp_path)
+    source = workspace / "src" / "app.py"
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text(
+        "import os\n\ndef handler(request):\n    check(request)\n    return ready(request)\n"
+    )
+    outcome = cx.set(
+        f"{KIND}/wi-1",
+        "status",
+        "ready",
+        evidence=FileEvidence(file="src/app.py", lines=(3, 5)),
+        because="The handler checks then returns ready.",
+    )
+    assert outcome.status == "accepted", outcome
+    assert [item.name for item in outcome.catalogued] == ["doc-src-app.py"]
+    assert len(cited_captures(instance, outcome.changes[0].claim)) == 1
+
+    def drifted() -> bool:
+        page = cx.next(expiring_within=Duration.days(count=1))
+        return any(item.reason == "citation_drifted" for item in page.items)
+
+    assert not drifted()
+    # Unrelated edits earlier in the file move the lines but not their bytes.
+    source.write_text(
+        "import os\nimport sys\n\n# A comment added above.\n\ndef handler(request):\n"
+        "    check(request)\n    return ready(request)\n"
+    )
+    assert not drifted()
+    # An edit inside the cited lines is drift.
+    source.write_text("import os\nimport sys\n\ndef handler(request):\n    return ready(request)\n")
+    assert drifted()
+
+    # Lines that occur more than once refuse with the widen repair, writing nothing.
+    source.write_text("a = 1\nb = 2\na = 1\n")
+    cx.refresh()
+    with pytest.raises(WriteRefusalError, match="lines_not_unique") as refused:
+        cx.set(
+            f"{KIND}/wi-1",
+            "title",
+            "a",
+            evidence=FileEvidence(file="src/app.py", lines=1),
+            because="x",
+        )
+    assert "Widen the line range" in str(refused.value)

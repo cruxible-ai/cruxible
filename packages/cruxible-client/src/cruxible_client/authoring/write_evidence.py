@@ -57,7 +57,12 @@ def observe_evidence(evidence: Evidence | None, *, workspace: Path) -> Evidence 
                 "own_words": evidence.own_words or False,
             }
         )
-    selection = files.select(cited).anchor(evidence.anchor)
+    selector = files.select(cited)
+    selection = (
+        selector.lines(*evidence.lines)
+        if evidence.lines is not None
+        else selector.anchor(evidence.anchor)
+    )
     return evidence.model_copy(update={"observation": selection.observation()})
 
 
@@ -83,7 +88,8 @@ def rebind_evidence(
     capture: str | None = None,
     workspace: Path,
 ) -> FileEvidence | SectionEvidence | CaptureEvidence:
-    """What a re-bind cites now: ``FILE#ANCHOR`` (file), ``FILE#Heading/Path`` (section),
+    """What a re-bind cites now: ``FILE#ANCHOR`` or ``FILE:START-END`` (file),
+    ``FILE#Heading/Path`` (section),
     or a fresh Capture (a digest or ``CAP-`` handle) under the replaced citation's contract.
 
     FILE is a catalogued file's path or its catalog name; ``FILE#`` names a
@@ -99,10 +105,15 @@ def rebind_evidence(
         return CaptureEvidence(capture=capture)
     spec = file if file is not None else section
     assert spec is not None
+    if file is not None and "#" not in file:
+        # FILE:LINE or FILE:START-END cites lines, read here like an anchor.
+        lined = FileEvidence.parse(file)
+        if lined.lines is not None:
+            return FileEvidence(file=catalogued_path(workspace, lined.path), lines=lined.lines)
     path, mark, rest = spec.partition("#")
     if not path or not mark or (file is not None and not rest):
         raise ValueError(
-            "file takes FILE#ANCHOR"
+            "file takes FILE#ANCHOR, FILE:LINE or FILE:START-END"
             if file is not None
             else "section takes FILE#Heading/Path (FILE# for the preamble)"
         )

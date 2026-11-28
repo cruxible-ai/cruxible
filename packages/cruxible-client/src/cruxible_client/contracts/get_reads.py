@@ -433,6 +433,13 @@ class GetNotes(_StrictGetModel):
     next: tuple[str, ...] = ()
 
 
+class GetCitedSection(_StrictGetModel):
+    """One workspace section a Subject's live Claims cite: a pointer, never its prose."""
+
+    file: str = Field(description="The cited file's catalog name.")
+    section: tuple[str, ...] = Field(description="The cited heading path.")
+
+
 class GetSubjectCard(_StrictGetModel):
     subject: str
     kind: str
@@ -452,6 +459,11 @@ class GetSubjectCard(_StrictGetModel):
     notes: tuple[GetNoteLink, ...] = Field(default=(), exclude_if=lambda value: not value)
     #: How many notes are about it, only when the card lists fewer.
     notes_total: int | None = Field(default=None, ge=0, exclude_if=_omit_none)
+    #: The distinct workspace sections its live Claims cite, at most
+    #: ``GET_CARD_LINKS``; ``detail="backlinks"`` pages every citation.
+    cited: tuple[GetCitedSection, ...] = Field(default=(), exclude_if=lambda value: not value)
+    #: How many distinct sections they cite, only when the card lists fewer.
+    cited_total: int | None = Field(default=None, ge=0, exclude_if=_omit_none)
     next: tuple[str, ...] = ()
 
 
@@ -1278,6 +1290,7 @@ __all__ = [
     "GetCaptureErasure",
     "GetCaptureEvidence",
     "GetCard",
+    "GetCitedSection",
     "GetClaimCard",
     "GetClaimTypeCard",
     "GetEvidenceRule",

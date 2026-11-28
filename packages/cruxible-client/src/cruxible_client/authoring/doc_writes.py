@@ -14,13 +14,17 @@ from pathlib import Path
 
 from cruxible_client._safe_files import ContainmentError, HeldRoot
 from cruxible_client.authoring.files import (
+    CatalogEnsured,
     FileCatalogEditError,
-    add_catalog_entry,
-    catalog_file,
     default_catalog_name,
+    ensure_catalog_entries,
 )
 from cruxible_client.authoring.page_writes import PageWriteError, replace_page_file
-from cruxible_client.authoring.sdk_types import SourceAnchorNotFound, SourceSelectionError
+from cruxible_client.authoring.sdk_types import (
+    SourceAnchorNotFound,
+    SourceAnchorNotUnique,
+    SourceSelectionError,
+)
 from cruxible_client.authoring.selectors import (
     FileSelector,
     catalog_file_paths,
@@ -35,6 +39,7 @@ from cruxible_client.contracts.declared_blocks import (
 )
 from cruxible_client.contracts.doc_sections import (
     DocSectionError,
+    SectionDocument,
     SectionEdit,
     append_section,
     heading_level,
@@ -120,18 +125,40 @@ def _read(held: HeldRoot | None, workspace: Path, path: Path) -> bytes | None:
         ) from exc
 
 
+def _default_under(document: SectionDocument, op: AppendSection) -> tuple[str, ...]:
+    """Where an SDK append that named no parent goes: under a file's one H1.
+
+    A file whose first heading is its only level-1 heading (a title over the
+    whole file) takes a named section (``heading=``) under that title, at the
+    next depth; any other file, a new one, a section given as text with its
+    own heading line, or a heading that is the title itself, appends at the root.
+    """
+
+    if op.heading is None or not document.sections:
+        return ()
+    first = document.sections[0]
+    if first.level != 1 or any(item.level == 1 for item in document.sections[1:]):
+        return ()
+    if first.path[-1] == op.heading:
+        return ()
+    return first.path
+
+
 def _apply(
     content: bytes | None, op: DocOp, surface: ReadSurface = "cli"
 ) -> tuple[SectionEdit, int, int]:
     document = parse_sections(content or b"", file=op.file)
     text = op.text
     if isinstance(op, AppendSection):
-        parent = document.section(op.under)
-        start = end = parent.end if op.under else len(content or b"")
+        under = op.under
+        if surface == "sdk" and "under" not in op.model_fields_set:
+            under = _default_under(document, op)
+        parent = document.section(under)
+        start = end = parent.end if under else len(content or b"")
         if op.heading is not None:
-            level = heading_level(document, under=op.under)
+            level = heading_level(document, under=under)
             text = heading_text(op.heading, op.text, level=level)
-        result = append_section(content, under=op.under, text=text, file=op.file)
+        result = append_section(content, under=under, text=text, file=op.file)
     else:
         if content is None:
             raise DocSectionError(
@@ -255,39 +282,54 @@ def _catalogue_cited(
         return outcome
     catalogued: list[CataloguedFile] = []
     missed: list[str] = []
+    ensured: dict[Path, CatalogEnsured] = {}
+    if written:
+        # One locked read-modify-write for every cited file, not one per file.
+        try:
+            results = ensure_catalog_entries(
+                workspace, [(state.source_id, state.path) for state in cited]
+            )
+        except (FileCatalogEditError, OSError) as exc:
+            results = tuple(
+                CatalogEnsured(
+                    state.source_id,
+                    state.path,
+                    "refused",
+                    error=exc
+                    if isinstance(exc, FileCatalogEditError)
+                    else FileCatalogEditError("catalog_invalid", str(exc)),
+                )
+                for state in cited
+            )
+        ensured = {item.path: item for item in results}
     for state in cited:
         relative = state.path.relative_to(workspace).as_posix()
         added = written
-        if written:
-            try:
-                catalog_file(workspace, name=state.source_id, path=state.path)
-            except (FileCatalogEditError, OSError) as exc:
-                taken = isinstance(exc, FileCatalogEditError) and exc.reason == "entry_exists"
-                if taken and _catalogued_as(workspace, state.path, state.source_id):
-                    pass  # a concurrent write catalogued this same file under this name
-                else:
-                    # The write landed; only the catalog entry is missing.
-                    added = False
-                    missed.append(
-                        f"{state.source_id} is catalogued for another file; catalogue "
-                        f"{relative} under another name (cruxible files add NAME "
-                        f"{shlex.quote(relative)}) and re-cite it"
-                        if taken
-                        else f"cruxible files add {state.source_id} {shlex.quote(relative)}"
-                    )
+        result = ensured.get(state.path)
+        if result is not None and result.status == "path_catalogued":
+            # The write landed; its citation names this file by a name the
+            # catalog gives another meanwhile-made entry for the same path.
+            added = False
+            missed.append(
+                f"{relative} is catalogued as {result.catalogued_as} now; re-cite it "
+                "to name it that way"
+            )
+        elif result is not None and result.status == "refused":
+            # The write landed; only the catalog entry is missing.
+            added = False
+            taken = result.error is not None and result.error.reason == "entry_exists"
+            missed.append(
+                f"{state.source_id} is catalogued for another file; catalogue "
+                f"{relative} under another name (cruxible files add NAME "
+                f"{shlex.quote(relative)}) and re-cite it"
+                if taken
+                else f"cruxible files add {state.source_id} {shlex.quote(relative)}"
+            )
         catalogued.append(CataloguedFile(file=relative, name=state.source_id, written=added))
     update: dict[str, object] = {"catalogued": tuple(catalogued)}
     if missed:
         update["next"] = "; ".join(filter(None, [outcome.next, *missed]))
     return outcome.model_copy(update=update)
-
-
-def _catalogued_as(workspace: Path, path: Path, name: str) -> bool:
-    try:
-        entries = workspace_files(workspace).entries_for_path(path)
-    except (ValueError, OSError):
-        return False
-    return any(entry.name == name for entry in entries)
 
 
 def write_workspace(
@@ -481,6 +523,21 @@ def _write_workspace(
                             "file": state.source_id,
                         }
                     )
+                elif evidence.lines is not None:
+                    start, end = evidence.lines
+                    try:
+                        selection = selector.lines(start, end)
+                    except SourceAnchorNotUnique as exc:
+                        raise DocSectionError(
+                            "lines_not_unique",
+                            f"{cited}:{start}-{end}: {exc}",
+                            repair="Widen the line range until its text occurs once in the file",
+                        ) from exc
+                    except SourceSelectionError as exc:
+                        raise DocSectionError(
+                            "lines_invalid", f"{cited}:{start}-{end}: {exc}"
+                        ) from exc
+                    evidence = evidence.model_copy(update={"observation": selection.observation()})
                 else:
                     try:
                         selection = selector.anchor(evidence.anchor)
@@ -576,16 +633,13 @@ def _write_workspace(
                 if changed and (token := outcomes[index].confirmation) is not None
             )
             if state.entry is None:
-                # Refresh by catalog revision after file creation. Retry after a
+                # One locked, idempotent catalog merge after the file is written:
+                # a concurrent writer that catalogued the same file (under this
+                # name or another) leaves nothing to add, and a retry after a
                 # crash between these steps adds the single missing binding.
-                existing = None
-                if any(
-                    p.is_file()
-                    for p in (workspace_path(workspace, "files.yaml"), workspace / "files.yaml")
-                ):
-                    existing = workspace_files(workspace).entries_for_path(state.path)
-                if not existing:
-                    add_catalog_entry(workspace, name=state.source_id, path=state.path, fields={})
+                (ensured,) = ensure_catalog_entries(workspace, [(state.source_id, state.path)])
+                if ensured.error is not None:
+                    raise ensured.error
             elif state.entry.is_document:
                 followup = (
                     f"cruxible files propose --file {shlex.quote(state.source_id)} "
