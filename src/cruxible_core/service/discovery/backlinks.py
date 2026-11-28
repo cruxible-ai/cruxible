@@ -399,14 +399,35 @@ def card_cited_sections(
         if any(capture is None or capture not in withheld for capture in captures)
     ]
     total = None
-    if len(seen) > limit:
-        total = int(
-            connection.execute(
-                "SELECT count(*) FROM (SELECT DISTINCT source_id,section FROM backlinks "
-                "INDEXED BY backlinks_by_claim_subject WHERE claim_subject=?)",
+    if len(shown) > limit:
+        if withheld:
+            all_rows = connection.execute(
+                "SELECT source_id,section,capture_digest FROM backlinks "
+                "INDEXED BY backlinks_by_claim_subject WHERE claim_subject=?",
                 (target,),
-            ).fetchone()[0]
-        )
+            )
+            by_section: dict[tuple[str, str], set[str | None]] = {}
+            for source_id, section, capture in all_rows:
+                by_section.setdefault((str(source_id), str(section)), set()).add(
+                    None if capture is None else str(capture)
+                )
+            all_withheld, _ = capture_access_resolver(instance, coordinate).withheld(
+                sorted({c for caps in by_section.values() for c in caps if c}),
+                access or NO_RESTRICTED_ACCESS,
+            )
+            total = sum(
+                1
+                for caps in by_section.values()
+                if any(c is None or c not in all_withheld for c in caps)
+            )
+        else:
+            total = int(
+                connection.execute(
+                    "SELECT count(*) FROM (SELECT DISTINCT source_id,section FROM backlinks "
+                    "INDEXED BY backlinks_by_claim_subject WHERE claim_subject=?)",
+                    (target,),
+                ).fetchone()[0]
+            )
     return tuple(shown[:limit]), total
 
 

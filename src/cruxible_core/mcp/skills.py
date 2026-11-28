@@ -117,7 +117,9 @@ def _kit_release_skills(kit: InstalledKit) -> tuple[AgentSkill, ...]:
     skills: list[AgentSkill] = []
     for name, files in sorted(grouped.items()):
         try:
-            skills.append(skill_from_files(files, where=f"kit {kit.kit_id} skills/{name}"))
+            skills.append(
+                skill_from_files(files, where=f"kit {kit.kit_id} skills/{name}", expected_name=name)
+            )
         except SkillBundleError as exc:
             _log.warning("kit skill not served", kit=kit.kit_id, skill=name, reason=str(exc))
     found = tuple(skills)
@@ -294,7 +296,14 @@ def _skills_filtered_run(original_run: RunFn, catalog: SkillCatalog) -> RunFn:
     async def run(read_stream: Any, write_stream: Any, *args: Any, **kwargs: Any) -> Any:
         forward, filtered = anyio.create_memory_object_stream[SessionMessage | Exception](0)
 
-        async def pump() -> None:
+        async def _reply(request: mcp_types.JSONRPCRequest) -> None:
+            reply = await anyio.to_thread.run_sync(_answer, catalog, request)
+            try:
+                await write_stream.send(SessionMessage(message=mcp_types.JSONRPCMessage(reply)))
+            except (anyio.ClosedResourceError, anyio.BrokenResourceError):
+                return
+
+        async def pump(group: anyio.abc.TaskGroup) -> None:
             async with forward:
                 async for message in read_stream:
                     root = getattr(getattr(message, "message", None), "root", None)
@@ -302,13 +311,7 @@ def _skills_filtered_run(original_run: RunFn, catalog: SkillCatalog) -> RunFn:
                         LIST_METHOD,
                         GET_METHOD,
                     }:
-                        reply = await anyio.to_thread.run_sync(_answer, catalog, root)
-                        try:
-                            await write_stream.send(
-                                SessionMessage(message=mcp_types.JSONRPCMessage(reply))
-                            )
-                        except (anyio.ClosedResourceError, anyio.BrokenResourceError):
-                            return
+                        group.start_soon(_reply, root)
                         continue
                     try:
                         await forward.send(message)
@@ -316,7 +319,7 @@ def _skills_filtered_run(original_run: RunFn, catalog: SkillCatalog) -> RunFn:
                         return
 
         async with anyio.create_task_group() as group:
-            group.start_soon(pump)
+            group.start_soon(pump, group)
             try:
                 return await original_run(filtered, write_stream, *args, **kwargs)
             finally:

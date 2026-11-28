@@ -259,7 +259,7 @@ from cruxible_core.cli.commands._common import (
     no_daemon_message,
 )
 from cruxible_core.cli.context import load_cli_context
-from cruxible_core.cli.handles import echo_human, full_ids_option
+from cruxible_core.cli.handles import echo_human, full_ids_option, handles_shown, short_handles
 from cruxible_core.cli.main import handle_errors
 from cruxible_core.cli.payloads import (
     PayloadFile,
@@ -8810,18 +8810,29 @@ def _emit_get_text(result: Any, *, evidence_erased: bool = False) -> None:
         or bool(getattr(result.card, "notes", ()))
         or bool(getattr(result.card, "cited", ()))
     )
+    structured_card_ids = result.card is not None and result.kind in {"subject", "claim"}
     text = render_get(
         result,
         evidence_erased=evidence_erased,
         file_paths=_display_file_paths() if names_files else None,
+        short_id=(
+            (lambda value: short_handles(value, (value,)))
+            if structured_card_ids and handles_shown()
+            else None
+        ),
     )
     if text is None:
         _emit_json(result.proof)
         return
     body = getattr(result, "body", None)
     if body is None:
-        # Claims, runs, generations and a proposal card's id by their handles
-        # (--full-ids keeps them whole); a Document body prints as stored.
+        if structured_card_ids:
+            # Subject and Claim cards already formatted their structured IDs via
+            # short_id, leaving Claim values and section headings verbatim.
+            click.echo(text)
+            return
+        # Runs, generations, evidence, history and a proposal card's id by their
+        # handles (--full-ids keeps them whole); a Document body prints as stored.
         proposal = getattr(result.card, "proposal", None) if result.kind == "proposal" else None
         echo_human(text, digests=(proposal,))
         return

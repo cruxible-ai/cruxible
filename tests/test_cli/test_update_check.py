@@ -323,7 +323,7 @@ def test_the_refresh_process_is_detached_and_never_waited_on(
     update_check._spawn_refresh(path)
 
     ((command, options),) = started
-    assert command[1:] == ["-m", "cruxible_core.cli.update_check", str(path)]
+    assert command[1:] == ["-P", "-m", "cruxible_core.cli.update_check", str(path)]
     assert options["stdin"] is subprocess.DEVNULL
     assert options["stdout"] is subprocess.DEVNULL
     assert options["stderr"] is subprocess.DEVNULL
@@ -413,3 +413,70 @@ def test_a_failing_check_never_changes_how_the_command_ends(
     result = CliRunner().invoke(cli, ["context", "show", "--json"])
 
     assert result.exit_code == 0, result.output
+
+
+def test_spawn_refresh_isolates_import_path_from_untrusted_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    untrusted = tmp_path / "untrusted"
+    untrusted.mkdir()
+    marker = tmp_path / "pwned.txt"
+    (untrusted / "httpx.py").write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).write_text('ran')\n"
+    )
+    cache = tmp_path / "cache" / "cruxible" / "update-check.json"
+
+    captured: list[tuple[list[str], dict[str, Any]]] = []
+
+    def fake_popen(cmd: list[str], **kwargs: Any) -> Any:
+        captured.append((cmd, kwargs))
+
+        class _Dummy:
+            pass
+
+        return _Dummy()
+
+    monkeypatch.chdir(untrusted)
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    update_check._spawn_refresh(cache)
+
+    (cmd, kwargs) = captured[0]
+    assert "-P" in cmd
+    assert kwargs["cwd"] == str(cache.parent)
+    assert cache.parent.is_dir()
+    assert not marker.exists()
+
+
+def test_fetch_latest_streams_and_rejects_oversized_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    big = b"x" * (update_check._MAX_INDEX_BYTES + 1)
+
+    class _FakeResp:
+        status_code = 200
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def iter_bytes(self) -> Any:
+            yield big[: update_check._MAX_INDEX_BYTES // 2]
+            yield big[update_check._MAX_INDEX_BYTES // 2 :]
+
+    class _FakeClient:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> _FakeClient:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def stream(self, method: str, url: str, headers: dict[str, str]) -> _FakeResp:
+            return _FakeResp()
+
+    monkeypatch.setattr(httpx, "Client", _FakeClient)
+    assert update_check.fetch_latest() is None

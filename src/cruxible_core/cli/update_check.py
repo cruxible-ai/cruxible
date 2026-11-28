@@ -170,11 +170,20 @@ def fetch_latest(timeout: float = FETCH_TIMEOUT_S) -> str | None:
     import httpx
 
     try:
-        with httpx.Client(timeout=timeout, follow_redirects=False) as client:
-            response = client.get(PYPI_SIMPLE_URL, headers={"Accept": PYPI_SIMPLE_ACCEPT})
-        if response.status_code != 200 or len(response.content) > _MAX_INDEX_BYTES:
-            return None
-        return latest_release(response.json())
+        with (
+            httpx.Client(timeout=timeout, follow_redirects=False) as client,
+            client.stream("GET", PYPI_SIMPLE_URL, headers={"Accept": PYPI_SIMPLE_ACCEPT}) as resp,
+        ):
+            if resp.status_code != 200:
+                return None
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in resp.iter_bytes():
+                total += len(chunk)
+                if total > _MAX_INDEX_BYTES:
+                    return None
+                chunks.append(chunk)
+        return latest_release(json.loads(b"".join(chunks)))
     except (httpx.HTTPError, ValueError):
         return None
 
@@ -197,7 +206,12 @@ def refresh(
 def _spawn_refresh(path: Path) -> None:
     """Start the refresh in a detached process the command never waits for."""
 
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return
     options: dict[str, Any] = {
+        "cwd": str(path.parent),
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
@@ -211,7 +225,7 @@ def _spawn_refresh(path: Path) -> None:
         options["start_new_session"] = True
     try:
         subprocess.Popen(  # noqa: S603 - a fixed module of this package
-            [sys.executable, "-m", "cruxible_core.cli.update_check", str(path)], **options
+            [sys.executable, "-P", "-m", "cruxible_core.cli.update_check", str(path)], **options
         )
     except OSError:
         return

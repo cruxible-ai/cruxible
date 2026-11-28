@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import shlex
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -563,6 +563,7 @@ def render_get(
     *,
     evidence_erased: bool = False,
     file_paths: Mapping[str, str] | None = None,
+    short_id: Callable[[str], str] | None = None,
 ) -> str | None:
     """A ``get`` answer as ``cruxible get`` prints it, values first, per kind.
 
@@ -570,9 +571,16 @@ def render_get(
     evidence (the CLI learns it with one more read; ``str()`` never reads).
     ``file_paths`` is the workspace file catalog the caller read: evidence
     sources and backlinked sections name a catalogued file by its path
-    (``file_shown``). A body is its text, with no trailing newline added.
+    (``file_shown``). ``short_id`` optionally formats structured ID fields
+    (Claim IDs, proposal IDs, ``next:`` commands) without altering Claim values
+    or section headings. A body is its text, with no trailing newline added.
     ``None`` for a proof, which the CLI prints as JSON. Reads nothing.
     """
+
+    def _id(value: object) -> object:
+        if short_id is not None and isinstance(value, str):
+            return short_id(value)
+        return value
 
     lines: list[str] = []
     if result.card is not None:
@@ -588,10 +596,10 @@ def render_get(
         if result.kind == "claim":
             lines.append(
                 f"{card['subject']}  {card['predicate']} = "
-                f"{get_value_text(card['value'], claim=card.get('claim'))}"
+                f"{get_value_text(card['value'], claim=_id(card.get('claim')))}"
             )
             lines.append(
-                f"{card['claim']}  verdict={card['verdict']}"
+                f"{_id(card['claim'])}  verdict={card['verdict']}"
                 + (" (evidence erased)" if evidence_erased else "")
                 + f" status={card['status']} "
                 f"revision={card['revision']}"
@@ -602,8 +610,8 @@ def render_get(
                 lines.append(period)
             for contender in card.get("contenders", []):
                 lines.append(
-                    f"  contender {contender['claim']} = "
-                    f"{get_value_text(contender['value'], claim=contender['claim'])} "
+                    f"  contender {_id(contender['claim'])} = "
+                    f"{get_value_text(contender['value'], claim=_id(contender['claim']))} "
                     f"[{contender['verdict']}]"
                 )
         elif result.kind == "subject":
@@ -620,14 +628,14 @@ def render_get(
             width = max([width, *(len(end["part"]) for end in ends)])
             for end in ends:
                 flags = f"  [{', '.join(end['flags'])}]" if end.get("flags") else ""
-                claim = f"  {end['claim']}" if end.get("claim") else ""
+                claim = f"  {_id(end['claim'])}" if end.get("claim") else ""
                 lines.append(f"  {end['part'].ljust(width)}  -> {end['subject']}{claim}{flags}")
             for row in rows:
                 flags = f"  [{', '.join(row['flags'])}]" if row["flags"] else ""
                 # A field holding only nones has no value to show; each none
                 # (an inverse Claim) is listed under it, never as a value.
                 shown = (
-                    get_value_text(row["value"], claim=row["claim"])
+                    get_value_text(row["value"], claim=_id(row["claim"]))
                     if row["claim"]
                     else "(no value)"
                 )
@@ -636,7 +644,7 @@ def render_get(
                     unit = "" if none.get("of") is None else f" of {get_value_text(none['of'])}"
                     marks = f", {', '.join(none['flags'])}" if none.get("flags") else ""
                     lines.append(
-                        f"  {''.ljust(width)}  none{unit}  {none['claim']} "
+                        f"  {''.ljust(width)}  none{unit}  {_id(none['claim'])} "
                         f"[{none['verdict']}{marks}]"
                     )
             for group in card.get("pairs", ()):
@@ -651,7 +659,8 @@ def render_get(
             for item in card.get("pending", ()):
                 # Not accepted yet: the fields above keep their accepted values.
                 lines.append(
-                    f"pending {item['proposal']}: {', '.join(item['fields'])} (by {item['by']})"
+                    f"pending {_id(item['proposal'])}: "
+                    f"{', '.join(item['fields'])} (by {item['by']})"
                 )
             # Notes about it, as pointers: the sections stay in the workspace.
             for link in getattr(result.card, "notes", ()):
@@ -744,7 +753,7 @@ def render_get(
         if card.get("flags"):
             lines.append(f"flags: {', '.join(card['flags'])}")
         for step in nexts:
-            lines.append(f"next: {step}")
+            lines.append(f"next: {_id(step)}")
         return "\n".join(lines)
     if result.evidence is not None:
         # Evidence carries the whole value; a summary card cuts a long one.

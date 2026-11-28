@@ -1,9 +1,10 @@
 """Short handles in human CLI text; ``--full-ids`` and ``--json`` keep every id whole.
 
-Human CLI output names ids by a 12-hex-character handle that the selectors
-take back: a generation by the first 12 hex of its Git OID, ``CLM-`` /
-``RUN-`` / ``RBR-`` / ``AIT-`` / ``CAP-`` / ``INB-`` ids by their prefix and 12
-hex, and a ``sha256:`` digest the caller names (a proposal id, a candidate or
+Human CLI output names ids by a 12-hex-character handle: a generation by the
+first 12 hex of its Git OID, ``CLM-`` / ``RUN-`` / ``RBR-`` / ``AIT-`` /
+``CAP-`` / ``INB-`` ids by their prefix and 12 hex (selectors take ``CLM-``,
+``RUN-``, ``AIT-``, ``CAP-`` and ``INB-`` handles back; ``RBR-`` is display
+only), and a ``sha256:`` digest the caller names (a proposal id, a candidate or
 content digest) by its first 12 hex. :func:`human_text` shortens rendered text;
 only a command that takes :func:`full_ids_option` shows handles, and it prints
 whole ids under ``--full-ids``. JSON output never passes through here.
@@ -35,15 +36,20 @@ _HANDLES_META = "cruxible.handles"
 _FULL_IDS_META = "cruxible.full_ids"
 
 # Spans printed as they are: flag values a command compares exactly, the
-# candidate pin, and quoted JSON payloads.
+# candidate pin, quoted JSON payloads, quoted evidence lines, evidence values
+# and rationales, and cited/note section pointers (whose headings follow '#').
 _KEEP = re.compile(
     r"(?:--(?:candidate-digest|capture-digest|cursor|since-result-digest|claim"
     r"|attestation-claim-id)[ =]|Candidate: )\S+"
     r"|'[{\[](?:[^']|'\"'\"')*'"
+    r"|^  \| [^\n]*"
+    r"|^(?:cited|note) [^\n]*"
+    r"|^(?:value|rationale): [^\n]*",
+    re.MULTILINE,
 )
 # A whole Git OID (40 hex, or 64 in a sha256 repository) standing alone: not
-# inside a ref, path, word or qualified reference.
-_GIT_OID = re.compile(r"(?<![\w:/.-])(?P<hex>[0-9a-f]{40}(?:[0-9a-f]{24})?)(?![\w/-])")
+# inside a ref, path, commit range (A..B), word or qualified reference.
+_GIT_OID = re.compile(r"(?<![\w:/.-])(?P<hex>[0-9a-f]{40}(?:[0-9a-f]{24})?)(?![\w/.-])")
 _SHA256 = re.compile(r"sha256:[0-9a-f]{64}")
 # Prefixed ids longer than their handle.
 _PREFIXED = re.compile(

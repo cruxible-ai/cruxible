@@ -64,9 +64,89 @@ def test_short_handles_keeps_what_a_later_command_compares_exactly() -> None:
         f"claims/12/{CLAIM}.json",
         f"NOTE-{'4' * 32}",
         f"ChangeSet:{'ab' * 32}",
+        f"{OID}..{OID}",
+        f"  | merged at {OID} ({CLAIM})",
+        f"cited notes.md#Notes/{OID}",
+        f"value: merged at {OID}",
+        f"rationale: verified {OID}",
     ]
     for text in kept:
         assert short_handles(text, (PROPOSAL,)) == text, text
+
+
+def test_render_get_short_id_keeps_claim_values_and_cited_headings_whole() -> None:
+    from cruxible_client.contracts.get_reads import (
+        GetCitedSection,
+        GetClaimCard,
+        GetCoordinate,
+        GetResult,
+        GetSubjectCard,
+        GetSubjectClaim,
+    )
+    from cruxible_client.contracts.get_text import render_get
+
+    coord = GetCoordinate(git_oid=OID[:12], generation=1)
+    now = datetime(2026, 11, 28, tzinfo=UTC)
+    sha_value = f"merged at {OID}"
+    range_value = f"{OID}..{OID}"
+    subject_res = GetResult(
+        ref="dev.batch/b1",
+        kind="subject",
+        detail="summary",
+        coordinate=coord,
+        evaluation_time=now,
+        card=GetSubjectCard(
+            subject="dev.batch/b1",
+            kind="dev.batch",
+            lifecycle="live",
+            claims=(
+                GetSubjectClaim(
+                    predicate="landed_at",
+                    claim=CLAIM,
+                    value=sha_value,
+                    flags=(),
+                ),
+                GetSubjectClaim(
+                    predicate="code_range",
+                    claim=CLAIM,
+                    value=range_value,
+                    flags=(),
+                ),
+            ),
+            cited=(GetCitedSection(file="notes.md", section=("Notes", OID)),),
+            incoming_count=0,
+            next=(f"cruxible get {CLAIM} --detail evidence",),
+        ),
+    )
+    rendered = render_get(subject_res, short_id=lambda s: short_handles(s, (s,)))
+    assert rendered is not None
+    assert sha_value in rendered
+    assert range_value in rendered
+    assert f"cited notes.md#Notes/{OID}" in rendered
+    assert "next: cruxible get CLM-1234abcd1234 --detail evidence" in rendered
+
+    claim_res = GetResult(
+        ref=CLAIM,
+        kind="claim",
+        detail="summary",
+        coordinate=coord,
+        evaluation_time=now,
+        card=GetClaimCard(
+            claim=CLAIM,
+            subject="dev.batch/b1",
+            predicate="landed_at",
+            predicate_full="dev.batch.landed_at",
+            value=sha_value,
+            status="active",
+            verdict="supported",
+            revision=1,
+            next=(f"cruxible get {CLAIM} --detail evidence",),
+        ),
+    )
+    rendered_claim = render_get(claim_res, short_id=lambda s: short_handles(s, (s,)))
+    assert rendered_claim is not None
+    assert sha_value in rendered_claim
+    assert "CLM-1234abcd1234  verdict=supported" in rendered_claim
 
 
 def test_only_a_command_taking_full_ids_shows_handles() -> None:
