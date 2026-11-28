@@ -7,8 +7,11 @@ import json
 import os
 import re
 import shlex
+import threading
+import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Literal, Protocol
@@ -37,6 +40,11 @@ try:
     import fcntl
 except ImportError:  # pragma: no cover - not POSIX
     fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None  # type: ignore[assignment]
 
 
 class WorkspaceFileError(DataValidationError):
@@ -278,28 +286,58 @@ def default_catalog_name(root: Path, path: Path) -> str:
     return f"doc-{flat[:110]}-{digest}"
 
 
+#: One in-process lock per workspace root: threads of one process take turns
+#: even where the platform's file lock is per process rather than per descriptor.
+_THREAD_LOCKS: dict[Path, threading.Lock] = {}
+_THREAD_LOCKS_GUARD = threading.Lock()
+
+
+def _thread_lock(root: Path) -> threading.Lock:
+    with _THREAD_LOCKS_GUARD:
+        return _THREAD_LOCKS.setdefault(root, threading.Lock())
+
+
 @contextmanager
 def _catalog_lock(root: Path) -> Iterator[None]:
     """Hold ``.cruxible/files.yaml.lock`` for one catalog read-modify-write.
 
     Two processes editing the catalog (two writes cataloguing files they cite,
     or ``files add`` beside one) take turns, so neither replaces the catalog
-    from a snapshot taken before the other's edit.
+    from a snapshot taken before the other's edit. Threads of one process take
+    turns on an in-process lock first. POSIX holds ``flock(LOCK_EX)`` on the
+    lock file; Windows holds a one-byte ``msvcrt`` region lock, retried until
+    the other holder lets go.
     """
 
-    if fcntl is None:  # pragma: no cover - no advisory locks on this platform
-        yield
-        return
-    lock_path = workspace_path(root, "files.yaml.lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor = os.open(
-        lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), 0o644
-    )
-    try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(descriptor)  # closing releases the lock
+    with _thread_lock(root):
+        if fcntl is None and msvcrt is None:  # pragma: no cover - no file locks here
+            yield
+            return
+        lock_path = workspace_path(root, "files.yaml.lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        descriptor = os.open(lock_path, flags, 0o644)
+        try:
+            if fcntl is not None:
+                fcntl.flock(descriptor, fcntl.LOCK_EX)
+            else:  # pragma: no cover - Windows
+                _windows_lock(descriptor)
+            yield
+        finally:
+            os.close(descriptor)  # closing releases the lock
+
+
+def _windows_lock(descriptor: int) -> None:  # pragma: no cover - Windows
+    """Take a one-byte region lock, waiting for another process to release it."""
+
+    assert msvcrt is not None
+    os.lseek(descriptor, 0, os.SEEK_SET)
+    while True:
+        try:
+            msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
+            return
+        except OSError:
+            time.sleep(0.05)
 
 
 def add_catalog_entry(
@@ -440,6 +478,93 @@ def _remove_catalog_entry(root: Path, *, name: str) -> FileCatalogEdit:
     )
 
 
+@dataclass(frozen=True)
+class CatalogEnsured:
+    """What ``ensure_catalog_entries`` did with one requested ``(name, path)``.
+
+    ``added``: the entry is new. ``unchanged``: the catalog already names this
+    path under this name. ``path_catalogued``: the catalog names this path
+    under ``catalogued_as``, another name, and no second name was added (one
+    path, one name). ``refused``: ``error`` says why (the name is taken by
+    another path, the path is not a workspace file ...); nothing was added for it.
+    """
+
+    name: str
+    path: Path
+    status: Literal["added", "unchanged", "path_catalogued", "refused"]
+    locator: str | None = None
+    catalogued_as: str | None = None
+    error: FileCatalogEditError | None = None
+
+
+def ensure_catalog_entries(
+    root: Path, entries: Iterable[tuple[str, Path]]
+) -> tuple[CatalogEnsured, ...]:
+    """Make sure each ``(name, path)`` is catalogued, in one locked read-modify-write.
+
+    Idempotent and safe beside concurrent writers: the catalog is re-read
+    under the lock, every new entry is merged into it, and it is replaced once
+    (one atomic rename) whatever the number of entries. An existing identical
+    ``(name, locator)`` is unchanged rather than refused, so two writers
+    cataloguing the same file under the same name both succeed. A name another
+    path holds is refused for that entry alone (never overwritten); the other
+    entries still land. A catalog that cannot be read refuses the whole batch
+    (``FileCatalogEditError``).
+    """
+
+    requested = tuple(entries)
+    if not requested:
+        return ()
+    root = root.expanduser().resolve()
+    with _catalog_lock(root):
+        return _ensure_catalog_entries(root, requested)
+
+
+def _ensure_catalog_entries(
+    root: Path, requested: tuple[tuple[str, Path], ...]
+) -> tuple[CatalogEnsured, ...]:
+    catalog_path = _portable_catalog_path(root)
+    entries = _read_portable(catalog_path)
+    by_name = {item.name: item for item in entries if isinstance(item, FileCatalogEntry)}
+    by_locator: dict[str, str] = {}
+    for item in by_name.values():
+        by_locator.setdefault(item.locator, item.name)
+    added: list[FileCatalogEntry] = []
+    results: list[CatalogEnsured] = []
+    for name, path in requested:
+        try:
+            locator = _workspace_locator(root, path)
+            if not _CATALOG_NAME.fullmatch(name):
+                raise FileCatalogEditError("name_invalid", f"{name!r} is not a catalog name")
+            existing = by_name.get(name)
+            if existing is not None:
+                if existing.locator == locator:
+                    results.append(CatalogEnsured(name, path, "unchanged", locator, name))
+                    continue
+                raise FileCatalogEditError(
+                    "entry_exists",
+                    f"file {name!r} is already catalogued at {existing.locator}, not {locator}",
+                )
+            other = by_locator.get(locator)
+            if other is not None:
+                results.append(CatalogEnsured(name, path, "path_catalogued", locator, other))
+                continue
+            try:
+                entry = FileCatalogEntry(name=name, locator=locator)
+            except ValidationError as exc:
+                raise FileCatalogEditError("entry_invalid", str(exc)) from exc
+        except FileCatalogEditError as exc:
+            results.append(CatalogEnsured(name, path, "refused", error=exc))
+            continue
+        added.append(entry)
+        by_name[name] = entry
+        by_locator[locator] = name
+        results.append(CatalogEnsured(name, path, "added", locator, name))
+    if added:
+        _write_portable(catalog_path, (*entries, *added))
+    return tuple(results)
+
+
 class WorkspaceCatalog:
     """The workspace's file catalog (``.cruxible/files.yaml``), from the SDK: ``cx.files``.
 
@@ -526,6 +651,7 @@ def catalog_step(
 
 
 __all__ = [
+    "CatalogEnsured",
     "FileCatalogEdit",
     "FileCatalogEditError",
     "FileCatalogEditRefusal",
@@ -534,6 +660,7 @@ __all__ = [
     "add_catalog_entry",
     "catalog_file",
     "catalog_step",
+    "ensure_catalog_entries",
     "media_type_for",
     "remove_catalog_entry",
     "compile_client_file_context",
