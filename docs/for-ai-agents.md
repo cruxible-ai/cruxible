@@ -295,6 +295,30 @@ judging each repair rather than running it blindly. When it's clear, `audit`
 ranks the Claims most worth verifying. [Keeping knowledge
 current](keeping-knowledge-current.md) goes through every family.
 
+A session can start with the parts of `next` that should change what it does
+before it touches code. `cruxible hook session-start`, run as a Claude Code
+`SessionStart` hook (or any host's equivalent that adds a command's output to
+the session), prints a three to five line summary only when the attached
+instance has drifted citations, stale dependencies, unread inbox items, or
+proposals awaiting this session's review:
+
+~~~text
+Cruxible attention in inst_8c2f0a41d9e7b356:
+- 2 drifted citations
+- 1 proposal awaiting review
+Run `cruxible next` for the rows and their repairs before related work.
+~~~
+
+Otherwise it prints nothing and exits 0: a clean queue, a folder with no
+attached workspace, no daemon answering (it never starts one), any error, or a
+read slower than `--timeout` (default 8 seconds). Install it once per project:
+
+~~~bash
+cruxible hook install                       # adds it to .claude/settings.json
+cruxible hook install --print               # the JSON snippet, for another host
+cruxible hook install --command "uvx cruxible hook session-start"
+~~~
+
 ### 3. Read what the task needs
 
 Cheapest first ([Asking questions](asking-questions.md)):

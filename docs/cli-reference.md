@@ -760,6 +760,37 @@ writes nothing. `--json` prints the package version, the target directory and
 each skill's path, outcome and digest (`sha256:` over every file's path and
 digest). Like `mcp`, it reads no root options or remembered context.
 
+## hook
+
+```text
+cruxible hook session-start [--dir DIR] [--timeout SECONDS]
+cruxible hook install [--settings PATH] [--command TEXT] [--print] [--json]
+```
+
+`session-start` is a coding-agent `SessionStart` hook. It reads `next` for the
+instance the folder (or `DIR`) is attached to, through a daemon that already
+answers (the binding's transport, the environment or remembered context, else
+the default socket), and prints a summary of three to five lines only when the
+queue holds drifted citations (`citation_drifted`), stale dependencies
+(`claim_dependency_stale`), unread inbox items (`line_inbox_unread`, counted by
+item) or proposals awaiting review (`proposal_awaiting_approval`,
+`proposal_awaiting_activation`). Counts come from one page of 200 rows; a
+longer queue shows them with `+`. It reads as the principal a session there
+acts as (`CRUXIBLE_PRINCIPAL_ID`, else the remembered principal for the
+instance, else the folder identity record), so an author is not told about a
+proposal only a reviewer can approve. It prints nothing and exits 0 when the
+queue holds none of those, when no workspace is attached, when no daemon
+answers, on any error, or when the read takes longer than `--timeout`
+(default 8 seconds). It never starts a daemon and never writes. Like `skills`,
+it reads no root options; `CRUXIBLE_ENV_FILE` is honored.
+
+`install` adds `cruxible hook session-start` (or `--command`) as a
+`SessionStart` hook in a Claude Code settings file, `.claude/settings.json`
+under the current directory unless `--settings` names another, keeping every
+other setting and hook. A file that already runs the command is left
+unchanged; a file that is not a JSON object is refused, never overwritten.
+`--print` prints the JSON snippet and writes nothing.
+
 ## console
 
 ```text

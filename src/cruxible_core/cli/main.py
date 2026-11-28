@@ -196,7 +196,7 @@ def _raise_held_workspace_refusal(
 
 #: Top-level commands that run without resolving any daemon, workspace or
 #: remembered context: the root callback returns before resolution for them.
-LOCAL_COMMANDS: frozenset[str] = frozenset({"skills"})
+LOCAL_COMMANDS: frozenset[str] = frozenset({"skills", "hook"})
 
 
 #: The change control a re-run sets afresh: its own dry run, pin and consent.
@@ -1221,6 +1221,19 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
         },
         module="skills",
         attr="skills_group",
+    ),
+    "hook": _group(
+        "Coding-agent session hooks.",
+        {
+            "session-start": _command(
+                "hook", "hook_session_start", "Print attention a new agent session needs."
+            ),
+            "install": _command(
+                "hook", "hook_install", "Add the session-start hook to agent settings."
+            ),
+        },
+        module="hook",
+        attr="hook_group",
     ),
     "console": _command(
         "console", "console_cmd", "Open the read-only console in a browser (loopback only)."

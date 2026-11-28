@@ -2,8 +2,8 @@
   "format": "playbill-served-surface-v1",
   "succession": {
     "ratified_by": "maintainer",
-    "register_entry": "2026-11-28:core-062-wheel-bundled-skills",
-    "surface_digest": "sha256:79613b11142bce5b705806ea41bd5bf9938cce4241a3ca9a9c87ce79061ee62a"
+    "register_entry": "2026-11-28:core-062-session-start-hook",
+    "surface_digest": "sha256:d48eb6411d8ca339761f33b2658c8860c50fe1505e6fe1e357c31f93060b3962"
   },
   "surface": {
     "cli_leaves": [
@@ -325,6 +325,18 @@
         ],
         "command": "get",
         "delegate": "cruxible_core.cli.commands.playbill.get_by_ref"
+      },
+      {
+        "client_operations": [],
+        "command": "hook install",
+        "delegate": "cruxible_core.cli.commands.hook.hook_install"
+      },
+      {
+        "client_operations": [
+          "next"
+        ],
+        "command": "hook session-start",
+        "delegate": "cruxible_core.cli.commands.hook.hook_session_start"
       },
       {
         "client_operations": [
