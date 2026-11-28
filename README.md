@@ -8,6 +8,14 @@
 </p>
 
 <p align="center">
+  <a href="https://pypi.org/project/cruxible/"><img src="https://img.shields.io/pypi/v/cruxible?style=flat&color=00A595" alt="PyPI version"></a>
+  <a href="https://pepy.tech/projects/cruxible"><img src="https://img.shields.io/pepy/dt/cruxible?style=flat&label=downloads&color=brightgreen" alt="PyPI downloads"></a>
+  <a href="https://pypi.org/project/cruxible/"><img src="https://img.shields.io/pypi/pyversions/cruxible?style=flat" alt="Python versions"></a>
+  <a href="https://github.com/cruxible-ai/cruxible/blob/main/LICENSE"><img src="https://img.shields.io/github/license/cruxible-ai/cruxible?style=flat" alt="Apache-2.0 License"></a>
+  <a href="https://github.com/cruxible-ai/cruxible/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/cruxible-ai/cruxible/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
+</p>
+
+<p align="center">
   <a href="https://cruxible.ai">Website</a> |
   <a href="https://docs.cruxible.ai">Docs</a> |
   <a href="https://cruxible.ai/kits">Kits</a> |

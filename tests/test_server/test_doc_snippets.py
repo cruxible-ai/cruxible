@@ -446,6 +446,10 @@ NOT_RUN: dict[tuple[str, int], str] = {
         "a script `cruxible python --check` type-checks: it imports the generated "
         "`world` stub, which exists only on the checker's path"
     ),
+    ("project-state-walkthrough.md", 103): (
+        "excerpt from kits/project-state/examples/session-handoff/demo_handoff.py "
+        "(omits imports, Cruxible.connect(), and the surrounding track definition)"
+    ),
 }
 
 #: docs whose python blocks are all fragments of a larger program.
@@ -475,13 +479,149 @@ def test_every_python_block_in_docs_is_run_or_listed() -> None:
         assert any(b.line == line for b in _python_blocks(DOCS / doc)), (doc, line)
 
 
+def _normalize_doc(doc: dict[str, Any]) -> tuple[dict[str, Any], tuple[str, list[str]] | None]:
+    """Canonicalize append doc ops across ``cx.section(...)`` and raw MCP ``text`` forms."""
+
+    heading = doc.get("heading")
+    text = (doc.get("text") or "").strip()
+    if doc.get("op") == "append" and heading is None:
+        matched = re.match(r"^#{1,6}\s+([^\n]+)\n+(.*)$", text, re.DOTALL)
+        if matched:
+            heading = matched.group(1).strip()
+            text = matched.group(2).strip()
+    under = list(doc.get("under") or [])
+    section = ([*under, heading] if heading else under) if doc.get("file") else None
+    locator = (doc["file"], section) if doc.get("file") and section is not None else None
+    canonical = {
+        "op": doc.get("op"),
+        "file": doc.get("file"),
+        "name": doc.get("name"),
+        "under": under,
+        "heading": heading,
+        "text": text,
+    }
+    return canonical, locator
+
+
+def _normalize_evidence(evidence: Any, doc_locators: dict[str, tuple[str, list[str]]]) -> Any:
+    if not isinstance(evidence, dict):
+        return evidence
+    if evidence.get("kind") == "section":
+        ref = evidence.get("ref")
+        if ref and ref in doc_locators:
+            file_path, section = doc_locators[ref]
+            return {"kind": "section", "file": file_path, "section": section}
+        return {
+            "kind": "section",
+            "file": evidence.get("file"),
+            "section": list(evidence.get("section") or []),
+        }
+    return evidence
+
+
+def _qualify_field(field: Any, subject: Any, kind_by_label: dict[str, str]) -> Any:
+    if not isinstance(field, str) or "." in field:
+        return field
+    kind: str | None = None
+    if isinstance(subject, str) and "/" in subject:
+        kind = subject.split("/", 1)[0]
+    elif isinstance(subject, dict) and isinstance(subject.get("created"), str):
+        kind = kind_by_label.get(subject["created"])
+    return f"{kind}.{field}" if kind else field
+
+
+def _normalize_create_key(key: Any) -> Any:
+    if isinstance(key, dict):
+        return sorted(str(v) for v in key.values())
+    if isinstance(key, list):
+        return sorted(
+            str(item["value"]) if isinstance(item, dict) and "value" in item else str(item)
+            for item in key
+        )
+    return key
+
+
 def _comparable(request: WriteRequest) -> dict[str, Any]:
+    """Semantic shape shared by the typed ``World`` SDK and hand-written MCP ``cruxible_write``."""
+
     dumped = request.model_dump(mode="json")
+    default_subject = dumped.get("subject")
+
+    docs_out: list[dict[str, Any]] = []
+    doc_locators: dict[str, tuple[str, list[str]]] = {}
+    for doc in dumped.get("docs") or []:
+        canonical, locator = _normalize_doc(doc)
+        docs_out.append(canonical)
+        if doc.get("id") and locator is not None:
+            doc_locators[doc["id"]] = locator
+
+    label_map: dict[str, Any] = {}
+    kind_by_label: dict[str, str] = {}
+    changes_out: list[dict[str, Any]] = []
+    composite_index = 0
+    for change in dumped.get("changes") or []:
+        op = change.get("op")
+        if op == "create":
+            label = change.get("label")
+            kind = change.get("subject_kind")
+            key = change.get("key")
+            single_slug: str | None = None
+            if isinstance(key, str):
+                single_slug = key
+            elif isinstance(key, dict) and list(key.keys()) == ["slug"]:
+                single_slug = str(key["slug"])
+            elif isinstance(key, list) and len(key) == 1 and isinstance(key[0], str):
+                single_slug = key[0]
+            if single_slug is not None and isinstance(kind, str):
+                # Single-slug creates resolve to ``kind/slug`` (implicit in flat MCP writes).
+                if label:
+                    label_map[label] = f"{kind}/{single_slug}"
+                continue
+            canon_label = f"created_{composite_index}"
+            composite_index += 1
+            if label:
+                label_map[label] = {"created": canon_label}
+            if isinstance(kind, str):
+                kind_by_label[canon_label] = kind
+            changes_out.append(
+                {
+                    "op": "create",
+                    "label": canon_label,
+                    "subject_kind": kind,
+                    "key": _normalize_create_key(key),
+                }
+            )
+            continue
+
+        normalized = dict(change)
+        if op == "retire":
+            target = normalized.get("target")
+            if isinstance(target, dict):
+                target = dict(target)
+                subj = (
+                    target.get("subject") if target.get("subject") is not None else default_subject
+                )
+                if isinstance(subj, dict) and "created" in subj:
+                    subj = label_map.get(subj["created"], subj)
+                target["subject"] = subj
+                target["field"] = _qualify_field(target.get("field"), subj, kind_by_label)
+                normalized["target"] = target
+            normalized.pop("subject", None)
+            changes_out.append(normalized)
+            continue
+
+        subject = change.get("subject") if change.get("subject") is not None else default_subject
+        if isinstance(subject, dict) and "created" in subject:
+            subject = label_map.get(subject["created"], subject)
+        normalized["subject"] = subject
+        normalized["field"] = _qualify_field(change.get("field"), subject, kind_by_label)
+        normalized["evidence"] = _normalize_evidence(change.get("evidence"), doc_locators)
+        changes_out.append(normalized)
+
     return {
         "because": dumped["because"],
-        "subject": dumped.get("subject"),
-        "changes": dumped.get("changes") or [],
-        "docs": dumped.get("docs") or [],
+        "changes": changes_out,
+        "docs": docs_out,
     }
 
 
@@ -496,13 +636,14 @@ def world(
         workspace.mkdir()
         cx = builder(client, instance_id, workspace)
         built = World(cx=cx, workspace=workspace)
-        original = cx._write  # noqa: SLF001
+        original = Cruxible._write  # noqa: SLF001
 
-        def recording(request: WriteRequest) -> Any:
+        def recording(self: Cruxible, request: WriteRequest) -> Any:
             built.sent.append(request)
-            return original(request)
+            return original(self, request)
 
-        monkeypatch.setattr(cx, "_write", recording)
+        monkeypatch.setattr(Cruxible, "_write", recording)
+        monkeypatch.setattr(cx, "close", lambda: None)
         monkeypatch.setattr(Cruxible, "connect", classmethod(lambda cls, *a, **k: cx))
         monkeypatch.chdir(workspace)
         return built

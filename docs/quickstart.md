@@ -26,7 +26,7 @@ graph in your browser. Everything runs locally with no LLM inside Cruxible.
 5. Open the local Console.
 6. Require a second reviewer for agent writes (optional).
 
-### Prerequisites
+## Supported platforms
 
 Python 3.11+ and Git on Linux (x86-64) or macOS (Apple silicon). On Windows,
 install Python and Cruxible inside WSL2 and run every command there.
