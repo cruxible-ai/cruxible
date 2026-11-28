@@ -145,9 +145,14 @@ def test_refused_brief_prints_the_typed_reason_on_one_line(
     assert result.exit_code == 1, result.output
     assert "outcome: refused (preflight_refused)" in result.output
     assert "proposal:" not in result.output
-    assert f"next: cruxible authoring submit REVISED_PAYLOAD --intent-id {INTENT_ID}" in (
+    # The intent by its handle, which --intent-id takes back as a unique prefix.
+    assert f"next: cruxible authoring submit REVISED_PAYLOAD --intent-id {INTENT_ID[:16]}" in (
         result.output
     )
+    full = CliRunner().invoke(
+        cli, [*COMMON, "submit", "--intent-id", INTENT_ID, "--brief", "--full-ids"]
+    )
+    assert f"--intent-id {INTENT_ID}" in full.output
     assert "authoring preflight" not in result.output
     assert (
         "reason: cruxible.claim.subject_unresolved: The requested Subject does not exist."
@@ -193,7 +198,10 @@ def test_default_submit_brief_prints_the_accepted_coordinate_and_proposal(
     # Activation is the daemon act alone: one call, no floor or block step.
     assert client.activations == []
     assert "outcome: accepted" in result.output
-    assert f"coordinate: {COORDINATE.git_oid}" in result.output
+    # The generation, intent and proposal by their 12-hex handles (--at, --intent-id
+    # and every proposal command take them back).
+    assert f"coordinate: {COORDINATE.git_oid[:12]}\n" in result.output
+    assert f"intent: {INTENT_ID[:16]}\n" in result.output
     assert f"proposal: {PROPOSAL_ID[7:19]}" in result.output
 
 

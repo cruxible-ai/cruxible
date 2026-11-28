@@ -477,8 +477,11 @@ def test_kit_status_shows_each_required_kit_and_whether_it_is_met(
     assert result.exit_code == 0, result.output
     assert "  requires base >= 1.0.0: met (installed 1.2.0)\n" in result.output
     assert "  requires other >= 2.0.0: not met (not installed)\n" in result.output
-    # S4: the digest is labelled: the content digest kit add pins, not an image digest.
-    assert f"acme 1.0.0 content sha256:{'1' * 64}; update check local source\n" in result.output
+    # S4: the digest is labelled: the content digest kit add pins, not an image digest;
+    # by its handle, whole under --full-ids.
+    assert f"acme 1.0.0 content {'1' * 12}; update check local source\n" in result.output
+    full = CliRunner().invoke(cli, [*BASE, "status", "--offline", "--full-ids"])
+    assert f"acme 1.0.0 content sha256:{'1' * 64}; update check local source\n" in full.output
 
 
 def test_kit_add_preview_shows_requires_met_and_one_heading_spelling(
@@ -885,7 +888,7 @@ def test_kit_status_compares_the_base_kit_with_the_bundled_copy_offline(
 @pytest.mark.parametrize(
     ("available", "shown"),
     [
-        ("sha256:" + "2" * 64, "; differs from the available 1.0.0, content sha256:" + "2" * 64),
+        ("sha256:" + "2" * 64, "; differs from the available 1.0.0, content " + "2" * 12),
         ("sha256:" + "1" * 64, "; up to date"),
     ],
 )
@@ -915,7 +918,7 @@ def test_kit_status_says_a_same_version_receipt_differs_from_the_bundled_content
     result = CliRunner().invoke(cli, [*BASE, "status", "--offline"])
 
     assert result.exit_code == 0, result.output
-    assert f"base 1.0.0 content sha256:{'1' * 64}{shown}\n" in result.output
+    assert f"base 1.0.0 content {'1' * 12}{shown}\n" in result.output
 
 
 def test_kit_status_shows_a_pending_kit_and_the_command_that_approves_it(
@@ -983,6 +986,9 @@ def test_kit_status_shows_a_pending_kit_and_the_command_that_approves_it(
 
     assert result.exit_code == 0, result.output
     assert "No kits installed." not in result.output
+    # The proposal by its handle, which proposal approve takes back.
+    assert proposal not in result.output
+    proposal = proposal[7:19]
     assert f"base 1.0.0: kit add proposed (as owner); proposal {proposal}\n" in result.output
     assert (
         f"  next: cruxible proposal approve {proposal} --signer-id '<SIGNER_ID>' "

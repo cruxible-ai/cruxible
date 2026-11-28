@@ -85,6 +85,19 @@ refused, typed, unless it names a positive number of seconds. A timeout never
 means the request failed: the daemon may still be running it, so verify state
 before retrying.
 
+Human output names ids by 12-hex-character handles: a proposal (or a
+candidate or kit content digest) by the first 12 hex of its `sha256:` digest, a
+generation by the first 12 hex of its Git OID, and `CLM-`, `RUN-`, `RBR-`,
+`AIT-`, `CAP-` and `INB-` ids by their prefix and 12 hex. Every command that
+takes the id back resolves the handle as a unique prefix, including `retire`,
+`rebind`, `--based-on`, `claim attest` and `prediction` for a Claim, and refuses
+an unknown or ambiguous one. `init`, `next`, `get`, the `proposal` commands,
+`kit status`, the write verbs, `authoring submit --brief` and `runbook run`
+take `--full-ids` to print every id and digest whole; `--json` output always
+carries them whole. A review's `Candidate:` line stays whole, since `proposal
+approve --candidate-digest` compares it exactly, as do cursors and Capture
+digests.
+
 Every argument that takes a one-off payload also accepts `-` to read it from
 stdin, so a heredoc or a pipe works and nothing lands on disk: `write -`,
 `authoring compile -`, `authoring submit -`, `authoring bind --payload-file -`,
@@ -1145,7 +1158,8 @@ mirror as `refs/heads/proposals/<proposal-digest>`, is the projection of ONE
 evaluated candidate, which is what a digest names and what a name does not: the
 same `<actor>/<name>` ref carries a different candidate after every
 resubmission. So `git diff cruxible-ledger/accepted...cruxible-ledger/proposals/<proposal-id>`
-takes the digest that `proposal list` and `proposal review` print.
+takes the whole digest that `proposal list --full-ids` and `proposal review
+--full-ids` print.
 
 The publisher captures exact object IDs and pushes them atomically. `main`
 always fast-forwards. Updates and deletions of known review refs use explicit
@@ -4258,13 +4272,13 @@ scope, and operational input head remain unchanged.
 
 ~~~text
 cruxible set SUBJECT FIELD (VALUE | --none) --because TEXT
-  [--evidence-file PATH#ANCHOR | --capture CAP-HANDLE|DIGEST | --evidence-contract NAME
+  [--evidence-file PATH#ANCHOR|PATH:LINE|PATH:START-END | --capture CAP-HANDLE|DIGEST | --evidence-contract NAME
    | --section FILE#Heading/Path [--section-body TEXT|-] [--own-words]]
   [--role ROLE] [--contend] [--expect VALUE... | --expect-absent]
   [--based-on CLAIM_ID... | --clear-based-on]
   [--workspace-root DIR] [--dry-run] [--no-accept] [--at GIT_OID] [--json]
 cruxible add SUBJECT FIELD VALUE [--none] --because TEXT
-  [--evidence-file PATH#ANCHOR | --capture CAP-HANDLE|DIGEST | --evidence-contract NAME
+  [--evidence-file PATH#ANCHOR|PATH:LINE|PATH:START-END | --capture CAP-HANDLE|DIGEST | --evidence-contract NAME
    | --section FILE#Heading/Path [--section-body TEXT|-] [--own-words]]
   [--role ROLE] [--expect-absent] [--based-on CLAIM_ID... | --clear-based-on]
   [--workspace-root DIR] [--dry-run] [--no-accept] [--at GIT_OID] [--json]
@@ -4338,13 +4352,19 @@ exactly once refuse, each with a repair.
 
 The anchor in `PATH#ANCHOR` is text on one line (the form is
 `^[^#]+#.+$`, so a newline in it fails the request's schema), found exactly
-once in the file, and those bytes are what the Claim cites. To rest a Claim on
-a multi-line passage, anchor the one line that decides it, a line that stays
-put when the lines around it change; in a Markdown page a `section` citation
-cites a heading's whole body instead. A line that appears more than once in
-the file cannot be anchored, since any text taken from it is found more than
-once: the write refuses with the occurrences' byte offsets (`anchor resolved
-to N occurrences at byte offsets [...]`). Anchor a nearby line that is unique.
+once in the file, and those bytes are what the Claim cites. You can also cite
+one line or a multi-line range without quoting text using `PATH:LINE` or
+`PATH:START-END` (1-indexed inclusive, capped at 200 lines / 16 KiB; in `write`
+YAML/JSON and MCP, pass `{kind: file, file: PATH, lines: N}` or
+`lines: [START, END]`). The client resolves the lines from disk, checks that
+the extracted bytes occur uniquely in the file (refusing with a widen-range
+repair otherwise), and sends those content-anchored bytes to the daemon so
+unrelated edits earlier in the file never cause false drift. In a Markdown page
+a `section` citation cites a heading's whole body instead. A line or anchor
+that appears more than once in the file cannot be anchored, since any text
+taken from it is found more than once: the write refuses with the occurrences'
+byte offsets (`anchor resolved to N occurrences at byte offsets [...]`). Anchor
+a nearby line or widen the range until it is unique.
 
 Use `write - --workspace-root DIR` for stdin, `write --example` for a worked
 FILE to start from (a `docs` append, a `create` named by `{"created":

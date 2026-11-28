@@ -85,7 +85,7 @@ def test_cli_reports_the_new_proposal_without_hiding_its_source(monkeypatch) -> 
     assert result.exit_code == 0, result.output
     assert result.output.splitlines() == [
         "target: inst_test @ https://playbill.invalid (explicit)",
-        f"candidate  {NEW_ID}  from {SOURCE_ID}",
+        f"candidate  {NEW_ID[7:19]}  from {SOURCE_ID[7:19]}",
     ]
 
 
@@ -120,7 +120,7 @@ def test_cli_says_an_already_live_readmit_closed_as_answered(monkeypatch) -> Non
 
     assert result.exit_code == 0, result.output
     assert result.stdout.splitlines() == [
-        f"{SOURCE_ID} is already live at the head: every change it carried is accepted; "
+        f"{SOURCE_ID[7:19]} is already live at the head: every change it carried is accepted; "
         "closed as answered, nothing to review."
     ]
 
@@ -332,7 +332,7 @@ def test_withdraw_cli_resolves_the_selector_and_reports_the_recorded_reason(
     assert result.exit_code == 0, result.output
     assert result.output.splitlines() == [
         "target: inst_test @ https://playbill.invalid (explicit)",
-        f"withdrawn  {SOURCE_ID}  2026-09-08T09:00:00.000000Z",
+        f"withdrawn  {SOURCE_ID[7:19]}  2026-09-08T09:00:00.000000Z",
         "Reason: its change-set record exceeds the ledger blob ceiling",
     ]
 
@@ -434,7 +434,7 @@ def test_reject_client_and_cli_send_and_report_the_reason(
     assert result.exit_code == 0, result.output
     assert result.output.splitlines() == [
         "target: inst_test @ https://playbill.invalid (explicit)",
-        f"rejected  {SOURCE_ID}  2026-09-08T09:00:00.000000Z",
+        f"rejected  {SOURCE_ID[7:19]}  2026-09-08T09:00:00.000000Z",
         "Reason: the query reads the wrong field",
     ]
 

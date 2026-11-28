@@ -169,7 +169,7 @@ def test_cli_approval_signs_exact_challenge_without_transmitting_key(
         elif recompiled_status == "already_live":
             # Nothing was proposed, so there is no successor to name.
             assert result.stdout.splitlines()[-1] == (
-                f"{proposal_id} is already live at the head: every change it carried is "
+                f"{proposal_id[7:19]} is already live at the head: every change it carried is "
                 "accepted; closed as answered, nothing to review."
             )
             assert "None" not in result.stdout
@@ -182,14 +182,13 @@ def test_cli_approval_signs_exact_challenge_without_transmitting_key(
     if not output_json:
         # --yes prints one counts line before signing, not the approval summary.
         counts = result.stdout.splitlines()[0]
-        assert counts.startswith(f"Signing {proposal.candidate.candidate_digest} ({proposal_id}): ")
+        candidate = proposal.candidate.candidate_digest
+        # Both by their 12-hex handles (--full-ids prints them whole).
+        assert counts.startswith(f"Signing {candidate[7:19]} ({proposal_id[7:19]}): ")
         assert " change" in counts
         assert "Required approvals" not in result.stdout
         # The proposal passed is named beside the candidate signed (coldcli-10).
-        assert (
-            f"Approved {proposal.candidate.candidate_digest} ({proposal_id}) as reviewer"
-            in result.stdout
-        )
+        assert f"Approved {candidate[7:19]} ({proposal_id[7:19]}) as reviewer" in result.stdout
         return
     receipt = json.loads(result.stdout)
     # The reviewer's signature completes the candidate: it activates unless held.
@@ -402,10 +401,13 @@ def test_cli_approval_signs_the_landed_candidate(tmp_path: Path, monkeypatch, pi
     assert landed["signing_semantic_root"] == head_root
     # Said once: the landed proposal and the one passed (gapa-03, coldcli-10).
     assert (
-        f"Landed at the head as {landed_id}: the same change set (proposed as {first_id})"
+        f"Landed at the head as {landed_id[7:19]}: the same change set "
+        f"(proposed as {first_id[7:19]})" in result.stdout
+    )
+    assert (
+        f"Approved {landed['payload_digest'][7:19]} ({landed_id[7:19]}) as reviewer"
         in result.stdout
     )
-    assert f"Approved {landed['payload_digest']} ({landed_id}) as reviewer" in result.stdout
     assert "replaces" not in result.stdout
     assert "Activated at" in result.stdout
 
@@ -609,13 +611,15 @@ def test_cli_approval_prompt_shows_the_reviewers_view_before_asking(
     assert result.exit_code != 0  # declined: nothing is signed
     assert asked == [{"groups": False}]
     lines = result.output.splitlines()
-    assert f"Proposal: {proposal_id}" in lines
+    # The proposal by its handle; the candidate whole, the pin --candidate-digest compares.
+    assert f"Proposal: {proposal_id[7:19]}" in lines
     assert f"Candidate: {proposal.candidate.candidate_digest}" in lines
     assert "Definitions (1):" in lines
     assert "  Document signing-test: created" in lines
+    handle = proposal_id[7:19]
     assert (
-        f"Stored fields grouped by kind: cruxible proposal review {proposal_id} --json. "
-        f"Every member's artifact and delta: cruxible proposal review {proposal_id} --detail"
+        f"Stored fields grouped by kind: cruxible proposal review {handle} --json. "
+        f"Every member's artifact and delta: cruxible proposal review {handle} --detail"
     ) in lines
     assert any(line.startswith("Required approvals: ") for line in lines)
     assert lines.index("Sign this exact candidate? [y/N]: n") > lines.index("Definitions (1):")

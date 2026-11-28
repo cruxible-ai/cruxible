@@ -188,7 +188,11 @@ def test_other_cards_print_names_whole_and_nested_rows_readably(
     assert result.exit_code == 0, result.output
     assert "status: open" in result.output
     assert "changes:\n  documents/design.json  create" in result.output
-    assert "next: cruxible proposal review sha256:" in result.output
+    # The proposal by its 12-hex handle; --full-ids prints it whole.
+    assert "proposal: 111111111111\n" in result.output
+    assert "next: cruxible proposal review 111111111111\n" in result.output
+    full = CliRunner().invoke(cli, [*PREFIX, "get", "sha256:11111111", "--full-ids"])
+    assert f"next: cruxible proposal review sha256:{'1' * 64}" in full.output
 
 
 def test_a_claim_type_card_maps_stored_playbill_contract_names_for_display(
@@ -528,7 +532,8 @@ def test_cli_display_cuts_offer_runnable_evidence_even_below_the_summary_limit(
             for line in result.output.splitlines()
             if line.startswith("next: ")
         )
-        assert claim.claim_id in step and "--detail evidence" in step
+        # The Claim by its handle, which get takes back as a unique prefix.
+        assert claim.claim_id[:16] in step and "--detail evidence" in step
         assert ("--at " in step) == (detail == "history")
         read = CliRunner().invoke(cli, [*PREFIX, *shlex.split(step)[1:]])
         assert read.exit_code == 0, read.output

@@ -568,6 +568,25 @@ class LazyCommand(click.Command):
         return self._load().shell_complete(*args, **kwargs)
 
 
+_ROOT_ARGS_META = "cruxible.root_args"
+
+
+def _after_command_update_check(ctx: click.Context) -> None:
+    """Once the command ran: a newer-release notice and, when stale, a detached refresh."""
+
+    from cruxible_core import __version__
+    from cruxible_core.cli.update_check import after_command
+
+    try:
+        after_command(
+            args=ctx.meta.get(_ROOT_ARGS_META, ()),
+            command=ctx.invoked_subcommand,
+            current=__version__,
+        )
+    except Exception:  # noqa: BLE001 - a notice never changes how a command ends
+        return
+
+
 class LazyGroup(click.Group):
     """Click group whose registry is visible without importing command modules."""
 
@@ -583,6 +602,13 @@ class LazyGroup(click.Group):
         super().__init__(*args, **kwargs)
         if lazy_subcommands:
             self._install_lazy_commands(lazy_subcommands)
+
+    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        if ctx.parent is None:
+            # The root's whole argument list, for checks made after the command
+            # ran (the update notice skips --json and --offline invocations).
+            ctx.meta[_ROOT_ARGS_META] = tuple(args)
+        return super().parse_args(ctx, args)
 
     def _install_lazy_commands(self, specs: dict[str, LazyCommandSpec]) -> None:
         for name, spec in specs.items():
@@ -1383,8 +1409,11 @@ def cli(
         return
     if ctx.invoked_subcommand in LOCAL_COMMANDS:
         # Local commands read no daemon, workspace or remembered context, so a
-        # broken binding or an unreachable daemon never stops them.
+        # broken binding or an unreachable daemon never stops them (and hooks
+        # stay silent with no update notice).
         return
+    # Interactive commands only; it reads a local file and never waits on the network.
+    ctx.call_on_close(lambda: _after_command_update_check(ctx))
 
     loaded_env_file: Path | None = None
     env_file_provided_principal = False

@@ -658,6 +658,8 @@ def test_cli_next_renders_round3_rows_their_causes_gates_and_placeholders(
         lambda _root: {},
     )
 
+    # Claims print by their 12-hex handle, which rebind and retire take back.
+    claim = claim[:16]
     assert _invoke_next().splitlines() == [
         "repair  line_run_failed  Line:hourly  next=hand_edit",
         "  run RUN-1 failed (provider_execution_error) at 2026-08-24T17:00:00Z",

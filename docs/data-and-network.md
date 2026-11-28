@@ -34,6 +34,7 @@ against the 0.6.0 source. They can drift in later releases.
 | Workspace directory | `<your repo>/.cruxible/` (floor export, `world.pyi` stub) | refuses `$HOME` and any path inside the state root | client:contracts/workspace_layout.py:23-26, 109-125 |
 | Login service (only after `cruxible server install-service`) | `~/Library/LaunchAgents/*.plist` or `~/.config/systemd/user/cruxible.service` | holds no secrets, only `CRUXIBLE_SERVER_AUTH=true/false` | core:server/service_install.py:68-74, 94-124 |
 | `provider publish` build directory | a temporary directory (`cruxible-publish-*`) on the client, removed when the command ends; it holds the generated project, its `uv.lock` and the wheel, which are sent to the daemon as bytes | | core:cli/provider_publish.py:471, 509-537 |
+| Update-check cache (interactive CLI only) | `$XDG_CACHE_HOME/cruxible/update-check.json`, else `~/.cache/cruxible/update-check.json`: `{last_checked_at, latest_version}` and nothing else | written atomically; a write that fails is ignored | core:cli/update_check.py:51-91 |
 | Provider environments | under the state root, built with `uv` | offline: `uv pip sync --no-index`, `uv build --offline` | runtime:backends.py:272-285; core:service/procedures/provider_installation.py:324-325 |
 
 ## What it listens on
@@ -63,10 +64,11 @@ against the 0.6.0 source. They can drift in later releases.
 ## Outbound network
 
 **The `cruxible` package makes no outbound calls unless an operator or agent
-asks for one of the actions below.** The source has no telemetry, analytics, crash reporting or
-update pings: a word search for sentry, posthog, analytics, opentelemetry and
-datadog finds nothing. The `telemetry summary` counters from 0.3.2 are no
-longer in the source, and they only ever counted locally
+asks for one of the actions below, apart from the once-a-day update check of
+an interactive CLI described after the table.** The source has no telemetry,
+analytics or crash reporting: a word search for sentry, posthog, analytics,
+opentelemetry and datadog finds nothing. The `telemetry summary` counters from
+0.3.2 are no longer in the source, and they only ever counted locally
 (CHANGELOG.md:1669-1674).
 
 | Destination | Triggered by | What is sent | Source |
@@ -76,6 +78,24 @@ longer in the source, and they only ever counted locally
 | `ghcr.io/cruxible-ai/kits` (or any OCI registry named) | `kit add <registry ref>`; `kit status`, which checks for newer tags with a 5 s timeout unless `--offline` | the kit name; registry credentials go only to the host named in `CRUXIBLE_REGISTRY` | client:kits.py:401-414, 498, 520-558; client:artifacts/registry.py:33, 140-150 |
 | An operator-configured git remote | ledger mirror publication, only if a mirror is bound | the accepted ledger refs (all governed state); the token goes to git as an HTTPS header through the environment, never on the command line | core:ledger/git.py:1186-1201; core:ledger/ledger_mirror.py:57-84 |
 | A provider's declared endpoints | a Procedure, Line or Runbook run that calls a provider | whatever that provider sends (below) | core:providers/provider_local_runtime.py:919-931 |
+| `https://pypi.org/simple/cruxible/` | the update check of an interactive CLI, at most once every 24 hours (below) | one `GET` with `Accept: application/vnd.pypi.simple.v1+json`; no instance, principal, workspace, version or usage data; no redirects followed; 1.5 s timeout | core:cli/update_check.py:30-42, 167-180 |
+
+**The update check.** After a command run by a person at a terminal, the CLI
+reads its update-check cache and, when the cache names a newer `cruxible`
+release than the one running (PEP 440 order), prints one dim line on stderr
+naming both versions and the upgrade command (`uv tool upgrade cruxible` for a
+uv tool install, otherwise `pip install -U cruxible`), then `cruxible server
+stop` to restart a running daemon. When the cache is missing or 24 hours old,
+the CLI marks it checked and starts a detached process that asks PyPI's simple
+index for the release list and records the newest final release; the notice
+shows on a later run. The command never waits on the network, and a failed or
+malformed answer is ignored. The request goes to PyPI directly, never to
+Cruxible infrastructure. It never runs in `cruxible mcp`, in the daemon
+(`cruxible server ...`) or through the SDK, nor when stderr is not a
+terminal, the command has `--json` or `--offline`, or `CI` is set. Turn it off
+with any of `CRUXIBLE_NO_UPDATE_CHECK=1`, `NO_UPDATE_NOTIFIER=1` or
+`DO_NOT_TRACK=1` (core:cli/update_check.py:95-108, 197-279;
+core:cli/main.py:569-582, 1382).
 
 **On a local machine, provider traffic is recorded, not contained.** The
 runtime records the endpoints a provider's instrumented client contacts in the

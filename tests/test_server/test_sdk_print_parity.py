@@ -5,6 +5,8 @@ The CLI and the SDK share one renderer per answer
 makes no request. A repair command is rendered for its caller's surface by the
 daemon (a CLI command for the CLI, an SDK call for the SDK), so those lines name
 the same repair in each surface's own syntax; every other line is the same text.
+The SDK prints ids whole, as the CLI does under ``--full-ids`` (its default text
+names them by 12-hex handles, ``cli/handles.py``).
 """
 
 from __future__ import annotations
@@ -28,7 +30,8 @@ def _cli(http: TestClient, instance_id: str, monkeypatch: pytest.MonkeyPatch, *a
     transport._client = http  # type: ignore[assignment]
     monkeypatch.setattr("cruxible_core.cli.commands._common._get_client", lambda: transport)
     result = CliRunner().invoke(
-        cli, ["--server-url", "http://cruxible", "--instance-id", instance_id, *args]
+        cli,
+        ["--server-url", "http://cruxible", "--instance-id", instance_id, *args, "--full-ids"],
     )
     assert result.exit_code == 0, result.output
     return result.stdout
