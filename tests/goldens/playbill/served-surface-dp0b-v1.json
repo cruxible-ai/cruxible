@@ -2,8 +2,8 @@
   "format": "playbill-served-surface-v1",
   "succession": {
     "ratified_by": "maintainer",
-    "register_entry": "2026-11-25:core-061-bare-kit-name",
-    "surface_digest": "sha256:ac795b54228431dfeac8488b417266460e0d0de4e2930a58e9ca6e5cb14e84c3"
+    "register_entry": "2026-11-28:cli-short-handles-everywhere",
+    "surface_digest": "sha256:acd6077941c7f0c19b83f72eee706cad356e8f0acb9b466b57a06f82d20e1421"
   },
   "surface": {
     "cli_leaves": [
@@ -16,6 +16,7 @@
       },
       {
         "client_operations": [
+          "get",
           "write"
         ],
         "command": "add",
@@ -546,6 +547,7 @@
       },
       {
         "client_operations": [
+          "get",
           "list_predictions"
         ],
         "command": "prediction list",
@@ -560,6 +562,7 @@
       },
       {
         "client_operations": [
+          "get",
           "settle_prediction"
         ],
         "command": "prediction settle",
@@ -731,6 +734,7 @@
       },
       {
         "client_operations": [
+          "get",
           "write"
         ],
         "command": "rebind",
@@ -738,6 +742,7 @@
       },
       {
         "client_operations": [
+          "get",
           "retire"
         ],
         "command": "retire",
@@ -801,6 +806,7 @@
       },
       {
         "client_operations": [
+          "get",
           "set",
           "write"
         ],
@@ -859,6 +865,7 @@
       },
       {
         "client_operations": [
+          "get",
           "write"
         ],
         "command": "write",

@@ -85,6 +85,19 @@ refused, typed, unless it names a positive number of seconds. A timeout never
 means the request failed: the daemon may still be running it, so verify state
 before retrying.
 
+Human output names ids by 12-hex-character handles: a proposal (or a
+candidate or kit content digest) by the first 12 hex of its `sha256:` digest, a
+generation by the first 12 hex of its Git OID, and `CLM-`, `RUN-`, `RBR-`,
+`AIT-`, `CAP-` and `INB-` ids by their prefix and 12 hex. Every command that
+takes the id back resolves the handle as a unique prefix, including `retire`,
+`rebind`, `--based-on`, `claim attest` and `prediction` for a Claim, and refuses
+an unknown or ambiguous one. `init`, `next`, `get`, the `proposal` commands,
+`kit status`, the write verbs, `authoring submit --brief` and `runbook run`
+take `--full-ids` to print every id and digest whole; `--json` output always
+carries them whole. A review's `Candidate:` line stays whole, since `proposal
+approve --candidate-digest` compares it exactly, as do cursors and Capture
+digests.
+
 Every argument that takes a one-off payload also accepts `-` to read it from
 stdin, so a heredoc or a pipe works and nothing lands on disk: `write -`,
 `authoring compile -`, `authoring submit -`, `authoring bind --payload-file -`,
@@ -1090,7 +1103,8 @@ mirror as `refs/heads/proposals/<proposal-digest>`, is the projection of ONE
 evaluated candidate, which is what a digest names and what a name does not: the
 same `<actor>/<name>` ref carries a different candidate after every
 resubmission. So `git diff cruxible-ledger/accepted...cruxible-ledger/proposals/<proposal-id>`
-takes the digest that `proposal list` and `proposal review` print.
+takes the whole digest that `proposal list --full-ids` and `proposal review
+--full-ids` print.
 
 The publisher captures exact object IDs and pushes them atomically. `main`
 always fast-forwards. Updates and deletions of known review refs use explicit

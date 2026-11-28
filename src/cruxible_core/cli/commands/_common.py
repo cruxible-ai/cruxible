@@ -24,6 +24,7 @@ from cruxible_core.cli.context import (
     principal_binding,
     save_cli_context,
 )
+from cruxible_core.cli.handles import human_text
 from cruxible_core.server.config import get_runtime_bearer_token
 
 if TYPE_CHECKING:
@@ -300,13 +301,18 @@ def _emit_brief(
     Full JSON stays the default because it is the record; this is the read.
     """
 
+    # Ids print as 12-hex handles (whole under --full-ids); a named sha256 id is
+    # shortened wherever the next command repeats it.
+    digests = tuple(value for value in ids.values() if value)
     click.echo(f"outcome: {outcome}")
     for label, value in ids.items():
         if value:
-            click.echo(f"{label}: {value}")
+            click.echo(human_text(f"{label}: {value}", digests))
     if reason:
         click.echo(f"reason: {reason}")
-    click.echo(f"next: {next_command}" if next_command else "next: nothing to run")
+    click.echo(
+        human_text(f"next: {next_command}", digests) if next_command else "next: nothing to run"
+    )
 
 
 def _echo_refusal(

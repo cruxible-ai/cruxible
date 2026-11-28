@@ -254,9 +254,12 @@ def test_cli_text_names_proposals_by_twelve_characters_and_json_keeps_full_ids(
     as_json = _json(_ok("proposal", "list", "--json"))
     assert proposal_id in {entry["proposal_id"] for entry in as_json["entries"]}
 
-    # `proposal review` keeps the full id; a bare handle selects it.
+    # `proposal review` names it by the handle (whole under --full-ids and --json);
+    # a bare handle selects it.
     reviewed = _ok("proposal", "review", short)
-    assert proposal_id in reviewed.stdout
+    assert f"Proposal: {short}\n" in reviewed.stdout
+    assert proposal_id not in reviewed.stdout
+    assert f"Proposal: {proposal_id}\n" in _ok("proposal", "review", short, "--full-ids").stdout
     assert _json(_ok("proposal", "review", short, "--json"))["proposal_id"] == proposal_id
 
     # `cruxible get` takes the handle with and without its kind.
@@ -548,9 +551,9 @@ def test_approve_several_full_renders_each_review_before_the_one_prompt(
 
     assert declined.exit_code == 1, declined.output
     before_prompt = declined.output.split("Approve and activate 2 proposals in order?")[0]
-    # The full review keeps the full ids; the numbered summary shows the handles.
-    assert f"Proposal: {base_kit}" in before_prompt
-    assert f"Proposal: {alpha}" in before_prompt
+    # The full reviews and the numbered summary name each proposal by its handle.
+    assert f"Proposal: {base_kit[7:19]}" in before_prompt
+    assert f"Proposal: {alpha[7:19]}" in before_prompt
     assert f"  2. {alpha[7:19]}  by owner" in before_prompt
 
 

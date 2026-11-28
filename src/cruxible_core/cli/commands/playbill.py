@@ -5,6 +5,7 @@ from __future__ import annotations
 import getpass
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -257,6 +258,7 @@ from cruxible_core.cli.commands._common import (
     no_daemon_message,
 )
 from cruxible_core.cli.context import load_cli_context
+from cruxible_core.cli.handles import echo_human, full_ids_option
 from cruxible_core.cli.main import handle_errors
 from cruxible_core.cli.payloads import (
     PayloadFile,
@@ -1141,6 +1143,7 @@ def create_host(
     is_flag=True,
     help="Also print the public keys, settings files, workspace refs and folder identity.",
 )
+@full_ids_option
 @json_option
 @handle_errors
 def init_playbill(
@@ -1451,10 +1454,11 @@ def init_playbill(
             approver = (
                 _INIT_REVIEWER_ID if reviewer is not None else _INDEPENDENT_SIGNER_PLACEHOLDER
             )
-            click.echo(
+            echo_human(
                 f"Base kit: {kit.kit_id} {kit.version} awaits approval, proposal "
                 f"{kit.proposal_id} (cruxible proposal approve {kit.proposal_id} "
-                f"--signer-id {approver}, as a second principal)"
+                f"--signer-id {approver}, as a second principal)",
+                digests=(kit.proposal_id,),
             )
     if result.workspace_advertisement.failure_code is not None:
         click.echo(f"Workspace ref failure: {result.workspace_advertisement.failure_code}")
@@ -3122,6 +3126,7 @@ def pull_kit(reference: str, out: Path, layout: bool, output_json: bool) -> None
 @click.option(
     "--offline", is_flag=True, help="Skip looking up newer releases in the kit's registry."
 )
+@full_ids_option
 @json_option
 @handle_errors
 def kit_status(offline: bool, output_json: bool) -> None:
@@ -3149,13 +3154,14 @@ def kit_status(offline: bool, output_json: bool) -> None:
             line += f"; waiting on provider install {', '.join(resume.waiting_on)}"
         if resume.proposal_id is not None:
             line += f"; proposal {resume.proposal_id}"
-        click.echo(line)
+        echo_human(line, digests=(resume.proposal_id,))
         if resume.detail:
             click.echo(f"  {printable(resume.detail)}")
         if resume.proposal_open and resume.proposal_id is not None:
-            click.echo(
+            echo_human(
                 f"  next: cruxible proposal approve {resume.proposal_id} --signer-id "
-                f"{_SIGNER_PLACEHOLDER} (the approval that completes it activates it)"
+                f"{_SIGNER_PLACEHOLDER} (the approval that completes it activates it)",
+                digests=(resume.proposal_id,),
             )
         elif resume.proposal_awaiting_readmit:
             from cruxible_core.kits.base_kit_pin import BASE_KIT_PIN
@@ -3194,8 +3200,12 @@ def kit_status(offline: bool, output_json: bool) -> None:
                 available = "; up to date"
         elif kit.update_check != "checked":
             available = f"; update check {kit.update_check.replace('_', ' ')}"
-        # The content digest (what kit add pins), not an OCI image digest.
-        click.echo(f"{kit.kit_id} {kit.version} content {kit.content_digest}{available}")
+        # The content digest (what kit add pins), not an OCI image digest; by its
+        # handle, whole under --full-ids.
+        echo_human(
+            f"{kit.kit_id} {kit.version} content {kit.content_digest}{available}",
+            digests=(kit.content_digest, kit.latest_content_digest),
+        )
         if kit.source is not None:
             click.echo(f"  source: {kit.source}")
         if kit.provenance is not None:
@@ -3907,16 +3917,10 @@ def proposal_group() -> None:
     help="Proposals per page.",
 )
 @click.option("--cursor", default=None, help="Continue a previous page of the same listing.")
-@click.option(
-    "--full-ids",
-    is_flag=True,
-    help="Print each proposal id whole (sha256:<64 hex>), not its 12-character handle.",
-)
+@full_ids_option
 @json_option
 @handle_errors
-def list_proposals(
-    status: str | None, limit: int, cursor: str | None, full_ids: bool, output_json: bool
-) -> None:
+def list_proposals(status: str | None, limit: int, cursor: str | None, output_json: bool) -> None:
     result = _server_call(
         lambda client, instance_id: client.list_proposals(
             instance_id,
@@ -3931,34 +3935,19 @@ def list_proposals(
         return
     from cruxible_client.contracts.text_display import proposal_list_lines
 
-    shown = result
-    if not full_ids:
-        # 12-character handles, which every proposal command resolves back.
-        shown = result.model_copy(
-            update={
-                "entries": [
-                    entry.model_copy(
-                        update={
-                            "proposal_id": _short_proposal_id(entry.proposal_id),
-                            "superseded_by": (
-                                None
-                                if entry.superseded_by is None
-                                else _short_proposal_id(entry.superseded_by)
-                            ),
-                        }
-                    )
-                    for entry in result.entries
-                ]
-            }
-        )
-    for line in proposal_list_lines(shown):
-        click.echo(line)
+    # 12-character handles, which every proposal command resolves back.
+    digests = [entry.proposal_id for entry in result.entries] + [
+        entry.superseded_by for entry in result.entries
+    ]
+    for line in proposal_list_lines(result):
+        echo_human(line, digests=digests)
     _echo_list_continuation(result.next_cursor)
 
 
 @proposal_group.command("readmit")
 @click.argument("proposal_id")
 @change_control_options
+@full_ids_option
 @json_option
 @handle_errors
 def readmit_proposal(
@@ -3977,18 +3966,24 @@ def readmit_proposal(
         _emit_json(result.model_dump(mode="json"))
         return
     if result.proposal is None:
-        click.echo(_already_live_line(result.source_proposal_id))
+        echo_human(
+            _already_live_line(result.source_proposal_id), digests=(result.source_proposal_id,)
+        )
         return
     proposal = result.proposal.proposal
     evaluation = proposal.get("evaluation", {})
     admission = proposal.get("admission", {})
     if result.proposal.status != "admitted":
-        click.echo(f"{result.proposal.status}  from {result.source_proposal_id}")
+        echo_human(
+            f"{result.proposal.status}  from {result.source_proposal_id}",
+            digests=(result.source_proposal_id,),
+        )
         echo_preview_next(result.proposal.status, result.proposal.accepted_coordinate)
         return
-    click.echo(
-        f"{evaluation.get('verdict')}  {admission.get('proposal_id')}  "
-        f"from {result.source_proposal_id}"
+    admitted_id = admission.get("proposal_id")
+    echo_human(
+        f"{evaluation.get('verdict')}  {admitted_id}  from {result.source_proposal_id}",
+        digests=(result.source_proposal_id, admitted_id if isinstance(admitted_id, str) else None),
     )
 
 
@@ -4000,6 +3995,7 @@ def readmit_proposal(
     help="Why this proposal will never be settled. Recorded verbatim.",
 )
 @change_control_options
+@full_ids_option
 @json_option
 @handle_errors
 def withdraw_proposal(
@@ -4021,7 +4017,10 @@ def withdraw_proposal(
         _emit_json(result.model_dump(mode="json"))
         return
     already = " (already withdrawn)" if result.already_withdrawn else ""
-    click.echo(f"{result.status}  {result.proposal_id}  {result.withdrawn_at}{already}")
+    echo_human(
+        f"{result.status}  {result.proposal_id}  {result.withdrawn_at}{already}",
+        digests=(result.proposal_id,),
+    )
     click.echo(f"Reason: {result.reason}")
     echo_preview_next(result.status, result.coordinate)
 
@@ -4034,6 +4033,7 @@ def withdraw_proposal(
     help="Why this proposal should not be accepted. Recorded verbatim.",
 )
 @change_control_options
+@full_ids_option
 @json_option
 @handle_errors
 def reject_proposal(
@@ -4055,7 +4055,10 @@ def reject_proposal(
         _emit_json(result.model_dump(mode="json"))
         return
     already = " (already rejected)" if result.already_rejected else ""
-    click.echo(f"{result.status}  {result.proposal_id}  {result.rejected_at}{already}")
+    echo_human(
+        f"{result.status}  {result.proposal_id}  {result.rejected_at}{already}",
+        digests=(result.proposal_id,),
+    )
     click.echo(f"Reason: {result.reason}")
     echo_preview_next(result.status, result.coordinate)
 
@@ -4105,6 +4108,7 @@ def reject_proposal(
 @click.option("--rows-limit", default=5, type=click.IntRange(1, 10))
 @click.option("--groups-limit", default=5, type=click.IntRange(1, 10))
 @click.option("--findings-after", default=None, help="Next findings page cursor.")
+@full_ids_option
 @json_option
 @handle_errors
 def review_proposal(
@@ -4181,10 +4185,19 @@ def review_proposal(
     if output_json:
         _emit_json(result.model_dump(mode="json"))
     elif isinstance(result, contracts.ProposalReviewSummary):
-        click.echo(render_review_summary(result, file_paths=_display_file_paths(workspace)))
+        # The proposal by its handle; `Candidate:` stays whole, the exact pin
+        # `proposal approve --candidate-digest` compares.
+        echo_human(
+            render_review_summary(result, file_paths=_display_file_paths(workspace)),
+            digests=(result.proposal_id,),
+        )
     else:
         review = ProposalReview.model_validate(result.model_dump(mode="json"))
-        click.echo(render_playbill_proposal_review_pointer(review), nl=False)
+        echo_human(
+            render_playbill_proposal_review_pointer(review),
+            digests=(review.proposal_id,),
+            nl=False,
+        )
 
 
 @proposal_group.command("approve")
@@ -4232,6 +4245,7 @@ def review_proposal(
     is_flag=True,
     help="Render every member's artifact and semantic delta, not the change summary.",
 )
+@full_ids_option
 @json_option
 @handle_errors
 def approve_proposal(
@@ -4360,25 +4374,33 @@ def _approve_one(
     said_landed = challenge.proposal_id != resolved_id
     if said_landed:
         if not output_json:
-            click.echo(
+            echo_human(
                 f"Landed at the head as {challenge.proposal_id}: the same change set "
                 f"(proposed as {resolved_id}, before {resolved_signer} was registered); "
-                "signing it"
+                "signing it",
+                digests=(challenge.proposal_id, resolved_id),
             )
         resolved_id = challenge.proposal_id
     review = ProposalReview.model_validate(challenge.review.model_dump(mode="json"))
     if not output_json or not yes:
         # With --json, stdout carries only the receipt: a disclosure before the
         # prompt goes to stderr, as in an ordered batch.
+        # The proposal by its handle; a `Candidate:` line keeps the exact pin.
         if full:
-            click.echo(render_playbill_proposal_review(review), nl=False, err=output_json)
+            echo_human(
+                render_playbill_proposal_review(review),
+                digests=(review.proposal_id,),
+                nl=False,
+                err=output_json,
+            )
         elif yes:
             for line in _approval_counts_lines(review):
-                click.echo(line)
+                echo_human(line, digests=(review.candidate_digest, review.proposal_id))
         else:
             assert summary is not None
-            click.echo(
+            echo_human(
                 render_playbill_approval_summary(review, summary, file_paths=_display_file_paths()),
+                digests=(review.proposal_id,),
                 nl=False,
                 err=output_json,
             )
@@ -4423,9 +4445,10 @@ def _approve_one(
         # change set at the head under its author. That candidate is what
         # settles, so the approval confirmed above signs it.
         if not output_json:
-            click.echo(
+            echo_human(
                 f"Landed at the head as {landed}: the same change set "
-                f"(proposed as {resolved_id}); signing it"
+                f"(proposed as {resolved_id}); signing it",
+                digests=(landed, resolved_id),
             )
 
         def _approve_landed(
@@ -4453,13 +4476,17 @@ def _approve_one(
         _echo_activation(result)
         return result
     # Candidate, then the proposal it settles, as the Signing line names them.
-    click.echo(f"Approved {result.candidate_digest} ({result.proposal_id}) as {result.signer_id}")
+    digests = (result.candidate_digest, result.proposal_id, result.readmits)
+    echo_human(
+        f"Approved {result.candidate_digest} ({result.proposal_id}) as {result.signer_id}",
+        digests=digests,
+    )
     if result.readmits is not None and not said_landed:
         # Said above when this command landed it; here the proposal passed is
         # itself a readmission, and the receipt names what it replaced.
-        click.echo(_replaces_line(result.proposal_id, result.readmits))
+        echo_human(_replaces_line(result.proposal_id, result.readmits), digests=digests)
     for line in _approval_outcome_lines(result):
-        click.echo(line)
+        echo_human(line)
     return result
 
 
@@ -4578,9 +4605,10 @@ def _approve_in_order(
                 text = render_playbill_proposal_review(review)
             else:
                 text = render_playbill_approval_summary(review, summary, file_paths=file_paths)
-            click.echo(text, nl=False, err=output_json)
+            echo_human(text, digests=(review.proposal_id,), nl=False, err=output_json)
+        batch_digests = [review.candidate_digest for review, _ in reviews]
         for line in _batch_summary_lines([review for review, _ in reviews], signer=resolved_signer):
-            click.echo(line, err=output_json)
+            echo_human(line, digests=batch_digests, err=output_json)
         verb = "Approve" if hold else "Approve and activate"
         noun = "proposal" if count == 1 else "proposals"
         if not click.confirm(f"{verb} {count} {noun} in order?", err=True):
@@ -4715,7 +4743,7 @@ def _batch_outcome_lines(
 
 #: Hex characters of a proposal id that human CLI text shows. Every proposal
 #: command takes them back as a bare-hex selector (or refuses an ambiguous one);
-#: --json, receipts and `proposal review` keep the full ``sha256:<64 hex>``.
+#: --json and --full-ids keep the full ``sha256:<64 hex>`` (see cli/handles.py).
 _SHORT_PROPOSAL_HEX = 12
 
 
@@ -4847,11 +4875,14 @@ def _already_live_line(proposal_id: str) -> str:
 
 def _echo_recompiled_proposal(result: contracts.ProposalRecompiled) -> None:
     if result.status == "already_live" or result.proposal_id is None:
-        click.echo(_already_live_line(result.source_proposal_id))
+        echo_human(
+            _already_live_line(result.source_proposal_id), digests=(result.source_proposal_id,)
+        )
         return
-    click.echo(
+    echo_human(
         f"Recompiled as {result.proposal_id}; review this new proposal "
-        f"(members identical: {result.members_identical})"
+        f"(members identical: {result.members_identical})",
+        digests=(result.proposal_id,),
     )
     for member in result.changed_members:
         click.echo(f"  {member.change}: {member.path}")
@@ -4936,6 +4967,7 @@ _INDEPENDENT_SIGNER_PLACEHOLDER = "'<INDEPENDENT_REVIEWER>'"
 @proposal_group.command("activate")
 @click.argument("proposal_id")
 @brief_option
+@full_ids_option
 @json_option
 @handle_errors
 def activate_proposal(proposal_id: str, output_brief: bool, output_json: bool) -> None:
@@ -4983,7 +5015,10 @@ def activate_proposal(proposal_id: str, output_brief: bool, output_json: bool) -
 
 def _echo_activation(result: contracts.ActivationReceipt) -> None:
     if result.readmits is not None:
-        click.echo(_replaces_line(result.proposal_id, result.readmits))
+        echo_human(
+            _replaces_line(result.proposal_id, result.readmits),
+            digests=(result.proposal_id, result.readmits),
+        )
     if result.status == "accepted" and result.accepted_coordinate is not None:
         click.echo(f"accepted ({result.accepted_coordinate.git_oid[:12]}) by {result.activated_by}")
         click.echo("next: cruxible next")
@@ -6351,7 +6386,9 @@ def list_predictions(claim: str, output_json: bool) -> None:
     settlement are read with `cruxible get ResolutionContract:NAME` and `cruxible next`.
     """
 
-    request = contracts.ResolutionContractsRequest(hypothesis=claim)
+    request = contracts.ResolutionContractsRequest(
+        hypothesis=_full_claim_id(claim, command_name="cruxible prediction list")
+    )
     result = _server_call(
         lambda client, instance_id: client.list_predictions(instance_id, request=request),
         command_name="cruxible prediction list",
@@ -6438,7 +6475,11 @@ def settle_prediction(
         request = (
             contracts.SettleRequest.model_validate(_read_mapping(request_file))
             if request_file is not None
-            else contracts.SettleRequest(observation=observation)
+            else contracts.SettleRequest(
+                observation=_full_claim_id(
+                    str(observation), command_name="cruxible prediction settle"
+                )
+            )
         )
     except ValidationError as exc:
         raise click.ClickException(
@@ -6639,7 +6680,7 @@ def attest_claim(
     except (ValidationError, ValueError) as exc:
         raise click.UsageError(str(exc)) from None
     stance = selected[0]
-    claim = claim_id.removeprefix("Claim:")
+    claim = _full_claim_id(claim_id, command_name="cruxible claim attest").removeprefix("Claim:")
     attested_at = datetime.now(UTC)
 
     def call(client: CruxibleClient, instance_id: str):  # type: ignore[no-untyped-def]
@@ -6997,6 +7038,7 @@ def preflight_authoring_intent(intent_id: str, output_brief: bool) -> None:
 )
 @click.option("--no-accept", is_flag=True, help="Submit a proposal without activating it.")
 @brief_option
+@full_ids_option
 @json_option
 @handle_errors
 def submit_authoring_intent(
@@ -7235,6 +7277,7 @@ def _write_options(function: Callable[..., Any]) -> Callable[..., Any]:
                 default=None,
                 help="The git oid (or 12+ hex prefix) you read at; refuse if the slot moved.",
             ),
+            full_ids_option,
             json_option,
         )
     ):
@@ -7243,8 +7286,10 @@ def _write_options(function: Callable[..., Any]) -> Callable[..., Any]:
 
 
 def _write_text(outcome: WriteOutcome) -> None:
+    # Claims, generations and the proposal by their handles; --full-ids keeps them whole.
+    proposal_id = None if outcome.proposal is None else outcome.proposal.proposal_id
     for text, err in write_outcome_lines(outcome):
-        click.echo(text, err=err)
+        echo_human(text, digests=(proposal_id,), err=err)
 
 
 _awaiting_text = awaiting_text
@@ -7269,6 +7314,32 @@ def _write_request(model: type[ResultT], fields: Mapping[str, Any], *, example: 
         ) from None
 
 
+#: A Claim handle as human CLI text prints it: CLM- and fewer than its 32 hex.
+_CLAIM_HANDLE = re.compile(r"^(?:Claim:)?CLM-[0-9a-f]{4,31}$")
+
+
+def _full_claim_id(value: str, *, command_name: str) -> str:
+    """A Claim handle (CLM- plus a unique hex prefix) as the whole id it names.
+
+    Human output prints Claims by their 12-hex handle; a command that sends a
+    Claim id takes the handle back with one ``get`` read, which refuses an
+    unknown or ambiguous prefix. Anything else is returned as given.
+    """
+
+    if not _CLAIM_HANDLE.match(value):
+        return value
+    from cruxible_client.contracts.get_reads import GetClaimCard, GetRequest
+
+    request = GetRequest(ref=value.removeprefix("Claim:"), detail="summary", surface="cli")
+    result = _server_call(
+        lambda client, instance_id: client.get(instance_id, request=request),
+        command_name=command_name,
+    )
+    if not isinstance(result.card, GetClaimCard):
+        raise click.UsageError(f"{value} names no Claim; pass CLM- and its 32 hex")
+    return result.card.claim
+
+
 _BASED_ON_HELP = (
     "A Claim (CLM-..., or SUBJECT#FIELD for that field's one live Claim) this value was "
     "judged from, pinned at its current version; repeatable. A later revision or "
@@ -7283,7 +7354,9 @@ def _based_on_option_value(based_on: tuple[str, ...], clear: bool) -> list[str] 
         raise click.UsageError("pass --based-on or --clear-based-on, not both")
     if clear:
         return []
-    return list(based_on) if based_on else None
+    if not based_on:
+        return None
+    return [_full_claim_id(item, command_name="cruxible --based-on") for item in based_on]
 
 
 def _expect_option_value(values: tuple[str, ...]) -> str | tuple[str, ...] | None:
@@ -7757,6 +7830,8 @@ def retire(
         slot = {"subject": target, "field": field}
         if value is not None:
             slot["value"] = value
+    if slot is None:
+        target = _full_claim_id(target, command_name="cruxible retire")
     request = _write_request(
         RetireRequest,
         {
@@ -7869,7 +7944,8 @@ def rebind(
     if from_capture is not None:
         change["from_capture"] = from_capture
     else:
-        change["target"] = claim
+        assert claim is not None
+        change["target"] = _full_claim_id(claim, command_name="cruxible rebind")
     if citation is not None:
         change["citation"] = citation
     request = _write_request(
@@ -8514,6 +8590,7 @@ def section_read(locator: str, workspace_root: str, output_json: bool) -> None:
     default=None,
     help="With --detail body: write the body's exact bytes to this new file (read in ranges).",
 )
+@full_ids_option
 @json_option
 @handle_errors
 def get_by_ref(
@@ -8592,9 +8669,9 @@ def get_by_ref(
         _emit_json(result.model_dump(mode="json"))
         return
     if claim_summary and proof is not None:
-        click.echo(f"{result.ref}  ({result.coordinate.git_oid})")
+        echo_human(f"{result.ref}  ({result.coordinate.git_oid})")
         for line in claim_proof_summary_lines(proof, based_on_context=context):
-            click.echo(line)
+            echo_human(line)
         return
     _emit_get_text(result, evidence_erased=_stale_claim_evidence_erased(request, result))
     if result.next_cursor is not None:
@@ -8731,7 +8808,10 @@ def _emit_get_text(result: Any, *, evidence_erased: bool = False) -> None:
         return
     body = getattr(result, "body", None)
     if body is None:
-        click.echo(text)
+        # Claims, runs, generations and a proposal card's id by their handles
+        # (--full-ids keeps them whole); a Document body prints as stored.
+        proposal = getattr(result.card, "proposal", None) if result.kind == "proposal" else None
+        echo_human(text, digests=(proposal,))
         return
     click.echo(text, nl=False)
     if body.range is not None and body.range.end < body.size:
@@ -11208,8 +11288,10 @@ def runbook_group() -> None:
 def _echo_runbook_run(result: Any) -> None:
     from cruxible_client.contracts.text_display import runbook_run_lines
 
+    # Runs, the Runbook run and its proposals by their handles; --full-ids keeps them whole.
+    proposals = [item for step in result.steps for item in step.proposal_ids]
     for line in runbook_run_lines(result):
-        click.echo(line)
+        echo_human(line, digests=proposals)
 
 
 def _echo_runbook_preview(preview: Any) -> None:
@@ -11226,6 +11308,7 @@ def _echo_runbook_preview(preview: Any) -> None:
     is_flag=True,
     help="Show the static preview instead of running: definitions only, nothing executes.",
 )
+@full_ids_option
 @json_option
 @handle_errors
 def run_runbook(runbook: str, dry_run: bool, output_json: bool) -> None:
@@ -11321,6 +11404,7 @@ def preview_runbook(runbook: str, output_json: bool) -> None:
 )
 @click.option("--cursor", default=None, help="Continue a previous page of the same queue.")
 @brief_option
+@full_ids_option
 @json_option
 @handle_errors
 def next_work(
@@ -11391,8 +11475,9 @@ def next_work(
         )
     )
     # A proposal row names its proposal, and its repair command, by the 12-character
-    # handle; --json keeps the full ids.
-    click.echo(_shorten_proposal_ids(rendered, _next_proposal_ids(result.items)))
+    # handle, as it does Claims, runs and generations; --full-ids and --json keep
+    # the full ids.
+    echo_human(rendered, digests=_next_proposal_ids(result.items))
 
 
 def _next_proposal_ids(items: Sequence[contracts.NextItem]) -> set[str]:

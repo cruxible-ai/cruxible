@@ -271,7 +271,9 @@ def test_retire_takes_a_claim_id_or_a_subject_and_field(served: _ServiceClient) 
     assert by_slot.exit_code == 0, by_slot.output
     request = served.requests[-1]
     assert isinstance(request, RetireRequest) and request.reason == "was-wrong"
-    assert title["changes"][0]["claim"] in by_slot.output
+    # Text names the Claim by its handle; --full-ids prints it whole.
+    assert title["changes"][0]["claim"][:16] in by_slot.output
+    assert title["changes"][0]["claim"] not in by_slot.output
 
 
 def test_retire_names_one_value_of_a_many_valued_field(served: _ServiceClient) -> None:
