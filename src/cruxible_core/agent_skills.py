@@ -127,19 +127,29 @@ def read_skill_directory(directory: Path, *, expected_name: str | None = None) -
         if not path.is_file() or path.name.startswith(".") or "__pycache__" in path.parts:
             continue
         files.append(SkillFile(path.relative_to(directory).as_posix(), path.read_bytes()))
+    return skill_from_files(files, where=str(directory), expected_name=expected_name)
+
+
+def skill_from_files(
+    files: Sequence[SkillFile], *, where: str, expected_name: str | None = None
+) -> AgentSkill:
+    """One skill from its files (paths relative to the skill folder)."""
+
     skill_md = next((item for item in files if item.path == SKILL_FILE), None)
     if skill_md is None:
-        raise SkillBundleError(f"{directory} has no {SKILL_FILE}")
-    frontmatter = parse_frontmatter(
-        skill_md.content.decode("utf-8"), where=str(directory / SKILL_FILE)
-    )
+        raise SkillBundleError(f"{where} has no {SKILL_FILE}")
+    try:
+        text = skill_md.content.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise SkillBundleError(f"{where}/{SKILL_FILE} is not UTF-8") from exc
+    frontmatter = parse_frontmatter(text, where=f"{where}/{SKILL_FILE}")
     name = str(frontmatter["name"])
     if expected_name is not None and name != expected_name:
         raise SkillBundleError(
-            f"{directory / SKILL_FILE} names {name!r}, not its folder {expected_name!r}"
+            f"{where}/{SKILL_FILE} names {name!r}, not its folder {expected_name!r}"
         )
-    ordered = (skill_md, *(item for item in files if item is not skill_md))
-    return AgentSkill(name=name, frontmatter=frontmatter, files=ordered)
+    rest = sorted((item for item in files if item is not skill_md), key=lambda item: item.path)
+    return AgentSkill(name=name, frontmatter=frontmatter, files=(skill_md, *rest))
 
 
 def bundled_skills_root() -> Path:
@@ -266,5 +276,6 @@ __all__ = [
     "install_skills",
     "parse_frontmatter",
     "read_skill_directory",
+    "skill_from_files",
     "skill_target_directory",
 ]

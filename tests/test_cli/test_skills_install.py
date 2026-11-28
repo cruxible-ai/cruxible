@@ -35,7 +35,7 @@ def test_bundled_skills_are_the_five_source_folders_byte_for_byte() -> None:
         on_disk = {
             path.relative_to(folder).as_posix(): path.read_bytes()
             for path in folder.rglob("*")
-            if path.is_file()
+            if path.is_file() and not path.name.startswith(".")
         }
         assert {item.path: item.content for item in skill.files} == on_disk
         assert skill.files[0].path == "SKILL.md"

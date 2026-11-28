@@ -253,6 +253,38 @@ and readmit).
 Only the public attestation leaves the process; key bytes never appear in a
 result or a log line.
 
+## Skills
+
+The server also serves agent skills through the MCP Skills extension
+([SEP-2640](https://github.com/modelcontextprotocol/ext-skills),
+`io.modelcontextprotocol/skills`), for hosts that implement it. `initialize`
+declares the extension under `capabilities.extensions` beside `resources`, as
+an empty object (`resources/directory/read` is not implemented, so
+`directoryRead` is not declared). Two methods answer:
+
+- `skills/list` returns one entry per skill: the URI of its `SKILL.md`, its
+  frontmatter verbatim, and a complete manifest of its files, each with its
+  URI, `sha256:` digest and byte size. There is no paging (`nextCursor` is
+  never set); `ttlMs` is 60000 and `cacheScope` is `public` for the core
+  skills alone, `private` once a kit skill is listed.
+- `skills/get` with `params.uri` (a `SKILL.md` URI) returns that one entry; a
+  URI that is no served skill refuses with `-32602`.
+
+Every file is a resource read with the standard `resources/read` (and listed
+by `resources/list`; a `SKILL.md` carries the skill's name and description):
+
+| Skills | URI | Source |
+|---|---|---|
+| The five core skills (`survey`, `create-state`, `automate-state`, `adopt-kit`, `review-state`) | `skill://<name>/<file>` | The installed `cruxible` package, the same files `cruxible skills install` copies |
+| Each installed kit's agent skills | `skill://kits/<kit>/<name>/<file>` | The client's verified kit cache (`kit add --commit`, `kit pull`) |
+
+Kit skills are listed only when a daemon already answers (configured, or the
+default socket) and an instance is configured: listing never starts a daemon.
+A kit whose cached copy is missing or damaged, or a kit skill whose `SKILL.md`
+has no valid frontmatter, is left out alone; the core skills always serve.
+Reading a skill grants nothing: the skills are instructions for the agent,
+and every operation they name still runs through the tools and tiers below.
+
 ## Which daemon operations each tool publishes
 
 The served-surface snapshot under `tests/goldens/playbill/` is the

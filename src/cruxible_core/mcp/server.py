@@ -36,6 +36,7 @@ from cruxible_core.mcp.permissions import (
     init_permissions,
     validate_tool_permissions,
 )
+from cruxible_core.mcp.skills import install_skills_extension
 from cruxible_core.mcp.target import configured_instance_id
 from cruxible_core.mcp.tools import register_tools
 from cruxible_core.mcp.wire_tags import (
@@ -323,6 +324,7 @@ def create_server() -> FastMCP:
         transport_error=transport_error,
     )
     _install_tool_curation(server, advertised, mode=mode, curation=curation)
+    install_skills_extension(server)
     return server
 
 

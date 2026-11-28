@@ -150,7 +150,9 @@ cruxible skills install --dir DIR survey review-state
 
 A folder that already holds the same files is left unchanged; one with other
 content (an older release, a local edit) is skipped unless `--force` replaces
-it whole.
+it whole. The MCP server also serves these skills, and any installed kit's
+skills, to hosts that implement the MCP Skills extension (see
+[MCP tools](mcp-tools.md#skills)).
 
 `survey` assesses a project with no instance or kit yet, `adopt-kit` starts
 from a kit, and `create-state`, `automate-state` and `review-state` cover the
