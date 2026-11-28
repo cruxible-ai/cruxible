@@ -81,22 +81,49 @@ while narrowing one means re-authoring its Claims. Each field's description
 says what its value means; a later session reads it with `cruxible get
 ClaimType:NAME`, so a meaning left out of the description is lost.
 
-Then seed the graph with a first 5-10 real, linked starter Subjects from the
-project (for example, existing architecture decisions, key invariants, and
-active tasks or components), citing the real Markdown sections
-(`SectionEvidence`) or code lines (`FileEvidence`) they rest on and pinning
-`based_on` (or Subject-valued links) where a normative belief depends on an
-upstream Claim. Prefer `cruxible python` with the typed `World` SDK
-(`w = cx.world()`, checked against `.cruxible/world.pyi` via
-`cruxible python --check` and `dry_run=True`), or `cruxible write FILE` when
-working shell-only. Read the seeded state back with `cruxible get` and
-`cruxible orient` to confirm it landed cleanly. `create-state` covers writes,
-evidence, and vocabulary changes from there;
-[governance](references/governance-flow.md) covers proposals that wait for
-review. Report the assessment as agreed, the accepted references and
-coordinate, any proposal still awaiting approval, and invite the user to open
-`cruxible console` (State graph) to inspect their live repo graph and test
-editing one cited section or line followed by `cruxible next`.
+Then offer one opt-in seed pass, run only if the user says yes: 5-10 real,
+linked starter Subjects from the project (existing architecture decisions, key
+invariants, active tasks or components), each value citing the Markdown section
+(`SectionEvidence`, by heading path) or code line (`FileEvidence`,
+`PATH#TEXT` where the text occurs once in the file) it rests on, and each
+belief that depends on another pinned with `based_on`. Use the kinds and fields
+the vocabulary just created, through `cruxible python` and the typed `World`:
+
+~~~python
+from typing import TYPE_CHECKING, cast
+
+from cruxible_client import Cruxible, FileEvidence, SectionEvidence
+
+if TYPE_CHECKING:
+    from world import World  # .cruxible/world.pyi, as `cruxible python --check` provides it
+
+with Cruxible.connect() as cx:
+    w = cast("World", cx.world())
+    db = w.app.decision.define(slug="primary-database").set(
+        ruling="PostgreSQL 16 for concurrent writers",
+        evidence=SectionEvidence(file="docs/ARCHITECTURE.md", section=("Architecture", "Database")),
+    )
+    pool = w.app.invariant.define(slug="pool-ceiling").set(
+        statement="At most 20 pooled connections per worker",
+        evidence=FileEvidence(file="src/db/pool.py#MAX_POOL = 20"),
+        based_on=[db.pin("ruling")],
+    )
+    print(w.write(db, pool, because="Seed: first cited decisions", dry_run=True))
+~~~
+
+Check it first with `cruxible python --check seed.py` (the cast is what lets it
+catch a kind, field or enum value the vocabulary does not have), run it with
+`dry_run=True`, then again without, or use
+`cruxible write FILE` when working shell-only. Read the result back with
+`cruxible get` and `cruxible orient`. `create-state` covers writes, evidence,
+and vocabulary changes from there; [governance](references/governance-flow.md)
+covers proposals that wait for review. Report the assessment as agreed, the
+accepted references and coordinate, and any proposal still awaiting approval.
+Then point the user to `cruxible console` (State graph) to see their repo as
+live state, and suggest editing one cited section or line and running
+`cruxible next`: the citation shows as `citation_drifted`, and once the belief
+it backs is revised, everything pinned `based_on` that belief wakes as
+`claim_dependency_stale`.
 
 Once the initial vocabulary is accepted, hand the reality-alignment candidates
 to `automate-state` (or an automated kit via `adopt-kit`) to wire Procedures,
