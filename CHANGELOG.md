@@ -7,6 +7,66 @@ that lands it; entries move under a version heading when the release is
 tagged. Work items for these changes live on the active release line in
 the project's own state instance.
 
+## [0.6.2] - 2026-11-28
+
+### Added
+
+- **Wheel-bundled core skills and offline install:** the five core agent skills
+  (`survey`, `create-state`, `automate-state`, `adopt-kit`, `review-state`) now
+  ship inside the `cruxible` wheel (`cruxible_core/bundled_skills/`).
+  `cruxible skills list` inspects bundled and installed kit skills, and
+  `cruxible skills install` copies them into `.claude/skills/`,
+  `.agents/skills/`, or a custom target directory without network access.
+- **MCP Skills extension (SEP-2640):** `cruxible mcp` now advertises
+  `io.modelcontextprotocol/skills` and serves core and installed kit skills via
+  `skills/list`, `skills/get`, and `skill://` resources over `resources/read`
+  with SHA-256 digests.
+- **Agent SessionStart hook:** `cruxible hook session-start` emits compact
+  state context when an instance has pending work or findings and stays silent
+  when clean. `cruxible hook install` installs it into `.claude/settings.json`
+  or a custom settings file.
+- **Opt-in Survey instant seed graph:** the `survey` skill now includes an
+  opt-in typed seed pass that bootstraps a live cited starter graph using the
+  0.6 SDK.
+- **Multi-line and line-range `FileEvidence`:** cite a single line or line
+  range without quoting it via `--evidence-file PATH:LINE` or `PATH:START-END`
+  on the CLI, `FileEvidence(file=PATH, lines=N)` or `lines=(START, END)` in the
+  SDK, and `{"kind": "file", "file": PATH, "lines": [START, END]}` in MCP or
+  YAML writes. The client resolves the lines on disk, checks uniqueness in the
+  file, caps ranges at 200 lines / 16 KiB, and anchors the Claim to the exact
+  bytes so line shifts above the passage never cause false drift.
+- **24h cached PyPI update notice:** interactive CLI invocations check PyPI at
+  most once every 24 hours in a detached background refresh and print a single
+  stderr notice when a newer release is available. Non-TTY runs and `--json`
+  stay silent (`CRUXIBLE_NO_UPDATE_CHECK=1` disables it).
+
+### Changed
+
+- **12-character short handles across human CLI output:** Claim, Capture,
+  Note, Proposal, Run, and commit handles render as 12-hex short ids across
+  human CLI output while preserving Claim values, commit ranges, and cited
+  headings verbatim; `--full-ids` restores full handles and `--json` is
+  unchanged.
+- **Prose surface polish:** Subject `get` cards now list up to 5 cited
+  sections (`cited FILE#Heading`) with a `+N more` summary; `cx.section` and
+  `cx.note` default `under=` to a file's single top-level H1 heading when
+  omitted; `replace_section` preserves trailing blank-line separation while
+  leaving hand-written preceding sections untouched so unrelated appends never
+  drift citations.
+- **SDK and CLI ergonomics:** `cx.section(under="Heading")` accepts a bare
+  string alongside a tuple path; `KindNamespace.list()` raises a clear
+  `AttributeError` pointing to `cx.query(...)`; `cx.get(at=...)` pins
+  historical reads; empty `detail="notes"` no longer raises `StopIteration`;
+  non-TTY change-control refusals print the exact `--commit` repair command.
+- **Official MCP Registry publishing:** refreshed `server.json` and wired a
+  pinned `mcp-publisher` GitHub OIDC publish job into `publish.yml`.
+
+### Fixed
+
+- **Concurrent-safe `.cruxible/files.yaml` auto-cataloguing:** batched
+  idempotent `ensure_catalog_entries()` updates under a file lock prevent lost
+  entries and YAML corruption under parallel writers.
+
 ## [0.6.1] - 2026-11-25
 
 ### Changed
