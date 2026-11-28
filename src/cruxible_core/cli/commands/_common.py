@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import json
 import os
+import shlex
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
@@ -219,6 +220,7 @@ def change_control_options(fn: Callable[..., Any]) -> Callable[..., Any]:
             return result
         if not yes and not click.confirm("Commit this change?", default=False):
             click.echo(f"Not committed. Commit it later: rerun with --commit --at {pin}")
+            _echo_commit_command(pin)
             return result
         return fn(*args, **{**kwargs, "dry_run": False, "at": pin})
 
@@ -277,6 +279,66 @@ def echo_preview_next(status: str, coordinate: Any) -> None:
         ctx.meta[_COMMIT_PIN_KEY] = pin
         return
     click.echo(f"Commit it: rerun the same command with --commit --at {pin}")
+    _echo_commit_command(pin)
+
+
+#: Change-control parameters the follow-up command spells itself.
+_CHANGE_CONTROL_PARAMS = frozenset({"dry_run", "at", "yes", "output_json"})
+
+
+def commit_command(pin: str) -> str | None:
+    """This invocation as the exact command that commits its preview at ``pin``.
+
+    The root selectors it was given (instance, daemon, principal), the command
+    path, and every argument and option given on the command line, then
+    ``--commit --at PIN``. Hidden-input and secret-named options are left out.
+    None outside a click command.
+    """
+
+    ctx = click.get_current_context(silent=True)
+    if ctx is None:
+        return None
+    from cruxible_core.cli.commands.playbill import _rerun_selectors
+
+    chain: list[click.Context] = []
+    node: click.Context | None = ctx
+    while node is not None:
+        chain.append(node)
+        node = node.parent
+    path = [item.info_name or "" for item in reversed(chain)][1:]
+    argv = ["cruxible", *_rerun_selectors(), *path]
+    for param in ctx.command.params:
+        name = param.name or ""
+        if name in _CHANGE_CONTROL_PARAMS or ctx.get_parameter_source(name) != (
+            click.core.ParameterSource.COMMANDLINE
+        ):
+            continue
+        value = ctx.params.get(name)
+        values: tuple[Any, ...] = (
+            tuple(value or ()) if param.multiple or param.nargs != 1 else (value,)
+        )
+        if isinstance(param, click.Argument):
+            argv.extend(str(item) for item in values)
+            continue
+        if not isinstance(param, click.Option) or param.hide_input:
+            continue
+        if any(word in name for word in ("secret", "token", "password")):
+            continue
+        if param.is_flag:
+            if value:
+                argv.append(param.opts[0])
+            elif param.secondary_opts:
+                argv.append(param.secondary_opts[0])
+            continue
+        for item in values:
+            argv.extend([param.opts[0], str(item)])
+    return shlex.join([*argv, "--commit", "--at", pin])
+
+
+def _echo_commit_command(pin: str) -> None:
+    command = commit_command(pin)
+    if command is not None:
+        click.echo(f"  {command}")
 
 
 brief_option = click.option(

@@ -205,6 +205,7 @@ from cruxible_client.contracts.get_reads import (
     GET_BATCH_MAX_REFS,
     ByteRange,
     GetBatchRequest,
+    GetCoordinate,
     GetDetail,
     GetProcedureCard,
     GetProcedureTrackRecord,
@@ -1850,6 +1851,14 @@ _UNSET = _Unset.TOKEN
 WriteAt = AcceptedCoordinate | api.AcceptedCoordinate | str | None
 
 
+def _under(under: str | Sequence[str]) -> tuple[str, ...]:
+    """A parent heading path: a bare heading (``"Notes"``) or a path (``("Notes",)``)."""
+
+    if isinstance(under, str):
+        return (under,) if under else ()
+    return tuple(under)
+
+
 def _write_subject(subject: str | SubjectRef) -> str:
     return subject.address if isinstance(subject, SubjectRef) else subject
 
@@ -2119,7 +2128,7 @@ class WriteBatch:
         text: str = "",
         *,
         heading: str | None = None,
-        under: tuple[str, ...] = (),
+        under: str | tuple[str, ...] = (),
         name: str | None = None,
         id: str | None = None,
     ) -> WriteBatch:
@@ -2129,7 +2138,9 @@ class WriteBatch:
         without it ``text`` starts with the heading line.
         """
         self.docs.append(
-            AppendSection(id=id, file=file, under=under, text=text, heading=heading, name=name)
+            AppendSection(
+                id=id, file=file, under=_under(under), text=text, heading=heading, name=name
+            )
         )
         return self
 
@@ -3897,14 +3908,15 @@ class Cruxible:
         text: str | None = None,
         heading: str | None = None,
         body: str = "",
-        under: tuple[str, ...] = (),
+        under: str | tuple[str, ...] = (),
         replace: bool = False,
         expect: str | None = None,
     ) -> AuthoredSection:
         """Carry a new section's text as evidence for one typed write.
 
-        ``cx.section(file, heading="slug", body="...", under=("Notes",))`` names
-        the heading once: the heading line is written at the depth its place
+        ``cx.section(file, heading="slug", body="...", under="Notes")`` names
+        the heading once (``under`` is a heading, or a path such as
+        ``("Notes", "2026")``): the heading line is written at the depth its place
         needs, and the cited path is ``(*under, heading)``. With
         ``replace=True`` it replaces that section's body. The longer form
         gives the cited ``heading_path`` and ``text`` starting with the heading
@@ -3916,6 +3928,7 @@ class Cruxible:
         """
         if expect is not None and not replace:
             raise ValueError("expect is only available for a replacement")
+        under = _under(under)
         operation: DocOp
         if heading is not None:
             if heading_path is not None or text is not None:
@@ -3953,7 +3966,7 @@ class Cruxible:
         text: str,
         about: Sequence[str | SubjectRef],
         because: str,
-        under: tuple[str, ...] = (),
+        under: str | tuple[str, ...] = (),
         heading: str | None = None,
         dry_run: bool = False,
         accept: WriteAccept = "if_allowed",
@@ -3974,7 +3987,9 @@ class Cruxible:
             WriteRequest(
                 because=because,
                 docs=(
-                    AppendSection(id="note", file=file, under=under, text=text, heading=heading),
+                    AppendSection(
+                        id="note", file=file, under=_under(under), text=text, heading=heading
+                    ),
                 ),
                 changes=(AboutChange(ref="note", subjects=subjects),),
                 dry_run=dry_run,
@@ -4920,7 +4935,7 @@ class Cruxible:
         spec: QueryDefinitionSpec | None = None,
         name: str | QueryRef | None = None,
         params: Mapping[str, object] | None = None,
-        at: AcceptedCoordinate | str | None = None,
+        at: AcceptedCoordinate | GetCoordinate | str | None = None,
         evaluation_time: datetime | str | None = None,
         status: Sequence[QueryClaimStatus] = ("live",),
         claims: bool = False,
@@ -4982,7 +4997,11 @@ class Cruxible:
                 "receipt": receipt,
             }
         )
-        return self._run_query_request(request, at=at, evaluation_time=evaluation_time)
+        return self._run_query_request(
+            request,
+            at=at.git_oid if isinstance(at, GetCoordinate) else at,
+            evaluation_time=evaluation_time,
+        )
 
     def _run_query_request(
         self,
@@ -5145,6 +5164,7 @@ class Cruxible:
         detail: GetDetail = "summary",
         range: tuple[int, int] | str | None = None,
         field: str | ClaimTypeRef | None = None,
+        at: AcceptedCoordinate | GetCoordinate | str | None = None,
     ) -> KnowledgeCard:
         """Read one thing by reference, resolved directly by the daemon.
 
@@ -5185,6 +5205,11 @@ class Cruxible:
         (``cruxible section FILE#Heading/Path``); a Subject card lists the
         first few.
 
+        ``at=`` reads at an accepted coordinate, as ``cx.query(..., at=...)``
+        does: ``outcome.accepted_coordinate`` (or ``outcome.coordinate``) of a
+        write reads back what it accepted; a git oid or a unique 12+ hex prefix
+        works too. Omitted, a typed ref's own coordinate (else the head) answers.
+
         Next: ``detail="evidence"`` for what backs a Claim, ``detail="history"`` for its
         revisions, ``detail="proof"`` for the full envelope; ``card.ref`` passes the thing
         on as a typed ref.
@@ -5193,6 +5218,11 @@ class Cruxible:
         if isinstance(ref, SourceRef):
             return self._source_card(ref)
         coordinate: AcceptedCoordinate | None = None
+        at_text: str | None = None
+        if isinstance(at, GetCoordinate):
+            at_text = at.git_oid
+        elif isinstance(at, str):
+            at_text = at
         if isinstance(ref, str):
             text = ref
         else:
@@ -5207,6 +5237,8 @@ class Cruxible:
             if ref.kind not in prefixes:
                 raise ReferenceKindError(f"get does not read {ref.kind.value} references")
             text = prefixes[ref.kind] + ref.address
+        if isinstance(at, AcceptedCoordinate):
+            coordinate = at
         window: ByteRange | None = None
         if isinstance(range, str):
             window = ByteRange.parse(range)
@@ -5218,7 +5250,12 @@ class Cruxible:
         )
         named = field.address if isinstance(field, ClaimTypeRef) else field
         result = self._get(
-            text, "proof" if claim_summary else detail, window, coordinate, field=named
+            text,
+            "proof" if claim_summary else detail,
+            window,
+            coordinate,
+            field=named,
+            at_text=at_text,
         )
         if detail == "summary" and result.kind == "claim" and not claim_summary:
             # The reference resolved to a Claim only on the daemon; read its
@@ -5239,22 +5276,30 @@ class Cruxible:
         elif result.card is not None:
             value = result.card
         else:
+            # The one payload this detail carries; an empty one (a Subject with no
+            # notes) is still that payload, never a missing value.
             value = next(
-                item
-                for item in (
-                    result.evidence,
-                    result.history,
-                    result.incoming,
-                    result.pairs,
-                    result.runs,
-                    result.backlinks,
-                    result.body,
-                    result.why,
-                    result.proof,
-                )
-                if item is not None
+                (
+                    item
+                    for item in (
+                        result.evidence,
+                        result.history,
+                        result.incoming,
+                        result.pairs,
+                        result.runs,
+                        result.backlinks,
+                        result.notes,
+                        result.body,
+                        result.why,
+                        result.proof,
+                    )
+                    if item is not None
+                ),
+                None,
             )
-        names_files = result.evidence is not None or result.backlinks is not None
+        names_files = (
+            result.evidence is not None or result.backlinks is not None or result.notes is not None
+        )
         return KnowledgeCard(
             kind,
             identity,
@@ -5414,14 +5459,17 @@ class Cruxible:
         coordinate: AcceptedCoordinate | None,
         *,
         field: str | None = None,
+        at_text: str | None = None,
     ) -> GetResult:
-        requested = self._read_at(coordinate)
+        # A git oid (or its prefix) is resolved by the daemon, as a query's is;
+        # an accepted coordinate is checked against the answer.
+        requested = None if at_text is not None else self._read_at(coordinate)
         request = GetRequest(
             ref=ref,
             detail=detail,
             range=window,
             field=field,
-            at=requested,
+            at=at_text if at_text is not None else requested,
             evaluation_time=datetime.fromisoformat(self._evaluation_time()),
             surface="sdk",
             # The SDK pins every read, so it asks for the full coordinate

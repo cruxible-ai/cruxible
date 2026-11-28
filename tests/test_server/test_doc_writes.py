@@ -528,3 +528,61 @@ def test_http_file_history_refuses_a_historical_coordinate(playbill_http, tmp_pa
     )
     assert result.status_code == 400, result.text
     assert result.json()["error_code"] == "cruxible.get.historical_read_unsupported"
+
+
+def test_sdk_cli_ergonomics_062(playbill_http, tmp_path):
+    """under= takes a bare heading; get takes at= as query does; no notes is no error."""
+
+    from cruxible_client.contracts.get_reads import GetNotes
+
+    cx, _instance, workspace = _context(playbill_http, tmp_path)
+    w = cx.world()
+    top = cx.section("notes.md", heading="Notes", body="Why items moved.")
+    assert w.project.work_item["wi-1"].set(title="One", evidence=top, because="Titled").docs
+    bare = cx.section("notes.md", heading="wi-1", under="Notes", body="The checks passed.")
+    assert bare.citation.section == ("Notes", "wi-1")
+    assert bare.operation.under == ("Notes",)
+    assert w.section("notes.md", heading="x", under="Notes").operation.under == ("Notes",)
+    ready = w.project.work_item["wi-1"].set(status="ready", evidence=bare, because="Ready")
+    assert ready.status == "accepted" and ready.docs[0].written, ready
+    assert "## wi-1\n" in (workspace / "notes.md").read_text()
+
+    # get(at=) reads back at the write's coordinate, in every form query takes.
+    cx.refresh()
+    later = cx.set(f"{KIND}/wi-1", "status", "blocked", because="Blocked")
+    assert later.status == "accepted"
+    for at in (ready.accepted_coordinate, ready.coordinate, ready.coordinate.git_oid):
+        card = cx.get(f"{KIND}/wi-1", at=at)
+        assert card.coordinate == ready.accepted_coordinate, at
+        assert "ready" in str(card) and "blocked" not in str(card)
+        page = cx.query(KIND, at=at)
+        assert page.receipt.coordinate.git_oid == ready.accepted_coordinate.git_oid
+    assert "blocked" in str(cx.get(f"{KIND}/wi-1"))
+
+    # detail="notes" on a Subject with no notes answers an empty page.
+    empty = cx.get(f"{KIND}/wi-2", detail="notes")
+    assert isinstance(empty.value, GetNotes) and empty.value.notes == ()
+    noted = cx.note(
+        "notes.md",
+        heading="Aside",
+        under="Notes",
+        text="An aside.",
+        about=[f"{KIND}/wi-2"],
+        because="Noted",
+    )
+    assert noted.status == "accepted" and noted.docs[0].written, noted
+    page = cx.get(f"{KIND}/wi-2", detail="notes").value
+    assert isinstance(page, GetNotes)
+    assert [note.section for note in page.notes] == [("Notes", "Aside")]
+
+
+def test_a_kind_refuses_collection_methods_with_how_to_list(playbill_http, tmp_path):
+    cx, _instance, _workspace = _context(playbill_http, tmp_path)
+    kind = cx.world().project.work_item
+    with pytest.raises(AttributeError) as refused:
+        kind.list()
+    assert 'cx.query("project.work_item"' in str(refused.value)
+    assert "no method list()" in str(refused.value)
+    assert not hasattr(kind, "items")
+    # Subject IDs still read by index.
+    assert kind["wi-1"].address == f"{KIND}/wi-1"

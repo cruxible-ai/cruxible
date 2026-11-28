@@ -1058,6 +1058,27 @@ class WorldSubjectEdit(WorldWritable):
         return f"<WorldSubjectEdit {self.address} changes={len(self._changes)}>"
 
 
+#: Collection-method names an agent reaches for on a kind (``w.<kind>.list()``).
+#: As attributes they name no structure; unless a Subject holds the ID they
+#: refuse with how to list instead of reading as an absent Subject.
+_COLLECTION_METHODS = frozenset(
+    {
+        "all",
+        "count",
+        "filter",
+        "find",
+        "first",
+        "get",
+        "items",
+        "keys",
+        "list",
+        "query",
+        "search",
+        "values",
+    }
+)
+
+
 class KindNamespace:
     """One dotted name in the world: a Subject kind, a prefix, or both.
 
@@ -1217,6 +1238,14 @@ class KindNamespace:
             raise AttributeError(
                 f"{self._node.path!r} is not an accepted Subject kind and nests no "
                 f"{name!r}; it nests: {spelled}"
+            )
+        if name in _COLLECTION_METHODS and name not in self:
+            # A collection verb is not a Subject ID: say how to list, not "no Subject".
+            kind = self._node.path
+            raise AttributeError(
+                f"{kind} has no method {name}() and no Subject {name!r}; list its Subjects "
+                f'with cx.query("{kind}", ...) or w.{kind}.where(...), iterate w.{kind}, '
+                f'or read a Subject named {name!r} as w.{kind}["{name}"]'
             )
         return self[name]
 
@@ -1721,13 +1750,13 @@ class World:
         text: str | None = None,
         heading: str | None = None,
         body: str = "",
-        under: tuple[str, ...] = (),
+        under: str | tuple[str, ...] = (),
         replace: bool = False,
         expect: str | None = None,
     ) -> AuthoredSection:
         """A new section's text, carried as the evidence of one write: ``cx.section``.
 
-        ``w.section(file, heading="slug", body="...", under=("Notes",))`` appends
+        ``w.section(file, heading="slug", body="...", under="Notes")`` appends
         the section when the write is admitted and cites it; pass it as
         ``evidence=`` to ``set``/``add``/``define``/``edit``. Nothing is sent here.
 
@@ -1752,7 +1781,7 @@ class World:
         text: str,
         about: Sequence[str | SubjectRef],
         because: str,
-        under: tuple[str, ...] = (),
+        under: str | tuple[str, ...] = (),
         heading: str | None = None,
         dry_run: bool = False,
         accept: WriteAccept = "if_allowed",
@@ -1770,7 +1799,15 @@ class World:
         subjects = tuple(item.address if isinstance(item, SubjectRef) else item for item in about)
         return self._write(
             [AboutChange(ref="note", subjects=subjects)],
-            docs=[AppendSection(id="note", file=file, under=under, text=text, heading=heading)],
+            docs=[
+                AppendSection(
+                    id="note",
+                    file=file,
+                    under=(under,) if isinstance(under, str) and under else tuple(under or ()),
+                    text=text,
+                    heading=heading,
+                )
+            ],
             because=because,
             dry_run=dry_run,
             accept=accept,

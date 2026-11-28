@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -91,6 +92,8 @@ def test_the_default_previews_and_names_the_commit(monkeypatch: pytest.MonkeyPat
         "Verdicts will read it as no longer replayable; each field's rules decide the rest.",
         f"Preview at {digest}; nothing was written.",
         f"Commit it: rerun the same command with --commit --at {digest}",
+        "  cruxible --server-url http://server --instance-id inst_erase capture erase "
+        f"CAP-5f31df955084 --because {shlex.quote(BECAUSE)} --commit --at {digest}",
     ]
 
 

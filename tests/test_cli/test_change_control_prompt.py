@@ -170,3 +170,30 @@ def test_proposal_commands_select_json_or_text_and_preserve_prompt_control(
     payload = json.loads(machine.stdout)
     assert (payload["proposal"] if compiler else payload)["status"] == "would_propose"
     assert "Commit this change?" not in machine.stdout
+
+
+def test_off_a_terminal_the_preview_names_the_exact_commit_command(
+    stub: _StubClient,
+) -> None:
+    """No prompt without a person (stdin is not a TTY here): the exact command instead."""
+
+    result = CliRunner().invoke(cli, [*BASE, "remove", "acme"])
+    assert result.exit_code == 0, result.output
+    assert "Commit this change?" not in result.output
+    assert len(stub.sent) == 1
+    assert (
+        "  cruxible --server-url https://kits.example.test --instance-id inst kit remove "
+        f"acme --commit --at {PIN}"
+    ) in result.output.splitlines()
+
+
+def test_a_declined_prompt_names_the_exact_commit_command(
+    stub: _StubClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _terminal(monkeypatch, True)
+    result = CliRunner().invoke(cli, [*BASE, "remove", "acme"], input="n\n")
+    assert result.exit_code == 0, result.output
+    assert any(
+        line.strip().endswith(f"kit remove acme --commit --at {PIN}")
+        for line in result.output.splitlines()
+    )
