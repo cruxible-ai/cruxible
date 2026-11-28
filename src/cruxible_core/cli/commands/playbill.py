@@ -8720,6 +8720,7 @@ def _emit_get_text(result: Any, *, evidence_erased: bool = False) -> None:
         or result.backlinks is not None
         or getattr(result, "notes", None) is not None
         or bool(getattr(result.card, "notes", ()))
+        or bool(getattr(result.card, "cited", ()))
     )
     text = render_get(
         result,

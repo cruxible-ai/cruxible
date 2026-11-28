@@ -35,6 +35,7 @@ from cruxible_client.contracts.declared_blocks import (
 )
 from cruxible_client.contracts.doc_sections import (
     DocSectionError,
+    SectionDocument,
     SectionEdit,
     append_section,
     heading_level,
@@ -120,18 +121,40 @@ def _read(held: HeldRoot | None, workspace: Path, path: Path) -> bytes | None:
         ) from exc
 
 
+def _default_under(document: SectionDocument, op: AppendSection) -> tuple[str, ...]:
+    """Where an SDK append that named no parent goes: under a file's one H1.
+
+    A file whose first heading is its only level-1 heading (a title over the
+    whole file) takes a named section (``heading=``) under that title, at the
+    next depth; any other file, a new one, a section given as text with its
+    own heading line, or a heading that is the title itself, appends at the root.
+    """
+
+    if op.heading is None or not document.sections:
+        return ()
+    first = document.sections[0]
+    if first.level != 1 or any(item.level == 1 for item in document.sections[1:]):
+        return ()
+    if first.path[-1] == op.heading:
+        return ()
+    return first.path
+
+
 def _apply(
     content: bytes | None, op: DocOp, surface: ReadSurface = "cli"
 ) -> tuple[SectionEdit, int, int]:
     document = parse_sections(content or b"", file=op.file)
     text = op.text
     if isinstance(op, AppendSection):
-        parent = document.section(op.under)
-        start = end = parent.end if op.under else len(content or b"")
+        under = op.under
+        if surface == "sdk" and "under" not in op.model_fields_set:
+            under = _default_under(document, op)
+        parent = document.section(under)
+        start = end = parent.end if under else len(content or b"")
         if op.heading is not None:
-            level = heading_level(document, under=op.under)
+            level = heading_level(document, under=under)
             text = heading_text(op.heading, op.text, level=level)
-        result = append_section(content, under=op.under, text=text, file=op.file)
+        result = append_section(content, under=under, text=text, file=op.file)
     else:
         if content is None:
             raise DocSectionError(

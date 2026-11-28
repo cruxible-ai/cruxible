@@ -31,7 +31,7 @@ from cruxible_client.contracts.backlinks import (
 from cruxible_client.contracts.capture_reads import BodyRestricted
 from cruxible_client.contracts.cas_contracts import BodyAccessContext
 from cruxible_client.contracts.errors import ReadRefusalError
-from cruxible_client.contracts.get_reads import GetCoordinate, GetNoteLink
+from cruxible_client.contracts.get_reads import GetCitedSection, GetCoordinate, GetNoteLink
 from cruxible_client.contracts.proposal_summary import ReviewGuidance
 from cruxible_client.contracts.repairs import RepairOperation
 from cruxible_core.indexes.evidence.backlinks import section_target
@@ -348,6 +348,66 @@ def card_notes(
         )
     links, _notice = _note_links(instance, coordinate, connection, rows[:limit], access=access)
     return links, total
+
+
+def card_cited_sections(
+    instance: PlaybillInstance,
+    coordinate: AcceptedProjectionCoordinate,
+    connection: sqlite3.Connection,
+    subject: str,
+    *,
+    limit: int,
+    access: BodyAccessContext | None = None,
+) -> tuple[tuple[GetCitedSection, ...], int | None]:
+    """The first ``limit`` distinct sections a Subject's live Claims cite, and the total if cut.
+
+    One range of ``backlinks_by_claim_subject`` (this Subject's ``cites``
+    rows), read until ``limit + 1`` distinct sections are seen; only a cut
+    list counts the distinct sections of this one Subject's citations. A
+    section whose every citing Capture is withheld from ``access`` is left out
+    (C14): its file and heading path are the Capture's to show.
+    """
+
+    from cruxible_core.service.evidence.body_access import (
+        NO_RESTRICTED_ACCESS,
+        capture_access_resolver,
+    )
+
+    target = f"Subject:{subject}"
+    cursor = connection.execute(
+        "SELECT source_id,section,capture_digest FROM backlinks "
+        "INDEXED BY backlinks_by_claim_subject WHERE claim_subject=? "
+        "ORDER BY source_identity,link_key",
+        (target,),
+    )
+    seen: dict[tuple[str, str], set[str | None]] = {}
+    for source_id, section, capture in cursor:
+        key = (str(source_id), str(section))
+        if key not in seen:
+            if len(seen) > limit:
+                break
+            seen[key] = set()
+        seen[key].add(None if capture is None else str(capture))
+    cursor.close()
+    withheld, _notice = capture_access_resolver(instance, coordinate).withheld(
+        sorted({capture for captures in seen.values() for capture in captures if capture}),
+        access or NO_RESTRICTED_ACCESS,
+    )
+    shown = [
+        GetCitedSection(file=source_id, section=tuple(json.loads(section)))
+        for (source_id, section), captures in seen.items()
+        if any(capture is None or capture not in withheld for capture in captures)
+    ]
+    total = None
+    if len(seen) > limit:
+        total = int(
+            connection.execute(
+                "SELECT count(*) FROM (SELECT DISTINCT source_id,section FROM backlinks "
+                "INDEXED BY backlinks_by_claim_subject WHERE claim_subject=?)",
+                (target,),
+            ).fetchone()[0]
+        )
+    return tuple(shown[:limit]), total
 
 
 @dataclass(frozen=True)

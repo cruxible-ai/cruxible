@@ -249,3 +249,19 @@ def test_a_missing_section_lists_the_headings_the_file_has() -> None:
         refused.value.repair
         == "Name the section by its full heading path; this file's headings: One; One > Two."
     )
+
+
+def test_a_replaced_section_keeps_its_blank_line_so_a_later_append_never_abuts() -> None:
+    content = b"# Notes\n\n## a\n\nold\n\n"
+    replaced = replace_section(content, section=("Notes", "a"), text="## a\n\nnew")
+    assert replaced.content == b"# Notes\n\n## a\n\nnew\n\n"
+    # A retry of the same replacement is a no-op, spacing included.
+    again = replace_section(replaced.content, section=("Notes", "a"), text="## a\n\nnew")
+    assert again.changed is False and again.content == replaced.content
+    appended = append_section(replaced.content, under=("Notes",), text="## b\n\nnext")
+    assert appended.content == b"# Notes\n\n## a\n\nnew\n\n## b\n\nnext\n\n"
+    # The replaced section's own bytes survive the append after it.
+    assert parse_sections(appended.content).own_body(("Notes", "a")) == b"## a\n\nnew\n\n"
+    # A dense hand-written section keeps its density: no blank line is invented.
+    dense = replace_section(b"# A\nold\n# B\nx\n", section=("A",), text="# A\nnew")
+    assert dense.content == b"# A\nnew\n# B\nx\n"

@@ -80,7 +80,9 @@ def test_replace_cas_dry_run_docs_only_and_document_followup(playbill_http, tmp_
         .replace_section("notes.md", ("Decision",), "# Decision\nnew", expect=digest)
         .write()
     )
-    assert replaced.docs[0].written and (workspace / "notes.md").read_text() == "# Decision\nnew\n"
+    # The appended section ended with a blank line; its replacement keeps it.
+    assert replaced.docs[0].written
+    assert (workspace / "notes.md").read_text() == "# Decision\nnew\n\n"
     # Walkthrough W12: a replaced section may be cited, so the write claims nothing.
     assert replaced.hint is None
     source = created.docs[0].source_id
@@ -257,7 +259,7 @@ def test_typed_section_names_its_heading_once_and_leaves_a_blank_line(playbill_h
         ),
     )
     assert replaced.docs[0].written
-    assert (workspace / "notes.md").read_text().endswith("## wi-2\n\nReviewed.\n")
+    assert (workspace / "notes.md").read_text().endswith("## wi-2\n\nReviewed.\n\n")
     with pytest.raises(TypeError):
         cx.section("notes.md", ("Notes", "x"), heading="x", body="both forms")
 
@@ -446,7 +448,7 @@ def test_typed_carried_replace_and_stale_expect(playbill_http, tmp_path):
                 "notes.md", ("Decision",), text="# Decision\nBlocked", replace=True, expect=digest
             ),
         )
-    assert (workspace / "notes.md").read_text() == "# Decision\nDone\n"
+    assert (workspace / "notes.md").read_text() == "# Decision\nDone\n\n"
 
 
 def test_typed_carried_section_reports_post_admission_cas_conflict(
@@ -586,3 +588,67 @@ def test_a_kind_refuses_collection_methods_with_how_to_list(playbill_http, tmp_p
     assert not hasattr(kind, "items")
     # Subject IDs still read by index.
     assert kind["wi-1"].address == f"{KIND}/wi-1"
+
+
+def test_prose_surface_062_default_under_and_cited_refs_on_the_card(
+    playbill_http, tmp_path, monkeypatch
+):
+    """No under=: a file's one H1 takes the section; the card lists cited sections, capped."""
+
+    from cruxible_client.contracts.get_reads import GET_CARD_LINKS, GetCitedSection
+
+    cx, _instance, workspace = _context(playbill_http, tmp_path)
+    w = cx.world()
+    (workspace / "notes.md").write_text("# Notes\n\nWhy items moved.\n")
+    add_catalog_entry(workspace, name="doc-notes.md", path=workspace / "notes.md", fields={})
+    placed = cx.section("notes.md", heading="wi-1", body="The checks passed.")
+    ready = w.project.work_item["wi-1"].set(status="ready", evidence=placed, because="Ready")
+    assert ready.status == "accepted" and ready.docs[0].written, ready
+    assert ready.docs[0].section == ("Notes", "wi-1")
+    assert ready.changes[0].verdict == "supported"
+    # Hand-written text keeps its bytes (a cited section never drifts from an
+    # append after it); the new heading sits at the title's next depth.
+    assert (workspace / "notes.md").read_text() == (
+        "# Notes\n\nWhy items moved.\n## wi-1\n\nThe checks passed.\n\n"
+    )
+    noted = cx.note(
+        "notes.md", heading="Aside", text="An aside.", about=[f"{KIND}/wi-1"], because="Noted"
+    )
+    assert noted.docs[0].section == ("Notes", "Aside")
+    # The title itself, or a file with two H1s, appends at the root as before.
+    (workspace / "two.md").write_text("# One\n\nx\n\n# Two\n\ny\n")
+    add_catalog_entry(workspace, name="doc-two.md", path=workspace / "two.md", fields={})
+    cx.refresh()
+    root = cx.set(
+        f"{KIND}/wi-2",
+        "status",
+        "blocked",
+        evidence=cx.section("two.md", heading="Three", body="z"),
+        because="Blocked",
+    )
+    assert root.docs[0].section == ("Three",)
+
+    # The card points at the sections wi-1's live Claims cite, deduplicated.
+    card = cx.get(f"{KIND}/wi-1").value
+    assert card.cited == (GetCitedSection(file="doc-notes.md", section=("Notes", "wi-1")),)
+    assert card.cited_total is None
+    assert "cited notes.md#Notes/wi-1" in str(cx.get(f"{KIND}/wi-1"))
+
+    # Many cited sections: the card stops at its cap and says how many in all
+    # (the cap is lowered here; GET_CARD_LINKS is 5).
+    assert GET_CARD_LINKS == 5
+    for field, value in (("title", "One"), ("priority", "high"), ("ruling", "Keep it.")):
+        cx.refresh()
+        outcome = cx.set(
+            f"{KIND}/wi-1",
+            field,
+            value,
+            evidence=cx.section("notes.md", heading=field, body=f"Why {field}."),
+            role=None if field == "title" else "normative",
+            because="Cited",
+        )
+        assert outcome.status == "accepted", outcome
+    monkeypatch.setattr("cruxible_core.service.discovery.get.GET_CARD_LINKS", 2)
+    card = cx.get(f"{KIND}/wi-1").value
+    assert len(card.cited) == 2 and card.cited_total == 4
+    assert "(+2 more cited sections: --detail backlinks)" in str(cx.get(f"{KIND}/wi-1"))

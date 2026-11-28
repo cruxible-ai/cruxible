@@ -93,7 +93,12 @@ heading paths to find sections:
 - **`cx.section(file, heading=..., body=..., under=...)`** (or
   `append_section` / `op: append` in an explicit batch or write file) adds a
   new section under the heading path in `under` (`()` appends at the end of the
-  file). With `cx.section`, Cruxible writes the heading line at the depth its
+  file). `under` is a heading path (`("Fitment notes", "Wipers")`) or one
+  heading (`under="Fitment notes"`). Left out, `cx.section` and `cx.note`
+  place a `heading=` section under the file's title when the file's first
+  heading is its only H1 (`# Fitment notes` over the whole file), and at the
+  end of the file otherwise; the citation follows the section to where it
+  lands. With `cx.section`, Cruxible writes the heading line at the depth its
   place needs; with `append_section`, `text` starts with the heading line. Only
   an append at the root (`under` empty) creates a missing file; an append under
   a heading needs the file and that heading to exist, and refuses
@@ -102,7 +107,10 @@ heading paths to find sections:
 - **`cx.section(..., replace=True, expect=digest)`** (or **`replace_section`**
   / `op: replace` in an explicit batch or prose-only write) replaces the section
   at a heading path, including its heading, in a file that exists. By default it
-  overwrites the current text and keeps the old version in history. Pass `expect`
+  overwrites the current text and keeps the old version in history. A section
+  that ended with a blank line keeps one, so a heading appended after it never
+  abuts its text; text you wrote by hand keeps its own spacing, so a section
+  someone cites never changes because another was appended after it. Pass `expect`
   when others may be editing, using the section's digest when you read it (each
   write reports the digest it wrote): if someone changed the section since then,
   nothing is written.
@@ -360,7 +368,9 @@ the two kinds, and a mismatched argument refuses with which is which:
   The Subject's own `get` card points to its notes, never their prose (up to
   five; `get --detail notes` pages them all, each with its read), and
   `cruxible section` reads one section on demand. Floor Subject files list the
-  same locators under `notes:`.
+  same locators under `notes:`. The card also lists the distinct sections its
+  live Claims cite as `cited FILE#Heading` lines (up to five; past that it
+  says how many more, and `get --detail backlinks` lists every citation).
 
   ~~~text
   $ cruxible get catalog.part/wb-500

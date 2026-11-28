@@ -1750,7 +1750,7 @@ class World:
         text: str | None = None,
         heading: str | None = None,
         body: str = "",
-        under: str | tuple[str, ...] = (),
+        under: str | tuple[str, ...] | None = None,
         replace: bool = False,
         expect: str | None = None,
     ) -> AuthoredSection:
@@ -1781,7 +1781,7 @@ class World:
         text: str,
         about: Sequence[str | SubjectRef],
         because: str,
-        under: str | tuple[str, ...] = (),
+        under: str | tuple[str, ...] | None = None,
         heading: str | None = None,
         dry_run: bool = False,
         accept: WriteAccept = "if_allowed",
@@ -1794,20 +1794,13 @@ class World:
         Next: ``cx.get(subject)`` lists the note; ``cruxible section FILE#Heading`` reads it.
         """
 
-        from cruxible_client.contracts.write import AboutChange, AppendSection
+        from cruxible_client.authoring.sdk import _note_append
+        from cruxible_client.contracts.write import AboutChange
 
         subjects = tuple(item.address if isinstance(item, SubjectRef) else item for item in about)
         return self._write(
             [AboutChange(ref="note", subjects=subjects)],
-            docs=[
-                AppendSection(
-                    id="note",
-                    file=file,
-                    under=(under,) if isinstance(under, str) and under else tuple(under or ()),
-                    text=text,
-                    heading=heading,
-                )
-            ],
+            docs=[_note_append(file, under=under, text=text, heading=heading)],
             because=because,
             dry_run=dry_run,
             accept=accept,

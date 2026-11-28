@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -1857,6 +1858,16 @@ def _under(under: str | Sequence[str]) -> tuple[str, ...]:
     if isinstance(under, str):
         return (under,) if under else ()
     return tuple(under)
+
+
+def _note_append(
+    file: str, *, under: str | Sequence[str] | None, text: str, heading: str | None
+) -> AppendSection:
+    """A note's append; ``under`` None leaves the parent to the write (a file's one H1)."""
+
+    if under is None:
+        return AppendSection(id="note", file=file, text=text, heading=heading)
+    return AppendSection(id="note", file=file, under=_under(under), text=text, heading=heading)
 
 
 def _write_subject(subject: str | SubjectRef) -> str:
@@ -3908,7 +3919,7 @@ class Cruxible:
         text: str | None = None,
         heading: str | None = None,
         body: str = "",
-        under: str | tuple[str, ...] = (),
+        under: str | tuple[str, ...] | None = None,
         replace: bool = False,
         expect: str | None = None,
     ) -> AuthoredSection:
@@ -3918,7 +3929,10 @@ class Cruxible:
         the heading once (``under`` is a heading, or a path such as
         ``("Notes", "2026")``): the heading line is written at the depth its place
         needs, and the cited path is ``(*under, heading)``. With
-        ``replace=True`` it replaces that section's body. The longer form
+        ``replace=True`` it replaces that section's body. Without ``under`` a
+        new section goes under the file's title when its first heading is its
+        only H1 (``# Notes`` over the whole file), else at the root; the
+        citation follows where it lands. The longer form
         gives the cited ``heading_path`` and ``text`` starting with the heading
         line. ``replace=True`` with ``heading_path`` replaces it (empty:
         preamble). ``expect`` checks the prior subtree digest on replace. An
@@ -3928,7 +3942,8 @@ class Cruxible:
         """
         if expect is not None and not replace:
             raise ValueError("expect is only available for a replacement")
-        under = _under(under)
+        given = under is not None
+        under = _under(under or ())
         operation: DocOp
         if heading is not None:
             if heading_path is not None or text is not None:
@@ -3937,6 +3952,19 @@ class Cruxible:
                     "or heading_path and text=, not both"
                 )
             heading_path = (*under, heading)
+            if not replace and not given:
+                # The parent is read when the write runs (a file's one H1, else
+                # the root): the citation names the operation, which knows.
+                ref = (
+                    "section-"
+                    + hashlib.sha256(json.dumps([file, heading, body]).encode("utf-8")).hexdigest()[
+                        :12
+                    ]
+                )
+                return AuthoredSection(
+                    AppendSection(id=ref, file=file, heading=heading, text=body),
+                    SectionEvidence(ref=ref),
+                )
             operation = (
                 ReplaceSection(
                     file=file, section=heading_path, heading=heading, text=body, expect=expect
@@ -3966,7 +3994,7 @@ class Cruxible:
         text: str,
         about: Sequence[str | SubjectRef],
         because: str,
-        under: str | tuple[str, ...] = (),
+        under: str | tuple[str, ...] | None = None,
         heading: str | None = None,
         dry_run: bool = False,
         accept: WriteAccept = "if_allowed",
@@ -3978,7 +4006,9 @@ class Cruxible:
         the same governance as any write; the file is written once admitted.
         ``text`` starts with the section's heading, or ``heading=`` names it
         once and ``text`` is its body. Backlinks on each Subject list the note,
-        and say when the section changes after it.
+        and say when the section changes after it. Without ``under`` a
+        ``heading=`` note goes under the file's title when its first heading is
+        its only H1, else at the root.
         Next: ``cx.backlinks(subject)``.
         """
 
@@ -3986,11 +4016,7 @@ class Cruxible:
         return self._write(
             WriteRequest(
                 because=because,
-                docs=(
-                    AppendSection(
-                        id="note", file=file, under=_under(under), text=text, heading=heading
-                    ),
-                ),
+                docs=(_note_append(file, under=under, text=text, heading=heading),),
                 changes=(AboutChange(ref="note", subjects=subjects),),
                 dry_run=dry_run,
                 accept=write_accept(accept),
@@ -5298,7 +5324,13 @@ class Cruxible:
                 None,
             )
         names_files = (
-            result.evidence is not None or result.backlinks is not None or result.notes is not None
+            result.evidence is not None
+            or result.backlinks is not None
+            or result.notes is not None
+            or (
+                isinstance(result.card, GetSubjectCard)
+                and bool(result.card.cited or result.card.notes)
+            )
         )
         return KnowledgeCard(
             kind,

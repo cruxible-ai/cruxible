@@ -2,8 +2,8 @@
   "format": "playbill-served-surface-v1",
   "succession": {
     "ratified_by": "maintainer",
-    "register_entry": "2026-11-25:core-061-bare-kit-name",
-    "surface_digest": "sha256:ac795b54228431dfeac8488b417266460e0d0de4e2930a58e9ca6e5cb14e84c3"
+    "register_entry": "2026-11-28:prose-surface-062-polish",
+    "surface_digest": "sha256:fc5aefc147fcdcac85b7531f6f7f0e853588f7162f3b008b65884acebaa4aa93"
   },
   "surface": {
     "cli_leaves": [
@@ -1364,7 +1364,7 @@
         "request_model": "cruxible_client.contracts.get_reads.GetRequest",
         "request_schema_digest": "sha256:10123b74121f16b74afde61a512a1db855f9a9a331e371ed88a96d0bd7677085",
         "response_model": "cruxible_client.contracts.get_reads.GetResult",
-        "response_schema_digest": "sha256:161c7163bb593f0204ccee66b249f5b1081f78096b2e931ec2e391c92ba80404"
+        "response_schema_digest": "sha256:7c4e226a91be63c2ba5c7a6bc131835613815ecf9953dd4cc4b38f8e7dd9e058"
       },
       {
         "delegate": "cruxible_core.server.routes.playbill.get_batch",
@@ -1376,7 +1376,7 @@
         "request_model": "cruxible_client.contracts.get_reads.GetBatchRequest",
         "request_schema_digest": "sha256:69a1ae48ed31c6179f0291b15f74e053f4413a1e2442674e02e75c9ccfd35f09",
         "response_model": "cruxible_client.contracts.get_reads.GetBatchResult",
-        "response_schema_digest": "sha256:9a4668eacff53c1f6d0a97bc39fa58b10339ca8a512077746ea5dfca47547d32"
+        "response_schema_digest": "sha256:e9b48da6634498514936682de8f809d65fb3210babe0d092ad2900f6e4e66c5a"
       },
       {
         "delegate": "cruxible_core.server.routes.playbill.head",
@@ -2444,7 +2444,7 @@
         "delegate": "cruxible_core.mcp.handlers.handle_playbill_get",
         "input_schema_digest": "sha256:24594078466e98b4fa560b298b82d6d03396661652e4004110a50708c612f1bd",
         "name": "cruxible_get",
-        "output_schema_digest": "sha256:e09b1576d413562bee51f117fa0b793c2460fa38bd4dfdbcabc82ad84a12dd5c",
+        "output_schema_digest": "sha256:0a02918c0147c0a44002d997314de37c716114c5a4c374bb490ec54b66a6e191",
         "permission": "READ_ONLY"
       },
       {

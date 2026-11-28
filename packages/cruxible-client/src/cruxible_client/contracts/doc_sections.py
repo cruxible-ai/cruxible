@@ -370,7 +370,8 @@ def replace_section(
             already = document.section(renamed)
         except DocSectionError:
             raise exc from None
-        if document.subtree(renamed) != raw:
+        # A replacement may have kept its blank line: trailing breaks are spacing.
+        if not _same_subtree(document.subtree(renamed), raw):
             raise exc
         return SectionEdit(content, renamed, already.digest, already.digest, False)
     if not section:
@@ -388,6 +389,10 @@ def replace_section(
                 "section_invalid", "Replace must contain one subtree at the target level."
             )
         target = (*section[:-1], inserted.sections[0].path[0])
+        if content[current.start : current.end].endswith(document.newline * 2):
+            # The subtree keeps the blank line that set it apart, as an appended
+            # one has: a heading after it (or one appended later) never abuts it.
+            raw = _spaced(raw, document.newline)
     if content[current.start : current.end] == raw:
         return SectionEdit(content, target, current.digest, current.digest, False)
     if expect is not None and expect != current.digest:

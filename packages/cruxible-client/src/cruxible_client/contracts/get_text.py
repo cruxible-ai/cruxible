@@ -658,6 +658,15 @@ def render_get(
                 lines.append("note " + note_link_text(link, file_paths=file_paths))
             if getattr(result.card, "notes_total", None) is not None:
                 lines.append(f"({result.card.notes_total} notes in all)")
+            # The sections its Claims cite, as pointers; backlinks lists them all.
+            for cited in getattr(result.card, "cited", ()):
+                lines.append(
+                    f"cited {file_shown(cited.file, file_paths)}#{'/'.join(cited.section)}"
+                )
+            cited_total = getattr(result.card, "cited_total", None)
+            if cited_total is not None:
+                more = cited_total - len(result.card.cited)
+                lines.append(f"(+{more} more cited sections: --detail backlinks)")
         else:
             for key, value in card.items():
                 if key == "nodes" and result.kind == "procedure_run" and value:

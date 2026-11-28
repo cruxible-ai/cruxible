@@ -2013,7 +2013,9 @@ def test_world_section_and_note_sit_beside_write_and_send_one_change_set(
             "corpus/runbook.md", heading="Why", body="The advisory says so."
         ).operation
     )
-    assert section.citation == SectionEvidence(file="corpus/runbook.md", section=("Why",))
+    # No under=: the write places it (under a file's one H1, else the root), and
+    # the citation names the operation, which knows where it landed.
+    assert section.citation == SectionEvidence(ref=section.operation.id)
 
     world.sec.vulnerability["cve-2026-69247"].set(
         severity="high", evidence=section, because="Rated high."
@@ -2037,9 +2039,10 @@ def test_world_section_and_note_sit_beside_write_and_send_one_change_set(
     # Checked from the World's basis, advanced past its own accepted write.
     assert note.at == "c" * 12
     ((appended,),) = (note.docs,)
-    assert (appended.op, appended.section) == ("append", ("Triage",))
+    # No under=: the file's one H1 ("# Why") takes the note beneath it.
+    assert (appended.op, appended.section) == ("append", ("Why", "Triage"))
     ((about,),) = (note.changes,)
-    assert isinstance(about, AboutChange) and about.section == ("Triage",)
+    assert isinstance(about, AboutChange) and about.section == ("Why", "Triage")
     assert about.subjects == ("sec.vulnerability/cve-2026-69247", "sec.package/cryptography")
 
     stub = world.stub()
