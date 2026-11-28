@@ -108,6 +108,7 @@ from cruxible_client.contracts.write import (
     WriteRole,
     WriteValue,
     _omit_empty,
+    bare_json_schema,
 )
 from cruxible_client.kits import compact_kit_change
 from cruxible_core.claims.claim_type_inputs import ClaimTypeInputRecord
@@ -190,8 +191,15 @@ class McpSectionEvidence(SectionEvidence):
 
 
 class McpFileEvidence(FileEvidence):
-    """Cite catalogued file text; the adapter reads the file."""
+    """Cite catalogued file text (or lines N, [START, END]); the adapter reads the file."""
 
+    # The docstring says what ``lines`` takes; its own schema stays bare.
+    lines: Annotated[
+        tuple[int, int] | None,
+        WithJsonSchema({"type": ["integer", "array"], "items": {"type": "integer"}}),
+    ] = Field(
+        default=None, exclude_if=lambda value: value is None, json_schema_extra=bare_json_schema
+    )
     observation: SkipJsonSchema[WorkingSelectionObservation | None] = None
 
 

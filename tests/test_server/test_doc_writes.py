@@ -652,3 +652,54 @@ def test_prose_surface_062_default_under_and_cited_refs_on_the_card(
     card = cx.get(f"{KIND}/wi-1").value
     assert len(card.cited) == 2 and card.cited_total == 4
     assert "(+2 more cited sections: --detail backlinks)" in str(cx.get(f"{KIND}/wi-1"))
+
+
+def test_line_range_citation_is_content_anchored(playbill_http, tmp_path):
+    """FileEvidence(lines=...) cites the lines' bytes: earlier edits never drift it."""
+
+    from cruxible_client.contracts.write import FileEvidence
+
+    cx, instance, workspace = _context(playbill_http, tmp_path)
+    source = workspace / "src" / "app.py"
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text(
+        "import os\n\ndef handler(request):\n    check(request)\n    return ready(request)\n"
+    )
+    outcome = cx.set(
+        f"{KIND}/wi-1",
+        "status",
+        "ready",
+        evidence=FileEvidence(file="src/app.py", lines=(3, 5)),
+        because="The handler checks then returns ready.",
+    )
+    assert outcome.status == "accepted", outcome
+    assert [item.name for item in outcome.catalogued] == ["doc-src-app.py"]
+    assert len(cited_captures(instance, outcome.changes[0].claim)) == 1
+
+    def drifted() -> bool:
+        page = cx.next(expiring_within=Duration.days(count=1))
+        return any(item.reason == "citation_drifted" for item in page.items)
+
+    assert not drifted()
+    # Unrelated edits earlier in the file move the lines but not their bytes.
+    source.write_text(
+        "import os\nimport sys\n\n# A comment added above.\n\ndef handler(request):\n"
+        "    check(request)\n    return ready(request)\n"
+    )
+    assert not drifted()
+    # An edit inside the cited lines is drift.
+    source.write_text("import os\nimport sys\n\ndef handler(request):\n    return ready(request)\n")
+    assert drifted()
+
+    # Lines that occur more than once refuse with the widen repair, writing nothing.
+    source.write_text("a = 1\nb = 2\na = 1\n")
+    cx.refresh()
+    with pytest.raises(WriteRefusalError, match="lines_not_unique") as refused:
+        cx.set(
+            f"{KIND}/wi-1",
+            "title",
+            "a",
+            evidence=FileEvidence(file="src/app.py", lines=1),
+            because="x",
+        )
+    assert "Widen the line range" in str(refused.value)

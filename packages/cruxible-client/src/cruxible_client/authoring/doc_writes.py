@@ -20,7 +20,11 @@ from cruxible_client.authoring.files import (
     ensure_catalog_entries,
 )
 from cruxible_client.authoring.page_writes import PageWriteError, replace_page_file
-from cruxible_client.authoring.sdk_types import SourceAnchorNotFound, SourceSelectionError
+from cruxible_client.authoring.sdk_types import (
+    SourceAnchorNotFound,
+    SourceAnchorNotUnique,
+    SourceSelectionError,
+)
 from cruxible_client.authoring.selectors import (
     FileSelector,
     catalog_file_paths,
@@ -519,6 +523,21 @@ def _write_workspace(
                             "file": state.source_id,
                         }
                     )
+                elif evidence.lines is not None:
+                    start, end = evidence.lines
+                    try:
+                        selection = selector.lines(start, end)
+                    except SourceAnchorNotUnique as exc:
+                        raise DocSectionError(
+                            "lines_not_unique",
+                            f"{cited}:{start}-{end}: {exc}",
+                            repair="Widen the line range until its text occurs once in the file",
+                        ) from exc
+                    except SourceSelectionError as exc:
+                        raise DocSectionError(
+                            "lines_invalid", f"{cited}:{start}-{end}: {exc}"
+                        ) from exc
+                    evidence = evidence.model_copy(update={"observation": selection.observation()})
                 else:
                     try:
                         selection = selector.anchor(evidence.anchor)

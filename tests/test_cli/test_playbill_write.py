@@ -541,6 +541,64 @@ entries:
     assert both.exit_code != 0 and "not both" in both.output
 
 
+def test_evidence_file_takes_a_line_range(served: _ServiceClient, tmp_path: Path) -> None:
+    """--evidence-file PATH:START-END (or PATH:LINE) cites lines, read on this side."""
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "todo.txt").write_text(
+        "Header\nTitle: Tidy the CLI\nOwner: core\n", encoding="utf-8"
+    )
+    result = _run(
+        "set",
+        WI1,
+        "title",
+        "Tidy the CLI",
+        "--because",
+        "The todo names it.",
+        "--evidence-file",
+        "todo.txt:2-3",
+        "--workspace-root",
+        str(workspace),
+        "--dry-run",
+    )
+    assert result.exit_code == 0, result.output
+    evidence = served.requests[-1].changes[0].evidence
+    assert isinstance(evidence, FileEvidence) and evidence.lines == (2, 3)
+    assert evidence.observation is not None
+    assert evidence.observation.selected_content == b"Title: Tidy the CLI\nOwner: core"
+    one = _run(
+        "set",
+        WI1,
+        "title",
+        "Tidy the CLI",
+        "--because",
+        "The todo names it.",
+        "--evidence-file",
+        "todo.txt:2",
+        "--workspace-root",
+        str(workspace),
+        "--dry-run",
+    )
+    assert one.exit_code == 0, one.output
+    assert served.requests[-1].changes[0].evidence.lines == (2, 2)
+    backwards = _run("set", WI1, "title", "x", "--because", "x", "--evidence-file", "todo.txt:3-2")
+    assert backwards.exit_code != 0 and "PATH:START-END" in backwards.output
+    beyond = _run(
+        "set",
+        WI1,
+        "title",
+        "x",
+        "--because",
+        "x",
+        "--evidence-file",
+        "todo.txt:9",
+        "--workspace-root",
+        str(workspace),
+    )
+    assert beyond.exit_code != 0 and "the file has 3 lines" in beyond.output
+
+
 def test_write_reads_its_changes_from_stdin(served: _ServiceClient) -> None:
     """`write -` takes a heredoc or a pipe: no throwaway file lands on disk."""
 

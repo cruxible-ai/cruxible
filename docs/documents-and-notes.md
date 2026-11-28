@@ -286,10 +286,30 @@ admission](evidence-and-admission.md)).
 A file the catalog does not name yet is catalogued when the write is admitted,
 and the outcome lists it under `catalogued` (a dry run says it would be), so
 there is no need to catalogue it first. The quoted anchor is text on one line,
-found exactly once in the file, and is exactly what the Claim cites: for a
-multi-line passage, quote the line that decides it, or cite the section. A line
+found exactly once in the file, and is exactly what the Claim cites. A line
 that appears more than once in the file cannot be quoted this way; quote a
 nearby line that is unique.
+
+To cite one line or a multi-line passage without copying it, give line
+numbers instead of a quote: `--evidence-file PATH:LINE` or
+`--evidence-file PATH:START-END` on the CLI, `FileEvidence(file="PATH",
+lines=12)` or `lines=(12, 18)` in the SDK, or `{"kind": "file", "file":
+"PATH", "lines": [12, 18]}` in an MCP write. Lines count from 1 and the range
+is inclusive. Your client reads those lines from disk and checks their text
+occurs exactly once in the file (if not, widen the range until it does); the
+Claim then cites those bytes, not the line numbers. Inserting or deleting lines
+above the passage moves it without drifting the Claim; editing a line inside
+it is drift, and `next` says so. A range holds at most 200 lines (16 KiB):
+cite a longer passage by its section, or propose the whole file as a
+governed Document (below).
+
+~~~python
+from cruxible_client.contracts.write import FileEvidence
+
+evidence = FileEvidence(file="catalogs/acme-2026.md", lines=(14, 16))
+evidence.lines                                        # (14, 16)
+FileEvidence.parse("catalogs/acme-2026.md:14-16").lines  # (14, 16)
+~~~
 
 ## Governed Documents
 

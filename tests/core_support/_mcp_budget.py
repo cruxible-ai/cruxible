@@ -46,10 +46,14 @@ DEFAULT_PROFILE_MODEL_VISIBLE_TOKENS = 10_400
 #: cruxible_kit_add's inline ``bundle`` schema) add 736, and the get and set
 #: description touch-ups 6.5, measured at 19,457.75: ceiling 19,460, raised for
 #: the 0.6.0 kit manifest (needs the maintainer's ratification, as each earlier
-#: raise had). The ceiling exists so each addition is a deliberate decision, not
-#: drift.
+#: raise had). 0.6.2 line-range file citations (``lines`` on file evidence in
+#: cruxible_set, cruxible_write and cruxible_claim_attest, with every generated
+#: title, default and MCP-side description dropped) add 88, measured at
+#: 19,537.00: ceiling 19,540, raised for ``file-evidence-multiline-lines`` (needs
+#: the maintainer's ratification). The ceiling exists so each addition is a
+#: deliberate decision, not drift.
 #: This separate ceiling does not widen the existing default profile's budget.
-PLUGIN_PROFILE_MODEL_VISIBLE_TOKENS = 19_460
+PLUGIN_PROFILE_MODEL_VISIBLE_TOKENS = 19_540
 
 
 def model_visible_tokens(tool: Any) -> float:

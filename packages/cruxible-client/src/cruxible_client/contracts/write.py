@@ -38,6 +38,7 @@ from pydantic import (
     Field,
     PrivateAttr,
     Tag,
+    WithJsonSchema,
     field_validator,
     model_serializer,
     model_validator,
@@ -73,6 +74,13 @@ CAPTURE_DIGEST_PATTERN = r"^sha256:[0-9a-f]{64}$"
 CAPTURE_HANDLE_PATTERN = r"^CAP-[0-9a-f]{12,64}$"
 CAPTURE_REF_PATTERN = r"^(?:sha256:[0-9a-f]{64}|CAP-[0-9a-f]{12,64})$"
 FILE_ANCHOR_PATTERN = r"^[^#]+#.+$"
+#: ``PATH#ANCHOR``, or a bare ``PATH`` when ``lines`` selects the passage.
+FILE_EVIDENCE_PATTERN = r"^[^#]+(?:#.+)?$"
+#: A line-range citation reads at most this many lines and bytes: a longer
+#: passage is a section to cite, or the whole file a governed Document.
+FILE_EVIDENCE_MAX_LINES = 200
+FILE_EVIDENCE_MAX_BYTES = 16384
+_LINE_SPEC = re.compile(r"^(?P<path>[^#]+):(?P<start>[1-9][0-9]*)(?:-(?P<end>[1-9][0-9]*))?$")
 CITATION_REF_PATTERN = r"^(?:sha256:)?[0-9a-f]{12,64}$"
 _GIT_OID = re.compile(r"^[0-9a-f]{1,64}$")
 
@@ -230,21 +238,79 @@ class ContractEvidence(_StrictWriteModel):
     )
 
 
+def bare_json_schema(schema: dict[str, Any]) -> None:
+    """Drop a property schema's generated title and default: its type says enough."""
+
+    schema.pop("title", None)
+    schema.pop("default", None)
+
+
 class FileEvidence(_StrictWriteModel):
     """File evidence sent as bytes by the client; the daemon never reads workspace files."""
 
+    # ``file="PATH#ANCHOR"`` quotes text found once in the file. ``file="PATH"``
+    # with ``lines=N`` or ``lines=(START, END)`` (1-indexed, inclusive) cites
+    # those lines instead: the client reads them, checks they occur once in the
+    # file, and sends their bytes, so the citation is anchored on its content
+    # (an edit elsewhere in the file never drifts it; an edit inside it does).
+    # The class docstring is every MCP write schema's text: it stays one line.
+
     kind: Literal["file"] = "file"
     file: str = Field(
-        pattern=FILE_ANCHOR_PATTERN,
+        pattern=FILE_EVIDENCE_PATTERN,
         description=(
             "PATH#ANCHOR: a workspace file and text found once in it; the write "
             "catalogues the file if it is not yet."
         ),
     )
+    # Its schema says what it takes (a line, or [START, END]) in few tokens:
+    # every MCP write schema carries it.
+    lines: Annotated[
+        tuple[int, int] | None,
+        WithJsonSchema(
+            {
+                "type": ["integer", "array"],
+                "items": {"type": "integer"},
+                "description": "Line N, or [START, END], of PATH.",
+            }
+        ),
+    ] = Field(default=None, exclude_if=_omit_none, json_schema_extra=bare_json_schema)
     observation: WorkingSelectionObservation | None = Field(
         default=None,
         description="Filled by the client that read the file; leave it out.",
     )
+
+    @field_validator("lines", mode="before")
+    @classmethod
+    def _one_line(cls, value: object) -> object:
+        # ``lines=12`` is the one line 12.
+        if isinstance(value, int) and not isinstance(value, bool):
+            return (value, value)
+        return value
+
+    @model_validator(mode="after")
+    def _selector(self) -> FileEvidence:
+        anchored = "#" in self.file
+        if self.lines is None:
+            if not anchored:
+                raise ValueError(
+                    "file evidence needs PATH#ANCHOR, or PATH with lines=N or lines=(START, END)"
+                )
+            return self
+        if anchored:
+            raise ValueError("file evidence takes PATH#ANCHOR or lines, not both")
+        start, end = self.lines
+        if start < 1 or end < start:
+            raise ValueError(
+                f"lines ({start}, {end}): lines count from 1 and END is at least START"
+            )
+        if end - start + 1 > FILE_EVIDENCE_MAX_LINES:
+            raise ValueError(
+                f"lines ({start}, {end}) span {end - start + 1} lines; a line citation "
+                f"takes at most {FILE_EVIDENCE_MAX_LINES}: cite a section, or propose "
+                "the file as a governed Document"
+            )
+        return self
 
     @property
     def path(self) -> str:
@@ -253,6 +319,21 @@ class FileEvidence(_StrictWriteModel):
     @property
     def anchor(self) -> str:
         return self.file.partition("#")[2]
+
+    @classmethod
+    def parse(cls, spec: str) -> FileEvidence:
+        """``PATH#ANCHOR``, ``PATH:LINE`` or ``PATH:START-END``, as ``--evidence-file`` takes it.
+
+        A ``#`` always means an anchor, so a quoted ``x:12`` stays a quote.
+        """
+
+        if "#" not in spec:
+            matched = _LINE_SPEC.fullmatch(spec)
+            if matched is not None:
+                start = int(matched["start"])
+                end = int(matched["end"] or start)
+                return cls(file=matched["path"], lines=(start, end))
+        return cls(file=spec)
 
 
 class SectionEvidence(_StrictWriteModel):
@@ -1403,6 +1484,8 @@ __all__ = [
     "Evidence",
     "ExpectedValue",
     "FieldName",
+    "FILE_EVIDENCE_MAX_BYTES",
+    "FILE_EVIDENCE_MAX_LINES",
     "FileEvidence",
     "NewerCaptureNotCitableWarning",
     "NoneValue",
