@@ -138,6 +138,20 @@ npx skills add cruxible-ai/cruxible
 npx skills add cruxible-ai/cruxible-kits
 ~~~
 
+The same five skills ship inside the `cruxible` wheel, so an installed CLI can
+copy them with no Node and no network, always at the CLI's own version:
+
+~~~bash
+cruxible skills list
+cruxible skills install                 # .agents/skills/ (cross-agent default)
+cruxible skills install --claude        # .claude/skills/ (Claude Code)
+cruxible skills install --dir DIR survey review-state
+~~~
+
+A folder that already holds the same files is left unchanged; one with other
+content (an older release, a local edit) is skipped unless `--force` replaces
+it whole.
+
 `survey` assesses a project with no instance or kit yet, `adopt-kit` starts
 from a kit, and `create-state`, `automate-state` and `review-state` cover the
 work after that. Optional Claude Code and Codex plugin bundles (which package

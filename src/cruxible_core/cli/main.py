@@ -194,6 +194,11 @@ def _raise_held_workspace_refusal(
     raise click.UsageError(str(refusal))
 
 
+#: Top-level commands that run without resolving any daemon, workspace or
+#: remembered context: the root callback returns before resolution for them.
+LOCAL_COMMANDS: frozenset[str] = frozenset({"skills"})
+
+
 #: The change control a re-run sets afresh: its own dry run, pin and consent.
 _RERUN_RESET_PARAMS = frozenset({"dry_run", "at", "yes"})
 
@@ -1206,6 +1211,17 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
         "python_runner", "python_cmd", "Run or --check a script with Cruxible's interpreter."
     ),
     "mcp": _command("mcp", "mcp_cmd", "Serve the MCP tools over stdio."),
+    "skills": _group(
+        "List and install the agent skills bundled with this release.",
+        {
+            "list": _command("skills", "skills_list", "List the bundled skills."),
+            "install": _command(
+                "skills", "skills_install", "Install bundled skills into an agent folder."
+            ),
+        },
+        module="skills",
+        attr="skills_group",
+    ),
     "console": _command(
         "console", "console_cmd", "Open the read-only console in a browser (loopback only)."
     ),
@@ -1351,6 +1367,10 @@ def cli(
         # other root options must neither configure nor break it.
         if env_file is not None:
             ctx.ensure_object(dict)["mcp_env_file"] = env_file
+        return
+    if ctx.invoked_subcommand in LOCAL_COMMANDS:
+        # Local commands read no daemon, workspace or remembered context, so a
+        # broken binding or an unreachable daemon never stops them.
         return
 
     loaded_env_file: Path | None = None

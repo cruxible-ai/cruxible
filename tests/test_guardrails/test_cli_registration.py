@@ -33,8 +33,8 @@ def _command_modules() -> list[ModuleType]:
     # DP-0B intentionally reduces this package to the four public groups, the
     # stdio MCP entry that registry launchers reach through ``cruxible mcp``,
     # `cruxible console` (the read-only console listener), `cruxible python`
-    # (the SDK script runner and checker), and their shared formatting/dispatch
-    # helper.
+    # (the SDK script runner and checker), `cruxible skills` (the bundled agent
+    # skills), and their shared formatting/dispatch helper.
     assert {module.__name__.rsplit(".", 1)[-1] for module in modules} == {
         "_common",
         "console",
@@ -44,6 +44,7 @@ def _command_modules() -> list[ModuleType]:
         "playbill",
         "python_runner",
         "server",
+        "skills",
     }
     return modules
 
@@ -107,7 +108,8 @@ def test_every_command_registered_on_a_group_is_in_the_lazy_cli_map() -> None:
     # replaced the world group; the Claude Code hook group is cut. The Line inbox
     # group adds one. `action` (manual internal-action fire) adds one more, and
     # `vocabulary` (the vocabulary file) one more; `curation` left with 0.5.0.
-    assert len(groups) == 31, f"expected 31 Cruxible/host groups, found {len(groups)}"
+    # `skills` (the bundled agent skills) adds one.
+    assert len(groups) == 32, f"expected 32 Cruxible/host groups, found {len(groups)}"
 
     problems: list[str] = []
     for group, origin in groups:
@@ -147,9 +149,9 @@ def test_every_command_defined_in_the_commands_package_is_reachable() -> None:
     # verbs left with 0.5.0 and the duplicates audit came back as `duplicates`;
     # `link` adds one; `python` adds one; `line grant` adds one; `provider publish` adds one;
     # `section` (read one workspace section) adds one; kit recipes and scripts add
-    # `kit adopt` and `kit run`.
-    assert len(leaf_claims) == 122, (
-        f"expected 122 Cruxible/host leaf commands, found {len(leaf_claims)}"
+    # `kit adopt` and `kit run`; `skills list|install` add two.
+    assert len(leaf_claims) == 124, (
+        f"expected 124 Cruxible/host leaf commands, found {len(leaf_claims)}"
     )
 
     reachable = set(leaf_claims)

@@ -736,6 +736,30 @@ stderr; `FASTMCP_LOG_LEVEL` (`DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`)
 picks another level, and `CRUXIBLE_DEBUG` set to anything turns on `INFO`, which
 logs each daemon request and tool call.
 
+## skills
+
+```text
+cruxible skills list [--json]
+cruxible skills install [NAME]... [--agents|--claude|--dir DIR] [--force]
+  [--dry-run] [--json]
+```
+
+Lists and installs the five agent skills bundled in the installed `cruxible`
+package (`survey`, `create-state`, `automate-state`, `adopt-kit`,
+`review-state`, each with its `references/`). They are the same files
+`npx skills add cruxible-ai/cruxible` installs, read from the wheel: no Node,
+no network, no daemon, and always the version of this CLI.
+
+`install` copies each named skill (all five by default) to
+`.agents/skills/<name>/` under the current directory, to `.claude/skills/<name>/`
+with `--claude`, or to `DIR/<name>/` with `--dir`. A folder that already holds
+the same files is reported `unchanged`. A folder with other content is
+`skipped` and the command exits 1, unless `--force` replaces the folder whole,
+so no file of another release survives. `--dry-run` reports the outcomes and
+writes nothing. `--json` prints the package version, the target directory and
+each skill's path, outcome and digest (`sha256:` over every file's path and
+digest). Like `mcp`, it reads no root options or remembered context.
+
 ## console
 
 ```text

@@ -2,8 +2,8 @@
   "format": "playbill-served-surface-v1",
   "succession": {
     "ratified_by": "maintainer",
-    "register_entry": "2026-11-25:core-061-bare-kit-name",
-    "surface_digest": "sha256:ac795b54228431dfeac8488b417266460e0d0de4e2930a58e9ca6e5cb14e84c3"
+    "register_entry": "2026-11-28:core-062-wheel-bundled-skills",
+    "surface_digest": "sha256:79613b11142bce5b705806ea41bd5bf9938cce4241a3ca9a9c87ce79061ee62a"
   },
   "surface": {
     "cli_leaves": [
@@ -813,6 +813,16 @@
         ],
         "command": "since",
         "delegate": "cruxible_core.cli.commands.playbill.since"
+      },
+      {
+        "client_operations": [],
+        "command": "skills install",
+        "delegate": "cruxible_core.cli.commands.skills.skills_install"
+      },
+      {
+        "client_operations": [],
+        "command": "skills list",
+        "delegate": "cruxible_core.cli.commands.skills.skills_list"
       },
       {
         "client_operations": [],

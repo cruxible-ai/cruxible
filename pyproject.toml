@@ -5,14 +5,14 @@ build-backend = "hatchling.build"
 [project]
 name = "cruxible"
 version = "0.6.1"
-description = "Governed state for AI agents: deterministic proposals, signed approvals, provenance, and reproducible accepted generations."
+description = "Hard state for AI agents: typed, governed, durable shared state with evidence, signed approvals, and receipts, served over a CLI, an MCP server, and a Python SDK."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"
 authors = [
     {name = "Cruxible LLC"},
 ]
-keywords = ["ai-agents", "hard-state", "state-management", "ontology", "knowledge-as-code", "governance", "provenance", "mcp", "workflows", "deterministic", "receipts"]
+keywords = ["ai-agents", "agent-memory", "agent-skills", "hard-state", "state-management", "ontology", "knowledge-as-code", "governance", "provenance", "mcp", "mcp-server", "claude-code", "workflows", "deterministic", "receipts"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
@@ -95,15 +95,28 @@ cruxible-mcp = "cruxible_core.entrypoints:mcp"
 # `cruxible-server` console-script (removed in wi-server-cli-verb-consistency).
 
 [project.urls]
-Homepage = "https://github.com/cruxible-ai/cruxible"
-Documentation = "https://github.com/cruxible-ai/cruxible/tree/main/docs"
+Homepage = "https://cruxible.ai"
+Documentation = "https://docs.cruxible.ai"
 Repository = "https://github.com/cruxible-ai/cruxible"
+Issues = "https://github.com/cruxible-ai/cruxible/issues"
+Changelog = "https://github.com/cruxible-ai/cruxible/blob/main/CHANGELOG.md"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/cruxible_core"]
 # The built console (scripts/build_console.py) is Git-ignored, so hatch would
 # leave it out; artifacts ship it whenever it exists at build time.
 artifacts = ["src/cruxible_core/console_dist/**"]
+
+[tool.hatch.build.targets.wheel.force-include]
+# The five core agent skills ship inside the wheel (read by `cruxible skills
+# install` and the MCP Skills extension through cruxible_core.agent_skills);
+# skills/ stays their single source. The sdist carries skills/ as a tracked
+# directory, so a wheel built from it finds them at the same paths.
+"skills/survey" = "cruxible_core/bundled_skills/survey"
+"skills/create-state" = "cruxible_core/bundled_skills/create-state"
+"skills/automate-state" = "cruxible_core/bundled_skills/automate-state"
+"skills/adopt-kit" = "cruxible_core/bundled_skills/adopt-kit"
+"skills/review-state" = "cruxible_core/bundled_skills/review-state"
 
 [tool.hatch.build.targets.sdist]
 # `uv build` makes the wheel from the sdist, so the sdist must carry it too.

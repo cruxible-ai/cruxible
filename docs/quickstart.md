@@ -75,6 +75,14 @@ any other Agent Skills host:
 npx skills add cruxible-ai/cruxible
 ~~~
 
+Or, with no Node and no network, copy the exact skills your installed
+`cruxible` ships (version-locked to the CLI) into `.agents/skills/`, or into
+`.claude/skills/` with `--claude`:
+
+~~~bash
+cruxible skills install            # or: cruxible skills install --claude
+~~~
+
 Then ask your agent to run `/survey`. It reads your repo and docs, proposes the
 handful of recurring kinds and fields worth holding as shared state, applies
 `.cruxible/vocabulary.yaml`, seeds your first 5-10 real cited decisions and
