@@ -372,7 +372,10 @@ def security_judgment(client: TestClient, instance_id: str, workspace: Path) -> 
     """The security kit's app-level judgment pair, one occurrence, one CVE and the cited code."""
 
     fields = [
-        _field("security.occurrence.slug", key=True),
+        _field("security.inventory.slug", key=True),
+        _field("security.component.slug", key=True),
+        _field("security.occurrence.inventory", objects=("security.inventory",)),
+        _field("security.occurrence.component", objects=("security.component",)),
         _field("security.vulnerability.cve_id", key=True),
         _field("security.app_exposure.occurrence", objects=("security.occurrence",)),
         _field("security.app_exposure.vulnerability", objects=("security.vulnerability",)),
@@ -387,7 +390,12 @@ def security_judgment(client: TestClient, instance_id: str, workspace: Path) -> 
         ),
     ]
     kinds = {
-        "security.occurrence": ["security.occurrence.slug"],
+        "security.inventory": ["security.inventory.slug"],
+        "security.component": ["security.component.slug"],
+        "security.occurrence": [
+            "security.occurrence.inventory",
+            "security.occurrence.component",
+        ],
         "security.vulnerability": ["security.vulnerability.cve_id"],
         "security.app_exposure": [
             "security.app_exposure.occurrence",
@@ -403,17 +411,20 @@ def security_judgment(client: TestClient, instance_id: str, workspace: Path) -> 
         encoding="utf-8",
     )
     cx = _connect(client, instance_id, workspace)
-    seeded = (
-        cx.changes(because="The SBOM import and OSV, as the page's run left them.")
-        .set(
-            "security.occurrence/sbom.cdx.json--pkg-pypi-pyyaml-5.1",
-            "slug",
-            "sbom.cdx.json--pkg-pypi-pyyaml-5.1",
-        )
+    seeded_base = (
+        cx.changes(because="Seed inventory, component, and vulnerability.")
+        .set("security.inventory/sbom.cdx.json", "slug", "sbom.cdx.json")
+        .set("security.component/pkg-pypi-pyyaml-5.1", "slug", "pkg-pypi-pyyaml-5.1")
         .set("security.vulnerability/cve-2020-14343", "cve_id", "CVE-2020-14343")
         .write()
     )
-    assert seeded.status == "accepted", seeded
+    assert seeded_base.status == "accepted", seeded_base
+    w = cx.world()
+    seeded_occ = w.security.occurrence.define(
+        inventory=w.security.inventory["sbom.cdx.json"],
+        component=w.security.component["pkg-pypi-pyyaml-5.1"],
+    ).write(because="The SBOM import, as the page's run left it.")
+    assert seeded_occ.status == "accepted", seeded_occ
     return cx
 
 

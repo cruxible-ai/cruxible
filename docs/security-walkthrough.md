@@ -632,8 +632,8 @@ with Cruxible.connect() as cx:
     w = cx.world()
     outcome = (
         w.security.app_exposure.define(
-            occurrence="security.occurrence/sbom.cdx.json--pkg-pypi-pyyaml-5.1",
-            vulnerability="security.vulnerability/cve-2020-14343",
+            occurrence=w.security.occurrence["sbom.cdx.json--pkg-pypi-pyyaml-5.1"],
+            vulnerability=w.security.vulnerability["cve-2020-14343"],
         )
         .set(
             justification="vulnerable_code_not_in_execute_path",

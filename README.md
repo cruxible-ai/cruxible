@@ -138,8 +138,8 @@ from cruxible_client import Cruxible, FileEvidence
 with Cruxible.connect() as cx:
     w = cx.world()  # typed against .cruxible/world.pyi
     w.security.app_exposure.define(
-        occurrence="security.occurrence/sbom.cdx.json--pkg-pypi-pyyaml-5.1",
-        vulnerability="security.vulnerability/cve-2020-14343",
+        occurrence=w.security.occurrence["sbom.cdx.json--pkg-pypi-pyyaml-5.1"],
+        vulnerability=w.security.vulnerability["cve-2020-14343"],
     ).set(
         justification="vulnerable_code_not_in_execute_path",
         evidence=FileEvidence(
@@ -167,9 +167,10 @@ Guidance: document:security.guidance.dependency (Judging a dependency exposure)
 
 ### 3. When inputs move, re-check only what changed
 
-When `PyYAML` is upgraded and the pipeline runs again, only the changed
-package and advisory are written; every other package and judgment is
-re-checked and left alone:
+When `PyYAML` is upgraded and the pipeline runs again, only the changed package
+and advisory are written; the attention Line posts only the 1 new unjudged
+exposure to the inbox while existing ones deduplicate and every other package
+and settled judgment stays untouched:
 
 ```text
 $ cruxible runbook run security.start
@@ -177,12 +178,20 @@ $ cruxible runbook run security.start
    2  Line:security.osv-query                    written 1; unchanged 178
    3  Line:security.kev-triage                   written 0; unchanged 179
    4  Line:security.epss-triage                  written 0; unchanged 537
+   5  Line:security.exposure-attention.unjudged  inbox 1 new, 6 seen again
 ```
 
 If someone instead edits the cited line in `dockerized_labs/a9_uckv_lab/app.py`,
 `cruxible next` brings that specific judgment back as `citation_drifted` so a
-later session re-verifies it instead of trusting a stale waiver. Every field
-keeps its signed history and provenance:
+later session re-verifies it instead of trusting a stale waiver:
+
+```text
+$ cruxible next
+repair  citation_drifted  Claim:CLM-34cb42d7...  next=cruxible.rebind
+  repair: cruxible rebind CLM-34cb42d7... --because '<TEXT>'
+```
+
+Every field keeps its signed history and provenance:
 
 ```text
 $ cruxible get security.app_exposure/sbom.cdx.json--pkg-pypi-pyyaml-5.1--cve-2020-14343 --detail history
