@@ -83,6 +83,13 @@ def _server_listing_failures(path: Path, core_version: str) -> list[str]:
     failures: list[str] = []
     if listing.get("version") != core_version:
         failures.append(f"{path.name} version {listing.get('version')} != cruxible {core_version}")
+    description = listing.get("description")
+    if not isinstance(description, str) or not description or len(description) > 100:
+        actual = len(description) if isinstance(description, str) else type(description).__name__
+        failures.append(
+            f"{path.name} description must be a non-empty string of at most 100 characters "
+            f"(got {actual})"
+        )
     packages = [
         package
         for package in listing.get("packages") or ()
