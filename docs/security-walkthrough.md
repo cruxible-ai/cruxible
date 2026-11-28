@@ -1,10 +1,28 @@
 # Security walkthrough
 
-Point Cruxible at a repository, import its dependencies from an SBOM, pull
-live vulnerability intelligence (OSV, CISA KEV, and FIRST EPSS), judge
-exposures under two-principal cosign review, and export deterministic VEX.
-Every answer traces back to its source, and your coding agent can drive both
-dependency triage and code audits with the kit's **`security-audit` skill**.
+Point Cruxible at a repository, import its dependency list, check every package
+against public vulnerability feeds, review whether your code actually reaches
+each bug under two-principal cosign, and export a machine-readable triage
+report. Every answer traces back to its source, and your coding agent can drive
+both dependency triage and code audits with the kit's **`security-audit` skill**.
+
+You do not need to be a security specialist to follow this walkthrough: it uses
+standard vulnerability-triage feeds as a real-world example of Cruxible's
+automated pipelines, verified absences, and code-cited judgments.
+
+<details markdown="1">
+<summary>New to these security terms? (6-term cheat sheet)</summary>
+
+| Term | Plain-English meaning |
+|---|---|
+| **SBOM** (*CycloneDX / SPDX*) | **Software Bill of Materials**: a standard JSON inventory listing every library and exact version your project depends on. |
+| **OSV** | **Open Source Vulnerabilities** (`osv.dev`): an open database mapping exact package versions to known security flaws (**CVE** IDs, plus ecosystem-specific **GHSA** and **PYSEC** advisories). |
+| **CISA KEV** | **Known Exploited Vulnerabilities**: the U.S. government's list of vulnerabilities confirmed to be actively exploited in the wild ("fix immediately"). |
+| **FIRST EPSS** | **Exploit Prediction Scoring System**: a daily 0-to-1 probability score estimating how likely a vulnerability is to be exploited in the next 30 days. |
+| **VEX** (*OpenVEX*) | **Vulnerability Exploitability eXchange**: a standard JSON report stating which listed vulnerabilities do or do not actually affect your app and why, so downstream teams and scanners stop re-flagging verified false positives. |
+| **SARIF** | Standard JSON output format emitted by static-analysis code scanners (such as CodeQL or Semgrep). |
+
+</details>
 
 ### What you'll have by the end
 
@@ -12,28 +30,30 @@ dependency triage and code audits with the kit's **`security-audit` skill**.
   providers (`cruxible-provider-web`, `security-osv-provider`,
   `security-sarif-provider`), installed in a single reviewed proposal.
 - Automated Lines adopted with zero JSON authoring (`cruxible kit adopt`) that
-  import your CycloneDX or SPDX SBOM and query OSV, CISA KEV, and FIRST EPSS,
-  recording both hits and verified absences.
-- An urgent exposure queue in `security.urgent_exposures` and `cruxible next`,
-  plus reviewed `not_affected` and `affected` judgments backed by exact code
-  citations.
+  import your project's dependency list (a CycloneDX or SPDX SBOM) and query
+  public vulnerability feeds (OSV, CISA KEV, and FIRST EPSS), recording both
+  matches and verified absences.
+- A prioritized exposure queue in `security.urgent_exposures` and
+  `cruxible next`, plus reviewed `not_affected` and `affected` judgments backed
+  by exact code citations.
 - The **`security-audit` skill** wired into your coding agent for separated
-  Reporter, Verifier, and Approver sessions, plus deterministic OpenVEX export
-  via `cruxible kit run security:export-vex`.
+  Reporter, Verifier, and Approver sessions, plus deterministic triage report
+  export (OpenVEX) via `cruxible kit run security:export-vex`.
 
 ### What you'll do
 
 1. Install Cruxible, initialize your repo with two-principal cosign, and add
    `security:1.4.0` from GHCR in one proposal.
 2. Inspect the repo with `cruxible kit run security:init-plan` and generate a
-   CycloneDX JSON SBOM.
+   JSON dependency inventory (a CycloneDX SBOM).
 3. Adopt the kit's Lines, Runbooks, and daily Trigger with `cruxible kit adopt`
-   and run `security.start`.
+   and run `security.start` to pull vulnerability, exploitation, and risk feeds.
 4. Query `security.urgent_exposures`, inspect admitted evidence, and record
    reviewed judgments via the typed Python SDK, MCP, CLI, or the
    `security-audit` skill.
-5. Export OpenVEX and verify how `security.maintain` and `security.osv-unkeyed`
-   keep state current without turning failed or unkeyed reads into "none".
+5. Export an OpenVEX triage report and verify how `security.maintain` and
+   `security.osv-unkeyed` keep state current without turning failed or unkeyed
+   reads into "none".
 
 ### Prerequisites
 
@@ -142,10 +162,11 @@ Commit it: rerun the same command with --commit --at 962fd893443a
 
 You can also install from a local checkout of the
 [kits repository](https://github.com/cruxible-ai/cruxible-kits) by passing its
-path (`../cruxible-kits/kits/security`) instead of `security`. The **providers**
-are the packages that fetch and parse sources: `security-osv-provider` for SBOM
-parsing and OSV queries, `cruxible-provider-web` for CISA KEV and FIRST EPSS,
-and `security-sarif-provider` for scanner output.
+path (`../cruxible-kits/kits/security`) instead of `security`. The **providers** are the packages that fetch and parse sources:
+`security-osv-provider` for dependency-list (SBOM) parsing and OSV
+vulnerability queries, `cruxible-provider-web` for CISA KEV (actively exploited
+catalog) and FIRST EPSS (exploitation-probability scores), and
+`security-sarif-provider` for static-analysis scanner reports (SARIF).
 
 Commit the install. In Cruxible `0.6`, `kit add security --commit` prepares all
 three provider environments and proposes them together with the kit's
@@ -228,8 +249,9 @@ SDK: cruxible python SCRIPT (types: .cruxible/world.pyi)
 ## Step 3: Plan and generate your SBOM
 
 The kit ships a read-only `init-plan` script that inspects your repository
-(ecosystems, existing SBOMs, SARIF files, Dockerfiles, and Git remote) and
-prints the exact adoption plan for your workspace:
+(ecosystems, existing SBOM dependency inventories, static-analysis SARIF files,
+Dockerfiles, and Git remote) and prints the exact adoption plan for your
+workspace:
 
 ~~~text
 $ cruxible kit run security:init-plan
@@ -257,9 +279,10 @@ cruxible next
 cruxible kit run security:export-vex -- --format openvex -o vex.openvex.json
 ~~~
 
-The kit reads dependencies from a CycloneDX JSON or SPDX 2.2/2.3 JSON **SBOM**
-(software bill of materials) and queries OSV.dev for every package URL
-(`pkg:pypi/...`) it lists. For pygoat's `requirements.txt`:
+The kit reads your dependencies from a CycloneDX JSON or SPDX 2.2/2.3 JSON
+**SBOM** (software bill of materials) and queries OSV.dev for every **package
+URL** (`purl`, a standard identifier like `pkg:pypi/django@4.2` that names
+ecosystem, package, and version) it lists. For pygoat's `requirements.txt`:
 
 ~~~bash
 uvx --from cyclonedx-bom cyclonedx-py requirements requirements.txt --of JSON -o sbom.cdx.json
@@ -480,9 +503,10 @@ Runbook security.start: completed  [RBR-b0247820e28e...]
       written 0 (settled 0, proposed 0); unchanged 0; refused 0; inbox 0
 ~~~
 
-32 components, 181 vulnerabilities from OSV, 181 KEV inverse records (none of
-pygoat's CVEs is on CISA KEV), and 543 EPSS Claims (score, percentile, and date
-for each CVE), all settled automatically under the approved Mandates.
+32 components, 181 vulnerabilities from OSV, 181 verified KEV absence records
+(confirming none of pygoat's CVEs appears on CISA's actively-exploited list),
+and 543 EPSS Claims (30-day exploitation probability score, percentile, and
+date for each CVE), all settled automatically under the approved Mandates.
 
 With the Lines enabled and `security.maintain-daily` adopted, facts stay
 current on the schedule:
@@ -516,7 +540,8 @@ security.maintain`.
 ## Step 6: Ask your questions and inspect evidence
 
 **What do we look at first?** `security.urgent_exposures` lists every unjudged
-exposure, KEV-listed first, then by EPSS score:
+exposure, sorting actively exploited vulnerabilities (CISA KEV) first and then
+highest 30-day exploitation probability (EPSS score):
 
 ~~~text
 $ cruxible query --name security.urgent_exposures --limit 5
@@ -611,11 +636,13 @@ next: cruxible get Document:security.guidance.dependency --detail body
 ~~~
 
 In short: read the code that uses the package, and cite the passage that
-decides it. A judgment is one write of two changes: `define` (create) the
+decides it (by single-line quote `PATH#TEXT`, or by 1-indexed line range
+`FileEvidence(file=PATH, lines=(START, END))` / `--evidence-file
+PATH:START-END`). A judgment is one write of two changes: `define` (create) the
 `security.app_exposure` pair keyed by the occurrence and the vulnerability, and
-`set` either its `justification` (`not_affected`, with a VEX reason) or its
-`verdict` (`affected`). It is written with `accept="never"`, and `reviewer`
-inspects and approves it.
+`set` either its `justification` (`not_affected`, with a standard VEX reason
+explaining why) or its `verdict` (`affected`). It is written with
+`accept="never"`, and `reviewer` inspects and approves it.
 
 ### Judgment 1: PyYAML 5.1 (`CVE-2020-14343`) via typed Python SDK or MCP
 
@@ -824,9 +851,10 @@ to approve.
 
 ## Step 8: Export OpenVEX and keep facts current
 
-Export deterministic OpenVEX (or `--format cyclonedx-vex`) directly from
-accepted state. Every statement carries the exact generation, Git OID, Claim
-IDs, and Capture IDs that back it:
+Export a deterministic **OpenVEX** triage report (or `--format cyclonedx-vex`)
+directly from accepted state so downstream teams and scanners know which listed
+vulnerabilities affect your app and why. Every statement carries the exact
+generation, Git OID, Claim IDs, and Capture IDs that back it:
 
 ~~~text
 $ cruxible kit run security:export-vex -- --format openvex -o vex.openvex.json
@@ -916,11 +944,12 @@ nodes:
 ~~~
 
 One gap has no worklist row: the kit keys vulnerabilities by CVE ID, so an OSV
-advisory with no CVE alias (a GHSA-only or PYSEC-only advisory) has no
-vulnerability Subject and no Claim. The `security.osv-unkeyed` Line posts one
-summary inbox item for them, pointing at the OSV match document that lists
-every unkeyed advisory. On pygoat that is 10 advisories (for `certifi`,
-`cryptography`, `pillow`, `pyjwt`, and `sqlparse`):
+advisory with no CVE alias (an ecosystem-only advisory such as GitHub's
+`GHSA-...` or Python's `PYSEC-...`) has no vulnerability Subject and no Claim.
+The `security.osv-unkeyed` Line posts one summary inbox item for them, pointing
+at the OSV match document that lists every unkeyed advisory. On pygoat that is
+10 advisories (for `certifi`, `cryptography`, `pillow`, `pyjwt`, and
+`sqlparse`):
 
 ~~~text
 $ cruxible inbox list --line security.osv-unkeyed
