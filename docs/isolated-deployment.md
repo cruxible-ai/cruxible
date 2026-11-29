@@ -75,6 +75,11 @@ Two daemons over one state root is the failure this prevents: they hold the same
 SQLite files and the same ledger, they race the accepted tree, and a `/version`
 probe after a restart can be answered by either image.
 
+One daemon can host multiple instances under that single state root; you only
+need a second daemon when you want separate auth, capability-ceiling, OS-user,
+or binary-version isolation (see
+[Instances, kits, and daemons](building-team-knowledge.md#instances-kits-and-daemons)).
+
 ## Stopping a deployed daemon
 
 Stop it with the verb, not with a signal:

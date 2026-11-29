@@ -330,6 +330,36 @@ covers the file's format, its value types, and changing fields safely. Either
 way, start from the questions your team needs answered, and add fields as
 those questions arrive.
 
+## Instances, kits, and daemons
+
+When a second domain arrives (for example, vulnerability triage alongside
+project tracking, or a second repository on the same machine), there are three
+ways to organize it. Choosing deliberately avoids both noisy instances and
+unnecessary daemons:
+
+| Topology | What is shared | What is isolated | Use it when... |
+|---|---|---|---|
+| **Composed kits/vocabularies in one instance** | One Git ledger, one principal roster and approval policy, one `orient`/`next` queue, one `.cruxible/` workspace and floor | Namespaced kinds (`dev.*`, `biz.*`, `security.*`) | The domains belong to the same project, share trust and governance, and need typed cross-references or premise cascades between Subjects (for example, `security.inventory` pointing at `it.asset`, or `biz.initiative` pointing at `dev.track`). |
+| **Multiple instances on one daemon** | One `cruxible server` process, one login service, one socket, one state root, one binary version and auth posture | Separate Git ledgers, retention windows, principals, approval policies, bearer credentials, Lines/Triggers, `orient`/`next` queues, and workspaces | **The default for a laptop or team host.** Different repositories, or domains on the same project that do not need cross-links and should keep separate approval policies, credentials, PII boundaries, or churn rates. |
+| **Multiple daemons on one host** | Only the machine | Separate OS process, state root, binary version, `--capability-ceiling`, and `--auth` posture | Only when you need process, auth, OS-user, or version isolation (for example, running a pinned production daemon beside a development checkout, or separating an `--auth` daemon from a local dev socket; see [Isolated deployment](isolated-deployment.md)). |
+
+The deciding line between **one instance** and **two instances on the same
+daemon** is whether the two domains need typed edges and cascades across each
+other:
+
+- **Need cross-links?** Compose them in one instance so a change in one domain
+  can wake dependent Claims in the other.
+- **No cross-links needed?** Put them in separate instances on the same daemon.
+  There is no extra daemon overhead, and each instance keeps its own `orient`
+  and `next` surface, bearer credentials, approval policy, floor export, and
+  64-generation retention window.
+
+Keep one workspace rule in mind: a directory holds a single `.cruxible/`
+binding, so one workspace folder attaches to at most one instance at a time. If
+two instances on the same daemon track different aspects of the same repository,
+give the second instance its own small workspace folder (or run it without a
+workspace).
+
 ## Mistakes we made ourselves
 
 Cruxible's own project knowledge is kept in Cruxible, and we made each of these
