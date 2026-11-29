@@ -123,8 +123,15 @@ which holds until `cruxible context use --principal owner`.
 
 The reviewer is normally a second agent: it reads each proposal (`cruxible
 proposal review`) and approves or rejects it, so no agent lands its own work.
-That is a convention between agents, not a security boundary: both keys are
-files your OS user can read, and nothing stops one process from using both.
+On a single laptop, that is a workflow convention rather than hard enforcement
+against a rogue agent: both keys are files your OS user can read, so nothing at
+the OS layer stops one process from invoking both. In practice it still catches
+reasoning mistakes with a fresh review context, and standard coding-agent
+harnesses surface the commands an agent runs, making an attempt to sign as
+`reviewer` obvious. For hard enforcement against an untrusted agent, run the
+daemon and reviewer key in separate OS users or containers with `--auth` and a
+`governed_write` credential ([Isolated deployment](isolated-deployment.md),
+[Review and governance](review-and-governance.md#what-approval-protects-and-what-it-doesnt)).
 
 **One owner, no reviewer.** `cruxible init --principal-id owner` alone leaves
 the policy `self_approval_allowed`: `init` installs `base 1.0.0` immediately,
