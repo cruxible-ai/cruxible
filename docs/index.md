@@ -2,23 +2,21 @@
 
 **The state layer that lets agents earn autonomy.**
 
-Cruxible is a **local-first, Git-backed state engine** (CLI, MCP server, and
-Python SDK) that splits ongoing work into a **fast path** and a **slow path**,
-letting agents treat domain knowledge like what they're trained for: typed,
-reviewable code. Your code, docs, APIs, and databases stay the sources of
-truth: typed claims hold the settled facts with pointers and retained Captures
-of any evidence (code, Markdown, API responses, scanners, sensors, experiments,
-or custom models), reasoning stays in plain Markdown to read and grep, and
-deterministic Python pipelines keep that state aligned with reality at zero LLM
-tokens.
+Cruxible is a **local-first, Git-backed state engine** for AI agents (CLI, MCP
+server, and Python SDK). Replace sprawling Markdown with coherent, reviewable
+claims that compound across runs, compile repeatable work into deterministic
+Python pipelines, and graduate proven workflows from review to unattended
+execution.
 
-Reviewed judgments stay pinned to their cited pointers, retained Captures, and
-upstream premises so future runs and swarms inherit settled truth minimally,
-amortizing compute across sessions and waking the slow path only for what moved
-when overturned by new data or a smarter model. No LLM runs inside Cruxible:
-your team and agents supply the judgment, pinned providers supply retrieval and
-computation, and Cruxible checks, records, and serves accepted state with a
-signed Git ledger and per-field history.
+Your code, docs, APIs, and databases stay the sources of truth: typed claims
+hold the settled facts with file pointers and retained Captures of any
+evidence, while long-form notes stay in plain Markdown to read and grep.
+Reviewed judgments stay pinned to their evidence and upstream premises so
+future runs and swarms inherit settled truth minimally, amortizing compute
+across sessions and waking the slow path only for what moved. No LLM runs
+inside Cruxible: your team and agents supply the judgment, pinned providers
+supply retrieval and computation, and Cruxible checks, records, and serves
+accepted state with a signed Git ledger and per-field history.
 
 ## Start here
 

@@ -27,15 +27,11 @@
 
 **The state layer that lets agents earn autonomy.**
 
-Cruxible is a **local-first, Git-backed state engine** (CLI, MCP server, and
-Python SDK) that splits ongoing work into a **fast path** and a **slow path**,
-letting your agents treat domain knowledge like what they're trained for:
-typed, reviewable code. Your code, docs, APIs, and databases stay the sources
-of truth: typed claims hold the settled facts with pointers and retained
-Captures of whatever evidence they rest on (code, Markdown, API responses,
-scanner runs, sensor streams, or model outputs), reasoning stays in plain
-Markdown to read and grep, and deterministic Python pipelines keep that state
-aligned with reality.
+Cruxible is a **local-first, Git-backed state engine** for AI agents (CLI, MCP
+server, and Python SDK). Replace sprawling Markdown with coherent, reviewable
+claims that compound across runs, compile repeatable work into deterministic
+Python pipelines, and graduate proven workflows from review to unattended
+execution.
 
 <p align="center">
   <a href="https://cruxible.ai">
@@ -43,18 +39,19 @@ aligned with reality.
   </a>
 </p>
 
-- **Fast path at zero LLM tokens:** deterministic Python Lines capture live
-  observations from APIs, scanners, sensors, experiments, or custom models
-  (keeping high-rate telemetry in an exhaust journal outside the ledger), mark
-  failed sources `unknown` instead of "none", and graduate from `observe` to
-  `propose` to `settle` under scoped, expiring mandates.
-- **Slow path that amortizes compute:** people and parallel agents investigate
-  once and propose narrow, typed judgments backed by cited pointers or retained
-  Captures into a signed Git ledger (no silent overwrites, no two-page essays
-  to audit). Future runs inherit settled truth instead of re-paying to
-  rediscover it from prose, so spending compute permanently improves your state.
+- **Fast path at zero LLM tokens:** compile repeatable retrieval, analysis,
+  simulations, or custom models into deterministic Python Lines (keeping
+  high-rate telemetry in an exhaust journal outside the ledger), mark failed
+  sources `unknown` instead of "none", and graduate from `observe` to `propose`
+  to `settle` under scoped, expiring mandates.
+- **Slow path that stays coherent and amortizes compute:** your code, docs,
+  APIs, and databases stay the sources of truth. People and parallel agents
+  investigate once and propose narrow, typed claims backed by file pointers or
+  retained Captures of any evidence (no Markdown sprawl, no two-page essays to
+  audit), while long-form notes stay in plain Markdown and future runs inherit
+  settled truth.
 - **Falsifiable and valid until inputs move:** every judgment pins its cited
-  passages, retained Captures, and upstream premises. When one is overturned by
+  pointers, retained Captures, and upstream premises. When one is overturned by
   new data, a file edit, or a smarter model, only the claims and dependent work
   resting on it wake back up on the slow path; everything else stays current.
 
