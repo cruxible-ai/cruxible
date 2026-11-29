@@ -1,20 +1,18 @@
 # Cruxible documentation
 
-Cruxible is a knowledge layer worth building. It aligns teams, agent swarms,
-and future runs on shared, grounded state by letting agents treat domain
-knowledge like code. Your code, docs, and databases remain the sources of truth:
-typed state holds the structured claims and decisions pointing to them,
+Cruxible is a **local-first, Git-backed state engine** (CLI, MCP server, and
+Python SDK) that aligns teams, agent swarms, and future runs on shared,
+grounded state. Your code, docs, and databases stay the sources of truth:
+Cruxible holds the typed claims and reviewed decisions pointing to them,
 reasoning stays in plain Markdown to read and grep, and deterministic Python
-pipelines seed and refresh observations from reality (APIs, sensors,
-experiments, scanners, or custom models) at zero LLM tokens.
+pipelines refresh live observations from APIs, sensors, experiments, scanners,
+or custom models at zero LLM tokens.
 
-Cruxible marries typed state with your Markdown notes, code, and databases:
-prose and source records stay where they live, while Cruxible keeps reviewed
-judgments pinned to live observations and cited passages so they are retrieved
-minimally and re-open only when reality or a premise moves. No language model
-runs inside Cruxible. Your team and agents supply the judgment, pinned
-providers supply domain retrieval and computation, and Cruxible checks,
-records, and serves it back with full history.
+Reviewed judgments stay pinned to their cited passages, live observations, and
+upstream premises so future runs retrieve settled truth minimally and re-open
+only what moved. No LLM runs inside Cruxible: your team and agents supply the
+judgment, pinned providers supply retrieval and computation, and Cruxible
+checks, records, and serves accepted state with full Git-backed history.
 
 ## Start here
 
@@ -33,9 +31,10 @@ records, and serves it back with full history.
   decision and two roadmap items across coding-agent sessions, edit the cited
   doc to trigger `citation_drifted`, supersede the decision so only dependent
   work wakes up, and install the `project-state` skill.
-- [Security walkthrough](security-walkthrough.md): import an SBOM, pull OSV,
-  CISA KEV, and FIRST EPSS automatically, and run the kit's `security-audit`
-  skill under two-principal cosign review.
+- [Security walkthrough](security-walkthrough.md): import a project's
+  dependency list (SBOM), pull public vulnerability and exploitation feeds
+  (OSV, CISA KEV, and FIRST EPSS) automatically, and run the kit's
+  `security-audit` skill under two-principal cosign review.
 - [IoT fleet walkthrough](iot-fleet-walkthrough.md): run a deterministic EWMA
   telemetry Line over a camera hub and three cameras, absorb a transient spike
   at zero LLM tokens, and wake `cruxible next` on a sustained thermal fault and

@@ -27,15 +27,11 @@
 
 **A knowledge layer worth building.**
 
-Cruxible aligns organizations, agent swarms, and future runs on shared, grounded
-state by letting your agents treat domain knowledge like what they're trained
-for: typed, Git-versioned, reviewable code. Your code, docs, and databases
-remain the sources of truth: typed state holds the structured claims and
-decisions pointing to them, reasoning stays in plain Markdown to read and grep,
-and deterministic Python pipelines seed and refresh observations from reality
-(APIs, analyzers, experiments, or custom models). Reviewed judgments stay pinned
-to their evidence and live observations, retrieved minimally and valid until the
-underlying facts or premises move.
+Cruxible is a **local-first, Git-backed state engine** (CLI, MCP server, and
+Python SDK) that aligns teams, agent swarms, and future runs on shared,
+grounded state. Your code, docs, and databases stay the sources of truth:
+Cruxible holds the typed claims and reviewed decisions pointing to them, backed
+by a signed Git ledger with per-field history.
 
 <p align="center">
   <a href="https://cruxible.ai">
@@ -43,30 +39,21 @@ underlying facts or premises move.
   </a>
 </p>
 
-It lets you:
+- **Keep live facts fresh at zero LLM tokens:** deterministic Python pipelines
+  pull observations from APIs, scanners, sensors, experiments, or custom models
+  (keeping high-rate telemetry in an exhaust journal outside the ledger) and
+  mark failed sources `unknown` instead of "none".
+- **Investigate once, share across teams and swarms:** people and parallel
+  agents propose narrow typed judgments backed by cited code or plain Markdown,
+  so future sessions retrieve settled truth minimally instead of rediscovering
+  it from prose.
+- **Re-open only what moved:** every judgment pins its cited passages, live
+  observations, and upstream premises. When one changes, only the claims and
+  tasks resting on it wake up; everything else stays current.
 
-- **Separate fast observations from slower judgments:** deterministic Python
-  pipelines run on a fast path (keeping high-rate telemetry and run logs in an
-  exhaust journal outside the ledger) to pull live facts from APIs, sensors,
-  experiments, scanners, or custom models at zero LLM tokens, marking failed
-  sources `unknown`.
-- **Investigate once, align teams and swarms:** people and parallel agents
-  propose narrow typed judgments pinned to exact evidence (no silent clobbers,
-  no two-page essays to audit), so future runs retrieve settled truth minimally
-  instead of rediscovering it from company prose.
-- **Falsifiable and valid until inputs move:** when a cited file, live
-  observation, or upstream premise is overturned by new data or a smarter model,
-  only the judgments and dependent work resting on it re-open; everything else
-  stays current.
-
-No LLM runs inside Cruxible. Everything runs locally on Linux (x86-64) and
-macOS (Apple silicon) with Python 3.11+ (Windows via WSL2), backed by a signed
-Git ledger with per-field history.
-
-**Try it on your own repo in ~60 seconds:** install Cruxible and the core skills
-below, ask your coding agent to run `/survey`, and open `cruxible console` to
-inspect a live, cited State graph of your repository's real decisions and
-dependencies.
+No LLM runs inside Cruxible. Try it on your own repo in ~60 seconds below, ask
+your agent to run `/survey`, and open `cruxible console` to inspect a live State
+graph of your project.
 
 ## Install and start
 
