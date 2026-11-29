@@ -29,9 +29,11 @@
 
 Cruxible is a **local-first, Git-backed state engine** (CLI, MCP server, and
 Python SDK) that aligns teams, agent swarms, and future runs on shared,
-grounded state. Your code, docs, and databases stay the sources of truth:
-Cruxible holds the typed claims and reviewed decisions pointing to them, backed
-by a signed Git ledger with per-field history.
+grounded state by letting your agents treat domain knowledge like what they're
+trained for: typed, reviewable code. Your code, docs, and databases stay the
+sources of truth: typed claims hold the settled facts, reasoning stays in plain
+Markdown to read and grep, and deterministic Python pipelines keep that state
+aligned with reality.
 
 <p align="center">
   <a href="https://cruxible.ai">
@@ -40,20 +42,23 @@ by a signed Git ledger with per-field history.
 </p>
 
 - **Keep live facts fresh at zero LLM tokens:** deterministic Python pipelines
-  pull observations from APIs, scanners, sensors, experiments, or custom models
-  (keeping high-rate telemetry in an exhaust journal outside the ledger) and
-  mark failed sources `unknown` instead of "none".
-- **Investigate once, share across teams and swarms:** people and parallel
-  agents propose narrow typed judgments backed by cited code or plain Markdown,
-  so future sessions retrieve settled truth minimally instead of rediscovering
-  it from prose.
-- **Re-open only what moved:** every judgment pins its cited passages, live
-  observations, and upstream premises. When one changes, only the claims and
-  tasks resting on it wake up; everything else stays current.
+  seed and refresh observations into state from APIs, scanners, sensors,
+  experiments, or custom models (keeping high-rate telemetry in an exhaust
+  journal outside the ledger) and mark failed sources `unknown` instead of
+  "none".
+- **Investigate once, align teams and swarms:** people and parallel agents
+  propose narrow typed judgments backed by cited code or plain Markdown into a
+  signed Git ledger (no silent overwrites, no two-page essays to audit), so
+  future runs retrieve settled truth minimally instead of rediscovering it from
+  prose.
+- **Falsifiable and valid until inputs move:** every judgment pins its cited
+  passages, live observations, and upstream premises. When one is overturned by
+  new data or a smarter model, only the claims and dependent work resting on it
+  re-open; everything else stays current.
 
 No LLM runs inside Cruxible. Try it on your own repo in ~60 seconds below, ask
-your agent to run `/survey`, and open `cruxible console` to inspect a live State
-graph of your project.
+your agent to run `/survey`, and open `cruxible console` to inspect a live,
+cited State graph of your repository's real decisions and dependencies.
 
 ## Install and start
 
