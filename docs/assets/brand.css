@@ -6,10 +6,14 @@
 :root {
   --crux-bg: #09090b;
   --crux-panel: #0f0f10;
+  --crux-code-bg: #0c0c0e;
   --crux-black: #000000;
   --crux-fg: #f2f0ea;
   --crux-muted: #a3a094;
+  --crux-output: #8e8b80;
+  --crux-accent: #2dd4bf;
   --crux-border: #58554b;
+  --crux-border-subtle: #2b2a26;
 }
 
 [data-md-color-scheme='slate'] {
@@ -26,9 +30,10 @@
   --md-typeset-color: var(--crux-fg);
   --md-typeset-a-color: var(--crux-fg);
 
-  /* Code: true black recess, warm text */
-  --md-code-bg-color: var(--crux-black);
-  --md-code-fg-color: #bfbdb6;
+  /* Code: recessed dark panel, crisp warm foreground */
+  --md-code-bg-color: var(--crux-code-bg);
+  --md-code-fg-color: #d6d3cb;
+  --md-code-hl-color: rgba(45, 212, 191, 0.12);
 
   --md-typeset-table-color: var(--crux-border);
   --md-footer-bg-color: var(--crux-bg);
@@ -81,9 +86,52 @@
   color: var(--crux-fg);
 }
 
-/* Code blocks: black panels with a hairline, like the site */
+/* Code blocks: recessed dark panels with subtle borders and readable terminal contrast */
 .md-typeset pre > code {
-  border: 1px solid var(--crux-border);
+  border: 1px solid var(--crux-border-subtle);
+  font-size: 0.79rem;
+  line-height: 1.55;
+}
+
+/* Console / terminal transcripts: make commands pop and dim output lines */
+.md-typeset .language-console pre > code,
+.md-typeset .highlight code {
+  color: var(--crux-fg);
+}
+.md-typeset .highlight .gp {
+  color: var(--crux-accent);
+  font-weight: 600;
+  user-select: none;
+}
+.md-typeset .highlight .go {
+  color: var(--crux-output);
+}
+.md-typeset .language-text pre > code {
+  color: var(--crux-output);
+  background-color: #09090b;
+}
+
+/* Native <details> disclosures for verbose example outputs */
+.md-typeset details {
+  background-color: var(--crux-panel);
+  border: 1px solid var(--crux-border-subtle);
+  padding: 0 0.9rem;
+  box-shadow: none;
+}
+.md-typeset details > summary {
+  background-color: transparent;
+  color: var(--crux-muted);
+  font-size: 0.82rem;
+  font-weight: 500;
+  padding: 0.55rem 0;
+  cursor: pointer;
+}
+.md-typeset details > summary:hover,
+.md-typeset details[open] > summary {
+  color: var(--crux-fg);
+}
+.md-typeset details > .highlight {
+  margin: 0.25rem 0 0.85rem;
 }
 
 /* Search input */

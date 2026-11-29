@@ -61,7 +61,7 @@ GHCR and installs 8 SubjectKinds (`dev.track`, `dev.roadmap_item`,
 
 Confirm the map with `cruxible orient`:
 
-~~~text
+~~~console
 $ cruxible orient
 Cruxible inst_82d5592d285545ee generation=2 at 8ab799c8ad94 ...
 Floor: .cruxible/floor at 8ab799c8ad94, current
@@ -126,7 +126,7 @@ w.write(track, decision, pool_item, ui_item, because="Session 1: ...")
 
 Run Session 1 and inspect the roadmap and queue:
 
-~~~text
+~~~console
 $ cruxible python demo_handoff.py --seed
 Seeded generation 3: decision + 2 roadmap items.
 
@@ -146,7 +146,7 @@ Everything is current and the attention queue is clean.
 Suppose someone updates `ARCHITECTURE.md` to record a storage migration from
 Postgres 16 to SQLite with Litestream without remembering to update the roadmap:
 
-~~~text
+~~~console
 $ cruxible python demo_handoff.py --edit-doc
 Updated ARCHITECTURE.md#Database to SQLite with Litestream.
 
@@ -172,7 +172,7 @@ Claims immediately with exact repair commands.
 Session 2 updates `dev.decision/primary-database` to `standing="superseded"`
 citing the new SQLite line in `ARCHITECTURE.md`:
 
-~~~text
+~~~console
 $ cruxible python demo_handoff.py --supersede
 Updated decision at generation 4. Run `cruxible next` to see affected items.
 

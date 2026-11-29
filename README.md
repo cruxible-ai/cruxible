@@ -111,7 +111,7 @@ verified absences (only marking "not actively exploited" when the full catalog
 loaded). Out of 181 findings, only the 7 high-risk unjudged exposures land in
 the inbox:
 
-```text
+```console
 $ cruxible runbook run security.start
    1  Line:security.sbom-import.app              written 32 (settled 32, proposed 0)
    2  Line:security.osv-query                    written 181 (settled 181, proposed 0)
@@ -153,7 +153,7 @@ with Cruxible.connect() as cx:
 A second agent (or human) acting as `reviewer` sees the domain guidance, the
 proposed verdict, and the cited line before signing off:
 
-```text
+```console
 $ CRUXIBLE_PRINCIPAL_ID=reviewer cruxible proposal review 54251d28...
 Guidance: document:security.guidance.dependency (Judging a dependency exposure)
   set ...pyyaml-5.1--cve-2020-14343 justification: vulnerable_code_not_in_execute_path  [verdict supported]
@@ -168,7 +168,7 @@ and advisory are written; the attention Line posts only the 1 new unjudged
 exposure to the inbox while existing ones deduplicate and every other package
 and settled judgment stays untouched:
 
-```text
+```console
 $ cruxible runbook run security.start
    1  Line:security.sbom-import.app              written 1; unchanged 31; retired 1
    2  Line:security.osv-query                    written 1; unchanged 178
@@ -181,7 +181,7 @@ If someone instead edits the cited line in `dockerized_labs/a9_uckv_lab/app.py`,
 `cruxible next` brings that specific judgment back as `citation_drifted` so a
 later session re-verifies it instead of trusting a stale waiver:
 
-```text
+```console
 $ cruxible next
 repair  citation_drifted  Claim:CLM-34cb42d7...  next=cruxible.rebind
   repair: cruxible rebind CLM-34cb42d7... --because '<TEXT>'
@@ -189,7 +189,7 @@ repair  citation_drifted  Claim:CLM-34cb42d7...  next=cruxible.rebind
 
 Every field keeps its signed history and provenance:
 
-```text
+```console
 $ cruxible get security.app_exposure/sbom.cdx.json--pkg-pypi-pyyaml-5.1--cve-2020-14343 --detail history
 justification
   proposed 2026-11-18 by owner, approved by reviewer  stated  vulnerable_code_not_in_execute_path

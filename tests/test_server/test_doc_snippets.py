@@ -461,6 +461,12 @@ NOT_RUN: dict[tuple[str, int], str] = {
         "excerpt from kits/project-state/examples/session-handoff/demo_handoff.py "
         "(omits imports, Cruxible.connect(), and the surrounding track definition)"
     ),
+    ("quickstart.md", 134): (
+        "project-state kit quickstart script (dev.decision / dev.roadmap_item vocabulary)"
+    ),
+    ("quickstart.md", 221): (
+        "project-state kit quickstart update script (dev.decision vocabulary)"
+    ),
 }
 
 #: docs whose python blocks are all fragments of a larger program.

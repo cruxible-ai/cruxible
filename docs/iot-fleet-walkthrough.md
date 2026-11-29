@@ -74,7 +74,7 @@ SDK (`w.fleet.site.define(...)`, `w.fleet.asset.define(...)`,
 `w.fleet.baseline.define(...)`) to commission `yard-north` in one atomic
 generation:
 
-~~~text
+~~~console
 $ cruxible python .cruxible/kits/iot-fleet/examples/camera-hub/seed_fleet.py
 Seeded yard-north (1 hub, 3 cameras, 4 sensors, 4 approved baselines).
 ~~~
@@ -120,7 +120,7 @@ In `hub-batch-01.json`, `cam-gate-01-temp` reports a single-sample `74.0 C`
 then pin a reviewed `condition=healthy` sign-off on `cam-dock-02` against its
 live `operating_state` and approved baseline (`--sign-off`):
 
-~~~text
+~~~console
 $ cruxible runbook run fleet.check
 Runbook fleet.check: completed  [RBR-4fe576e287f94b7e8cea1a2c9e221ac1]
    1  succeeded   Line:fleet.telemetry-ingest.hub  (via Procedure:fleet.telemetry-ingest, RUN-c2115416…)
@@ -152,7 +152,7 @@ Run `fleet.check`, wait a moment for the background `capture_landing` Triggers
 (`fleet.sensor-health.hub` and `fleet.anomaly-ingest.hub`) to settle sensor
 status and anomaly records, then run `fleet.attention` and check `cruxible next`:
 
-~~~text
+~~~console
 $ cp .cruxible/kits/iot-fleet/examples/camera-hub/hub-batch-02.json telemetry/hub.json
 $ cruxible runbook run fleet.check
 Runbook fleet.check: completed  [RBR-a8caaa5513bb4ad687010cca42fced8f]
@@ -169,7 +169,7 @@ Counts: written 0 (settled 0, proposed 0); unchanged 0; refused 0; inbox 2 new
 Now ask `cruxible next` and the kit's saved queries what needs human or agent
 judgment:
 
-~~~text
+~~~console
 $ cruxible next
 repair  claim_dependency_stale  Claim:CLM-d679f1aebdecd2a849fc97442a54f5fa  next=cruxible.claim.retire
   input changed: CLM-f0928eefd261c019af1a9cee57a3e11a  current=5c39f0aee63a  used=ff9bc92ee3c0  reasons=source_superseded

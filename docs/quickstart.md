@@ -127,14 +127,12 @@ We chose PostgreSQL 16 over SQLite for the API service so multiple workers
 can write concurrently with ACID transactions and native JSONB indexes.
 ~~~
 
-Run `cruxible python` to record two things atomically: a short structured
-decision citing `## Database` by heading path, and a roadmap task pinned
-`based_on` that decision's ruling (the CLI's built-in interpreter already
-includes the SDK, so nothing needs to be installed in your project's
-virtualenv):
+Save a short script (`seed_decision.py`) to record two things atomically: a
+structured decision citing `## Database` by heading path, and a roadmap task
+pinned `based_on` that decision's ruling:
 
-~~~bash
-cruxible python - <<'PY'
+~~~python
+# seed_decision.py
 from cruxible_client import Cruxible, SectionEvidence
 
 with Cruxible.connect() as cx:
@@ -153,12 +151,19 @@ with Cruxible.connect() as cx:
         based_on=[decision.pin("ruling")],
     )
     w.write(decision, pool_task, because="Initial ADR import")
-PY
+~~~
+
+Run it with `cruxible python` (the CLI's built-in interpreter already includes
+the SDK, so nothing needs to be installed in your project's virtualenv; you can
+also pipe a script via `cruxible python -`):
+
+~~~bash
+cruxible python seed_decision.py
 ~~~
 
 Query it back with a typed filter from the CLI (or via MCP / Python):
 
-~~~text
+~~~console
 $ cruxible query dev.decision --where standing=ratified --select slug,ruling
 subject                        slug              ruling                                                 flags
 dev.decision/primary-database  primary-database  PostgreSQL 16 (concurrent multi-worker writes, JSONB)  -
@@ -189,7 +194,7 @@ We migrated the API service to SQLite with Litestream to cut infrastructure cost
 Run `cruxible next`, your attention queue for anything that drifted, expired,
 contradicted an upstream claim, or is waiting for review:
 
-~~~text
+~~~console
 $ cruxible next
 repair  citation_drifted  Claim:CLM-f2a3eeae...  next=cruxible.rebind
   repair: cruxible rebind CLM-f2a3eeae... --citation aedf9abd51ea --section 'doc-architecture.md-8f6366fd8e7a#Architecture/Database' --because '<TEXT>'
@@ -210,11 +215,11 @@ choose:
 - **`cruxible retire` (no longer applies):** The claim is obsolete. End it with
   a reason so later sessions stop relying on it.
 
-Now update `primary-database` to reflect the migration and run `cruxible next`
-again:
+Now update `primary-database` to reflect the migration (`update_decision.py`)
+and run `cruxible next` again:
 
-~~~bash
-cruxible python - <<'PY'
+~~~python
+# update_decision.py
 from cruxible_client import Cruxible, SectionEvidence
 
 with Cruxible.connect() as cx:
@@ -228,11 +233,10 @@ with Cruxible.connect() as cx:
         ),
         because="Storage migration in ARCHITECTURE.md",
     )
-PY
-cruxible next
 ~~~
 
-~~~text
+~~~console
+$ cruxible python update_decision.py && cruxible next
 repair  claim_dependency_stale  Claim:CLM-154b61b5...  next=cruxible.claim.retire
   input changed: CLM-f2a3eeae...  current=0273d2bb37ee  used=239471e6de05  reasons=source_superseded
   repair: cruxible retire CLM-154b61b5... --because '<TEXT>'
@@ -245,14 +249,15 @@ This is what plain Markdown cannot do:
 - **`connection-pool-tuning` automatically woke up** as
   `claim_dependency_stale` because it was pinned `based_on` the Postgres
   decision, while any unrelated tasks stay silent.
-- Because the agent skills (`npx skills add cruxible-ai/cruxible`) instruct
-  every new coding-agent session to start with `cruxible orient` and
-  `cruxible next`, the next agent sees this immediately instead of wasting a
-  session tuning a Postgres pool you no longer run.
+- Because the agent skills (`cruxible skills install` or
+  `npx skills add cruxible-ai/cruxible`) instruct every new coding-agent
+  session to start with `cruxible orient` and `cruxible next`, the next agent
+  sees this immediately instead of wasting a session tuning a Postgres pool you
+  no longer run.
 
 Every change also keeps its signed per-field history:
 
-~~~text
+~~~console
 $ cruxible get dev.decision/primary-database --detail history --field ruling
 ruling
   seq 4  34d38f86aa45  proposed 2026-11-27T23:00:43Z  by owner  changed  PostgreSQL 16 (concurrent multi-worker writes, JSONB) -> Migrated to SQLite with Litestream  [CLM-5b6a6809...]

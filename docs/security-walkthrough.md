@@ -83,7 +83,7 @@ reviewer options set up **cosign**: a second principal, `reviewer`, whose key
 is written to a directory outside the repository, and an approval policy under
 which nothing activates on its author's approval alone:
 
-~~~text
+~~~console
 $ cd pygoat
 $ cruxible init --principal-id owner --reviewer-key-dir ../reviewer-keys --require-independent-approval
 Started a Cruxible daemon on unix socket .../run/daemon.sock (...); `cruxible server stop` stops it.
@@ -103,7 +103,7 @@ proposed it as `owner`, so `reviewer` approves it. `CRUXIBLE_PRINCIPAL_ID=review
 makes one command act as the reviewer using the key and settings `init` wrote
 to `../reviewer-keys`:
 
-~~~text
+~~~console
 $ CRUXIBLE_PRINCIPAL_ID=reviewer cruxible proposal list --status open
 STATUS  TERMINAL_REASON  PROPOSAL_ID  TARGET_REF  COORDINATE_TIME
 open  -  b48644690e6e  refs/proposals/owner/kit-base-b066ad925dfa...  2026-11-28T16:16:14.021107Z
@@ -139,7 +139,14 @@ A **kit** is a vocabulary and the definitions around it, published to
 `kit add` will install with `--dry-run` (or omit `--commit` to inspect and
 confirm interactively):
 
-~~~text
+~~~bash
+cruxible kit add security --dry-run
+~~~
+
+<details markdown="1">
+<summary>Example output (previewing 3 providers and 202 definitions)</summary>
+
+~~~console
 $ cruxible kit add security --dry-run
 security 1.4.0: would_propose (install)
   provider cruxible-provider-web (cruxible-provider-web 0.7.0): would install (by name from the provider index at exactly 0.7.0, refusing any other build; refused where provider_repository is configured)
@@ -160,6 +167,8 @@ Preview at 962fd893443a; nothing was written.
 Commit it: rerun the same command with --commit --at 962fd893443a
 ~~~
 
+</details>
+
 You can also install from a local checkout of the
 [kits repository](https://github.com/cruxible-ai/cruxible-kits) by passing its
 path (`../cruxible-kits/kits/security`) instead of `security`. The **providers** are the packages that fetch and parse sources:
@@ -172,7 +181,7 @@ Commit the install. In Cruxible `0.6`, `kit add security --commit` prepares all
 three provider environments and proposes them together with the kit's
 definitions in **one combined proposal**:
 
-~~~text
+~~~console
 $ cruxible kit add security --commit
 security 1.4.0: proposed (install)
   provider cruxible-provider-web (cruxible-provider-web 0.7.0): awaiting approval, proposal e52b65fdf3ad (Installation and registration grant no execution permissions. Runtime resources require verification.)
@@ -187,7 +196,15 @@ Next: cruxible proposal approve e52b65fdf3ad --signer-id '<SIGNER_ID>' (the appr
 The reviewer inspects the combined proposal (3 providers plus 202 definitions)
 and approves it in one step:
 
-~~~text
+~~~bash
+CRUXIBLE_PRINCIPAL_ID=reviewer cruxible proposal review e52b65fdf3ad
+CRUXIBLE_PRINCIPAL_ID=reviewer cruxible proposal approve e52b65fdf3ad --yes
+~~~
+
+<details markdown="1">
+<summary>Example output (reviewing and approving 205 changes)</summary>
+
+~~~console
 $ CRUXIBLE_PRINCIPAL_ID=reviewer cruxible proposal review e52b65fdf3ad
 Proposal: sha256:e52b65fdf3ad...
 Candidate: sha256:65496c15468a...
@@ -219,10 +236,20 @@ Approved sha256:65496c15468a... (sha256:e52b65fdf3ad...) as reviewer
 Activated at 247a0fac7496...
 ~~~
 
+</details>
+
 Check `kit status` and `orient` to confirm the installed vocabulary, recipes,
 scripts, and generated `.cruxible/world.pyi` type stub:
 
-~~~text
+~~~bash
+cruxible kit status
+cruxible orient
+~~~
+
+<details markdown="1">
+<summary>Example output (installed kit status and orient map)</summary>
+
+~~~console
 $ cruxible kit status
 base 1.0.0 content sha256:07e64748e385...; up to date
   source: bundled
@@ -246,6 +273,8 @@ Artifacts: claim_types=55 procedures=10 documents=6 queries=33 operations=11 cap
 SDK: cruxible python SCRIPT (types: .cruxible/world.pyi)
 ~~~
 
+</details>
+
 ## Step 3: Plan and generate your SBOM
 
 The kit ships a read-only `init-plan` script that inspects your repository
@@ -253,7 +282,14 @@ The kit ships a read-only `init-plan` script that inspects your repository
 Dockerfiles, and Git remote) and prints the exact adoption plan for your
 workspace:
 
-~~~text
+~~~bash
+cruxible kit run security:init-plan
+~~~
+
+<details markdown="1">
+<summary>Example output (generated adoption plan for pygoat)</summary>
+
+~~~console
 $ cruxible kit run security:init-plan
 workspace: .../pygoat
 repo: github.com/adeyosemanputra/pygoat
@@ -278,6 +314,8 @@ cruxible runbook run security.start
 cruxible next
 cruxible kit run security:export-vex -- --format openvex -o vex.openvex.json
 ~~~
+
+</details>
 
 The kit reads your dependencies from a CycloneDX JSON or SPDX 2.2/2.3 JSON
 **SBOM** (software bill of materials) and queries OSV.dev for every **package
@@ -320,7 +358,7 @@ their **Mandates**, **Runbooks**, and **Triggers**) are adopted deliberately
 through parameterized recipes so you decide what runs, on which inputs, and
 with what authority. List the four recipes `security:1.4.0` ships:
 
-~~~text
+~~~console
 $ cruxible kit adopt security --list
 security 1.4.0: 4 recipe(s)
 default: The dependency loop's shared backbone: OSV, KEV and EPSS Lines and Mandates, the attention and OSV unkeyed Lines, and the security.start (fans out to every SBOM import Line) and security.maintain Runbooks.
@@ -340,7 +378,7 @@ Adopt the shared backbone (`security`) first, and have `reviewer` review and
 approve it before adopting `security:schedule` (because the daily Trigger
 checks that `Runbook:security.maintain` is already live):
 
-~~~text
+~~~console
 $ cruxible kit adopt security --yes
 security:default (1.4.0): 15 member(s)
 outcome: submitted (awaiting_external_approval)
@@ -353,7 +391,15 @@ next: cruxible proposal approve ca19d3b06256 --signer-id reviewer
 The reviewer inspects each Line (provider binding, parameters, network origins,
 budget) and Mandate (which ClaimTypes a Line may settle, and for how long):
 
-~~~text
+~~~bash
+CRUXIBLE_PRINCIPAL_ID=reviewer cruxible proposal review ca19d3b06256
+CRUXIBLE_PRINCIPAL_ID=reviewer cruxible proposal approve ca19d3b06256 --yes
+~~~
+
+<details markdown="1">
+<summary>Example output (reviewing 15 automation definitions and Mandates)</summary>
+
+~~~console
 $ CRUXIBLE_PRINCIPAL_ID=reviewer cruxible proposal review ca19d3b06256
 Proposal: sha256:ca19d3b06256...
 Candidate: sha256:058d3ade6f98...
@@ -401,6 +447,8 @@ Approved sha256:058d3ade6f98... (sha256:ca19d3b06256...) as reviewer
 Activated at 3cb1f8c2f42a...
 ~~~
 
+</details>
+
 The source Lines (OSV, KEV, EPSS) may settle only facts copied from their
 sources, within each Mandate's ClaimTypes and bases. The attention Lines and
 `security.osv-unkeyed` are `observe`-only and post to the inbox. No Mandate
@@ -409,7 +457,7 @@ ever settles a human or agent judgment.
 Now adopt the SBOM import Line (`security:sbom`) and the daily schedule Trigger
 (`security:schedule`), and have the reviewer approve both:
 
-~~~text
+~~~console
 $ cruxible kit adopt security:sbom --param name=app --param relative_path=sbom.cdx.json --yes
 security:sbom (1.4.0): 3 member(s)
 outcome: submitted (awaiting_external_approval)
@@ -441,7 +489,14 @@ automatically with no Runbook edit.
 `runbook preview` inspects every step's reads, writes, provider calls, and
 workspace files without running anything:
 
-~~~text
+~~~bash
+cruxible runbook preview security.start
+~~~
+
+<details markdown="1">
+<summary>Example output (6-step preview of reads, writes, and origins)</summary>
+
+~~~console
 $ cruxible runbook preview security.start
 Runbook security.start (preview: definitions, and whether each workspace file is there; nothing ran)
    1  Line:security.sbom-import.app  Procedure:security.sbom-import  (from Procedure:security.sbom-import)
@@ -467,11 +522,13 @@ Runbook security.start (preview: definitions, and whether each workspace file is
       settles nothing; proposes nothing
 ~~~
 
+</details>
+
 Every Line starts disabled. Enable all seven at once, naming
 `security.osv-unkeyed` first (its landing Trigger fires as soon as OSV lands a
 match document, and only while it is enabled):
 
-~~~text
+~~~console
 $ cruxible line enable security.osv-unkeyed --runbook security.start
 Line:security.osv-unkeyed: enabled
 Line:security.sbom-import.app: enabled
@@ -486,7 +543,7 @@ Lines: 7 enabled
 Now run `security.start`. The calls are real (OSV, CISA, and FIRST answer over
 the network; this run took ~40 seconds):
 
-~~~text
+~~~console
 $ cruxible runbook run security.start
 Runbook security.start: completed  [RBR-b0247820e28e...]
    1  succeeded   Line:security.sbom-import.app  (via Procedure:security.sbom-import, RUN-ccb392bac7a9...)
@@ -511,7 +568,15 @@ date for each CVE), all settled automatically under the approved Mandates.
 With the Lines enabled and `security.maintain-daily` adopted, facts stay
 current on the schedule:
 
-~~~text
+~~~bash
+cruxible orient --section lines
+cruxible get Trigger:security.maintain-daily
+~~~
+
+<details markdown="1">
+<summary>Example output (7 enabled Lines and daily Trigger schedule)</summary>
+
+~~~console
 $ cruxible orient --section lines
 LINE  LIFECYCLE  PROCEDURE  AUTHORITY  TRIGGER  ENABLEMENT  DUE  WAITING
 Line:security.epss-triage  live  Procedure:security.epss-triage  settle  runbook Trigger:security.maintain-daily  running  0  0
@@ -531,6 +596,8 @@ target: Runbook:security.maintain
 next: cruxible get Trigger:security.maintain-daily --detail history
 ~~~
 
+</details>
+
 The SBOM import is manual: rerun `cruxible runbook run security.start` when
 `sbom.cdx.json` changes. The daily Trigger fires while the daemon is running;
 if the daemon was down during a scheduled fire, `cruxible next` surfaces a
@@ -543,7 +610,7 @@ security.maintain`.
 exposure, sorting actively exploited vulnerabilities (CISA KEV) first and then
 highest 30-day exploitation probability (EPSS score):
 
-~~~text
+~~~console
 $ cruxible query --name security.urgent_exposures --limit 5
 subject                                component                cve_id          epss_percentile  epss_score  inventory      kev_date_added  kev_due_date  kev_ransomware_use  occurrence                              scope     flags
 security.vulnerability/cve-2020-14343  pkg:pypi/pyyaml@5.1      CVE-2020-14343  0.94337          0.0624      sbom.cdx.json  -               -             -                   sbom.cdx.json--pkg-pypi-pyyaml-5.1      required  -
@@ -564,7 +631,17 @@ the KEV Claim records that the catalog was read completely (`count: 1808`) and
 does not list `CVE-2020-14343`, while the OSV Claim cites OSV's advisory and
 fixed version:
 
-~~~text
+~~~bash
+cruxible get security.vulnerability/cve-2020-14343
+cruxible get CLM-f20091080cf8 --detail evidence
+cruxible get security.vulnerability/cve-2020-14343 --detail incoming
+cruxible get CLM-e9d8f61cc651 --detail evidence
+~~~
+
+<details markdown="1">
+<summary>Example output (KEV verified absence and OSV advisory evidence)</summary>
+
+~~~console
 $ cruxible get security.vulnerability/cve-2020-14343
 security.vulnerability/cve-2020-14343  (live, 1 incoming)
   cve_id           CVE-2020-14343
@@ -594,10 +671,12 @@ capture CAP-dfd515e4f63f  CaptureContract:security.osv-matches v1  source=osv.de
 rationale: OSV GHSA-8q59-q68h-6hv4 lists CVE-2020-14343 for pkg:pypi/pyyaml@5.1 (fixed in: 5.4).
 ~~~
 
+</details>
+
 **What arrived in the inbox?** `cruxible next` points straight to unread inbox
 items:
 
-~~~text
+~~~console
 $ cruxible next
 repair  line_inbox_unread  Line:security.osv-unkeyed  next=cruxible.inbox.list
   repair: cruxible inbox list --line security.osv-unkeyed --status unread
@@ -619,7 +698,7 @@ A worklist row says OSV lists this vulnerability for this exact release and
 this inventory holds it. Whether the vulnerable code is reachable in your
 application is a judgment, governed by the kit's guidance Document:
 
-~~~text
+~~~console
 $ cruxible get Document:security.guidance.dependency
 document: security.guidance.dependency
 title: Judging a dependency exposure
@@ -729,7 +808,7 @@ value already live and changes nothing):
 In its own session, `reviewer` reviews the proposal, sees the linked guidance
 Document and the exact quoted line of code, and approves it:
 
-~~~text
+~~~console
 $ CRUXIBLE_PRINCIPAL_ID=reviewer cruxible proposal review 5fb9c967630f
 Proposal: sha256:5fb9c967630f...
 Candidate: sha256:d3bc792938ce...
@@ -779,7 +858,7 @@ changes:
     evidence: {kind: file, file: "introduction/forms.py#email = forms.EmailField(required=True)"}
 ~~~
 
-~~~text
+~~~console
 $ cruxible write cve-2023-36053.yaml --no-accept
 awaiting approval (generation 10, 1554fa5943e4)
   catalogued introduction/forms.py (as doc-introduction-forms.py)
@@ -800,7 +879,7 @@ Recording `CVE-2023-46695` the same way (citing
 `02227d326a74`) moves all three pairs off the unjudged worklist into their
 respective queries:
 
-~~~text
+~~~console
 $ cruxible query --name security.app_not_affected_judgments
 subject                                                                   app_exposure                                        component            cve_id          inventory      justification                        flags
 security.app_exposure/sbom.cdx.json--pkg-pypi-pyyaml-5.1--cve-2020-14343  sbom.cdx.json--pkg-pypi-pyyaml-5.1--cve-2020-14343  pkg:pypi/pyyaml@5.1  CVE-2020-14343  sbom.cdx.json  vulnerable_code_not_in_execute_path  -
@@ -856,8 +935,8 @@ directly from accepted state so downstream teams and scanners know which listed
 vulnerabilities affect your app and why. Every statement carries the exact
 generation, Git OID, Claim IDs, and Capture IDs that back it:
 
-~~~text
-$ cruxible kit run security:export-vex -- --format openvex -o vex.openvex.json
+~~~bash
+cruxible kit run security:export-vex -- --format openvex -o vex.openvex.json
 ~~~
 
 Excerpt from `vex.openvex.json` showing our approved `not_affected` judgment
@@ -890,7 +969,7 @@ On subsequent refreshes (`security.maintain`, run daily by
 `Trigger:security.maintain-daily` or manually), unchanged facts settle zero
 writes and already-judged pairs stay off the queue:
 
-~~~text
+~~~console
 $ cruxible runbook run security.maintain
 Runbook security.maintain: completed  [RBR-79c7753b3510...]
    1  succeeded   Line:security.osv-query  (RUN-3c8e795520de...)
@@ -922,7 +1001,15 @@ has not scored yet gets no score. `runbook run` marks any step that needs
 attention (an incomplete one included) with `!`. Inspect a Line's runs and an
 individual run's node counts directly:
 
-~~~text
+~~~bash
+cruxible get Line:security.osv-query --detail runs
+cruxible get RUN-70ce110663f4
+~~~
+
+<details markdown="1">
+<summary>Example output (run history and per-node counts)</summary>
+
+~~~console
 $ cruxible get Line:security.osv-query --detail runs
 RUN-3c8e795520de...  succeeded  started 2026-11-28T16:27:19.381204+00:00  nodes_done=6  Procedure:security.osv-query
 RUN-70ce110663f4...  succeeded  started 2026-11-28T16:20:52.271961+00:00  nodes_done=6  Procedure:security.osv-query
@@ -943,6 +1030,8 @@ nodes:
   write claims succeeded: 181 written, 181 subjects created; settled
 ~~~
 
+</details>
+
 One gap has no worklist row: the kit keys vulnerabilities by CVE ID, so an OSV
 advisory with no CVE alias (an ecosystem-only advisory such as GitHub's
 `GHSA-...` or Python's `PYSEC-...`) has no vulnerability Subject and no Claim.
@@ -951,7 +1040,15 @@ at the OSV match document that lists every unkeyed advisory. On pygoat that is
 10 advisories (for `certifi`, `cryptography`, `pillow`, `pyjwt`, and
 `sqlparse`):
 
-~~~text
+~~~bash
+cruxible inbox list --line security.osv-unkeyed
+cruxible inbox get INB-0573b8a3bf53
+~~~
+
+<details markdown="1">
+<summary>Example output (10 unkeyed GHSA/PYSEC advisories)</summary>
+
+~~~console
 $ cruxible inbox list --line security.osv-unkeyed
 STATUS  ITEM  LINE  KIND  SEEN  TITLE
 unread  INB-0573b8a3bf53  Line:security.osv-unkeyed  post  1  count=10 matches=sha256:dfd515e4f63f...
@@ -978,6 +1075,8 @@ Seen 1 time(s)
   "set_digest": "sha256:22f6ca2f0b16..."
 }
 ~~~
+
+</details>
 
 `cruxible capture read <matches>` returns the full match document
 ([Reading a Capture's bytes](evidence-and-admission.md#reading-a-captures-bytes)).

@@ -374,17 +374,17 @@ admit your evidence for that role. Run `next` again after a batch of work.
 
 ## Writing from the SDK
 
-An agent with a code environment writes here. `cruxible python` runs the
-script with the CLI's own SDK, so nothing is installed in the agent's
-repository and the SDK always matches the CLI:
+An agent with a code environment writes here. `cruxible python script.py` (or
+piped via `cruxible python -`) runs the script with the CLI's own SDK, so
+nothing is installed in the agent's repository and the SDK always matches the
+CLI:
 
-~~~bash
-cruxible python - <<'PY'
+~~~python
 from cruxible_client import Cruxible
+
 with Cruxible.connect() as cx:
     w = cx.world()
     print(cx.orient())
-PY
 ~~~
 
 The value verbs on each surface:
