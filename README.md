@@ -25,13 +25,15 @@
 
 # Cruxible
 
-**A knowledge layer worth building.**
+**The state layer that lets agents earn autonomy.**
 
 Cruxible is a **local-first, Git-backed state engine** (CLI, MCP server, and
-Python SDK) that aligns teams, agent swarms, and future runs on shared,
-grounded state by letting your agents treat domain knowledge like what they're
-trained for: typed, reviewable code. Your code, docs, and databases stay the
-sources of truth: typed claims hold the settled facts, reasoning stays in plain
+Python SDK) that splits ongoing work into a **fast path** and a **slow path**,
+letting your agents treat domain knowledge like what they're trained for:
+typed, reviewable code. Your code, docs, APIs, and databases stay the sources
+of truth: typed claims hold the settled facts with pointers and retained
+Captures of whatever evidence they rest on (code, Markdown, API responses,
+scanner runs, sensor streams, or model outputs), reasoning stays in plain
 Markdown to read and grep, and deterministic Python pipelines keep that state
 aligned with reality.
 
@@ -41,20 +43,20 @@ aligned with reality.
   </a>
 </p>
 
-- **Keep live facts fresh at zero LLM tokens:** deterministic Python pipelines
-  seed and refresh observations into state from APIs, scanners, sensors,
-  experiments, or custom models (keeping high-rate telemetry in an exhaust
-  journal outside the ledger) and mark failed sources `unknown` instead of
-  "none".
-- **Investigate once, align teams and swarms:** people and parallel agents
-  propose narrow typed judgments backed by cited code or plain Markdown into a
-  signed Git ledger (no silent overwrites, no two-page essays to audit), so
-  future runs retrieve settled truth minimally instead of rediscovering it from
-  prose.
+- **Fast path at zero LLM tokens:** deterministic Python Lines capture live
+  observations from APIs, scanners, sensors, experiments, or custom models
+  (keeping high-rate telemetry in an exhaust journal outside the ledger), mark
+  failed sources `unknown` instead of "none", and graduate from `observe` to
+  `propose` to `settle` under scoped, expiring mandates.
+- **Slow path that amortizes compute:** people and parallel agents investigate
+  once and propose narrow, typed judgments backed by cited pointers or retained
+  Captures into a signed Git ledger (no silent overwrites, no two-page essays
+  to audit). Future runs inherit settled truth instead of re-paying to
+  rediscover it from prose, so spending compute permanently improves your state.
 - **Falsifiable and valid until inputs move:** every judgment pins its cited
-  passages, live observations, and upstream premises. When one is overturned by
-  new data or a smarter model, only the claims and dependent work resting on it
-  re-open; everything else stays current.
+  passages, retained Captures, and upstream premises. When one is overturned by
+  new data, a file edit, or a smarter model, only the claims and dependent work
+  resting on it wake back up on the slow path; everything else stays current.
 
 No LLM runs inside Cruxible. Try it on your own repo in ~60 seconds below, ask
 your agent to run `/survey`, and open `cruxible console` to inspect a live,
@@ -81,8 +83,9 @@ starter kit with `cruxible kit add project-state --commit` (or `security`,
 context automatically when a Claude Code session starts, run
 `cruxible hook install`.
 
-For two-principal **cosign** (where a second agent or person must approve every
-proposal before it counts), initialize with independent approval:
+As you hand off higher-stakes work, add two-principal **cosign** (so a second
+agent or human must approve every proposal before it counts), and graduate
+repeatable checks into deterministic Lines:
 
 ```bash
 cruxible init --principal-id owner --require-independent-approval
@@ -91,7 +94,7 @@ cruxible init --principal-id owner --require-independent-approval
 Follow the [Quickstart](docs/quickstart.md) to watch drift detection and
 dependency cascades catch a live edit.
 
-## See it work: vulnerability triage across five sources
+## See it work: fast path, slow path, and amortized triage
 
 Deciding whether a security alert actually affects an application means
 combining your dependency list, three public vulnerability feeds (advisories,
@@ -101,15 +104,14 @@ notes drift as soon as a package or file changes.
 
 With Cruxible's **security kit** on a Django app with 32 packages:
 
-### 1. Pull external facts and surface what needs judgment
+### 1. Fast path: settle mechanical observations unattended (0 LLM tokens)
 
 One automated pipeline reads the app's dependency list and pulls those three
 feeds (OSV advisories, CISA's known-exploited catalog, and EPSS exploit
-scores). Because pulling declared feeds is mechanical, they settle
-automatically under explicit, expiring mandates, recording both matches and
-verified absences (only marking "not actively exploited" when the full catalog
-loaded). Out of 181 findings, only the 7 high-risk unjudged exposures land in
-the inbox:
+scores). Because pulling declared feeds is mechanical, these Lines hold
+explicit, expiring `settle` mandates and record both matches and verified
+absences (only marking "not actively exploited" when the full catalog loaded).
+Out of 181 findings, only the 7 high-risk unjudged exposures wake the slow path:
 
 ```console
 $ cruxible runbook run security.start
@@ -120,7 +122,7 @@ $ cruxible runbook run security.start
    5  Line:security.exposure-attention.unjudged  inbox 7 new
 ```
 
-### 2. Record a judgment citing exact code; review and sign it
+### 2. Slow path: record a cited judgment once; cosign in four lines
 
 Judging whether a vulnerability is actually reachable is the agent's job. It
 inspects the repository, finds that the app lists `PyYAML 5.1` while the only
@@ -151,7 +153,8 @@ with Cruxible.connect() as cx:
 ```
 
 A second agent (or human) acting as `reviewer` sees the domain guidance, the
-proposed verdict, and the cited line before signing off:
+proposed verdict, and the cited line before signing off, instead of auditing a
+multi-page session transcript:
 
 ```console
 $ CRUXIBLE_PRINCIPAL_ID=reviewer cruxible proposal review 54251d28...
@@ -161,12 +164,13 @@ Guidance: document:security.guidance.dependency (Judging a dependency exposure)
       | data = yaml.load(file.stream, Loader=yaml.Loader)
 ```
 
-### 3. When inputs move, re-check only what changed
+### 3. Amortized upkeep: wake the slow path only for what moved
 
-When `PyYAML` is upgraded and the pipeline runs again, only the changed package
-and advisory are written; the attention Line posts only the 1 new unjudged
-exposure to the inbox while existing ones deduplicate and every other package
-and settled judgment stays untouched:
+When `PyYAML` is upgraded and the pipeline runs again, the fast path re-checks
+all 32 packages at zero LLM tokens. Only the changed package and advisory are
+written; the attention Line posts only the 1 new unjudged exposure to the inbox
+while existing ones deduplicate and every other package and settled judgment
+stays untouched:
 
 ```console
 $ cruxible runbook run security.start
@@ -178,8 +182,9 @@ $ cruxible runbook run security.start
 ```
 
 If someone instead edits the cited line in `dockerized_labs/a9_uckv_lab/app.py`,
-`cruxible next` brings that specific judgment back as `citation_drifted` so a
-later session re-verifies it instead of trusting a stale waiver:
+`cruxible next` brings that specific judgment back to the slow path as
+`citation_drifted` so a later session re-verifies it instead of trusting a
+stale waiver:
 
 ```console
 $ cruxible next
@@ -207,36 +212,47 @@ instance in your browser.
 
 ## Why Cruxible
 
-Autonomous, multi-session work breaks down when knowledge lives only in prose
-or gets locked inside single-purpose tools:
+Autonomous, multi-session work stalls when every run starts cold, conclusions
+drift silently, and authority is all-or-nothing:
 
+- **Spend compute once on the slow path; amortize it on the fast path.** Every
+  unit of agent compute should leave behind either a verified, cited claim or a
+  deterministic Python pipeline, not an ephemeral transcript. Like Hora in
+  Herbert Simon's
+  [watchmakers](https://faculty.sites.iastate.edu/tesfatsi/archive/tesfatsi/ArchitectureOfComplexity.HSimon1962.pdf#page=5),
+  agents build stable subassemblies that survive context resets and align
+  swarms. As models improve, you spend compute directly to sharpen or overturn
+  targeted premises without re-running everything else.
+- **Not a second source of truth: pointers and Captures over what you already
+  have.** Your repos, databases, APIs, sensors, and SaaS tools remain the
+  sources of truth for their own records. Cruxible sits at the judgment layer
+  across them, linking typed claims to file pointers and retained Captures of
+  any evidence without copying whole tables or locking your decision history
+  inside one vendor.
 - **Text alone and facts alone both lose; pairing them wins.** In
   [LongMemEval](https://arxiv.org/abs/2410.10813) (ICLR 2025), reducing memory
   to extracted facts lowered accuracy, while indexing structured facts
   alongside full text beat text alone; in
   [MemoryAgentBench](https://arxiv.org/abs/2507.05257), note-based systems
   repeatedly failed to let newer statements override older contradicting ones.
-  Cruxible marries the two: long-form reasoning stays in plain Markdown for
-  reading and grep, while typed claims hold the single current truth, answer
-  exact set queries (`NOT EXISTS`, counts), and wake up when cited passages or
+  Cruxible keeps long-form reasoning in plain Markdown to read and grep, while
+  typed claims hold the single current truth, answer exact set queries
+  (`NOT EXISTS`, counts), and wake up when cited pointers, Captures, or
   upstream claims move.
 - **A database or CSV + Python stores what was written; Cruxible tracks whether
   it still holds.** For a straightforward table or script, SQLite, Postgres, or
   CSV is plenty (Cruxible itself indexes into SQLite). Once agents and teams
-  maintain conclusions over time, you end up building the same layer around it:
-  citation-drift checks, cascades when upstream premises move, *verified none*
-  vs. *unknown*, proposal review, and versioned history. Cruxible provides that
-  layer out of the box behind one typed interface, so you do not have to rebuild
-  and maintain it per project.
-- **Single-purpose tools do not own cross-source judgments.** Your repos,
-  databases, and SaaS tools remain the sources of truth for their own records.
-  Cruxible sits at the judgment layer across them, joining external feeds, local
-  files, and team decisions without copying whole tables or locking your
-  decision history inside one vendor.
+  rely on conclusions across sessions, you end up building the same layer
+  around it: citation-drift checks, cascades when upstream premises move,
+  verified *none* vs. *unknown*, proposal review, and versioned history.
+  Cruxible provides that layer out of the box behind one typed interface.
 
 Cruxible gives agents and teams:
 
-- **The structure coding agents naturally want.** Agents can run exact typed
+- **Graduated automation (`observe` -> `propose` -> `settle`).** Pipelines
+  start by observing or proposing for review, and only settle named fields
+  unattended under explicit, scoped, expiring mandates.
+- **The structure coding agents naturally want.** Agents run exact typed
   queries, grep plain Markdown and readable local YAML mirrors in
   `.cruxible/floor/`, and write Python to batch updates or turn any repeatable
   retrieval, analysis, simulation, or model into a deterministic pipeline.
@@ -244,18 +260,11 @@ Cruxible gives agents and teams:
   re-check facts on a trigger or schedule, freshness windows flag expired
   evidence, drift checks catch edited citations and wake dependent claims when
   upstream decisions change, and Cruxible distinguishes **found**, verified
-  **none** (from a complete source read), and **unknown**, so a failed lookup
+  **none** (from a complete source read), and **unknown** so a failed lookup
   never reads as "safe."
-- **Graduated automation (`observe` → `propose` → `settle`).** Pipelines start
-  by observing or proposing for review, and only settle named fields on their
-  own under explicit, scoped, expiring mandates.
 - **Governed, verifiable history.** Every change is a proposal checked
-  deterministically under your approval policy, recorded in a signed Git ledger
-  where any earlier generation can be read back as it stood.
-- **Stable subassemblies across sessions.** Like Hora in Herbert Simon's
-  [watchmakers](https://faculty.sites.iastate.edu/tesfatsi/archive/tesfatsi/ArchitectureOfComplexity.HSimon1962.pdf#page=5),
-  agents build reusable, verified intermediate facts and repeatable pipelines
-  instead of re-deriving context from scratch every time a window resets.
+  deterministically under your approval policy and recorded in a signed Git
+  ledger where any earlier generation can be read back as it stood.
 
 ## Use it from your agent
 

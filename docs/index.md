@@ -1,20 +1,24 @@
 # Cruxible documentation
 
-Cruxible is a **local-first, Git-backed state engine** (CLI, MCP server, and
-Python SDK) that aligns teams, agent swarms, and future runs on shared,
-grounded state by letting agents treat domain knowledge like what they're
-trained for: typed, reviewable code. Your code, docs, and databases stay the
-sources of truth: typed claims hold the settled facts, reasoning stays in plain
-Markdown to read and grep, and deterministic Python pipelines keep that state
-aligned with reality from APIs, sensors, experiments, scanners, or custom
-models at zero LLM tokens.
+**The state layer that lets agents earn autonomy.**
 
-Reviewed judgments stay pinned to their cited passages, live observations, and
-upstream premises so future runs retrieve settled truth minimally and re-open
-only what moved when overturned by new data or a smarter model. No LLM runs
-inside Cruxible: your team and agents supply the judgment, pinned providers
-supply retrieval and computation, and Cruxible checks, records, and serves
-accepted state with a signed Git ledger and per-field history.
+Cruxible is a **local-first, Git-backed state engine** (CLI, MCP server, and
+Python SDK) that splits ongoing work into a **fast path** and a **slow path**,
+letting agents treat domain knowledge like what they're trained for: typed,
+reviewable code. Your code, docs, APIs, and databases stay the sources of
+truth: typed claims hold the settled facts with pointers and retained Captures
+of any evidence (code, Markdown, API responses, scanners, sensors, experiments,
+or custom models), reasoning stays in plain Markdown to read and grep, and
+deterministic Python pipelines keep that state aligned with reality at zero LLM
+tokens.
+
+Reviewed judgments stay pinned to their cited pointers, retained Captures, and
+upstream premises so future runs and swarms inherit settled truth minimally,
+amortizing compute across sessions and waking the slow path only for what moved
+when overturned by new data or a smarter model. No LLM runs inside Cruxible:
+your team and agents supply the judgment, pinned providers supply retrieval and
+computation, and Cruxible checks, records, and serves accepted state with a
+signed Git ledger and per-field history.
 
 ## Start here
 
