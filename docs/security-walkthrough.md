@@ -339,8 +339,9 @@ Common one-liners for other ecosystems:
 # Node.js (package-lock.json)
 npx --yes @cyclonedx/cyclonedx-npm --output-file sbom.cdx.json
 
-# uv project
-uv export --format cyclonedx1.5 > sbom.cdx.json
+# uv project (locked production dependencies)
+uv export --frozen --no-dev --no-emit-workspace --no-hashes -o requirements.txt
+uvx --from cyclonedx-bom cyclonedx-py requirements requirements.txt --of JSON -o sbom.cdx.json
 
 # Any ecosystem (or container image) with Syft
 syft dir:. -o cyclonedx-json=sbom.cdx.json
