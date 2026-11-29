@@ -490,22 +490,29 @@ class PredictionPart:
             head = history.sequence
             with _STATE.open(instance) as connection:
                 assert connection is not None
-                row = connection.execute("SELECT generation FROM progress").fetchone()
+                row = connection.execute(
+                    "SELECT generation,index_generation,resolution_ordinal,capture_head,"
+                    "trigger_sequence,retry_completed_sequence FROM progress"
+                ).fetchone()
             cursor = head if row is None else row[0]
             through = min(head, cursor + GENERATION_BATCH)
-            contracts = {
-                version.identity
-                for sequence in range(cursor + 1, through + 1)
-                for version in history.versions_at(sequence)
-                if version.path.startswith("resolution-contracts/")
-            }
+            contracts = (
+                {
+                    version.identity
+                    for sequence in range(cursor + 1, through + 1)
+                    for version in history.versions_at(sequence)
+                    if version.path.startswith("resolution-contracts/")
+                }
+                if through > cursor
+                else set()
+            )
         journal, captures_stream, resolution_stream = _journals(instance)
         captures = journal.index.positions(captures_stream, event_kind="produced_capture")
         resolutions = journal.index.positions(resolution_stream)
         generation = captures["generation"]
-        with _STATE.open(instance) as connection:
-            assert connection is not None
-            if row is None:
+        if row is None:
+            with _STATE.open(instance) as connection:
+                assert connection is not None
                 # A new worker reads today's live contracts, not their history;
                 # none has a window yet, so no settlement before now needs reading.
                 connection.execute(
@@ -514,15 +521,16 @@ class PredictionPart:
                     (head, generation, captures["ordinal"], resolutions["ordinal"]),
                 )
                 return
-            (known, ordinal, capture_head, trigger_sequence) = connection.execute(
-                "SELECT index_generation,resolution_ordinal,capture_head,trigger_sequence "
-                "FROM progress"
-            ).fetchone()
+        (_cursor, known, ordinal, capture_head, trigger_sequence, retry_completed_sequence) = row
         # A rebuilt index renumbers every record: read the resolution journal
         # again from its start, and let each contract rescan its captures.
         after = {"generation": generation, "ordinal": ordinal if known == generation else 0}
-        partitions, stopped = journal.index.appended_partitions(
-            resolution_stream, after=after, through=resolutions, limit=EVENT_BATCH
+        partitions, stopped = (
+            ((), None)
+            if known == generation and resolutions["ordinal"] <= ordinal
+            else journal.index.appended_partitions(
+                resolution_stream, after=after, through=resolutions, limit=EVENT_BATCH
+            )
         )
         events = trigger_events(
             instance, after=trigger_sequence, action=ACTION.name, limit=EVENT_BATCH
@@ -539,24 +547,39 @@ class PredictionPart:
             if known == generation and captures["ordinal"] > capture_head
             else ()
         )
+        next_resolution_ordinal = (stopped or resolutions)["ordinal"]
+        if (
+            through == cursor
+            and not contracts
+            and known == generation
+            and not partitions
+            and not events
+            and not landed_bodies
+            and captures["ordinal"] == capture_head
+            and next_resolution_ordinal == ordinal
+            and retry_completed_sequence == trigger_sequence
+        ):
+            return
         mark = uuid4().hex
         with _STATE.open(instance) as connection:
             assert connection is not None
             # A later generation re-queues a contract the worker may be loading
             # now; the worker only clears the queueing it read.
-            connection.executemany(
-                "INSERT INTO pending VALUES (?,?) "
-                "ON CONFLICT(identity) DO UPDATE SET generation=excluded.generation",
-                ((identity, through) for identity in contracts),
-            )
-            connection.executemany(
-                "UPDATE windows SET dirty=? WHERE contract_id=?",
-                (
-                    (mark, partition.removeprefix(_PREFIX))
-                    for partition in partitions
-                    if partition.startswith(_PREFIX)
-                ),
-            )
+            if contracts:
+                connection.executemany(
+                    "INSERT INTO pending VALUES (?,?) "
+                    "ON CONFLICT(identity) DO UPDATE SET generation=excluded.generation",
+                    ((identity, through) for identity in contracts),
+                )
+            if partitions:
+                connection.executemany(
+                    "UPDATE windows SET dirty=? WHERE contract_id=?",
+                    (
+                        (mark, partition.removeprefix(_PREFIX))
+                        for partition in partitions
+                        if partition.startswith(_PREFIX)
+                    ),
+                )
             if known != generation:
                 # Positions from the old index mean nothing in the new one.
                 connection.execute(
@@ -595,7 +618,7 @@ class PredictionPart:
                     through,
                     generation,
                     captures["ordinal"],
-                    (stopped or resolutions)["ordinal"],
+                    next_resolution_ordinal,
                 ),
             )
 

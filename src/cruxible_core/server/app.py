@@ -161,6 +161,15 @@ def create_app() -> FastAPI:
     # Added first, so it sits inside the auth middleware: a part body is bounded
     # after the caller is authenticated and before FastAPI buffers it.
     app.add_middleware(UploadPartBodyLimit)
+
+    @app.middleware("http")
+    async def _wake_consumers_on_mutation(request: Request, call_next: Any) -> Any:
+        try:
+            return await call_next(request)
+        finally:
+            if request.method not in {"GET", "HEAD", "OPTIONS"}:
+                manager.consumer_runner.wake()
+
     app.middleware("http")(token_auth_middleware)
 
     @app.exception_handler(CoreError)

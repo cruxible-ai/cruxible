@@ -38,10 +38,19 @@ def _schema_rows(connection: sqlite3.Connection) -> list[tuple[Any, ...]]:
     ).fetchall()
 
 
+def _stat_sig(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+
 class DisposableState:
     def __init__(self, directory: str, schema: str) -> None:
         self.directory = directory
         self.schema = schema
+        self._verified: dict[Path, tuple[int, int, int]] = {}
         with sqlite3.connect(":memory:") as reference:
             reference.executescript(schema)
             self.expected = _schema_rows(reference)
@@ -70,11 +79,13 @@ class DisposableState:
         """
 
         path = self.path(instance)
-        if not create and not path.is_file():
+        pre_sig = _stat_sig(path)
+        if not create and pre_sig is None:
             yield None
             return
         # Two first opens may race (orient and next in parallel): never check-then-create.
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if pre_sig is None:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         key = path.resolve()
         with _LOCKS_GUARD:
             lock = _LOCKS.setdefault(key, threading.Lock())
@@ -90,19 +101,33 @@ class DisposableState:
         try:
             with _LOCKS_GUARD:
                 _HOLDERS[key] = threading.get_ident()
-            connection = sqlite3.connect(path, timeout=30 if budget is None else budget)
+            sig = _stat_sig(key)
+            if not create and sig is None:
+                yield None
+                return
+            connection = sqlite3.connect(key, timeout=30 if budget is None else budget)
             try:
-                if _schema_rows(connection) != self.expected:
-                    if not create:
-                        connection.rollback()
-                        yield None
-                        return
-                    self._rebuild(connection)
+                verified = sig is not None and self._verified.get(key) == sig
+                if not verified:
+                    if _schema_rows(connection) != self.expected:
+                        self._verified.pop(key, None)
+                        if not create:
+                            connection.rollback()
+                            yield None
+                            return
+                        self._rebuild(connection)
                 yield connection
                 if create:
-                    connection.commit()
+                    if connection.in_transaction:
+                        connection.commit()
+                    post_sig = _stat_sig(key)
+                    if post_sig is not None:
+                        self._verified[key] = post_sig
                 else:
-                    connection.rollback()
+                    if connection.in_transaction:
+                        connection.rollback()
+                    if not verified and sig is not None:
+                        self._verified[key] = sig
             finally:
                 connection.close()
                 with _LOCKS_GUARD:

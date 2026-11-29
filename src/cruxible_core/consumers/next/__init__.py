@@ -7,8 +7,10 @@ work to progress together, and served health combines their lag and failures.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime
+from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from cruxible_core.consumers.next import (
@@ -27,7 +29,7 @@ from cruxible_core.consumers.protocol import (
     CursorPolicy,
     EffectClass,
 )
-from cruxible_core.consumers.state import DisposableState
+from cruxible_core.consumers.state import DisposableState, _stat_sig
 from cruxible_core.server.config import get_disabled_consumers
 
 _PARTS: dict[
@@ -56,16 +58,37 @@ _CONTROL = DisposableState(
 )
 
 
-def _errors(instance: Any) -> dict[tuple[str, str], str]:
+_EMPTY_ERRORS: Mapping[tuple[str, str], str] = MappingProxyType({})
+_ERROR_CACHE: dict[Path, tuple[tuple[int, int, int], Mapping[tuple[str, str], str]]] = {}
+
+
+def _errors(instance: Any) -> Mapping[tuple[str, str], str]:
+    path = _CONTROL.path(instance)
+    sig = _stat_sig(path)
+    if sig is None:
+        _ERROR_CACHE.pop(path, None)
+        return _EMPTY_ERRORS
+    cached = _ERROR_CACHE.get(path)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
     with _CONTROL.open(instance, create=False) as connection:
         if connection is None:
-            return {}
-        return {
-            (part, operation): error
-            for part, operation, error in connection.execute(
-                "SELECT part,operation,error FROM errors"
-            )
-        }
+            _ERROR_CACHE.pop(path, None)
+            return _EMPTY_ERRORS
+        found: Mapping[tuple[str, str], str] = MappingProxyType(
+            {
+                (part, operation): error
+                for part, operation, error in connection.execute(
+                    "SELECT part,operation,error FROM errors"
+                )
+            }
+        )
+    post_sig = _stat_sig(path)
+    if post_sig is not None:
+        if len(_ERROR_CACHE) >= 256:
+            _ERROR_CACHE.clear()
+        _ERROR_CACHE[path] = (post_sig, found)
+    return found
 
 
 def _call(
@@ -83,6 +106,7 @@ def _call(
                     "DO UPDATE SET error=excluded.error",
                     (part, operation, message),
                 )
+            _ERROR_CACHE.pop(_CONTROL.path(instance), None)
         if propagate:
             raise
         return None
@@ -90,6 +114,7 @@ def _call(
         with _CONTROL.open(instance) as connection:
             assert connection is not None
             connection.execute("DELETE FROM errors WHERE part=? AND operation=?", (part, operation))
+        _ERROR_CACHE.pop(_CONTROL.path(instance), None)
     return result
 
 

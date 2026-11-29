@@ -23,9 +23,13 @@ import structlog
 
 from cruxible_core.consumers.protocol import ConsumerHealth, ConsumerKind, ConsumerWork
 from cruxible_core.server.registry import GOVERNED_DAEMON_BACKEND, get_registry
-from cruxible_core.triggers.journal import evaluate_triggers
+from cruxible_core.triggers.cadence import timer_due
+from cruxible_core.triggers.journal import evaluate_triggers, internal_triggers
 
 _log = structlog.get_logger(__name__)
+
+_MIN_IDLE_WAIT_SECONDS = 1.0
+_MAX_IDLE_WAIT_SECONDS = 15.0
 
 
 def consumer_kinds() -> tuple[ConsumerKind, ...]:
@@ -102,6 +106,7 @@ class ConsumerRunner:
         self.kinds = tuple(consumer_kinds() if kinds is None else kinds)
         self.daemon_id = uuid4().hex
         self.stop_event = threading.Event()
+        self._wake_event = threading.Event()
         self.thread: threading.Thread | None = None
         self._executors: dict[str, ThreadPoolExecutor] = {}
         self._in_flight: set[tuple[str, str, str]] = set()
@@ -109,6 +114,11 @@ class ConsumerRunner:
         #: Per instance, when this runner began firing its internal Triggers.
         self._listening_since: dict[str, datetime] = {}
         self._listening_generation: dict[str, int] = {}
+
+    def wake(self) -> None:
+        """Wake the idle consumer loop immediately after a state change or work completion."""
+
+        self._wake_event.set()
 
     def start(self) -> None:
         if self.thread is None or not self.thread.is_alive():
@@ -121,6 +131,7 @@ class ConsumerRunner:
             self._listening_since = {}
             self._listening_generation = {}
             self.stop_event.clear()
+            self._wake_event.clear()
             self._executors = {
                 kind.name: ThreadPoolExecutor(
                     max_workers=kind.workers, thread_name_prefix=f"cruxible-consumer-{kind.name}"
@@ -137,6 +148,7 @@ class ConsumerRunner:
 
     def close(self) -> None:
         self.stop_event.set()
+        self._wake_event.set()
         if self.thread is not None:
             self.thread.join()
         for executor in self._executors.values():
@@ -150,8 +162,11 @@ class ConsumerRunner:
 
         return self.thread is not None and self.thread.is_alive()
 
-    def match_once(self, instance_id: str, instance: Any, *, now: datetime) -> None:
-        """Match every active kind on one instance and schedule its due work."""
+    def match_once(self, instance_id: str, instance: Any, *, now: datetime) -> bool:
+        """Match every active kind on one instance and schedule its due work.
+
+        Returns True when any trigger fired or any consumer work was scheduled.
+        """
 
         # The live internal Triggers at the instance's accepted head fire here,
         # from when this runner began listening: what passed before is skipped.
@@ -161,22 +176,25 @@ class ConsumerRunner:
         ):
             with instance.accepted_history_reader() as history:
                 self._listening_generation[instance_id] = history.sequence
-        evaluate_triggers(
+        fired = evaluate_triggers(
             instance,
             now=now,
             listening_since=listening_since,
             listening_generation=self._listening_generation.get(instance_id),
             target_ran_since=lambda key, at: _runbook_ran_since(instance, key, at),
         )
+        did_work = bool(fired)
         for kind in self.kinds:
             if not kind.active(instance):
                 continue
             try:
                 kind.match(instance, now=now, daemon_id=self.daemon_id)
                 for work in kind.due(instance, now=now):
+                    did_work = True
                     self._schedule(instance_id, kind, work)
             except Exception:
                 _log.exception("consumer_match_incomplete", instance_id=instance_id, kind=kind.name)
+        return did_work
 
     def _schedule(self, instance_id: str, kind: ConsumerKind, work: ConsumerWork) -> None:
         key = (instance_id, kind.name, work.key)
@@ -203,9 +221,36 @@ class ConsumerRunner:
         finally:
             with self._in_flight_lock:
                 self._in_flight.discard(key)
+            self.wake()
+
+    @staticmethod
+    def _next_timer_wait(instances: Sequence[Any], *, now: datetime, cap: float) -> float:
+        wait = cap
+        for instance in instances:
+            try:
+                triggers = internal_triggers(instance)
+            except Exception:
+                continue
+            for item in triggers:
+                if item.schedule.kind not in {"cadence", "cron"}:
+                    continue
+                try:
+                    due = timer_due(item.schedule, accepted_at=item.accepted_at, last=now)
+                except Exception:
+                    continue
+                delta = (due - now).total_seconds()
+                if delta < wait:
+                    wait = max(0.25, delta)
+        return wait
 
     def _run(self) -> None:
+        idle_wait = _MIN_IDLE_WAIT_SECONDS
+        last_instances: tuple[str, ...] = ()
         while not self.stop_event.is_set():
+            self._wake_event.clear()
+            did_work = False
+            checked_instances: list[Any] = []
+            current_ids: list[str] = []
             try:
                 records = get_registry().list_instances()
                 for record in records:
@@ -214,11 +259,27 @@ class ConsumerRunner:
                         or not (Path(record.location) / "instance.json").is_file()
                     ):
                         continue
+                    current_ids.append(record.instance_id)
                     try:
                         instance = self.manager.get(record.instance_id)
-                        self.match_once(record.instance_id, instance, now=datetime.now(UTC))
+                        checked_instances.append(instance)
+                        if self.match_once(record.instance_id, instance, now=datetime.now(UTC)):
+                            did_work = True
                     except Exception:
                         _log.exception("consumer_runner_incomplete", instance_id=record.instance_id)
             except Exception:
                 _log.exception("consumer_runner_registry_unavailable")
-            self.stop_event.wait(1)
+            ids_tuple = tuple(current_ids)
+            with self._in_flight_lock:
+                in_flight = bool(self._in_flight)
+            if did_work or in_flight or ids_tuple != last_instances:
+                idle_wait = _MIN_IDLE_WAIT_SECONDS
+            else:
+                idle_wait = min(idle_wait * 2.0, _MAX_IDLE_WAIT_SECONDS)
+            last_instances = ids_tuple
+            sleep_for = self._next_timer_wait(
+                checked_instances, now=datetime.now(UTC), cap=idle_wait
+            )
+            if self.stop_event.is_set():
+                break
+            self._wake_event.wait(sleep_for)
