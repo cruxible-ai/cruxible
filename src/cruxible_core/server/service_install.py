@@ -95,8 +95,10 @@ def render_launchd_service(config: ServiceInstallConfigV1) -> bytes:
     payload: dict[str, object] = {
         "Label": SERVICE_LABEL,
         "ProgramArguments": _start_arguments(config),
-        "RunAtLoad": False,
-        "KeepAlive": False,
+        # Match systemd's WantedBy=default.target + Restart=on-failure:
+        # start at login, restart on crash, stay stopped on a clean stop.
+        "RunAtLoad": True,
+        "KeepAlive": {"SuccessfulExit": False},
         # Agents wait on every answer, so the daemon runs at normal priority.
         # Left unset, launchd applies light CPU and I/O throttling to the job.
         "ProcessType": "Interactive",
@@ -267,10 +269,16 @@ def install_service(config: ServiceInstallConfigV1, *, replace: bool = False) ->
         mode=stat.S_IRUSR | stat.S_IWUSR,
     )
     if config.platform == "darwin":
+        if replace:
+            subprocess.run(
+                ["launchctl", "bootout", f"gui/{os.getuid()}/{SERVICE_LABEL}"],
+                check=False,
+                capture_output=True,
+            )
         subprocess.run(["launchctl", "load", "-w", str(destination)], check=True)
     else:
         subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
-        subprocess.run(["systemctl", "--user", "enable", destination.name], check=True)
+        subprocess.run(["systemctl", "--user", "enable", "--now", destination.name], check=True)
     return destination
 
 

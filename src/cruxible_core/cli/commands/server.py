@@ -626,9 +626,7 @@ def server_install_service_cmd(
     destination = install_service(config, replace=replace)
     click.echo(f"Installed service unit: {destination}")
     click.echo(f"Recorded settings: {root / 'daemon' / 'service-install-v1.json'}")
-    click.echo(
-        "Enabled but not started. Start it with the service manager or `cruxible server start`."
-    )
+    click.echo("Enabled and started (starts at login and restarts on failure).")
 
 
 @dataclass(frozen=True)

@@ -47,8 +47,8 @@ def test_launchd_and_systemd_render_exact_start_flags_without_secrets(tmp_path: 
     assert arguments[:3] == [darwin.executable, "server", "start"]
     assert arguments[arguments.index("--state-root") + 1] == darwin.state_root
     assert arguments[arguments.index("--socket") + 1] == darwin.socket_path
-    assert plist["RunAtLoad"] is False
-    assert plist["KeepAlive"] is False
+    assert plist["RunAtLoad"] is True
+    assert plist["KeepAlive"] == {"SuccessfulExit": False}
     # Normal priority on both platforms, never launchd's default throttling.
     assert plist["ProcessType"] == "Interactive"
 
@@ -133,12 +133,12 @@ def test_print_is_pure_and_an_auth_flag_against_an_auth_off_latch_refuses(
             "linux",
             lambda destination: [
                 ["systemctl", "--user", "daemon-reload"],
-                ["systemctl", "--user", "enable", destination.name],
+                ["systemctl", "--user", "enable", "--now", destination.name],
             ],
         ),
     ),
 )
-def test_install_records_then_enables_without_starting(
+def test_install_records_then_enables_and_starts(
     tmp_path: Path,
     monkeypatch,
     platform: str,
@@ -156,14 +156,36 @@ def test_install_records_then_enables_without_starting(
     assert install_service(config) == destination
     assert load_service_config(Path(config.state_root)) == config
     assert calls == expected_calls(destination)
-    assert not any("start" in command for command in calls)
     if platform == "darwin":
         plist = plistlib.loads(destination.read_bytes())
-        assert plist["RunAtLoad"] is False
-        assert plist["KeepAlive"] is False
+        assert plist["RunAtLoad"] is True
+        assert plist["KeepAlive"] == {"SuccessfulExit": False}
     record = Path(config.state_root) / "daemon" / SERVICE_CONFIG_NAME
     for forbidden in ("bearer", "bootstrap", "password", "secret", "token"):
         assert forbidden.encode() not in record.read_bytes().lower()
+
+
+def test_replace_on_darwin_boots_out_existing_job_before_reloading(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config(tmp_path, "darwin")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    destination = service_destination("darwin")
+    destination.parent.mkdir(parents=True)
+    destination.write_bytes(b"existing-plist")
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        "cruxible_core.server.service_install.subprocess.run",
+        lambda command, **_kwargs: calls.append(command),
+    )
+
+    install_service(config, replace=True)
+
+    assert len(calls) == 2
+    assert calls[0][:2] == ["launchctl", "bootout"]
+    assert calls[0][2].endswith("/ai.cruxible.daemon")
+    assert calls[1] == ["launchctl", "load", "-w", str(destination)]
 
 
 def test_print_reuses_and_revalidates_recorded_settings(

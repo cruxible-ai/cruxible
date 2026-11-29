@@ -430,10 +430,11 @@ user unit on Linux. It records the resolved `cruxible` executable and explicit
 state-root, transport, capability-ceiling, and auth settings under the daemon
 state root; a later `--print` with that state root revalidates and renders the
 record without writing. Installation refuses an existing unit unless
-`--replace`, loads/enables the unit, and does not start it. Start it separately
-with `launchctl start ai.cruxible.daemon` on macOS,
-`systemctl --user start cruxible.service` on Linux, or run
-`cruxible server start`. Auth defaults to the state root's durable auth latch;
+`--replace`, then enables and starts the service so it starts at login and
+restarts on failure (`RunAtLoad=true` and `KeepAlive.SuccessfulExit=false` on
+macOS; `WantedBy=default.target` and `Restart=on-failure` on Linux). A clean
+`cruxible server stop` stays stopped until started again. Auth defaults to the
+state root's durable auth latch;
 an explicit `--auth`/`--no-auth` disagreement is refused, and a TCP service
 without auth is refused (`service_install.tcp_requires_auth`). Service files contain
 no bearer or bootstrap secret, and auth-on installation requires an active
