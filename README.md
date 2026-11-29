@@ -220,11 +220,14 @@ or gets locked inside single-purpose tools:
   reading and grep, while typed claims hold the single current truth, answer
   exact set queries (`NOT EXISTS`, counts), and wake up when cited passages or
   upstream claims move.
-- **A plain database still needs this layer built around it.** SQLite or
-  Postgres stores rows cleanly (Cruxible itself indexes into SQLite), but for
-  agent-maintained knowledge you still end up building citations, freshness,
-  *verified none* vs. *unknown*, signed review, and versioned history on top.
-  Cruxible gives you that layer out of the box.
+- **A database or CSV + Python stores what was written; Cruxible tracks whether
+  it still holds.** For a straightforward table or script, SQLite, Postgres, or
+  CSV is plenty (Cruxible itself indexes into SQLite). Once agents and teams
+  maintain conclusions over time, you end up building the same layer around it:
+  citation-drift checks, cascades when upstream premises move, *verified none*
+  vs. *unknown*, proposal review, and versioned history. Cruxible provides that
+  layer out of the box behind one typed interface, so you do not have to rebuild
+  and maintain it per project.
 - **Single-purpose tools do not own cross-source judgments.** Your repos,
   databases, and SaaS tools remain the sources of truth for their own records.
   Cruxible sits at the judgment layer across them, joining external feeds, local
