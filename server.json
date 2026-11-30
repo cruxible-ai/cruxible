@@ -1,7 +1,7 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.cruxible-ai/cruxible-core",
-  "description": "Shared, grounded state for teams and AI agents: typed claims, cited Markdown, Python pipelines.",
+  "description": "Local-first, Git-backed state engine for AI agents: typed claims, citations, Python pipelines.",
   "repository": {
     "url": "https://github.com/cruxible-ai/cruxible",
     "source": "github"

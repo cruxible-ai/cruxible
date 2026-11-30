@@ -2,12 +2,12 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "cruxible",
   "version": "0.6.4",
-  "description": "Typed, governed shared state and evidence for agents.",
+  "description": "Local-first, Git-backed state engine for AI agents: cited claims, drift flags, Python pipelines.",
   "extensions": {
     "com.openai": {
       "interface": {
         "displayName": "Cruxible",
-        "shortDescription": "Typed, governed shared state and evidence for agents.",
+        "shortDescription": "Local-first, Git-backed state engine for AI agents: cited claims, drift flags, Python pipelines.",
         "developerName": "Cruxible LLC",
         "category": "Productivity",
         "composerIcon": "./assets/icon.png",

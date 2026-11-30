@@ -1,7 +1,7 @@
 {
   "$schema": "https://context7.com/schema/context7.json",
   "projectTitle": "Cruxible",
-  "description": "Hard state for AI agents: typed, governed, durable state with deterministic queries, governed writes, and receipts.",
+  "description": "Local-first, Git-backed state engine for AI agents: cited, reviewable claims, deterministic Python pipelines, and graduated autonomy.",
   "folders": [
     "docs"
   ],

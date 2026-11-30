@@ -1,6 +1,6 @@
 {
   "name": "cruxible-plugins",
-  "description": "Typed, governed shared state and evidence for agents.",
+  "description": "Local-first, Git-backed state engine for AI agents: cited claims, drift flags, Python pipelines.",
   "owner": {
     "name": "Cruxible LLC"
   },
@@ -8,7 +8,7 @@
     {
       "name": "cruxible",
       "version": "0.6.4",
-      "description": "Typed, governed shared state and evidence for agents.",
+      "description": "Local-first, Git-backed state engine for AI agents: cited claims, drift flags, Python pipelines.",
       "source": "./plugins/cruxible"
     }
   ]

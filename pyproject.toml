@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "cruxible"
 version = "0.6.4"
-description = "Hard state for AI agents: typed, governed, durable shared state with evidence, signed approvals, and receipts, served over a CLI, an MCP server, and a Python SDK."
+description = "Local-first, Git-backed state engine for AI agents: cited, reviewable claims, deterministic Python pipelines, and graduated autonomy over CLI, MCP, and Python SDK."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"
