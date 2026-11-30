@@ -71,6 +71,7 @@ from cruxible_client.contracts.orient import (
     OrientYou,
 )
 from cruxible_client.contracts.policy_rows import PolicyInForce
+from cruxible_client.contracts.public_names import public_name
 from cruxible_client.contracts.query.definitions import QueryDefinition
 from cruxible_client.contracts.repairs import RepairOperation
 from cruxible_client.contracts.shapes import (
@@ -1512,7 +1513,11 @@ def _operational_rows(
         return lines, [row.line for row in lines], lambda row: row.line
     if section == "capture_contracts":
         contracts = capture_contract_rows(instance, coordinate)
-        return contracts, [row.contract for row in contracts], lambda row: row.contract
+        return (
+            contracts,
+            [row.contract for row in contracts],
+            lambda row: public_name(row.contract),
+        )
     if section == "predictions":
         predictions = prediction_rows(instance, coordinate, evaluation_time=evaluation_time)
         return predictions, [row.contract for row in predictions], lambda row: row.contract

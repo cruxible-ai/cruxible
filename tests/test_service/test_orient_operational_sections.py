@@ -52,6 +52,7 @@ def test_the_lines_and_mandates_sections_carry_arm_state_and_validity(line_world
     contracts = service_playbill_orient(instance, section="capture_contracts", surface="mcp")
     assert contracts.capture_contracts
     assert all(item.contract.startswith("CaptureContract:") for item in contracts.capture_contracts)
+    assert "playbill." not in contracts.next[0]
     _suggested_get(instance, contracts.next[0])
 
 
