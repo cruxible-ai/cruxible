@@ -7,6 +7,31 @@ that lands it; entries move under a version heading when the release is
 tagged. Work items for these changes live on the active release line in
 the project's own state instance.
 
+## [0.6.4] - 2026-11-29
+
+### Fixed
+
+- **Console pin reuse across patch releases:** `cruxible console` now reuses a
+  cached Console bundle within the same `0.6.x` minor line when the served
+  contract digest matches, avoiding unnecessary rebuilds on patch bumps.
+
+## [0.6.3] - 2026-11-29
+
+### Fixed
+
+- **Lower idle daemon CPU usage:** eliminated idle 1 Hz SQLite writes in the
+  background consumer loop and added adaptive backoff in `ConsumerRunner`.
+- **macOS `install-service` parity:** `cruxible server install-service` now
+  enables `RunAtLoad` and crash `KeepAlive` by default in the generated launchd
+  plist, matching Linux `systemd --user` (`enable --now`).
+- **Provider runtime base pin:** bumped the required `cruxible-provider-runtime`
+  floor to `>=0.6.0` for `@derive` publish.
+- **Authoring and orient ergonomics:** `vocabulary.yaml` lowering now auto-sorts
+  unique `permitted_roles`, `orient` hints use the public `CaptureContract`
+  name, and extracted record claims hint `$item.fields`.
+- **Docker wheel packaging:** copied `skills/` into the runtime image builder so
+  bundled skills package cleanly in container builds.
+
 ## [0.6.2] - 2026-11-28
 
 ### Added

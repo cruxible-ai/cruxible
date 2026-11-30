@@ -195,7 +195,10 @@ Look at what the loop delivered:
 - `cam-dock-02`'s automated `operating_state` moved from `normal` to `fault`,
   and because the reviewed `condition=healthy` Claim was pinned `based_on`
   `operating_state`, `cruxible next` immediately surfaced
-  `claim_dependency_stale` so nobody trusts an outdated sign-off.
+  `claim_dependency_stale` so nobody trusts an outdated sign-off. Notice that
+  the table still shows `condition=healthy` beside `operating_state=fault`:
+  Cruxible retains the earlier human sign-off and flags it for review instead of
+  silently overwriting a reviewed judgment.
 - `cam-gate-01` and `hub-north-01` stayed `normal` and untouched.
 - Both new anomalies (`bound-breach` and `sensor-flatline`) landed in
   `fleet.open_anomalies` and the `fleet.attention` inbox, ready for an engineer

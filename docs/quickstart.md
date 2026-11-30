@@ -63,10 +63,25 @@ See [Concepts](concepts.md) for how the ledger works.
 
 ## 2. Pick a starting vocabulary
 
-Choose either path: let your coding agent design a minimal vocabulary for your
-repo, or install a ready-made starter kit in one command.
+For this five-minute walkthrough, start with the `project-state` kit so the
+script in Step 3 runs as-is. Afterward, you can use `/survey` on any repo to
+have your agent design a custom vocabulary.
 
-### Option A: Have your agent `/survey` your repository (recommended for custom domains)
+### Option A: Start right away with `project-state` (used in Step 3 below)
+
+Install the `project-state` kit (roadmap items, decisions, batches, tracks, and
+laws) in one command:
+
+~~~bash
+cruxible kit add project-state --commit
+cruxible orient
+~~~
+
+Omit `--commit` anytime you want a dry-run preview first. Other starter kits
+include `security`, `iot-fleet`, `supply-chain`, and `legal-research`
+([browse all kits](https://cruxible.ai/kits)).
+
+### Option B: Have your agent `/survey` your repository (for custom domains)
 
 Install the five Cruxible skills into Claude Code, Codex, Cursor, OpenCode, or
 any other Agent Skills host:
@@ -85,25 +100,10 @@ cruxible skills install            # or: cruxible skills install --claude
 
 Then ask your agent to run `/survey`. It reads your repo and docs, proposes the
 handful of recurring kinds and fields worth holding as shared state, applies
-`.cruxible/vocabulary.yaml`, seeds your first 5-10 real cited decisions and
-links (so `cruxible console` opens on a live State graph of your own repo right
-away), and spots where live reality checks could plug in later. (Optional
-Claude Code and Codex plugin bundles are also documented in
+`.cruxible/vocabulary.yaml`, optionally seeds your first 5-10 real cited
+decisions and links, and spots where live reality checks could plug in later.
+(Optional Claude Code and Codex plugin bundles are also documented in
 [For AI agents](for-ai-agents.md#connect).)
-
-### Option B: Start right away with `project-state`
-
-To try the typed workflow immediately on any software repo, install the
-`project-state` kit (roadmap items, decisions, batches, tracks, and laws):
-
-~~~bash
-cruxible kit add project-state --commit
-cruxible orient
-~~~
-
-Omit `--commit` anytime you want a dry-run preview first. Other starter kits
-include `security`, `iot-fleet`, `supply-chain`, and `legal-research`
-([browse all kits](https://cruxible.ai/kits)).
 
 ## 3. Record a cited decision and a dependent task
 
@@ -112,9 +112,9 @@ lives, while Cruxible holds the canonical current facts, cites the sections
 they rest on, and tracks what depends on them.
 
 *(In normal use your coding agent runs these writes for you through the skills
-from Step 2 or MCP; running one directly here shows what happens under the
-hood. The snippet below uses the `project-state` vocabulary from Option B; if
-you ran `/survey`, substitute the kinds and fields it created.)*
+above or MCP; running one directly here shows what happens under the hood. The
+snippet below uses the `project-state` vocabulary from Option A; if you used
+`/survey`, substitute the kinds and fields it created.)*
 
 Suppose your repository has an `ARCHITECTURE.md` containing:
 

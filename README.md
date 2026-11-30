@@ -68,24 +68,28 @@ uv tool install cruxible             # or: pip install cruxible
 cd your-project
 cruxible init --principal-id owner
 cruxible skills install              # offline (.agents/skills/; add --claude for .claude/skills/), or: npx skills add cruxible-ai/cruxible
-cruxible console                     # inspect the live State graph in your browser
 ```
 
 `cruxible init` starts a local daemon if none is running and creates this
-project's instance. Ask your agent to run `/survey` to design a minimal
-vocabulary and seed your first cited State graph, or install a ready-made
-starter kit with `cruxible kit add project-state --commit` (or `security`,
-`iot-fleet`), then `cruxible orient && cruxible next`. To inject compact state
-context automatically when a Claude Code session starts, run
+project's instance. Install a ready-made starter kit with
+`cruxible kit add project-state --commit` (or `security`, `iot-fleet`), or ask
+your agent to run `/survey` to design a minimal vocabulary and seed your first
+cited claims, then run `cruxible orient && cruxible next` and open
+`cruxible console` to inspect the live State graph in your browser. To inject
+compact state context automatically when a Claude Code session starts, run
 `cruxible hook install`.
 
-As you hand off higher-stakes work, add two-principal **cosign** (so a second
-agent or human must approve every proposal before it counts), and graduate
-repeatable checks into deterministic Lines:
+For a **new** repository where higher-stakes work requires two-principal
+**cosign** (so a second agent or human must approve every proposal before it
+counts), pass `--require-independent-approval` to `init` in place of the first
+command:
 
 ```bash
 cruxible init --principal-id owner --require-independent-approval
 ```
+
+On an already-initialized repository, register a reviewer and submit an
+approval policy as shown in [Review and governance](docs/review-and-governance.md).
 
 Follow the [Quickstart](docs/quickstart.md) to watch drift detection and
 dependency cascades catch a live edit.
@@ -106,8 +110,12 @@ One automated pipeline reads the app's dependency list and pulls those three
 feeds (OSV advisories, CISA's known-exploited catalog, and EPSS exploit
 scores). Because pulling declared feeds is mechanical, these Lines hold
 explicit, expiring `settle` mandates and record both matches and verified
-absences (only marking "not actively exploited" when the full catalog loaded).
-Out of 181 findings, only the 7 high-risk unjudged exposures wake the slow path:
+absences (only marking "absent from the CISA KEV catalog" when the full catalog
+loaded). In this excerpt (with `--param min_epss=0.05`; the walkthrough's
+recorded run at the default `0.1` threshold pages 0 items because the highest
+EPSS score was `0.0624`, while all 181 findings stay queryable in
+`security.urgent_exposures`), only the 7 exposures crossing the threshold wake
+the slow path:
 
 ```console
 $ cruxible runbook run security.start

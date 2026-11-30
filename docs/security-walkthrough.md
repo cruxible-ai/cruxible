@@ -84,7 +84,7 @@ is written to a directory outside the repository, and an approval policy under
 which nothing activates on its author's approval alone:
 
 ~~~console
-$ cd pygoat
+$ git clone https://github.com/adeyosemanputra/pygoat && cd pygoat
 $ cruxible init --principal-id owner --reviewer-key-dir ../reviewer-keys --require-independent-approval
 Started a Cruxible daemon on unix socket .../run/daemon.sock (...); `cruxible server stop` stops it.
 ...
@@ -201,11 +201,11 @@ Next: cruxible proposal approve e52b65fdf3ad --signer-id '<SIGNER_ID>' (the appr
 ~~~
 
 The reviewer inspects the combined proposal (3 providers plus 202 definitions)
-and approves it in one step:
+and approves it in one step (substituting your `PROPOSAL_ID` from above):
 
 ~~~bash
-CRUXIBLE_PRINCIPAL_ID=reviewer cruxible proposal review e52b65fdf3ad
-CRUXIBLE_PRINCIPAL_ID=reviewer cruxible proposal approve e52b65fdf3ad --yes
+CRUXIBLE_PRINCIPAL_ID=reviewer cruxible proposal review PROPOSAL_ID
+CRUXIBLE_PRINCIPAL_ID=reviewer cruxible proposal approve PROPOSAL_ID --yes
 ~~~
 
 <details markdown="1">
@@ -397,11 +397,12 @@ next: cruxible proposal approve ca19d3b06256 --signer-id reviewer
 ~~~
 
 The reviewer inspects each Line (provider binding, parameters, network origins,
-budget) and Mandate (which ClaimTypes a Line may settle, and for how long):
+budget) and Mandate (which ClaimTypes a Line may settle, and for how long),
+substituting your `PROPOSAL_ID` from above:
 
 ~~~bash
-CRUXIBLE_PRINCIPAL_ID=reviewer cruxible proposal review ca19d3b06256
-CRUXIBLE_PRINCIPAL_ID=reviewer cruxible proposal approve ca19d3b06256 --yes
+CRUXIBLE_PRINCIPAL_ID=reviewer cruxible proposal review PROPOSAL_ID
+CRUXIBLE_PRINCIPAL_ID=reviewer cruxible proposal approve PROPOSAL_ID --yes
 ~~~
 
 <details markdown="1">
@@ -473,7 +474,7 @@ proposal: e59035ba8690
 next: cruxible proposal approve e59035ba8690 --signer-id reviewer
 
 $ CRUXIBLE_PRINCIPAL_ID=reviewer cruxible proposal approve e59035ba8690 --yes
-Approved sha256:ac12e6ed6828... (sha256:9c36f8298dea...) as reviewer
+Approved sha256:ac12e6ed6828... (sha256:e59035ba8690...) as reviewer
 Activated at 3560b301730e...
 
 $ cruxible kit adopt security:schedule --yes

@@ -43,8 +43,8 @@ and network access to `ghcr.io` (for `project-state:2.0.0`) and `github.com`
 
 ## 1. Initialize and install `project-state`
 
-Create a fresh scratch repository (or run inside an existing repo) and install
-the kit from `ghcr.io/cruxible-ai/kits`:
+Create a **new scratch repository** (`demo_handoff.py` creates and later
+replaces `ARCHITECTURE.md`) and install the kit from `ghcr.io/cruxible-ai/kits`:
 
 ~~~bash
 uv tool install cruxible        # or: pip install cruxible
@@ -88,17 +88,19 @@ Download the 60-second session-handoff script from the
 curl -fsSLO https://raw.githubusercontent.com/cruxible-ai/cruxible-kits/main/kits/project-state/examples/session-handoff/demo_handoff.py
 ~~~
 
-Inside `demo_handoff.py`, `--seed` uses the typed `0.6` World SDK to write one
-atomic generation containing:
+Inside `demo_handoff.py`, `--seed` first writes `ARCHITECTURE.md` with a
+`## Database` section explaining why the API service uses PostgreSQL 16
+(concurrent multi-worker writes, ACID transactions, JSONB), then uses the typed
+`0.6` World SDK to record three things together in one atomic generation:
 
-- `ARCHITECTURE.md` with a `## Database` section explaining why the API service
-  uses PostgreSQL 16 (concurrent multi-worker writes, ACID transactions, JSONB).
 - `dev.decision/primary-database` (`standing="ratified"`) citing that section by
   heading path via `SectionEvidence`.
 - `dev.roadmap_item/connection-pool-tuning`, pinned in the same write via
   `based_on=[decision.pin("standing"), decision.pin("ruling")]`.
 - `dev.roadmap_item/dark-mode-toggle`, an unrelated UI task with no dependency
   on the database decision.
+
+Excerpt from `demo_handoff.py` (with `track` defined just above):
 
 ~~~python
 db_section = SectionEvidence(file="ARCHITECTURE.md", section=("Architecture", "Database"))
