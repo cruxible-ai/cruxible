@@ -245,13 +245,10 @@ drift silently, and authority is all-or-nothing:
   typed claims hold the single current truth, answer exact set queries
   (`NOT EXISTS`, counts), and wake up when cited pointers, Captures, or
   upstream claims move.
-- **A database or CSV + Python stores what was written; Cruxible tracks whether
-  it still holds.** For a straightforward table or script, SQLite, Postgres, or
-  CSV is plenty (Cruxible itself indexes into SQLite). Once agents and teams
-  rely on conclusions across sessions, you end up building the same layer
-  around it: citation-drift checks, cascades when upstream premises move,
-  verified *none* vs. *unknown*, proposal review, and versioned history.
-  Cruxible provides that layer out of the box behind one typed interface.
+- **A database stores what was written; Cruxible tracks whether it still
+  holds.** Cruxible indexes into SQLite internally; on top of that, it tracks
+  which claims cite a changed passage or Capture, which work depends on a
+  revised premise, and what needs review before it counts.
 
 Cruxible gives agents and teams:
 
