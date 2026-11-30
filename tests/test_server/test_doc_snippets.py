@@ -457,14 +457,14 @@ NOT_RUN: dict[tuple[str, int], str] = {
         "a script `cruxible python --check` type-checks: it imports the generated "
         "`world` stub, which exists only on the checker's path"
     ),
-    ("project-state-walkthrough.md", 103): (
+    ("project-state-walkthrough.md", 105): (
         "excerpt from kits/project-state/examples/session-handoff/demo_handoff.py "
         "(omits imports, Cruxible.connect(), and the surrounding track definition)"
     ),
     ("quickstart.md", 134): (
         "project-state kit quickstart script (dev.decision / dev.roadmap_item vocabulary)"
     ),
-    ("quickstart.md", 221): (
+    ("quickstart.md", 227): (
         "project-state kit quickstart update script (dev.decision vocabulary)"
     ),
 }
