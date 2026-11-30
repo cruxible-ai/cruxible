@@ -74,6 +74,17 @@ def _git(console: Path, *args: str) -> str:
     return completed.stdout.strip()
 
 
+def _minor_line(version: object) -> tuple[str, str] | None:
+    """Return ``(major, minor)`` for a semver-like version string, or ``None``."""
+
+    if not isinstance(version, str):
+        return None
+    parts = version.split(".")
+    if len(parts) < 2:
+        return None
+    return (parts[0], parts[1])
+
+
 def check_checkout(console: Path, commit: str, *, allow_pin_mismatch: bool) -> dict[str, Any]:
     """The identity the manifest records, once the checkout passes every check."""
 
@@ -95,7 +106,13 @@ def check_checkout(console: Path, commit: str, *, allow_pin_mismatch: bool) -> d
     except (OSError, json.JSONDecodeError) as exc:
         raise BuildRefused(f"{console}/api/pin.json is unreadable: {exc}") from exc
     ours = core_pin()
-    matches = all(pin.get(key) == value for key, value in ours.items())
+    pin_minor = _minor_line(pin.get("core_version"))
+    our_minor = _minor_line(ours["core_version"])
+    matches = (
+        pin.get("sdk_contract_snapshot_digest") == ours["sdk_contract_snapshot_digest"]
+        and pin_minor is not None
+        and pin_minor == our_minor
+    )
     if not matches and not allow_pin_mismatch:
         raise BuildRefused(
             "the console is pinned to cruxible "

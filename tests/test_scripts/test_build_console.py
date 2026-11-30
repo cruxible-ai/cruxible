@@ -50,6 +50,27 @@ def test_a_clean_checkout_pinned_to_this_core_passes(tmp_path: Path) -> None:
     assert identity["console_pin"]["core_commit"] == "x"
 
 
+def test_same_minor_patch_pin_matches_when_contract_digest_matches(tmp_path: Path) -> None:
+    script = _script()
+    ours = script.core_pin()
+    major, minor, *_rest = ours["core_version"].split(".")
+
+    same_minor_repo, same_head = _checkout(
+        tmp_path / "same-minor",
+        {**ours, "core_version": f"{major}.{minor}.999"},
+    )
+    identity = script.check_checkout(same_minor_repo, same_head, allow_pin_mismatch=False)
+    assert identity["pin_matches_core"] is True
+    assert identity["core_version"] == ours["core_version"]
+
+    other_minor_repo, other_head = _checkout(
+        tmp_path / "other-minor",
+        {**ours, "core_version": f"{major}.{int(minor) + 1}.0"},
+    )
+    with pytest.raises(script.BuildRefused, match="pinned to cruxible"):
+        script.check_checkout(other_minor_repo, other_head, allow_pin_mismatch=False)
+
+
 def test_wrong_commit_dirty_tree_env_files_and_pin_mismatch_are_refused(tmp_path: Path) -> None:
     script = _script()
     pin = script.core_pin()
