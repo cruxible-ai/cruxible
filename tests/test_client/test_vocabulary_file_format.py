@@ -430,3 +430,19 @@ def test_export_refusal_names_every_definition_that_cannot_round_trip(
     assert "2 definition(s)" in message
     for predicate in broken:
         assert f"ClaimType:{predicate}" in message
+
+
+def test_entry_input_sorts_unique_permitted_roles_and_still_rejects_duplicates() -> None:
+    record = entry_input(
+        "biz.metric.trend",
+        VocabularyField.model_validate({"permitted_roles": ["observation", "normative"]}),
+        None,
+    )
+    assert record.permitted_roles == ("normative", "observation")
+
+    with pytest.raises(Exception, match="sorted, and unique"):
+        lower_entry(
+            "biz.metric.trend",
+            VocabularyField.model_validate({"permitted_roles": ["normative", "normative"]}),
+            None,
+        )

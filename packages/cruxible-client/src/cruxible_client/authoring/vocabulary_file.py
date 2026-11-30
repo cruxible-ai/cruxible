@@ -334,6 +334,10 @@ def entry_input(
             # A stated change of cardinality takes the resolution policy a new
             # field of that cardinality takes, as ``ChangeSetDraft.field`` does.
             stated["resolution_policy"] = default_resolution_policy(cardinality)
+    roles = stated.get("permitted_roles")
+    if isinstance(roles, (list, tuple)) and all(isinstance(r, str) for r in roles):
+        if len(set(roles)) == len(roles):
+            stated["permitted_roles"] = sorted(roles)
     return ClaimTypeInputRecord.model_validate({"predicate": predicate, **stated})
 
 
