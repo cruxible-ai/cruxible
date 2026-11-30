@@ -5,6 +5,8 @@ description: Diagnose requested questions about Cruxible state, evidence, propos
 
 # Review state
 
+> Requires the `cruxible` CLI or MCP server (`uv tool install cruxible` or `pip install cruxible`).
+
 An instance describes its own vocabulary through `cruxible orient` (the
 index), ClaimType descriptions (`cruxible get ClaimType:NAME`), named queries and governed Documents linked by
 `guides`. Read the part relevant to the user's question. A requested diagnosis

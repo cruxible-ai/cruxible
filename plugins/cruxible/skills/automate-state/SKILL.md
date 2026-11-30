@@ -5,6 +5,8 @@ description: Author or adapt requested Cruxible Procedures, Lines, Triggers, Man
 
 # Automate state
 
+> Requires the `cruxible` CLI or MCP server (`uv tool install cruxible` or `pip install cruxible`).
+
 Procedures and Lines keep accepted state aligned with reality. Normative Claims
 hold hypotheses, baselines, criteria, and verdicts; Procedures gather
 observations (fetching APIs, running scanners, executing experiments or

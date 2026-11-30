@@ -5,6 +5,8 @@ description: Start from a Cruxible kit, install or upgrade it, and tailor its au
 
 # Start from a kit
 
+> Requires the `cruxible` CLI or MCP server (`uv tool install cruxible` or `pip install cruxible`).
+
 A kit is a starting point, not a schema to adopt: a seed of vocabulary,
 queries, Procedures with their provider packages, guidance Documents,
 reference pages and an automation template. Claims, principals, approval policy and local automation

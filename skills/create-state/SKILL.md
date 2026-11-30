@@ -5,6 +5,8 @@ description: Define or extend Cruxible vocabulary and evidence-backed values for
 
 # Create state
 
+> Requires the `cruxible` CLI or MCP server (`uv tool install cruxible` or `pip install cruxible`).
+
 Cruxible holds typed Claims about Subjects, with evidence and accepted history.
 Begin with `cruxible orient` for the small index (`cruxible get
 ClaimType:NAME` gives a field's description); existing named queries and governed Documents may already

@@ -5,6 +5,8 @@ description: Assess a project that has no Cruxible instance or vocabulary yet, r
 
 # Survey a project
 
+> Requires the `cruxible` CLI or MCP server (`uv tool install cruxible` or `pip install cruxible`).
+
 A survey answers two questions before anything is written:
 
 1. **What should later sessions read as accepted state instead of working out
