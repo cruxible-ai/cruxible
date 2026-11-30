@@ -171,7 +171,7 @@ __all__ = [
     "WholeValueUnavailable",
 ]
 
-__version__ = "0.6.3"
+__version__ = "0.6.4"
 
 
 def __dir__() -> list[str]:

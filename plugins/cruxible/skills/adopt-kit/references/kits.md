@@ -1,4 +1,4 @@
-<!-- Bundled from cruxible 0.6.3 docs/kits.md. -->
+<!-- Bundled from cruxible 0.6.4 docs/kits.md. -->
 
 # Kits
 

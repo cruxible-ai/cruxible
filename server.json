@@ -6,12 +6,12 @@
     "url": "https://github.com/cruxible-ai/cruxible",
     "source": "github"
   },
-  "version": "0.6.3",
+  "version": "0.6.4",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "cruxible",
-      "version": "0.6.3",
+      "version": "0.6.4",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"
