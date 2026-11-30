@@ -199,7 +199,7 @@ requires-dist = [
     { name = "certifi", specifier = ">=2026.10.18" },
     { name = "click", specifier = ">=8.0" },
     { name = "cruxible-client", editable = "packages/cruxible-client" },
-    { name = "cruxible-provider-runtime", specifier = ">=0.5.0" },
+    { name = "cruxible-provider-runtime", specifier = ">=0.6.0" },
     { name = "cryptography", specifier = ">=48.0.1" },
     { name = "fastapi", specifier = ">=0.133.0" },
     { name = "httpx", specifier = ">=0.24" },
@@ -245,7 +245,7 @@ requires-dist = [
 
 [[package]]
 name = "cruxible-provider-runtime"
-version = "0.5.0"
+version = "0.6.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "packaging" },
@@ -253,7 +253,7 @@ dependencies = [
     { name = "pyyaml" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3f/18/4838b325cedc93ce08a93ed5b64bb17c6a1f32d13fc287379e939c0b33a7/cruxible_provider_runtime-0.5.0-py3-none-any.whl", hash = "sha256:356e276998f1daff0dc3479ffd57019ad3146f11692a7639de2d357b852acbc3", size = 127055, upload-time = "2026-11-19T01:17:54.698Z" },
+    { url = "https://files.pythonhosted.org/packages/3e/4b/f685e374801b29b1216ebfb4cac953682dc5e906057edf66f6ea8611a538/cruxible_provider_runtime-0.6.0-py3-none-any.whl", hash = "sha256:73dddcd05c4ad6ae42c62027783a452171377144eb94e866cca7704f2a618556", size = 146739, upload-time = "2026-11-29T22:04:46.995Z" },
 ]
 
 [[package]]
