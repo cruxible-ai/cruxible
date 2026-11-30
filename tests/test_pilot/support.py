@@ -283,7 +283,7 @@ def grant_kev_settle(
 ) -> str:
     """Author the §8.1 settle Mandate (no condition, ``subjects: expected``); its digest."""
 
-    from datetime import timedelta
+    from datetime import UTC, datetime, timedelta
 
     from cruxible_client.contracts.authoring.inputs import ProcedureMandateInput
     from cruxible_client.contracts.authoring.models import MandateScopeAuthoring
@@ -303,7 +303,7 @@ def grant_kev_settle(
             grants="settle",
             namespace=("claims",),
             valid_from=NOW - timedelta(days=1),
-            expires_at=NOW + timedelta(days=30),
+            expires_at=max(NOW, datetime.now(UTC)) + timedelta(days=365),
             subjects="expected",
             scope=tuple(
                 MandateScopeAuthoring.model_validate(
