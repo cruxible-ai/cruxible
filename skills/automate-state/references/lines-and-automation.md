@@ -151,10 +151,10 @@ A kind and its layout often take more than one change, because each change can
 use only what is already accepted or arrives in the same change set: the row
 Contract before the layout that names it, and a ClaimType whose evidence rule
 names the kind after the kind. When the row Contract itself refers to that
-ClaimType (an `enum_of` field, say), add the kind without a layout first, then
-the vocabulary and the row Contract, then the layout as the kind's successor.
-A successor may only add to a layout: new header fields, new record sets, new
-optional row fields. Any other change is a new kind.
+ClaimType (an `enum_of` field, say), add the kind with its `decoding` (without
+a layout) first, then the vocabulary and the row Contract, then the layout as
+the kind's successor. A successor keeps `decoding` fixed and may only add to a
+layout (new header fields, record sets, or optional row fields); other changes need a new kind.
 
 The field the Procedure writes, `catalog.part.discontinued`, admits Captures of
 this kind as evidence; see Evolving your

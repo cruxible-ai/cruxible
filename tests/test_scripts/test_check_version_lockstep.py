@@ -55,6 +55,7 @@ def _write_tree(
     server.write_text(
         json.dumps(
             {
+                "description": "Governed state engine for AI agents.",
                 "version": listing_version,
                 "packages": [
                     {
