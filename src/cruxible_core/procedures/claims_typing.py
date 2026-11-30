@@ -330,6 +330,13 @@ def validate_claims_templates(
         if isinstance(value, str) and value.startswith(("$item", "$steps.", "$input", "$params.")):
             actual = field_type(value, each)
             if actual is None:
+                if value.startswith("$item.") and not value.startswith("$item.fields."):
+                    suggested = "$item.fields." + value.removeprefix("$item.")
+                    if field_type(suggested, each) is not None:
+                        raise refused(
+                            f"value type is unknown for {value}; extracted record fields live "
+                            f"under {suggested}"
+                        )
                 raise refused("value type is unknown; declare an explicit typed shape cast")
             if not assignable(normalized(actual), normalized(expected)):
                 hint = (

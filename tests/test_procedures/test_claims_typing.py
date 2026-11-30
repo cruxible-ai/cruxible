@@ -68,3 +68,8 @@ def test_claims_refuses_missing_or_extra_subject_key_parts() -> None:
 
     with pytest.raises(ClaimsTypingRefused, match="key part"):
         check(procedure_spec(base=data))
+
+
+def test_claims_hints_item_fields_when_extracted_field_omits_fields_prefix() -> None:
+    with pytest.raises(ClaimsTypingRefused, match=r"\$item\.fields\.status"):
+        check(claims_spec(mappings=[{"type": PREDICATE, "value": "$item.status"}]))
