@@ -1,12 +1,11 @@
 # Cruxible documentation
 
-**The state layer that lets agents earn autonomy.**
+**Let agents learn your world and earn autonomy.**
 
 Cruxible is a **local-first, Git-backed state engine** for AI agents (CLI, MCP
-server, and Python SDK). Replace sprawling Markdown with coherent, reviewable
-claims that compound across runs, compile repeatable work into deterministic
-Python pipelines, and graduate proven workflows from review to unattended
-execution.
+server, and Python SDK). Supplement text memory with typed, cited claims and
+deterministic Python pipelines, and graduate proven workflows from review to
+unattended execution.
 
 Your code, docs, APIs, and databases stay the sources of truth: typed claims
 hold the settled facts with file pointers and retained Captures of any
