@@ -1,5 +1,7 @@
 {
   "$schema": "https://context7.com/schema/context7.json",
+  "url": "https://context7.com/cruxible-ai/cruxible",
+  "public_key": "pk_qOIAsBmJ1L1LpCEWrxUw6",
   "projectTitle": "Cruxible",
   "description": "Local-first, Git-backed state engine for AI agents: cited, reviewable claims, deterministic Python pipelines, and graduated autonomy.",
   "folders": [
