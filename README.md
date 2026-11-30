@@ -49,10 +49,12 @@ unattended execution.
   retained Captures of any evidence (no Markdown sprawl, no two-page essays to
   audit), while long-form notes stay in plain Markdown and future runs inherit
   settled truth.
-- **Falsifiable and valid until inputs move:** every judgment pins its cited
+- **Passive attention, falsifiable until inputs move:** instead of agents
+  actively polling files and feeds every session, every judgment pins its cited
   pointers, retained Captures, and upstream premises. When one is overturned by
-  new data, a file edit, or a smarter model, only the claims and dependent work
-  resting on it wake back up on the slow path; everything else stays current.
+  new data, a file edit, or a smarter model, `cruxible next` (and the optional
+  `SessionStart` hook) wakes only the claims and dependent work resting on it
+  back up on the slow path, staying silent when everything else is current.
 
 No LLM runs inside Cruxible. Try it on your own repo in ~60 seconds below, ask
 your agent to run `/survey`, and open `cruxible console` to inspect a live,
