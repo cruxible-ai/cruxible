@@ -133,10 +133,15 @@ pinned `based_on` that decision's ruling:
 
 ~~~python
 # seed_decision.py
+from typing import TYPE_CHECKING, cast
+
 from cruxible_client import Cruxible, SectionEvidence
 
+if TYPE_CHECKING:
+    from world import World
+
 with Cruxible.connect() as cx:
-    w = cx.world()
+    w = cast("World", cx.world())
     decision = w.dev.decision.define(slug="primary-database").set(
         standing="ratified",
         ruling="PostgreSQL 16 (concurrent multi-worker writes, JSONB)",
@@ -192,7 +197,8 @@ We migrated the API service to SQLite with Litestream to cut infrastructure cost
 ~~~
 
 Run `cruxible next`, your attention queue for anything that drifted, expired,
-contradicted an upstream claim, or is waiting for review:
+contradicted an upstream claim, or is waiting for review (excerpt showing one
+of the two flagged claims):
 
 ~~~console
 $ cruxible next
@@ -216,14 +222,19 @@ choose:
   a reason so later sessions stop relying on it.
 
 Now update `primary-database` to reflect the migration (`update_decision.py`)
-and run `cruxible next` again:
+and run `cruxible next` again (excerpt showing one of the two flagged claims):
 
 ~~~python
 # update_decision.py
+from typing import TYPE_CHECKING, cast
+
 from cruxible_client import Cruxible, SectionEvidence
 
+if TYPE_CHECKING:
+    from world import World
+
 with Cruxible.connect() as cx:
-    w = cx.world()
+    w = cast("World", cx.world())
     w.dev.decision["primary-database"].set(
         standing="superseded",
         ruling="Migrated to SQLite with Litestream",

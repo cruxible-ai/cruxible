@@ -642,9 +642,9 @@ fixed version:
 
 ~~~bash
 cruxible get security.vulnerability/cve-2020-14343
-cruxible get CLM-f20091080cf8 --detail evidence
+cruxible get KEV_CLAIM_ID --detail evidence          # Claim ID printed under listed_in above
 cruxible get security.vulnerability/cve-2020-14343 --detail incoming
-cruxible get CLM-e9d8f61cc651 --detail evidence
+cruxible get OSV_CLAIM_ID --detail evidence          # Claim ID printed by --detail incoming above
 ~~~
 
 <details markdown="1">
@@ -1012,7 +1012,7 @@ individual run's node counts directly:
 
 ~~~bash
 cruxible get Line:security.osv-query --detail runs
-cruxible get RUN-70ce110663f4
+cruxible get RUN_ID                                  # Run ID printed above
 ~~~
 
 <details markdown="1">
