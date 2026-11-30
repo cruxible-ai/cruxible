@@ -18,7 +18,7 @@ change is accepted at admission's coordinate, with no proposal to activate.
 from __future__ import annotations
 
 import json
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -193,7 +193,7 @@ def grant_settle(instance: Any) -> None:
             grants="settle",
             namespace=("claims",),
             valid_from=NOW - timedelta(days=1),
-            expires_at=NOW + timedelta(days=30),
+            expires_at=max(NOW, datetime.now(UTC)) + timedelta(days=365),
             subject_creation=tuple(sorted((COMPONENT, INVENTORY, OCCURRENCE))),
             scope=(
                 MandateScopeAuthoring.model_validate(

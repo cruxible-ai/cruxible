@@ -23,7 +23,7 @@ import importlib.util
 import json
 import sys
 from collections.abc import Callable, Iterator, Mapping
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -704,7 +704,7 @@ def grant_settle(instance: Any, *, line: str, scope: Mapping[str, Mapping[str, A
             grants="settle",
             namespace=("claims",),
             valid_from=NOW - timedelta(days=1),
-            expires_at=NOW + timedelta(days=30),
+            expires_at=max(NOW, datetime.now(UTC)) + timedelta(days=365),
             subjects="expected",
             scope=tuple(
                 MandateScopeAuthoring.model_validate({"claim_type": t, "changes": changes})
