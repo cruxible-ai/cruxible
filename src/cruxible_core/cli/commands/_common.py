@@ -14,9 +14,6 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import click
 
-import cruxible_client.compatibility as client_compatibility
-from cruxible_client import CruxibleClient
-from cruxible_client.transport.lifecycle import DaemonLifecycleClient
 from cruxible_core.cli.context import (
     CliContextState,
     clear_cli_context,
@@ -29,7 +26,50 @@ from cruxible_core.cli.handles import human_text
 from cruxible_core.server.config import get_runtime_bearer_token
 
 if TYPE_CHECKING:
+    from cruxible_client import CruxibleClient
+    from cruxible_client.transport.lifecycle import DaemonLifecycleClient
     from cruxible_core.server.bootstrap_secret import LocalOperatorKey
+
+
+def _cruxible_client_cls() -> type[CruxibleClient]:
+    cached = globals().get("CruxibleClient")
+    if cached is not None:
+        return cast("type[CruxibleClient]", cached)
+    from cruxible_client import CruxibleClient as cls
+
+    globals()["CruxibleClient"] = cls
+    return cls
+
+
+def _lifecycle_client_cls() -> type[DaemonLifecycleClient]:
+    cached = globals().get("DaemonLifecycleClient")
+    if cached is not None:
+        return cast("type[DaemonLifecycleClient]", cached)
+    from cruxible_client.transport.lifecycle import DaemonLifecycleClient as cls
+
+    globals()["DaemonLifecycleClient"] = cls
+    return cls
+
+
+def _client_compatibility() -> Any:
+    cached = globals().get("client_compatibility")
+    if cached is not None:
+        return cached
+    import cruxible_client.compatibility as mod
+
+    globals()["client_compatibility"] = mod
+    return mod
+
+
+def __getattr__(name: str) -> Any:
+    if name == "CruxibleClient":
+        return _cruxible_client_cls()
+    if name == "DaemonLifecycleClient":
+        return _lifecycle_client_cls()
+    if name == "client_compatibility":
+        return _client_compatibility()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 LocalResultT = TypeVar("LocalResultT")
 RemoteResultT = TypeVar("RemoteResultT")
@@ -493,22 +533,23 @@ def _get_client() -> CruxibleClient | None:
     refused = obj.get("folder_identity_refused")
     if refused is not None:
         raise refused
+    client_cls = _cruxible_client_cls()
     client = obj.get("_client")
-    if isinstance(client, CruxibleClient):
+    if isinstance(client, client_cls):
         if obj.get("_client_principal_id") == obj.get("principal_id"):
             return client
         # The command now acts as another principal (init retargeted to another
         # folder): a client never carries the previous one's identity.
         client.close()
         obj.pop("_client", None)
-    client = CruxibleClient(
+    client = client_cls(
         base_url=server_url,
         socket_path=server_socket,
         token=get_runtime_bearer_token(),
         principal_id=obj.get("principal_id"),
     )
     try:
-        client_compatibility.check_daemon_compatibility(client)
+        _client_compatibility().check_daemon_compatibility(client)
         _verify_folder_identity(obj, client)
     except Exception:
         client.close()
@@ -584,8 +625,9 @@ def _get_lifecycle_client(state_root: Path | None = None) -> DaemonLifecycleClie
     server_socket = obj.get("server_socket")
     if not server_url and not server_socket:
         return None
+    lifecycle_cls = _lifecycle_client_cls()
     client = obj.get("_lifecycle_client")
-    if isinstance(client, DaemonLifecycleClient):
+    if isinstance(client, lifecycle_cls):
         return client
     token = get_runtime_bearer_token()
     key = (
@@ -595,7 +637,7 @@ def _get_lifecycle_client(state_root: Path | None = None) -> DaemonLifecycleClie
             server_url=server_url, server_socket=server_socket, state_root=state_root
         )
     )
-    client = DaemonLifecycleClient(
+    client = lifecycle_cls(
         base_url=server_url,
         socket_path=server_socket,
         token=token,

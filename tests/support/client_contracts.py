@@ -95,6 +95,11 @@ def compare_contract_manifests(
     return CompatibilityReport(tuple(breaking), tuple(compatible))
 
 
+def _contracts_namespace_items() -> list[tuple[str, Any]]:
+    names = sorted(set(vars(contracts)) | set(getattr(contracts, "__all__", ())))
+    return [(name, getattr(contracts, name)) for name in names]
+
+
 def _public_models() -> dict[str, Any]:
     """Every model the `contracts` namespace publishes, wherever it is defined.
 
@@ -122,7 +127,7 @@ def _public_models() -> dict[str, Any]:
     """
 
     models: dict[str, Any] = {}
-    for name, value in sorted(vars(contracts).items()):
+    for name, value in _contracts_namespace_items():
         if name.startswith("_"):
             continue
         if not inspect.isclass(value):
@@ -177,7 +182,7 @@ def _model_fields(model: type[BaseModel], schema: dict[str, Any]) -> dict[str, A
 
 def _literal_aliases() -> dict[str, Any]:
     aliases: dict[str, Any] = {}
-    for name, value in sorted(vars(contracts).items()):
+    for name, value in _contracts_namespace_items():
         if name.startswith("_") or get_origin(value) is not Literal:
             continue
         aliases[name] = {"values": [_json_roundtrip(item) for item in get_args(value)]}

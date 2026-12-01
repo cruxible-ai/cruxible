@@ -11,37 +11,22 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import click
 
-from cruxible_client.authoring.context import (
-    ContextResolutionError,
-    resolve_context,
-)
-from cruxible_client.authoring.env_file import EnvFileError, apply_env_file
-from cruxible_client.authoring.principal_settings import principal_key
-from cruxible_client.contracts.repair_spelling import render_repair, repair_spelling
-from cruxible_client.contracts.repairs import HandEditRepair, RepairOperation
-from cruxible_client.contracts.workspace_layout import WorkspaceDirectoryConflict
-from cruxible_client.contracts.workspace_root import WorkspaceBoundaryRefused
 from cruxible_core.cli.context import (
     CliContextState,
     load_cli_context,
     normalized_transport,
     principal_binding,
 )
-from cruxible_core.cli.principal_settings import (
-    PRINCIPAL_ID_ENV,
-    PRINCIPAL_KEY_ENV,
-    PRINCIPAL_TOKEN_ENV,
-    read_principal_settings,
-)
 from cruxible_core.errors import ConfigError
-from cruxible_core.server.config import resolve_server_settings
 
 if TYPE_CHECKING:
     import httpx
+
+    from cruxible_client.contracts.repairs import RepairOperation
 
 
 # Authoritative CLI inventory for commands that write authoritative state or
@@ -212,12 +197,16 @@ def cli_repair_line(repair: RepairOperation) -> str:
     is spelled by the shared renderer.
     """
 
+    from cruxible_client.contracts.repair_spelling import render_repair
+
     ctx = click.get_current_context(silent=True)
     rerun = None if ctx is None else _rerun_line(ctx, repair)
     return rerun or render_repair(repair, surface="cli")
 
 
 def _rerun_line(ctx: click.Context, repair: RepairOperation) -> str | None:
+    from cruxible_client.contracts.repair_spelling import repair_spelling
+
     spelling = repair_spelling(repair.operation)
     path = _command_path(ctx)
     if spelling is None or spelling.cli != " ".join(path):
@@ -432,6 +421,8 @@ def handle_errors(f: Any) -> Any:
                 )
                 sys.exit(1)
             if isinstance(exc, ClientCoreError):
+                from cruxible_client.contracts.repairs import HandEditRepair, RepairOperation
+
                 # A refusal rebuilt from the wire is the bare base class, and a
                 # typed one (a registry refusal) may lead with its code too; then
                 # the class name would be noise.
@@ -990,7 +981,7 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
         attr="compiler_group",
     ),
     "query": _command(
-        "playbill",
+        "read_commands",
         "query_group",
         "Query accepted state: values with flags, a spec, or a named query.",
     ),
@@ -1065,7 +1056,7 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
         module="playbill",
         attr="inbox_group",
     ),
-    "next": _command("playbill", "next_work", "Read the deterministic repair queue."),
+    "next": _command("read_commands", "next_work", "Read the deterministic repair queue."),
     "audit": _command("playbill", "audit", "Read ranked Claim verification work."),
     "duplicates": _command(
         "playbill",
@@ -1073,7 +1064,7 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
         "List possible duplicates of one kind for an agent to resolve.",
     ),
     "get": _command(
-        "playbill", "get_by_ref", "Read one governed thing by reference, values first."
+        "read_commands", "get_by_ref", "Read one governed thing by reference, values first."
     ),
     "backlinks": _command(
         "playbill",
@@ -1106,9 +1097,9 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
         "write_changes",
         "Apply create, set, add, retire and rebind changes as one change set.",
     ),
-    "since": _command("playbill", "since", "Read accepted ChangeSet history."),
+    "since": _command("read_commands", "since", "Read accepted ChangeSet history."),
     "orient": _command(
-        "playbill", "orient", "Map accepted state: kinds, attention and next commands."
+        "read_commands", "orient", "Map accepted state: kinds, attention and next commands."
     ),
     "stub": _command("playbill", "world_stub", "Write a .pyi typing the accepted world."),
     "vocabulary": _group(
@@ -1275,7 +1266,7 @@ def version_line() -> str:
     checkout's own files (no Git subprocess). Computed only for ``--version``.
     """
 
-    from cruxible_client.contracts.authoring.models import (
+    from cruxible_client.contracts.authoring.snapshot_digest import (
         AUTHORING_SDK_CONTRACT_SNAPSHOT_DIGEST,
     )
     from cruxible_core import __version__
@@ -1415,9 +1406,17 @@ def cli(
     # Interactive commands only; it reads a local file and never waits on the network.
     ctx.call_on_close(lambda: _after_command_update_check(ctx))
 
+    from cruxible_client.authoring.context import ContextResolutionError, resolve_context
+    from cruxible_client.contracts.workspace_layout import WorkspaceDirectoryConflict
+    from cruxible_client.contracts.workspace_root import WorkspaceBoundaryRefused
+    from cruxible_core.server.config import resolve_server_settings
+
     loaded_env_file: Path | None = None
     env_file_provided_principal = False
     if env_file is not None:
+        from cruxible_client.authoring.env_file import EnvFileError, apply_env_file
+        from cruxible_client.contracts.principals import PRINCIPAL_ID_ENV
+
         try:
             loaded_env_file, restore_env = apply_env_file(
                 env_file,
@@ -1585,6 +1584,11 @@ def _load_remembered_principal(
     socket only, never with a bearer credential.
     """
 
+    from cruxible_core.cli.principal_settings import (
+        PRINCIPAL_KEY_ENV,
+        PRINCIPAL_TOKEN_ENV,
+    )
+
     obj = ctx.obj
     if obj.get("principal_id"):
         if obj.get("env_file_provided_principal"):
@@ -1622,7 +1626,7 @@ def _load_remembered_principal(
         return
     path = Path(entry.settings[entry.active])
     try:
-        settings = read_principal_settings(path)
+        settings = _read_principal_settings_fn()(path)
     except (OSError, ValueError) as exc:
         click.echo(
             f"warning: the remembered settings of principal {entry.active} are unreadable "
@@ -1652,6 +1656,34 @@ def _load_remembered_principal(
     )
 
 
+def _principal_key_fn() -> Callable[..., Any]:
+    cached = globals().get("principal_key")
+    if cached is not None:
+        return cast("Callable[..., Any]", cached)
+    from cruxible_client.authoring.principal_settings import principal_key as fn
+
+    globals()["principal_key"] = fn
+    return fn
+
+
+def _read_principal_settings_fn() -> Callable[..., Any]:
+    cached = globals().get("read_principal_settings")
+    if cached is not None:
+        return cast("Callable[..., Any]", cached)
+    from cruxible_core.cli.principal_settings import read_principal_settings as fn
+
+    globals()["read_principal_settings"] = fn
+    return fn
+
+
+def __getattr__(name: str) -> Any:
+    if name == "principal_key":
+        return _principal_key_fn()
+    if name == "read_principal_settings":
+        return _read_principal_settings_fn()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def _load_named_principal_key(
     ctx: click.Context,
     stored: CliContextState,
@@ -1673,10 +1705,16 @@ def _load_named_principal_key(
     (`--principal-id owner ... --signer-id reviewer`).
     """
 
+    from cruxible_core.cli.principal_settings import (
+        PRINCIPAL_ID_ENV,
+        PRINCIPAL_KEY_ENV,
+        PRINCIPAL_TOKEN_ENV,
+    )
+
     if os.environ.get(PRINCIPAL_KEY_ENV):
         return
     obj = ctx.obj
-    key = principal_key(
+    key = _principal_key_fn()(
         principal_id,
         instance_id=instance_id,
         server_url=obj.get("server_url"),
@@ -1727,6 +1765,12 @@ def _act_as(
     settings_path: str | None,
 ) -> None:
     """Act as ``principal_id`` for this command, as if its settings were sourced."""
+
+    from cruxible_core.cli.principal_settings import (
+        PRINCIPAL_ID_ENV,
+        PRINCIPAL_KEY_ENV,
+        PRINCIPAL_TOKEN_ENV,
+    )
 
     obj = ctx.obj
     variables = (PRINCIPAL_ID_ENV, PRINCIPAL_KEY_ENV, PRINCIPAL_TOKEN_ENV)
@@ -1779,6 +1823,7 @@ def _load_folder_principal(ctx: click.Context, folder: Path, instance_id: str) -
         folder_identity_path,
         read_bound_folder_identity,
     )
+    from cruxible_core.cli.principal_settings import PRINCIPAL_ID_ENV, PRINCIPAL_KEY_ENV
 
     path = folder_identity_path(folder)
     try:

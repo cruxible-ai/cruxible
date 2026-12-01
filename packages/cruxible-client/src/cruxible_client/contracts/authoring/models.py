@@ -26,6 +26,9 @@ from cruxible_client.contracts.approval_policy import (
     ApprovalPolicy,
 )
 from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactPin
+from cruxible_client.contracts.authoring.snapshot_digest import (
+    AUTHORING_SDK_CONTRACT_SNAPSHOT_DIGEST as AUTHORING_SDK_CONTRACT_SNAPSHOT_DIGEST,
+)
 from cruxible_client.contracts.authoring_landing import AuthoringAccept
 from cruxible_client.contracts.candidates import validate_candidate_timestamp
 from cruxible_client.contracts.canonical import (
@@ -136,13 +139,7 @@ AUTHORING_CHANGE_SET_MEMBERSHIP_DIGEST_DOMAIN = "playbill-authoring-change-set-m
 AUTHORING_CLAIM_MEMBER_IDENTITY_DIGEST_DOMAIN = "playbill-authoring-claim-member-identity-v1"
 AUTHORING_PROGRAM_DIGEST_DOMAIN = "playbill-sdk-authoring-program-v1"
 AUTHORING_PROGRAM_STAMP_OPERATION_DOMAIN = "playbill-authoring-program-stamp-operation-v1"
-# Before this lineage's first public release, a version's digest may be re-pinned
-# only with its audited snapshot, SDK handshake, and digest guardrail in the same
-# commit. After first public release, every contract change must succeed the version.
 AUTHORING_SDK_VERSION = "0.6.2"
-AUTHORING_SDK_CONTRACT_SNAPSHOT_DIGEST = (
-    "sha256:52f69a111d8ff3ee06cbdc2714546aa9512369b56f9722ab9cf39088ddacf02f"
-)
 
 MAX_DIAGNOSTICS = 128
 MAX_BLOCKED_CHECKS = 128

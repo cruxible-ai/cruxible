@@ -88,7 +88,7 @@ def test_cli_next_observes_locally_then_calls_one_queue_route(
 
     monkeypatch.setattr("cruxible_core.cli.commands._common._get_client", lambda: StubClient())
     monkeypatch.setattr(
-        "cruxible_core.cli.commands.playbill.observe_next_workspace",
+        "cruxible_core.cli.commands.read_commands.observe_next_workspace",
         lambda _root: observation,
     )
 
@@ -97,7 +97,7 @@ def test_cli_next_observes_locally_then_calls_one_queue_route(
         def now(cls, tz=None):  # type: ignore[no-untyped-def]
             return datetime(2026, 8, 24, 18, 0, 0, 123456, tzinfo=UTC)
 
-    monkeypatch.setattr("cruxible_core.cli.commands.playbill.datetime", FrozenDatetime)
+    monkeypatch.setattr("cruxible_core.cli.commands.read_commands.datetime", FrozenDatetime)
     arguments = [
         "--server-url",
         "https://next.example.test",
@@ -190,11 +190,11 @@ def test_cli_next_delta_labels_additions_and_removals(
     client = StubClient()
     monkeypatch.setattr("cruxible_core.cli.commands._common._get_client", lambda: client)
     monkeypatch.setattr(
-        "cruxible_core.cli.commands.playbill.observe_next_workspace",
+        "cruxible_core.cli.commands.read_commands.observe_next_workspace",
         lambda _root: {},
     )
     monkeypatch.setattr(
-        "cruxible_core.cli.commands.playbill.observe_next_workspace_with_coverage",
+        "cruxible_core.cli.commands.read_commands.observe_next_workspace_with_coverage",
         lambda *_args, **_kwargs: ({}, COORDINATE),
     )
 
@@ -253,11 +253,11 @@ def test_cli_next_delta_memo_miss_renders_the_full_queue_without_change_labels(
 
     monkeypatch.setattr("cruxible_core.cli.commands._common._get_client", lambda: StubClient())
     monkeypatch.setattr(
-        "cruxible_core.cli.commands.playbill.observe_next_workspace",
+        "cruxible_core.cli.commands.read_commands.observe_next_workspace",
         lambda _root: {},
     )
     monkeypatch.setattr(
-        "cruxible_core.cli.commands.playbill.observe_next_workspace_with_coverage",
+        "cruxible_core.cli.commands.read_commands.observe_next_workspace_with_coverage",
         lambda *_args, **_kwargs: ({}, COORDINATE),
     )
 
@@ -314,7 +314,7 @@ def test_cli_next_prints_status_that_needs_attention_above_the_rows(
 
     monkeypatch.setattr("cruxible_core.cli.commands._common._get_client", lambda: StubClient())
     monkeypatch.setattr(
-        "cruxible_core.cli.commands.playbill.observe_next_workspace",
+        "cruxible_core.cli.commands.read_commands.observe_next_workspace",
         lambda _root: {},
     )
     result = CliRunner().invoke(
@@ -412,7 +412,7 @@ def _stub_pages(
 
     monkeypatch.setattr("cruxible_core.cli.commands._common._get_client", lambda: StubClient())
     monkeypatch.setattr(
-        "cruxible_core.cli.commands.playbill.observe_next_workspace",
+        "cruxible_core.cli.commands.read_commands.observe_next_workspace",
         lambda _root: {},
     )
     return calls
@@ -545,7 +545,7 @@ def test_cli_next_keeps_a_row_whose_repair_is_withheld_and_names_what_it_needs(
 
     monkeypatch.setattr("cruxible_core.cli.commands._common._get_client", lambda: StubClient())
     monkeypatch.setattr(
-        "cruxible_core.cli.commands.playbill.observe_next_workspace",
+        "cruxible_core.cli.commands.read_commands.observe_next_workspace",
         lambda _root: {},
     )
 
@@ -654,7 +654,7 @@ def test_cli_next_renders_round3_rows_their_causes_gates_and_placeholders(
 
     monkeypatch.setattr("cruxible_core.cli.commands._common._get_client", lambda: StubClient())
     monkeypatch.setattr(
-        "cruxible_core.cli.commands.playbill.observe_next_workspace",
+        "cruxible_core.cli.commands.read_commands.observe_next_workspace",
         lambda _root: {},
     )
 

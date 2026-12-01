@@ -44,6 +44,7 @@ def _command_modules() -> list[ModuleType]:
         "mcp",
         "playbill",
         "python_runner",
+        "read_commands",
         "server",
         "skills",
         "hook",

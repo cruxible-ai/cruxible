@@ -21,6 +21,15 @@ from typing import Annotated, Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from cruxible_client.contracts._read_limits import (
+    ORIENT_DEFAULT_LIMIT as ORIENT_DEFAULT_LIMIT,
+)
+from cruxible_client.contracts._read_limits import (
+    ORIENT_MAX_LIMIT as ORIENT_MAX_LIMIT,
+)
+from cruxible_client.contracts._read_limits import (
+    OrientSection as OrientSection,
+)
 from cruxible_client.contracts.claim_evidence import RunCompleteness
 from cruxible_client.contracts.claim_type_structure import ClaimRole
 from cruxible_client.contracts.claim_types import (
@@ -49,36 +58,9 @@ from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.provider_registration import OperationSource
 from cruxible_client.contracts.types import PrincipalRecord
 
-OrientSection: TypeAlias = Literal[
-    "documents",
-    "procedures",
-    "claim_types",
-    "subject_kinds",
-    "queries",
-    "operations",
-    "runs",
-    "running",
-    "lines",
-    "runbooks",
-    "captures",
-    "capture_contracts",
-    "predictions",
-    "mandates",
-    "principals",
-    "policies",
-    "generations",
-    "graph",
-    "pins",
-    "activity",
-    "sources",
-    "contracts",
-    "capabilities",
-]
 #: The surface a caller renders ``next`` for: tool calls, commands, or SDK calls.
 OrientSurface: TypeAlias = Literal["mcp", "cli", "sdk"]
 
-ORIENT_DEFAULT_LIMIT = 50
-ORIENT_MAX_LIMIT = 500
 #: Sample Subject IDs an ``orient(kind=...)`` answer carries.
 ORIENT_SAMPLE_SUBJECTS = 5
 #: Named queries the default answer lists before pointing at the queries section.

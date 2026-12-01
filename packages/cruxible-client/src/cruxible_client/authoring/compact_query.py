@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import BaseModel
 
 from cruxible_client.authoring.sdk_types import LiteralValue, SdkError, SubjectRef
+from cruxible_client.contracts._read_limits import WHERE_SYNTAX as WHERE_SYNTAX
 from cruxible_client.contracts.compact_query import (
     QUERY_FILTER_OPERATORS,
     QueryColumn,
@@ -289,7 +290,6 @@ _SYMBOLS = {
     ">=": "gte",
     "~": "contains",
 }
-WHERE_SYNTAX = "'f=v', 'f!=v', 'f<v', 'f<=v', 'f>v', 'f>=v', 'f in a,b', 'f exists', 'f~text'"
 
 
 def parse_where(expression: str) -> QueryFilter:

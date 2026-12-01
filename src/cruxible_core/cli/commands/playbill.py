@@ -7,7 +7,6 @@ import json
 import os
 import re
 import shlex
-import subprocess
 import sys
 import tempfile
 from collections import Counter
@@ -15,7 +14,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, TypeVar, cast, get_args
+from typing import Any, Literal, TypeVar, cast
 
 import click
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
@@ -37,11 +36,6 @@ from cruxible_client.authoring.attestations import (
 )
 from cruxible_client.authoring.bind import bind_catalogued_selection_input
 from cruxible_client.authoring.blocks import repin_projection_block, sync_projection_blocks
-from cruxible_client.authoring.compact_query import (
-    WHERE_SYNTAX,
-    parse_where,
-    render_query_table,
-)
 from cruxible_client.authoring.context import ContextResolutionError, resolve_context
 from cruxible_client.authoring.doc_writes import write_workspace
 from cruxible_client.authoring.examples import (
@@ -64,7 +58,7 @@ from cruxible_client.authoring.folder_identity import write_folder_identity
 from cruxible_client.authoring.inputs import AuthoringInput, ClaimInput
 from cruxible_client.authoring.principal_settings import principal_key, principal_key_missing
 from cruxible_client.authoring.sdk_types import SourceSelectionError
-from cruxible_client.authoring.selectors import WorkspaceFiles, catalog_file_paths
+from cruxible_client.authoring.selectors import WorkspaceFiles
 from cruxible_client.authoring.signing import sign_runtime_credential_mint
 from cruxible_client.authoring.vocabulary_file import (
     vocabulary_apply_for,
@@ -75,14 +69,8 @@ from cruxible_client.authoring.workspace import (
     WorkspaceAttachmentError,
     daemon_floor_delivery,
     floor_export_parts,
-    next_unobserved_reasons,
-    observe_next_workspace_with_coverage,
     observe_projection_coverage,
     validate_workspace_config_write,
-    workspace_catalog_files,
-    workspace_floor_freshness,
-    workspace_vocabulary_at,
-    workspace_vocabulary_freshness,
     write_workspace_config,
     write_workspace_floor,
     write_workspace_floor_delta,
@@ -107,7 +95,6 @@ from cruxible_client.contracts.claim_attestations import (
     ClaimStance,
 )
 from cruxible_client.contracts.codes import normalize_code
-from cruxible_client.contracts.compact_query import QueryClaim
 from cruxible_client.contracts.compiler_upgrade_landing import (
     CompilerUpgradeLanded,
     CompilerUpgradeProposed,
@@ -122,7 +109,6 @@ from cruxible_client.contracts.duplicates import (
 from cruxible_client.contracts.errors import (
     CanonicalEncodingError,
     ReviewedCandidateChanged,
-    SinceRequestInvalid,
 )
 from cruxible_client.contracts.file_catalog import FileCatalog, FileCompilationBundle
 from cruxible_client.contracts.get_text import attestation_counts_text as _attestation_counts_text
@@ -131,7 +117,6 @@ from cruxible_client.contracts.get_text import (
     file_ref_shown,
     history_lines,
     proposed_reason_lines,
-    render_get,
 )
 
 # Re-exported under the names the CLI's tests read them by.
@@ -160,7 +145,6 @@ from cruxible_client.contracts.kits import (
 )
 from cruxible_client.contracts.line_dispatch import LineDispatchItem, LineEvaluateResult
 from cruxible_client.contracts.line_inbox import compact_inbox_list
-from cruxible_client.contracts.primitives import canonical_json
 from cruxible_client.contracts.principals import is_canonical_principal_id
 from cruxible_client.contracts.procedures.results import (
     ProcedureHaltTerminal,
@@ -179,18 +163,12 @@ from cruxible_client.contracts.public_names import public_name as _public_name
 from cruxible_client.contracts.repair_spelling import render_repair
 from cruxible_client.contracts.repairs import RepairOperation
 from cruxible_client.contracts.resolution_contracts import ResolutionContractReference
-from cruxible_client.contracts.temporal import (
-    parse_datetime,
-    parse_iso_duration_microseconds,
-)
 from cruxible_client.contracts.text_display import (  # noqa: F401
     NEXT_STATUS_ATTENTION as _NEXT_STATUS_ATTENTION,
 )
 from cruxible_client.contracts.text_display import (
     awaiting_text,
     landing_lines,
-    next_lines,
-    render_orient,
     render_review_summary,
     short_oid,
     write_outcome_lines,
@@ -258,8 +236,101 @@ from cruxible_core.cli.commands._common import (
     json_option,
     no_daemon_message,
 )
+from cruxible_core.cli.commands.read_commands import (
+    _based_on_context as _based_on_context,
+)
+from cruxible_core.cli.commands.read_commands import (
+    _cursor_page_line as _cursor_page_line,
+)
+from cruxible_core.cli.commands.read_commands import (
+    _display_file_paths as _display_file_paths,
+)
+from cruxible_core.cli.commands.read_commands import (
+    _emit_get_text as _emit_get_text,
+)
+from cruxible_core.cli.commands.read_commands import (
+    _follow_entry as _follow_entry,
+)
+from cruxible_core.cli.commands.read_commands import (
+    _follow_order as _follow_order,
+)
+from cruxible_core.cli.commands.read_commands import (
+    _GitWorkspaceEnvironmentNote as _GitWorkspaceEnvironmentNote,
+)
+from cruxible_core.cli.commands.read_commands import (
+    _inherited_git_workspace_root as _inherited_git_workspace_root,
+)
+from cruxible_core.cli.commands.read_commands import (
+    _local_workspace_root as _local_workspace_root,
+)
+from cruxible_core.cli.commands.read_commands import (
+    _LocalWorkspaceResult as _LocalWorkspaceResult,
+)
+from cruxible_core.cli.commands.read_commands import (
+    _next_proposal_ids as _next_proposal_ids,
+)
+from cruxible_core.cli.commands.read_commands import (
+    _page_bounds as _page_bounds,
+)
+from cruxible_core.cli.commands.read_commands import (
+    _parse_expiring_duration as _parse_expiring_duration,
+)
+from cruxible_core.cli.commands.read_commands import (
+    _profile_flag as _profile_flag,
+)
+from cruxible_core.cli.commands.read_commands import (
+    _query_param_value as _query_param_value,
+)
+from cruxible_core.cli.commands.read_commands import (
+    _query_rows as _query_rows,
+)
+from cruxible_core.cli.commands.read_commands import (
+    _QueryCommand as _QueryCommand,
+)
+from cruxible_core.cli.commands.read_commands import (
+    _read_since_access_profile as _read_since_access_profile,
+)
+from cruxible_core.cli.commands.read_commands import (
+    _render_orient as _render_orient,
+)
+from cruxible_core.cli.commands.read_commands import (
+    _server_call as _server_call,
+)
+from cruxible_core.cli.commands.read_commands import (
+    _split_fields as _split_fields,
+)
+from cruxible_core.cli.commands.read_commands import (
+    _stale_claim_evidence_erased as _stale_claim_evidence_erased,
+)
+from cruxible_core.cli.commands.read_commands import (
+    _validation_problems as _validation_problems,
+)
+from cruxible_core.cli.commands.read_commands import (
+    _without_cursor as _without_cursor,
+)
+from cruxible_core.cli.commands.read_commands import (
+    _workspace_discovery_off as _workspace_discovery_off,
+)
+from cruxible_core.cli.commands.read_commands import (
+    _write_body as _write_body,
+)
+from cruxible_core.cli.commands.read_commands import (
+    get_by_ref as get_by_ref,
+)
+from cruxible_core.cli.commands.read_commands import (
+    next_work as next_work,
+)
+from cruxible_core.cli.commands.read_commands import (
+    orient as orient,
+)
+from cruxible_core.cli.commands.read_commands import (
+    query_group as query_group,
+)
+from cruxible_core.cli.commands.read_commands import (
+    since as since,
+)
 from cruxible_core.cli.context import load_cli_context
-from cruxible_core.cli.handles import echo_human, full_ids_option, handles_shown, short_handles
+from cruxible_core.cli.handles import echo_human, full_ids_option
 from cruxible_core.cli.main import handle_errors
 from cruxible_core.cli.payloads import (
     PayloadFile,
@@ -320,58 +391,10 @@ from cruxible_core.service.proposals.review import (
     render_playbill_proposal_review_pointer,
 )
 from cruxible_core.workspace_root import (
-    WorkspaceBoundaryRefused,
-    WorkspaceRoot,
-    WorkspaceRootSource,
-    refuse_unusable_root,
     resolve_workspace_root,
 )
 
 ResultT = TypeVar("ResultT")
-
-
-def _parse_expiring_duration(
-    _context: click.Context,
-    _parameter: click.Parameter,
-    value: str,
-) -> int:
-    try:
-        return parse_iso_duration_microseconds(value)
-    except ValueError as exc:
-        raise click.BadParameter(str(exc)) from exc
-
-
-def _server_call(
-    operation: Callable[[CruxibleClient, str], ResultT],
-    *,
-    command_name: str,
-) -> ResultT:
-    instance_id = _require_instance_id()
-    result = _dispatch_cli(
-        lambda client: operation(client, instance_id),
-        lambda: None,
-        allow_local=False,
-        command_name=command_name,
-    )
-    return cast(ResultT, result)
-
-
-def _read_since_access_profile(path: str) -> dict[str, Any]:
-    """Read a CoverageAccessProfile file for since, filling model defaults.
-
-    A file that is not a valid profile surfaces the same typed since refusal
-    the daemon would give, before any request is built.
-    """
-    payload = _read_mapping(path)
-    try:
-        return CoverageAccessProfile.model_validate(payload).model_dump(mode="json")
-    except ValidationError as exc:
-        raise SinceRequestInvalid.from_validation_errors(
-            [
-                {**err, "loc": ("access_profile", *err.get("loc", ()))}
-                for err in exc.errors(include_url=False)
-            ]
-        ) from exc
 
 
 _AUTHORING_INPUT_ADAPTER: TypeAdapter[AuthoringInput] = TypeAdapter(AuthoringInput)
@@ -424,51 +447,6 @@ def _read_authoring_input(path: str) -> AuthoringInput:
         ) from exc
 
 
-@dataclass(frozen=True)
-class _GitWorkspaceEnvironmentNote:
-    """Advisory that ambient Git repository selection lost to the process CWD."""
-
-    code: Literal["inherited_git_workspace_ignored"]
-    cwd_workspace_root: Path
-    inherited_workspace_root: Path
-
-
-@dataclass(frozen=True)
-class _LocalWorkspaceResult:
-    """The workspace root this command runs in, and any ignored ambient-repository advisory.
-
-    ``git_root`` is the Git worktree the start directory lies in, whether or not
-    the workspace root is that worktree (a TCP daemon cannot attach one).
-    """
-
-    workspace_root: Path | None
-    note: _GitWorkspaceEnvironmentNote | None
-    source: WorkspaceRootSource | None = None
-    git_root: Path | None = None
-
-
-def _inherited_git_workspace_root() -> Path | None:
-    """Resolve only the advisory root selected by ambient Git variables."""
-
-    try:
-        completed = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
-            check=False,
-            capture_output=True,
-            cwd=Path.cwd(),
-            text=True,
-            timeout=5,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if completed.returncode != 0:
-        return None
-    try:
-        return Path(completed.stdout.strip()).resolve(strict=True)
-    except (OSError, RuntimeError):
-        return None
-
-
 def _explicit_workspace_root(value: str) -> Path:
     """``--workspace PATH``: the workspace root PATH resolves to; any folder, Git or not."""
 
@@ -494,90 +472,6 @@ def _workspace_config_transport() -> dict[str, str]:
     raise click.UsageError("Server mode is required to attach a workspace")
 
 
-def _workspace_discovery_off() -> bool:
-    if _root_ctx_obj().get("no_workspace"):
-        return True
-    return os.environ.get("CRUXIBLE_NO_WORKSPACE", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
-
-
-def _local_workspace_root(
-    *,
-    fallback_to_start: bool = True,
-    required: str | None = None,
-    custody: bool = False,
-) -> _LocalWorkspaceResult:
-    """Resolve this command's workspace root from the CWD (`cruxible_core.workspace_root`).
-
-    The nearest ancestor holding ``.cruxible/``, else the enclosing Git worktree,
-    else (with ``fallback_to_start``) the CWD itself. An inherited repository
-    selector (``GIT_DIR``) never chooses it. A root that is no workspace (home, a
-    filesystem root, the state root) is None, or with ``required`` (the command
-    name) a refusal naming why; so is any root while workspace discovery is off,
-    except for ``custody``: keys stay out of a workspace whether or not this
-    command uses it.
-    """
-
-    if _workspace_discovery_off() and not custody:
-        if required is not None:
-            raise click.UsageError(
-                f"{required} needs a workspace folder, but workspace discovery is off "
-                "(--no-workspace or CRUXIBLE_NO_WORKSPACE)"
-            )
-        return _LocalWorkspaceResult(workspace_root=None, note=None)
-    named = os.environ.get("CRUXIBLE_WORKSPACE")
-    try:
-        start = Path(named).expanduser() if named else Path.cwd()
-    except OSError as exc:
-        if required is not None:
-            raise click.UsageError(f"{required} needs a workspace folder: {exc}") from exc
-        return _LocalWorkspaceResult(workspace_root=None, note=None)
-    git_root = containing_git_workspace_root(start)
-    try:
-        # CRUXIBLE_WORKSPACE names the root itself: trusted whoever owns it.
-        found = resolve_workspace_root(
-            start,
-            fallback_to_start=fallback_to_start or bool(named),
-            trust=start if named else None,
-        )
-        if named and found is not None and found.root != start.resolve():
-            found = WorkspaceRoot(refuse_unusable_root(start.resolve()), "directory")
-    except OSError as exc:
-        if required is not None:
-            raise click.UsageError(f"{required} needs a workspace folder: {exc}") from exc
-        return _LocalWorkspaceResult(workspace_root=None, note=None, git_root=git_root)
-    except WorkspaceBoundaryRefused as exc:
-        if required is not None or not custody:
-            raise click.UsageError(str(exc)) from exc
-        # Keys stay out of the untrusted workspace too.
-        return _LocalWorkspaceResult(
-            workspace_root=Path(exc.workspace), note=None, git_root=git_root
-        )
-    except WorkspaceDirectoryConflict as exc:
-        if required is not None:
-            raise click.UsageError(f"{required} needs a workspace folder: {exc}") from exc
-        return _LocalWorkspaceResult(workspace_root=None, note=None, git_root=git_root)
-    if found is None:
-        return _LocalWorkspaceResult(workspace_root=None, note=None, git_root=git_root)
-    repository_selectors = ("GIT_DIR", "GIT_WORK_TREE")
-    note = None
-    if found.source == "git" and any(name in os.environ for name in repository_selectors):
-        inherited_root = _inherited_git_workspace_root()
-        if inherited_root is not None and inherited_root != found.root:
-            note = _GitWorkspaceEnvironmentNote(
-                code="inherited_git_workspace_ignored",
-                cwd_workspace_root=found.root,
-                inherited_workspace_root=inherited_root,
-            )
-    return _LocalWorkspaceResult(
-        workspace_root=found.root, note=note, source=found.source, git_root=git_root
-    )
-
-
 def _emit_git_workspace_note(resolution: _LocalWorkspaceResult) -> None:
     _root_ctx_obj()["git_workspace_note"] = (
         None
@@ -596,22 +490,6 @@ def _emit_git_workspace_note(resolution: _LocalWorkspaceResult) -> None:
         f"precedence over inherited Git worktree {str(note.inherited_workspace_root)!r}.",
         err=True,
     )
-
-
-def _display_file_paths(workspace: Path | None = None) -> Mapping[str, str]:
-    """The workspace catalog's file names to paths, read once for one command's text.
-
-    Text names a cited file by its path; JSON keeps the stored name. ``workspace``
-    is the command's own ``--workspace-root``; without one, the workspace around
-    the CWD. No workspace or catalog maps nothing, and text shows names.
-    """
-
-    if workspace is None:
-        try:
-            workspace = _local_workspace_root(fallback_to_start=False).workspace_root
-        except click.UsageError:
-            return {}
-    return catalog_file_paths(workspace)
 
 
 def _existing_workspace_root() -> Path | None:
@@ -735,6 +613,10 @@ def _compile_remote_context(
 @click.group("playbill")
 def playbill_group() -> None:
     """Govern Documents through Cruxible's proposal and acceptance ledger."""
+
+
+for _read_command in (get_by_ref, next_work, orient, query_group, since):
+    playbill_group.add_command(_read_command)
 
 
 @playbill_group.group("host")
@@ -8534,318 +8416,6 @@ def section_read(locator: str, workspace_root: str, output_json: bool) -> None:
         )
 
 
-@playbill_group.command("get")
-@click.argument("ref")
-@click.option(
-    "--detail",
-    type=click.Choice(
-        [
-            "summary",
-            "evidence",
-            "why",
-            "history",
-            "incoming",
-            "pairs",
-            "runs",
-            "backlinks",
-            "notes",
-            "proof",
-            "proof-full",
-            "body",
-        ]
-    ),
-    default="summary",
-    show_default=True,
-    help=(
-        "How deep to read the one thing REF names. On a Claim, proof is its verdict and "
-        "cited Captures; proof-full the whole envelope and facts."
-    ),
-)
-@click.option(
-    "--range",
-    "byte_range",
-    default=None,
-    help="Document body bytes start:end (with --detail body).",
-)
-@click.option(
-    "--at",
-    "at_oid",
-    default=None,
-    help=(
-        "Accepted git oid, a unique 12+ hex prefix, or a generation number (all digits, "
-        "11 or fewer, is always a generation); default head."
-    ),
-)
-@click.option("--evaluation-time", default=None, help="Explicit ISO-8601 evaluation time.")
-@click.option(
-    "--limit",
-    type=int,
-    default=None,
-    help="Rows per --detail history, incoming, pairs, runs, backlinks or notes page (default 20).",
-)
-@click.option(
-    "--cursor",
-    default=None,
-    help="Continue --detail history, incoming, pairs, runs or backlinks from its next_cursor.",
-)
-@click.option(
-    "--field",
-    "field_name",
-    default=None,
-    help="With --detail history on a Subject: only this field's events.",
-)
-@click.option(
-    "--output",
-    "output_path",
-    type=click.Path(dir_okay=False),
-    default=None,
-    help="With --detail body: write the body's exact bytes to this new file (read in ranges).",
-)
-@full_ids_option
-@json_option
-@handle_errors
-def get_by_ref(
-    ref: str,
-    detail: str,
-    byte_range: str | None,
-    at_oid: str | None,
-    evaluation_time: str | None,
-    limit: int | None,
-    cursor: str | None,
-    field_name: str | None,
-    output_path: str | None,
-    output_json: bool,
-) -> None:
-    """Read one governed thing by reference, values first.
-
-    REF is any reference form: CLM-... (or a unique prefix), kind/id, a predicate,
-    ClaimType:/Document:/Procedure:/query:/CaptureContract:<name>, Provider:NAME
-    or Provider:NAME/BUILD, Contract:/Capability:<name>[@N], an artifact
-    path, a proposal id or prefix, or an operational reference: Line:<name> (or
-    the Line identity digest next names), CAP-<12+ hex> or Capture:<digest>,
-    ResolutionContract:<name>, Mandate:<name>, or a note's NOTE-<32 hex>.
-    """
-
-    from cruxible_client.contracts.get_reads import ByteRange, GetRequest
-    from cruxible_client.contracts.get_text import claim_proof_summary, claim_proof_summary_lines
-
-    proof_full = detail == "proof-full"
-    try:
-        request = GetRequest.model_validate(
-            {
-                "ref": ref,
-                "detail": "proof" if proof_full else detail,
-                "range": None if byte_range is None else ByteRange.parse(byte_range),
-                "at": at_oid,
-                "evaluation_time": evaluation_time,
-                "surface": "cli",
-                "limit": limit,
-                "cursor": cursor,
-                "field": field_name,
-            }
-        )
-    except (ValidationError, ValueError) as exc:
-        errors = _model_field_errors(exc) if isinstance(exc, ValidationError) else [str(exc)]
-        raise click.UsageError(
-            "; ".join(errors) + " (example: cruxible get Document:design "
-            "--detail body --range 0:4096)"
-        ) from None
-    if output_path is not None:
-        if detail != "body":
-            raise click.UsageError("--output writes a Document body; pass --detail body")
-        _write_body(request, Path(output_path), whole=byte_range is None)
-        return
-    result = _server_call(
-        lambda client, instance_id: client.get(instance_id, request=request),
-        command_name="cruxible get",
-    )
-    if result.backlinks is not None or result.notes is not None or result.kind == "subject":
-        from cruxible_client.authoring.backlink_sections import observe_get_drift
-
-        # Section rows and note pointers checked against the workspace here,
-        # as `backlinks` does.
-        result = observe_get_drift(result, Path("."))
-    proof = result.proof
-    claim_summary = result.kind == "claim" and result.detail == "proof" and not proof_full
-    context = (
-        _based_on_context(proof, result.coordinate.git_oid)
-        if claim_summary and proof is not None
-        else None
-    )
-    if output_json:
-        if claim_summary and proof is not None:
-            result = result.model_copy(
-                update={"proof": claim_proof_summary(proof, based_on_context=context)}
-            )
-        _emit_json(result.model_dump(mode="json"))
-        return
-    if claim_summary and proof is not None:
-        echo_human(f"{result.ref}  ({result.coordinate.git_oid})")
-        for line in claim_proof_summary_lines(proof, based_on_context=context):
-            echo_human(line)
-        return
-    _emit_get_text(result, evidence_erased=_stale_claim_evidence_erased(request, result))
-    if result.next_cursor is not None:
-        narrowed = "" if field_name is None else f" --field {shlex.quote(field_name)}"
-        click.echo(
-            f"next: cruxible get {shlex.quote(ref)} --detail {detail}{narrowed} "
-            f"--cursor {result.next_cursor}"
-        )
-
-
-def _based_on_context(
-    proof: Mapping[str, Any], at: str
-) -> dict[str, tuple[str | None, str | None]] | None:
-    """Each Claim a proof's based_on pins name, as (Subject, field), in one batched read.
-
-    None when the Claim pins nothing; a pin whose Claim does not read keeps its id alone.
-    """
-
-    from cruxible_client.contracts.get_reads import (
-        GET_BATCH_MAX_REFS,
-        GetBatchRequest,
-        GetClaimCard,
-    )
-    from cruxible_client.contracts.get_text import claim_proof_based_on
-
-    pinned = claim_proof_based_on(proof)[:GET_BATCH_MAX_REFS]
-    if not pinned:
-        return None
-    request = GetBatchRequest(refs=pinned, detail="summary", at=at, surface="cli")
-    try:
-        batch = _server_call(
-            lambda client, instance_id: client.get_batch(instance_id, request=request),
-            command_name="cruxible get",
-        )
-    except (CoreError, click.ClickException):
-        return {}
-    context: dict[str, tuple[str | None, str | None]] = {}
-    for claim, item in zip(pinned, batch.results, strict=False):
-        if isinstance(item.card, GetClaimCard):
-            context[claim] = (item.card.subject, item.card.predicate)
-    return context
-
-
-def _write_body(request: Any, destination: Path, *, whole: bool) -> None:
-    """Write a Document body's exact bytes to a new file, binary-safe.
-
-    Without a range the whole body is read range by range at the first read's
-    coordinate, so a body past the whole-body cap still lands in one file.
-    """
-
-    import base64
-
-    from cruxible_client.contracts.get_reads import GET_BODY_RANGE_MAX_BYTES, ByteRange
-
-    def read(window: Any, at: Any) -> Any:
-        ranged = request.model_copy(update={"range": window, "at": at})
-        result = _server_call(
-            lambda client, instance_id: client.get(instance_id, request=ranged),
-            command_name="cruxible get",
-        )
-        assert result.body is not None
-        return result
-
-    first = read(
-        ByteRange(start=0, end=GET_BODY_RANGE_MAX_BYTES) if whole else request.range,
-        request.at,
-    )
-    body = first.body
-    pinned = first.coordinate.git_oid
-    chunks: list[bytes] = []
-
-    def chunk(part: Any) -> bytes:
-        if part.text is not None:
-            return str(part.text).encode("utf-8")
-        return base64.b64decode(part.content_base64 or "", validate=True)
-
-    chunks.append(chunk(body))
-    end = 0 if body.range is None else body.range.end
-    while whole and end < body.size:
-        window = ByteRange(start=end, end=min(end + GET_BODY_RANGE_MAX_BYTES, body.size))
-        part = read(window, pinned).body
-        chunks.append(chunk(part))
-        end = part.range.end
-    with destination.open("xb") as handle:
-        handle.write(b"".join(chunks))
-    click.echo(
-        f"wrote {sum(len(item) for item in chunks)} bytes to {destination} ({body.body_digest})"
-    )
-
-
-def _stale_claim_evidence_erased(request: Any, result: Any) -> bool:
-    """Whether a stale Claim card reads stale because a cited Capture's body was erased.
-
-    The summary card carries no erasure; only a stale Claim's card asks, with
-    one evidence read pinned to the generation and time the card answered at.
-    """
-
-    card = result.card
-    if result.kind != "claim" or card is None or getattr(card, "verdict", None) != "stale":
-        return False
-    evidence_request = request.model_copy(
-        update={
-            "detail": "evidence",
-            "at": result.coordinate.git_oid,
-            "evaluation_time": result.evaluation_time,
-        }
-    )
-    evidence = _server_call(
-        lambda client, instance_id: client.get(instance_id, request=evidence_request),
-        command_name="cruxible get",
-    ).evidence
-    return evidence is not None and any(item.erased is not None for item in evidence.captures)
-
-
-def _emit_get_text(result: Any, *, evidence_erased: bool = False) -> None:
-    """Print one ``get`` answer through the shared renderer; ``--json`` carries it whole.
-
-    ``evidence_erased`` marks a stale Claim's verdict as read from erased evidence.
-    """
-
-    names_files = (
-        result.evidence is not None
-        or result.backlinks is not None
-        or getattr(result, "notes", None) is not None
-        or bool(getattr(result.card, "notes", ()))
-        or bool(getattr(result.card, "cited", ()))
-    )
-    structured_card_ids = result.card is not None and result.kind in {"subject", "claim"}
-    text = render_get(
-        result,
-        evidence_erased=evidence_erased,
-        file_paths=_display_file_paths() if names_files else None,
-        short_id=(
-            (lambda value: short_handles(value, (value,)))
-            if structured_card_ids and handles_shown()
-            else None
-        ),
-    )
-    if text is None:
-        _emit_json(result.proof)
-        return
-    body = getattr(result, "body", None)
-    if body is None:
-        if structured_card_ids:
-            # Subject and Claim cards already formatted their structured IDs via
-            # short_id, leaving Claim values and section headings verbatim.
-            click.echo(text)
-            return
-        # Runs, generations, evidence, history and a proposal card's id by their
-        # handles (--full-ids keeps them whole); a Document body prints as stored.
-        proposal = getattr(result.card, "proposal", None) if result.kind == "proposal" else None
-        echo_human(text, digests=(proposal,))
-        return
-    click.echo(text, nl=False)
-    if body.range is not None and body.range.end < body.size:
-        following = min(body.size, 2 * body.range.end - body.range.start)
-        click.echo(
-            f"\n(bytes {body.range.start}:{body.range.end} of {body.size}; next: "
-            f"--range {body.range.end}:{following})",
-            err=True,
-        )
-
-
 def _echo_history(history: Any) -> None:
     for line in history_lines(history):
         click.echo(line)
@@ -9516,393 +9086,6 @@ def _echo_compiler_upgrade(result: CompilerUpgradeResult) -> None:
     click.echo(printable(outcome.message))
     if outcome.next is not None:
         click.echo(f"Next: {outcome.next}")
-
-
-class _QueryCommand(click.Command):
-    """``cruxible query [KIND] ...``: KIND, when given, comes before every option."""
-
-    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
-        if not args:
-            click.echo(ctx.get_help(), color=ctx.color)
-            ctx.exit()
-        ctx.meta["playbill_query_args"] = list(args)
-        if not args[0].startswith("-"):
-            ctx.meta["playbill_query_kind"] = args[0]
-            args = args[1:]
-        return super().parse_args(ctx, args)
-
-
-def _split_fields(values: Sequence[str]) -> list[str]:
-    return [part.strip() for value in values for part in value.split(",") if part.strip()]
-
-
-def _query_param_value(raw: str) -> object:
-    try:
-        decoded = json.loads(raw)
-    except ValueError:
-        return raw
-    # JSON null binds an optional parameter explicitly (omitting it takes the
-    # default); pass '"null"' for the four-letter string.
-    return decoded if decoded is None or isinstance(decoded, str | int | bool) else raw
-
-
-def _without_cursor(args: Sequence[str]) -> list[str]:
-    kept: list[str] = []
-    skip = False
-    for item in args:
-        if skip:
-            skip = False
-            continue
-        if item == "--cursor":
-            skip = True
-            continue
-        if item.startswith("--cursor="):
-            continue
-        kept.append(item)
-    return kept
-
-
-def _validation_problems(exc: ValidationError) -> str:
-    return "; ".join(
-        f"{'.'.join(str(part) for part in error['loc']) or 'request'}: {error['msg']}"
-        for error in exc.errors()
-    )
-
-
-_FOLLOW_OPTIONS = {"--follow": "forward", "--follow-in": "reverse"}
-
-
-def _follow_order(
-    raw: Sequence[str], forward: Sequence[str], reverse: Sequence[str]
-) -> list[tuple[str, str]]:
-    """Every follow as (option, spec), in command-line order.
-
-    The order is read back from the raw arguments and used only when it names
-    exactly the specs click parsed; otherwise forward follows come first.
-    """
-
-    parsed = [
-        *(("--follow", item) for item in forward),
-        *(("--follow-in", item) for item in reverse),
-    ]
-    seen: list[tuple[str, str]] = []
-    index = 0
-    while index < len(raw):
-        token = raw[index]
-        name, equals, value = token.partition("=")
-        if name in _FOLLOW_OPTIONS and equals:
-            seen.append((name, value))
-        elif token in _FOLLOW_OPTIONS and index + 1 < len(raw):
-            seen.append((token, raw[index + 1]))
-            index += 1
-        index += 1
-    if all(
-        [item for item in seen if item[0] == option] == [i for i in parsed if i[0] == option]
-        for option in _FOLLOW_OPTIONS
-    ):
-        return seen
-    return parsed
-
-
-def _follow_entry(spec: str, option: str) -> dict[str, str]:
-    field, _, alias = spec.partition(":")
-    if not field or not alias:
-        example = "project.task.part_of:task" if option == "--follow-in" else "closed_by:batch"
-        raise click.BadParameter(
-            f"{spec!r} is not field:alias, for example {example}", param_hint=option
-        )
-    entry = {"field": field, "as": alias}
-    if _FOLLOW_OPTIONS[option] == "reverse":
-        entry["direction"] = "reverse"
-    return entry
-
-
-@playbill_group.command("query", cls=_QueryCommand, context_settings={"allow_extra_args": True})
-@click.option(
-    "--where",
-    "where_expressions",
-    multiple=True,
-    help=f"Filter, repeatable (all-of): {WHERE_SYNTAX}.",
-)
-@click.option("--contains", default=None, help="Case-insensitive text in any live Claim value.")
-@click.option("--select", "select_fields", multiple=True, help="Columns: a,b (repeatable).")
-@click.option(
-    "--follow",
-    "follow_specs",
-    multiple=True,
-    help="Follow a relation forward (repeatable): field:alias, a predicate of KIND.",
-)
-@click.option(
-    "--follow-in",
-    "follow_in_specs",
-    multiple=True,
-    help=(
-        "Follow a relation backwards (repeatable): field:alias, another kind's predicate "
-        "that points at KIND, e.g. project.task.part_of:task."
-    ),
-)
-@click.option(
-    "--order-by",
-    "order_fields",
-    multiple=True,
-    help="Order: f or -f (repeatable); -last_changed first lists recent changes first.",
-)
-@click.option(
-    "--limit",
-    type=click.IntRange(1, contracts.QUERY_ANSWER_MAX_RESULTS),
-    default=None,
-    help=(
-        f"Rows to show (default {contracts.QUERY_DEFAULT_LIMIT}); past "
-        f"{contracts.QUERY_MAX_LIMIT} the CLI follows the cursor page by page."
-    ),
-)
-@click.option(
-    "--all",
-    "all_rows",
-    is_flag=True,
-    help=(
-        "Follow the cursor to the end of the answer "
-        f"(at most {contracts.QUERY_ANSWER_MAX_RESULTS} rows)."
-    ),
-)
-@click.option("--cursor", default=None, help="Continue a truncated page.")
-@click.option(
-    "--spec",
-    "spec_path",
-    type=PayloadFile(),
-    default=None,
-    help="A QueryDefinitionSpec file (JSON or YAML).",
-)
-@click.option(
-    "--status",
-    "statuses",
-    multiple=True,
-    type=click.Choice(["live", "ineligible", "overturned", "retired"]),
-    help="Which Claims cells show (repeatable): live (default), overturned, ineligible, retired.",
-)
-@click.option("--claims", "with_claims", is_flag=True, help="Also show each cell's Claims.")
-@click.option("--name", "query_name", default=None, help="Run an accepted named query.")
-@click.option("--param", "param_pairs", multiple=True, help="Named query parameter k=v.")
-@click.option(
-    "--budgets",
-    "budgets_json",
-    default=None,
-    help='Named query budgets as JSON, e.g. \'{"max_results": 100, "max_traversal_depth": 0}\'.',
-)
-@click.option(
-    "--receipt",
-    type=click.Choice(["compact", "full"]),
-    default="compact",
-    help="full adds a named query's replay receipt (Claims read, paths, verdict).",
-)
-@click.option(
-    "--at",
-    "at_oid",
-    default=None,
-    help=(
-        "Read at this accepted git oid (or a unique 12+ hex prefix), or a generation "
-        "number (all digits, 11 or fewer, is always a generation)."
-    ),
-)
-@click.option("--evaluation-time", default=None, help="ISO-8601 instant; default now.")
-@click.option(
-    "--no-truncate",
-    "no_truncate",
-    is_flag=True,
-    help="Show every cell whole (by default a cell past 60 characters is cut; ids never are).",
-)
-@json_option
-@click.pass_context
-@handle_errors
-def query_group(
-    ctx: click.Context,
-    where_expressions: tuple[str, ...],
-    contains: str | None,
-    select_fields: tuple[str, ...],
-    follow_specs: tuple[str, ...],
-    follow_in_specs: tuple[str, ...],
-    order_fields: tuple[str, ...],
-    limit: int | None,
-    all_rows: bool,
-    cursor: str | None,
-    spec_path: str | None,
-    statuses: tuple[str, ...],
-    with_claims: bool,
-    query_name: str | None,
-    param_pairs: tuple[str, ...],
-    budgets_json: str | None,
-    receipt: str,
-    at_oid: str | None,
-    evaluation_time: str | None,
-    no_truncate: bool,
-    output_json: bool,
-) -> None:
-    """Query accepted state: cruxible query [KIND] [--where 'f=v']...
-
-    This answers one query and prints its values as a table with flags, then
-    the next command when the page is truncated. KIND is a Subject kind or a
-    definition kind: ClaimType, Procedure, Trigger, Line, SubjectKind,
-    CaptureContract, ProcedureMandate or QueryDefinition (each lists its
-    definitions with typed columns; --select adds the rest, such as a
-    ClaimType's role, stale_after or kit, or a Trigger's cron); --name runs
-    an accepted named query (orient --section queries lists them), and so
-    does a positional NAME given --param (cruxible query NAME --param k=v);
-    --spec runs a full definition. A page holds at most 500 rows: --limit above that, or
-    --all, follows the cursor and prints the pages as one table.
-    """
-
-    if all_rows and limit is not None:
-        raise click.UsageError("pass --limit or --all, not both", ctx=ctx)
-    if ctx.args:
-        raise click.UsageError(
-            f"{ctx.args[0]!r} is not an option; put KIND first: cruxible query KIND [--where ...]",
-            ctx=ctx,
-        )
-    try:
-        where = [parse_where(expression) for expression in where_expressions]
-    except ValueError as exc:
-        raise click.BadParameter(str(exc), param_hint="--where") from exc
-    follow = [
-        _follow_entry(spec, option)
-        for option, spec in _follow_order(
-            ctx.meta.get("playbill_query_args", []), follow_specs, follow_in_specs
-        )
-    ]
-    params: dict[str, object] | None = None
-    if param_pairs:
-        params = {}
-        for pair in param_pairs:
-            key, sep, raw = pair.partition("=")
-            if not sep or not key:
-                raise click.BadParameter(f"{pair!r} is not k=v", param_hint="--param")
-            params[key] = _query_param_value(raw)
-    spec: object = None
-    if spec_path is not None:
-        from cruxible_client.contracts.query.definitions import (
-            QueryDefinitionSpec,
-        )
-
-        try:
-            spec = TypeAdapter(QueryDefinitionSpec).validate_python(_read_mapping(spec_path))
-        except ValidationError as exc:
-            raise click.ClickException(
-                f"{spec_path} is not a QueryDefinitionSpec: {_validation_problems(exc)}"
-            ) from exc
-    kind = ctx.meta.get("playbill_query_kind")
-    compact_options = (
-        where_expressions,
-        contains,
-        select_fields,
-        follow,
-        order_fields,
-        statuses,
-        with_claims,
-        spec,
-    )
-    if (
-        query_name is None
-        and kind is not None
-        and (params is not None or budgets_json is not None or receipt != "compact")
-        and not any(compact_options)
-    ):
-        # `cruxible query NAME --param k=v`: only a named query takes params,
-        # budgets or a receipt, so the positional is the query's name.
-        query_name, kind = kind, None
-    fields: dict[str, object] = {
-        "kind": kind,
-        "where": [item.model_dump(mode="json", by_alias=True) for item in where],
-        "contains": contains,
-        "select": _split_fields(select_fields),
-        "follow": follow,
-        "order_by": _split_fields(order_fields),
-        "cursor": cursor,
-        "spec": spec,
-        "name": query_name,
-        "params": params,
-        "claims": with_claims,
-        "receipt": receipt,
-        "at": at_oid,
-        "evaluation_time": None if evaluation_time is None else parse_datetime(evaluation_time),
-    }
-    wanted = contracts.QUERY_ANSWER_MAX_RESULTS if all_rows else limit
-    if wanted is not None:
-        fields["limit"] = min(wanted, contracts.QUERY_MAX_LIMIT)
-    if statuses:
-        fields["status"] = list(dict.fromkeys(statuses))
-    if budgets_json is not None:
-        try:
-            fields["budgets"] = json.loads(budgets_json)
-        except ValueError as exc:
-            raise click.BadParameter(str(exc), param_hint="--budgets") from exc
-    try:
-        request = contracts.QueryRequest.model_validate(fields)
-    except ValidationError as exc:
-        raise click.ClickException(f"invalid query: {_validation_problems(exc)}") from exc
-    result = _server_call(
-        lambda client, instance_id: _query_rows(client, instance_id, request, wanted=wanted),
-        command_name="cruxible query",
-    )
-    if output_json:
-        _emit_json(result.model_dump(mode="json"))
-        return
-    click.echo(render_query_table(result, truncate=not no_truncate))
-    for row in result.rows if with_claims else ():
-        cells = row.get("claims") or {}
-        for column, entries in cells.items() if isinstance(cells, dict) else ():
-            for entry in entries if isinstance(entries, list) else ():
-                claim = QueryClaim.model_validate(entry)
-                click.echo(
-                    f"claim {row.get('subject', '')} {column}: {claim.claim} "
-                    f"{claim.status} {claim.verdict} {claim.role}"
-                )
-    if result.truncated and result.next_cursor is not None:
-        again = _without_cursor(ctx.meta.get("playbill_query_args", []))
-        click.echo(
-            f"truncated: {result.remaining} more row{'' if result.remaining == 1 else 's'}; "
-            "next: cruxible query "
-            + " ".join(shlex.quote(item) for item in again)
-            + f" --cursor {result.next_cursor}"
-        )
-    elif result.truncated:
-        click.echo(
-            f"truncated: capped at {', '.join(result.capped) or 'the server cap'}; "
-            "narrow the query with --where"
-        )
-
-
-def _query_rows(
-    client: CruxibleClient,
-    instance_id: str,
-    request: contracts.QueryRequest,
-    *,
-    wanted: int | None,
-) -> contracts.QueryResultRecord:
-    """Up to ``wanted`` rows of one answer: its pages, following the cursor, as one page.
-
-    ``None`` reads the one page the request names.
-
-    Every page is read at the coordinate and evaluation time the first page
-    served (the cursor pins both), so the rows are one answer. The result is the
-    last page with every row read before it; its cursor continues after them.
-    """
-
-    page = client.query(instance_id, request=request)
-    rows = list(page.rows)
-    while (
-        wanted is not None
-        and page.truncated
-        and page.next_cursor is not None
-        and len(rows) < wanted
-    ):
-        step = min(wanted - len(rows), contracts.QUERY_MAX_LIMIT)
-        page = client.query(
-            instance_id,
-            request=request.model_copy(update={"cursor": page.next_cursor, "limit": step}),
-        )
-        rows.extend(page.rows)
-    if len(rows) == len(page.rows):
-        return page
-    return page.model_copy(update={"rows": tuple(rows)})
 
 
 @playbill_group.group("procedure")
@@ -11385,137 +10568,6 @@ def preview_runbook(runbook: str, output_json: bool) -> None:
     _echo_runbook_preview(preview)
 
 
-@playbill_group.command("next")
-@click.option(
-    "--evaluation-time",
-    default=None,
-    help="Explicit ISO-8601 evaluation time; otherwise the client stamps the current UTC time.",
-)
-@click.option(
-    "--access-profile",
-    "access_profile_path",
-    default=None,
-    type=PayloadFile(),
-    help="CoverageAccessProfile JSON/YAML; defaults to public and instance access.",
-)
-@click.option(
-    "--expiring-within",
-    callback=_parse_expiring_duration,
-    default="P7D",
-    show_default=True,
-    help="ISO-8601 lead window for evidence-expiration warnings (for example P7D or PT12H).",
-)
-@click.option(
-    "--workspace-root",
-    default=".",
-    show_default=True,
-    type=click.Path(file_okay=False),
-    help="Workspace whose configured floor is observed locally.",
-)
-@click.option(
-    "--delta",
-    "since_result_digest",
-    default=None,
-    help="A prior result_digest; return only the rows new since that queue.",
-)
-@click.option(
-    "--limit",
-    default=contracts.NEXT_DEFAULT_LIMIT,
-    show_default=True,
-    type=click.IntRange(1, contracts.NEXT_MAX_LIMIT),
-    help="Rows per page.",
-)
-@click.option("--cursor", default=None, help="Continue a previous page of the same queue.")
-@brief_option
-@full_ids_option
-@json_option
-@handle_errors
-def next_work(
-    evaluation_time: str | None,
-    access_profile_path: str | None,
-    expiring_within: int,
-    workspace_root: str,
-    since_result_digest: str | None,
-    limit: int,
-    cursor: str | None,
-    output_brief: bool,
-    output_json: bool,
-) -> None:
-    stamped_evaluation_time = (
-        datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
-        if evaluation_time is None
-        else evaluation_time
-    )
-    profile = (
-        CoverageAccessProfile(
-            profile_id="cli-next",
-            permitted_access_classes=("instance", "public"),
-        ).model_dump(mode="json")
-        if access_profile_path is None
-        else _read_model(access_profile_path, CoverageAccessProfile).model_dump(mode="json")
-    )
-    workspace_observation = observe_next_workspace(Path(workspace_root))
-
-    def _next_at_scanned_coordinate(
-        client: CruxibleClient, instance_id: str
-    ) -> contracts.NextResult:
-        observed, coordinate = observe_next_workspace_with_coverage(
-            client,
-            instance_id,
-            Path(workspace_root),
-            observation=workspace_observation,
-            access_profile=profile,
-        )
-        return client.next(
-            instance_id,
-            evaluation_time=stamped_evaluation_time,
-            access_profile=profile,
-            at=coordinate,
-            expiring_within={"microseconds": expiring_within},
-            workspace_observation=observed,
-            since_result_digest=since_result_digest,
-            limit=limit,
-            cursor=cursor,
-        )
-
-    result = _server_call(
-        _next_at_scanned_coordinate,
-        command_name="cruxible next",
-    )
-    if output_json:
-        _emit_json(result.model_dump(mode="json"))
-        return
-    rendered = "\n".join(
-        next_lines(
-            status=result.status,
-            items=result.items,
-            delta_since=result.delta_since,
-            removed_item_ids=result.removed_item_ids,
-            unobserved=next_unobserved_reasons(result.unobserved_domains, Path(workspace_root)),
-            brief=output_brief,
-            total_items=result.total_items,
-            next_cursor=result.next_cursor,
-        )
-    )
-    # A proposal row names its proposal, and its repair command, by the 12-character
-    # handle, as it does Claims, runs and generations; --full-ids and --json keep
-    # the full ids.
-    echo_human(rendered, digests=_next_proposal_ids(result.items))
-
-
-def _next_proposal_ids(items: Sequence[contracts.NextItem]) -> set[str]:
-    """The proposals a ``next`` page's rows (and their findings) are about. O(rows)."""
-
-    found: set[str] = set()
-    for item in items:
-        if item.reason.startswith("proposal_"):
-            found.add(item.subject_identity)
-        for finding in item.findings:
-            if finding.reason.startswith("proposal_"):
-                found.add(finding.subject_identity)
-    return found
-
-
 @playbill_group.command("duplicates")
 @click.option("--kind", required=True, help="The Subject kind to audit.")
 @click.option(
@@ -11670,198 +10722,6 @@ def audit(
                 result.next_cursor.model_dump(mode="json"),
             )
         )
-
-
-@playbill_group.command("since")
-@click.argument("generation", type=click.IntRange(min=0))
-@click.option(
-    "--limit",
-    "--max-rows",
-    "max_rows",
-    default=100,
-    show_default=True,
-    type=click.IntRange(1, 1000),
-    help="Rows per page; a truncated page prints the command that continues it.",
-)
-@click.option("--max-bytes", default=65_536, show_default=True, type=click.IntRange(1, 1_048_576))
-@click.option(
-    "--access-profile",
-    "access_profile_path",
-    default=None,
-    type=PayloadFile(),
-    help="CoverageAccessProfile JSON/YAML; defaults to public and instance access.",
-)
-@click.option(
-    "--cursor",
-    "cursor_path",
-    default=None,
-    type=PayloadFile(),
-    help="SinceCursor JSON/YAML returned by a prior page.",
-)
-@json_option
-@handle_errors
-def since(
-    generation: int,
-    max_rows: int,
-    max_bytes: int,
-    access_profile_path: str | None,
-    cursor_path: str | None,
-    output_json: bool,
-) -> None:
-    profile = (
-        CoverageAccessProfile(
-            profile_id="cli-since",
-            permitted_access_classes=("instance", "public"),
-        ).model_dump(mode="json")
-        if access_profile_path is None
-        else _read_since_access_profile(access_profile_path)
-    )
-    cursor = None if cursor_path is None else _read_mapping(cursor_path)
-    result = _server_call(
-        lambda client, instance_id: client.since(
-            instance_id,
-            generation=generation,
-            access_profile=profile,
-            max_rows=max_rows,
-            max_bytes=max_bytes,
-            cursor=cursor,
-        ),
-        command_name="cruxible since",
-    )
-    if output_json:
-        _emit_json(result.model_dump(mode="json"))
-        return
-    from cruxible_client.contracts.get_display import render_claim_line
-
-    for row in result.rows:
-        lead = f"{row.generation}  {row.disposition}"
-        if row.statement is not None:
-            # What changed, not where it is stored: `--json` keeps paths and digests.
-            click.echo(render_claim_line(row.statement, lead=lead))
-            continue
-        name = row.member_path.split("/", 1)[-1].removesuffix(".json")
-        click.echo(f"{lead}  {row.artifact_kind} {_public_name(name)}")
-    if result.next_cursor is not None:
-        click.echo(
-            "More: "
-            + _cursor_page_line(
-                [
-                    "since",
-                    str(generation),
-                    *_page_bounds(max_rows, max_bytes),
-                    *_profile_flag(access_profile_path),
-                ],
-                result.next_cursor.model_dump(mode="json"),
-            )
-        )
-
-
-def _page_bounds(max_rows: int, max_bytes: int) -> list[str]:
-    """The page bounds a continuation repeats: a cursor continues the page it was cut from."""
-
-    return ["--max-rows", str(max_rows), "--max-bytes", str(max_bytes)]
-
-
-def _profile_flag(access_profile_path: str | None) -> list[str]:
-    """The access profile a continuation repeats (the cursor binds it), when named by path."""
-
-    if access_profile_path is None or access_profile_path == "-":
-        return []
-    return ["--access-profile", shlex.quote(access_profile_path)]
-
-
-def _cursor_page_line(command: list[str], cursor: Mapping[str, Any]) -> str:
-    """The next page as one command: the cursor travels on stdin, so no file is needed."""
-
-    return " ".join(
-        ["cruxible", *command, "--cursor", "-", "<<<", shlex.quote(canonical_json(cursor))]
-    )
-
-
-#: The orient text is the client's, so ``print(cx.orient())`` reads the same.
-_render_orient = render_orient
-
-
-@playbill_group.command("orient")
-@click.option("--kind", default=None, help="Read one Subject kind in full.")
-@click.option(
-    "--section",
-    type=click.Choice(list(get_args(contracts.OrientSection))),
-    default=None,
-    help=(
-        "Page one artifact family, graph (live Subjects, then the Claims between them), "
-        "pins (what each live definition pins), activity (what just happened, newest first) "
-        "or sources (each logical source's landings: count, latest, contracts)."
-    ),
-)
-@click.option(
-    "--limit",
-    type=click.IntRange(1, contracts.ORIENT_MAX_LIMIT),
-    default=contracts.ORIENT_DEFAULT_LIMIT,
-    show_default=True,
-)
-@click.option("--cursor", default=None, help="next_cursor from the previous page.")
-@click.option(
-    "--at",
-    "at_oid",
-    default=None,
-    help=(
-        "An accepted generation's Git OID, a unique 12+ hex prefix, or its number "
-        "(all digits, 11 or fewer, is always a generation number)."
-    ),
-)
-@click.option("--evaluation-time", default=None, help="Explicit ISO-8601 evaluation time.")
-@json_option
-@handle_errors
-def orient(
-    kind: str | None,
-    section: str | None,
-    limit: int,
-    cursor: str | None,
-    at_oid: str | None,
-    evaluation_time: str | None,
-    output_json: bool,
-) -> None:
-    """Map accepted state: kinds, predicates, artifacts, attention and next commands.
-
-    The map prints one line per kind (its first fields, then a count);
-    --kind prints one kind's every field, and --json carries everything.
-    """
-
-    workspace_root = _local_workspace_root(fallback_to_start=False).workspace_root
-    vocabulary_at = None if workspace_root is None else workspace_vocabulary_at(workspace_root)
-    result = _server_call(
-        lambda client, instance_id: client.orient(
-            instance_id,
-            kind=kind,
-            section=cast(Any, section),
-            limit=limit,
-            cursor=cursor,
-            at=at_oid,
-            evaluation_time=evaluation_time,
-            surface="cli",
-            vocabulary_at=vocabulary_at,
-        ),
-        command_name="cruxible orient",
-    )
-    if workspace_root is not None:
-        result = workspace_catalog_files(
-            workspace_root,
-            workspace_vocabulary_freshness(
-                workspace_root, workspace_floor_freshness(workspace_root, result)
-            ),
-        )
-    rendered = result.model_dump(mode="json")
-    if output_json:
-        _emit_json(rendered)
-        return
-    click.echo(_render_orient(rendered))
-    if workspace_root is not None:
-        from cruxible_client.contracts.workspace_layout import WORLD_STUB_PATH
-
-        if (workspace_root / WORLD_STUB_PATH).is_file():
-            # The typed authoring surface, when this folder has its vocabulary stub.
-            click.echo(f"SDK: cruxible python SCRIPT (types: {WORLD_STUB_PATH})")
 
 
 @playbill_group.command("stub")
