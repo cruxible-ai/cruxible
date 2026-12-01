@@ -319,6 +319,26 @@ cruxible hook install --print               # the JSON snippet, for another host
 cruxible hook install --command "uvx cruxible hook session-start"
 ~~~
 
+`cruxible hook install` writes Claude Code's `.claude/settings.json` format;
+`cruxible hook session-start` itself is a plain CLI command that any
+hook-capable harness can run at session start and inject into context.
+
+For every coding-agent harness (Codex, Cursor, OpenCode, Windsurf, Gemini CLI,
+or Claude Code, with or without session hooks), add a short reminder to your
+repo's `AGENTS.md`, `CLAUDE.md`, or `.cursor/rules/` so new sessions check
+Cruxible even when the `next` queue is clean:
+
+~~~markdown
+## Project state (Cruxible)
+This repo tracks settled decisions, tasks, and cited facts in Cruxible.
+- Start with `cruxible orient` and `cruxible next` (or the Cruxible MCP tools)
+  before making decisions or re-deriving settled facts.
+- Before editing a file that may back a ruling, check
+  `cruxible coverage resolve --file PATH`.
+- Record settled rulings and status changes in Cruxible instead of adding
+  parallel Markdown plans.
+~~~
+
 ### 3. Read what the task needs
 
 Cheapest first ([Asking questions](asking-questions.md)):
