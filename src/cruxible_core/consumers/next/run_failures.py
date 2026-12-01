@@ -2,15 +2,16 @@
 
 Each step reads the next page of ``attempt_finalized`` records after the
 persisted cursor (a keyed read by event kind, never a scan). A record naming a
-Line spec costs one final-payload read and, when it failed, succeeded or
-halted, one admission read. A failed run of a Trigger's occurrence (a matched
-or dispatched one, never a manual ``line run``: its caller saw the failure)
-records the Line's latest failure; a later succeeded or halted top-level run
-of the Line clears it, and marks the Line as one that ran (``next`` tells a
-file that vanished after a run from one never supplied). The cursor and rows
-commit together; a rebuilt journal
-index starts over from its beginning, which replays the same rows. Reads query
-the rows only.
+Line spec costs one final-payload read and, when it failed, refused, exhausted
+its budget, succeeded or halted, one admission read. A failed, refused or
+budget-exhausted run of a Trigger's occurrence (a matched or dispatched Line
+occurrence, or a Trigger-fired Runbook step recorded in the trigger journal;
+never a manual ``line run`` or manual ``runbook run``, whose caller saw the
+failure) records the Line's latest failure; a later succeeded or halted
+top-level run of the Line clears it, and marks the Line as one that ran
+(``next`` tells a file that vanished after a run from one never supplied). The
+cursor and rows commit together; a rebuilt journal index starts over from its
+beginning, which replays the same rows. Reads query the rows only.
 """
 
 from __future__ import annotations
@@ -76,10 +77,41 @@ def _behind(instance: Any) -> bool:
     return bool(page) or (identity != cursor[0] and int(cursor[1]) > 0)
 
 
+_FAILED_STATUSES = frozenset({"failed", "refused", "budget_exhausted"})
+
+
+def _failure_code_and_cause(
+    status: str, final: dict[str, Any]
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Failure code and structured cause for a failed, refused, or budget-exhausted run."""
+
+    if status == "failed":
+        code = final.get("failure_code")
+        cause = final.get("failure_cause")
+        return (
+            None if code is None else str(code),
+            cause if isinstance(cause, dict) else None,
+        )
+    refusal = final.get("refusal") if isinstance(final.get("refusal"), dict) else None
+    raw_code = final.get("failure_code") or (refusal.get("code") if refusal else None) or status
+    cause = final.get("failure_cause")
+    if not isinstance(cause, dict):
+        if refusal is not None:
+            cause = {
+                "node_id": refusal.get("node_id"),
+                "kind": refusal.get("code") or status,
+                "message": refusal.get("message"),
+            }
+        else:
+            cause = None
+    return (None if raw_code is None else str(raw_code), cause)
+
+
 def _line_of(instance: Any, journal: Any, stream: Any, run_id: str) -> tuple[str, bool] | None:
-    """The run's Line identity and whether a Trigger's occurrence admitted it, top-level only."""
+    """The run's Line identity and whether a Trigger (directly or via Runbook) admitted it."""
 
     from cruxible_core.procedures.execution import parse_admission_payload
+    from cruxible_core.triggers.journal import is_runbook_step_occurrence
 
     admissions = journal.select_records(
         stream, run_id=run_id, event_kind="admission_bound", limit=1
@@ -95,7 +127,11 @@ def _line_of(instance: Any, journal: Any, stream: Any, run_id: str) -> tuple[str
     line = admission.line_identity
     if line is None or admission.parent_binding is not None:
         return None
-    return line.qualified, admission.trigger_binding is not None
+    triggered = admission.trigger_binding is not None or (
+        admission.occurrence_id is not None
+        and is_runbook_step_occurrence(instance, admission.occurrence_id)
+    )
+    return line.qualified, triggered
 
 
 def catch_up(instance: Any, *, steps: int = STEPS) -> None:
@@ -121,25 +157,29 @@ def catch_up(instance: Any, *, steps: int = STEPS) -> None:
                     continue
                 final = read_payload(instance.body_store(), record.payload_digest, access=_ACCESS)
                 status = final.get("status") if isinstance(final, dict) else None
-                if status not in {"failed", "succeeded", "halted"}:
+                if not isinstance(status, str) or status not in {
+                    "succeeded",
+                    "halted",
+                    *_FAILED_STATUSES,
+                }:
                     continue
                 found = _line_of(instance, journal, stream, record.run_id)
                 if found is None:
                     continue
                 line, triggered = found
-                if status != "failed":
+                if status not in _FAILED_STATUSES:
                     connection.execute("DELETE FROM failed WHERE line=?", (line,))
                     connection.execute("INSERT OR IGNORE INTO ran VALUES(?)", (line,))
                 elif triggered:
                     assert isinstance(final, dict)
-                    cause = final.get("failure_cause")
+                    failure_code, cause = _failure_code_and_cause(status, final)
                     connection.execute(
                         "INSERT OR REPLACE INTO failed VALUES(?,?,?,?,?)",
                         (
                             line,
                             record.run_id,
                             record.recorded_at.isoformat(),
-                            final.get("failure_code"),
+                            failure_code,
                             None if cause is None else json.dumps(cause, sort_keys=True),
                         ),
                     )

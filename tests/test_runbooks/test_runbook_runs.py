@@ -817,3 +817,66 @@ def test_a_completed_run_names_the_steps_whose_counts_need_attention() -> None:
     assert "! written 2 (settled 2, proposed 0); unchanged 0; refused 9 " in output
     assert "(extract_refused.value_invalid 9); inbox 9" in output
     assert "INCOMPLETE (scores count_mismatch)" in output
+
+
+def test_triggered_runbook_node_refused_surfaces_in_next_and_clears_on_recovery(
+    tmp_path: Path,
+) -> None:
+    """A Trigger-fired Runbook Line step that ends in node_refused surfaces in `next`
+    as `line_run_failed`, survives disposable-state rebuild, and clears once the Line
+    succeeds; a manual `runbook run` refusal never creates a `next` row."""
+
+    from cruxible_core.consumers.next import run_failures
+    from cruxible_core.coverage.contracts import CoverageAccessProfile
+    from cruxible_core.service.discovery.next import NextRequest, service_playbill_next
+
+    instance, root, now = _fired_world(tmp_path, line_steps(FAIL))
+    _drain(instance, root, now=now)
+
+    last = runbook_service.latest_runbook_run(instance, "test.rb")
+    assert last is not None
+    assert (last.mode, last.status, last.stop_reason) == ("trigger", "stopped", "step_failed")
+    assert last.steps[0].run_status == "node_refused"
+    assert last.steps[0].code == "workspace_file_read_refused"
+
+    def failed_rows() -> list[Any]:
+        request = NextRequest(
+            evaluation_time=now,
+            access_profile=CoverageAccessProfile(
+                profile_id="test", permitted_access_classes=("instance", "public")
+            ),
+        )
+        page = service_playbill_next(instance, request=request)
+        return [item for item in page.items if item.reason == "line_run_failed"]
+
+    rows = failed_rows()
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.subject_identity == f"Line:{FAIL}"
+    assert row.detail["run_id"] == last.steps[0].run_id
+    assert row.detail["failure_code"] == "workspace_file_read_refused"
+    cause = row.detail["cause"]
+    assert isinstance(cause, dict)
+    assert cause["kind"] == "workspace_file_read_refused"
+    assert isinstance(cause["message"], str) and cause["message"]
+
+    # Disposable state wipe + replay must reproduce the exact same failure row.
+    run_failures._STATE.path(instance).unlink(missing_ok=True)
+    rebuilt = failed_rows()
+    assert len(rebuilt) == 1 and rebuilt[0].detail["run_id"] == last.steps[0].run_id
+
+    # Supplying the missing input and running the Runbook manually clears the failure row.
+    existing = next((root / "data").glob("*.json"))
+    missing = root / "data" / "missing.json"
+    missing.write_bytes(existing.read_bytes())
+    recovered = run_runbook(instance, root, "test.rb", minute=1)
+    assert recovered.status in {"completed", "stopped"}
+    assert recovered.steps[0].run_status == "succeeded"
+    assert failed_rows() == []
+
+    # A manual Runbook run that hits node_refused is the caller's to see, never a `next` row.
+    missing.unlink()
+    manual_refused = run_runbook(instance, root, "test.rb", minute=2)
+    assert (manual_refused.mode, manual_refused.status) == ("manual", "stopped")
+    assert manual_refused.steps[0].run_status == "node_refused"
+    assert failed_rows() == []

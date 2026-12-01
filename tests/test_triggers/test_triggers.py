@@ -186,7 +186,7 @@ def test_a_journal_its_creator_has_not_committed_reads_as_none(tmp_path: Path) -
     # A writer still creates the schema in it.
     fire(world, NOW + timedelta(days=1), since=NOW + timedelta(days=1))
     with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (8,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (9,)
 
 
 def test_timer_state_follows_the_accepted_trigger_set(tmp_path: Path) -> None:
@@ -392,7 +392,7 @@ def test_version_two_journal_migrates_in_place_without_losing_fires(tmp_path: Pa
     assert trigger_events(world) == events
     schedule_deadline(world, "next.expire", NOW + timedelta(hours=2))
     with sqlite3.connect(journal_path(world)) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (8,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (9,)
         assert connection.execute("SELECT * FROM timers").fetchall() == timers
     assert trigger_events(world) == events
 
@@ -409,7 +409,7 @@ def test_version_three_journal_gains_the_kit_resume_tables_in_place(tmp_path: Pa
     assert trigger_events(world) == events
     schedule_deadline(world, "next.expire", NOW + timedelta(hours=2))
     with sqlite3.connect(journal_path(world)) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (8,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (9,)
         assert connection.execute("SELECT count(*) FROM kit_resumes").fetchone() == (0,)
     assert trigger_events(world) == events
 
@@ -432,7 +432,7 @@ def test_version_four_journal_without_runbook_fires_migrates_with_empty_runbook_
     assert pending_runbook_fires(world) == ()
     schedule_deadline(world, "next.expire", NOW + timedelta(hours=2))
     with sqlite3.connect(journal_path(world)) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (8,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (9,)
         assert connection.execute("SELECT count(*) FROM runbook_fires").fetchone() == (0,)
     assert trigger_events(world) == events
     assert pending_runbook_fires(world) == ()
@@ -510,7 +510,7 @@ def test_a_v5_journal_without_plan_columns_gains_them_when_it_holds_no_runbook_f
     assert pending_runbook_fires(world) == ()
     schedule_deadline(world, "next.expire", NOW + timedelta(hours=2))
     with sqlite3.connect(journal_path(world)) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (8,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (9,)
         columns = {row[1] for row in connection.execute("PRAGMA table_info(runbook_fires)")}
         assert {"plan_digest", "plan"} <= columns
         assert connection.execute("SELECT count(*) FROM runbook_steps").fetchone() == (0,)
@@ -693,7 +693,7 @@ def test_a_version_six_journal_gains_the_missed_table_in_place(tmp_path: Path) -
     restart = NOW + timedelta(hours=4, minutes=30)
     fire(world, restart, triggers=(HOURLY,), since=restart)
     with sqlite3.connect(journal_path(world)) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (8,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (9,)
     assert [(item.trigger, item.count) for item in missed_trigger_instants(world)] == [
         ("Trigger:sweep-hourly", 3)
     ]
@@ -825,7 +825,7 @@ def test_a_version_seven_journal_gains_the_missed_version_in_place(tmp_path: Pat
     assert [row.version for row in missed_trigger_instants(world)] == [""]
     schedule_deadline(world, "next.expire", NOW + timedelta(days=1))
     with sqlite3.connect(journal_path(world)) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (8,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (9,)
     assert [row.count for row in missed_trigger_instants(world)] == [3]
 
 
@@ -842,3 +842,32 @@ def test_an_unserved_actions_timer_records_no_missed_instants(tmp_path: Path) ->
     restart = NOW + timedelta(hours=4, minutes=30)
     fire(world, restart, triggers=(curation, HOURLY), since=restart)
     assert [row.trigger for row in missed_trigger_instants(world)] == ["Trigger:sweep-hourly"]
+
+
+def test_a_version_eight_journal_gains_runbook_steps_occurrence_index_in_place(
+    tmp_path: Path,
+) -> None:
+    from cruxible_core.triggers.journal import is_runbook_step_occurrence, record_runbook_step
+
+    world = instance(tmp_path)
+    record_runbook_step(
+        world,
+        "runbook:test.rb",
+        1,
+        1,
+        target="Line:test.a",
+        occurrence_id="sha256:" + "a" * 64,
+    )
+    with sqlite3.connect(journal_path(world)) as connection:
+        connection.execute("DROP INDEX IF EXISTS runbook_steps_by_occurrence")
+        connection.execute("PRAGMA user_version=8")
+    assert is_runbook_step_occurrence(world, "sha256:" + "a" * 64) is True
+    assert is_runbook_step_occurrence(world, "sha256:" + "b" * 64) is False
+    schedule_deadline(world, "next.expire", NOW + timedelta(days=1))
+    with sqlite3.connect(journal_path(world)) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone() == (9,)
+        idx = connection.execute(
+            "SELECT name FROM sqlite_master "
+            "WHERE type='index' AND name='runbook_steps_by_occurrence'"
+        ).fetchone()
+        assert idx == ("runbook_steps_by_occurrence",)

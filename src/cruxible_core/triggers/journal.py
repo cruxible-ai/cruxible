@@ -70,7 +70,7 @@ CREATE TRIGGER events_no_delete BEFORE DELETE ON events
 CREATE TABLE generations (trigger_id TEXT PRIMARY KEY, version TEXT NOT NULL,
  listening_since TEXT NOT NULL, covered INTEGER NOT NULL) STRICT;
 """
-_VERSION = 8
+_VERSION = 9
 # Each authored timer's instants that fell due while no daemon ran, as the first
 # evaluations after restarts found them: accumulated across restarts until the
 # timer's target runs, for one Trigger version (its target), retained beside the
@@ -79,6 +79,9 @@ _MISSED_SCHEMA = (
     "CREATE TABLE IF NOT EXISTS missed (trigger_id TEXT PRIMARY KEY, action TEXT NOT NULL, "
     "restarted_at TEXT NOT NULL, first_due TEXT NOT NULL, last_due TEXT NOT NULL, "
     "count INTEGER NOT NULL CHECK(count > 0), version TEXT NOT NULL DEFAULT '') STRICT",
+)
+_RUNBOOK_STEPS_OCCURRENCE_INDEX = (
+    "CREATE INDEX IF NOT EXISTS runbook_steps_by_occurrence ON runbook_steps(occurrence_id)"
 )
 # Each Runbook fire key's progress, retained beside its fires and never rebuilt
 # (D-R36): ``latest`` is the newest fire, kept as fires are recorded so a poll
@@ -98,6 +101,7 @@ _RUNBOOK_FIRES_SCHEMA = (
     "CREATE TABLE IF NOT EXISTS runbook_steps (fire_key TEXT NOT NULL, fire INTEGER NOT NULL, "
     "step INTEGER NOT NULL, target TEXT NOT NULL, occurrence_id TEXT NOT NULL, "
     "PRIMARY KEY(fire_key, fire, step)) STRICT",
+    _RUNBOOK_STEPS_OCCURRENCE_INDEX,
 )
 # A kit add waiting on provider installs fires on the acceptance that lands the
 # last of them: one row per kit, one wait per Provider path still to activate.
@@ -256,15 +260,21 @@ def _open(instance: Any, *, create: bool = False) -> Iterator[sqlite3.Connection
                 connection.execute(table)
             connection.execute(f"PRAGMA user_version={_VERSION}")
         elif version == 6:
-            # v7 added only the missed-instants table; a v6 reader sees none.
+            # v7 added the missed-instants table; v9 added the runbook_steps occurrence index.
             if create:
-                for table in _MISSED_SCHEMA:
+                for table in (*_MISSED_SCHEMA, _RUNBOOK_STEPS_OCCURRENCE_INDEX):
                     connection.execute(table)
                 connection.execute(f"PRAGMA user_version={_VERSION}")
         elif version == 7:
-            # v8 binds each missed record to its Trigger version (and so its target).
+            # v8 binds each missed record to its Trigger version; v9 indexes runbook_steps.
             if create:
                 connection.execute("ALTER TABLE missed ADD COLUMN version TEXT NOT NULL DEFAULT ''")
+                connection.execute(_RUNBOOK_STEPS_OCCURRENCE_INDEX)
+                connection.execute(f"PRAGMA user_version={_VERSION}")
+        elif version == 8:
+            # v9 indexes runbook_steps by occurrence_id for O(1) Trigger-fired Runbook checks.
+            if create:
+                connection.execute(_RUNBOOK_STEPS_OCCURRENCE_INDEX)
                 connection.execute(f"PRAGMA user_version={_VERSION}")
         elif version in (2, 3, 4, 5):
             # A reader of an older journal sees what it holds; the next writer
@@ -459,6 +469,21 @@ def record_runbook_step(
             "INSERT INTO runbook_steps VALUES (?,?,?,?,?) ON CONFLICT(fire_key,fire,step) "
             "DO UPDATE SET target=excluded.target,occurrence_id=excluded.occurrence_id",
             (fire_key, fire, step, target, occurrence_id),
+        )
+
+
+def is_runbook_step_occurrence(instance: Any, occurrence_id: str) -> bool:
+    """Whether ``occurrence_id`` belongs to a Trigger-fired Runbook step (one index seek)."""
+
+    with _open(instance) as connection:
+        if connection is None or connection.execute("PRAGMA user_version").fetchone()[0] < 6:
+            return False
+        return (
+            connection.execute(
+                "SELECT 1 FROM runbook_steps WHERE occurrence_id=? LIMIT 1",
+                (occurrence_id,),
+            ).fetchone()
+            is not None
         )
 
 
