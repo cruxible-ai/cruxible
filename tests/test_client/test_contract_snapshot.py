@@ -540,7 +540,11 @@ def test_no_model_the_contracts_namespace_publishes_is_undeclared() -> None:
 
     published = {
         name
-        for name in sorted(set(vars(contracts)) | set(getattr(contracts, "__all__", ())))
+        for name in sorted(
+            set(vars(contracts))
+            | set(getattr(contracts, "__all__", ()))
+            | set(getattr(contracts, "_EXPORTS", ()))
+        )
         if not name.startswith("_")
         and inspect.isclass(value := getattr(contracts, name))
         and issubclass(value, BaseModel)

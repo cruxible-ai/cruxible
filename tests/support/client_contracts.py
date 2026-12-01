@@ -96,7 +96,11 @@ def compare_contract_manifests(
 
 
 def _contracts_namespace_items() -> list[tuple[str, Any]]:
-    names = sorted(set(vars(contracts)) | set(getattr(contracts, "__all__", ())))
+    names = sorted(
+        set(vars(contracts))
+        | set(getattr(contracts, "__all__", ()))
+        | set(getattr(contracts, "_EXPORTS", ()))
+    )
     return [(name, getattr(contracts, name)) for name in names]
 
 

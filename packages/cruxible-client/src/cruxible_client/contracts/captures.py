@@ -23,6 +23,27 @@ from pydantic import (
     model_validator,
 )
 
+from cruxible_client.contracts._capture_decodings import (
+    DERIVED_CAPTURE_DECODINGS as DERIVED_CAPTURE_DECODINGS,
+)
+from cruxible_client.contracts._capture_decodings import (
+    MAX_DECODED_BYTES as MAX_DECODED_BYTES,
+)
+from cruxible_client.contracts._capture_decodings import (
+    MAX_DECODED_DEPTH as MAX_DECODED_DEPTH,
+)
+from cruxible_client.contracts._capture_decodings import (
+    MAX_DECODED_RECORDS as MAX_DECODED_RECORDS,
+)
+from cruxible_client.contracts._capture_decodings import (
+    CaptureCsvDecoding as CaptureCsvDecoding,
+)
+from cruxible_client.contracts._capture_decodings import (
+    CaptureDecoding as CaptureDecoding,
+)
+from cruxible_client.contracts._capture_decodings import (
+    CaptureDecodingLimits as CaptureDecodingLimits,
+)
 from cruxible_client.contracts.artifacts import (
     ArtifactIdentity,
     ArtifactLifecycle,
@@ -41,6 +62,13 @@ from cruxible_client.contracts.canonical import (
     typed_digest,
 )
 from cruxible_client.contracts.capture_erasure import CaptureErasureRecord, RecordedCaptureErasure
+from cruxible_client.contracts.capture_layouts import (
+    LAYOUT_SUCCESSION_BREAK,
+    CaptureLayout,
+    evaluate_layout_law,
+    layout_succession_message,
+    layout_successor_break,
+)
 from cruxible_client.contracts.cas_contracts import (
     BodyAccessContext,
     CasObjectMetadata,
@@ -203,50 +231,6 @@ class CaptureRetentionErasurePolicy(_StrictCaptureModel):
         return self
 
 
-#: The most bytes, nesting depth and records any decoding may declare.
-MAX_DECODED_BYTES = 1 << 34
-MAX_DECODED_DEPTH = 256
-MAX_DECODED_RECORDS = 10_000_000
-
-
-class CaptureDecodingLimits(_StrictCaptureModel):
-    """What decoding one Capture of this kind may produce before it refuses."""
-
-    decoded_bytes: int = Field(ge=1, le=MAX_DECODED_BYTES)
-    depth: int = Field(ge=1, le=MAX_DECODED_DEPTH)
-    records: int = Field(ge=1, le=MAX_DECODED_RECORDS)
-
-
-class CaptureCsvDecoding(_StrictCaptureModel):
-    """How a CSV Capture is read: an optional comment prefix and a header row."""
-
-    comment_prefix: str | None = Field(
-        default=None, min_length=1, max_length=8, exclude_if=lambda value: value is None
-    )
-    header: bool = True
-
-
-class CaptureDecoding(_StrictCaptureModel):
-    """How the bytes of a Capture of this kind decode, for an ``extract`` that reads them.
-
-    ``format`` names the decoded shape, ``encoding`` the transfer encoding the
-    bytes carry (gzip is decoded as a stream, never past ``limits.decoded_bytes``),
-    ``csv`` the CSV dialect when ``format`` is ``csv``. It is accepted state:
-    core decodes with exactly these declarations, and nothing else adapts them.
-    """
-
-    format: Literal["json", "csv", "text", "bytes"]
-    encoding: Literal["identity", "gzip"] = "identity"
-    csv: CaptureCsvDecoding | None = Field(default=None, exclude_if=lambda value: value is None)
-    limits: CaptureDecodingLimits
-
-    @model_validator(mode="after")
-    def _dialect(self) -> CaptureDecoding:
-        if (self.format == "csv") != (self.csv is not None):
-            raise ValueError("a csv decoding declares its csv dialect, and only csv does")
-        return self
-
-
 def _pin_key(pin: ArtifactPin) -> tuple[bytes, bytes]:
     return pin.role.encode("utf-8"), pin.target.qualified.encode("utf-8")
 
@@ -369,20 +353,6 @@ class CaptureContractComponents(_StrictCaptureModel):
 #: procedure_output, an http_response re-expressed, or a span of a foreign document.
 DERIVED_CAPTURE_SHAPES: frozenset[str] = frozenset(
     {"procedure_output", "http_response", "foreign_span"}
-)
-#: The decodings a derived CaptureKind may declare (D-R37 e1): extract reads them.
-DERIVED_CAPTURE_DECODINGS: frozenset[str] = frozenset({"json", "csv"})
-
-# The layout module reads the decoding models above, and the kinds below carry a
-# layout: it is imported here, once those names exist and before any kind model is
-# built. The package's ``__init__`` imports this module first, so the layout module
-# never starts before it.
-from cruxible_client.contracts.capture_layouts import (  # noqa: E402
-    LAYOUT_SUCCESSION_BREAK,
-    CaptureLayout,
-    evaluate_layout_law,
-    layout_succession_message,
-    layout_successor_break,
 )
 
 

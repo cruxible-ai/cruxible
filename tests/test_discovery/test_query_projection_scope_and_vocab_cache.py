@@ -183,3 +183,17 @@ def test_query_vocabulary_cache_is_bounded_lru(tmp_path: Path) -> None:
     assert len(memo) == 16
     assert memo.get(("oid", "0", "sem", "gen")) is None
     assert memo.get(("oid", "19", "sem", "gen")) is sample
+
+
+def test_projection_request_preserves_keyword_instance_calls(tmp_path: Path) -> None:
+    instance, _owner = seed_claims(tmp_path)
+    orient_result = service_playbill_orient(instance=instance)
+    assert orient_result.coordinate.git_oid == instance.accepted_coordinate().git_oid
+    kind = orient_result.kinds[0].kind
+    query_result = service_playbill_query(instance=instance, request=QueryRequest(kind=kind))
+    assert query_result.kind == kind
+    first_subject = str(query_result.rows[0]["subject"])
+    get_result = service_playbill_get(
+        instance=instance, request=GetRequest(ref=first_subject), access=ACCESS
+    )
+    assert instance.accepted_coordinate().git_oid.startswith(get_result.coordinate.git_oid)

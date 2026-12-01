@@ -8,6 +8,24 @@ from typing import Annotated, Any, Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from cruxible_client.contracts._read_limits import (
+    CURATION_LIST_DEFAULT_LIMIT as CURATION_LIST_DEFAULT_LIMIT,
+)
+from cruxible_client.contracts._read_limits import (
+    CURATION_LIST_MAX_LIMIT as CURATION_LIST_MAX_LIMIT,
+)
+from cruxible_client.contracts._read_limits import (
+    NEXT_DEFAULT_LIMIT as NEXT_DEFAULT_LIMIT,
+)
+from cruxible_client.contracts._read_limits import (
+    NEXT_MAX_LIMIT as NEXT_MAX_LIMIT,
+)
+from cruxible_client.contracts._read_limits import (
+    PROPOSAL_LIST_DEFAULT_LIMIT as PROPOSAL_LIST_DEFAULT_LIMIT,
+)
+from cruxible_client.contracts._read_limits import (
+    PROPOSAL_LIST_MAX_LIMIT as PROPOSAL_LIST_MAX_LIMIT,
+)
 from cruxible_client.contracts.actions import (
     ActionRunOutcome as ActionRunOutcome,
 )
@@ -534,16 +552,6 @@ NextRepairOperation: TypeAlias = Literal[
 # names the whole queue it continues; once that queue moves, re-reading page
 # one is the repair.
 NextRefusalCode: TypeAlias = Literal["cruxible.next.cursor_mismatch"]
-#: Rows per next page when the request names none, and the most one page carries.
-NEXT_DEFAULT_LIMIT = 100
-NEXT_MAX_LIMIT = 1000
-#: Rows per page of the proposal, policies-in-force and curation lists when the
-#: request names none, and the most one page carries. A cut page says
-#: `truncated` and carries the `next_cursor` that continues it.
-PROPOSAL_LIST_DEFAULT_LIMIT = 50
-PROPOSAL_LIST_MAX_LIMIT = 500
-CURATION_LIST_DEFAULT_LIMIT = 25
-CURATION_LIST_MAX_LIMIT = 200
 ProviderLaneUnavailableCode: TypeAlias = Literal[
     "provider_process_lease_invalid",
     "provider_process_lease_missing",

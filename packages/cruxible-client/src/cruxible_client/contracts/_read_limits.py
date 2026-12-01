@@ -40,4 +40,14 @@ QUERY_MAX_LIMIT = 500
 #: client follows ``next_cursor`` to reach it).
 QUERY_ANSWER_MAX_RESULTS = 5000
 
+#: Rows per next page when the request names none, and the most one page carries.
+NEXT_DEFAULT_LIMIT = 100
+NEXT_MAX_LIMIT = 1000
+#: Rows per page of the proposal, policies-in-force and curation lists when the
+#: request names none, and the most one page carries.
+PROPOSAL_LIST_DEFAULT_LIMIT = 50
+PROPOSAL_LIST_MAX_LIMIT = 500
+CURATION_LIST_DEFAULT_LIMIT = 25
+CURATION_LIST_MAX_LIMIT = 200
+
 WHERE_SYNTAX = "'f=v', 'f!=v', 'f<v', 'f<=v', 'f>v', 'f>=v', 'f in a,b', 'f exists', 'f~text'"

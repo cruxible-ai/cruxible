@@ -5,6 +5,25 @@ from __future__ import annotations
 import importlib
 from typing import TYPE_CHECKING, Any
 
+from cruxible_client.contracts._read_limits import (
+    CURATION_LIST_DEFAULT_LIMIT as CURATION_LIST_DEFAULT_LIMIT,
+)
+from cruxible_client.contracts._read_limits import (
+    CURATION_LIST_MAX_LIMIT as CURATION_LIST_MAX_LIMIT,
+)
+from cruxible_client.contracts._read_limits import (
+    NEXT_DEFAULT_LIMIT as NEXT_DEFAULT_LIMIT,
+)
+from cruxible_client.contracts._read_limits import (
+    NEXT_MAX_LIMIT as NEXT_MAX_LIMIT,
+)
+from cruxible_client.contracts._read_limits import (
+    PROPOSAL_LIST_DEFAULT_LIMIT as PROPOSAL_LIST_DEFAULT_LIMIT,
+)
+from cruxible_client.contracts._read_limits import (
+    PROPOSAL_LIST_MAX_LIMIT as PROPOSAL_LIST_MAX_LIMIT,
+)
+
 if TYPE_CHECKING:
     from cruxible_client.contracts._root import (
         ActivationReceipt as ActivationReceipt,
@@ -894,16 +913,6 @@ if TYPE_CHECKING:
     from cruxible_client.contracts.workspace_file import (
         WorkspaceFileSourceRequestV2 as WorkspaceFileSourceRequestV2,
     )
-
-#: Rows per next page when the request names none, and the most one page carries.
-NEXT_DEFAULT_LIMIT = 100
-NEXT_MAX_LIMIT = 1000
-#: Rows per page of the proposal, policies-in-force and curation lists when the
-#: request names none, and the most one page carries.
-PROPOSAL_LIST_DEFAULT_LIMIT = 50
-PROPOSAL_LIST_MAX_LIMIT = 500
-CURATION_LIST_DEFAULT_LIMIT = 25
-CURATION_LIST_MAX_LIMIT = 200
 
 _EXPORTS: dict[str, tuple[str, str]] = {
     "AcceptedCoordinate": ("cruxible_client.contracts.projection", "AcceptedCoordinate"),
