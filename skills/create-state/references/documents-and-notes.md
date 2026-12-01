@@ -1,4 +1,4 @@
-<!-- Bundled from cruxible 0.6.4 docs/documents-and-notes.md. -->
+<!-- Bundled from cruxible 0.6.5 docs/documents-and-notes.md. -->
 
 # Documents and notes
 

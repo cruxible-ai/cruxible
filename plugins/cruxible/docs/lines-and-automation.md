@@ -1,4 +1,4 @@
-<!-- Bundled from cruxible 0.6.4 docs/lines-and-automation.md. -->
+<!-- Bundled from cruxible 0.6.5 docs/lines-and-automation.md. -->
 
 # Lines and automation
 
