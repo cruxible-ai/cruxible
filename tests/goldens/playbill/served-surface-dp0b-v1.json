@@ -2,8 +2,8 @@
   "format": "playbill-served-surface-v1",
   "succession": {
     "ratified_by": "maintainer",
-    "register_entry": "2026-11-28:release-062-batch",
-    "surface_digest": "sha256:6334e2e733ad341b725b611b15adcab1579ebddc5ceb6c049488ce4b4bfb898e"
+    "register_entry": "2026-12-01:release-065-batch",
+    "surface_digest": "sha256:eb0622ca927f8fbfaf90d6b37aa3db6fc33dd584e4a590401279de4e1ea639b8"
   },
   "surface": {
     "cli_leaves": [
@@ -334,7 +334,8 @@
       },
       {
         "client_operations": [
-          "next"
+          "next",
+          "orient"
         ],
         "command": "hook session-start",
         "delegate": "cruxible_core.cli.commands.hook.hook_session_start"
