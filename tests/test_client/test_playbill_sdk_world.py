@@ -1284,6 +1284,7 @@ def test_the_stub_types_the_vocabulary_alone_and_is_byte_identical_across_coordi
 
     assert first.startswith(f"# {STUB_HEADER_TAG}:")
     assert stub_vocabulary_digest(first) is not None
+    assert "#   rows = world.<kind>.where(...).select(...).run().rows" in first
     assert "a" * 40 not in first
     # The emitted classes inherit no runtime class carrying `__getattr__`, which
     # is what makes an undeclared name a type error rather than `Any`.

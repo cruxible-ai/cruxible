@@ -891,6 +891,9 @@ def render_world_stub(world: World) -> str:
         "# error, not `Any`. Bind the runtime object to them once --",
         '#   world = cast("World", cx.world())',
         "# -- and every kind, predicate and enum member below is checked.",
+        "#",
+        "# Query many Subjects of a kind in one call (avoid per-Subject loops):",
+        "#   rows = world.<kind>.where(...).select(...).run().rows",
         "",
     ]
     return "\n".join(header) + "\n" + rendered

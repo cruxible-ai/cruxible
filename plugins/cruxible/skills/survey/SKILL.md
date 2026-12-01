@@ -117,7 +117,8 @@ Check it first with `cruxible python --check seed.py` (the cast is what lets it
 catch a kind, field or enum value the vocabulary does not have), run it with
 `dry_run=True`, then again without, or use
 `cruxible write FILE` when working shell-only. Read the result back with
-`cruxible get` and `cruxible orient`. `create-state` covers writes, evidence,
+`cruxible get`, `cruxible orient`, or `w.<kind>.where(...).select(...).run().rows`
+in Python (avoid per-Subject `get` loops). `create-state` covers writes, evidence,
 and vocabulary changes from there; [governance](references/governance-flow.md)
 covers proposals that wait for review. Report the assessment as agreed, the
 accepted references and coordinate, and any proposal still awaiting approval.

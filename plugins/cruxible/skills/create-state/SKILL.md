@@ -46,9 +46,11 @@ project for every input.
 
 Kinds and fields use the vocabulary file; other definitions use authoring;
 values use the typed `World` SDK (`cruxible python`, with `w = cx.world()`,
-`w.<kind>.define(...)`, `subject.edit()`, `w.write(...)`, and `--check` against
-`.cruxible/world.pyi`), or `set`, `retire`, and `write` on CLI/MCP (`cx.changes(because=...)`
-for untyped batches). A write can create the Subjects it is about in the same
+`w.<kind>.where(...).select(...).run().rows` to read many Subjects in one call
+instead of per-Subject loops, `w.<kind>.define(...)`, `subject.edit()`,
+`w.write(...)`, and `--check` against `.cruxible/world.pyi`), or `set`,
+`retire`, and `write` on CLI/MCP (`cx.changes(because=...)` for untyped
+batches). A write can create the Subjects it is about in the same
 change set: `w.<kind>.define(...)` returns a typed draft usable directly as a
 sibling edge value or in `based_on=[draft.pin("field")]` (on CLI/MCP, a `create`
 change whose `key` is the kind's one key value or `{field: value}`). File
