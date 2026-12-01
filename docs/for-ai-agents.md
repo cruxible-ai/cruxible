@@ -295,10 +295,10 @@ judging each repair rather than running it blindly. When it's clear, `audit`
 ranks the Claims most worth verifying. [Keeping knowledge
 current](keeping-knowledge-current.md) goes through every family.
 
-A session can start with the parts of `next` that should change what it does
-before it touches code. `cruxible hook session-start`, run as a Claude Code
+A session can start with a live signal from the attached instance before it
+touches code. `cruxible hook session-start`, run as a Claude Code
 `SessionStart` hook (or any host's equivalent that adds a command's output to
-the session), prints a three to five line summary only when the attached
+the session), prints a three to five line attention summary when the attached
 instance has drifted citations, stale dependencies, unread inbox items, or
 proposals awaiting this session's review:
 
@@ -309,9 +309,18 @@ Cruxible attention in inst_8c2f0a41d9e7b356:
 Run `cruxible next` for the rows and their repairs before related work.
 ~~~
 
-Otherwise it prints nothing and exits 0: a clean queue, a folder with no
-attached workspace, no daemon answering (it never starts one), any error, or a
-read slower than `--timeout` (default 8 seconds). Install it once per project:
+When the queue is clean, it prints one quiet orientation line naming the
+attached instance, accepted claim count, and live Subject kinds so a new
+session still knows Cruxible tracks this workspace (pass `--quiet-when-clean`
+if you prefer silence on a clean queue):
+
+~~~text
+Cruxible attached (inst_8c2f0a41d9e7b356: 48 claims across decision, invariant; queue clean). Check `cruxible orient` or `cruxible query` before decisions or re-deriving settled facts.
+~~~
+
+It always prints nothing and exits 0 in a folder with no attached workspace,
+when no daemon is answering (it never starts one), on any error, or on a read
+slower than `--timeout` (default 8 seconds). Install it once per project:
 
 ~~~bash
 cruxible hook install                       # adds it to .claude/settings.json

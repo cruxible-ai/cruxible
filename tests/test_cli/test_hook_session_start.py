@@ -1,10 +1,11 @@
-"""`cruxible hook session-start|install`: a silent-when-clean coding-agent SessionStart hook.
+"""`cruxible hook session-start|install`: coding-agent SessionStart hook.
 
 The end-to-end test runs a real daemon on a Unix socket and the real
-``cruxible`` executable in a fresh workspace: clean state prints nothing, a
-proposal awaiting the session principal's review prints the summary, and a
-folder with no attached workspace prints nothing. The unit tests pin the
-summary's shape, the reasons it counts, the timeout and ``hook install``.
+``cruxible`` executable in a fresh workspace: a folder with no attached
+workspace prints nothing, a clean attached instance prints one orientation line
+(or nothing with ``--quiet-when-clean``), and a proposal awaiting the session
+principal's review prints the attention summary. The unit tests pin both
+shapes, the reasons counted, the timeout and ``hook install``.
 """
 
 from __future__ import annotations
@@ -97,7 +98,7 @@ def _cruxible(
     )
 
 
-def test_session_start_is_silent_when_clean_and_summarizes_review_work(
+def test_session_start_orients_when_clean_and_summarizes_review_work(
     live: dict[str, Any],
 ) -> None:
     workspace = live["workspace"]
@@ -108,9 +109,19 @@ def test_session_start_is_silent_when_clean_and_summarizes_review_work(
     created = _cruxible(live, "init", "--require-independent-approval", cwd=workspace)
     assert created.returncode == 0, created.stdout + created.stderr
 
-    # The owner authored the base-kit proposal: nothing it can act on, so silence.
+    # The owner authored the base-kit proposal: nothing in its queue, so one quiet orientation line.
     clean = _cruxible(live, "hook", "session-start", cwd=workspace)
-    assert (clean.returncode, clean.stdout, clean.stderr) == (0, "", "")
+    assert clean.returncode == 0, clean.stderr
+    assert clean.stderr == ""
+    clean_lines = clean.stdout.splitlines()
+    assert len(clean_lines) == 1
+    assert clean_lines[0].startswith("Cruxible attached (inst_")
+    assert "queue clean" in clean_lines[0]
+    assert "`cruxible orient`" in clean_lines[0]
+
+    # Opt-in silence on a clean queue.
+    quiet = _cruxible(live, "hook", "session-start", "--quiet-when-clean", cwd=workspace)
+    assert (quiet.returncode, quiet.stdout, quiet.stderr) == (0, "", "")
 
     # A session acting as the reviewer is told the proposal awaits its review.
     dirty = _cruxible(
@@ -224,26 +235,113 @@ def test_render_is_none_when_clean_and_three_to_six_lines_otherwise() -> None:
     ]
 
 
+def test_clean_orientation_formats_populated_declared_and_empty_instances() -> None:
+    populated_orient = SimpleNamespace(
+        artifacts=SimpleNamespace(claims=SimpleNamespace(accepted=142)),
+        kinds=(
+            SimpleNamespace(kind="dev.incident", subjects=0),
+            SimpleNamespace(kind="dev.batch", subjects=5),
+            SimpleNamespace(kind="dev.release", subjects=6),
+            SimpleNamespace(kind="biz.metric", subjects=12),
+            SimpleNamespace(kind="dev.decision", subjects=40),
+            SimpleNamespace(kind="dev.roadmap_item", subjects=70),
+            SimpleNamespace(kind="biz.hypothesis", subjects=2),
+        ),
+        truncated=False,
+    )
+    orientation = hook.clean_orientation_from_orient(populated_orient)
+    line = hook.render_clean_orientation("inst_x", orientation)
+    assert "\n" not in line
+    assert line == (
+        "Cruxible attached (inst_x: 142 claims across "
+        "dev.roadmap_item, dev.decision, biz.metric, dev.release, dev.batch +1 more; "
+        "queue clean). Check `cruxible orient` or `cruxible query` before decisions or "
+        "re-deriving settled facts."
+    )
+
+    declared_only = hook.clean_orientation_from_orient(
+        SimpleNamespace(
+            artifacts=SimpleNamespace(claims=SimpleNamespace(accepted=0)),
+            kinds=(
+                SimpleNamespace(kind="invariant", subjects=0),
+                SimpleNamespace(kind="decision", subjects=0),
+            ),
+            truncated=False,
+        )
+    )
+    assert hook.render_clean_orientation("inst_x", declared_only) == (
+        "Cruxible attached (inst_x: 0 claims; kinds: decision, invariant; queue clean). "
+        "Check `cruxible orient` before decisions or re-deriving settled facts."
+    )
+
+    empty = hook.clean_orientation_from_orient(
+        SimpleNamespace(artifacts=None, kinds=(), truncated=False)
+    )
+    assert hook.render_clean_orientation("inst_x", empty) == (
+        "Cruxible attached (inst_x: 0 claims; queue clean). "
+        "Check `cruxible orient` before decisions or re-deriving settled facts."
+    )
+
+    one_claim = hook.CleanOrientation(
+        claims=1, kinds=("decision",), more_kinds=0, kinds_truncated=True, populated_kinds=True
+    )
+    assert "1 claim across decision +more; queue clean" in hook.render_clean_orientation(
+        "inst_x", one_claim
+    )
+
+
 def test_session_start_prints_the_summary_and_nothing_on_error_or_timeout(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     target = hook.AttentionTarget("inst_x", tmp_path, None, "/nowhere.sock")
     monkeypatch.setattr(hook, "attention_target", lambda cwd: target)
-    monkeypatch.setattr(hook, "read_attention", lambda target: ({"drifted citations": 2}, False))
+    monkeypatch.setattr(
+        hook,
+        "read_attention",
+        lambda target, *, include_orientation=True: hook.SessionAttention(
+            counts={"drifted citations": 2}, truncated=False
+        ),
+    )
     result = CliRunner().invoke(cli, ["hook", "session-start", "--dir", str(tmp_path)])
     assert result.exit_code == 0
     assert result.output.splitlines()[1] == "- 2 drifted citations"
 
-    def broken(target: Any) -> Any:
+    seen_include: list[bool] = []
+
+    def clean_read(target: Any, *, include_orientation: bool = True) -> hook.SessionAttention:
+        seen_include.append(include_orientation)
+        return hook.SessionAttention(
+            counts={},
+            truncated=False,
+            orientation=(
+                hook.CleanOrientation(claims=9, kinds=("decision",), populated_kinds=True)
+                if include_orientation
+                else None
+            ),
+        )
+
+    monkeypatch.setattr(hook, "read_attention", clean_read)
+    clean_out = CliRunner().invoke(cli, ["hook", "session-start", "--dir", str(tmp_path)])
+    assert clean_out.exit_code == 0
+    assert clean_out.output.strip().startswith(
+        "Cruxible attached (inst_x: 9 claims across decision"
+    )
+    quiet_out = CliRunner().invoke(
+        cli, ["hook", "session-start", "--dir", str(tmp_path), "--quiet-when-clean"]
+    )
+    assert (quiet_out.exit_code, quiet_out.output) == (0, "")
+    assert seen_include == [True, False]
+
+    def broken(target: Any, *, include_orientation: bool = True) -> Any:
         raise RuntimeError("daemon on another contract")
 
     monkeypatch.setattr(hook, "read_attention", broken)
     result = CliRunner().invoke(cli, ["hook", "session-start", "--dir", str(tmp_path)])
     assert (result.exit_code, result.output) == (0, "")
 
-    def slow(target: Any) -> Any:
+    def slow(target: Any, *, include_orientation: bool = True) -> Any:
         time.sleep(5)
-        return {"drifted citations": 1}, False
+        return hook.SessionAttention(counts={"drifted citations": 1}, truncated=False)
 
     monkeypatch.setattr(hook, "read_attention", slow)
     started = time.monotonic()

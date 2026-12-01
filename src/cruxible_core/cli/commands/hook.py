@@ -1,10 +1,13 @@
-"""`cruxible hook`: a coding-agent ``SessionStart`` hook that surfaces Cruxible attention.
+"""`cruxible hook`: a coding-agent ``SessionStart`` hook that surfaces Cruxible state.
 
 ``hook session-start`` reads ``cruxible next`` for the instance the current
-folder is attached to and prints a short attention summary, three to five
-lines, only when there is something a new session should know: drifted
-citations, stale dependencies, unread inbox items, or proposals awaiting
-review. Everything else prints nothing and exits 0: a clean queue, a folder
+folder is attached to. When there is attention work a new session should know
+about (drifted citations, stale dependencies, unread inbox items, or proposals
+awaiting review), it prints a short attention summary of three to five lines.
+When the queue is clean, it prints one quiet orientation line naming the
+attached instance, claim count, and live Subject kinds so a new session still
+knows Cruxible tracks this workspace (pass ``--quiet-when-clean`` to print
+nothing on a clean queue). Everything else prints nothing and exits 0: a folder
 with no attached workspace, no daemon answering, a daemon on another contract,
 any error, or a read that does not finish within ``--timeout`` seconds. It
 never starts a daemon and never writes.
@@ -36,6 +39,10 @@ DEFAULT_SETTINGS = Path(".claude") / "settings.json"
 DEFAULT_TIMEOUT_S = 8.0
 #: The page size read; a larger queue reports its counts with a ``+``.
 _PAGE = 200
+#: Maximum kinds fetched on a clean queue to summarize what the instance tracks.
+_ORIENT_KINDS_LIMIT = 50
+#: Maximum kind names printed inline on the one-line clean-queue orientation.
+_MAX_ORIENT_KINDS = 5
 
 #: The ``next`` reasons a new session is told about, by summary line.
 ATTENTION_REASONS: Mapping[str, tuple[str, ...]] = {
@@ -130,8 +137,64 @@ def _session_principal(
     return None
 
 
-def read_attention(target: AttentionTarget) -> tuple[dict[str, int], bool]:
-    """Counts per summary line from one ``next`` page, and whether the page was cut."""
+@dataclass(frozen=True)
+class CleanOrientation:
+    """Compact instance summary printed on one line when the attention queue is clean."""
+
+    claims: int
+    kinds: tuple[str, ...]
+    more_kinds: int = 0
+    kinds_truncated: bool = False
+    populated_kinds: bool = False
+
+
+@dataclass(frozen=True)
+class SessionAttention:
+    """Attention counts from ``next`` plus optional clean-queue orientation."""
+
+    counts: dict[str, int]
+    truncated: bool
+    orientation: CleanOrientation | None = None
+
+
+def clean_orientation_from_orient(orient: Any) -> CleanOrientation:
+    """Distill an ``orient`` response into the claim count and top kind names."""
+
+    claims = 0
+    artifacts = getattr(orient, "artifacts", None)
+    claim_counts = getattr(artifacts, "claims", None) if artifacts is not None else None
+    if claim_counts is not None and isinstance(claim_counts.accepted, int):
+        claims = claim_counts.accepted
+    raw_kinds = tuple(getattr(orient, "kinds", None) or ())
+    truncated = bool(getattr(orient, "truncated", False))
+    populated = [item for item in raw_kinds if item.subjects > 0]
+    if populated:
+        ordered = sorted(populated, key=lambda item: (-item.subjects, item.kind))
+        shown = tuple(item.kind for item in ordered[:_MAX_ORIENT_KINDS])
+        more = max(0, len(ordered) - len(shown))
+        return CleanOrientation(
+            claims=claims,
+            kinds=shown,
+            more_kinds=more,
+            kinds_truncated=truncated,
+            populated_kinds=True,
+        )
+    ordered = sorted(raw_kinds, key=lambda item: item.kind)
+    shown = tuple(item.kind for item in ordered[:_MAX_ORIENT_KINDS])
+    more = max(0, len(ordered) - len(shown))
+    return CleanOrientation(
+        claims=claims,
+        kinds=shown,
+        more_kinds=more,
+        kinds_truncated=truncated,
+        populated_kinds=False,
+    )
+
+
+def read_attention(
+    target: AttentionTarget, *, include_orientation: bool = True
+) -> SessionAttention:
+    """Counts per summary line from one ``next`` page, plus clean orientation when empty."""
 
     from cruxible_client.authoring.workspace import (
         observe_next_workspace,
@@ -169,7 +232,17 @@ def read_attention(target: AttentionTarget) -> tuple[dict[str, int], bool]:
             workspace_observation=observed,
             limit=_PAGE,
         )
-    return attention_counts(result.items), result.next_cursor is not None
+        counts = attention_counts(result.items)
+        truncated = result.next_cursor is not None
+        orientation: CleanOrientation | None = None
+        if not counts and include_orientation:
+            orient = client.orient(
+                target.instance_id,
+                at=coordinate,
+                limit=_ORIENT_KINDS_LIMIT,
+            )
+            orientation = clean_orientation_from_orient(orient)
+    return SessionAttention(counts=counts, truncated=truncated, orientation=orientation)
 
 
 def attention_counts(items: Sequence[Any]) -> dict[str, int]:
@@ -212,8 +285,45 @@ def render_attention(instance_id: str, counts: Mapping[str, int], *, truncated: 
     )
 
 
-def session_start_summary(cwd: Path, *, timeout: float = DEFAULT_TIMEOUT_S) -> str | None:
-    """The summary for ``cwd``, or None on a clean queue, no target, any error or timeout."""
+def render_clean_orientation(instance_id: str, orientation: CleanOrientation) -> str:
+    """One quiet orientation line when an attached instance's attention queue is clean."""
+
+    claim_noun = "claim" if orientation.claims == 1 else "claims"
+    parts = [f"{orientation.claims} {claim_noun}"]
+    if orientation.kinds:
+        shown = ", ".join(orientation.kinds)
+        if orientation.more_kinds > 0:
+            suffix = (
+                f" +{orientation.more_kinds}+ more"
+                if orientation.kinds_truncated
+                else f" +{orientation.more_kinds} more"
+            )
+            shown += suffix
+        elif orientation.kinds_truncated:
+            shown += " +more"
+        if orientation.populated_kinds:
+            parts[0] = f"{orientation.claims} {claim_noun} across {shown}"
+        else:
+            parts.append(f"kinds: {shown}")
+    parts.append("queue clean")
+    detail = "; ".join(parts)
+    if orientation.claims > 0:
+        hint = (
+            "Check `cruxible orient` or `cruxible query` before decisions or "
+            "re-deriving settled facts."
+        )
+    else:
+        hint = "Check `cruxible orient` before decisions or re-deriving settled facts."
+    return f"Cruxible attached ({instance_id}: {detail}). {hint}"
+
+
+def session_start_summary(
+    cwd: Path,
+    *,
+    timeout: float = DEFAULT_TIMEOUT_S,
+    quiet_when_clean: bool = False,
+) -> str | None:
+    """The summary for ``cwd``, or None on no target, any error, timeout, or quiet clean queue."""
 
     outcome: list[str | None] = []
 
@@ -226,8 +336,13 @@ def session_start_summary(cwd: Path, *, timeout: float = DEFAULT_TIMEOUT_S) -> s
             if target is None:
                 outcome.append(None)
                 return
-            counts, truncated = read_attention(target)
-            outcome.append(render_attention(target.instance_id, counts, truncated=truncated))
+            attention = read_attention(target, include_orientation=not quiet_when_clean)
+            rendered = render_attention(
+                target.instance_id, attention.counts, truncated=attention.truncated
+            )
+            if rendered is None and not quiet_when_clean and attention.orientation is not None:
+                rendered = render_clean_orientation(target.instance_id, attention.orientation)
+            outcome.append(rendered)
         except Exception:  # noqa: BLE001 - a session hook never fails its host
             outcome.append(None)
 
@@ -257,16 +372,28 @@ def hook_group() -> None:
     show_default=True,
     help="Seconds to wait for the daemon before printing nothing.",
 )
+@click.option(
+    "--quiet-when-clean",
+    is_flag=True,
+    default=False,
+    help="Print nothing when the attention queue is clean.",
+)
 @handle_errors
-def hook_session_start(directory: Path | None, timeout: float) -> None:
-    """Print a short attention summary when the attached instance needs it.
+def hook_session_start(directory: Path | None, timeout: float, quiet_when_clean: bool) -> None:
+    """Print an attention summary or one-line orientation for the attached instance.
 
-    Silent, exit 0, when the queue holds none of: drifted citations, stale
-    dependencies, unread inbox items, proposals awaiting review; and when no
-    workspace is attached, no daemon answers, or anything fails.
+    Prints a three-to-five-line attention summary when the queue holds drifted
+    citations, stale dependencies, unread inbox items, or proposals awaiting
+    review; prints one quiet orientation line when the queue is clean (unless
+    ``--quiet-when-clean`` is set). Silent, exit 0, when no workspace is
+    attached, no daemon answers, or anything fails.
     """
 
-    summary = session_start_summary((directory or Path.cwd()).resolve(), timeout=timeout)
+    summary = session_start_summary(
+        (directory or Path.cwd()).resolve(),
+        timeout=timeout,
+        quiet_when_clean=quiet_when_clean,
+    )
     if summary:
         click.echo(summary)
 
