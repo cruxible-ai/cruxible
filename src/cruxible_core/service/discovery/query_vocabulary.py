@@ -19,6 +19,7 @@ import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
+from types import MappingProxyType
 from typing import Any, Literal, cast
 
 from cruxible_client.contracts.builtin_claim_types import (
@@ -30,7 +31,11 @@ from cruxible_client.contracts.canonical_forms import (
     canonicalize_literal,
 )
 from cruxible_client.contracts.claim_type_structure import ClaimRole
-from cruxible_client.contracts.claim_types import ClaimType, effective_canonical_form
+from cruxible_client.contracts.claim_types import (
+    ClaimType,
+    effective_canonical_form,
+    parse_claim_type,
+)
 from cruxible_client.contracts.compact_query import QueryFilterOperator
 from cruxible_client.contracts.identity_normalizers import KeyNormalizer
 from cruxible_client.contracts.shapes import (
@@ -39,7 +44,7 @@ from cruxible_client.contracts.shapes import (
     subject_value_kinds,
     value_members,
 )
-from cruxible_client.contracts.subject_kinds import SubjectKind
+from cruxible_client.contracts.subject_kinds import SubjectKind, parse_subject_kind
 from cruxible_core.indexes.projection import AcceptedProjectionCoordinate
 from cruxible_core.indexes.subject_identity import (
     SubjectKeyInvalid,
@@ -339,20 +344,62 @@ class QueryVocabulary:
 def load_query_vocabulary(
     instance: PlaybillInstance, coordinate: AcceptedProjectionCoordinate
 ) -> QueryVocabulary:
-    """Read the live accepted ClaimTypes and every Subject kind in use or declared."""
+    """Read the live accepted ClaimTypes and every Subject kind in use or declared.
+
+    An accepted coordinate's vocabulary is immutable, so repeated reads at the
+    same coordinate reuse the instance's bounded coordinate-keyed memo. A cold
+    build prefetches all live ClaimType and SubjectKind members in one batch.
+    """
+
+    memo = getattr(instance, "query_vocabulary_memo", None)
+    key = (
+        coordinate.git_oid,
+        coordinate.semantic_root,
+        coordinate.generation_root,
+        coordinate.compiler.rule_digest,
+    )
+    generation: int | None = None
+    if memo is not None:
+        cached = memo.get(key)
+        if isinstance(cached, QueryVocabulary):
+            return cached
+        generation = memo.generation
 
     predicates: dict[str, PredicateInfo] = {}
     kinds: set[str] = set()
+    weight = 0
     with instance.bind_accepted_projection(coordinate) as projection:
-        for row in projection.typed.envelopes(kind="claim-type"):
-            claim_type = projection.typed.source(row.identity)
+        typed = projection.typed
+        claim_type_rows = [
+            (str(row[0]), str(row[1]))
+            for row in typed.connection.execute(
+                "SELECT path, artifact_digest FROM claim_types "
+                "WHERE lifecycle='live' ORDER BY identity"
+            )
+        ]
+        # A kind a live SubjectKind declares is a kind before any Subject of it.
+        subject_kind_paths = {
+            str(row[0]).removeprefix("SubjectKind:"): str(row[1])
+            for row in typed.connection.execute(
+                "SELECT identity, path FROM subject_kinds WHERE lifecycle='live'"
+            )
+        }
+        paths = tuple(path for path, _digest in claim_type_rows) + tuple(
+            subject_kind_paths.values()
+        )
+        if paths:
+            typed.prefetch_members(paths)
+        for path, artifact_digest in claim_type_rows:
+            raw = typed.member_bytes(path)
+            weight += len(raw)
+            claim_type = parse_claim_type(raw, path=path)
             if not isinstance(claim_type, ClaimType) or claim_type.lifecycle.state != "live":
                 continue
             value_type, members = value_type_of(claim_type)
             predicates[claim_type.predicate] = PredicateInfo(
                 predicate=claim_type.predicate,
                 claim_type=claim_type,
-                claim_type_digest=row.artifact_digest,
+                claim_type_digest=artifact_digest,
                 value_type=value_type,
                 members=members,
                 cardinality=claim_type.cardinality,
@@ -363,35 +410,41 @@ def load_query_vocabulary(
             kinds.update(subject_value_kinds(claim_type.value))
         kinds.update(
             str(row[0])
-            for row in projection.typed.connection.execute(
-                "SELECT DISTINCT subject_kind FROM subjects"
-            )
+            for row in typed.connection.execute("SELECT DISTINCT subject_kind FROM subjects")
         )
-        # A kind a live SubjectKind declares is a kind before any Subject of it.
-        kinds.update(
-            str(row[0]).removeprefix("SubjectKind:")
-            for row in projection.typed.connection.execute(
-                "SELECT identity FROM subject_kinds WHERE lifecycle='live'"
-            )
-        )
+        kinds.update(subject_kind_paths)
         # A key predicate's operands take its SubjectKind's normalizer (R12).
         declared_kinds: dict[str, SubjectKind | None] = {}
 
         def declared(kind: str) -> SubjectKind | None:
+            nonlocal weight
             if kind not in declared_kinds:
-                value = projection.typed.source(f"SubjectKind:{kind}")
-                declared_kinds[kind] = (
-                    value
-                    if isinstance(value, SubjectKind) and value.lifecycle.state == "live"
-                    else None
-                )
+                sk_path = subject_kind_paths.get(kind)
+                if sk_path is None:
+                    declared_kinds[kind] = None
+                else:
+                    raw_sk = typed.member_bytes(sk_path)
+                    weight += len(raw_sk)
+                    value = parse_subject_kind(raw_sk, path=sk_path)
+                    declared_kinds[kind] = (
+                        value
+                        if isinstance(value, SubjectKind) and value.lifecycle.state == "live"
+                        else None
+                    )
             return declared_kinds[kind]
 
         for predicate, info in list(predicates.items()):
             rule = key_normalizer_of(info.claim_type, declared)
             if rule is not None:
                 predicates[predicate] = replace(info, key_normalizer=rule)
-    return QueryVocabulary(predicates=predicates, kinds=tuple(sorted(kinds)))
+    vocabulary = QueryVocabulary(
+        predicates=MappingProxyType(predicates),
+        kinds=tuple(sorted(kinds)),
+        kind_keys=MappingProxyType({}),
+    )
+    if memo is not None:
+        memo.put(key, vocabulary, weight=max(1, weight), expected_generation=generation)
+    return vocabulary
 
 
 # -- value checks -----------------------------------------------------------

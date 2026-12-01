@@ -162,6 +162,7 @@ from cruxible_core.indexes.projection import AcceptedCoordinate, AcceptedProject
 from cruxible_core.indexes.query_selection import LIVE_SUBJECT_COUNT_SQL, PREDICATE_COUNTS_SQL
 from cruxible_core.indexes.subject_identity import KeyReader, KeyTuple
 from cruxible_core.runtime.instance import PlaybillInstance
+from cruxible_core.runtime.request_scope import projection_request
 from cruxible_core.service.discovery.change_reasons import ChangeReasons
 from cruxible_core.service.discovery.claim_lines import served_claim_value, served_none
 from cruxible_core.service.discovery.contract_names import CaptureContractNames
@@ -3874,6 +3875,7 @@ def _why(
 # -- entry point ----------------------------------------------------------------------------
 
 
+@projection_request
 @positioned_read
 def service_playbill_get(
     instance: PlaybillInstance,

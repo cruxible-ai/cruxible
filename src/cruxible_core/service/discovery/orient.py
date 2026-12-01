@@ -95,6 +95,7 @@ from cruxible_core.indexes.sql_batch import select_in
 from cruxible_core.indexes.typed_state import CAPABILITY_COUNT_SQL, RUNBOOK_LIVE_COUNT_SQL
 from cruxible_core.runtime.instance import PlaybillInstance
 from cruxible_core.runtime.permissions import PermissionMode
+from cruxible_core.runtime.request_scope import projection_request
 from cruxible_core.service.discovery.activity import ActivityPosition, activity_page
 from cruxible_core.service.discovery.capabilities import CapabilityKey, capabilities_page
 from cruxible_core.service.discovery.change_reasons import ChangeReasons
@@ -946,6 +947,7 @@ def service_playbill_head(
     )
 
 
+@projection_request
 @positioned_read
 def service_playbill_orient(
     instance: PlaybillInstance,

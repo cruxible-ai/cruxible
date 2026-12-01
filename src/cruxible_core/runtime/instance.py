@@ -401,6 +401,10 @@ class PlaybillInstance:
         self.claim_law_memo: BoundedCache[bytes] = self.derived.memo(
             "claim-law-evidence", max_entries=65536, max_bytes=64 * 1024 * 1024
         )
+        # Accepted QueryVocabulary per immutable accepted coordinate.
+        self.query_vocabulary_memo: BoundedCache[object] = self.derived.memo(
+            "query-vocabulary", max_entries=16, max_bytes=16 * 1024 * 1024
+        )
         self.prepared_evaluations = PreparedEvaluationAdapter(
             self.derived, fact_inputs=self.query_fact_inputs
         )
