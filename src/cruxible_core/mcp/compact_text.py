@@ -6,9 +6,10 @@ repeats coordinates, format tags, prose echoes, and healthy status telemetry on
 every call across both ``content[0].text`` (read by unstructured clients) and
 ``structuredContent`` (read directly by MCP 2025-06-18 structured clients such
 as Codex). This module compacts both surfaces together for ``cruxible_next``,
-``cruxible_write``/``set``/``retire``, and ``cruxible_query``/``query_spec``
-while keeping ``structuredContent`` strictly valid against each tool's
-advertised ``outputSchema`` and leaving HTTP/SDK wire contracts untouched.
+``cruxible_write``/``set``/``retire``, ``cruxible_query``/``query_spec``,
+``cruxible_orient``, and ``cruxible_get`` while keeping ``structuredContent``
+strictly valid against each tool's advertised ``outputSchema`` and leaving
+HTTP/SDK wire contracts untouched.
 """
 
 from __future__ import annotations
@@ -43,6 +44,85 @@ _WRITE_OUTCOME_TOOLS: frozenset[str] = frozenset(
 
 #: Query tools returning ``QueryResultRecord``.
 _QUERY_RESULT_TOOLS: frozenset[str] = frozenset({"cruxible_query", "cruxible_query_spec"})
+
+#: Tools whose ``structuredContent`` is compacted alongside ``content[0].text``.
+_COMPACT_STRUCTURED_TOOLS: frozenset[str] = (
+    frozenset({"cruxible_next", "cruxible_orient", "cruxible_get"})
+    | _WRITE_OUTCOME_TOOLS
+    | _QUERY_RESULT_TOOLS
+)
+
+#: Required keys in ``OrientResult`` sub-models whose value may validly be ``None``.
+_ORIENT_KEEP_NULL_KEYS: frozenset[str] = frozenset({"actor", "at", "generations_behind", "member"})
+
+#: Optional list keys in ``OrientResult`` sub-models safe to omit when empty.
+_ORIENT_DROP_EMPTY_LIST_KEYS: frozenset[str] = frozenset(
+    {
+        "absorbable",
+        "approvals",
+        "edges",
+        "ends",
+        "keys",
+        "member_descriptions",
+        "needs_attention",
+        "next",
+        "nodes",
+        "notes",
+        "params",
+        "pins",
+        "refusals",
+        "sample_subject_ids",
+        "subject_creation",
+        "top",
+    }
+)
+
+#: Required keys in ``GetResult`` sub-models whose value may validly be ``None``.
+_GET_KEEP_NULL_KEYS: frozenset[str] = frozenset(
+    {
+        "else",
+        "ends",
+        "halt",
+        "input",
+        "latest_resolution_id",
+        "left",
+        "member",
+        "output",
+        "reason",
+        "result",
+        "right",
+        "size",
+        "standing_resolution_id",
+        "threshold",
+        "value",
+    }
+)
+
+#: Optional list keys in ``GetResult`` sub-models safe to omit when empty.
+_GET_DROP_EMPTY_LIST_KEYS: frozenset[str] = frozenset(
+    {
+        "absorbable",
+        "approved_by",
+        "children",
+        "cited",
+        "contenders",
+        "evidence_rules",
+        "flags",
+        "guidance",
+        "incomplete_reasons",
+        "measurement_reviews",
+        "member_descriptions",
+        "next",
+        "nones",
+        "params",
+        "pending",
+        "pins",
+        "prior_refusals",
+        "refusals",
+        "target_paths",
+        "top_refusals",
+    }
+)
 
 #: Low-level citation detail keys omitted from compact ``cruxible_next`` text.
 _CITATION_NOISE_KEYS: frozenset[str] = frozenset(
@@ -86,6 +166,18 @@ def _strip_noise(value: Any, *, drop_keys: frozenset[str] = frozenset()) -> Any:
     return value
 
 
+def _is_accepted_coordinate(value: Any) -> bool:
+    """Whether ``value`` is a 4-hash accepted coordinate object."""
+
+    return (
+        isinstance(value, Mapping)
+        and isinstance(value.get("git_oid"), str)
+        and "semantic_root" in value
+        and "generation_root" in value
+        and "compiler_digest" in value
+    )
+
+
 def _compact_coordinate(coord: Any) -> Any:
     if isinstance(coord, Mapping) and isinstance(coord.get("git_oid"), str):
         out: dict[str, Any] = {"git_oid": coord["git_oid"][:12]}
@@ -93,6 +185,64 @@ def _compact_coordinate(coord: Any) -> Any:
             out["generation"] = coord["generation"]
         return out
     return _strip_noise(coord)
+
+
+def _compact_freeform(value: Any) -> Any:
+    """Recursively compact free-form dicts: drop tags, nulls/empties, and 4-hash coords."""
+
+    if _is_accepted_coordinate(value):
+        return _compact_coordinate(value)
+    if isinstance(value, Mapping):
+        cleaned: dict[str, Any] = {}
+        for key, item in value.items():
+            if key == "tag":
+                continue
+            compacted = _compact_freeform(item)
+            if compacted is None or compacted == {} or compacted == []:
+                continue
+            cleaned[key] = compacted
+        return cleaned
+    if isinstance(value, list):
+        return [_compact_freeform(item) for item in value]
+    return value
+
+
+def _compact_typed(
+    value: Any,
+    *,
+    keep_null_keys: frozenset[str],
+    drop_empty_list_keys: frozenset[str],
+) -> Any:
+    """Strip tags, compact 4-hash coordinates, and omit optional null/empty fields."""
+
+    if _is_accepted_coordinate(value):
+        return _compact_coordinate(value)
+    if isinstance(value, Mapping):
+        cleaned: dict[str, Any] = {}
+        for key, item in value.items():
+            if key == "tag":
+                continue
+            if item is None and key not in keep_null_keys:
+                continue
+            compacted = _compact_typed(
+                item,
+                keep_null_keys=keep_null_keys,
+                drop_empty_list_keys=drop_empty_list_keys,
+            )
+            if compacted == [] and key in drop_empty_list_keys:
+                continue
+            cleaned[key] = compacted
+        return cleaned
+    if isinstance(value, list):
+        return [
+            _compact_typed(
+                item,
+                keep_null_keys=keep_null_keys,
+                drop_empty_list_keys=drop_empty_list_keys,
+            )
+            for item in value
+        ]
+    return value
 
 
 def _compact_logical_source(source: Any) -> Any:
@@ -823,6 +973,91 @@ def _compact_query_result(payload: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _compact_orient_policy(row: Mapping[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, val in row.items():
+        if key in {"tag", "declaring_artifact_digest"}:
+            continue
+        if key == "policy":
+            compacted = _compact_freeform(val)
+            out["policy"] = compacted if isinstance(compacted, dict) else {}
+        elif val is not None:
+            out[key] = _compact_typed(
+                val,
+                keep_null_keys=_ORIENT_KEEP_NULL_KEYS,
+                drop_empty_list_keys=_ORIENT_DROP_EMPTY_LIST_KEYS,
+            )
+    return out
+
+
+def _compact_orient_result(payload: Mapping[str, Any]) -> dict[str, Any]:
+    section = payload.get("section")
+    out: dict[str, Any] = {}
+    for key, val in payload.items():
+        if key == "tag" or val is None:
+            continue
+        if key == "coordinate":
+            out["coordinate"] = _compact_coordinate(val)
+            continue
+        if key == "truncated" and val is False:
+            continue
+        if key == "next" and val == []:
+            continue
+        if key == "queries" and section != "queries" and val == []:
+            continue
+        if key == "policies" and isinstance(val, list):
+            out["policies"] = [
+                _compact_orient_policy(row) for row in val if isinstance(row, Mapping)
+            ]
+            continue
+        out[key] = _compact_typed(
+            val,
+            keep_null_keys=_ORIENT_KEEP_NULL_KEYS,
+            drop_empty_list_keys=_ORIENT_DROP_EMPTY_LIST_KEYS,
+        )
+    return out
+
+
+def _compact_get_result(payload: Mapping[str, Any]) -> dict[str, Any]:
+    is_proof = payload.get("detail") == "proof"
+    out: dict[str, Any] = {}
+    for key, val in payload.items():
+        if key == "tag" or val is None:
+            continue
+        if key == "coordinate":
+            out["coordinate"] = _compact_coordinate(val)
+            continue
+        if key == "accepted_coordinate":
+            if is_proof:
+                out["accepted_coordinate"] = val
+            continue
+        if key == "proof" and is_proof:
+            out["proof"] = val
+            continue
+        if key == "truncated" and val is False:
+            continue
+        if key == "why" and isinstance(val, Mapping):
+            compacted_why = _compact_freeform(val)
+            out["why"] = compacted_why if isinstance(compacted_why, dict) else {}
+            continue
+        if key == "dependents" and isinstance(val, Mapping):
+            compacted_deps = _compact_typed(
+                val,
+                keep_null_keys=_GET_KEEP_NULL_KEYS,
+                drop_empty_list_keys=_GET_DROP_EMPTY_LIST_KEYS,
+            )
+            if isinstance(compacted_deps, dict) and compacted_deps.get("truncated") is False:
+                compacted_deps.pop("truncated", None)
+            out["dependents"] = compacted_deps
+            continue
+        out[key] = _compact_typed(
+            val,
+            keep_null_keys=_GET_KEEP_NULL_KEYS,
+            drop_empty_list_keys=_GET_DROP_EMPTY_LIST_KEYS,
+        )
+    return out
+
+
 def compact_output_schema(
     tool_name: str,
     schema: dict[str, Any] | None,
@@ -831,8 +1066,8 @@ def compact_output_schema(
 
     Keeps every tool's ``outputSchema`` object-rooted and strongly typed while
     allowing compacted ``structuredContent`` payloads to omit healthy status
-    telemetry, redundant coordinates, repeated repair templates, and
-    row-duplicated ``QueryClaim.value`` echoes.
+    telemetry, redundant coordinates, repeated repair templates, policy
+    artifact digests, and row-duplicated ``QueryClaim.value`` echoes.
     """
 
     if schema is None:
@@ -866,6 +1101,26 @@ def compact_output_schema(
             if "AcceptedCoordinate" in defs:
                 defs["AcceptedCoordinate"]["required"] = ["git_oid"]
         return updated
+    if tool_name == "cruxible_orient":
+        updated = copy.deepcopy(schema)
+        defs = updated.get("$defs")
+        if isinstance(defs, dict):
+            if "AcceptedCoordinate" in defs:
+                defs["AcceptedCoordinate"]["required"] = ["git_oid"]
+            if "PolicyInForce" in defs and isinstance(defs["PolicyInForce"].get("required"), list):
+                defs["PolicyInForce"]["required"] = [
+                    key
+                    for key in defs["PolicyInForce"]["required"]
+                    if key != "declaring_artifact_digest"
+                ]
+        return updated
+    if tool_name == "cruxible_get":
+        updated = copy.deepcopy(schema)
+        defs = updated.get("$defs")
+        if isinstance(defs, dict):
+            if "AcceptedCoordinate" in defs:
+                defs["AcceptedCoordinate"]["required"] = ["git_oid"]
+        return updated
     return schema
 
 
@@ -879,6 +1134,10 @@ def compact_mcp_payload(tool_name: str, payload: Any) -> Any:
             return _compact_write_outcome(payload)
         if tool_name in _QUERY_RESULT_TOOLS:
             return _compact_query_result(payload)
+        if tool_name == "cruxible_orient":
+            return _compact_orient_result(payload)
+        if tool_name == "cruxible_get":
+            return _compact_get_result(payload)
     return payload
 
 
@@ -896,12 +1155,13 @@ def compact_tool_result(
 ) -> Any:
     """Compact MCP tool ``TextContent`` and ``structuredContent`` together.
 
-    For ``cruxible_next``, ``cruxible_write``/``set``/``retire``, and
-    ``cruxible_query``/``query_spec``, both ``content[0].text`` and
-    ``structuredContent`` carry the same schema-valid compact payload so both
-    unstructured MCP hosts and MCP 2025-06-18 structured clients (such as
-    Codex) receive the full reduction. Other tools compact ``content[0].text``
-    to single-line JSON while preserving ``structuredContent``.
+    For ``cruxible_next``, ``cruxible_write``/``set``/``retire``,
+    ``cruxible_query``/``query_spec``, ``cruxible_orient``, and
+    ``cruxible_get``, both ``content[0].text`` and ``structuredContent`` carry
+    the same schema-valid compact payload so both unstructured MCP hosts and
+    MCP 2025-06-18 structured clients (such as Codex) receive the full
+    reduction. Other tools compact ``content[0].text`` to single-line JSON
+    while preserving ``structuredContent``.
     """
 
     if not (isinstance(result, tuple) and len(result) == 2):
@@ -916,11 +1176,7 @@ def compact_tool_result(
     payload = structured["result"] if wrap_output and "result" in structured else structured
     compacted = compact_mcp_payload(tool_name, payload)
     rendered = _compact_json(compacted)
-    if (
-        tool_name == "cruxible_next"
-        or tool_name in _WRITE_OUTCOME_TOOLS
-        or tool_name in _QUERY_RESULT_TOOLS
-    ):
+    if tool_name in _COMPACT_STRUCTURED_TOOLS:
         out_structured: Any = {"result": compacted} if wrap_output else compacted
         return ([mcp_types.TextContent(type="text", text=rendered)], out_structured)
     return ([mcp_types.TextContent(type="text", text=rendered)], structured)

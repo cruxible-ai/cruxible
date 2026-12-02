@@ -177,7 +177,9 @@ def test_plugin_config_starts_mcp_autostarts_scratch_daemon_and_orients(filename
                 orient = await session.call_tool("cruxible_orient", {"instance_id": instance})
                 assert not orient.isError, orient
                 body = " ".join(block.text for block in orient.content if hasattr(block, "text"))
-                assert instance in body and "playbill-orient-v1" in body
+                orient_data = json.loads(body)
+                assert orient_data["instance"] == instance
+                assert "generation" in orient_data and "coordinate" in orient_data
 
     try:
         asyncio.run(exercise())

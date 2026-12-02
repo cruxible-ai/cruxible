@@ -876,3 +876,247 @@ def test_default_profile_tools_emit_compact_single_line_json(
     assert text == compact_json(structured)
     parsed = json.loads(text)
     assert parsed["adapter_version"] == structured["adapter_version"]
+
+
+def test_cruxible_orient_and_policies_compact_text_and_structured_content(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cruxible_client.contracts.orient import OrientResult, OrientYou
+    from cruxible_client.contracts.policy_rows import PolicyInForce
+    from cruxible_client.contracts.primitives import compact_json
+
+    default_orient = OrientResult(
+        instance="inst_1",
+        coordinate=_COORD,
+        generation=12,
+        proposed_at=datetime(2026, 10, 1, tzinfo=UTC),
+        evaluation_time=datetime(2026, 10, 1, tzinfo=UTC),
+        you=OrientYou(actor=None, can_author=False),
+        kinds=(),
+        queries=(),
+        truncated=False,
+        next=(),
+    )
+    policies = tuple(
+        PolicyInForce(
+            placement="standalone" if i == 0 else "embedded",
+            policy_kind="approval_policy" if i == 0 else "claim_evidence_admission_policy",
+            declaring_artifact_identity=(
+                "ApprovalPolicy:instance" if i == 0 else f"ClaimType:arch.item.field_{i:02d}"
+            ),
+            declaring_artifact_kind="ApprovalPolicy" if i == 0 else "ClaimType",
+            declaring_artifact_digest=f"sha256:{i + 1:064x}",
+            path=(
+                "governance/approval-policy.json"
+                if i == 0
+                else f"claim-types/arch.item.field_{i:02d}.json"
+            ),
+            field_path="/" if i == 0 else "/evidence_admission_policy",
+            policy={
+                "tag": "playbill-approval-policy-v1"
+                if i == 0
+                else "playbill-claim-evidence-admission-policy-v1",
+                "mode": "self_approval_allowed" if i == 0 else "admitted_only",
+                "unused": None,
+                "empty_list": [],
+            },
+        )
+        for i in range(40)
+    )
+    policies_orient = OrientResult(
+        instance="inst_1",
+        coordinate=_COORD,
+        generation=12,
+        proposed_at=datetime(2026, 10, 1, tzinfo=UTC),
+        evaluation_time=datetime(2026, 10, 1, tzinfo=UTC),
+        section="policies",
+        policies=policies,
+        truncated=False,
+        next=(),
+    )
+
+    monkeypatch.setattr(
+        handlers,
+        "handle_playbill_orient",
+        lambda *_a, **kw: policies_orient if kw.get("section") == "policies" else default_orient,
+    )
+    server = create_server()
+
+    def_text, def_struct = _run(
+        _call_via_protocol(server, "cruxible_orient", {"instance_id": "inst_1"})
+    )
+    assert def_text == compact_json(def_struct)
+    assert "playbill-orient-v1" not in def_text
+    assert "semantic_root" not in def_text
+    assert def_struct["coordinate"] == {"git_oid": _COORD.git_oid[:12]}
+    # Required nullable field OrientYou.actor=None stays intact.
+    assert def_struct["you"] == {"actor": None, "can_author": False}
+    assert "truncated" not in def_struct
+    assert "next" not in def_struct
+    assert "queries" not in def_struct
+
+    pol_text, pol_struct = _run(
+        _call_via_protocol(
+            server,
+            "cruxible_orient",
+            {"instance_id": "inst_1", "section": "policies"},
+        )
+    )
+    assert pol_text == compact_json(pol_struct)
+    raw_pretty_bytes = len(
+        json.dumps(policies_orient.model_dump(mode="json"), indent=2).encode("utf-8")
+    )
+    compact_bytes = len(pol_text.encode("utf-8"))
+    assert compact_bytes < raw_pretty_bytes * 0.6
+    assert "playbill-policy-in-force-v1" not in pol_text
+    assert "declaring_artifact_digest" not in pol_text
+    assert "playbill-approval-policy-v1" not in pol_text
+    assert "playbill-claim-evidence-admission-policy-v1" not in pol_text
+    assert len(pol_struct["policies"]) == 40
+    assert pol_struct["policies"][0] == {
+        "placement": "standalone",
+        "policy_kind": "approval_policy",
+        "declaring_artifact_identity": "ApprovalPolicy:instance",
+        "declaring_artifact_kind": "ApprovalPolicy",
+        "path": "governance/approval-policy.json",
+        "field_path": "/",
+        "policy": {"mode": "self_approval_allowed"},
+    }
+
+
+def test_cruxible_get_compacts_summary_why_dependents_and_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    from cruxible_client.contracts.get_reads import GetRequest
+    from cruxible_client.contracts.primitives import compact_json
+    from cruxible_client.contracts.write import WriteRequest
+    from cruxible_core.service.authoring.write_verbs import service_playbill_write
+    from cruxible_core.service.discovery.get import service_playbill_get
+    from cruxible_core.storage.cas import BodyAccessContext
+    from tests.core_support._write_support import KIND, caller, seed_write_surface
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    instance, _ = seed_write_surface(state_dir)
+    access = BodyAccessContext(principal_id="mcp-test", can_read_body=True)
+    p1 = f"{KIND}/p1"
+    dep = f"{KIND}/dep-1"
+    written = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Seed premise and dependent for MCP get compaction.",
+                "changes": [
+                    {"op": "set", "subject": p1, "field": "status", "value": "ready"},
+                    {"op": "set", "subject": p1, "field": "title", "value": "Premise one"},
+                    {
+                        "op": "set",
+                        "subject": dep,
+                        "field": "status",
+                        "value": "ready",
+                        "based_on": [f"{p1}#status"],
+                    },
+                ],
+            }
+        ),
+        caller=caller(),
+    )
+    claim_id = next(c.claim for c in written.changes if c.subject == p1 and c.field == "status")
+    assert claim_id is not None
+
+    raw_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+
+    class _ServiceClient:
+        def get(self, instance_id: str, *, request: GetRequest) -> Any:
+            assert instance_id == "inst_1"
+            res = service_playbill_get(instance, request=request, access=access)
+            raw_by_key[(request.ref, request.detail)] = res.model_dump(mode="json")
+            return res
+
+    monkeypatch.setattr(handlers, "_get_client", lambda: _ServiceClient())
+    server = create_server()
+
+    # 1. summary (subject & claim)
+    subj_text, subj_struct = _run(
+        _call_via_protocol(server, "cruxible_get", {"instance_id": "inst_1", "ref": p1})
+    )
+    assert subj_text == compact_json(subj_struct)
+    assert "playbill-get-result-v1" not in subj_text
+    assert all("flags" not in c for c in subj_struct["card"]["claims"])
+
+    claim_text, claim_struct = _run(
+        _call_via_protocol(server, "cruxible_get", {"instance_id": "inst_1", "ref": claim_id})
+    )
+    assert claim_text == compact_json(claim_struct)
+    assert "playbill-get-result-v1" not in claim_text
+    assert "contenders" not in claim_struct["card"]
+    assert "flags" not in claim_struct["card"]
+
+    # 2. why (claim): strips tags, nulls/empties, and compacts all nested 4-hash coordinates
+    why_text, why_struct = _run(
+        _call_via_protocol(
+            server,
+            "cruxible_get",
+            {"instance_id": "inst_1", "ref": claim_id, "detail": "why"},
+        )
+    )
+    assert why_text == compact_json(why_struct)
+    raw_why_pretty = len(json.dumps(raw_by_key[(claim_id, "why")], indent=2).encode("utf-8"))
+    assert len(why_text.encode("utf-8")) < raw_why_pretty * 0.5
+    assert "playbill-accepted-coordinate-v1" not in why_text
+    assert "semantic_root" not in why_text
+    assert "generation_root" not in why_text
+    assert "compiler_digest" not in why_text
+    assert "cruxible-claim-explanation-v4" not in why_text
+    assert len(why_struct["why"]["coordinate"]["git_oid"]) == 12
+    assert len(why_struct["why"]["claim"]["coordinate"]["git_oid"]) == 12
+
+    # 3. dependents (non-empty and empty)
+    dep_text, dep_struct = _run(
+        _call_via_protocol(
+            server,
+            "cruxible_get",
+            {"instance_id": "inst_1", "ref": claim_id, "detail": "dependents"},
+        )
+    )
+    assert dep_text == compact_json(dep_struct)
+    assert "playbill-get-result-v1" not in dep_text
+    assert "truncated" not in dep_struct["dependents"]
+    assert len(dep_struct["dependents"]["dependents"]) == 1
+
+    empty_dep_text, empty_dep_struct = _run(
+        _call_via_protocol(
+            server,
+            "cruxible_get",
+            {"instance_id": "inst_1", "ref": f"{p1}#title", "detail": "dependents"},
+        )
+    )
+    assert empty_dep_text == compact_json(empty_dep_struct)
+    assert empty_dep_struct["dependents"]["dependents"] == []
+
+    # 4. evidence
+    ev_text, ev_struct = _run(
+        _call_via_protocol(
+            server,
+            "cruxible_get",
+            {"instance_id": "inst_1", "ref": claim_id, "detail": "evidence"},
+        )
+    )
+    assert ev_text == compact_json(ev_struct)
+    assert "playbill-get-result-v1" not in ev_text
+    assert ev_struct["evidence"]["value"] == "ready"
+    assert len(ev_struct["evidence"]["captures"]) == 1
+    assert ev_struct["evidence"]["attestations"] == []
+
+    # 5. proof_full preserves full cryptographic proof envelope and accepted_coordinate
+    proof_text, proof_struct = _run(
+        _call_via_protocol(
+            server,
+            "cruxible_get",
+            {"instance_id": "inst_1", "ref": claim_id, "detail": "proof_full"},
+        )
+    )
+    assert proof_text == compact_json(proof_struct)
+    assert "semantic_root" in proof_struct["accepted_coordinate"]
+    assert proof_struct["proof"] == raw_by_key[(claim_id, "proof")]["proof"]
