@@ -1349,6 +1349,88 @@ def test_r7_staging_fsync_failure_and_first_write_parent_dir_fsyncs(
     assert meta_synced_after_live_created is True
 
 
+def test_r8_post_rmdir_tmp_fsync_and_retried_init_anchor_fsync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+
+    orig_fsync = os.fsync
+    orig_rmdir = os.rmdir
+
+    # 1. Persistent EIO into fsync(.tmp) specifically AFTER rmdir(.tmp/<digest>) during rotation:
+    # rollback must NOT skip fsync(.tmp) or clear .meta/.pending/<digest>.
+    custody = tmp_path / "r8-post-rmdir-eio"
+    store = FileProviderSecretStore(custody)
+    store.store_next("demo", "key", "v1-ok")
+    digest = store._meta_filename("demo", "key").removesuffix(".json")
+    tmp_root = custody / ".tmp"
+    tmp_ino = (os.stat(tmp_root).st_dev, os.stat(tmp_root).st_ino)
+    saw_rmdir = False
+
+    def track_rmdir(path_arg: Any, *args: Any, **kwargs: Any) -> None:
+        nonlocal saw_rmdir
+        orig_rmdir(path_arg, *args, **kwargs)
+        if path_arg == digest:
+            saw_rmdir = True
+
+    def fail_tmp_fsync_after_rmdir(fd: int) -> None:
+        st = os.fstat(fd)
+        if saw_rmdir and stat.S_ISDIR(st.st_mode) and (st.st_dev, st.st_ino) == tmp_ino:
+            raise OSError(errno.EIO, "persistent EIO on fsync(.tmp) after rmdir")
+        orig_fsync(fd)
+
+    monkeypatch.setattr(os, "rmdir", track_rmdir)
+    monkeypatch.setattr(os, "fsync", fail_tmp_fsync_after_rmdir)
+    with pytest.raises(OSError, match="persistent EIO on fsync"):
+        store.store_next("demo", "key", "UNSYNCED-RMDIR-SECRET")
+    monkeypatch.setattr(os, "rmdir", orig_rmdir)
+    monkeypatch.setattr(os, "fsync", orig_fsync)
+
+    assert saw_rmdir is True
+    assert (custody / ".meta" / ".pending" / digest).exists()
+    reopened = FileProviderSecretStore(custody)
+    assert reopened.active_epoch("demo", "key") == "1"
+    assert reopened.delete("demo", "key") == ("1",)
+    assert reopened.list() == ()
+    for file_path in custody.rglob("*"):
+        if file_path.is_file():
+            assert b"UNSYNCED-RMDIR-SECRET" not in file_path.read_bytes()
+
+    # 2. Inject EIO on anchor fsync during initial root creation; retried FileProviderSecretStore
+    # initialization MUST still fsync the anchor directory even though the root dir already exists.
+    anchor = tmp_path / "r8-anchor"
+    anchor.mkdir()
+    anchor_ino = (os.stat(anchor).st_dev, os.stat(anchor).st_ino)
+    target_root = anchor / "custody"
+
+    def fail_anchor_fsync(fd: int) -> None:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode) and (st.st_dev, st.st_ino) == anchor_ino:
+            raise OSError(errno.EIO, "simulated EIO on anchor fsync")
+        orig_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_anchor_fsync)
+    with pytest.raises(OSError, match="simulated EIO on anchor"):
+        FileProviderSecretStore(target_root, anchor=anchor)
+    monkeypatch.setattr(os, "fsync", orig_fsync)
+    assert target_root.is_dir()
+
+    anchor_synced_on_retry = False
+
+    def trace_retry_fsync(fd: int) -> None:
+        nonlocal anchor_synced_on_retry
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode) and (st.st_dev, st.st_ino) == anchor_ino:
+            anchor_synced_on_retry = True
+        orig_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", trace_retry_fsync)
+    retried = FileProviderSecretStore(target_root, anchor=anchor)
+    monkeypatch.setattr(os, "fsync", orig_fsync)
+    assert anchor_synced_on_retry is True
+    assert retried.store_next("demo", "ok", "val").epoch == "1"
+
+
 def test_r2_bundle_limit_measured_on_exact_slot_keyed_child_payload(tmp_path: Path) -> None:
     store = FileProviderSecretStore(tmp_path / "custody")
     long_realm = "very-long-custody-realm-name"

@@ -794,7 +794,12 @@ class FileProviderSecretStore:
         try:
             last_idx = len(self._rel_parts) - 1
             for idx, part in enumerate(self._rel_parts):
-                next_fd = self._ensure_child_dir(cur_fd, part, enforce_mode=(idx == last_idx))
+                next_fd = self._ensure_child_dir(
+                    cur_fd,
+                    part,
+                    enforce_mode=(idx == last_idx),
+                    always_sync_parent=True,
+                )
                 os.close(cur_fd)
                 cur_fd = next_fd
         finally:
@@ -818,7 +823,13 @@ class FileProviderSecretStore:
             raise
 
     @staticmethod
-    def _ensure_child_dir(parent_fd: int, name: str, *, enforce_mode: bool = True) -> int:
+    def _ensure_child_dir(
+        parent_fd: int,
+        name: str,
+        *,
+        enforce_mode: bool = True,
+        always_sync_parent: bool = False,
+    ) -> int:
         created = False
         try:
             os.mkdir(name, 0o700, dir_fd=parent_fd)
@@ -847,7 +858,7 @@ class FileProviderSecretStore:
         try:
             if enforce_mode:
                 os.fchmod(child_fd, 0o700)
-            if created:
+            if created or always_sync_parent:
                 os.fsync(parent_fd)
         except BaseException:
             os.close(child_fd)
@@ -1182,17 +1193,16 @@ class FileProviderSecretStore:
             return
         try:
             stage_dir_fd = self._open_child_dir(tmp_fd, digest)
-            if stage_dir_fd is None:
-                return
-            try:
-                for entry in os.listdir(stage_dir_fd):
-                    with contextlib.suppress(FileNotFoundError):
-                        os.unlink(entry, dir_fd=stage_dir_fd)
-                os.fsync(stage_dir_fd)
-            finally:
-                os.close(stage_dir_fd)
-            with contextlib.suppress(FileNotFoundError, OSError):
-                os.rmdir(digest, dir_fd=tmp_fd)
+            if stage_dir_fd is not None:
+                try:
+                    for entry in os.listdir(stage_dir_fd):
+                        with contextlib.suppress(FileNotFoundError):
+                            os.unlink(entry, dir_fd=stage_dir_fd)
+                    os.fsync(stage_dir_fd)
+                finally:
+                    os.close(stage_dir_fd)
+                with contextlib.suppress(FileNotFoundError, OSError):
+                    os.rmdir(digest, dir_fd=tmp_fd)
             os.fsync(tmp_fd)
         finally:
             os.close(tmp_fd)
@@ -1282,6 +1292,7 @@ class FileProviderSecretStore:
                 finally:
                     os.close(items_fd)
             self._cleanup_tmp_digest(root_fd, digest)
+            os.fsync(root_fd)
             os.fsync(meta_fd)
             self._clear_pending(meta_fd, digest)
             return
@@ -1369,6 +1380,7 @@ class FileProviderSecretStore:
                 os.close(items_fd)
 
         self._cleanup_tmp_digest(root_fd, digest)
+        os.fsync(root_fd)
         os.fsync(meta_fd)
         self._clear_pending(meta_fd, digest)
 
