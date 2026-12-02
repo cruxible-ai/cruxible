@@ -1539,6 +1539,34 @@ def test_r10_interrupted_nested_anchor_retry_syncs_all_ancestors(
     assert a_ino in synced_inodes
     assert b_ino in synced_inodes
 
+    # Mode 0300 parent (write+execute, unreadable for O_RDONLY fsync): after an interrupted
+    # initializer leaves `parent/a` behind, restart MUST fail instead of acknowledging epoch 1
+    # without syncing `parent`.
+    unreadable_parent = tmp_path / "r11-parent-0300"
+    unreadable_parent.mkdir()
+    (unreadable_parent / "a").mkdir()
+    os.chmod(unreadable_parent, 0o300)
+    try:
+        target_0300 = unreadable_parent / "a" / "b" / "state"
+        with pytest.raises(PermissionError):
+            FileProviderSecretStore(target_0300 / "daemon" / "provider-secrets", anchor=target_0300)
+        cli_0300 = runner.invoke(
+            cli,
+            [
+                "secret",
+                "set",
+                "demo/key",
+                "--from-stdin",
+                "--state-root",
+                str(target_0300),
+                "--json",
+            ],
+            input="tok-r11\n",
+        )
+        assert cli_0300.exit_code != 0
+    finally:
+        os.chmod(unreadable_parent, 0o700)
+
 
 def test_r2_bundle_limit_measured_on_exact_slot_keyed_child_payload(tmp_path: Path) -> None:
     store = FileProviderSecretStore(tmp_path / "custody")

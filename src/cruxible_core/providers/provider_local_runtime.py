@@ -819,12 +819,7 @@ class FileProviderSecretStore:
         # credential before every enclosing directory entry is durable.
         anc = self._anchor.parent.resolve()
         while True:
-            try:
-                self._fsync_dir_path(anc)
-            except OSError as exc:
-                if exc.errno in {errno.EACCES, errno.EPERM, errno.EINVAL, errno.EROFS}:
-                    break
-                raise
+            self._fsync_dir_path(anc)
             if anc == anc.parent:
                 break
             anc = anc.parent

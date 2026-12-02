@@ -59,7 +59,7 @@ def _store(state_root: Path | None) -> tuple[Path, FileProviderSecretStore]:
     )
     try:
         store = FileProviderSecretStore(root / "daemon" / "provider-secrets", anchor=root)
-    except ProviderLocalRuntimeRefused as exc:
+    except (ProviderLocalRuntimeRefused, OSError) as exc:
         raise click.ClickException(str(exc)) from exc
     return root, store
 
