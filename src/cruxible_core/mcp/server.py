@@ -25,6 +25,7 @@ from cruxible_client.contracts.repairs import RepairOperation
 from cruxible_client.contracts.validation_messages import validation_summary
 from cruxible_core import __version__
 from cruxible_core.errors import ConfigError
+from cruxible_core.mcp.compact_text import compact_tool_result
 from cruxible_core.mcp.curation import (
     ToolCuration,
     advertised_tool_names,
@@ -250,7 +251,7 @@ def _install_tool_curation(
         roots = await _session_client_roots(context)
         with client_roots_scope(roots):
             try:
-                return await inner_call_tool(
+                result = await inner_call_tool(
                     name,
                     arguments,
                     context=context,
@@ -258,6 +259,13 @@ def _install_tool_curation(
                 )
             except ToolError as exc:
                 raise ToolError(_tool_failure_message(name, exc)) from exc.__cause__
+        if convert_result:
+            result = compact_tool_result(
+                name,
+                result,
+                wrap_output=bool(tool is not None and tool.fn_metadata.wrap_output),
+            )
+        return result
 
     curated_call_tool._cruxible_curated = True  # type: ignore[attr-defined]
     manager.call_tool = curated_call_tool

@@ -1,0 +1,680 @@
+"""Compact MCP content[0].text rendering and hard payload byte budgets."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+from mcp.shared.memory import create_connected_server_and_client_session
+
+from cruxible_client import contracts
+from cruxible_client.contracts.compact_query import (
+    QueryClaim,
+    QueryColumn,
+    QueryReceipt,
+    QueryResultRecord,
+)
+from cruxible_client.contracts.get_reads import GetCoordinate
+from cruxible_client.contracts.read_values import TruncatedText, WholeValueRead
+from cruxible_client.contracts.write import ChangeOutcome, WriteOutcome
+from cruxible_core.mcp import handlers
+from cruxible_core.mcp.server import create_server
+
+_COORD = contracts.AcceptedCoordinate(
+    git_oid="6c3a0aec002a75e310da6722b69d58d516670e8e7c6b3009dd67d06a09583ddc",
+    semantic_root="sha256:" + "b" * 64,
+    generation_root="sha256:" + "c" * 64,
+    compiler_digest="sha256:" + "d" * 64,
+)
+_ATTEST_HEAD = "sha256:" + "a" * 64
+_RESULT_DIGEST = "sha256:" + "e" * 64
+
+
+def _run(coro: Any) -> Any:
+    return asyncio.run(coro)
+
+
+def _healthy_next_status(**overrides: Any) -> contracts.NextStatus:
+    base: dict[str, Any] = {
+        "blocking": False,
+        "instance": contracts.NextHealth(state="active"),
+        "floor": contracts.NextHealth(state="current", detail={"generation": 42}),
+        "ledger_mirror": contracts.NextHealth(state="not_configured"),
+        "provider_lane": contracts.NextHealth(state="available"),
+        "procedure_catalog": contracts.NextHealth(state="complete"),
+        "compiler": contracts.NextHealth(
+            state="current",
+            detail={
+                "accepted_compiler_digest": _COORD.compiler_digest,
+                "accepted_compiler_revision": "based-on-observation-carry",
+                "running_compiler_digest": _COORD.compiler_digest,
+                "running_compiler_revision": "based-on-observation-carry",
+            },
+        ),
+        "line_dispatch": contracts.NextHealth(state="idle"),
+        "consumers": contracts.NextHealth(
+            state="current",
+            detail={
+                "workers": [
+                    {
+                        "kind": "next",
+                        "state": "running",
+                        "facts": {"initialized": True, "state": "running"},
+                        "evidence": {"initialized": True, "state": "running"},
+                        "prediction": {"initialized": True, "state": "running"},
+                        "line_inputs": {"initialized": True, "state": "running"},
+                        "line_upgrades": {"generation": 42, "state": "running"},
+                        "run_failures": {"run_failures_pending": False, "state": "running"},
+                        "settled_refusals": {"settled_counts_pending": False, "state": "running"},
+                    }
+                ]
+            },
+        ),
+        "triggers": contracts.NextHealth(
+            state="scheduled",
+            detail={
+                "scheduled": {
+                    "evidence.sweep": ["Trigger:evidence-sweep"],
+                    "floor.refresh": ["Trigger:floor-refresh"],
+                    "prediction.anchor_retry": ["Trigger:prediction-anchor-retry"],
+                }
+            },
+        ),
+        "held": 0,
+    }
+    base.update(overrides)
+    return contracts.NextStatus(**base)
+
+
+def _citation_drifted_item(index: int) -> contracts.NextItem:
+    claim_id = f"CLM-{index:032x}"
+    citation_id = f"sha256:{index + 1:064x}"
+    citation_handle = f"{index + 1:012x}"
+    subject = f"arch.decision/dec-{index:02d}-storage-engine"
+    predicate = "arch.decision.rationale"
+    source_id = "doc-docs-architecture.md"
+    coord_dict = _COORD.model_dump(mode="json")
+    return contracts.NextItem(
+        item_id=f"sha256:{index + 1000:064x}",
+        severity="repair",
+        reason="citation_drifted",
+        subject_identity=f"Claim:{claim_id}",
+        related_identities=[citation_id, f"subjects/{subject}.json"],
+        detail={
+            "accepted_claim_identity": f"Claim:{claim_id}",
+            "accepted_coordinate": coord_dict,
+            "citation_id": citation_id,
+            "drift_state": "changed",
+            "exact_occurrence_count": 0,
+            "exact_occurrence_spans": [],
+            "expected_commitment_digest": f"sha256:{index + 2000:064x}",
+            "logical_source": {
+                "identity": source_id,
+                "plane": "external",
+                "tag": "playbill-logical-source-identity-v1",
+            },
+            "observed_window_digest": f"sha256:{index + 3000:064x}",
+            "original_span": {"end_byte": 240, "start_byte": 120},
+            "predicate": predicate,
+        },
+        repair=contracts.NextRepair(
+            operation="cruxible.rebind",
+            target=f"Claim:{claim_id}",
+            required_change="rebind_or_retire_drifted_claim",
+            arguments={
+                "citation": citation_handle,
+                "claim_id": claim_id,
+                "source_id": source_id,
+            },
+            command=(
+                f'cruxible_write(changes=[{{"op": "rebind", "target": "{claim_id}", '
+                f'"citation": "{citation_handle}", '
+                f'"evidence": {{"kind": "file", "file": "<FILE#ANCHOR>"}}}}], '
+                'because="<TEXT>")'
+            ),
+            operands_to_add=("file", "because"),
+            alternatives=(
+                contracts.NextRepair(
+                    operation="cruxible.set",
+                    target=f"Claim:{claim_id}",
+                    required_change="set_new_value_with_new_evidence",
+                    arguments={
+                        "claim_id": claim_id,
+                        "field": predicate,
+                        "role": "observation",
+                        "subject": subject,
+                    },
+                    command=(
+                        f'cruxible_set(subject="{subject}", field="{predicate}", '
+                        'value="<VALUE>", role="observation", '
+                        'evidence={"kind": "file", "file": "<FILE#ANCHOR>"}, '
+                        'because="<TEXT>")'
+                    ),
+                    operands_to_add=("value", "file", "because"),
+                ),
+                contracts.NextRepair(
+                    operation="cruxible.claim.retire",
+                    target=f"Claim:{claim_id}",
+                    required_change="retire_claim_with_attribution",
+                    arguments={
+                        "claim_id": claim_id,
+                        "expected_coordinate": coord_dict,
+                    },
+                    command=f'cruxible_retire(target="{claim_id}", because="<TEXT>")',
+                    operands_to_add=("because",),
+                ),
+            ),
+        ),
+    )
+
+
+async def _call_via_protocol(
+    server: Any,
+    tool_name: str,
+    arguments: dict[str, Any],
+) -> tuple[str, dict[str, Any]]:
+    async with create_connected_server_and_client_session(server._mcp_server) as session:
+        await session.initialize()
+        result = await session.call_tool(tool_name, arguments)
+        assert not result.isError, result
+        assert len(result.content) == 1
+        text = result.content[0].text  # type: ignore[union-attr]
+        assert isinstance(result.structuredContent, dict)
+        return text, result.structuredContent
+
+
+def test_empty_cruxible_next_fits_under_1kb_and_omits_healthy_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    empty_result = contracts.NextResult(
+        coordinate=_COORD,
+        evaluation_time="2026-10-01T00:00:00Z",
+        observed_domains=[
+            "accepted_state",
+            "workspace_floor",
+            "workspace_sources",
+            "workspace_projections",
+        ],
+        unobserved_domains=[],
+        status=_healthy_next_status(),
+        items=[],
+        total_items=0,
+        next_cursor=None,
+        result_digest=_RESULT_DIGEST,
+        attestation_head_digest=_ATTEST_HEAD,
+    )
+    monkeypatch.setattr(handlers, "handle_playbill_next", lambda *_a, **_k: empty_result)
+    server = create_server()
+
+    text, structured = _run(_call_via_protocol(server, "cruxible_next", {"instance_id": "inst_1"}))
+    raw_bytes = len(text.encode("utf-8"))
+    pretty_bytes = len(json.dumps(empty_result.model_dump(mode="json"), indent=2).encode("utf-8"))
+
+    assert raw_bytes <= 1_024, f"empty cruxible_next text was {raw_bytes} bytes (budget 1024)"
+    assert raw_bytes < pretty_bytes // 5
+    parsed = json.loads(text)
+    assert parsed["coordinate"] == {"git_oid": _COORD.git_oid[:12]}
+    assert parsed["total_items"] == 0
+    assert parsed["next_cursor"] is None
+    assert parsed["result_digest"] == _RESULT_DIGEST
+    assert parsed["items"] == []
+    assert "status" not in parsed
+    assert "unobserved_domains" not in parsed
+    # structuredContent stays complete and valid against outputSchema.
+    assert structured["tag"] == "playbill-next-result-v2"
+    assert structured["status"]["instance"]["state"] == "active"
+
+
+def test_cruxible_next_keeps_status_only_for_degraded_or_unobserved_facets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    degraded = contracts.NextResult(
+        coordinate=_COORD,
+        evaluation_time="2026-10-01T00:00:00Z",
+        observed_domains=["accepted_state"],
+        unobserved_domains=["workspace_floor", "workspace_sources"],
+        status=_healthy_next_status(
+            floor=contracts.NextHealth(
+                state="stale",
+                detail={"behind_generations": 3},
+                repair=contracts.NextRepair(
+                    operation="cruxible.floor.export",
+                    target="workspace_floor",
+                    required_change="export_floor",
+                    command='cruxible_floor_export(mode="write")',
+                ),
+            ),
+            held=2,
+        ),
+        items=[],
+        total_items=0,
+        next_cursor=None,
+        result_digest=_RESULT_DIGEST,
+        attestation_head_digest=_ATTEST_HEAD,
+    )
+    monkeypatch.setattr(handlers, "handle_playbill_next", lambda *_a, **_k: degraded)
+    server = create_server()
+
+    text, _structured = _run(_call_via_protocol(server, "cruxible_next", {"instance_id": "inst_1"}))
+    assert len(text.encode("utf-8")) <= 1_024
+    parsed = json.loads(text)
+    assert parsed["unobserved_domains"] == ["workspace_floor", "workspace_sources"]
+    assert parsed["status"]["held"] == 2
+    assert parsed["status"]["floor"]["state"] == "stale"
+    assert parsed["status"]["floor"]["repair"]["command"] == 'cruxible_floor_export(mode="write")'
+    # Healthy facets stay omitted.
+    assert "compiler" not in parsed["status"]
+    assert "triggers" not in parsed["status"]
+    assert "consumers" not in parsed["status"]
+
+
+def test_28_citation_drifted_cruxible_next_fits_under_12kb(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    items = [_citation_drifted_item(i) for i in range(28)]
+    drifted_result = contracts.NextResult(
+        coordinate=_COORD,
+        evaluation_time="2026-10-01T00:00:00Z",
+        observed_domains=[
+            "accepted_state",
+            "workspace_floor",
+            "workspace_sources",
+            "workspace_projections",
+        ],
+        unobserved_domains=[],
+        status=_healthy_next_status(),
+        items=items,
+        total_items=28,
+        next_cursor=None,
+        result_digest=_RESULT_DIGEST,
+        attestation_head_digest=_ATTEST_HEAD,
+    )
+    monkeypatch.setattr(handlers, "handle_playbill_next", lambda *_a, **_k: drifted_result)
+    server = create_server()
+
+    text, structured = _run(_call_via_protocol(server, "cruxible_next", {"instance_id": "inst_1"}))
+    raw_bytes = len(text.encode("utf-8"))
+    pretty_bytes = len(json.dumps(drifted_result.model_dump(mode="json"), indent=2).encode("utf-8"))
+
+    assert raw_bytes <= 12_288, (
+        f"28 citation_drifted cruxible_next text was {raw_bytes} bytes (budget 12288)"
+    )
+    assert pretty_bytes > 100_000
+    assert "accepted_coordinate" not in text
+    assert "expected_coordinate" not in text
+    assert "playbill-next-item-v1" not in text
+
+    parsed = json.loads(text)
+    assert parsed["total_items"] == 28
+    assert len(parsed["items"]) == 28
+    first = parsed["items"][0]
+    assert first["severity"] == "repair"
+    assert first["reason"] == "citation_drifted"
+    assert first["subject_identity"] == f"Claim:CLM-{0:032x}"
+    assert first["related_identities"] == ["subjects/arch.decision/dec-00-storage-engine.json"]
+    assert first["detail"] == {
+        "drift_state": "changed",
+        "logical_source": "external:doc-docs-architecture.md",
+        "predicate": "arch.decision.rationale",
+    }
+    assert first["repair"]["operation"] == "cruxible.rebind"
+    assert "cruxible_write" in first["repair"]["command"]
+    assert first["repair"]["operands_to_add"] == ["file", "because"]
+    assert first["repair"]["alternatives"] == ["cruxible.set", "cruxible.claim.retire"]
+    second = parsed["items"][1]
+    assert second["repair"]["operation"] == "cruxible.rebind"
+    assert second["repair"]["citation"] == f"{2:012x}"
+    assert "command" not in second["repair"]
+    # structuredContent still validates and carries full items.
+    assert len(structured["items"]) == 28
+    assert structured["items"][0]["detail"]["accepted_coordinate"]["git_oid"] == _COORD.git_oid
+
+
+def test_cruxible_next_retains_stale_inputs_concisely(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dep_item = contracts.NextItem(
+        item_id="sha256:" + "9" * 64,
+        severity="repair",
+        reason="claim_dependency_stale",
+        subject_identity="Claim:CLM-" + "1" * 32,
+        related_identities=["Claim:CLM-" + "2" * 32],
+        detail={
+            "stale_inputs": [
+                {
+                    "source_claim_identity": "Claim:CLM-" + "2" * 32,
+                    "used_artifact_digest": "sha256:" + "3" * 64,
+                    "current_artifact_digest": "sha256:" + "4" * 64,
+                    "impact_reasons": ["revised"],
+                    "lineage_complete": True,
+                }
+            ]
+        },
+        repair=contracts.NextRepair(
+            operation="cruxible.claim.retire",
+            target="Claim:CLM-" + "1" * 32,
+            required_change="retire_claim_with_attribution",
+            arguments={"claim_id": "CLM-" + "1" * 32},
+            command=f'cruxible_retire(target="CLM-{"1" * 32}", because="<TEXT>")',
+            operands_to_add=("because",),
+            alternatives=(
+                contracts.NextRepair(
+                    operation="cruxible.get",
+                    target="Claim:CLM-" + "1" * 32,
+                    required_change="read_what_changed_then_judge_the_claim",
+                    arguments={"claim_id": "CLM-" + "1" * 32, "ref": "CLM-" + "2" * 32},
+                    command=f'cruxible_get(ref="CLM-{"2" * 32}")',
+                ),
+            ),
+        ),
+    )
+    result = contracts.NextResult(
+        coordinate=_COORD,
+        evaluation_time="2026-10-01T00:00:00Z",
+        observed_domains=["accepted_state"],
+        unobserved_domains=[],
+        status=_healthy_next_status(),
+        items=[dep_item],
+        total_items=1,
+        next_cursor=None,
+        result_digest=_RESULT_DIGEST,
+        attestation_head_digest=_ATTEST_HEAD,
+    )
+    monkeypatch.setattr(handlers, "handle_playbill_next", lambda *_a, **_k: result)
+    server = create_server()
+
+    text, _ = _run(_call_via_protocol(server, "cruxible_next", {"instance_id": "inst_1"}))
+    parsed = json.loads(text)
+    item = parsed["items"][0]
+    assert item["detail"]["stale_inputs"] == [
+        {
+            "source_claim_identity": "Claim:CLM-" + "2" * 32,
+            "impact_reasons": ["revised"],
+        }
+    ]
+    assert item["repair"]["alternatives"] == [
+        {"operation": "cruxible.get", "command": f'cruxible_get(ref="CLM-{"2" * 32}")'}
+    ]
+
+
+def test_85_change_accepted_cruxible_write_fits_under_10kb(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    long_before = "Previous architectural rationale describing legacy pooling limits. " * 6
+    long_after = "Updated architectural rationale describing PgBouncer transaction pooling. " * 6
+    changes = tuple(
+        ChangeOutcome(
+            op="create",
+            subject=f"arch.decision/dec-{i:02d}",
+            resolved="created",
+        )
+        for i in range(15)
+    ) + tuple(
+        ChangeOutcome(
+            op="set",
+            subject=f"arch.decision/dec-{i % 15:02d}",
+            field=f"f{i // 15}",
+            predicate=f"arch.decision.f{i // 15}",
+            before=long_before if i % 3 == 0 else None,
+            after=long_after,
+            claim=f"CLM-{i:032x}",
+            revises=f"CLM-{i:032x}" if i % 3 == 0 else None,
+            verdict="supported",
+            capture=f"CAP-{i:012x}",
+            role="observation",
+        )
+        for i in range(70)
+    )
+    assert len(changes) == 85
+    outcome = WriteOutcome(
+        status="accepted",
+        changes=changes,
+        coordinate=GetCoordinate(git_oid="a" * 12, generation=12),
+        base=GetCoordinate(git_oid="b" * 12, generation=11),
+        next='cruxible_get(ref="arch.decision/dec-00")',
+    )
+    monkeypatch.setattr(handlers, "handle_playbill_write", lambda *_a, **_k: outcome)
+    server = create_server()
+
+    text, structured = _run(
+        _call_via_protocol(
+            server,
+            "cruxible_write",
+            {"instance_id": "inst_1", "because": "Bulk update", "changes": []},
+        )
+    )
+    raw_bytes = len(text.encode("utf-8"))
+    pretty_bytes = len(json.dumps(outcome.model_dump(mode="json"), indent=2).encode("utf-8"))
+
+    assert raw_bytes <= 10_240, (
+        f"85-change cruxible_write text was {raw_bytes} bytes (budget 10240)"
+    )
+    assert pretty_bytes > 40_000
+    assert long_before not in text
+    assert long_after not in text
+    parsed = json.loads(text)
+    assert parsed["status"] == "accepted"
+    assert parsed["coordinate"] == {"git_oid": "a" * 12, "generation": 12}
+    assert parsed["base"] == {"git_oid": "b" * 12, "generation": 11}
+    assert parsed["verdict"] == "supported"
+    assert len(parsed["changes"]) == 85
+    first_set = parsed["changes"][15]
+    assert first_set["op"] == "set"
+    assert first_set["subject"] == "arch.decision/dec-00"
+    assert first_set["field"] == "f0"
+    assert first_set["claim"] == f"CLM-{0:032x}"
+    assert first_set["revises"] is True
+    assert "before" not in first_set and "after" not in first_set
+    # structuredContent stays complete against outputSchema.
+    assert structured["changes"][15]["after"] == long_after
+
+
+def test_85_all_set_accepted_cruxible_write_fits_under_10kb(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prose = "Detailed service invariant prose that should not be echoed back on accept. " * 6
+    changes = tuple(
+        ChangeOutcome(
+            op="set",
+            subject=f"arch.item/i-{i:02d}",
+            field="summary",
+            predicate="arch.item.summary",
+            before=None,
+            after=prose,
+            claim=f"CLM-{i:032x}",
+            verdict="supported",
+            capture=f"CAP-{i:012x}",
+            role="observation",
+        )
+        for i in range(85)
+    )
+    outcome = WriteOutcome(
+        status="accepted",
+        changes=changes,
+        coordinate=GetCoordinate(git_oid="a" * 12, generation=12),
+        base=GetCoordinate(git_oid="b" * 12, generation=11),
+    )
+    monkeypatch.setattr(handlers, "handle_playbill_write", lambda *_a, **_k: outcome)
+    server = create_server()
+
+    text, _ = _run(
+        _call_via_protocol(
+            server,
+            "cruxible_write",
+            {"instance_id": "inst_1", "because": "Bulk set", "changes": []},
+        )
+    )
+    assert len(text.encode("utf-8")) <= 10_240
+    assert prose not in text
+
+
+def test_non_accepted_write_retains_before_after_and_non_supported_verdict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    outcome = WriteOutcome(
+        status="would_accept",
+        changes=(
+            ChangeOutcome(
+                op="set",
+                subject="arch.item/i-1",
+                field="status",
+                predicate="arch.item.status",
+                before="draft",
+                after="active",
+                claim="CLM-" + "1" * 32,
+                revises="CLM-" + "1" * 32,
+                verdict="uncovered",
+            ),
+        ),
+        coordinate=GetCoordinate(git_oid="a" * 12, generation=12),
+    )
+    monkeypatch.setattr(handlers, "handle_playbill_write", lambda *_a, **_k: outcome)
+    server = create_server()
+
+    text, _ = _run(
+        _call_via_protocol(
+            server,
+            "cruxible_write",
+            {"instance_id": "inst_1", "because": "Preview", "changes": [], "dry_run": True},
+        )
+    )
+    parsed = json.loads(text)
+    change = parsed["changes"][0]
+    assert change["before"] == "draft"
+    assert change["after"] == "active"
+    assert change["verdict"] == "uncovered"
+    assert change["revises"] == "CLM-" + "1" * 32
+
+
+def test_cruxible_query_claims_true_does_not_duplicate_long_row_strings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    long_short = "Service invariant prose under five hundred characters. " * 6
+    long_preview = "Truncated architectural rationale preview text. " * 10
+    claim_short_id = "CLM-" + "1" * 32
+    claim_trunc_id = "CLM-" + "2" * 32
+    claim_overturned_id = "CLM-" + "3" * 32
+    overturned_val = "Legacy superseded rationale that differs from the winning value."
+
+    query_result = QueryResultRecord(
+        kind="arch.decision",
+        columns=(
+            QueryColumn(name="summary", predicate="arch.decision.summary", type="string"),
+            QueryColumn(name="rationale", predicate="arch.decision.rationale", type="string"),
+            QueryColumn(name="empty_col", predicate="arch.decision.empty_col", type="string"),
+        ),
+        rows=(
+            {
+                "subject": "arch.decision/dec-1",
+                "subject_id": "dec-1",
+                "summary": long_short,
+                "rationale": TruncatedText(
+                    truncated=True,
+                    preview=long_preview,
+                    length=900,
+                ),
+                "empty_col": None,
+                "flags": [],
+                "claims": {
+                    "summary": [
+                        QueryClaim(
+                            claim=claim_short_id,
+                            value=long_short,
+                            verdict="supported",
+                            status="accepted",
+                            role="observation",
+                        ),
+                        QueryClaim(
+                            claim=claim_overturned_id,
+                            value=overturned_val,
+                            verdict="contradicted",
+                            status="overturned",
+                            role="observation",
+                        ),
+                    ],
+                    "rationale": [
+                        QueryClaim(
+                            claim=claim_trunc_id,
+                            value=TruncatedText(
+                                truncated=True,
+                                preview=long_preview,
+                                length=900,
+                                read_whole=WholeValueRead(ref=claim_trunc_id, at=_COORD.git_oid),
+                            ),
+                            verdict="supported",
+                            status="accepted",
+                            role="observation",
+                        )
+                    ],
+                },
+            },
+        ),
+        truncated=False,
+        next_cursor=None,
+        remaining=0,
+        capped=(),
+        notes=(),
+        receipt=QueryReceipt(
+            mode="inline",
+            spec_digest="sha256:" + "f" * 64,
+            coordinate=_COORD,
+            evaluation_time=datetime(2026, 10, 1, tzinfo=UTC),
+        ),
+    )
+    monkeypatch.setattr(handlers, "handle_playbill_query", lambda *_a, **_k: query_result)
+    server = create_server()
+
+    text, structured = _run(
+        _call_via_protocol(
+            server,
+            "cruxible_query",
+            {"instance_id": "inst_1", "kind": "arch.decision", "claims": True},
+        )
+    )
+    # Neither the long string nor the truncated preview is duplicated in content[0].text.
+    assert text.count(long_short) == 1
+    assert text.count(long_preview) == 1
+    assert "\n" not in text
+
+    parsed = json.loads(text)
+    row = parsed["rows"][0]
+    assert "empty_col" not in row
+    assert "flags" not in row
+    assert row["summary"] == long_short
+    summary_claims = row["claims"]["summary"]
+    assert summary_claims[0] == {
+        "claim": claim_short_id,
+        "verdict": "supported",
+        "status": "accepted",
+        "role": "observation",
+    }
+    assert "value" not in summary_claims[0]
+    # Differing overturned claim keeps its value so nothing actionable is lost.
+    assert summary_claims[1]["value"] == overturned_val
+    rationale_claim = row["claims"]["rationale"][0]
+    assert rationale_claim == {
+        "claim": claim_trunc_id,
+        "verdict": "supported",
+        "status": "accepted",
+        "role": "observation",
+    }
+    assert "value" not in rationale_claim
+    # structuredContent still conforms to QueryResultRecord outputSchema with full values.
+    assert structured["rows"][0]["claims"]["summary"][0]["value"] == long_short
+
+
+def test_default_profile_tools_emit_compact_single_line_json(
+    monkeypatch: pytest.MonkeyPatch,
+    mcp_daemon: object,
+) -> None:
+    from cruxible_client.contracts.primitives import compact_json
+
+    server = create_server()
+    text, structured = _run(_call_via_protocol(server, "cruxible_server_info", {}))
+    assert "\n" not in text
+    assert text == compact_json(structured)
+    parsed = json.loads(text)
+    assert parsed["adapter_version"] == structured["adapter_version"]
