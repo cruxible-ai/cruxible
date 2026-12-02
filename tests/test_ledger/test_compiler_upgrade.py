@@ -1,4 +1,4 @@
-"""Revision 73 upgrades to revision 74 along one explicit edge; every other coordinate refuses."""
+"""Revisions 73 and 74 upgrade to 75 along explicit edges; every other coordinate refuses."""
 
 import json
 from dataclasses import dataclass
@@ -20,6 +20,7 @@ from cruxible_client.contracts.errors import (
 from cruxible_client.contracts.types import CompilerCoordinate
 from cruxible_core.compiler.compiler import (
     COMPILER_REVISION_73,
+    COMPILER_REVISION_74,
     CURRENT_COMPILER,
     require_installed_compiler,
 )
@@ -61,14 +62,25 @@ def test_one_edge_leads_from_revision_73_to_the_current_compiler() -> None:
     assert COMPILER_REVISION_73.rule_digest == (
         "sha256:5b1e93a005c680b1709f9c58c6fba03ef8ff87f9ec4b38b1b7fab6fb04891be8"
     )
-    assert supported_upgrade_targets(COMPILER_REVISION_73) == (CURRENT_COMPILER.rule_digest,)
+    assert set(supported_upgrade_targets(COMPILER_REVISION_73)) == {
+        COMPILER_REVISION_74.rule_digest,
+        CURRENT_COMPILER.rule_digest,
+    }
+    assert supported_upgrade_targets(COMPILER_REVISION_74) == (CURRENT_COMPILER.rule_digest,)
     assert supported_upgrade_targets(CURRENT_COMPILER) == ()
+    assert upgrade_law(COMPILER_REVISION_73, COMPILER_REVISION_74).artifact_kind == (
+        "compiler-upgrade"
+    )
     assert upgrade_law(COMPILER_REVISION_73, CURRENT_COMPILER).artifact_kind == "compiler-upgrade"
+    assert upgrade_law(COMPILER_REVISION_74, CURRENT_COMPILER).artifact_kind == "compiler-upgrade"
     for source, target in (
         (CURRENT_COMPILER, UNKNOWN_COMPILER),
         (EARLIER_COMPILER, CURRENT_COMPILER),
         (CURRENT_COMPILER, CURRENT_COMPILER),
+        (CURRENT_COMPILER, COMPILER_REVISION_74),
         (CURRENT_COMPILER, COMPILER_REVISION_73),
+        (COMPILER_REVISION_74, COMPILER_REVISION_73),
+        (COMPILER_REVISION_74, COMPILER_REVISION_74),
         (COMPILER_REVISION_73, COMPILER_REVISION_73),
     ):
         with pytest.raises(ValueError, match="unsupported compiler transition"):
@@ -82,6 +94,17 @@ def revision_73_instance(tmp_path, monkeypatch):
         patch.setattr(
             "cruxible_core.runtime.instance.current_compiler_coordinate",
             lambda: COMPILER_REVISION_73,
+        )
+        return _instance(tmp_path)
+
+
+def revision_74_instance(tmp_path, monkeypatch):
+    """An instance created as a 0.6.x daemon creates it: genesis on revision 74."""
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "cruxible_core.runtime.instance.current_compiler_coordinate",
+            lambda: COMPILER_REVISION_74,
         )
         return _instance(tmp_path)
 
@@ -112,7 +135,7 @@ def test_a_revision_73_instance_opens_upgrades_and_replays(tmp_path, monkeypatch
     inspection = _propose(instance)
     assert inspection.compiler_upgrade is not None
     assert inspection.compiler_upgrade.source_revision == "retiring-query-traversal"
-    assert inspection.compiler_upgrade.target_revision == "based-on-observation-carry"
+    assert inspection.compiler_upgrade.target_revision == "provider-credentials"
     receipt = _approve_and_activate(instance, inspection, reviewer)
     assert receipt.status == "accepted"
     assert instance.accepted_coordinate().compiler == CURRENT_COMPILER
@@ -128,6 +151,39 @@ def test_a_revision_73_instance_opens_upgrades_and_replays(tmp_path, monkeypatch
     assert base.compiler == CURRENT_COMPILER
     with pytest.raises(RequestRefusedError, match="already_current"):
         _propose(reopened)
+
+
+def test_a_revision_74_instance_opens_upgrades_and_replays(tmp_path, monkeypatch):
+    instance, _, reviewer = revision_74_instance(tmp_path, monkeypatch)
+    before = instance.accepted_coordinate()
+    assert before.compiler == COMPILER_REVISION_74
+    inspection = _propose(instance)
+    assert inspection.compiler_upgrade is not None
+    assert inspection.compiler_upgrade.source_revision == "based-on-observation-carry"
+    assert inspection.compiler_upgrade.target_revision == "provider-credentials"
+    receipt = _approve_and_activate(instance, inspection, reviewer)
+    assert receipt.status == "accepted"
+    assert instance.accepted_coordinate().compiler == CURRENT_COMPILER
+    reopened = PlaybillInstance.open(instance.root, trust_root=instance.trust_root)
+    assert reopened.accepted_coordinate() == instance.accepted_coordinate()
+    assert reopened.coordinate_for_oid(before.git_oid) == before
+    assert reopened.inspect().compiler == CURRENT_COMPILER
+
+
+def test_a_revision_73_instance_can_upgrade_via_74_to_75(tmp_path, monkeypatch):
+    instance, _, reviewer = revision_73_instance(tmp_path, monkeypatch)
+    step1 = _propose(instance, target=COMPILER_REVISION_74)
+    assert step1.compiler_upgrade is not None
+    assert step1.compiler_upgrade.target_revision == "based-on-observation-carry"
+    assert _approve_and_activate(instance, step1, reviewer).status == "accepted"
+    assert instance.accepted_coordinate().compiler == COMPILER_REVISION_74
+
+    step2 = _propose(instance)
+    assert step2.compiler_upgrade is not None
+    assert step2.compiler_upgrade.source_revision == "based-on-observation-carry"
+    assert step2.compiler_upgrade.target_revision == "provider-credentials"
+    assert _approve_and_activate(instance, step2, reviewer).status == "accepted"
+    assert instance.accepted_coordinate().compiler == CURRENT_COMPILER
 
 
 @pytest.mark.parametrize(

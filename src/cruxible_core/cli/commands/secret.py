@@ -24,15 +24,24 @@ from cruxible_client.contracts.provider_execution import (
 from cruxible_core.cli.commands._common import _emit_json
 from cruxible_core.cli.main import handle_errors
 from cruxible_core.providers.provider_local_runtime import FileProviderSecretStore
+from cruxible_core.providers.provider_process_leases import ProviderLocalRuntimeRefused
 from cruxible_core.providers.provider_runtime_contract import MAX_PROVIDER_SECRET_BUNDLE_BYTES
 from cruxible_core.server.config import get_server_state_root
 
 
 def _parse_secret_ref(ref: str) -> tuple[str, str]:
     realm, sep, name = ref.partition("/")
-    if not sep or "/" in name or not realm or not name:
+    if (
+        not sep
+        or "/" in name
+        or not realm
+        or not name
+        or realm.startswith(".")
+        or name.startswith(".")
+    ):
         raise click.BadParameter(
-            "secret reference must be '<realm>/<name>' with plain nonempty components",
+            "secret reference must be '<realm>/<name>' with plain nonempty components "
+            "not starting with '.'",
             param_hint="REF",
         )
     try:
@@ -151,24 +160,30 @@ def secret_set(
     """
 
     realm, name = _parse_secret_ref(ref)
+    if epoch is not None:
+        if epoch.startswith("."):
+            raise click.BadParameter("epoch may not start with '.'", param_hint="--epoch")
+        try:
+            ProviderSecretReference(
+                realm=realm,
+                name=name,
+                epoch=epoch,
+                resolver_kind="file",
+            )
+        except ValidationError as exc:
+            raise click.BadParameter(str(exc), param_hint="--epoch") from exc
     root, store = _store(state_root)
-    chosen_epoch = epoch if epoch is not None else store.next_epoch(realm, name)
-    try:
-        reference = ProviderSecretReference(
-            realm=realm,
-            name=name,
-            epoch=chosen_epoch,
-            resolver_kind="file",
-        )
-    except ValidationError as exc:
-        raise click.BadParameter(str(exc), param_hint="--epoch") from exc
     material = _read_secret_material(
-        reference.ref,
+        f"{realm}/{name}",
         from_stdin=from_stdin,
         from_file=from_file,
         from_env=from_env,
     )
-    store.put(reference, material, set_active=True)
+    try:
+        reference = store.store_next(realm, name, material, epoch=epoch, set_active=True)
+    except ProviderLocalRuntimeRefused as exc:
+        raise click.ClickException(str(exc)) from exc
+    chosen_epoch = reference.epoch
     digest = provider_secret_binding_identity_digest(
         ProviderSecretBindingIdentity(realm=realm, name=name)
     )
@@ -212,7 +227,7 @@ def secret_list(
     root, store = _store(state_root)
     try:
         rows = store.list(realm=realm)
-    except ValidationError as exc:
+    except (ValidationError, ProviderLocalRuntimeRefused) as exc:
         raise click.BadParameter(str(exc), param_hint="--realm") from exc
     if output_json:
         _emit_json(
@@ -272,7 +287,7 @@ def secret_remove(
     root, store = _store(state_root)
     try:
         removed = store.delete(realm, name, epoch=epoch)
-    except ValidationError as exc:
+    except (ValidationError, ProviderLocalRuntimeRefused) as exc:
         raise click.BadParameter(str(exc), param_hint="--epoch") from exc
     if not removed:
         qualifier = "" if epoch is None else f" epoch {epoch}"

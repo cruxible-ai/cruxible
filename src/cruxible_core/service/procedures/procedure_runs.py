@@ -3803,7 +3803,12 @@ def service_run_playbill_procedure(
     acquisition_rules: Mapping[str, AcquisitionRule] | None = None
     capture_contracts: Mapping[str, CaptureContract] = {}
     try:
-        if _source_input_names(accepted) or _provider_nodes(accepted.procedure.definition):
+        if (
+            _source_input_names(accepted)
+            or _provider_nodes(accepted.procedure.definition)
+            or bool(spec_bindings)
+            or bool(request.acquisition)
+        ):
             planned = _prepare_direct_external_run(
                 instance,
                 accepted,

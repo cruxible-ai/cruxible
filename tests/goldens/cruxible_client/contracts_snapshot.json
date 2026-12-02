@@ -9856,10 +9856,12 @@
               },
               "secrets": {
                 "additionalProperties": {
-                  "additionalProperties": {
-                    "$ref": "#/$defs/LineSecretRef"
-                  },
                   "maxProperties": 16,
+                  "patternProperties": {
+                    "^[a-z][a-z0-9_]{0,63}$": {
+                      "$ref": "#/$defs/LineSecretRef"
+                    }
+                  },
                   "propertyNames": {
                     "maxLength": 64,
                     "minLength": 1

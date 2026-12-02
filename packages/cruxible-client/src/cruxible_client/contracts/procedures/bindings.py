@@ -19,6 +19,7 @@ MAX_PROCEDURE_SLOT_NAME = 512
 MAX_PROCEDURE_PROVIDER_REFERENCE = 650
 MAX_SECRET_SLOTS_PER_BINDING = 16
 MAX_SECRET_SLOT_NAME = 64
+SECRET_SLOT_NAME_PATTERN = r"^[a-z][a-z0-9_]{0,63}$"
 
 ProcedureBindings: TypeAlias = Annotated[
     dict[
@@ -33,7 +34,14 @@ ProcedureSecretBindings: TypeAlias = Annotated[
         Annotated[str, Field(min_length=1, max_length=MAX_PROCEDURE_SLOT_NAME)],
         Annotated[
             dict[
-                Annotated[str, Field(min_length=1, max_length=MAX_SECRET_SLOT_NAME)],
+                Annotated[
+                    str,
+                    Field(
+                        min_length=1,
+                        max_length=MAX_SECRET_SLOT_NAME,
+                        pattern=SECRET_SLOT_NAME_PATTERN,
+                    ),
+                ],
                 LineSecretRef,
             ],
             Field(max_length=MAX_SECRET_SLOTS_PER_BINDING),

@@ -129,7 +129,7 @@ def build_move_refusal(
 ) -> SettleDemotion | None:
     """Criteria 1 and 2: the Line successor is a pure, non-widening build move."""
 
-    unchanged = {"bindings", "lifecycle"}
+    unchanged = {"artifact_format", "bindings", "lifecycle"}
     if (
         old.model_dump(mode="json", exclude=unchanged)
         != new.model_dump(mode="json", exclude=unchanged)
@@ -162,7 +162,10 @@ def build_move_refusal(
             return "may_truncate_widened"
         old_secret_names = {item.name for item in old_op.secrets}
         new_secret_names = {item.name for item in new_op.secrets}
-        if not new_secret_names <= old_secret_names or binding.secrets != previous.secrets:
+        if not new_secret_names <= old_secret_names or any(
+            previous.secrets.get(secret_slot) != secret_ref
+            for secret_slot, secret_ref in binding.secrets.items()
+        ):
             return "secrets_widened"
     return None
 
