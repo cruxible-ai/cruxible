@@ -176,19 +176,27 @@ async def _call_via_protocol(
     tool_name: str,
     arguments: dict[str, Any],
 ) -> tuple[str, dict[str, Any]]:
+    import jsonschema
+
     async with create_connected_server_and_client_session(server._mcp_server) as session:
         await session.initialize()
+        tools = await session.list_tools()
+        tool_schema = next(t.outputSchema for t in tools.tools if t.name == tool_name)
+        assert tool_schema is not None
         result = await session.call_tool(tool_name, arguments)
         assert not result.isError, result
         assert len(result.content) == 1
         text = result.content[0].text  # type: ignore[union-attr]
         assert isinstance(result.structuredContent, dict)
+        jsonschema.validate(result.structuredContent, tool_schema)
         return text, result.structuredContent
 
 
 def test_empty_cruxible_next_fits_under_1kb_and_omits_healthy_status(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from cruxible_client.contracts.primitives import compact_json
+
     empty_result = contracts.NextResult(
         coordinate=_COORD,
         evaluation_time="2026-10-01T00:00:00Z",
@@ -211,21 +219,24 @@ def test_empty_cruxible_next_fits_under_1kb_and_omits_healthy_status(
 
     text, structured = _run(_call_via_protocol(server, "cruxible_next", {"instance_id": "inst_1"}))
     raw_bytes = len(text.encode("utf-8"))
+    struct_bytes = len(compact_json(structured).encode("utf-8"))
     pretty_bytes = len(json.dumps(empty_result.model_dump(mode="json"), indent=2).encode("utf-8"))
 
     assert raw_bytes <= 1_024, f"empty cruxible_next text was {raw_bytes} bytes (budget 1024)"
+    assert struct_bytes <= 1_024, (
+        f"empty cruxible_next structuredContent was {struct_bytes} bytes (budget 1024)"
+    )
+    assert text == compact_json(structured)
     assert raw_bytes < pretty_bytes // 5
     parsed = json.loads(text)
     assert parsed["coordinate"] == {"git_oid": _COORD.git_oid[:12]}
     assert parsed["total_items"] == 0
-    assert parsed["next_cursor"] is None
+    assert "next_cursor" not in parsed
     assert parsed["result_digest"] == _RESULT_DIGEST
     assert parsed["items"] == []
     assert "status" not in parsed
     assert "unobserved_domains" not in parsed
-    # structuredContent stays complete and valid against outputSchema.
-    assert structured["tag"] == "playbill-next-result-v2"
-    assert structured["status"]["instance"]["state"] == "active"
+    assert "status" not in structured
 
 
 def test_cruxible_next_keeps_status_only_for_degraded_or_unobserved_facets(
@@ -295,13 +306,20 @@ def test_28_citation_drifted_cruxible_next_fits_under_12kb(
     monkeypatch.setattr(handlers, "handle_playbill_next", lambda *_a, **_k: drifted_result)
     server = create_server()
 
+    from cruxible_client.contracts.primitives import compact_json
+
     text, structured = _run(_call_via_protocol(server, "cruxible_next", {"instance_id": "inst_1"}))
     raw_bytes = len(text.encode("utf-8"))
+    struct_bytes = len(compact_json(structured).encode("utf-8"))
     pretty_bytes = len(json.dumps(drifted_result.model_dump(mode="json"), indent=2).encode("utf-8"))
 
     assert raw_bytes <= 12_288, (
         f"28 citation_drifted cruxible_next text was {raw_bytes} bytes (budget 12288)"
     )
+    assert struct_bytes <= 12_288, (
+        f"28 citation_drifted cruxible_next structured was {struct_bytes} bytes (budget 12288)"
+    )
+    assert text == compact_json(structured)
     assert pretty_bytes > 100_000
     assert "accepted_coordinate" not in text
     assert "expected_coordinate" not in text
@@ -314,23 +332,27 @@ def test_28_citation_drifted_cruxible_next_fits_under_12kb(
     assert first["severity"] == "repair"
     assert first["reason"] == "citation_drifted"
     assert first["subject_identity"] == f"Claim:CLM-{0:032x}"
-    assert first["related_identities"] == ["subjects/arch.decision/dec-00-storage-engine.json"]
+    assert "related_identities" not in first
     assert first["detail"] == {
         "drift_state": "changed",
         "logical_source": "external:doc-docs-architecture.md",
-        "predicate": "arch.decision.rationale",
+        "field_ref": "arch.decision/dec-00-storage-engine#rationale",
     }
     assert first["repair"]["operation"] == "cruxible.rebind"
+    assert first["repair"]["arguments"] == {"citation": f"{1:012x}"}
     assert "cruxible_write" in first["repair"]["command"]
     assert first["repair"]["operands_to_add"] == ["file", "because"]
-    assert first["repair"]["alternatives"] == ["cruxible.set", "cruxible.claim.retire"]
+    assert first["repair"]["alternatives"] == [
+        {"operation": "cruxible.set"},
+        {"operation": "cruxible.claim.retire"},
+    ]
     second = parsed["items"][1]
     assert second["repair"]["operation"] == "cruxible.rebind"
-    assert second["repair"]["citation"] == f"{2:012x}"
+    assert second["repair"]["arguments"] == {"citation": f"{2:012x}"}
     assert "command" not in second["repair"]
-    # structuredContent still validates and carries full items.
+    assert "alternatives" not in second["repair"]
     assert len(structured["items"]) == 28
-    assert structured["items"][0]["detail"]["accepted_coordinate"]["git_oid"] == _COORD.git_oid
+    assert "accepted_coordinate" not in structured["items"][0]["detail"]
 
 
 def test_cruxible_next_retains_stale_inputs_concisely(
@@ -439,6 +461,8 @@ def test_85_change_accepted_cruxible_write_fits_under_10kb(
     monkeypatch.setattr(handlers, "handle_playbill_write", lambda *_a, **_k: outcome)
     server = create_server()
 
+    from cruxible_client.contracts.primitives import compact_json
+
     text, structured = _run(
         _call_via_protocol(
             server,
@@ -447,11 +471,16 @@ def test_85_change_accepted_cruxible_write_fits_under_10kb(
         )
     )
     raw_bytes = len(text.encode("utf-8"))
+    struct_bytes = len(compact_json(structured).encode("utf-8"))
     pretty_bytes = len(json.dumps(outcome.model_dump(mode="json"), indent=2).encode("utf-8"))
 
     assert raw_bytes <= 10_240, (
         f"85-change cruxible_write text was {raw_bytes} bytes (budget 10240)"
     )
+    assert struct_bytes <= 10_240, (
+        f"85-change cruxible_write structuredContent was {struct_bytes} bytes (budget 10240)"
+    )
+    assert text == compact_json(structured)
     assert pretty_bytes > 40_000
     assert long_before not in text
     assert long_after not in text
@@ -459,17 +488,58 @@ def test_85_change_accepted_cruxible_write_fits_under_10kb(
     assert parsed["status"] == "accepted"
     assert parsed["coordinate"] == {"git_oid": "a" * 12, "generation": 12}
     assert parsed["base"] == {"git_oid": "b" * 12, "generation": 11}
-    assert parsed["verdict"] == "supported"
     assert len(parsed["changes"]) == 85
     first_set = parsed["changes"][15]
     assert first_set["op"] == "set"
     assert first_set["subject"] == "arch.decision/dec-00"
     assert first_set["field"] == "f0"
     assert first_set["claim"] == f"CLM-{0:032x}"
-    assert first_set["revises"] is True
+    assert "revises" not in first_set
+    assert "verdict" not in first_set
     assert "before" not in first_set and "after" not in first_set
-    # structuredContent stays complete against outputSchema.
-    assert structured["changes"][15]["after"] == long_after
+    assert "after" not in structured["changes"][15]
+
+
+def test_85_change_dry_run_cruxible_write_fits_under_10kb(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cruxible_client.contracts.primitives import compact_json
+
+    long_before = "Previous architectural rationale describing legacy pooling limits. " * 6
+    long_after = "Updated architectural rationale describing PgBouncer transaction pooling. " * 6
+    changes = tuple(
+        ChangeOutcome(
+            op="set",
+            subject=f"arch.item/i-{i:02d}",
+            field="summary",
+            predicate="arch.item.summary",
+            before=long_before,
+            after=long_after,
+            claim=f"CLM-{i:032x}",
+            revises=f"CLM-{i:032x}",
+            verdict="supported",
+        )
+        for i in range(85)
+    )
+    outcome = WriteOutcome(
+        status="would_accept",
+        changes=changes,
+        coordinate=GetCoordinate(git_oid="a" * 12, generation=12),
+    )
+    monkeypatch.setattr(handlers, "handle_playbill_write", lambda *_a, **_k: outcome)
+    server = create_server()
+
+    text, structured = _run(
+        _call_via_protocol(
+            server,
+            "cruxible_write",
+            {"instance_id": "inst_1", "because": "Bulk dry run", "changes": [], "dry_run": True},
+        )
+    )
+    assert len(text.encode("utf-8")) <= 10_240
+    assert len(compact_json(structured).encode("utf-8")) <= 10_240
+    assert long_before not in text
+    assert long_after not in text
 
 
 def test_85_all_set_accepted_cruxible_write_fits_under_10kb(
@@ -544,7 +614,7 @@ def test_non_accepted_write_retains_before_after_and_non_supported_verdict(
     parsed = json.loads(text)
     change = parsed["changes"][0]
     assert change["before"] == "draft"
-    assert change["after"] == "active"
+    assert "after" not in change
     assert change["verdict"] == "uncovered"
     assert change["revises"] == "CLM-" + "1" * 32
 
@@ -662,8 +732,11 @@ def test_cruxible_query_claims_true_does_not_duplicate_long_row_strings(
         "role": "observation",
     }
     assert "value" not in rationale_claim
-    # structuredContent still conforms to QueryResultRecord outputSchema with full values.
-    assert structured["rows"][0]["claims"]["summary"][0]["value"] == long_short
+    from cruxible_client.contracts.primitives import compact_json
+
+    assert text == compact_json(structured)
+    assert "value" not in structured["rows"][0]["claims"]["summary"][0]
+    assert structured["rows"][0]["claims"]["summary"][1]["value"] == overturned_val
 
 
 def test_default_profile_tools_emit_compact_single_line_json(

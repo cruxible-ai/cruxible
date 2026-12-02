@@ -1,15 +1,19 @@
-"""Compact ``content[0].text`` rendering for MCP tool results.
+"""Compact ``content[0].text`` and ``structuredContent`` rendering for MCP tool results.
 
 Every Cruxible MCP tool publishes a typed Pydantic ``outputSchema`` and returns
-valid ``structuredContent`` conforming to it. FastMCP's default unstructured
-fallback pretty-prints the full model with 2-space indentation, which repeats
-coordinates, format tags, prose echoes, and healthy status telemetry on every
-call. This module compacts ``content[0].text`` as single-line JSON
-(``separators=(",", ":")``) while leaving ``structuredContent`` untouched.
+valid ``structuredContent`` conforming to it. FastMCP's default serialization
+repeats coordinates, format tags, prose echoes, and healthy status telemetry on
+every call across both ``content[0].text`` (read by unstructured clients) and
+``structuredContent`` (read directly by MCP 2025-06-18 structured clients such
+as Codex). This module compacts both surfaces together for ``cruxible_next``,
+``cruxible_write``/``set``/``retire``, and ``cruxible_query``/``query_spec``
+while keeping ``structuredContent`` strictly valid against each tool's
+advertised ``outputSchema`` and leaving HTTP/SDK wire contracts untouched.
 """
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -158,10 +162,25 @@ def _compact_next_detail(
     return out
 
 
+def _strip_nulls_and_tags(value: Any) -> Any:
+    """Drop format ``tag`` and ``None`` keys while preserving required empty containers."""
+
+    if isinstance(value, Mapping):
+        cleaned: dict[str, Any] = {}
+        for key, item in value.items():
+            if key == "tag" or item is None:
+                continue
+            cleaned[key] = _strip_nulls_and_tags(item)
+        return cleaned
+    if isinstance(value, list):
+        return [_strip_nulls_and_tags(item) for item in value]
+    return value
+
+
 def _compact_next_repair_requirement(req: Any) -> dict[str, Any] | None:
     if not isinstance(req, Mapping):
         return None
-    cleaned = _strip_noise(req)
+    cleaned = _strip_nulls_and_tags(req)
     return cleaned if isinstance(cleaned, dict) and cleaned else None
 
 
@@ -198,12 +217,15 @@ def _compact_single_repair(
     if dedup_hit:
         # Preserve only the per-item varying operands (citation/section) that
         # distinguish this row from the first row's runnable command template.
+        compact_args: dict[str, Any] = {}
         citation = args_map.get("citation")
         if isinstance(citation, str) and citation:
-            out["citation"] = citation
+            compact_args["citation"] = citation
         section = args_map.get("section")
         if isinstance(section, list) and section:
-            out["section"] = section
+            compact_args["section"] = section
+        if compact_args:
+            out["arguments"] = compact_args
         return out
 
     if not is_alternative and seen_templates is not None and isinstance(command, str):
@@ -216,7 +238,7 @@ def _compact_single_repair(
     if operation == "cruxible.rebind":
         citation = args_map.get("citation")
         if isinstance(citation, str) and citation:
-            out["citation"] = citation
+            out["arguments"] = {"citation": citation}
 
     if isinstance(command, str) and command:
         out["command"] = command
@@ -238,7 +260,7 @@ def _compact_single_repair(
                 # Every drifted row offers the same set/retire fallback operations;
                 # name the operations once without duplicating 1.6 KB of boilerplate.
                 ops = [
-                    str(alt["operation"])
+                    {"operation": str(alt["operation"])}
                     for alt in alternatives
                     if isinstance(alt, Mapping) and isinstance(alt.get("operation"), str)
                 ]
@@ -259,6 +281,35 @@ def _compact_single_repair(
                 if compact_alts:
                     out["alternatives"] = compact_alts
     return out
+
+
+def _extract_subject_field_from_repair(repair: Any) -> tuple[str | None, str | None]:
+    """Pull ``(subject, field)`` from repair alternatives when present on claim rows."""
+
+    if not isinstance(repair, Mapping):
+        return None, None
+    candidates: list[Mapping[str, Any]] = [repair]
+    alternatives = repair.get("alternatives")
+    if isinstance(alternatives, list):
+        candidates.extend(alt for alt in alternatives if isinstance(alt, Mapping))
+    for candidate in candidates:
+        args = candidate.get("arguments")
+        if not isinstance(args, Mapping):
+            continue
+        subj = args.get("subject")
+        fld = args.get("field")
+        if isinstance(subj, str) and subj and isinstance(fld, str) and fld:
+            return subj, fld
+    return None, None
+
+
+def _format_subject_field_ref(subject: str, field: str) -> str:
+    """Format ``kind/id`` + predicate/field as compact ``kind/id#leaf``."""
+
+    kind = subject.split("/", 1)[0] if "/" in subject else ""
+    prefix = f"{kind}." if kind else ""
+    leaf = field[len(prefix) :] if prefix and field.startswith(prefix) else field
+    return f"{subject}#{leaf}"
 
 
 def _compact_next_item(
@@ -282,10 +333,18 @@ def _compact_next_item(
 
     detail = item.get("detail")
     citation_id = detail.get("citation_id") if isinstance(detail, Mapping) else None
+    repair = item.get("repair")
+    subj: str | None = None
+    fld: str | None = None
+    if reason == "citation_drifted":
+        subj, fld = _extract_subject_field_from_repair(repair)
+
     related = item.get("related_identities")
     if isinstance(related, list) and related:
         # For citation rows, the 71-char citation digest is redundant with the
-        # 12-hex citation handle in repair; keep Subject and other identities.
+        # 12-hex citation handle in repair, and subjects/<subj>.json is
+        # redundant with detail.field_ref.
+        subject_path = f"subjects/{subj}.json" if subj is not None else None
         filtered = [
             ident
             for ident in related
@@ -294,6 +353,7 @@ def _compact_next_item(
                 and citation_id is not None
                 and ident == citation_id
             )
+            and not (subject_path is not None and ident == subject_path)
         ]
         if filtered:
             out["related_identities"] = filtered
@@ -303,10 +363,13 @@ def _compact_next_item(
         reason=reason if isinstance(reason, str) else None,
         subject_identity=subject_identity if isinstance(subject_identity, str) else None,
     )
+    if subj is not None and fld is not None:
+        compact_detail["field_ref"] = _format_subject_field_ref(subj, fld)
+        if compact_detail.get("predicate") == fld:
+            compact_detail.pop("predicate", None)
     if compact_detail:
         out["detail"] = compact_detail
 
-    repair = item.get("repair")
     if isinstance(repair, Mapping):
         compact_repair = _compact_single_repair(
             repair,
@@ -389,7 +452,7 @@ def _compact_next_status(status: Any) -> dict[str, Any] | None:
         out["held"] = held
     prior = status.get("prior_refusal_coverage")
     if prior is not None:
-        cleaned_prior = _strip_noise(prior)
+        cleaned_prior = _strip_nulls_and_tags(prior)
         if cleaned_prior:
             out["prior_refusal_coverage"] = cleaned_prior
     for facet in _NEXT_HEALTH_FACETS:
@@ -404,9 +467,11 @@ def _compact_next_result(payload: Mapping[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {
         "coordinate": _compact_coordinate(payload.get("coordinate")),
         "total_items": payload.get("total_items", 0),
-        "next_cursor": payload.get("next_cursor"),
-        "result_digest": payload.get("result_digest"),
     }
+    if payload.get("next_cursor") is not None:
+        out["next_cursor"] = payload["next_cursor"]
+    if payload.get("result_digest") is not None:
+        out["result_digest"] = payload["result_digest"]
     if is_delta:
         out["delta_since"] = payload["delta_since"]
         removed = payload.get("removed_item_ids")
@@ -432,36 +497,48 @@ def _compact_write_change(
     change: Mapping[str, Any],
     *,
     accepted: bool,
-    hoist_supported_verdict: bool,
-    collapse_self_revises: bool,
+    preview: bool,
+    omit_supported_verdict: bool,
+    omit_self_revises: bool,
+    large_batch: bool,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {}
     op = change.get("op")
     if isinstance(op, str):
         out["op"] = op
-    for key in ("subject", "resolved", "field"):
-        val = change.get(key)
-        if val is not None:
-            out[key] = val
-    if not accepted:
-        if "field" not in out and change.get("predicate") is not None:
-            out["predicate"] = change["predicate"]
+    subject = change.get("subject")
+    if subject is not None:
+        out["subject"] = subject
+    resolved = change.get("resolved")
+    if resolved is not None and resolved != subject:
+        out["resolved"] = resolved
+    field = change.get("field")
+    if field is not None:
+        out["field"] = field
+    if "field" not in out and change.get("predicate") is not None:
+        out["predicate"] = change["predicate"]
+
+    if not accepted and not preview:
         if change.get("before") is not None:
             out["before"] = change["before"]
         if change.get("after") is not None:
             out["after"] = change["after"]
-    elif "field" not in out and change.get("predicate") is not None:
-        out["predicate"] = change["predicate"]
+    elif preview and not large_batch:
+        # On small dry-run previews, show prior value only when it changed;
+        # ``after`` is omitted because the caller just sent it.
+        before = change.get("before")
+        if before is not None and before != change.get("after"):
+            out["before"] = before
 
     claim = change.get("claim")
     if isinstance(claim, str):
         out["claim"] = claim
     verdict = change.get("verdict")
-    if isinstance(verdict, str) and not (hoist_supported_verdict and verdict == "supported"):
+    if isinstance(verdict, str) and not (omit_supported_verdict and verdict == "supported"):
         out["verdict"] = verdict
     revises = change.get("revises")
-    if isinstance(revises, str):
-        out["revises"] = True if (collapse_self_revises and revises == claim) else revises
+    if isinstance(revises, str) and not (omit_self_revises and revises == claim):
+        out["revises"] = revises
 
     for key in (
         "retired",
@@ -471,14 +548,18 @@ def _compact_write_change(
         "file",
         "section",
         "about",
-        "based_on",
     ):
         val = change.get(key)
         if val is None or val == [] or val is False:
             continue
         out[key] = val
 
-    if not accepted:
+    if not large_batch:
+        based_on = change.get("based_on")
+        if based_on is not None and based_on != []:
+            out["based_on"] = based_on
+
+    if not accepted and not preview:
         for key in ("capture", "role"):
             val = change.get(key)
             if val is not None:
@@ -489,15 +570,14 @@ def _compact_write_change(
 def _compact_write_outcome(payload: Mapping[str, Any]) -> dict[str, Any]:
     status = payload.get("status")
     accepted = status == "accepted"
+    preview = status in {"would_accept", "would_propose"}
     raw_changes = payload.get("changes")
     changes_list = (
         [ch for ch in raw_changes if isinstance(ch, Mapping)]
         if isinstance(raw_changes, list)
         else []
     )
-    large_batch = accepted and len(changes_list) > _LARGE_WRITE_CHANGE_THRESHOLD
-    verdicts = [ch["verdict"] for ch in changes_list if isinstance(ch.get("verdict"), str)]
-    hoist_supported = large_batch and bool(verdicts) and all(v == "supported" for v in verdicts)
+    large_batch = (accepted or preview) and len(changes_list) > _LARGE_WRITE_CHANGE_THRESHOLD
 
     out: dict[str, Any] = {}
     if status is not None:
@@ -506,8 +586,6 @@ def _compact_write_outcome(payload: Mapping[str, Any]) -> dict[str, Any]:
         out["coordinate"] = payload["coordinate"]
     if payload.get("base") is not None:
         out["base"] = payload["base"]
-    if hoist_supported:
-        out["verdict"] = "supported"
     for key in (
         "proposal",
         "approval",
@@ -524,7 +602,7 @@ def _compact_write_outcome(payload: Mapping[str, Any]) -> dict[str, Any]:
         val = payload.get(key)
         if val is None or val == [] or val == {}:
             continue
-        cleaned = _strip_noise(val)
+        cleaned = _strip_nulls_and_tags(val)
         if cleaned is not None and cleaned != [] and cleaned != {}:
             out[key] = cleaned
     if changes_list:
@@ -532,8 +610,10 @@ def _compact_write_outcome(payload: Mapping[str, Any]) -> dict[str, Any]:
             _compact_write_change(
                 ch,
                 accepted=accepted,
-                hoist_supported_verdict=hoist_supported,
-                collapse_self_revises=large_batch,
+                preview=preview,
+                omit_supported_verdict=large_batch,
+                omit_self_revises=large_batch,
+                large_batch=large_batch,
             )
             for ch in changes_list
         ]
@@ -653,7 +733,7 @@ def _compact_query_receipt(receipt: Any) -> dict[str, Any] | None:
     if receipt.get("mode") is not None:
         out["mode"] = receipt["mode"]
     if receipt.get("replay") is not None:
-        out["coordinate"] = _strip_noise(receipt.get("coordinate"))
+        out["coordinate"] = _strip_nulls_and_tags(receipt.get("coordinate"))
         out["spec_digest"] = receipt.get("spec_digest")
         out["evaluation_time"] = receipt.get("evaluation_time")
         out["replay"] = receipt["replay"]
@@ -669,9 +749,7 @@ def _compact_query_result(payload: Mapping[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     if payload.get("kind") is not None:
         out["kind"] = payload["kind"]
-    columns = _compact_query_columns(payload.get("columns"))
-    if columns:
-        out["columns"] = columns
+    out["columns"] = _compact_query_columns(payload.get("columns"))
     raw_rows = payload.get("rows")
     out["rows"] = [
         _compact_query_row(row)
@@ -695,17 +773,69 @@ def _compact_query_result(payload: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
-def render_compact_mcp_text(tool_name: str, payload: Any) -> str:
-    """Render one MCP tool payload as compact JSON for ``content[0].text``."""
+def compact_output_schema(
+    tool_name: str,
+    schema: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Relax only elided optional keys on advertised MCP output schemas.
+
+    Keeps every tool's ``outputSchema`` object-rooted and strongly typed while
+    allowing compacted ``structuredContent`` payloads to omit healthy status
+    telemetry, redundant coordinates, repeated repair templates, and
+    row-duplicated ``QueryClaim.value`` echoes.
+    """
+
+    if schema is None:
+        return None
+    if tool_name == "cruxible_next":
+        updated = copy.deepcopy(schema)
+        updated["required"] = ["coordinate", "items", "total_items"]
+        defs = updated.get("$defs")
+        if isinstance(defs, dict):
+            if "AcceptedCoordinate" in defs:
+                defs["AcceptedCoordinate"]["required"] = ["git_oid"]
+            if "NextStatus" in defs:
+                defs["NextStatus"]["required"] = []
+            if "NextItem" in defs:
+                defs["NextItem"]["required"] = ["severity", "reason", "subject_identity"]
+            if "NextFinding" in defs:
+                defs["NextFinding"]["required"] = ["severity", "reason", "subject_identity"]
+            if "NextRepair" in defs:
+                defs["NextRepair"]["required"] = ["operation"]
+        return updated
+    if tool_name in _QUERY_RESULT_TOOLS:
+        updated = copy.deepcopy(schema)
+        defs = updated.get("$defs")
+        if isinstance(defs, dict):
+            if "QueryClaim" in defs and isinstance(defs["QueryClaim"].get("required"), list):
+                defs["QueryClaim"]["required"] = [
+                    key for key in defs["QueryClaim"]["required"] if key != "value"
+                ]
+            if "QueryReceipt" in defs:
+                defs["QueryReceipt"]["required"] = ["mode", "coordinate", "evaluation_time"]
+            if "AcceptedCoordinate" in defs:
+                defs["AcceptedCoordinate"]["required"] = ["git_oid"]
+        return updated
+    return schema
+
+
+def compact_mcp_payload(tool_name: str, payload: Any) -> Any:
+    """Return the compact structured payload for MCP wire responses."""
 
     if isinstance(payload, Mapping):
         if tool_name == "cruxible_next":
-            return _compact_json(_compact_next_result(payload))
+            return _compact_next_result(payload)
         if tool_name in _WRITE_OUTCOME_TOOLS:
-            return _compact_json(_compact_write_outcome(payload))
+            return _compact_write_outcome(payload)
         if tool_name in _QUERY_RESULT_TOOLS:
-            return _compact_json(_compact_query_result(payload))
-    return _compact_json(payload)
+            return _compact_query_result(payload)
+    return payload
+
+
+def render_compact_mcp_text(tool_name: str, payload: Any) -> str:
+    """Render one MCP tool payload as compact JSON for ``content[0].text``."""
+
+    return _compact_json(compact_mcp_payload(tool_name, payload))
 
 
 def compact_tool_result(
@@ -714,10 +844,14 @@ def compact_tool_result(
     *,
     wrap_output: bool = False,
 ) -> Any:
-    """Replace FastMCP's pretty-printed ``TextContent`` with compact JSON.
+    """Compact MCP tool ``TextContent`` and ``structuredContent`` together.
 
-    Leaves ``structuredContent`` unmodified so ``outputSchema`` validation and
-    structured MCP clients see the exact Pydantic model dump.
+    For ``cruxible_next``, ``cruxible_write``/``set``/``retire``, and
+    ``cruxible_query``/``query_spec``, both ``content[0].text`` and
+    ``structuredContent`` carry the same schema-valid compact payload so both
+    unstructured MCP hosts and MCP 2025-06-18 structured clients (such as
+    Codex) receive the full reduction. Other tools compact ``content[0].text``
+    to single-line JSON while preserving ``structuredContent``.
     """
 
     if not (isinstance(result, tuple) and len(result) == 2):
@@ -730,8 +864,21 @@ def compact_tool_result(
     ):
         return result
     payload = structured["result"] if wrap_output and "result" in structured else structured
-    rendered = render_compact_mcp_text(tool_name, payload)
+    compacted = compact_mcp_payload(tool_name, payload)
+    rendered = _compact_json(compacted)
+    if (
+        tool_name == "cruxible_next"
+        or tool_name in _WRITE_OUTCOME_TOOLS
+        or tool_name in _QUERY_RESULT_TOOLS
+    ):
+        out_structured: Any = {"result": compacted} if wrap_output else compacted
+        return ([mcp_types.TextContent(type="text", text=rendered)], out_structured)
     return ([mcp_types.TextContent(type="text", text=rendered)], structured)
 
 
-__all__ = ["compact_tool_result", "render_compact_mcp_text"]
+__all__ = [
+    "compact_mcp_payload",
+    "compact_output_schema",
+    "compact_tool_result",
+    "render_compact_mcp_text",
+]

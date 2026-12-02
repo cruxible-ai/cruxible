@@ -25,7 +25,7 @@ from cruxible_client.contracts.repairs import RepairOperation
 from cruxible_client.contracts.validation_messages import validation_summary
 from cruxible_core import __version__
 from cruxible_core.errors import ConfigError
-from cruxible_core.mcp.compact_text import compact_tool_result
+from cruxible_core.mcp.compact_text import compact_output_schema, compact_tool_result
 from cruxible_core.mcp.curation import (
     ToolCuration,
     advertised_tool_names,
@@ -168,7 +168,7 @@ def _install_tool_curation(
                 if tool.name == "cruxible_proposal_review"
                 else hide_wire_tags(tool.parameters)
             ),
-            outputSchema=tool.output_schema,
+            outputSchema=compact_output_schema(tool.name, tool.output_schema),
             annotations=tool.annotations,
             icons=tool.icons,
             _meta=tool.meta,
