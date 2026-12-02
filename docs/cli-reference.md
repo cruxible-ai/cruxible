@@ -4639,7 +4639,7 @@ top-level headings; an uncatalogued file `cruxible.doc.file_not_catalogued`.
 ## get
 
 ~~~text
-cruxible get REF [--detail summary|evidence|why|history|incoming|pairs|runs|backlinks|notes|proof|proof-full|body]
+cruxible get REF [--detail summary|evidence|why|history|incoming|dependents|pairs|runs|backlinks|notes|proof|proof-full|body]
   [--range START:END] [--output FILE] [--limit N] [--cursor C] [--field FIELD]
   [--at GIT_OID] [--evaluation-time TS] [--json]
 ~~~

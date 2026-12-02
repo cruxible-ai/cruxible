@@ -777,12 +777,16 @@ def service_review_summary(
         )
         blast_targets = metadata.pop("blast_radius_targets", None)
         if blast_targets is None:
-            blast_targets = _fallback_blast_radius_targets(
-                instance,
-                evidence.read_candidate(digest),
-                evaluation.evaluated_base_oid,
-                evaluation.evaluated_tree_oid,
-                admission.proposal_id,
+            blast_targets = (
+                _fallback_blast_radius_targets(
+                    instance,
+                    evidence.read_candidate(digest),
+                    evaluation.evaluated_base_oid,
+                    evaluation.evaluated_tree_oid,
+                    admission.proposal_id,
+                )
+                if hasattr(evidence, "read_candidate")
+                else ()
             )
         from cruxible_core.service.discovery.blast_radius import proposal_blast_radius
 

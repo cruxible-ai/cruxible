@@ -648,3 +648,82 @@ def test_write_dry_run_contend_retire_accept_and_live_proposal_review_blast_radi
     assert accepted.blast_radius is not None
     assert [d.claim for d in accepted.blast_radius.dependents] == [claim_b, claim_c, claim_d]
     assert accepted.blast_radius.dependents[0].already_stale is False
+
+
+def test_c14_withheld_summary_keeps_structural_blast_radius_without_leaking_values(
+    tmp_path,  # type: ignore[no-untyped-def]
+) -> None:
+    """BlastRadius carries only accepted head structural metadata, never proposed values."""
+
+    from cruxible_client.contracts import BodyRestricted
+    from cruxible_client.contracts.proposal_summary import ProposalReviewSummary
+    from cruxible_client.contracts.write import WriteRequest
+    from cruxible_core.service.authoring.write_verbs import service_playbill_write
+    from cruxible_core.service.proposals.summary import service_review_summary
+    from cruxible_core.storage.cas import BodyAccessContext
+    from tests.core_support._write_support import KIND, caller, seed_write_surface
+
+    instance, _owner = seed_write_surface(tmp_path)
+    secret_value = "done"
+
+    seed = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Establish A <- B for withholding check.",
+                "changes": [
+                    {"op": "create", "label": "a", "subject_kind": KIND, "key": "c14-a"},
+                    {"op": "set", "subject": {"created": "a"}, "field": "status", "value": "ready"},
+                    {"op": "create", "label": "b", "subject_kind": KIND, "key": "c14-b"},
+                    {
+                        "op": "set",
+                        "subject": {"created": "b"},
+                        "field": "status",
+                        "value": "ready",
+                        "based_on": ["a#status"],
+                    },
+                ],
+            }
+        ),
+        caller=caller(),
+    )
+    assert seed.status == "accepted"
+    claim_b = next(c.claim for c in seed.changes if c.subject == f"{KIND}/c14-b" and c.claim)
+    assert claim_b is not None
+
+    staged = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Sensitive revision of c14-a.",
+                "accept": "never",
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": f"{KIND}/c14-a",
+                        "field": "status",
+                        "value": secret_value,
+                    }
+                ],
+            }
+        ),
+        caller=caller(),
+    )
+    assert staged.proposal is not None
+    summary = service_review_summary(
+        instance,
+        proposal_id=staged.proposal.proposal_id,
+        access=BodyAccessContext(principal_id="unprivileged", can_read_body=False),
+    )
+    assert isinstance(summary, ProposalReviewSummary)
+    assert summary.blast_radius is not None
+    dumped = summary.blast_radius.model_dump_json()
+    assert claim_b in dumped
+    assert secret_value not in dumped
+    assert "Sensitive revision" not in dumped
+    # Explicitly verify model schema allows withheld + blast_radius together.
+    withheld_copy = summary.model_copy(
+        update={"withheld": BodyRestricted(capture_digests=("sha256:" + "0" * 64,))}
+    )
+    assert withheld_copy.blast_radius is not None
+    assert withheld_copy.blast_radius.dependents[0].claim == claim_b

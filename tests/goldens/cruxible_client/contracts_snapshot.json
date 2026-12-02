@@ -48,6 +48,20 @@
         "claim-type-succession"
       ]
     },
+    "BlastRadiusEdgeKind": {
+      "values": [
+        "based_on",
+        "backing_input"
+      ]
+    },
+    "BlastRadiusTrigger": {
+      "values": [
+        "revised",
+        "retired",
+        "contended",
+        "inspected"
+      ]
+    },
     "ClaimTypeLintCode": {
       "values": [
         "cruxible.claim_type.evidence_policy_admits_no_accepted_contract",
@@ -1150,6 +1164,240 @@
             "title": "ArtifactPin",
             "type": "object"
           },
+          "BlastRadius": {
+            "additionalProperties": false,
+            "description": "Bounded transitive downstream impact of changing or inspecting one or more premise Claims.",
+            "properties": {
+              "affected_subject_count": {
+                "default": 0,
+                "minimum": 0,
+                "title": "Affected Subject Count",
+                "type": "integer"
+              },
+              "affected_subjects": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Affected Subjects",
+                "type": "array"
+              },
+              "dependents": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/BlastRadiusDependent"
+                },
+                "title": "Dependents",
+                "type": "array"
+              },
+              "direct_count": {
+                "default": 0,
+                "minimum": 0,
+                "title": "Direct Count",
+                "type": "integer"
+              },
+              "max_depth_reached": {
+                "default": 0,
+                "minimum": 0,
+                "title": "Max Depth Reached",
+                "type": "integer"
+              },
+              "roots": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/BlastRadiusRoot"
+                },
+                "title": "Roots",
+                "type": "array"
+              },
+              "transitive_count": {
+                "default": 0,
+                "minimum": 0,
+                "title": "Transitive Count",
+                "type": "integer"
+              },
+              "truncated": {
+                "default": false,
+                "title": "Truncated",
+                "type": "boolean"
+              },
+              "truncated_reason": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "node_limit",
+                      "depth_limit"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Truncated Reason"
+              }
+            },
+            "title": "BlastRadius",
+            "type": "object"
+          },
+          "BlastRadiusDependent": {
+            "additionalProperties": false,
+            "description": "One live downstream Claim pinned directly or transitively to a premise Claim.",
+            "properties": {
+              "already_stale": {
+                "default": false,
+                "description": "True when this dependent's pinned digest already lags its upstream Claim's accepted digest.",
+                "title": "Already Stale",
+                "type": "boolean"
+              },
+              "claim": {
+                "title": "Claim",
+                "type": "string"
+              },
+              "depth": {
+                "minimum": 1,
+                "title": "Depth",
+                "type": "integer"
+              },
+              "edge_kind": {
+                "enum": [
+                  "based_on",
+                  "backing_input"
+                ],
+                "title": "Edge Kind",
+                "type": "string"
+              },
+              "field": {
+                "title": "Field",
+                "type": "string"
+              },
+              "pinned_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Pinned Digest"
+              },
+              "predicate": {
+                "title": "Predicate",
+                "type": "string"
+              },
+              "qualifier": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Qualifier"
+              },
+              "role": {
+                "title": "Role",
+                "type": "string"
+              },
+              "root": {
+                "description": "Root premise Claim ID that reaches this dependent.",
+                "title": "Root",
+                "type": "string"
+              },
+              "subject": {
+                "title": "Subject",
+                "type": "string"
+              },
+              "via": {
+                "description": "Immediate upstream Claim ID in the BFS dependency path.",
+                "title": "Via",
+                "type": "string"
+              }
+            },
+            "required": [
+              "claim",
+              "subject",
+              "field",
+              "predicate",
+              "role",
+              "depth",
+              "via",
+              "root",
+              "edge_kind"
+            ],
+            "title": "BlastRadiusDependent",
+            "type": "object"
+          },
+          "BlastRadiusRoot": {
+            "additionalProperties": false,
+            "description": "One premise Claim whose revision, retirement, contention, or inspection starts the walk.",
+            "properties": {
+              "claim": {
+                "title": "Claim",
+                "type": "string"
+              },
+              "field": {
+                "title": "Field",
+                "type": "string"
+              },
+              "predicate": {
+                "title": "Predicate",
+                "type": "string"
+              },
+              "qualifier": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Qualifier"
+              },
+              "revision": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Revision"
+              },
+              "subject": {
+                "title": "Subject",
+                "type": "string"
+              },
+              "trigger": {
+                "enum": [
+                  "revised",
+                  "retired",
+                  "contended",
+                  "inspected"
+                ],
+                "title": "Trigger",
+                "type": "string"
+              }
+            },
+            "required": [
+              "claim",
+              "subject",
+              "field",
+              "predicate",
+              "trigger"
+            ],
+            "title": "BlastRadiusRoot",
+            "type": "object"
+          },
           "BodyRestricted": {
             "additionalProperties": false,
             "description": "Bytes of restricted CaptureKinds were withheld from this caller (C14).\n\nA restricted kind's bytes, its envelopes' source and selector metadata, the\nspans cited from them, and values extracted from them into run outputs and\ninbox items are read only with ``cruxible_body_read_restricted``. The\nwithheld Captures are named by digest, each with its kind; accepted Claim\nvalues are never withheld.",
@@ -1565,6 +1813,17 @@
               "base_oid": {
                 "title": "Base Oid",
                 "type": "string"
+              },
+              "blast_radius": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/BlastRadius"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
               },
               "candidate": {
                 "additionalProperties": true,
@@ -17788,6 +18047,818 @@
         "intent",
         "outcome",
         "status"
+      ]
+    },
+    "BlastRadius": {
+      "fields": {
+        "affected_subject_count": {
+          "default": 0,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "affected_subject_count",
+          "required": false,
+          "schema": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Affected Subject Count",
+            "type": "integer"
+          }
+        },
+        "affected_subjects": {
+          "default": [],
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "affected_subjects",
+          "required": false,
+          "schema": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Affected Subjects",
+            "type": "array"
+          }
+        },
+        "dependents": {
+          "default": [],
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "dependents",
+          "required": false,
+          "schema": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/BlastRadiusDependent"
+            },
+            "title": "Dependents",
+            "type": "array"
+          }
+        },
+        "direct_count": {
+          "default": 0,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "direct_count",
+          "required": false,
+          "schema": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Direct Count",
+            "type": "integer"
+          }
+        },
+        "max_depth_reached": {
+          "default": 0,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "max_depth_reached",
+          "required": false,
+          "schema": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Max Depth Reached",
+            "type": "integer"
+          }
+        },
+        "roots": {
+          "default": [],
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "roots",
+          "required": false,
+          "schema": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/BlastRadiusRoot"
+            },
+            "title": "Roots",
+            "type": "array"
+          }
+        },
+        "transitive_count": {
+          "default": 0,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "transitive_count",
+          "required": false,
+          "schema": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Transitive Count",
+            "type": "integer"
+          }
+        },
+        "truncated": {
+          "default": false,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "truncated",
+          "required": false,
+          "schema": {
+            "default": false,
+            "title": "Truncated",
+            "type": "boolean"
+          }
+        },
+        "truncated_reason": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "truncated_reason",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "enum": [
+                  "node_limit",
+                  "depth_limit"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Truncated Reason"
+          }
+        }
+      },
+      "json_schema": {
+        "$defs": {
+          "BlastRadiusDependent": {
+            "additionalProperties": false,
+            "description": "One live downstream Claim pinned directly or transitively to a premise Claim.",
+            "properties": {
+              "already_stale": {
+                "default": false,
+                "description": "True when this dependent's pinned digest already lags its upstream Claim's accepted digest.",
+                "title": "Already Stale",
+                "type": "boolean"
+              },
+              "claim": {
+                "title": "Claim",
+                "type": "string"
+              },
+              "depth": {
+                "minimum": 1,
+                "title": "Depth",
+                "type": "integer"
+              },
+              "edge_kind": {
+                "enum": [
+                  "based_on",
+                  "backing_input"
+                ],
+                "title": "Edge Kind",
+                "type": "string"
+              },
+              "field": {
+                "title": "Field",
+                "type": "string"
+              },
+              "pinned_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Pinned Digest"
+              },
+              "predicate": {
+                "title": "Predicate",
+                "type": "string"
+              },
+              "qualifier": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Qualifier"
+              },
+              "role": {
+                "title": "Role",
+                "type": "string"
+              },
+              "root": {
+                "description": "Root premise Claim ID that reaches this dependent.",
+                "title": "Root",
+                "type": "string"
+              },
+              "subject": {
+                "title": "Subject",
+                "type": "string"
+              },
+              "via": {
+                "description": "Immediate upstream Claim ID in the BFS dependency path.",
+                "title": "Via",
+                "type": "string"
+              }
+            },
+            "required": [
+              "claim",
+              "subject",
+              "field",
+              "predicate",
+              "role",
+              "depth",
+              "via",
+              "root",
+              "edge_kind"
+            ],
+            "title": "BlastRadiusDependent",
+            "type": "object"
+          },
+          "BlastRadiusRoot": {
+            "additionalProperties": false,
+            "description": "One premise Claim whose revision, retirement, contention, or inspection starts the walk.",
+            "properties": {
+              "claim": {
+                "title": "Claim",
+                "type": "string"
+              },
+              "field": {
+                "title": "Field",
+                "type": "string"
+              },
+              "predicate": {
+                "title": "Predicate",
+                "type": "string"
+              },
+              "qualifier": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Qualifier"
+              },
+              "revision": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Revision"
+              },
+              "subject": {
+                "title": "Subject",
+                "type": "string"
+              },
+              "trigger": {
+                "enum": [
+                  "revised",
+                  "retired",
+                  "contended",
+                  "inspected"
+                ],
+                "title": "Trigger",
+                "type": "string"
+              }
+            },
+            "required": [
+              "claim",
+              "subject",
+              "field",
+              "predicate",
+              "trigger"
+            ],
+            "title": "BlastRadiusRoot",
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "description": "Bounded transitive downstream impact of changing or inspecting one or more premise Claims.",
+        "properties": {
+          "affected_subject_count": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Affected Subject Count",
+            "type": "integer"
+          },
+          "affected_subjects": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Affected Subjects",
+            "type": "array"
+          },
+          "dependents": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/BlastRadiusDependent"
+            },
+            "title": "Dependents",
+            "type": "array"
+          },
+          "direct_count": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Direct Count",
+            "type": "integer"
+          },
+          "max_depth_reached": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Max Depth Reached",
+            "type": "integer"
+          },
+          "roots": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/BlastRadiusRoot"
+            },
+            "title": "Roots",
+            "type": "array"
+          },
+          "transitive_count": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Transitive Count",
+            "type": "integer"
+          },
+          "truncated": {
+            "default": false,
+            "title": "Truncated",
+            "type": "boolean"
+          },
+          "truncated_reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "node_limit",
+                  "depth_limit"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Truncated Reason"
+          }
+        },
+        "title": "BlastRadius",
+        "type": "object"
+      },
+      "required_fields": []
+    },
+    "BlastRadiusDependent": {
+      "fields": {
+        "already_stale": {
+          "default": false,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "already_stale",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "True when this dependent's pinned digest already lags its upstream Claim's accepted digest.",
+            "title": "Already Stale",
+            "type": "boolean"
+          }
+        },
+        "claim": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "claim",
+          "required": true,
+          "schema": {
+            "title": "Claim",
+            "type": "string"
+          }
+        },
+        "depth": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "depth",
+          "required": true,
+          "schema": {
+            "minimum": 1,
+            "title": "Depth",
+            "type": "integer"
+          }
+        },
+        "edge_kind": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "edge_kind",
+          "required": true,
+          "schema": {
+            "enum": [
+              "based_on",
+              "backing_input"
+            ],
+            "title": "Edge Kind",
+            "type": "string"
+          }
+        },
+        "field": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "field",
+          "required": true,
+          "schema": {
+            "title": "Field",
+            "type": "string"
+          }
+        },
+        "pinned_digest": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "pinned_digest",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Pinned Digest"
+          }
+        },
+        "predicate": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "predicate",
+          "required": true,
+          "schema": {
+            "title": "Predicate",
+            "type": "string"
+          }
+        },
+        "qualifier": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "qualifier",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Qualifier"
+          }
+        },
+        "role": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "role",
+          "required": true,
+          "schema": {
+            "title": "Role",
+            "type": "string"
+          }
+        },
+        "root": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "root",
+          "required": true,
+          "schema": {
+            "description": "Root premise Claim ID that reaches this dependent.",
+            "title": "Root",
+            "type": "string"
+          }
+        },
+        "subject": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "subject",
+          "required": true,
+          "schema": {
+            "title": "Subject",
+            "type": "string"
+          }
+        },
+        "via": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "via",
+          "required": true,
+          "schema": {
+            "description": "Immediate upstream Claim ID in the BFS dependency path.",
+            "title": "Via",
+            "type": "string"
+          }
+        }
+      },
+      "json_schema": {
+        "additionalProperties": false,
+        "description": "One live downstream Claim pinned directly or transitively to a premise Claim.",
+        "properties": {
+          "already_stale": {
+            "default": false,
+            "description": "True when this dependent's pinned digest already lags its upstream Claim's accepted digest.",
+            "title": "Already Stale",
+            "type": "boolean"
+          },
+          "claim": {
+            "title": "Claim",
+            "type": "string"
+          },
+          "depth": {
+            "minimum": 1,
+            "title": "Depth",
+            "type": "integer"
+          },
+          "edge_kind": {
+            "enum": [
+              "based_on",
+              "backing_input"
+            ],
+            "title": "Edge Kind",
+            "type": "string"
+          },
+          "field": {
+            "title": "Field",
+            "type": "string"
+          },
+          "pinned_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Pinned Digest"
+          },
+          "predicate": {
+            "title": "Predicate",
+            "type": "string"
+          },
+          "qualifier": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Qualifier"
+          },
+          "role": {
+            "title": "Role",
+            "type": "string"
+          },
+          "root": {
+            "description": "Root premise Claim ID that reaches this dependent.",
+            "title": "Root",
+            "type": "string"
+          },
+          "subject": {
+            "title": "Subject",
+            "type": "string"
+          },
+          "via": {
+            "description": "Immediate upstream Claim ID in the BFS dependency path.",
+            "title": "Via",
+            "type": "string"
+          }
+        },
+        "required": [
+          "claim",
+          "subject",
+          "field",
+          "predicate",
+          "role",
+          "depth",
+          "via",
+          "root",
+          "edge_kind"
+        ],
+        "title": "BlastRadiusDependent",
+        "type": "object"
+      },
+      "required_fields": [
+        "claim",
+        "depth",
+        "edge_kind",
+        "field",
+        "predicate",
+        "role",
+        "root",
+        "subject",
+        "via"
+      ]
+    },
+    "BlastRadiusRoot": {
+      "fields": {
+        "claim": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "claim",
+          "required": true,
+          "schema": {
+            "title": "Claim",
+            "type": "string"
+          }
+        },
+        "field": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "field",
+          "required": true,
+          "schema": {
+            "title": "Field",
+            "type": "string"
+          }
+        },
+        "predicate": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "predicate",
+          "required": true,
+          "schema": {
+            "title": "Predicate",
+            "type": "string"
+          }
+        },
+        "qualifier": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "qualifier",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Qualifier"
+          }
+        },
+        "revision": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "revision",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Revision"
+          }
+        },
+        "subject": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "subject",
+          "required": true,
+          "schema": {
+            "title": "Subject",
+            "type": "string"
+          }
+        },
+        "trigger": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "trigger",
+          "required": true,
+          "schema": {
+            "enum": [
+              "revised",
+              "retired",
+              "contended",
+              "inspected"
+            ],
+            "title": "Trigger",
+            "type": "string"
+          }
+        }
+      },
+      "json_schema": {
+        "additionalProperties": false,
+        "description": "One premise Claim whose revision, retirement, contention, or inspection starts the walk.",
+        "properties": {
+          "claim": {
+            "title": "Claim",
+            "type": "string"
+          },
+          "field": {
+            "title": "Field",
+            "type": "string"
+          },
+          "predicate": {
+            "title": "Predicate",
+            "type": "string"
+          },
+          "qualifier": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Qualifier"
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Revision"
+          },
+          "subject": {
+            "title": "Subject",
+            "type": "string"
+          },
+          "trigger": {
+            "enum": [
+              "revised",
+              "retired",
+              "contended",
+              "inspected"
+            ],
+            "title": "Trigger",
+            "type": "string"
+          }
+        },
+        "required": [
+          "claim",
+          "subject",
+          "field",
+          "predicate",
+          "trigger"
+        ],
+        "title": "BlastRadiusRoot",
+        "type": "object"
+      },
+      "required_fields": [
+        "claim",
+        "field",
+        "predicate",
+        "subject",
+        "trigger"
       ]
     },
     "BlockDeclareResult": {
@@ -77589,6 +78660,25 @@
             "type": "string"
           }
         },
+        "blast_radius": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "blast_radius",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/BlastRadius"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
         "candidate": {
           "has_default": false,
           "has_default_factory": false,
@@ -78016,6 +79106,240 @@
               "artifact_digest"
             ],
             "title": "ArtifactPin",
+            "type": "object"
+          },
+          "BlastRadius": {
+            "additionalProperties": false,
+            "description": "Bounded transitive downstream impact of changing or inspecting one or more premise Claims.",
+            "properties": {
+              "affected_subject_count": {
+                "default": 0,
+                "minimum": 0,
+                "title": "Affected Subject Count",
+                "type": "integer"
+              },
+              "affected_subjects": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Affected Subjects",
+                "type": "array"
+              },
+              "dependents": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/BlastRadiusDependent"
+                },
+                "title": "Dependents",
+                "type": "array"
+              },
+              "direct_count": {
+                "default": 0,
+                "minimum": 0,
+                "title": "Direct Count",
+                "type": "integer"
+              },
+              "max_depth_reached": {
+                "default": 0,
+                "minimum": 0,
+                "title": "Max Depth Reached",
+                "type": "integer"
+              },
+              "roots": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/BlastRadiusRoot"
+                },
+                "title": "Roots",
+                "type": "array"
+              },
+              "transitive_count": {
+                "default": 0,
+                "minimum": 0,
+                "title": "Transitive Count",
+                "type": "integer"
+              },
+              "truncated": {
+                "default": false,
+                "title": "Truncated",
+                "type": "boolean"
+              },
+              "truncated_reason": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "node_limit",
+                      "depth_limit"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Truncated Reason"
+              }
+            },
+            "title": "BlastRadius",
+            "type": "object"
+          },
+          "BlastRadiusDependent": {
+            "additionalProperties": false,
+            "description": "One live downstream Claim pinned directly or transitively to a premise Claim.",
+            "properties": {
+              "already_stale": {
+                "default": false,
+                "description": "True when this dependent's pinned digest already lags its upstream Claim's accepted digest.",
+                "title": "Already Stale",
+                "type": "boolean"
+              },
+              "claim": {
+                "title": "Claim",
+                "type": "string"
+              },
+              "depth": {
+                "minimum": 1,
+                "title": "Depth",
+                "type": "integer"
+              },
+              "edge_kind": {
+                "enum": [
+                  "based_on",
+                  "backing_input"
+                ],
+                "title": "Edge Kind",
+                "type": "string"
+              },
+              "field": {
+                "title": "Field",
+                "type": "string"
+              },
+              "pinned_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Pinned Digest"
+              },
+              "predicate": {
+                "title": "Predicate",
+                "type": "string"
+              },
+              "qualifier": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Qualifier"
+              },
+              "role": {
+                "title": "Role",
+                "type": "string"
+              },
+              "root": {
+                "description": "Root premise Claim ID that reaches this dependent.",
+                "title": "Root",
+                "type": "string"
+              },
+              "subject": {
+                "title": "Subject",
+                "type": "string"
+              },
+              "via": {
+                "description": "Immediate upstream Claim ID in the BFS dependency path.",
+                "title": "Via",
+                "type": "string"
+              }
+            },
+            "required": [
+              "claim",
+              "subject",
+              "field",
+              "predicate",
+              "role",
+              "depth",
+              "via",
+              "root",
+              "edge_kind"
+            ],
+            "title": "BlastRadiusDependent",
+            "type": "object"
+          },
+          "BlastRadiusRoot": {
+            "additionalProperties": false,
+            "description": "One premise Claim whose revision, retirement, contention, or inspection starts the walk.",
+            "properties": {
+              "claim": {
+                "title": "Claim",
+                "type": "string"
+              },
+              "field": {
+                "title": "Field",
+                "type": "string"
+              },
+              "predicate": {
+                "title": "Predicate",
+                "type": "string"
+              },
+              "qualifier": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Qualifier"
+              },
+              "revision": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Revision"
+              },
+              "subject": {
+                "title": "Subject",
+                "type": "string"
+              },
+              "trigger": {
+                "enum": [
+                  "revised",
+                  "retired",
+                  "contended",
+                  "inspected"
+                ],
+                "title": "Trigger",
+                "type": "string"
+              }
+            },
+            "required": [
+              "claim",
+              "subject",
+              "field",
+              "predicate",
+              "trigger"
+            ],
+            "title": "BlastRadiusRoot",
             "type": "object"
           },
           "BodyRestricted": {
@@ -78641,6 +79965,17 @@
             "title": "Base Oid",
             "type": "string"
           },
+          "blast_radius": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/BlastRadius"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "candidate": {
             "additionalProperties": true,
             "title": "Candidate",
@@ -78886,6 +80221,25 @@
             },
             "title": "Approval Requirements",
             "type": "array"
+          }
+        },
+        "blast_radius": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "blast_radius",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/BlastRadius"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           }
         },
         "candidate_digest": {
@@ -79438,6 +80792,240 @@
               "name"
             ],
             "title": "ArtifactIdentity",
+            "type": "object"
+          },
+          "BlastRadius": {
+            "additionalProperties": false,
+            "description": "Bounded transitive downstream impact of changing or inspecting one or more premise Claims.",
+            "properties": {
+              "affected_subject_count": {
+                "default": 0,
+                "minimum": 0,
+                "title": "Affected Subject Count",
+                "type": "integer"
+              },
+              "affected_subjects": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Affected Subjects",
+                "type": "array"
+              },
+              "dependents": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/BlastRadiusDependent"
+                },
+                "title": "Dependents",
+                "type": "array"
+              },
+              "direct_count": {
+                "default": 0,
+                "minimum": 0,
+                "title": "Direct Count",
+                "type": "integer"
+              },
+              "max_depth_reached": {
+                "default": 0,
+                "minimum": 0,
+                "title": "Max Depth Reached",
+                "type": "integer"
+              },
+              "roots": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/BlastRadiusRoot"
+                },
+                "title": "Roots",
+                "type": "array"
+              },
+              "transitive_count": {
+                "default": 0,
+                "minimum": 0,
+                "title": "Transitive Count",
+                "type": "integer"
+              },
+              "truncated": {
+                "default": false,
+                "title": "Truncated",
+                "type": "boolean"
+              },
+              "truncated_reason": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "node_limit",
+                      "depth_limit"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Truncated Reason"
+              }
+            },
+            "title": "BlastRadius",
+            "type": "object"
+          },
+          "BlastRadiusDependent": {
+            "additionalProperties": false,
+            "description": "One live downstream Claim pinned directly or transitively to a premise Claim.",
+            "properties": {
+              "already_stale": {
+                "default": false,
+                "description": "True when this dependent's pinned digest already lags its upstream Claim's accepted digest.",
+                "title": "Already Stale",
+                "type": "boolean"
+              },
+              "claim": {
+                "title": "Claim",
+                "type": "string"
+              },
+              "depth": {
+                "minimum": 1,
+                "title": "Depth",
+                "type": "integer"
+              },
+              "edge_kind": {
+                "enum": [
+                  "based_on",
+                  "backing_input"
+                ],
+                "title": "Edge Kind",
+                "type": "string"
+              },
+              "field": {
+                "title": "Field",
+                "type": "string"
+              },
+              "pinned_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Pinned Digest"
+              },
+              "predicate": {
+                "title": "Predicate",
+                "type": "string"
+              },
+              "qualifier": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Qualifier"
+              },
+              "role": {
+                "title": "Role",
+                "type": "string"
+              },
+              "root": {
+                "description": "Root premise Claim ID that reaches this dependent.",
+                "title": "Root",
+                "type": "string"
+              },
+              "subject": {
+                "title": "Subject",
+                "type": "string"
+              },
+              "via": {
+                "description": "Immediate upstream Claim ID in the BFS dependency path.",
+                "title": "Via",
+                "type": "string"
+              }
+            },
+            "required": [
+              "claim",
+              "subject",
+              "field",
+              "predicate",
+              "role",
+              "depth",
+              "via",
+              "root",
+              "edge_kind"
+            ],
+            "title": "BlastRadiusDependent",
+            "type": "object"
+          },
+          "BlastRadiusRoot": {
+            "additionalProperties": false,
+            "description": "One premise Claim whose revision, retirement, contention, or inspection starts the walk.",
+            "properties": {
+              "claim": {
+                "title": "Claim",
+                "type": "string"
+              },
+              "field": {
+                "title": "Field",
+                "type": "string"
+              },
+              "predicate": {
+                "title": "Predicate",
+                "type": "string"
+              },
+              "qualifier": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Qualifier"
+              },
+              "revision": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Revision"
+              },
+              "subject": {
+                "title": "Subject",
+                "type": "string"
+              },
+              "trigger": {
+                "enum": [
+                  "revised",
+                  "retired",
+                  "contended",
+                  "inspected"
+                ],
+                "title": "Trigger",
+                "type": "string"
+              }
+            },
+            "required": [
+              "claim",
+              "subject",
+              "field",
+              "predicate",
+              "trigger"
+            ],
+            "title": "BlastRadiusRoot",
             "type": "object"
           },
           "BodyRestricted": {
@@ -81328,6 +82916,17 @@
             },
             "title": "Approval Requirements",
             "type": "array"
+          },
+          "blast_radius": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/BlastRadius"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "candidate_digest": {
             "title": "Candidate Digest",
