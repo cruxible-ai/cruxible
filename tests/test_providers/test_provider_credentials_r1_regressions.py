@@ -1134,6 +1134,123 @@ def test_r5_interrupt_after_meta_rename_fsync_ordering_and_enospc_on_pending(
             assert b"UNPUBLISHED-SECRET-BYTES" not in file_path.read_bytes()
 
 
+def test_r6_meta_fsync_before_unlink_tmp_staging_reconciliation_and_rollback_eio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+
+    orig_fsync = os.fsync
+    orig_unlink = os.unlink
+    orig_link = os.link
+    orig_replace = os.replace
+
+    # 1. During delete(), fsync(.meta) MUST precede material unlink; failing fsync(.meta)
+    # leaves material intact so a rollback to prior .meta never loses material.
+    del_custody = tmp_path / "r6-del-meta-sync"
+    del_store = FileProviderSecretStore(del_custody)
+    ref1 = del_store.store_next("demo", "key", "durable-v1")
+    mat_path = del_store.material_path(ref1)
+    meta_ino = (os.stat(del_custody / ".meta").st_dev, os.stat(del_custody / ".meta").st_ino)
+    meta_name = del_store._meta_filename("demo", "key")
+    saw_meta_replace = False
+
+    def track_replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        nonlocal saw_meta_replace
+        orig_replace(src, dst, *args, **kwargs)
+        if dst == meta_name:
+            saw_meta_replace = True
+
+    def fail_meta_fsync(fd: int) -> None:
+        st = os.fstat(fd)
+        if saw_meta_replace and (st.st_dev, st.st_ino) == meta_ino:
+            raise OSError(errno.EIO, "simulated fsync(.meta) failure during delete")
+        orig_fsync(fd)
+
+    monkeypatch.setattr(os, "replace", track_replace)
+    monkeypatch.setattr(os, "fsync", fail_meta_fsync)
+    with pytest.raises(OSError, match="simulated fsync"):
+        del_store.delete("demo", "key")
+    monkeypatch.setattr(os, "replace", orig_replace)
+    monkeypatch.setattr(os, "fsync", orig_fsync)
+
+    # Material file MUST still exist on disk because fsync(.meta) failed before unlink!
+    assert mat_path.exists()
+    assert mat_path.read_bytes() == b"durable-v1"
+    # Reopen reconciles the committed deletion metadata and removes the file cleanly.
+    reopened_del = FileProviderSecretStore(del_custody)
+    assert reopened_del.active_epoch("demo", "key") is None
+    assert reopened_del.exists(ref1) is False
+    assert not mat_path.exists()
+
+    # 2. Stopped writer right before os.link leaves plaintext in .tmp/<digest>/stage-*;
+    # reopening and reconciling removes ALL unpublished staging bytes from .tmp/.
+    tmp_custody = tmp_path / "r6-tmp-killed"
+    tmp_store = FileProviderSecretStore(tmp_custody)
+    tmp_store.store_next("demo", "stage", "v1-ok")
+
+    def simulate_kill_before_link(*_args: Any, **_kwargs: Any) -> None:
+        # Leave staging file behind as if SIGKILLed right before os.link (skip finally).
+        raise BaseException("hard kill before link")
+
+    # Simulate SIGKILL: stage under .tmp/<digest>/stage-orphan with pending marker set.
+    digest = tmp_store._meta_filename("demo", "stage").removesuffix(".json")
+    (tmp_custody / ".meta" / ".pending").mkdir(parents=True, exist_ok=True, mode=0o700)
+    (tmp_custody / ".meta" / ".pending" / digest).write_bytes(b"")
+    stage_dir = tmp_custody / ".tmp" / digest
+    stage_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    (stage_dir / "stage-killed").write_bytes(b"STOPPED-WRITER-PLAINTEXT")
+
+    reopened_tmp = FileProviderSecretStore(tmp_custody)
+    assert reopened_tmp.active_epoch("demo", "stage") == "1"
+    assert reopened_tmp.delete("demo", "stage") == ("1",)
+    assert reopened_tmp.list() == ()
+    for file_path in tmp_custody.rglob("*"):
+        if file_path.is_file():
+            assert b"STOPPED-WRITER-PLAINTEXT" not in file_path.read_bytes()
+    assert orig_link is os.link
+
+    # 3. Failed rollback (ENOSPC on active staging + EIO on rollback unlink) keeps pending
+    # marker so reopening reconciles and removes the unpublished epoch 2 file.
+    rb_custody = tmp_path / "r6-rollback-eio"
+    rb_store = FileProviderSecretStore(rb_custody)
+    rb_store.store_next("demo", "rb", "v1-rb")
+    ref2 = ProviderSecretReference(realm="demo", name="rb", epoch="2", resolver_kind="file")
+    rb_mat2 = rb_store.material_path(ref2)
+    orig_stage = rb_store._stage_json_file
+
+    def enospc_on_active_stage(parent_fd: int, payload_obj: dict[str, Any]) -> str:
+        if "live_epochs" not in payload_obj:
+            raise OSError(errno.ENOSPC, "No space left staging active pointer")
+        return orig_stage(parent_fd, payload_obj)
+
+    def eio_on_epoch2_unlink(path_arg: Any, *args: Any, **kwargs: Any) -> None:
+        if path_arg == rb_mat2.name:
+            raise OSError(errno.EIO, "simulated EIO unlinking epoch 2 during rollback")
+        orig_unlink(path_arg, *args, **kwargs)
+
+    monkeypatch.setattr(rb_store, "_stage_json_file", enospc_on_active_stage)
+    monkeypatch.setattr(os, "unlink", eio_on_epoch2_unlink)
+    with pytest.raises(OSError, match="No space left"):
+        rb_store.store_next("demo", "rb", "FAILED-ROLLBACK-SECRET")
+    monkeypatch.setattr(rb_store, "_stage_json_file", orig_stage)
+    monkeypatch.setattr(os, "unlink", orig_unlink)
+
+    # Pending marker MUST still exist because rollback unlink failed!
+    rb_digest = rb_store._meta_filename("demo", "rb").removesuffix(".json")
+    assert (rb_custody / ".meta" / ".pending" / rb_digest).exists()
+    assert rb_mat2.exists()
+
+    # Reopening and reading/deleting reconciles and removes the unpublished epoch 2 file.
+    reopened_rb = FileProviderSecretStore(rb_custody)
+    assert reopened_rb.active_epoch("demo", "rb") == "1"
+    assert not rb_mat2.exists()
+    assert reopened_rb.delete("demo", "rb") == ("1",)
+    assert reopened_rb.list() == ()
+    for file_path in rb_custody.rglob("*"):
+        if file_path.is_file():
+            assert b"FAILED-ROLLBACK-SECRET" not in file_path.read_bytes()
+
+
 def test_r2_bundle_limit_measured_on_exact_slot_keyed_child_payload(tmp_path: Path) -> None:
     store = FileProviderSecretStore(tmp_path / "custody")
     long_realm = "very-long-custody-realm-name"
