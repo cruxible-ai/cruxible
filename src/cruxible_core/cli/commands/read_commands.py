@@ -437,7 +437,7 @@ def get_by_ref(
 ) -> None:
     """Read one governed thing by reference, values first.
 
-    REF is any reference form: CLM-... (or a unique prefix), kind/id, a predicate,
+    REF is any reference form: CLM-... (or a unique prefix), kind/id[#field], a predicate,
     ClaimType:/Document:/Procedure:/query:/CaptureContract:<name>, Provider:NAME
     or Provider:NAME/BUILD, Contract:/Capability:<name>[@N], an artifact
     path, a proposal id or prefix, or an operational reference: Line:<name> (or

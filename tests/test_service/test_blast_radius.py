@@ -11,6 +11,7 @@ from cruxible_core.service.discovery.blast_radius import (
     BlastRadiusSeed,
     compute_blast_radius,
     compute_subject_blast_radius,
+    compute_subject_field_blast_radius,
     has_live_dependents,
     live_slot_incumbents,
 )
@@ -2264,3 +2265,92 @@ def test_r3_rebind_classified_role_pin_change_round2_cache_migration_and_full_ap
         warm = service_review_summary(instance, proposal_id=slot_pid, access=access)
     assert warm.blast_radius is not None
     assert [d.claim for d in warm.blast_radius.dependents] == [dep_id]
+
+
+def test_compute_subject_field_blast_radius_isolates_field_and_uses_index() -> None:
+    """Field-scoped blast radius walks only the target predicate and stays O(1) in other fields."""
+
+    from cruxible_core.service.discovery.blast_radius import _SUBJECT_FIELD_CLAIMS_INDEXED_SQL
+
+    conn = _make_db()
+    plan = conn.execute(
+        f"EXPLAIN QUERY PLAN {_SUBJECT_FIELD_CLAIMS_INDEXED_SQL}",
+        ("subjects/decision/db.json", "decision.status", 51),
+    ).fetchall()
+    rendered_plan = " ".join(str(row) for row in plan).upper()
+    assert "CLAIMS_BY_SUBJECT_PREDICATE" in rendered_plan, rendered_plan
+    assert "TEMP B-TREE" not in rendered_plan, rendered_plan
+
+    _, dig_status_1 = _add_claim(conn, "CLM-S1", predicate="decision.status")
+    _, dig_status_2 = _add_claim(conn, "CLM-S2", predicate="decision.status")
+    _, dig_title = _add_claim(conn, "CLM-T1", predicate="decision.title")
+    _add_claim(conn, "CLM-S-RET", predicate="decision.status", lifecycle="retired")
+
+    _add_claim(conn, "CLM-DEP-S1", subject_kind="task", subject_id="ts1")
+    _add_based_on(conn, "CLM-DEP-S1", "CLM-S1", pinned_digest=dig_status_1)
+    _add_claim(conn, "CLM-DEP-S2", subject_kind="task", subject_id="ts2")
+    _add_based_on(conn, "CLM-DEP-S2", "CLM-S2", pinned_digest=dig_status_2)
+    _add_claim(conn, "CLM-DEP-T1", subject_kind="task", subject_id="tt1")
+    _add_based_on(conn, "CLM-DEP-T1", "CLM-T1", pinned_digest=dig_title)
+
+    status_br = compute_subject_field_blast_radius(
+        conn, "subjects/decision/db.json", "decision.status"
+    )
+    assert [r.claim for r in status_br.roots] == ["CLM-S1", "CLM-S2"]
+    assert [d.claim for d in status_br.dependents] == ["CLM-DEP-S1", "CLM-DEP-S2"]
+
+    title_br = compute_subject_field_blast_radius(
+        conn, "subjects/decision/db.json", "decision.title"
+    )
+    assert [r.claim for r in title_br.roots] == ["CLM-T1"]
+    assert [d.claim for d in title_br.dependents] == ["CLM-DEP-T1"]
+
+    empty_br = compute_subject_field_blast_radius(
+        conn, "subjects/decision/db.json", "decision.empty"
+    )
+    assert empty_br.roots == ()
+    assert empty_br.dependents == ()
+    assert empty_br.truncated is False
+
+    # Wide Subject check: 75 vs 7,500 unrelated fields on the same Subject -> flat VM steps.
+    def _measure_vm_steps(db: sqlite3.Connection) -> tuple[object, int]:
+        steps = 0
+
+        def _cb() -> int:
+            nonlocal steps
+            steps += 1
+            return 0
+
+        db.set_progress_handler(_cb, 1)
+        try:
+            res = compute_subject_field_blast_radius(
+                db, "subjects/decision/mega.json", "decision.target"
+            )
+        finally:
+            db.set_progress_handler(None, 0)
+        return res, steps
+
+    slot_steps: list[int] = []
+    for count in (75, 7500):
+        db = _make_db()
+        _, dig = _add_claim(
+            db,
+            "CLM-TARGET",
+            subject_kind="decision",
+            subject_id="mega",
+            predicate="decision.target",
+        )
+        _add_claim(db, "CLM-DEP", subject_kind="task", subject_id="d1")
+        _add_based_on(db, "CLM-DEP", "CLM-TARGET", pinned_digest=dig)
+        for i in range(count):
+            _add_claim(
+                db,
+                f"CLM-U{i:05d}",
+                subject_kind="decision",
+                subject_id="mega",
+                predicate=f"decision.other_{i:05d}",
+            )
+        res, steps = _measure_vm_steps(db)
+        assert [d.claim for d in res.dependents] == ["CLM-DEP"]  # type: ignore[attr-defined]
+        slot_steps.append(steps)
+    assert slot_steps[1] <= slot_steps[0] * 1.25 + 512, slot_steps

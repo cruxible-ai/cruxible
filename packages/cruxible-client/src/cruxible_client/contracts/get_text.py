@@ -615,12 +615,18 @@ def render_get(
                     f"[{contender['verdict']}]"
                 )
         elif result.kind == "subject":
-            lines.append(
-                f"{card['subject']}  ({card['lifecycle']}, {card['incoming_count']} incoming)"
-            )
+            if "#" in result.ref:
+                lines.append(f"{result.ref}  ({card['lifecycle']})")
+            else:
+                lines.append(
+                    f"{card['subject']}  ({card['lifecycle']}, {card['incoming_count']} incoming)"
+                )
             # A pair's ends, then its fields, then the pairs it is an end of.
             ends = card.get("ends", ())
             rows = card["claims"]
+            if "#" in result.ref and not rows:
+                slot_field = result.ref.split("#", 1)[1]
+                lines.append(f"  {slot_field}  (no live value)")
             width = max(
                 (len(row["predicate"]) for row in rows),
                 default=0,
@@ -841,7 +847,9 @@ def render_get(
         return "\n".join(lines)
     if result.dependents is not None:
         if not result.dependents.dependents and not result.dependents.truncated:
-            noun = "Claim" if result.kind == "claim" else "Subject"
+            noun = (
+                "Claim" if result.kind == "claim" else "field" if "#" in result.ref else "Subject"
+            )
             lines.append(f"(no live Claims depend on this {noun})")
             return "\n".join(lines)
         lines.extend(blast_radius_lines(result.dependents, short_id=short_id))
