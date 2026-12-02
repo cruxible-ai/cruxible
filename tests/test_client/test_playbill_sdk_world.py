@@ -558,21 +558,24 @@ def test_define_reads_each_kind_s_identity_rule_and_the_stub_types_it(
         "**f: Unpack[_One_dev__batch]"
         ") -> _N_dev__batch: ...\n"
     ) in stub
-    assert "class _New(WorldNewSubject):" in stub
+    bases_pyi = (
+        Path(cruxible_client.__file__).resolve().parent / "authoring" / "world_stub_bases.pyi"
+    ).read_text(encoding="utf-8")
+    assert "from cruxible_client.authoring.world_stub_bases import (" in stub
+    assert "    NewBase as _New,\n" in stub
+    assert "class NewBase(WorldNewSubject):" in bases_pyi
     assert "class _N_sec__vulnerability(_New):" in stub
     # edit() starts an empty edit, or sets the single-value fields it is given.
     assert (
         "    def edit(self, /, **f: Unpack[_E1_sec__vulnerability]) -> _E_sec__vulnerability: ...\n"
         in stub
     )
-    # based_on= is typed via _BasedOn on _NewOpts (inherited by all write/edit/draft dicts).
-    assert (
-        "_BasedOn: TypeAlias = str | ClaimRef | ClaimView | WorldDraftPin"
-        " | Sequence[str | ClaimRef | ClaimView | WorldDraftPin] | None\n"
-    ) in stub
-    assert "    evidence: _Ev; role: WriteRole | None; based_on: _BasedOn\n" in stub
-    assert "    ClaimRef,\n" in stub
-    assert "    *items: WorldWritable," in stub
+    # based_on= is typed via BasedOn on NewOpts in world_stub_bases (inherited by write dicts).
+    assert "BasedOn: TypeAlias = (" in bases_pyi
+    assert "WorldDraftPin" in bases_pyi
+    assert "    based_on: BasedOn\n" in bases_pyi
+    assert "    ClaimRef,\n" in bases_pyi
+    assert "        *items: WorldWritable," in bases_pyi
 
 
 def test_a_kind_no_subject_kind_declares_has_no_define(tmp_path: Path) -> None:
@@ -1279,9 +1282,14 @@ def test_the_stub_types_the_vocabulary_alone_and_is_byte_identical_across_coordi
     assert "#   with Cruxible.connect() as cx:" in first
     assert "#       rows = w.<kind>.where(...).select(...).run().rows" in first
     assert "a" * 40 not in first
-    # The emitted classes inherit no runtime class carrying `__getattr__`, which
-    # is what makes an undeclared name a type error rather than `Any`.
-    assert "class _ClaimType(ClaimTypeRef):" in first
+    # The emitted classes inherit closed bases from world_stub_bases (no
+    # `__getattr__`), which makes an undeclared name a type error rather than `Any`.
+    bases_pyi = (
+        Path(cruxible_client.__file__).resolve().parent / "authoring" / "world_stub_bases.pyi"
+    ).read_text(encoding="utf-8")
+    assert "__getattr__" not in bases_pyi
+    assert "class ClaimTypeBase(ClaimTypeRef):" in bases_pyi
+    assert "    ClaimTypeBase as _ClaimType," in first
     assert "class _W_sec__vuln__severity(_ClaimType):" in first
     assert "    high: LiteralValue" in first
     assert "    low: LiteralValue" in first
@@ -1290,11 +1298,13 @@ def test_the_stub_types_the_vocabulary_alone_and_is_byte_identical_across_coordi
     assert "cryptography" not in first
     assert "    def __getitem__(self, subject_id: str) -> _S_sec__package: ..." in first
     assert "    def __iter__(self) -> Iterator[_S_sec__package]: ..." in first
-    assert "    def __contains__(self, subject_id: object) -> bool: ..." in first
+    assert "    def __contains__(self, subject_id: object) -> bool: ..." in bases_pyi
     assert client.subject_queries == []
     assert "class _W_sec__vulnerability(_Kind, _F_sec__vulnerability):" in first
-    assert "class _Subject(SubjectRef):" in first
+    assert "class SubjectBase(SubjectRef):" in bases_pyi
+    assert "    SubjectBase as _Subject," in first
     assert "class _S_sec__vulnerability(_Subject):" in first
+    assert "class World(_World):" in first
     assert "    severity: tuple[ClaimView, ...]" in first
     assert "WorldClaimType):" not in first
     assert "KindNamespace):" not in first
@@ -1360,7 +1370,11 @@ def test_a_v7_predicate_carries_its_meaning_into_the_world_and_the_stub(
         "    'low' \u2014 Patch \\\"soon\\\".\n"
         '    """\n'
     ) in stub
-    assert '    evidence_requirement: Literal["none", "self", "captured"]' in stub
+    bases_pyi = (
+        Path(cruxible_client.__file__).resolve().parent / "authoring" / "world_stub_bases.pyi"
+    ).read_text(encoding="utf-8")
+    assert '    evidence_requirement: Literal["none", "self", "captured"]' in bases_pyi
+    assert "    ClaimTypeBase as _ClaimType," in stub
 
 
 def test_a_type_checker_reads_the_generated_stub_as_exact_types(
@@ -2043,7 +2057,11 @@ def test_world_section_and_note_sit_beside_write_and_send_one_change_set(
 
     stub = world.stub()
     ast.parse(stub)
-    world_body = stub.split("\nclass World:\n", 1)[1]
+    assert "class World(_World):" in stub
+    bases_pyi = (
+        Path(cruxible_client.__file__).resolve().parent / "authoring" / "world_stub_bases.pyi"
+    ).read_text(encoding="utf-8")
+    world_body = bases_pyi.split("\nclass WorldBase:\n", 1)[1]
     assert "    def section(\n        self,\n        file: str,\n" in world_body
     assert "    ) -> AuthoredSection: ...\n" in world_body
     assert "    def note(\n        self,\n        file: str,\n" in world_body
@@ -2388,7 +2406,7 @@ def test_a_key_part_draft_pinning_its_composite_draft_creates_each_draft_once(
 def test_three_kind_stub_stays_compact_carries_quickstart_and_preserves_type_checking(
     tmp_path: Path,
 ) -> None:
-    """A realistic 3-kind stub stays <= 25 KB, leads with a quickstart, and keeps full fidelity."""
+    """A realistic 3-kind stub stays <= 19 KB, leads with a quickstart, and keeps full fidelity."""
 
     import json
     import shutil
@@ -2583,9 +2601,13 @@ def test_three_kind_stub_stays_compact_carries_quickstart_and_preserves_type_che
     ):
         assert snippet in header, f"missing quickstart snippet: {snippet!r}"
 
-    # Size ceiling for a realistic 3-kind stub (was ~57-62 KB before compaction).
+    # Size ceiling for a realistic 3-kind stub (was ~23.3 KB before preamble extraction).
     stub_bytes = len(stub.encode("utf-8"))
-    assert stub_bytes <= 25_000, f"3-kind stub too large: {stub_bytes} bytes"
+    assert stub_bytes <= 19_000, f"3-kind stub too large: {stub_bytes} bytes"
+    assert "from cruxible_client.authoring.world_stub_bases import (" in stub
+    assert "class _ClaimType(" not in stub
+    assert "class _Subject(" not in stub
+    assert "class _BaseWhere(" not in stub
 
     project = tmp_path / "three-kind-project"
     project.mkdir()

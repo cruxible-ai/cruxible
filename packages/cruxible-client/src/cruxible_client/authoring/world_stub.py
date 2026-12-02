@@ -115,125 +115,33 @@ _STUB_IMPORTS = (
     "from datetime import date, datetime",
     "from typing import Literal, Self, TypeAlias, TypedDict, Unpack",
     "",
-    "from cruxible_client.authoring.compact_query import QueryResult",
-    "from cruxible_client.authoring.sdk import ClaimView",
-    "from cruxible_client.authoring.sdk_types import (",
-    "    Cardinality,",
-    "    ClaimRef,",
-    "    ClaimRole,",
+    "from cruxible_client.authoring.world_stub_bases import (",
+    "    AddOpts as _AddOpts,",
+    "    BaseSel as _BaseSel,",
+    "    BaseWhere as _BaseWhere,",
+    "    ClaimTypeBase as _ClaimType,",
     "    ClaimTypeRef,",
+    "    ClaimView,",
+    "    EditAddOpts as _EditAddOpts,",
+    "    EditBase as _Edit,",
+    "    EditSetOpts as _EditSetOpts,",
+    "    Ev as _Ev,",
+    "    KindBase as _Kind,",
     "    LiteralValue,",
-    "    ReferentSensitivity,",
-    "    SubjectRef,",
-    ")",
-    "from cruxible_client.authoring.section_evidence import AuthoredSection",
-    "from cruxible_client.authoring.world import (",
-    "    KindNamespace,",
-    "    Names,",
-    "    WorldClaimType,",
+    "    NewBase as _New,",
+    "    NewOpts as _NewOpts,",
+    "    QueryBase as _Query,",
+    "    RunOpts as _RunOpts,",
+    "    SetOpts as _SetOpts,",
+    "    SubjectBase as _Subject,",
+    "    SubjFilter as _SubjFilter,",
+    "    SubjMany as _SubjMany,",
+    "    SubjVal as _SubjVal,",
+    "    WorldBase as _World,",
     "    WorldDraftPin,",
-    "    WorldNewSubject,",
-    "    WorldSubjectEdit,",
-    "    WorldWritable,",
-    ")",
-    "from cruxible_client.contracts.claim_types import ClaimTypeMemberDescription",
-    "from cruxible_client.contracts.compact_query import QueryRequest",
-    "from cruxible_client.contracts.projection import AcceptedCoordinate",
-    "from cruxible_client.contracts.shapes import FieldType",
-    "from cruxible_client.contracts.write import (",
-    "    Evidence,",
-    "    WriteAccept,",
     "    WriteOutcome,",
-    "    WriteRetireReason,",
     "    WriteRole,",
     ")",
-)
-
-_STUB_PREAMBLE = (
-    "_Ev: TypeAlias = Evidence | AuthoredSection | None",
-    "_BasedOn: TypeAlias = str | ClaimRef | ClaimView | WorldDraftPin"
-    " | Sequence[str | ClaimRef | ClaimView | WorldDraftPin] | None",
-    "_SubjVal: TypeAlias = str | SubjectRef | WorldNewSubject",
-    "_SubjMany: TypeAlias = _SubjVal | Sequence[_SubjVal]",
-    "_SubjFilter: TypeAlias = str | SubjectRef",
-    '_BaseSel: TypeAlias = Literal["last_changed", "subject_id"]',
-    "",
-    "class _NewOpts(TypedDict, total=False):",
-    "    evidence: _Ev; role: WriteRole | None; based_on: _BasedOn",
-    "class _EditSetOpts(_NewOpts, total=False):",
-    "    contend: bool",
-    "class _EditAddOpts(_NewOpts, total=False):",
-    "    expect_absent: bool",
-    "class _RunOpts(TypedDict, total=False):",
-    "    dry_run: bool; accept: WriteAccept",
-    "class _SetOpts(_EditSetOpts, _RunOpts, total=False): ...",
-    "class _AddOpts(_EditAddOpts, _RunOpts, total=False): ...",
-    "",
-    "class _ClaimType(ClaimTypeRef):",
-    "    address: str",
-    "    coordinate: AcceptedCoordinate",
-    "    predicate: str",
-    "    value_type: FieldType",
-    "    cardinality: Cardinality",
-    "    allowed_subject_kinds: tuple[str, ...]",
-    "    permitted_roles: tuple[ClaimRole, ...]",
-    "    referent_sensitivity: ReferentSensitivity",
-    "    members: tuple[str, ...]",
-    "    description: str | None",
-    "    member_descriptions: tuple[ClaimTypeMemberDescription, ...]",
-    "    default_role: ClaimRole | None",
-    '    evidence_requirement: Literal["none", "self", "captured"]',
-    '    revision_evidence: Literal["replace", "accumulate"]',
-    "    def __call__(self, value: object) -> LiteralValue: ...",
-    "",
-    "class _Subject(SubjectRef):",
-    "    address: str",
-    "    coordinate: AcceptedCoordinate",
-    "    subject_kind: str",
-    "    subject_id: str",
-    "    claims: tuple[ClaimView, ...]",
-    "    def explain(self) -> object: ...",
-    "    def __getitem__(self, predicate: str | ClaimTypeRef) -> tuple[ClaimView, ...]: ...",
-    "    def set(self, /, *, because: str, **f: Unpack[_SetOpts]) -> WriteOutcome: ...",
-    "    def add(self, /, *, because: str, **f: Unpack[_AddOpts]) -> WriteOutcome: ...",
-    "    def retire(self, field: str | ClaimTypeRef, /, *, because: str,"
-    " reason: WriteRetireReason = ..., dry_run: bool = ...,"
-    " accept: WriteAccept = ...) -> WriteOutcome: ...",
-    "",
-    "class _Edit(WorldSubjectEdit):",
-    "    def set(self, /, **f: Unpack[_EditSetOpts]) -> Self: ...  # type: ignore[override]",
-    "    def add(self, /, **f: Unpack[_EditAddOpts]) -> Self: ...  # type: ignore[override]",
-    "    def retire(self, field: str | ClaimTypeRef, /, *,"
-    " reason: WriteRetireReason = ...) -> Self: ...",
-    "    def write(self, *, because: str, dry_run: bool = ...,"
-    " accept: WriteAccept = ...) -> WriteOutcome: ...",
-    "",
-    "class _New(WorldNewSubject):",
-    "    def set(self, /, **f: Unpack[_NewOpts]) -> Self: ...  # type: ignore[override]",
-    "    def add(self, /, **f: Unpack[_NewOpts]) -> Self: ...  # type: ignore[override]",
-    "    def write(self, *, because: str, dry_run: bool = ...,"
-    " accept: WriteAccept = ...) -> WriteOutcome: ...",
-    "",
-    "class _Query:",
-    "    def order_by(self, *fields: str) -> Self: ...",
-    "    def limit(self, count: int) -> Self: ...",
-    "    def request(self) -> QueryRequest: ...",
-    "    def run(self) -> QueryResult: ...",
-    "    def __iter__(self) -> Iterator[dict[str, object]]: ...",
-    "",
-    "class _Kind:",
-    "    subject_kind: str",
-    "    subject_ids: tuple[str, ...]",
-    "    def __contains__(self, subject_id: object) -> bool: ...",
-    "    def __len__(self) -> int: ...",
-    "",
-    "class _BaseWhere(TypedDict, total=False):",
-    "    subject_id: str | None; subject_id__ne: str | None; subject_id__lt: str | None;"
-    " subject_id__lte: str | None; subject_id__gt: str | None; subject_id__gte: str | None;"
-    " subject_id__in: Sequence[str] | None; subject_id__contains: str | None",
-    "    last_changed: int | None; last_changed__ne: int | None; last_changed__lt: int | None;"
-    " last_changed__lte: int | None; last_changed__gt: int | None; last_changed__gte: int | None;"
-    " last_changed__in: Sequence[int] | None",
 )
 
 
@@ -1002,7 +910,7 @@ def _blocks(world: World, node: _Node) -> list[list[str]]:
 def render_world_stub(world: World) -> str:
     """Return the `.pyi` source for one world's vocabulary, byte-identical per vocabulary."""
 
-    lines = [*_STUB_IMPORTS, "", *_STUB_PREAMBLE, ""]
+    lines = [*_STUB_IMPORTS, ""]
     enum_aliases = _enum_aliases(world)
     if enum_aliases:
         lines.extend(enum_aliases)
@@ -1010,66 +918,10 @@ def render_world_stub(world: World) -> str:
     for block in _blocks(world, world._root):
         lines.extend(block)
         lines.append("")
-    lines.append("class World:")
+    lines.append("class World(_World):")
     lines.append('    """The accepted vocabulary at the coordinate in this header."""')
     lines.append("")
     body = _Body()
-    body.declare("coordinate: AcceptedCoordinate")
-    body.declare("kinds: Names")
-    body.declare("predicates: Names")
-    body.declare("unstructured_predicates: tuple[str, ...]")
-    body.declare("def describe(self) -> str: ...")
-    body.declare("def claim_type(self, predicate: str) -> WorldClaimType: ...")
-    body.declare("def kind(self, subject_kind: str) -> KindNamespace: ...")
-    body.declare("def stub(self) -> str: ...")
-    body.declare(
-        "def prefetch(self, *, subjects: Sequence[str | SubjectRef], "
-        "predicates: Sequence[str | ClaimTypeRef] = (), page_size: int = 128, "
-        "max_claims: int = 4096) -> tuple[ClaimView, ...]: ..."
-    )
-    body.declare_lines(
-        [
-            "def write(",
-            "    self,",
-            "    *items: WorldWritable,",
-            "    because: str,",
-            "    dry_run: bool = ...,",
-            "    accept: WriteAccept = ...,",
-            ") -> WriteOutcome: ...",
-        ]
-    )
-    body.declare_lines(
-        [
-            "def section(",
-            "    self,",
-            "    file: str,",
-            "    heading_path: tuple[str, ...] | None = ...,",
-            "    *,",
-            "    text: str | None = ...,",
-            "    heading: str | None = ...,",
-            "    body: str = ...,",
-            "    under: str | tuple[str, ...] | None = ...,",
-            "    replace: bool = ...,",
-            "    expect: str | None = ...,",
-            ") -> AuthoredSection: ...",
-        ]
-    )
-    body.declare_lines(
-        [
-            "def note(",
-            "    self,",
-            "    file: str,",
-            "    *,",
-            "    text: str,",
-            "    about: Sequence[str | SubjectRef],",
-            "    because: str,",
-            "    under: str | tuple[str, ...] | None = ...,",
-            "    heading: str | None = ...,",
-            "    dry_run: bool = ...,",
-            "    accept: WriteAccept = ...,",
-            ") -> WriteOutcome: ...",
-        ]
-    )
     _children(world._root, body, reserved=_WORLD_MEMBERS, world=world)
     lines.extend(body.rendered())
     lines.append("")
