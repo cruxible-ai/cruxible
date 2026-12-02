@@ -421,6 +421,27 @@ if TYPE_CHECKING:
     from cruxible_client.contracts.authoring_landing import (
         AuthoringRefused as AuthoringRefused,
     )
+    from cruxible_client.contracts.blast_radius import (
+        BLAST_RADIUS_DEFAULT_MAX_DEPTH as BLAST_RADIUS_DEFAULT_MAX_DEPTH,
+    )
+    from cruxible_client.contracts.blast_radius import (
+        BLAST_RADIUS_DEFAULT_MAX_NODES as BLAST_RADIUS_DEFAULT_MAX_NODES,
+    )
+    from cruxible_client.contracts.blast_radius import (
+        BlastRadius as BlastRadius,
+    )
+    from cruxible_client.contracts.blast_radius import (
+        BlastRadiusDependent as BlastRadiusDependent,
+    )
+    from cruxible_client.contracts.blast_radius import (
+        BlastRadiusEdgeKind as BlastRadiusEdgeKind,
+    )
+    from cruxible_client.contracts.blast_radius import (
+        BlastRadiusRoot as BlastRadiusRoot,
+    )
+    from cruxible_client.contracts.blast_radius import (
+        BlastRadiusTrigger as BlastRadiusTrigger,
+    )
     from cruxible_client.contracts.canonical import (
         Sha256Value as Sha256Value,
     )
@@ -915,6 +936,25 @@ if TYPE_CHECKING:
     )
 
 _EXPORTS: dict[str, tuple[str, str]] = {
+    "BLAST_RADIUS_DEFAULT_MAX_DEPTH": (
+        "cruxible_client.contracts.blast_radius",
+        "BLAST_RADIUS_DEFAULT_MAX_DEPTH",
+    ),
+    "BLAST_RADIUS_DEFAULT_MAX_NODES": (
+        "cruxible_client.contracts.blast_radius",
+        "BLAST_RADIUS_DEFAULT_MAX_NODES",
+    ),
+    "BlastRadius": ("cruxible_client.contracts.blast_radius", "BlastRadius"),
+    "BlastRadiusDependent": (
+        "cruxible_client.contracts.blast_radius",
+        "BlastRadiusDependent",
+    ),
+    "BlastRadiusEdgeKind": (
+        "cruxible_client.contracts.blast_radius",
+        "BlastRadiusEdgeKind",
+    ),
+    "BlastRadiusRoot": ("cruxible_client.contracts.blast_radius", "BlastRadiusRoot"),
+    "BlastRadiusTrigger": ("cruxible_client.contracts.blast_radius", "BlastRadiusTrigger"),
     "AcceptedCoordinate": ("cruxible_client.contracts.projection", "AcceptedCoordinate"),
     "ActionRunOutcome": ("cruxible_client.contracts.actions", "ActionRunOutcome"),
     "ActionRunOutcomeStatus": ("cruxible_client.contracts.actions", "ActionRunOutcomeStatus"),
@@ -1439,6 +1479,13 @@ _PRIVATE_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 __all__ = [
+    "BLAST_RADIUS_DEFAULT_MAX_DEPTH",
+    "BLAST_RADIUS_DEFAULT_MAX_NODES",
+    "BlastRadius",
+    "BlastRadiusDependent",
+    "BlastRadiusEdgeKind",
+    "BlastRadiusRoot",
+    "BlastRadiusTrigger",
     "AcceptedCoordinate",
     "ActionRunOutcome",
     "ActionRunOutcomeStatus",
