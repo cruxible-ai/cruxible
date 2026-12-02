@@ -1431,6 +1431,78 @@ def test_r8_post_rmdir_tmp_fsync_and_retried_init_anchor_fsync(
     assert retried.store_next("demo", "ok", "val").epoch == "1"
 
 
+def test_r9_new_state_root_parent_fsync_and_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+
+    orig_fsync = os.fsync
+    parent_dir = tmp_path / "r9-parent"
+    parent_dir.mkdir()
+    parent_ino = (os.stat(parent_dir).st_dev, os.stat(parent_dir).st_ino)
+    new_state = parent_dir / "nested" / "fresh-state"
+
+    # 1. CLI `secret set` with a nonexistent --state-root must fsync the existing parent
+    # directory and every newly created ancestor directory before acknowledging epoch 1.
+    synced_inodes: set[tuple[int, int]] = set()
+
+    def trace_fsync(fd: int) -> None:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            synced_inodes.add((st.st_dev, st.st_ino))
+        orig_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", trace_fsync)
+    runner = CliRunner()
+    res = runner.invoke(
+        cli,
+        ["secret", "set", "demo/key", "--from-stdin", "--state-root", str(new_state), "--json"],
+        input="tok-r9\n",
+    )
+    monkeypatch.setattr(os, "fsync", orig_fsync)
+    assert res.exit_code == 0, res.output
+    assert json.loads(res.output)["epoch"] == "1"
+    nested_ino = (os.stat(parent_dir / "nested").st_dev, os.stat(parent_dir / "nested").st_ino)
+    state_ino = (os.stat(new_state).st_dev, os.stat(new_state).st_ino)
+    assert parent_ino in synced_inodes
+    assert nested_ino in synced_inodes
+    assert state_ino in synced_inodes
+
+    # 2. Failed parent fsync during state-root creation raises; retrying establishes durability.
+    retry_parent = tmp_path / "r9-retry-parent"
+    retry_parent.mkdir()
+    retry_parent_ino = (os.stat(retry_parent).st_dev, os.stat(retry_parent).st_ino)
+    retry_state = retry_parent / "state"
+
+    def fail_parent_fsync(fd: int) -> None:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode) and (st.st_dev, st.st_ino) == retry_parent_ino:
+            raise OSError(errno.EIO, "simulated EIO syncing state-root parent")
+        orig_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_parent_fsync)
+    with pytest.raises(OSError, match="simulated EIO syncing state-root parent"):
+        FileProviderSecretStore(retry_state / "daemon" / "provider-secrets", anchor=retry_state)
+    monkeypatch.setattr(os, "fsync", orig_fsync)
+
+    retry_synced = False
+
+    def trace_retry(fd: int) -> None:
+        nonlocal retry_synced
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode) and (st.st_dev, st.st_ino) == retry_parent_ino:
+            retry_synced = True
+        orig_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", trace_retry)
+    retried = FileProviderSecretStore(
+        retry_state / "daemon" / "provider-secrets", anchor=retry_state
+    )
+    monkeypatch.setattr(os, "fsync", orig_fsync)
+    assert retry_synced is True
+    assert retried.store_next("demo", "key", "val").epoch == "1"
+
+
 def test_r2_bundle_limit_measured_on_exact_slot_keyed_child_payload(tmp_path: Path) -> None:
     store = FileProviderSecretStore(tmp_path / "custody")
     long_realm = "very-long-custody-realm-name"

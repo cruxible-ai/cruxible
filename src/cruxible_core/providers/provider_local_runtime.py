@@ -784,12 +784,38 @@ class FileProviderSecretStore:
                 ) from exc
             raise
 
+    @staticmethod
+    def _fsync_dir_path(path: Path) -> None:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
     def _init_root(self) -> None:
         if self._anchor.is_symlink():
             raise ProviderLocalRuntimeRefused(
                 "secret_reference_invalid", "secret store anchor may not be a symlink"
             )
-        self._anchor.mkdir(parents=True, exist_ok=True)
+        missing_ancestors: list[Path] = []
+        cursor = self._anchor
+        while not cursor.exists() and not cursor.is_symlink() and cursor != cursor.parent:
+            missing_ancestors.append(cursor)
+            cursor = cursor.parent
+        for ancestor in reversed(missing_ancestors):
+            if ancestor.is_symlink():
+                raise ProviderLocalRuntimeRefused(
+                    "secret_reference_invalid", "secret store anchor may not be a symlink"
+                )
+            ancestor.mkdir(exist_ok=True)
+            try:
+                self._fsync_dir_path(ancestor.parent)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    ancestor.rmdir()
+                raise
+        if self._anchor != self._anchor.parent and not missing_ancestors:
+            self._fsync_dir_path(self._anchor.parent)
         cur_fd = self._open_anchor_fd()
         try:
             last_idx = len(self._rel_parts) - 1
