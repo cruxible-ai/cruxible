@@ -169,6 +169,7 @@ from cruxible_core.service.discovery.blast_radius import (
     compute_blast_radius,
     compute_subject_blast_radius,
     has_live_dependents,
+    history_prior_digests_lookup,
 )
 from cruxible_core.service.discovery.change_reasons import ChangeReasons
 from cruxible_core.service.discovery.claim_lines import served_claim_value, served_none
@@ -1500,6 +1501,9 @@ def _claim_card(
             projection.typed.connection,
             claim.identity.name,
             claim_digest=None if row is None else row.artifact_digest,
+            predecessor_digest=None if row is None else row.predecessor_digest,
+            revision=int(row.revision) if row is not None else 1,
+            prior_digests=history_prior_digests_lookup(instance, coordinate),
         )
         contenders = tuple(
             cast(ClaimArtifact, projection.typed.source(f"Claim:{item.claim_id}"))
@@ -3459,6 +3463,7 @@ def _dependents(
 ) -> BlastRadius:
     """Bounded transitive ``based_on`` / ``backing_input`` dependents of one Claim or Subject."""
 
+    prior_digests = history_prior_digests_lookup(instance, coordinate)
     with instance.bind_accepted_projection(coordinate) as projection:
         connection = projection.typed.connection
         if resolved.kind == "claim":
@@ -3466,11 +3471,16 @@ def _dependents(
                 connection,
                 (BlastRadiusSeed(_name(resolved.identity), "inspected"),),
                 include_empty=True,
+                prior_digests=prior_digests,
             )
             assert result is not None
             return result
         path = resolved.path or f"subjects/{_name(resolved.identity)}.json"
-        return compute_subject_blast_radius(connection, path)
+        return compute_subject_blast_radius(
+            connection,
+            path,
+            prior_digests=prior_digests,
+        )
 
 
 # -- pairs ----------------------------------------------------------------------------

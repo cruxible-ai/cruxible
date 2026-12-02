@@ -1226,7 +1226,9 @@
                   {
                     "enum": [
                       "node_limit",
-                      "depth_limit"
+                      "depth_limit",
+                      "root_limit",
+                      "scan_limit"
                     ],
                     "type": "string"
                   },
@@ -18180,7 +18182,9 @@
               {
                 "enum": [
                   "node_limit",
-                  "depth_limit"
+                  "depth_limit",
+                  "root_limit",
+                  "scan_limit"
                 ],
                 "type": "string"
               },
@@ -18414,7 +18418,9 @@
               {
                 "enum": [
                   "node_limit",
-                  "depth_limit"
+                  "depth_limit",
+                  "root_limit",
+                  "scan_limit"
                 ],
                 "type": "string"
               },
@@ -79170,7 +79176,9 @@
                   {
                     "enum": [
                       "node_limit",
-                      "depth_limit"
+                      "depth_limit",
+                      "root_limit",
+                      "scan_limit"
                     ],
                     "type": "string"
                   },
@@ -80856,7 +80864,9 @@
                   {
                     "enum": [
                       "node_limit",
-                      "depth_limit"
+                      "depth_limit",
+                      "root_limit",
+                      "scan_limit"
                     ],
                     "type": "string"
                   },

@@ -425,7 +425,13 @@ if TYPE_CHECKING:
         BLAST_RADIUS_DEFAULT_MAX_DEPTH as BLAST_RADIUS_DEFAULT_MAX_DEPTH,
     )
     from cruxible_client.contracts.blast_radius import (
+        BLAST_RADIUS_DEFAULT_MAX_INSPECTED as BLAST_RADIUS_DEFAULT_MAX_INSPECTED,
+    )
+    from cruxible_client.contracts.blast_radius import (
         BLAST_RADIUS_DEFAULT_MAX_NODES as BLAST_RADIUS_DEFAULT_MAX_NODES,
+    )
+    from cruxible_client.contracts.blast_radius import (
+        BLAST_RADIUS_DEFAULT_MAX_ROOTS as BLAST_RADIUS_DEFAULT_MAX_ROOTS,
     )
     from cruxible_client.contracts.blast_radius import (
         BlastRadius as BlastRadius,
@@ -940,9 +946,17 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "cruxible_client.contracts.blast_radius",
         "BLAST_RADIUS_DEFAULT_MAX_DEPTH",
     ),
+    "BLAST_RADIUS_DEFAULT_MAX_INSPECTED": (
+        "cruxible_client.contracts.blast_radius",
+        "BLAST_RADIUS_DEFAULT_MAX_INSPECTED",
+    ),
     "BLAST_RADIUS_DEFAULT_MAX_NODES": (
         "cruxible_client.contracts.blast_radius",
         "BLAST_RADIUS_DEFAULT_MAX_NODES",
+    ),
+    "BLAST_RADIUS_DEFAULT_MAX_ROOTS": (
+        "cruxible_client.contracts.blast_radius",
+        "BLAST_RADIUS_DEFAULT_MAX_ROOTS",
     ),
     "BlastRadius": ("cruxible_client.contracts.blast_radius", "BlastRadius"),
     "BlastRadiusDependent": (
@@ -1480,7 +1494,9 @@ _PRIVATE_EXPORTS: dict[str, tuple[str, str]] = {
 
 __all__ = [
     "BLAST_RADIUS_DEFAULT_MAX_DEPTH",
+    "BLAST_RADIUS_DEFAULT_MAX_INSPECTED",
     "BLAST_RADIUS_DEFAULT_MAX_NODES",
+    "BLAST_RADIUS_DEFAULT_MAX_ROOTS",
     "BlastRadius",
     "BlastRadiusDependent",
     "BlastRadiusEdgeKind",

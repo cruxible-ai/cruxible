@@ -500,6 +500,9 @@ def _build(
         "INSERT INTO review_definitions VALUES (?,?,?)",
         [(digest, position, _json(row)) for position, (_, row) in enumerate(definition_rows)],
     )
+    from cruxible_core.service.discovery.blast_radius import resolve_proposal_slot_targets
+
+    resolved_blast_targets = resolve_proposal_slot_targets(instance, blast_radius_targets)
     connection.execute(
         "INSERT INTO review_builds VALUES (?,?,?,?,?)",
         (
@@ -514,7 +517,7 @@ def _build(
                     "prior_refusal_member_count": prior_refusal_member_count,
                     "cited_captures": sorted(cited),
                     "guided_definitions": sorted(definitions),
-                    "blast_radius_targets": blast_radius_targets,
+                    "blast_radius_targets": resolved_blast_targets,
                     "change_count": len(change_rows),
                     "definition_count": len(definition_rows),
                 }
@@ -777,17 +780,30 @@ def service_review_summary(
         )
         blast_targets = metadata.pop("blast_radius_targets", None)
         if blast_targets is None:
-            blast_targets = (
-                _fallback_blast_radius_targets(
-                    instance,
-                    evidence.read_candidate(digest),
-                    evaluation.evaluated_base_oid,
-                    evaluation.evaluated_tree_oid,
-                    admission.proposal_id,
+            if hasattr(evidence, "read_candidate"):
+                from cruxible_core.service.discovery.blast_radius import (
+                    resolve_proposal_slot_targets,
                 )
-                if hasattr(evidence, "read_candidate")
-                else ()
-            )
+
+                blast_targets = resolve_proposal_slot_targets(
+                    instance,
+                    _fallback_blast_radius_targets(
+                        instance,
+                        evidence.read_candidate(digest),
+                        evaluation.evaluated_base_oid,
+                        evaluation.evaluated_tree_oid,
+                        admission.proposal_id,
+                    ),
+                )
+                persisted = json.loads(built[3])
+                persisted["blast_radius_targets"] = blast_targets
+                with connection:
+                    connection.execute(
+                        "UPDATE review_builds SET metadata=? WHERE candidate=?",
+                        (_json(persisted), cache_key),
+                    )
+            else:
+                blast_targets = ()
         from cruxible_core.service.discovery.blast_radius import proposal_blast_radius
 
         blast_radius = proposal_blast_radius(instance, blast_targets)

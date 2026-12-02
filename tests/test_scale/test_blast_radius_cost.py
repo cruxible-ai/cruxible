@@ -206,3 +206,227 @@ def test_blast_radius_routes_are_flat_in_unrelated_population(
     assert small["answer"] == [(f"{KIND}/dep-b", 1), (f"{KIND}/dep-c", 2), (f"{KIND}/dep-d", 3)]
     for counter in COUNTED:
         assert large[counter] <= small[counter] * RATIO + SLACK[counter], (route, counter, measured)
+
+
+# ---------------------------------------------------------------------------
+# Hub fan-out (live and retired) and wide-Subject root-bound scale guard
+# ---------------------------------------------------------------------------
+
+HUB_SIZES = (60, 600)
+HUB_ROUTES = (
+    "live_hub_blast_radius",
+    "live_hub_card_hint",
+    "retired_hub_blast_radius",
+    "retired_hub_card_hint",
+    "wide_subject_blast_radius",
+)
+
+
+def _hub_db(path: Path, fanout: int) -> Any:
+    import sqlite3
+
+    from cruxible_client.contracts.claims import BASED_ON_CLAIM_PIN_ROLE
+    from cruxible_core.indexes.typed_state import schema_sql
+
+    conn = sqlite3.connect(path)
+    conn.executescript(schema_sql())
+
+    rows: list[tuple[str, str, str, str, str, str, str]] = [
+        (
+            "CLM-livehub",
+            KIND,
+            "live-hub",
+            f"{KIND}.status",
+            "live",
+            "sha256:lh",
+            "subjects/project.work_item/live-hub.json",
+        ),
+        (
+            "CLM-rethub",
+            KIND,
+            "ret-hub",
+            f"{KIND}.status",
+            "live",
+            "sha256:rh",
+            "subjects/project.work_item/ret-hub.json",
+        ),
+    ]
+    for i in range(fanout):
+        rows.append(
+            (
+                f"CLM-ld-{i:05d}",
+                KIND,
+                f"ld-{i:05d}",
+                f"{KIND}.status",
+                "live",
+                f"sha256:ld{i}",
+                f"subjects/{KIND}/ld-{i:05d}.json",
+            )
+        )
+        rows.append(
+            (
+                f"CLM-rd-{i:05d}",
+                KIND,
+                f"rd-{i:05d}",
+                f"{KIND}.status",
+                "retired",
+                f"sha256:rd{i}",
+                f"subjects/{KIND}/rd-{i:05d}.json",
+            )
+        )
+        rows.append(
+            (
+                f"CLM-ws-{i:05d}",
+                KIND,
+                "wide-subj",
+                f"{KIND}.field_{i:05d}",
+                "live",
+                f"sha256:ws{i}",
+                f"subjects/{KIND}/wide-subj.json",
+            )
+        )
+
+    conn.executemany(
+        "INSERT INTO members(path, git_blob_oid, file_digest, byte_length) VALUES (?, ?, ?, 100)",
+        [(f"claims/{cid}.json", "a" * 40, dig) for cid, _, _, _, _, dig, _ in rows],
+    )
+    conn.executemany(
+        """
+        INSERT INTO claims(
+            identity, path, format_tag, artifact_digest, predecessor_digest, revision, lifecycle,
+            statement_digest, claim_type_identity, claim_type_digest,
+            subject_path, subject_selector_scheme, subject_selector_value,
+            predicate, qualifier, role,
+            object_kind, object_path, object_selector_scheme, object_selector_value,
+            literal_type, literal_text, literal_boolean, literal_integer_text, literal_digest,
+            none_of, effective_from_us, effective_until_us, shell_context_digest
+        ) VALUES (
+            ?, ?, 'playbill-claim-v1', ?, NULL, 1, ?,
+            ?, 'ClaimType:test', ?,
+            ?, 'exact', ?,
+            ?, NULL, 'assert',
+            'literal', NULL, NULL, NULL,
+            'string', 'val', NULL, NULL, NULL,
+            NULL, NULL, NULL, NULL
+        )
+        """,
+        [
+            (
+                f"Claim:{cid}",
+                f"claims/{cid}.json",
+                dig,
+                lc,
+                dig,
+                dig,
+                sp,
+                sp,
+                pred,
+            )
+            for cid, _, _, pred, lc, dig, sp in rows
+        ],
+    )
+    conn.executemany(
+        """
+        INSERT INTO pins(
+            source_identity, edge_kind, ordinal, target_identity, target_digest,
+            resolution_status, pin_role
+        ) VALUES (?, 'required_pin', 0, ?, ?, 'resolved', ?)
+        """,
+        [
+            (f"Claim:CLM-ld-{i:05d}", "Claim:CLM-livehub", "sha256:lh", BASED_ON_CLAIM_PIN_ROLE)
+            for i in range(fanout)
+        ]
+        + [
+            (f"Claim:CLM-rd-{i:05d}", "Claim:CLM-rethub", "sha256:rh", BASED_ON_CLAIM_PIN_ROLE)
+            for i in range(fanout)
+        ],
+    )
+    conn.commit()
+    return conn
+
+
+def _run_hub(conn: Any, route: str) -> Any:
+    from cruxible_core.service.discovery.blast_radius import (
+        BlastRadiusSeed,
+        compute_blast_radius,
+        compute_subject_blast_radius,
+        has_live_dependents,
+    )
+
+    if route == "live_hub_blast_radius":
+        res = compute_blast_radius(
+            conn,
+            (BlastRadiusSeed(claim_id="CLM-livehub", trigger="inspected"),),
+            max_nodes=5,
+            include_empty=True,
+        )
+        assert res is not None and len(res.dependents) == 5
+        assert res.truncated is True and res.truncated_reason == "node_limit"
+        return [d.claim for d in res.dependents]
+    if route == "live_hub_card_hint":
+        found = has_live_dependents(conn, "CLM-livehub", claim_digest="sha256:lh")
+        assert found is True
+        return found
+    if route == "retired_hub_blast_radius":
+        res = compute_blast_radius(
+            conn,
+            (BlastRadiusSeed(claim_id="CLM-rethub", trigger="inspected"),),
+            max_nodes=5,
+            max_inspected=32,
+            include_empty=True,
+        )
+        assert res is not None and res.dependents == ()
+        assert res.truncated is True and res.truncated_reason == "scan_limit"
+        return (len(res.dependents), res.truncated_reason)
+    if route == "retired_hub_card_hint":
+        found = has_live_dependents(conn, "CLM-rethub", claim_digest="sha256:rh")
+        assert found is False
+        return found
+    res = compute_subject_blast_radius(
+        conn,
+        f"subjects/{KIND}/wide-subj.json",
+        max_nodes=5,
+        max_roots=5,
+    )
+    assert res is not None and len(res.roots) == 5
+    assert res.truncated is True and res.truncated_reason == "root_limit"
+    return [r.claim for r in res.roots]
+
+
+@pytest.fixture(scope="module")
+def hub_measured(tmp_path_factory: pytest.TempPathFactory) -> Iterator[list[dict[str, Any]]]:
+    root = tmp_path_factory.mktemp("blast-radius-hub-cost")
+    out: list[dict[str, Any]] = []
+    with trace_sqlite(root):
+        for fanout in HUB_SIZES:
+            conn = _hub_db(root / f"hub_{fanout}.sqlite", fanout)
+            try:
+                counts: dict[str, Any] = {}
+                for route in HUB_ROUTES:
+                    _run_hub(conn, route)
+                    with counting(root) as window:
+                        answer = _run_hub(conn, route)
+                    assert not window.unexplained, window.unexplained
+                    counts[route] = {
+                        "answer": answer,
+                        "sql_statements": window.counts["sql_statements"],
+                        "sql_vm_steps": window.counts["sql_vm_steps"],
+                    }
+                out.append(counts)
+            finally:
+                conn.close()
+    yield out
+
+
+@pytest.mark.parametrize("route", HUB_ROUTES)
+def test_blast_radius_is_flat_in_hub_fanout_and_wide_subject_size(
+    hub_measured: list[dict[str, Any]], route: str
+) -> None:
+    small, large = (sized[route] for sized in hub_measured)
+    assert small["answer"] == large["answer"], (small, large)
+    for counter in ("sql_statements", "sql_vm_steps"):
+        assert large[counter] <= small[counter] * RATIO + SLACK[counter], (
+            route,
+            counter,
+            hub_measured,
+        )

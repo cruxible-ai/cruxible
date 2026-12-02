@@ -5442,6 +5442,10 @@ def _service_write(
     if reason is None and status.state == "ready_to_activate":
         from cruxible_core.service.authoring.documents import service_activate_playbill_proposal
 
+        # Compute pre-acceptance blast radius on the still-hot pre-activation head so
+        # newly created same-batch dependents and post-retirement digests never pollute
+        # the preview or trigger a historical projection rebuild.
+        pre_blast_radius = _write_blast_radius(instance, evaluated_at, plan, changes)
         try:
             receipt = service_activate_playbill_proposal(
                 instance,
@@ -5468,6 +5472,7 @@ def _service_write(
                 surface=request.surface,
                 proposal_id=receipt.proposal_id,
             )
+            recompiled_blast_radius = _write_blast_radius(instance, checked_at, plan, changes)
             return WriteOutcome(
                 status="awaiting_approval",
                 changes=changes,
@@ -5477,6 +5482,7 @@ def _service_write(
                 ),
                 coordinate=compact_coordinate(instance, checked_at),
                 approval=approval,
+                blast_radius=recompiled_blast_radius,
                 next=approval.approve or approval.activate,
             )
         if (
@@ -5507,6 +5513,7 @@ def _service_write(
                 subjects_added=subjects_added,
                 proposal=WriteProposalRef(proposal_id=receipt.proposal_id, state="accepted"),
                 candidate=admitted[-1] if admitted else None,
+                blast_radius=pre_blast_radius,
             )
         return WriteOutcome(
             status="refused",
@@ -5717,27 +5724,31 @@ def _evaluated_head(
     )
 
 
+def _skip_reobserve_claims(plan: _Plan) -> frozenset[str]:
+    """Same-value/role restatements that do not change ``based_on`` pins."""
+
+    return frozenset(
+        item.revises
+        for item in plan.changes
+        if item.revises is not None
+        and item.unchanged_outcome is not None
+        and (item.change is None or item.change.based_on is None)
+    )
+
+
 def _write_blast_radius(
     instance: PlaybillInstance,
     coordinate: AcceptedProjectionCoordinate,
     plan: _Plan,
     changes: tuple[ChangeOutcome, ...],
-    *,
-    use_predecessor_digest_for_revised: bool = False,
 ) -> Any:
     from cruxible_core.service.discovery.blast_radius import write_outcome_blast_radius
 
-    skip_reobserve = frozenset(
-        item.revises
-        for item in plan.changes
-        if item.revises is not None and item.unchanged_outcome is not None
-    )
     return write_outcome_blast_radius(
         instance,
         coordinate,
         changes,
-        skip_reobserve_claims=skip_reobserve,
-        use_predecessor_digest_for_revised=use_predecessor_digest_for_revised,
+        skip_reobserve_claims=_skip_reobserve_claims(plan),
     )
 
 
@@ -5752,7 +5763,10 @@ def _accepted(
     subjects_added: tuple[str, ...],
     proposal: WriteProposalRef | None,
     candidate: CandidateRecord | None = None,
+    blast_radius: Any = None,
 ) -> WriteOutcome:
+    from cruxible_core.service.discovery.blast_radius import write_outcome_seeds
+
     coordinate = (
         instance.accepted_coordinate()
         if accepted is None
@@ -5774,13 +5788,10 @@ def _accepted(
         because=request.because,
     )
     first = next((item.subject for item in changes if item.subject is not None), None)
-    blast_radius = _write_blast_radius(
-        instance,
-        coordinate,
-        plan,
-        changes,
-        use_predecessor_digest_for_revised=True,
-    )
+    if blast_radius is not None and not write_outcome_seeds(
+        changes, skip_reobserve_claims=_skip_reobserve_claims(plan)
+    ):
+        blast_radius = None
     return WriteOutcome(
         status="accepted",
         changes=changes,

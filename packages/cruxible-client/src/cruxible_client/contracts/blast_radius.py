@@ -8,6 +8,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 BLAST_RADIUS_DEFAULT_MAX_NODES = 50
 BLAST_RADIUS_DEFAULT_MAX_DEPTH = 10
+BLAST_RADIUS_DEFAULT_MAX_ROOTS = 50
+BLAST_RADIUS_DEFAULT_MAX_INSPECTED = 256
 
 BlastRadiusEdgeKind = Literal["based_on", "backing_input"]
 BlastRadiusTrigger = Literal["revised", "retired", "contended", "inspected"]
@@ -72,14 +74,16 @@ class BlastRadius(_StrictBlastRadiusModel):
     affected_subject_count: int = Field(default=0, ge=0)
     max_depth_reached: int = Field(default=0, ge=0)
     truncated: bool = False
-    truncated_reason: Literal["node_limit", "depth_limit"] | None = Field(
-        default=None, exclude_if=_omit_none
+    truncated_reason: Literal["node_limit", "depth_limit", "root_limit", "scan_limit"] | None = (
+        Field(default=None, exclude_if=_omit_none)
     )
 
 
 __all__ = [
     "BLAST_RADIUS_DEFAULT_MAX_DEPTH",
+    "BLAST_RADIUS_DEFAULT_MAX_INSPECTED",
     "BLAST_RADIUS_DEFAULT_MAX_NODES",
+    "BLAST_RADIUS_DEFAULT_MAX_ROOTS",
     "BlastRadius",
     "BlastRadiusDependent",
     "BlastRadiusEdgeKind",

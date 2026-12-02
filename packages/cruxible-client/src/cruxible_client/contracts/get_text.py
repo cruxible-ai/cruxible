@@ -908,7 +908,7 @@ def blast_radius_lines(
         f"({', '.join(parts)})"
     ]
     for dep in blast_radius.dependents:
-        qual = "" if dep.qualifier is None else f"[{dep.qualifier}]"
+        qual = "" if dep.qualifier is None else f"[{printable(dep.qualifier)}]"
         stale = " [already stale]" if dep.already_stale else ""
         via = _id(dep.via)
         claim = _id(dep.claim)
@@ -917,13 +917,13 @@ def blast_radius_lines(
             f"  {claim}  ({dep.edge_kind} {via}){stale}"
         )
     if blast_radius.truncated:
-        reason = (
-            "node limit"
-            if blast_radius.truncated_reason == "node_limit"
-            else "depth limit"
-            if blast_radius.truncated_reason == "depth_limit"
-            else "limit"
-        )
+        reason_labels = {
+            "node_limit": "node limit",
+            "depth_limit": "depth limit",
+            "root_limit": "root limit",
+            "scan_limit": "scan limit",
+        }
+        reason = reason_labels.get(blast_radius.truncated_reason, "limit")
         lines.append(
             f"  (truncated at {reason}; inspect a Claim with cruxible get <CLM-...> "
             "--detail dependents)"
