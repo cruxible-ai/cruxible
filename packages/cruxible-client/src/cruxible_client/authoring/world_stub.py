@@ -1085,15 +1085,16 @@ def render_world_stub(world: World) -> str:
         "#   from typing import TYPE_CHECKING, cast",
         "#   from cruxible_client import Cruxible, FileEvidence",
         "#   if TYPE_CHECKING: from world import World",
-        '#   w = cast("World", cx.world())',
-        "#   rows = w.<kind>.where(...).select(...).run().rows",
-        '#   a = w.<kind>.define(slug="...").set('
+        "#   with Cruxible.connect() as cx:",
+        '#       w = cast("World", cx.world())',
+        "#       rows = w.<kind>.where(...).select(...).run().rows",
+        '#       a = w.<kind>.define(slug="...").set('
         'field=..., evidence=FileEvidence(file="PATH#ANCHOR"),'
         ' based_on=["kind/id#field"]).add(many_field=...)',
-        '#   b = w.<kind>["id"].edit(field=...)'
+        '#       b = w.<kind>["id"].edit(field=...)'
         '  # or FileEvidence(file="PATH", lines=(10, 20)) for line range',
-        '#   w.write(a, b, because="...")  # atomic multi-subject write',
-        '#   cx.get("kind/id", detail="dependents")  # blast-radius inspection',
+        '#       w.write(a, b, because="...")  # atomic multi-subject write',
+        '#       cx.get("kind/id", detail="dependents")  # blast-radius inspection',
         "",
     ]
     return "\n".join(header) + "\n" + rendered
