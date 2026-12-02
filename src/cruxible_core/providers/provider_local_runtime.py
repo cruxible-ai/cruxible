@@ -511,6 +511,8 @@ class EnvironmentProviderSecretResolver:
                 and unicodedata.normalize("NFC", epoch) == epoch
                 and not any(part in epoch for part in ("/", "\\", "\x00"))
                 and epoch not in {".", ".."}
+                and key
+                == f"{_ENV_SECRET_PREFIX}{identity_digest}_{len(raw_epoch)}_{raw_epoch.hex()}"
             ):
                 index.setdefault(identity_digest, {})[epoch] = key
         self._index = index
@@ -555,6 +557,7 @@ def provider_environment_secret_key(reference: ProviderSecretReference) -> str:
 _META_DIR_NAME = ".meta"
 _ACTIVE_DIR_NAME = "active"
 _LIVE_DIR_NAME = "live"
+_PENDING_DIR_NAME = ".pending"
 _TMP_DIR_NAME = ".tmp"
 _ITEMS_DIR_NAME = "items"
 _LOCK_FILE_NAME = ".lock"
@@ -1143,6 +1146,218 @@ class FileProviderSecretStore:
         finally:
             os.close(meta_fd)
 
+    def _set_pending(self, meta_fd: int, digest: str) -> None:
+        pending_fd = self._ensure_child_dir(meta_fd, _PENDING_DIR_NAME)
+        try:
+            fd = os.open(
+                digest,
+                os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+                dir_fd=pending_fd,
+            )
+            try:
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+            os.fsync(pending_fd)
+        finally:
+            os.close(pending_fd)
+
+    def _clear_pending(self, meta_fd: int, digest: str) -> None:
+        pending_fd = self._open_child_dir(meta_fd, _PENDING_DIR_NAME)
+        if pending_fd is None:
+            return
+        try:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(digest, dir_fd=pending_fd)
+            os.fsync(pending_fd)
+        finally:
+            os.close(pending_fd)
+
+    def _has_pending_fd(self, root_fd: int, digest: str) -> bool:
+        meta_fd = self._open_child_dir(root_fd, _META_DIR_NAME)
+        if meta_fd is None:
+            return False
+        try:
+            pending_fd = self._open_child_dir(meta_fd, _PENDING_DIR_NAME)
+            if pending_fd is None:
+                return False
+            try:
+                try:
+                    st = os.lstat(digest, dir_fd=pending_fd)
+                except FileNotFoundError:
+                    return False
+                if stat.S_ISLNK(st.st_mode):
+                    raise ProviderLocalRuntimeRefused(
+                        "secret_reference_invalid",
+                        "secret custody pending marker may not be a symlink",
+                    )
+                return True
+            finally:
+                os.close(pending_fd)
+        finally:
+            os.close(meta_fd)
+
+    def _reconcile_digest(self, root_fd: int, meta_fd: int, digest: str) -> None:
+        """Reconcile active pointer, live markers, and material files from authoritative .meta."""
+
+        meta = self._read_meta_file(meta_fd, f"{digest}.json")
+        if meta is None:
+            active_fd = self._open_child_dir(meta_fd, _ACTIVE_DIR_NAME)
+            if active_fd is not None:
+                try:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(f"{digest}.json", dir_fd=active_fd)
+                    os.fsync(active_fd)
+                finally:
+                    os.close(active_fd)
+            live_fd = self._open_child_dir(meta_fd, _LIVE_DIR_NAME)
+            if live_fd is not None:
+                try:
+                    item_live_fd = self._open_child_dir(live_fd, digest)
+                    if item_live_fd is not None:
+                        try:
+                            for entry in os.listdir(item_live_fd):
+                                with contextlib.suppress(FileNotFoundError):
+                                    os.unlink(entry, dir_fd=item_live_fd)
+                        finally:
+                            os.close(item_live_fd)
+                    with contextlib.suppress(OSError):
+                        os.rmdir(digest, dir_fd=live_fd)
+                finally:
+                    os.close(live_fd)
+            items_fd = self._open_child_dir(root_fd, _ITEMS_DIR_NAME)
+            if items_fd is not None:
+                try:
+                    item_fd = self._open_child_dir(items_fd, digest)
+                    if item_fd is not None:
+                        try:
+                            for entry in os.listdir(item_fd):
+                                with contextlib.suppress(FileNotFoundError):
+                                    os.unlink(entry, dir_fd=item_fd)
+                        finally:
+                            os.close(item_fd)
+                    with contextlib.suppress(OSError):
+                        os.rmdir(digest, dir_fd=items_fd)
+                finally:
+                    os.close(items_fd)
+            os.fsync(meta_fd)
+            self._clear_pending(meta_fd, digest)
+            return
+
+        realm = meta["realm"]
+        name = meta["name"]
+        live_epochs = list(meta["live_epochs"])
+        active = meta["active"]
+        active_fd = self._ensure_child_dir(meta_fd, _ACTIVE_DIR_NAME)
+        try:
+            self._write_json_atomic(
+                active_fd,
+                f"{digest}.json",
+                {"version": 1, "realm": realm, "name": name, "active": active},
+                sync_dir=True,
+            )
+        finally:
+            os.close(active_fd)
+
+        expected_markers = {_live_marker_filename(item) for item in live_epochs}
+        if expected_markers:
+            live_fd = self._ensure_child_dir(meta_fd, _LIVE_DIR_NAME)
+            try:
+                item_live_fd = self._ensure_child_dir(live_fd, digest)
+                try:
+                    existing_markers = set(os.listdir(item_live_fd))
+                    for stale in existing_markers - expected_markers:
+                        with contextlib.suppress(FileNotFoundError):
+                            os.unlink(stale, dir_fd=item_live_fd)
+                    for needed in expected_markers - existing_markers:
+                        fd = os.open(
+                            needed,
+                            os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
+                            0o600,
+                            dir_fd=item_live_fd,
+                        )
+                        try:
+                            os.fchmod(fd, 0o600)
+                        finally:
+                            os.close(fd)
+                    os.fsync(item_live_fd)
+                finally:
+                    os.close(item_live_fd)
+            finally:
+                os.close(live_fd)
+        else:
+            live_fd = self._open_child_dir(meta_fd, _LIVE_DIR_NAME)
+            if live_fd is not None:
+                try:
+                    item_live_fd = self._open_child_dir(live_fd, digest)
+                    if item_live_fd is not None:
+                        try:
+                            for entry in os.listdir(item_live_fd):
+                                with contextlib.suppress(FileNotFoundError):
+                                    os.unlink(entry, dir_fd=item_live_fd)
+                        finally:
+                            os.close(item_live_fd)
+                    with contextlib.suppress(OSError):
+                        os.rmdir(digest, dir_fd=live_fd)
+                finally:
+                    os.close(live_fd)
+
+        expected_items = {_epoch_filename(item) for item in live_epochs}
+        items_fd = self._open_child_dir(root_fd, _ITEMS_DIR_NAME)
+        if items_fd is not None:
+            try:
+                item_fd = self._open_child_dir(items_fd, digest)
+                if item_fd is not None:
+                    try:
+                        for entry in os.listdir(item_fd):
+                            if entry not in expected_items:
+                                with contextlib.suppress(FileNotFoundError):
+                                    os.unlink(entry, dir_fd=item_fd)
+                        os.fsync(item_fd)
+                    finally:
+                        os.close(item_fd)
+                if not expected_items:
+                    with contextlib.suppress(OSError):
+                        os.rmdir(digest, dir_fd=items_fd)
+            finally:
+                os.close(items_fd)
+
+        os.fsync(meta_fd)
+        self._clear_pending(meta_fd, digest)
+
+    def _reconcile_if_pending(self, digest: str) -> None:
+        with self._locked() as (root_fd, meta_fd):
+            if self._has_pending_fd(root_fd, digest):
+                self._reconcile_digest(root_fd, meta_fd, digest)
+
+    def _reconcile_all_pending_if_any(self, root_fd: int) -> None:
+        meta_fd = self._open_child_dir(root_fd, _META_DIR_NAME)
+        if meta_fd is None:
+            return
+        try:
+            pending_fd = self._open_child_dir(meta_fd, _PENDING_DIR_NAME)
+            if pending_fd is None:
+                return
+            try:
+                entries = [e for e in os.listdir(pending_fd) if not e.startswith(".")]
+            finally:
+                os.close(pending_fd)
+        finally:
+            os.close(meta_fd)
+        if not entries:
+            return
+        with self._locked() as (locked_root_fd, locked_meta_fd):
+            pending_fd = self._open_child_dir(locked_meta_fd, _PENDING_DIR_NAME)
+            if pending_fd is None:
+                return
+            try:
+                live_entries = [e for e in os.listdir(pending_fd) if not e.startswith(".")]
+            finally:
+                os.close(pending_fd)
+            for digest in sorted(live_entries):
+                self._reconcile_digest(locked_root_fd, locked_meta_fd, digest)
+
     def _write_epoch_exclusive(
         self,
         root_fd: int,
@@ -1247,7 +1462,10 @@ class FileProviderSecretStore:
         if epoch is not None:
             ProviderSecretReference(realm=realm, name=name, epoch=epoch, resolver_kind="file")
             _validate_store_component(epoch, "epoch")
+        digest = _identity_digest(realm, name)
         with self._locked() as (root_fd, meta_fd):
+            if self._has_pending_fd(root_fd, digest):
+                self._reconcile_digest(root_fd, meta_fd, digest)
             meta = self._read_meta(meta_fd, realm, name)
             if meta is None:
                 used: set[str] = set()
@@ -1287,6 +1505,7 @@ class FileProviderSecretStore:
             new_next_seq = max(next_seq, chosen_next)
             new_active = chosen_epoch if set_active else current_active
             meta_published = False
+            self._set_pending(meta_fd, digest)
             active_fd = self._ensure_child_dir(meta_fd, _ACTIVE_DIR_NAME)
             active_filename = self._meta_filename(realm, name)
             active_tmp: str | None = None
@@ -1326,9 +1545,11 @@ class FileProviderSecretStore:
                     sync_dir=True,
                     on_published=_on_meta_published,
                 )
+                self._clear_pending(meta_fd, digest)
             except BaseException:
                 if not meta_published:
                     self._cleanup_uncommitted_epoch(root_fd, realm, name, chosen_epoch)
+                    self._clear_pending(meta_fd, digest)
                 raise
             finally:
                 if active_tmp is not None:
@@ -1389,8 +1610,11 @@ class FileProviderSecretStore:
         _validate_store_component(reference.realm, "realm")
         _validate_store_component(reference.name, "name")
         _validate_store_component(reference.epoch, "epoch")
+        digest = _identity_digest(reference.realm, reference.name)
         root_fd = self._open_root_fd()
         try:
+            if self._has_pending_fd(root_fd, digest):
+                self._reconcile_if_pending(digest)
             if not self._live_marker_exists_fd(
                 root_fd, reference.realm, reference.name, reference.epoch
             ):
@@ -1405,8 +1629,11 @@ class FileProviderSecretStore:
         ProviderSecretBindingIdentity(realm=realm, name=name)
         _validate_store_component(realm, "realm")
         _validate_store_component(name, "name")
+        digest = _identity_digest(realm, name)
         root_fd = self._open_root_fd()
         try:
+            if self._has_pending_fd(root_fd, digest):
+                self._reconcile_if_pending(digest)
             meta_fd = self._open_child_dir(root_fd, _META_DIR_NAME)
             if meta_fd is None:
                 return None
@@ -1441,6 +1668,7 @@ class FileProviderSecretStore:
         entries: list[dict[str, Any]] = []
         root_fd = self._open_root_fd()
         try:
+            self._reconcile_all_pending_if_any(root_fd)
             meta_fd = self._open_child_dir(root_fd, _META_DIR_NAME)
             if meta_fd is None:
                 return ()
@@ -1489,7 +1717,10 @@ class FileProviderSecretStore:
             ProviderSecretBindingIdentity(realm=realm, name=name)
         _validate_store_component(realm, "realm")
         _validate_store_component(name, "name")
+        digest = _identity_digest(realm, name)
         with self._locked() as (root_fd, meta_fd):
+            if self._has_pending_fd(root_fd, digest):
+                self._reconcile_digest(root_fd, meta_fd, digest)
             meta = self._read_meta(meta_fd, realm, name)
             if meta is None:
                 return ()
@@ -1497,7 +1728,6 @@ class FileProviderSecretStore:
             targets = live_before if epoch is None else ([epoch] if epoch in live_before else [])
             if not targets:
                 return ()
-            digest = _identity_digest(realm, name)
             # Verify existing target material files are regular files (not symlinks)
             # before modifying metadata. Missing files or missing item directories are
             # reconciled cleanly so retries always converge.
@@ -1531,6 +1761,8 @@ class FileProviderSecretStore:
             # Stage active pointer and commit authoritative deletion metadata FIRST so
             # a pre-publish metadata failure leaves existing material untouched and
             # retryable; post-publish cleanup runs immediately after rename before fsync.
+            meta_published = False
+            self._set_pending(meta_fd, digest)
             active_fd = self._ensure_child_dir(meta_fd, _ACTIVE_DIR_NAME)
             active_filename = self._meta_filename(realm, name)
             active_tmp: str | None = None
@@ -1541,6 +1773,8 @@ class FileProviderSecretStore:
                 )
 
                 def _on_delete_published() -> None:
+                    nonlocal meta_published
+                    meta_published = True
                     assert active_tmp is not None
                     os.replace(
                         active_tmp,
@@ -1584,6 +1818,11 @@ class FileProviderSecretStore:
                     sync_dir=True,
                     on_published=_on_delete_published,
                 )
+                self._clear_pending(meta_fd, digest)
+            except BaseException:
+                if not meta_published:
+                    self._clear_pending(meta_fd, digest)
+                raise
             finally:
                 if active_tmp is not None:
                     with contextlib.suppress(FileNotFoundError):
@@ -1595,8 +1834,11 @@ class FileProviderSecretStore:
         _validate_store_component(reference.realm, "realm")
         _validate_store_component(reference.name, "name")
         _validate_store_component(reference.epoch, "epoch")
+        digest = _identity_digest(reference.realm, reference.name)
         root_fd = self._open_root_fd()
         try:
+            if self._has_pending_fd(root_fd, digest):
+                self._reconcile_if_pending(digest)
             if not self._live_marker_exists_fd(
                 root_fd, reference.realm, reference.name, reference.epoch
             ):

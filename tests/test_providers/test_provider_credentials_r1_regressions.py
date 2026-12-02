@@ -739,7 +739,7 @@ def test_r2_file_admission_is_o1_independent_of_rotation_history(
         work_counts.append((lstat_n, loads_n, sort_n, read_meta_n))
 
     assert work_counts[0] == work_counts[1]
-    assert work_counts[0] == (3, 1, 0, 0)
+    assert work_counts[0] == (5, 1, 0, 0)
 
     # Environment resolver must also do O(1) work (zero sort-key calls) for 5 vs 50
     # retained epochs of the SAME credential.
@@ -880,6 +880,105 @@ def test_r3_interrupted_rotation_fsync_and_deletion_reconciliation(
     assert ghost_store.delete("demo", "ghost") == ("1",)
     assert ghost_store.list() == ()
     assert ghost_store.active_epoch("demo", "ghost") is None
+
+
+def test_r4_active_pointer_rename_eio_reconciles_on_reopen_for_delete_and_rotate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+
+    orig_replace = os.replace
+
+    # 1. EIO on the second os.replace (into .meta/active) during delete() of epoch 1.
+    del_custody = tmp_path / "custody-del-eio"
+    del_store = FileProviderSecretStore(del_custody)
+    ref1 = del_store.store_next("demo", "delkey", "secret-1")
+    meta_filename = del_store._meta_filename("demo", "delkey")
+    replace_count = 0
+
+    def fail_second_replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        nonlocal replace_count
+        if dst == meta_filename:
+            replace_count += 1
+            if replace_count == 2:
+                raise OSError(errno.EIO, "simulated EIO on active pointer rename")
+        orig_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", fail_second_replace)
+    with pytest.raises(OSError, match="simulated EIO"):
+        del_store.delete("demo", "delkey")
+    monkeypatch.setattr(os, "replace", orig_replace)
+
+    # Reopen and query active_epoch() FIRST (before list/delete): must reconcile pending
+    # deletion so active_epoch, exists, resolve, and list ALL agree epoch 1 is gone.
+    reopened_del = FileProviderSecretStore(del_custody)
+    assert reopened_del.active_epoch("demo", "delkey") is None
+    assert reopened_del.exists(ref1) is False
+    with pytest.raises(ProviderLocalRuntimeRefused) as res_exc:
+        reopened_del.resolve(ref1)
+    assert res_exc.value.code == "secret_epoch_unavailable"
+    assert reopened_del.list() == ()
+
+    # 2. Same EIO on .meta/active rename during rotation 1 -> 2.
+    rot_custody = tmp_path / "custody-rot-eio"
+    rot_store = FileProviderSecretStore(rot_custody)
+    rot_ref1 = rot_store.store_next("demo", "rotkey", "v1")
+    rot_meta_filename = rot_store._meta_filename("demo", "rotkey")
+    rot_replace_count = 0
+
+    def fail_rot_active_replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        nonlocal rot_replace_count
+        if dst == rot_meta_filename:
+            rot_replace_count += 1
+            if rot_replace_count == 2:
+                raise OSError(errno.EIO, "simulated EIO on rotation active rename")
+        orig_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", fail_rot_active_replace)
+    with pytest.raises(OSError, match="simulated EIO"):
+        rot_store.store_next("demo", "rotkey", "v2")
+    monkeypatch.setattr(os, "replace", orig_replace)
+
+    # Reopen and build_plan() FIRST: must reconcile pending rotation and select epoch 2.
+    reopened_rot = FileProviderSecretStore(rot_custody)
+    registry = ProviderSecretResolverRegistry((reopened_rot,))
+    plan = registry.build_plan({"tok": LineSecretRef(realm="demo", name="rotkey")})
+    assert plan.references[0].epoch == "2"
+    rot_ref2 = ProviderSecretReference(realm="demo", name="rotkey", epoch="2", resolver_kind="file")
+    assert reopened_rot.active_epoch("demo", "rotkey") == "2"
+    assert reopened_rot.exists(rot_ref2) is True
+    assert reopened_rot.resolve(rot_ref2) == "v2"
+    assert reopened_rot.resolve(rot_ref1) == "v1"
+    assert [(r.epoch, r.active) for r in reopened_rot.list()] == [("1", False), ("2", True)]
+
+
+def test_r4_environment_resolver_ignores_non_canonical_key_spellings() -> None:
+    ref = ProviderSecretReference(
+        realm="demo", name="envkey", epoch="1", resolver_kind="environment"
+    )
+    canonical = provider_environment_secret_key(ref)
+    assert canonical.endswith("_1_31")
+    leading_zero = canonical.removesuffix("_1_31") + "_01_31"
+
+    ref_a = ProviderSecretReference(
+        realm="demo", name="envkey", epoch="j", resolver_kind="environment"
+    )
+    canonical_a = provider_environment_secret_key(ref_a)
+    assert canonical_a.endswith("_1_6a")
+    uppercase_hex = canonical_a.removesuffix("_1_6a") + "_1_6A"
+
+    resolver = EnvironmentProviderSecretResolver(
+        {leading_zero: "bad-zero", uppercase_hex: "bad-upper"}
+    )
+    assert resolver.active_epoch("demo", "envkey") is None
+    assert resolver.exists(ref) is False
+    assert resolver.exists(ref_a) is False
+    registry = ProviderSecretResolverRegistry((resolver,))
+    with pytest.raises(ProviderLocalRuntimeRefused) as exc:
+        registry.build_plan(
+            {"tok": LineSecretRef(realm="demo", name="envkey", resolver_kind="environment")}
+        )
+    assert exc.value.code == "secret_epoch_unavailable"
 
 
 def test_r2_bundle_limit_measured_on_exact_slot_keyed_child_payload(tmp_path: Path) -> None:
