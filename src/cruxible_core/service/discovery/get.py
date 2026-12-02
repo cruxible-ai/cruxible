@@ -4306,35 +4306,44 @@ def _why(
 # -- entry point ----------------------------------------------------------------------------
 
 
+def _consumed_ledger_path(resolved: ResolvedRef) -> str | None:
+    """Exact Git ledger path for consumption logging (never derives from display/slot refs)."""
+
+    if resolved.kind == "claim":
+        return resolved.path or claim_path(_name(resolved.identity))
+    if resolved.kind == "subject":
+        return resolved.path or f"subjects/{_name(resolved.identity)}.json"
+    if resolved.kind == "claim_type":
+        from cruxible_client.contracts.claim_types import claim_type_path
+
+        return resolved.path or claim_type_path(_name(resolved.identity))
+    if resolved.kind == "query":
+        from cruxible_client.contracts.query.definitions import query_definition_path
+
+        return resolved.path or query_definition_path(_name(resolved.identity))
+    return None
+
+
 @projection_request
 @positioned_read
-def service_playbill_get(
+def service_playbill_get_with_path(
     instance: PlaybillInstance,
     *,
     request: GetRequest,
     access: BodyAccessContext,
     viewer: OperationalViewer | None = None,
     subject_suggestions: bool = True,
-) -> GetResult:
-    """Resolve one reference and answer it at one ``detail`` level.
-
-    ``access`` is the reader's body access: Document bodies at the read tier,
-    a restricted CaptureKind's envelope and cited spans only with
-    ``can_read_restricted`` (C14). Claim values are never withheld. ``viewer`` is the
-    authenticated reader: a Line or run card names a runtime arming
-    credential only to that credential or an admin (``None`` sees none).
-    Only the SDK-internal batch reader may disable ``subject_suggestions``;
-    ordinary public get always keeps its nearest-name repair suggestions.
-    """
+) -> tuple[GetResult, str | None]:
+    """Resolve one reference, answer it at ``detail``, and return its ledger consumption path."""
 
     if request.ref.startswith("file:"):
         from cruxible_core.service.authoring.doc_writes import read_doc_edits
 
-        return read_doc_edits(instance, request=request, access=access)
+        return read_doc_edits(instance, request=request, access=access), None
     if request.detail == "backlinks":
-        return _get_backlinks(instance, request, access=access)
+        return _get_backlinks_with_path(instance, request, access=access)
     if request.detail == "notes":
-        return _get_notes(instance, request, access=access)
+        return _get_notes_with_path(instance, request, access=access)
     continuation, at = _history_continuation(instance, request)
     coordinate = resolve_read_coordinate(instance, at)
     evaluation_time = (
@@ -4601,7 +4610,7 @@ def service_playbill_get(
         fields["accepted_coordinate"] = ClientCoordinate.model_validate(
             served.model_dump(mode="json")
         )
-    return GetResult(
+    result = GetResult(
         ref=target.display,
         kind=target.kind,
         detail=request.detail,
@@ -4609,14 +4618,44 @@ def service_playbill_get(
         evaluation_time=evaluation_time,
         **fields,
     )
+    return result, _consumed_ledger_path(target)
 
 
-def _get_backlinks(
+def service_playbill_get(
+    instance: PlaybillInstance,
+    *,
+    request: GetRequest,
+    access: BodyAccessContext,
+    viewer: OperationalViewer | None = None,
+    subject_suggestions: bool = True,
+) -> GetResult:
+    """Resolve one reference and answer it at one ``detail`` level.
+
+    ``access`` is the reader's body access: Document bodies at the read tier,
+    a restricted CaptureKind's envelope and cited spans only with
+    ``can_read_restricted`` (C14). Claim values are never withheld. ``viewer`` is the
+    authenticated reader: a Line or run card names a runtime arming
+    credential only to that credential or an admin (``None`` sees none).
+    Only the SDK-internal batch reader may disable ``subject_suggestions``;
+    ordinary public get always keeps its nearest-name repair suggestions.
+    """
+
+    result, _path = service_playbill_get_with_path(
+        instance,
+        request=request,
+        access=access,
+        viewer=viewer,
+        subject_suggestions=subject_suggestions,
+    )
+    return result
+
+
+def _get_backlinks_with_path(
     instance: PlaybillInstance,
     request: GetRequest,
     *,
     access: BodyAccessContext,
-) -> GetResult:
+) -> tuple[GetResult, str | None]:
     """``detail="backlinks"`` (D-R32): one page of the backlinks read, as a ``get`` answer.
 
     The page is the ``backlinks`` read's own keyset page (and cursor), so it
@@ -4648,16 +4687,19 @@ def _get_backlinks(
         fields["accepted_coordinate"] = ClientCoordinate.model_validate(
             AcceptedCoordinate.from_internal(coordinate).model_dump(mode="json")
         )
-    return GetResult(
-        ref=resolved.display,
-        kind=resolved.kind,
-        detail="backlinks",
-        backlinks=GetBacklinks(target=page.target, links=page.links, withheld=page.withheld),
-        truncated=page.truncated,
-        next_cursor=page.next_cursor,
-        coordinate=page.coordinate,
-        evaluation_time=request.evaluation_time or utc_now(),
-        **fields,
+    return (
+        GetResult(
+            ref=resolved.display,
+            kind=resolved.kind,
+            detail="backlinks",
+            backlinks=GetBacklinks(target=page.target, links=page.links, withheld=page.withheld),
+            truncated=page.truncated,
+            next_cursor=page.next_cursor,
+            coordinate=page.coordinate,
+            evaluation_time=request.evaluation_time or utc_now(),
+            **fields,
+        ),
+        _consumed_ledger_path(resolved),
     )
 
 
@@ -4672,12 +4714,12 @@ def _render_section(file: str, section: tuple[str, ...]) -> str:
     return f"cruxible section {shlex.quote(f'{file}#' + '/'.join(section))}"
 
 
-def _get_notes(
+def _get_notes_with_path(
     instance: PlaybillInstance,
     request: GetRequest,
     *,
     access: BodyAccessContext,
-) -> GetResult:
+) -> tuple[GetResult, str | None]:
     """``detail="notes"``: one page of the notes about a Subject, as section pointers.
 
     A page of the note rows of the backlink index for this one Subject, and one
@@ -4714,25 +4756,28 @@ def _get_notes(
         fields["accepted_coordinate"] = ClientCoordinate.model_validate(
             AcceptedCoordinate.from_internal(coordinate).model_dump(mode="json")
         )
-    return GetResult(
-        ref=resolved.display,
-        kind=resolved.kind,
-        detail="notes",
-        notes=GetNotes(
-            target=page.target,
-            notes=page.notes,
-            withheld=page.withheld,
-            next=tuple(
-                _render_section(link.file, link.section)
-                for link in page.notes
-                if link.file is not None and link.section is not None
+    return (
+        GetResult(
+            ref=resolved.display,
+            kind=resolved.kind,
+            detail="notes",
+            notes=GetNotes(
+                target=page.target,
+                notes=page.notes,
+                withheld=page.withheld,
+                next=tuple(
+                    _render_section(link.file, link.section)
+                    for link in page.notes
+                    if link.file is not None and link.section is not None
+                ),
             ),
+            truncated=page.truncated,
+            next_cursor=page.next_cursor,
+            coordinate=page.coordinate,
+            evaluation_time=request.evaluation_time or utc_now(),
+            **fields,
         ),
-        truncated=page.truncated,
-        next_cursor=page.next_cursor,
-        coordinate=page.coordinate,
-        evaluation_time=request.evaluation_time or utc_now(),
-        **fields,
+        _consumed_ledger_path(resolved),
     )
 
 
@@ -4740,4 +4785,5 @@ __all__ = [
     "ResolvedRef",
     "resolve_get_ref",
     "service_playbill_get",
+    "service_playbill_get_with_path",
 ]
