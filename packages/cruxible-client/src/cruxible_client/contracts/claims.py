@@ -35,6 +35,7 @@ from cruxible_client.contracts.captures import (
     DIRECT_SELF_ASSERTED_CONTRACT_ID,
     FOREIGN_SOURCE_COORDINATE_TYPE,
     FOREIGN_SOURCE_SELECTOR_TYPE,
+    SNAPSHOT_SOURCE_COORDINATE_TYPE,
     AcceptedCaptureContract,
     CaptureContractV1,
     CaptureEnvelopeAny,
@@ -62,6 +63,7 @@ from cruxible_client.contracts.captures import (
     is_coordinator_self_source_contract,
     parse_capture_envelope,
     producer_version_admitted,
+    snapshot_source_contract_id,
     verify_capture,
 )
 from cruxible_client.contracts.captures import (
@@ -1102,26 +1104,33 @@ def _resolve_cited_source_window(
 ) -> CitedSourceWindow | None:
     source = envelope.source
     commitment = envelope.commitment
-    if isinstance(source, ExternalSourceReference) and (
-        source.coordinate_type == FOREIGN_SOURCE_COORDINATE_TYPE
-    ):
+    if isinstance(source, ExternalSourceReference) and source.coordinate_type in {
+        FOREIGN_SOURCE_COORDINATE_TYPE,
+        SNAPSHOT_SOURCE_COORDINATE_TYPE,
+    }:
         coordinate = source.coordinate if isinstance(source.coordinate, Mapping) else {}
         selector = source.selector if isinstance(source.selector, Mapping) else {}
-        window = selector.get("working_selection", selector)
+        if source.coordinate_type == SNAPSHOT_SOURCE_COORDINATE_TYPE:
+            window = selector.get("snapshot_selection", selector)
+        else:
+            window = selector.get("working_selection", selector)
         page_digest = coordinate.get("source_content_digest")
+        mode = window.get("mode") if isinstance(window, Mapping) else None
         start = window.get("start_byte") if isinstance(window, Mapping) else None
         end = window.get("end_byte") if isinstance(window, Mapping) else None
-        if (
-            isinstance(page_digest, str)
-            and isinstance(start, int)
-            and isinstance(end, int)
-            and not isinstance(start, bool)
-            and not isinstance(end, bool)
-            and store.verify(page_digest)
-        ):
+        if isinstance(page_digest, str) and store.verify(page_digest):
             page = store.read(page_digest, access=_WINDOW_ACCESS)
-            if len(page) == coordinate.get("source_byte_length") and 0 <= start <= end <= len(page):
-                return CitedSourceWindow(source.source_identity, page, start, end)
+            if len(page) == coordinate.get("source_byte_length"):
+                if source.coordinate_type == SNAPSHOT_SOURCE_COORDINATE_TYPE and mode == "whole":
+                    return CitedSourceWindow(source.source_identity, page, 0, len(page))
+                if (
+                    isinstance(start, int)
+                    and isinstance(end, int)
+                    and not isinstance(start, bool)
+                    and not isinstance(end, bool)
+                    and 0 <= start <= end <= len(page)
+                ):
+                    return CitedSourceWindow(source.source_identity, page, start, end)
         if commitment.materialization == "cas" and store.verify(commitment.digest):
             selected = store.read(commitment.digest, access=_WINDOW_ACCESS)
             return CitedSourceWindow(
@@ -1250,7 +1259,7 @@ def _verified_catalog_bound_shape(
     *,
     envelope: CaptureEnvelopeAny | None,
     historical_capture_contract: Callable[[str], AcceptedCaptureContract | None] | None,
-) -> CaptureShape | Literal["coordinator_self_source"] | None:
+) -> CaptureShape | Literal["coordinator_self_source", "snapshot_source"] | None:
     """The contract's own declared shape, but only once verified catalog-bound.
 
     Byte-identity with ``foreign_source_capture_contract``'s deterministic
@@ -1290,7 +1299,11 @@ def _verified_catalog_bound_shape(
     if logical_source is None:
         return None
     try:
-        expected_identity = foreign_source_contract_id(logical_source)
+        expected_identity = (
+            snapshot_source_contract_id(logical_source)
+            if shape == "snapshot_source"
+            else foreign_source_contract_id(logical_source)
+        )
     except FormatError:
         return None
     if expected_identity != contract.identity.name:
@@ -1309,7 +1322,7 @@ def _lazily_verified_shape(
     *,
     envelope: CaptureEnvelopeAny | None,
     historical_capture_contract: Callable[[str], AcceptedCaptureContract | None] | None,
-) -> CaptureShape | Literal["coordinator_self_source"] | None:
+) -> CaptureShape | Literal["coordinator_self_source", "snapshot_source"] | None:
     """``_verified_catalog_bound_shape``, skipped unless some rule could need it.
 
     The guard (``_policy_needs_verified_shape``) is a lookup-free scan of

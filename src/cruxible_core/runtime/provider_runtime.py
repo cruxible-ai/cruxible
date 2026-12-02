@@ -64,7 +64,7 @@ from cruxible_core.runtime.instance import PlaybillInstance
 from cruxible_core.storage.preview_fence import refuse_write_while_previewing
 
 PROVIDER_RUNTIME_CONFIG_PATH = Path("daemon/provider-runtime.json")
-DEFAULT_UPLOAD_MAX_BYTES = 8 * 1024 * 1024
+DEFAULT_UPLOAD_MAX_BYTES = 16 * 1024 * 1024
 MAX_UPLOAD_MAX_BYTES = 1024 * 1024 * 1024
 DEFAULT_UPLOAD_SESSION_SECONDS = 3_600.0
 DEFAULT_UPLOAD_MAX_OPEN_SESSIONS = 8

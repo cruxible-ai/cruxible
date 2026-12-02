@@ -102,6 +102,7 @@ from cruxible_client.contracts.provider_installation import (
 from cruxible_client.contracts.query.definitions import query_definition_path
 from cruxible_client.contracts.repairs import RepairOperation
 from cruxible_client.contracts.runbooks import RunbookPreview, RunbookRunRequest, RunbookRunResult
+from cruxible_client.contracts.sources import SourceClass, SourceListResponse
 from cruxible_client.contracts.temporal import format_datetime, utc_now
 from cruxible_client.contracts.types import (
     CompilerCoordinate,
@@ -1037,11 +1038,13 @@ def playbill_capture_upload_open(
 
     check_permission("cruxible_body_store", instance_id=instance_id)
     principal_id = _actor_id(instance_id)
-    return (
-        get_playbill_manager()
-        .upload_store(instance_id)
-        .open(principal_id=principal_id, request=request, now=utc_now())
-    )
+    manager = get_playbill_manager()
+    if request.target == "cas":
+        _require_writer(instance_id)
+        store = manager.body_upload_store(instance_id)
+    else:
+        store = manager.upload_store(instance_id)
+    return store.open(principal_id=principal_id, request=request, now=utc_now())
 
 
 def playbill_capture_upload_status(instance_id: str, upload_id: str) -> CaptureUploadSession:
@@ -1051,7 +1054,7 @@ def playbill_capture_upload_status(instance_id: str, upload_id: str) -> CaptureU
     principal_id = _actor_id(instance_id)
     return (
         get_playbill_manager()
-        .upload_store(instance_id)
+        .upload_store_for_session(instance_id, upload_id)
         .session(principal_id=principal_id, upload=upload_id, now=utc_now())
     )
 
@@ -1065,10 +1068,74 @@ def playbill_capture_upload_part(
     principal_id = _actor_id(instance_id)
     return (
         get_playbill_manager()
-        .upload_store(instance_id)
+        .upload_store_for_session(instance_id, upload_id)
         .put_part(
             principal_id=principal_id, upload=upload_id, part=part, content=content, now=utc_now()
         )
+    )
+
+
+def playbill_capture_upload_complete_cas(
+    instance_id: str, upload_id: str
+) -> contracts.CasObjectResult:
+    """Assemble a CAS-targeted chunked upload, verify its sha256, and store in CAS."""
+
+    check_permission("cruxible_body_store", instance_id=instance_id)
+    _require_writer(instance_id)
+    principal_id = _actor_id(instance_id)
+    manager = get_playbill_manager()
+    store = manager.body_upload_store(instance_id)
+    with store.staged_bytes(principal_id=principal_id, upload=upload_id, now=utc_now()) as (
+        content,
+        _session,
+    ):
+        result = service_store_playbill_body(manager.get(instance_id), content=content)
+    return contracts.CasObjectResult.model_validate(result.model_dump(mode="json"))
+
+
+def playbill_list_sources(
+    instance_id: str,
+    *,
+    source_class: SourceClass | None = None,
+    include_retired: bool = False,
+    root: str | None = None,
+    path: str | None = None,
+    after: str | None = None,
+    limit: int = 200,
+    at: str | None = None,
+) -> SourceListResponse:
+    """List governed SourceRegistrations (O(page) keyset or O(1) workspace locator seek)."""
+
+    from cruxible_client.contracts.sources import SourceListItem, SourceListResponse
+    from cruxible_core.service.discovery.source_reads import (
+        list_registered_sources,
+        workspace_source_by_locator,
+    )
+    from cruxible_core.service.read_refusals import resolve_read_coordinate
+
+    check_permission("cruxible_get", instance_id=instance_id)
+    instance = get_playbill_manager().get(instance_id)
+    coordinate = resolve_read_coordinate(instance, at=at)
+    if path is not None:
+        found = workspace_source_by_locator(instance, coordinate, root=root or "default", path=path)
+        items = (
+            (SourceListItem(source=found[0], artifact_digest=found[1]),)
+            if found is not None
+            else ()
+        )
+        return SourceListResponse(git_oid=coordinate.git_oid, items=items, next_cursor=None)
+    rows, next_cursor = list_registered_sources(
+        instance,
+        coordinate,
+        source_class=source_class,
+        include_retired=include_retired,
+        limit=max(1, min(limit, 500)),
+        after=after,
+    )
+    return SourceListResponse(
+        git_oid=coordinate.git_oid,
+        items=tuple(SourceListItem(source=src, artifact_digest=digest) for src, digest in rows),
+        next_cursor=next_cursor,
     )
 
 

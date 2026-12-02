@@ -505,6 +505,22 @@ def evaluate_source_law(
     )
 
 
+class SourceListItem(_StrictSourceRegistrationModel):
+    """One governed SourceRegistration returned by `GET /{instance_id}/sources`."""
+
+    source: SourceRegistration
+    artifact_digest: str
+
+
+class SourceListResponse(_StrictSourceRegistrationModel):
+    """Keyset-paged governed sources at one accepted coordinate."""
+
+    tag: Literal["cruxible-source-list-v1"] = "cruxible-source-list-v1"
+    git_oid: str
+    items: tuple[SourceListItem, ...] = ()
+    next_cursor: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
 __all__ = [
     "SNAPSHOT_SOURCE_HARD_MAX_BYTES",
     "SNAPSHOT_SOURCE_MAX_BYTES",
@@ -518,6 +534,8 @@ __all__ = [
     "SourceClass",
     "SourceFormatError",
     "SourceLawResult",
+    "SourceListItem",
+    "SourceListResponse",
     "SourceObservationMode",
     "SourceRegistration",
     "SourceSpec",

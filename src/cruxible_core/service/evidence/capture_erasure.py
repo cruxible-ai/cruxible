@@ -47,6 +47,7 @@ from cruxible_client.contracts.captures import (
     capture_retention_policy,
     foreign_source_capture_contract,
     parse_capture_contract,
+    snapshot_source_capture_contract,
 )
 from cruxible_client.contracts.captures import (
     CaptureContractAny as CaptureContract,
@@ -133,12 +134,13 @@ def accepted_capture_contract(
                 return parsed
     source = getattr(envelope.source, "source_identity", None)
     if isinstance(source, str):
-        try:
-            foreign = foreign_source_capture_contract(source)
-        except (CruxibleError, ValueError):
-            return None
-        if capture_contract_digest(foreign).tagged == digest:
-            return foreign
+        for builder in (foreign_source_capture_contract, snapshot_source_capture_contract):
+            try:
+                builtin = builder(source)
+            except (CruxibleError, ValueError):
+                continue
+            if capture_contract_digest(builtin).tagged == digest:
+                return builtin
     return None
 
 

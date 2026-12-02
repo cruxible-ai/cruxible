@@ -61,6 +61,21 @@ def upload_part_count(byte_length: int) -> int:
     return -(-byte_length // UPLOAD_PART_SIZE)
 
 
+UploadTarget = Literal["procedure", "cas"]
+
+
+def sanitize_upload_filename(value: str) -> str:
+    """Turn any path or label into a valid path-free upload filename."""
+
+    base = value.replace("\\", "/").rsplit("/", 1)[-1]
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", base).strip(".-_")
+    while ".." in cleaned:
+        cleaned = cleaned.replace("..", ".")
+    if not cleaned or not cleaned[0].isalnum():
+        cleaned = f"f-{cleaned}" if cleaned else "snapshot.bin"
+    return cleaned[:128]
+
+
 class CaptureUploadOpenRequest(_StrictUploadModel):
     """Open an upload session for one file of exactly these bytes."""
 
@@ -71,6 +86,11 @@ class CaptureUploadOpenRequest(_StrictUploadModel):
             "The name the file is staged under, and the path the acquire "
             "Procedure's workspace.file read receives."
         )
+    )
+    target: UploadTarget = Field(
+        default="procedure",
+        exclude_if=lambda value: value == "procedure",
+        description="procedure: run an acquire Procedure; cas: store verified bytes in CAS.",
     )
 
     @field_validator("sha256")
@@ -158,6 +178,8 @@ __all__ = [
     "CaptureUploadCompleteResult",
     "CaptureUploadOpenRequest",
     "CaptureUploadSession",
+    "UploadTarget",
+    "sanitize_upload_filename",
     "upload_filename",
     "upload_id",
     "upload_part_count",

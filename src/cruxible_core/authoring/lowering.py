@@ -59,6 +59,7 @@ from cruxible_client.contracts.authoring.models import (
     ResolutionContractAuthoringPayload,
     RunbookAuthoringPayload,
     SelfSourceBody,
+    SnapshotSelectionObservation,
     SourceAuthoringPayload,
     SubjectAuthoringPayload,
     SubjectCreationAuthoringPayload,
@@ -102,6 +103,7 @@ from cruxible_client.contracts.captures import (
     ProducerReceiptResolverProtocol,
     VerifiedCaptureMemo,
     build_coordinator_self_source_capture,
+    build_snapshot_selection_capture,
     build_working_selection_capture,
     builtin_contract_for_write,
     capture_contract_digest,
@@ -112,6 +114,7 @@ from cruxible_client.contracts.captures import (
     parse_capture_contract,
     parse_capture_envelope,
     render_capture_contract,
+    snapshot_source_capture_contract,
     verify_capture,
 )
 from cruxible_client.contracts.cas_contracts import BodyAccessContext
@@ -2141,6 +2144,105 @@ def _lower_claim(
         contract = accepted_contract.contract
         citation_role = payload.citation_role
         citation_origin = "self_source" if classification == "claim_bound" else "independent"
+    elif isinstance(payload.source, SnapshotSelectionObservation):
+        from cruxible_client.contracts.sources import (
+            SnapshotSourceSpec,
+            SourceFormatError,
+            parse_source,
+            source_path,
+        )
+        from cruxible_core.compiler.compiler import admits_revision_76
+
+        snap_source = payload.source
+        if not admits_revision_76(base.compiler):
+            _refuse(
+                "cruxible.authoring.source_requires_compiler_upgrade",
+                "source.source_id",
+                "Snapshot citations require compiler revision 76; this instance is on an "
+                "earlier revision.",
+                repair_kind="upgrade_compiler",
+                repair_description="Back up the instance, then run `cruxible compiler upgrade`.",
+            )
+        reg_path = source_path(snap_source.source_id)
+        reg_bytes = candidate_base_tree.get(reg_path)
+        reg = None
+        if reg_bytes is not None:
+            try:
+                reg = parse_source(reg_bytes, path=reg_path)
+            except SourceFormatError:
+                reg = None
+        if (
+            reg is None
+            or reg.lifecycle.state != "live"
+            or not isinstance(reg.spec, SnapshotSourceSpec)
+        ):
+            _refuse(
+                "cruxible.authoring.snapshot_source_missing",
+                "source.source_id",
+                f"Snapshot source {snap_source.source_id!r} is not registered as a live snapshot.",
+                repair_kind="replace_input",
+                repair_description=(
+                    f"Register Source {snap_source.source_id!r} with `cruxible source ingest` or "
+                    "include it in the same write."
+                ),
+            )
+        if (
+            reg.spec.body_digest != snap_source.source_content_digest
+            or reg.spec.byte_length != snap_source.source_byte_length
+        ):
+            _refuse(
+                "cruxible.authoring.snapshot_source_mismatch",
+                "source.source_content_digest",
+                f"Snapshot observation digest/length differs from registered Source "
+                f"{snap_source.source_id!r}.",
+                repair_kind="refresh_head",
+                repair_description=(
+                    f"Re-read Source {snap_source.source_id!r} and retry against its "
+                    "current digest."
+                ),
+            )
+        head_path = capture_contract_path(
+            snapshot_source_capture_contract(snap_source.source_id).identity.name
+        )
+        head_bytes = candidate_base_tree.get(head_path)
+        head = None if head_bytes is None else parse_capture_contract(head_bytes, path=head_path)
+        _refuse_retired_source(head, source_id=snap_source.source_id, offending_element="source")
+        if head is not None and head.lifecycle.state == "live":
+            successor = builtin_contract_for_write(
+                snapshot_source_capture_contract(snap_source.source_id), head
+            )
+            install_contract = successor != head
+            head = successor
+        try:
+            built_selection = build_snapshot_selection_capture(
+                accepted_contract=None if head is None or head.lifecycle.state != "live" else head,
+                store=instance.body_store(),
+                actor_id=actor_id,
+                claim_id=claim_id,
+                rationale=payload.rationale,
+                observed_at=observed_at,
+                accepted_coordinate=public_base,
+                source_id=snap_source.source_id,
+                source_content_digest=snap_source.source_content_digest,
+                source_byte_length=snap_source.source_byte_length,
+                selector=snap_source.selector.model_dump(mode="json"),
+                selected_bytes_digest=snap_source.selected_bytes_digest,
+            )
+        except _WORKING_SELECTION_REFUSALS as exc:
+            _refuse(
+                "cruxible.authoring.working_selection_refused",
+                "source.selector",
+                f"The snapshot selection cannot be captured: {exc}",
+                repair_kind="revise_selection",
+                repair_description=(
+                    "Ensure the snapshot body is present in CAS and the selector fits within it."
+                ),
+            )
+        built_capture = built_selection
+        contract = built_selection.contract
+        assert payload.citation_role is not None
+        citation_role = payload.citation_role
+        citation_origin = "independent"
     else:
         source = payload.source
         assert isinstance(source, WorkingSelectionObservation)

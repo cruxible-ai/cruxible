@@ -18,8 +18,10 @@ from cruxible_client.contracts.canonical import canonical_bytes
 from cruxible_client.contracts.captures import (
     COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT,
     FOREIGN_SOURCE_CONTRACT_PREFIX,
+    SNAPSHOT_SOURCE_CONTRACT_PREFIX,
     capture_contract_digest,
     foreign_source_capture_contract,
+    snapshot_source_capture_contract,
 )
 from cruxible_client.contracts.claim_type_inputs import (
     CLAIM_TYPE_LINT_TEXT,
@@ -158,7 +160,12 @@ def _admit_instead(resolvable_identities: set[str]) -> dict[str, object]:
         (
             identity
             for identity in resolvable_identities
-            if not identity.startswith(f"CaptureContract:{FOREIGN_SOURCE_CONTRACT_PREFIX}")
+            if not identity.startswith(
+                (
+                    f"CaptureContract:{FOREIGN_SOURCE_CONTRACT_PREFIX}",
+                    f"CaptureContract:{SNAPSHOT_SOURCE_CONTRACT_PREFIX}",
+                )
+            )
         ),
         key=lambda item: item.encode("utf-8"),
     )
@@ -626,6 +633,9 @@ def install_builtin_capture_dependencies(
         elif pin.target.name.startswith(FOREIGN_SOURCE_CONTRACT_PREFIX):
             source = pin.target.name.removeprefix(FOREIGN_SOURCE_CONTRACT_PREFIX)
             contract = foreign_source_capture_contract(source)
+        elif pin.target.name.startswith(SNAPSHOT_SOURCE_CONTRACT_PREFIX):
+            source = pin.target.name.removeprefix(SNAPSHOT_SOURCE_CONTRACT_PREFIX)
+            contract = snapshot_source_capture_contract(source)
         else:
             continue
         tree[path] = render_capture_contract(contract)

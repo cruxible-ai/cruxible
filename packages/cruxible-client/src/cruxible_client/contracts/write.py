@@ -47,6 +47,7 @@ from pydantic_core import PydanticCustomError
 
 from cruxible_client.contracts import AcceptedCoordinate
 from cruxible_client.contracts.authoring.models import (
+    SnapshotSelectionObservation,
     WorkingDigestCoordinate,
     WorkingSelectionObservation,
     _canonical_base64,
@@ -60,6 +61,7 @@ from cruxible_client.contracts.placeholders import NotPlaceholder
 from cruxible_client.contracts.proposal_models import CHANGE_SET_RATIONALE_MAX_LENGTH
 from cruxible_client.contracts.read_values import ShownValue
 from cruxible_client.contracts.shapes import CLAIM_RATIONALE_MAX, claim_rationale_problems
+from cruxible_client.contracts.sources import SourceSpec, source_path
 from cruxible_client.contracts.subject_kinds import SubjectKeyValue, key_value_problem
 
 #: The kind part of a Subject reference: a canonical Subject kind.
@@ -376,8 +378,159 @@ class SectionEvidence(_StrictWriteModel):
         return self
 
 
+class SnapshotEvidence(_StrictWriteModel):
+    """Detached snapshot evidence stored in CAS and registered as a governed Source."""
+
+    kind: Literal["snapshot"] = "snapshot"
+    snapshot: str | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=_omit_none,
+        description="Local path (PATH, PATH#ANCHOR, or PATH:START-END) to upload to CAS.",
+    )
+    source_id: str | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=_omit_none,
+        description="Existing registered snapshot source_id, or explicit slot name when ingesting.",
+    )
+    anchor: str | None = Field(default=None, min_length=1, exclude_if=_omit_none)
+    lines: Annotated[
+        tuple[int, int] | None,
+        WithJsonSchema(
+            {
+                "type": ["integer", "array"],
+                "items": {"type": "integer"},
+                "description": "Line N, or [START, END], of a UTF-8 snapshot.",
+            }
+        ),
+    ] = Field(default=None, exclude_if=_omit_none, json_schema_extra=bare_json_schema)
+    section: SectionPath | None = Field(default=None, exclude_if=_omit_none)
+    whole: bool = Field(default=False, exclude_if=lambda value: not value)
+    replace: bool = Field(default=False, exclude_if=lambda value: not value)
+    media_type: str | None = Field(default=None, exclude_if=_omit_none)
+    observation: SnapshotSelectionObservation | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description="Filled by the client after uploading to CAS; leave it out.",
+    )
+
+    @field_validator("lines", mode="before")
+    @classmethod
+    def _one_line(cls, value: object) -> object:
+        if isinstance(value, int) and not isinstance(value, bool):
+            return (value, value)
+        return value
+
+    @field_validator("source_id")
+    @classmethod
+    def _source_id(cls, value: str | None) -> str | None:
+        if value is not None:
+            source_path(value)
+        return value
+
+    @model_validator(mode="after")
+    def _shape(self) -> SnapshotEvidence:
+        if self.snapshot is None and self.source_id is None and self.observation is None:
+            raise ValueError("snapshot evidence requires snapshot path, source_id, or observation")
+        inline_anchor = self.snapshot is not None and "#" in self.snapshot
+        selectors = sum(
+            bool(flag)
+            for flag in (
+                inline_anchor,
+                self.anchor is not None,
+                self.lines is not None,
+                self.section is not None,
+            )
+        )
+        if self.whole and selectors:
+            raise ValueError("snapshot evidence cannot combine whole=True with a passage selector")
+        if selectors > 1:
+            raise ValueError("snapshot evidence takes at most one of anchor, lines, or section")
+        if self.lines is not None:
+            start, end = self.lines
+            if start < 1 or end < start:
+                raise ValueError(
+                    f"lines ({start}, {end}): lines count from 1 and END is at least START"
+                )
+            if end - start + 1 > FILE_EVIDENCE_MAX_LINES:
+                raise ValueError(
+                    f"lines ({start}, {end}) span {end - start + 1} lines; a line citation "
+                    f"takes at most {FILE_EVIDENCE_MAX_LINES}: cite a section or the whole snapshot"
+                )
+        return self
+
+    @property
+    def path(self) -> str | None:
+        if self.snapshot is None:
+            return None
+        return self.snapshot.partition("#")[0]
+
+    @property
+    def resolved_anchor(self) -> str | None:
+        if self.anchor is not None:
+            return self.anchor
+        if self.snapshot is not None and "#" in self.snapshot:
+            return self.snapshot.partition("#")[2] or None
+        return None
+
+    @classmethod
+    def parse(
+        cls,
+        spec: str,
+        *,
+        source_id: str | None = None,
+        whole: bool = False,
+        replace: bool = False,
+        media_type: str | None = None,
+    ) -> SnapshotEvidence:
+        """Parse ``PATH``, ``PATH#ANCHOR``, ``PATH:LINE``, or ``PATH:START-END``."""
+
+        if "#" not in spec:
+            matched = _LINE_SPEC.fullmatch(spec)
+            if matched is not None:
+                start = int(matched["start"])
+                end = int(matched["end"] or start)
+                return cls(
+                    snapshot=matched["path"],
+                    source_id=source_id,
+                    lines=(start, end),
+                    whole=whole,
+                    replace=replace,
+                    media_type=media_type,
+                )
+        return cls(
+            snapshot=spec,
+            source_id=source_id,
+            whole=whole,
+            replace=replace,
+            media_type=media_type,
+        )
+
+
+class WriteSourceRegistration(_StrictWriteModel):
+    """Register or reuse one governed Source atomically alongside a write's Claims."""
+
+    source_id: str
+    spec: SourceSpec
+    media_type: str | None = Field(default=None, exclude_if=_omit_none)
+    document_id: str | None = Field(default=None, exclude_if=_omit_none)
+    replace: bool = Field(default=False, exclude_if=lambda value: not value)
+
+    @field_validator("source_id")
+    @classmethod
+    def _source_id(cls, value: str) -> str:
+        source_path(value)
+        return value
+
+
 Evidence = Annotated[
-    SelfEvidence | CaptureEvidence | FileEvidence | ContractEvidence | SectionEvidence,
+    SelfEvidence
+    | CaptureEvidence
+    | FileEvidence
+    | ContractEvidence
+    | SectionEvidence
+    | SnapshotEvidence,
     Field(discriminator="kind"),
 ]
 
@@ -861,7 +1014,8 @@ class RebindChange(_StrictWriteModel):
         "or that Capture's contract.",
     )
     evidence: Annotated[
-        FileEvidence | SectionEvidence | CaptureEvidence, Field(discriminator="kind")
+        FileEvidence | SectionEvidence | CaptureEvidence | SnapshotEvidence,
+        Field(discriminator="kind"),
     ]
 
     @model_validator(mode="after")
@@ -1053,6 +1207,12 @@ class SetRequest(_WriteRequestBase):
     contend: bool = False
     expect: ExpectedValue | None = Field(default=None, description=_EXPECT_DESCRIPTION)
     based_on: tuple[str, ...] | None = Field(default=None, exclude_if=_omit_none)
+    sources: tuple[WriteSourceRegistration, ...] = Field(
+        default=(),
+        max_length=500,
+        exclude_if=_omit_empty,
+        description="Governed Sources to register or reuse atomically with this write.",
+    )
 
     _based_on = field_validator("based_on")(_based_on_ids)
 
@@ -1137,6 +1297,12 @@ class WriteRequest(_WriteRequestBase):
     )
     changes: tuple[Change, ...] = Field(default=(), max_length=500)
     docs: tuple[DocOp | DocEditObservation, ...] = Field(default=(), max_length=500)
+    sources: tuple[WriteSourceRegistration, ...] = Field(
+        default=(),
+        max_length=500,
+        exclude_if=_omit_empty,
+        description="Governed Sources to register or reuse atomically with this write.",
+    )
     doc_confirmations: tuple[Annotated[str, Field(pattern=r"^DCE-[0-9a-f]{32}$")], ...] = Field(
         default=(),
         max_length=500,
@@ -1147,10 +1313,10 @@ class WriteRequest(_WriteRequestBase):
     @model_validator(mode="after")
     def _nonempty(self) -> WriteRequest:
         if self.doc_confirmations:
-            if self.changes or self.docs or self.dry_run:
+            if self.changes or self.docs or self.sources or self.dry_run:
                 raise ValueError("document confirmations cannot accompany edits or a dry run")
-        elif not self.changes and not self.docs:
-            raise ValueError("write requires at least one change or document operation")
+        elif not self.changes and not self.docs and not self.sources:
+            raise ValueError("write requires at least one change, document, or source operation")
         # Every change but a retire or an about link states a Claim on because.
         if any(not isinstance(change, RetireChange | AboutChange) for change in self.changes):
             claim_because(self.because)
@@ -1177,7 +1343,8 @@ def as_write_request(
         include={"because", "dry_run", "accept", "at", "surface", "full_coordinate"}
     )
     common["at"] = request.at
-    return WriteRequest(changes=(request.change(),), **common)
+    sources = request.sources if isinstance(request, SetRequest) else ()
+    return WriteRequest(changes=(request.change(),), sources=sources, **common)
 
 
 # -- outcome --------------------------------------------------------------------
@@ -1474,6 +1641,8 @@ __all__ = [
     "ReplaceSection",
     "SectionEvidence",
     "SectionPath",
+    "SnapshotEvidence",
+    "WriteSourceRegistration",
     "ApprovalNeeded",
     "ApprovalReason",
     "CaptureEvidence",
