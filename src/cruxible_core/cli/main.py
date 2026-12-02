@@ -181,7 +181,7 @@ def _raise_held_workspace_refusal(
 
 #: Top-level commands that run without resolving any daemon, workspace or
 #: remembered context: the root callback returns before resolution for them.
-LOCAL_COMMANDS: frozenset[str] = frozenset({"skills", "hook"})
+LOCAL_COMMANDS: frozenset[str] = frozenset({"skills", "hook", "secret"})
 
 
 #: The change control a re-run sets afresh: its own dry run, pin and consent.
@@ -1238,6 +1238,22 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
         },
         module="skills",
         attr="skills_group",
+    ),
+    "secret": _group(
+        "Manage local operator-custody Provider secrets.",
+        {
+            "set": _command(
+                "secret", "secret_set", "Store a credential epoch in local custody and mark active."
+            ),
+            "list": _command(
+                "secret", "secret_list", "List locally stored Provider secret metadata."
+            ),
+            "remove": _command(
+                "secret", "secret_remove", "Remove one epoch or all epochs of a stored secret."
+            ),
+        },
+        module="secret",
+        attr="secret_group",
     ),
     "hook": _group(
         "Coding-agent session hooks.",
