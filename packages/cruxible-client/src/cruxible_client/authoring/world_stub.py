@@ -943,10 +943,10 @@ def render_world_stub(world: World) -> str:
         '#       a = w.<kind>.define(slug="...").set('
         'field=..., evidence=FileEvidence(file="PATH#ANCHOR"),'
         ' based_on=["kind/id#field"]).add(many_field=...)',
-        '#       b = w.<kind>["id"].edit(field=...)'
-        '  # or FileEvidence(file="PATH", lines=(10, 20)) for line range',
-        '#       w.write(a, b, because="...")  # atomic multi-subject write',
-        '#       cx.get("kind/id", detail="dependents")  # blast-radius inspection',
+        '#       b = w.<kind>["id"].edit(field=..., evidence=..., based_on=[...])'
+        '  # opts: evidence, based_on, role, contend; or FileEvidence(file="PATH", lines=(10, 20))',
+        '#       w.write(a, b, because="...")  # atomic write; because: 1 line <= 280 chars',
+        '#       cx.get("kind/id", detail="dependents")  # or "kind/id#field" for blast radius',
         "",
     ]
     return "\n".join(header) + "\n" + rendered

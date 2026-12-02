@@ -2745,3 +2745,35 @@ def test_stub_handles_fields_colliding_with_write_option_names(tmp_path: Path) -
         encoding="utf-8",
     )
     assert _mypy(project, "uses.py") == ""
+
+
+def test_world_stub_bases_runtime_exports_match_stub() -> None:
+    """Every symbol imported by generated world.pyi is importable at runtime."""
+
+    import ast
+
+    from cruxible_client.authoring import world_stub_bases
+
+    pyi_path = Path(world_stub_bases.__file__).with_suffix(".pyi")
+    pyi_ast = ast.parse(pyi_path.read_text(encoding="utf-8"))
+    pyi_all: list[str] = []
+    for node in pyi_ast.body:
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "__all__"
+            and isinstance(node.value, ast.List)
+        ):
+            pyi_all = [
+                elt.value
+                for elt in node.value.elts
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+            ]
+    assert pyi_all, "expected __all__ in world_stub_bases.pyi"
+    assert sorted(world_stub_bases.__all__) == sorted(pyi_all)
+    for name in pyi_all:
+        assert hasattr(world_stub_bases, name), f"missing runtime export: {name}"
+    assert {"evidence", "role", "based_on", "contend"} <= set(
+        world_stub_bases.EditSetOpts.__annotations__
+    )
