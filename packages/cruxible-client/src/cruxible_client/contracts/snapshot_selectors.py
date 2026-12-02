@@ -129,8 +129,7 @@ def select_snapshot_observation(
             "Binary snapshots support whole-snapshot citation only "
             "(no #anchor, :lines, or section).",
             repair_line=(
-                "Cite the binary snapshot as a whole file "
-                "(omit #anchor/:lines or pass whole=True)."
+                "Cite the binary snapshot as a whole file (omit #anchor/:lines or pass whole=True)."
             ),
         )
 
@@ -162,7 +161,14 @@ def select_snapshot_observation(
             ),
             None,
         )
-        selected = content[found_section.start : found_section.own_end]
+        selected = body.rstrip(b"\r\n")
+        if not selected:
+            raise SnapshotSelectionError(
+                "cruxible.snapshot.section_empty",
+                "The selected snapshot preamble/section is empty.",
+                repair_line="Cite a nonempty section or the whole snapshot.",
+            )
+        end_byte = found_section.start + len(selected)
         return SnapshotSelectionObservation(
             source_id=source_id,
             source_content_digest=body_digest,
@@ -173,7 +179,7 @@ def select_snapshot_observation(
                 anchor=anchor_text,
                 section=SectionSelector(path=section),
                 start_byte=found_section.start,
-                end_byte=found_section.own_end,
+                end_byte=end_byte,
                 observed_occurrence_count=max(1, len(offsets)),
                 selected_occurrence=chosen if len(offsets) > 1 else None,
             ),
@@ -318,7 +324,12 @@ def evaluate_snapshot_selector_drift(
             if exc.code.endswith("section_ambiguous"):
                 return "ambiguous"
             return "gone"
-        return "intact" if _sha256(body) == committed_digest else "changed"
+        return (
+            "intact"
+            if _sha256(body) == committed_digest
+            or _sha256(body.rstrip(b"\r\n")) == committed_digest
+            else "changed"
+        )
     anchor = selector.get("anchor")
     if not isinstance(anchor, str) or not anchor:
         return "changed"

@@ -54,10 +54,12 @@ SLOT = "slot"
 DOOR = "door"
 SOURCE = "source"
 DEPENDENCY = "dependency"
+#: A governed snapshot SourceRegistration's citing-Claim drift rows.
+SNAPSHOT_SOURCE = "snapshot_source"
 #: A (subject end, Subject keyed by it) link: its pair's subject-end entries.
 END = "end"
 #: The order the fold emits its families in; within one, ``emit_order`` decides.
-FAMILY_RANK = {THRESHOLD: 0, SLOT: 1, DOOR: 2, DEPENDENCY: 3}
+FAMILY_RANK = {THRESHOLD: 0, SLOT: 1, DOOR: 2, DEPENDENCY: 3, SNAPSHOT_SOURCE: 4}
 
 SCHEMA = """
 CREATE TABLE row_keys (
@@ -768,6 +770,117 @@ def _boundary_interval(boundaries: set[datetime], at: datetime) -> tuple[int | N
     return utc_microseconds(lower), utc_microseconds(upper)
 
 
+def snapshot_source_key(context: RowContext, source_id: str) -> KeyRows | None:
+    """One governed snapshot SourceRegistration's citation-drift rows.
+
+    Reads only the snapshot commitments indexing ``source_id`` (via
+    ``citation_commitments_by_snapshot_source``) and, only when at least one
+    citing Claim was bound to an older snapshot digest, reads the new CAS body
+    once and evaluates each selector.
+    """
+
+    from cruxible_client.contracts.sources import (
+        SnapshotSourceSpec,
+        parse_source,
+        source_path,
+    )
+    from cruxible_core.service.discovery.next import (
+        _CitationCommitment,
+        snapshot_source_drift_rows,
+    )
+
+    found = context.connection.execute(
+        "SELECT c.claim_id, c.citation_id, c.commitment_digest, c.byte_length, "
+        "c.source_id, c.source_digest, c.original_start, c.original_end, "
+        "c.lineage_note, c.set_arguments, c.section, c.source_kind, c.selector_json, "
+        "f.subject_path, f.predicate "
+        "FROM citation_commitments c INDEXED BY citation_commitments_by_snapshot_source "
+        "LEFT JOIN claim_facts f ON f.claim_id = c.claim_id "
+        "WHERE c.source_id=? AND c.source_kind='snapshot' "
+        "ORDER BY c.claim_id, c.citation_id",
+        (source_id,),
+    ).fetchall()
+    if not found:
+        return None
+    path = source_path(source_id)
+    raw = context.reads.tree.get(path)
+    if raw is None:
+        return None
+    result = KeyRows(SNAPSHOT_SOURCE, source_id)
+    try:
+        registration = parse_source(raw, path=path)
+        if registration.lifecycle.state != "live" or not isinstance(
+            registration.spec, SnapshotSourceSpec
+        ):
+            return None
+        commitments: list[_CitationCommitment] = []
+        for row in found:
+            (
+                claim_id,
+                citation_id,
+                digest,
+                length,
+                row_source_id,
+                row_source_digest,
+                start,
+                end,
+                note,
+                arguments,
+                section,
+                source_kind,
+                selector_json,
+                subject_path,
+                predicate,
+            ) = row
+            commitments.append(
+                _CitationCommitment(
+                    citation_id=str(citation_id),
+                    commitment_digest=str(digest),
+                    byte_length=int(length),
+                    claim_identity=str(claim_id),
+                    source_id=None if row_source_id is None else str(row_source_id),
+                    source_digest=None if row_source_digest is None else str(row_source_digest),
+                    original_start=start,
+                    original_end=end,
+                    lineage_note=note,
+                    set_arguments=(
+                        None
+                        if arguments is None
+                        else tuple((str(k), v) for k, v in json.loads(arguments))
+                    ),
+                    section=(
+                        None
+                        if section is None
+                        else tuple(str(item) for item in json.loads(section))
+                    ),
+                    subject_path=None if subject_path is None else str(subject_path),
+                    predicate=None if predicate is None else str(predicate),
+                    source_kind=source_kind,
+                    selector_json=None if selector_json is None else str(selector_json),
+                )
+            )
+        items, reads = snapshot_source_drift_rows(
+            context.instance,
+            coordinate=context.public,
+            source_id=source_id,
+            registration=registration,
+            commitments=commitments,
+        )
+    except Exception as exc:  # noqa: BLE001 - recorded, and raised again on read
+        if context.strict:
+            raise
+        result.error = (_error_code(exc), str(exc))
+        return result
+    if not items and not reads:
+        return None
+    result.reads.update(reads)
+    result.rows = [
+        ((FAMILY_RANK[SNAPSHOT_SOURCE], source_id, ordinal), item)
+        for ordinal, item in enumerate(items)
+    ]
+    return result
+
+
 def derive_one(context: RowContext, family: str, key: str) -> KeyRows | None:
     """One key's rows, by its family's derivation."""
 
@@ -779,6 +892,8 @@ def derive_one(context: RowContext, family: str, key: str) -> KeyRows | None:
         return door_key(context, key)
     if family == SOURCE:
         return source_key(context, key)
+    if family == SNAPSHOT_SOURCE:
+        return snapshot_source_key(context, key)
     if family == END:
         return end_keys(context, (key,))[key]
     raise ValueError(f"no derivation for row family {family}")
@@ -922,6 +1037,7 @@ __all__ = [
     "FAMILY_RANK",
     "SCHEMA",
     "SLOT",
+    "SNAPSHOT_SOURCE",
     "SOURCE",
     "TABLES",
     "THRESHOLD",
@@ -937,5 +1053,6 @@ __all__ = [
     "end_keys",
     "res_slot_of",
     "slot_key",
+    "snapshot_source_key",
     "stored_rows",
 ]
