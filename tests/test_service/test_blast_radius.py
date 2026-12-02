@@ -289,3 +289,120 @@ def test_subject_blast_radius_and_live_slot_incumbents() -> None:
         qualifier=None,
     )
     assert incumbents == ("CLM-1",)
+
+
+def test_get_detail_dependents_claim_subject_card_hint_and_historical(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    from cruxible_client.contracts.get_reads import GetClaimCard, GetRequest
+    from cruxible_client.contracts.get_text import render_get
+    from cruxible_client.contracts.write import WriteRequest
+    from cruxible_core.service.authoring.write_verbs import service_playbill_write
+    from cruxible_core.service.discovery.get import service_playbill_get
+    from cruxible_core.storage.cas import BodyAccessContext
+    from tests.core_support._write_support import KIND, caller, seed_write_surface
+
+    instance, _owner = seed_write_surface(tmp_path)
+    access = BodyAccessContext(principal_id="reader", can_read_body=True)
+
+    # Create three work items forming A <- B <- C via based_on.
+    out1 = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Establish premise A.",
+                "changes": [
+                    {"op": "create", "label": "a", "subject_kind": KIND, "key": "premise-a"},
+                    {"op": "set", "subject": {"created": "a"}, "field": "status", "value": "ready"},
+                ],
+            }
+        ),
+        caller=caller(),
+    )
+    assert out1.status == "accepted"
+    claim_a = next(c.claim for c in out1.changes if c.field == "status")
+    assert claim_a is not None
+    coord_before_dependents = instance.accepted_coordinate().git_oid
+
+    # Before any dependents exist, GetClaimCard.next does not advertise dependents.
+    card_before = service_playbill_get(
+        instance, request=GetRequest(ref=claim_a, detail="summary", surface="cli"), access=access
+    )
+    assert isinstance(card_before.card, GetClaimCard)
+    assert not any("--detail dependents" in hint for hint in card_before.card.next)
+
+    out2 = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Build B based on A and C based on B.",
+                "changes": [
+                    {"op": "create", "label": "b", "subject_kind": KIND, "key": "downstream-b"},
+                    {
+                        "op": "set",
+                        "subject": {"created": "b"},
+                        "field": "status",
+                        "value": "ready",
+                        "based_on": [claim_a],
+                    },
+                    {"op": "create", "label": "c", "subject_kind": KIND, "key": "downstream-c"},
+                    {
+                        "op": "set",
+                        "subject": {"created": "c"},
+                        "field": "status",
+                        "value": "ready",
+                        "based_on": ["b#status"],
+                    },
+                ],
+            }
+        ),
+        caller=caller(),
+    )
+    assert out2.status == "accepted"
+    claim_b = next(c.claim for c in out2.changes if c.subject == f"{KIND}/downstream-b" and c.claim)
+    claim_c = next(c.claim for c in out2.changes if c.subject == f"{KIND}/downstream-c" and c.claim)
+    assert claim_b is not None and claim_c is not None
+
+    # Now GetClaimCard.next advertises --detail dependents.
+    card_after = service_playbill_get(
+        instance, request=GetRequest(ref=claim_a, detail="summary", surface="cli"), access=access
+    )
+    assert isinstance(card_after.card, GetClaimCard)
+    assert any("--detail dependents" in hint for hint in card_after.card.next)
+
+    # Claim-level detail="dependents" returns transitive chain B (depth 1) and C (depth 2).
+    dep_claim = service_playbill_get(
+        instance, request=GetRequest(ref=claim_a, detail="dependents", surface="cli"), access=access
+    )
+    assert dep_claim.dependents is not None
+    assert dep_claim.dependents.direct_count == 1
+    assert dep_claim.dependents.transitive_count == 1
+    assert [(d.claim, d.depth, d.via, d.root) for d in dep_claim.dependents.dependents] == [
+        (claim_b, 1, claim_a, claim_a),
+        (claim_c, 2, claim_b, claim_a),
+    ]
+    rendered = render_get(dep_claim)
+    assert rendered is not None
+    assert (
+        "blast radius: 2 downstream Claims across 2 Subjects (1 direct, 1 transitive, max depth 2)"
+    ) in rendered
+    assert claim_b in rendered and claim_c in rendered
+
+    # Subject-level detail="dependents" aggregates live Claims on premise-a.
+    dep_subject = service_playbill_get(
+        instance,
+        request=GetRequest(ref=f"{KIND}/premise-a", detail="dependents", surface="cli"),
+        access=access,
+    )
+    assert dep_subject.dependents is not None
+    assert {d.claim for d in dep_subject.dependents.dependents} == {claim_b, claim_c}
+
+    # Historical --at before dependents existed returns empty BlastRadius cleanly.
+    dep_hist = service_playbill_get(
+        instance,
+        request=GetRequest(
+            ref=claim_a, detail="dependents", at=coord_before_dependents, surface="cli"
+        ),
+        access=access,
+    )
+    assert dep_hist.dependents is not None
+    assert dep_hist.dependents.dependents == ()
+    assert render_get(dep_hist) == "(no live Claims depend on this Claim)"

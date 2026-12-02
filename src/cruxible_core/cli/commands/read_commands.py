@@ -363,6 +363,7 @@ def _cursor_page_line(command: list[str], cursor: Mapping[str, Any]) -> str:
             "why",
             "history",
             "incoming",
+            "dependents",
             "pairs",
             "runs",
             "backlinks",

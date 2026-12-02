@@ -1357,7 +1357,7 @@ def register_tools(
             str,
             Field(
                 description=(
-                    "Any reference you have seen: CLM-… (or a unique prefix), kind/id, "
+                    "Any reference: CLM-… (or prefix), kind/id, "
                     "a predicate, ClaimType:/Document:/Procedure:/query:/"
                     "CaptureContract:<name>, Contract:/Capability:<name>[@N], "
                     "an artifact path, a proposal id or prefix, or an operational reference: "
@@ -1373,6 +1373,7 @@ def register_tools(
             "why",
             "history",
             "incoming",
+            "dependents",
             "pairs",
             "runs",
             "backlinks",

@@ -15,6 +15,7 @@ from typing import Annotated, Any, Literal, TypeAlias
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from cruxible_client.contracts import AcceptedCoordinate
+from cruxible_client.contracts.blast_radius import BlastRadius
 from cruxible_client.contracts.capture_reads import BodyRestricted
 from cruxible_client.contracts.claim_type_structure import ClaimRole
 from cruxible_client.contracts.claim_types import (
@@ -53,6 +54,7 @@ GetDetail = Literal[
     "why",
     "history",
     "incoming",
+    "dependents",
     "pairs",
     "runs",
     "backlinks",
@@ -127,8 +129,18 @@ _GIT_OID = r"^[0-9a-f]{1,64}$"
 # Which details apply to which kind of reference.
 GET_DETAILS_BY_KIND: dict[str, tuple[str, ...]] = {
     "file": ("history", "body"),
-    "claim": ("summary", "evidence", "why", "history", "proof"),
-    "subject": ("summary", "why", "history", "incoming", "pairs", "backlinks", "notes", "proof"),
+    "claim": ("summary", "evidence", "why", "history", "dependents", "proof"),
+    "subject": (
+        "summary",
+        "why",
+        "history",
+        "incoming",
+        "dependents",
+        "pairs",
+        "backlinks",
+        "notes",
+        "proof",
+    ),
     "claim_type": ("summary", "history", "backlinks", "proof"),
     "document": ("summary", "why", "history", "proof", "body"),
     "procedure": ("summary", "history", "backlinks", "proof"),
@@ -1193,6 +1205,7 @@ class GetResult(_StrictGetModel):
     evidence: GetEvidence | None = Field(default=None, exclude_if=_omit_none)
     history: GetHistoryAny | None = Field(default=None, exclude_if=_omit_none)
     incoming: GetIncoming | None = Field(default=None, exclude_if=_omit_none)
+    dependents: BlastRadius | None = Field(default=None, exclude_if=_omit_none)
     pairs: GetPairs | None = Field(default=None, exclude_if=_omit_none)
     runs: GetLineRuns | None = Field(default=None, exclude_if=_omit_none)
     backlinks: GetBacklinks | None = Field(default=None, exclude_if=_omit_none)

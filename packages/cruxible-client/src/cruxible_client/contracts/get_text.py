@@ -839,6 +839,13 @@ def render_get(
             qualifier = "" if row.qualifier is None else f"[{row.qualifier}]"
             lines.append(f"{row.subject}  {row.predicate}{qualifier}  {row.claim}")
         return "\n".join(lines)
+    if result.dependents is not None:
+        if not result.dependents.dependents:
+            noun = "Claim" if result.kind == "claim" else "Subject"
+            lines.append(f"(no live Claims depend on this {noun})")
+            return "\n".join(lines)
+        lines.extend(blast_radius_lines(result.dependents, short_id=short_id))
+        return "\n".join(lines)
     if result.body is not None:
         # The bytes as served; the CLI adds where a ranged read continues, on stderr.
         body = result.body
@@ -872,6 +879,56 @@ def based_on_text(claim: str, subject: str | None, field: str | None) -> str:
 
     about = " ".join(part for part in (subject, field) if part)
     return printable(f"{claim} {about}" if about else claim)
+
+
+def blast_radius_lines(
+    blast_radius: Any,
+    *,
+    header: str = "blast radius",
+    short_id: Callable[[str], str] | None = None,
+) -> list[str]:
+    """Format a ``BlastRadius`` as compact, scannable lines for CLI and SDK text output."""
+
+    def _id(value: str) -> str:
+        return short_id(value) if short_id is not None else value
+
+    total = len(blast_radius.dependents)
+    if total == 0:
+        return []
+    subjects = blast_radius.affected_subject_count
+    claim_word = "Claim" if total == 1 else "Claims"
+    subject_word = "Subject" if subjects == 1 else "Subjects"
+    parts = [f"{blast_radius.direct_count} direct"]
+    if blast_radius.transitive_count:
+        parts.append(f"{blast_radius.transitive_count} transitive")
+    if blast_radius.max_depth_reached > 1:
+        parts.append(f"max depth {blast_radius.max_depth_reached}")
+    lines = [
+        f"{header}: {total} downstream {claim_word} across {subjects} {subject_word} "
+        f"({', '.join(parts)})"
+    ]
+    for dep in blast_radius.dependents:
+        qual = "" if dep.qualifier is None else f"[{dep.qualifier}]"
+        stale = " [already stale]" if dep.already_stale else ""
+        via = _id(dep.via)
+        claim = _id(dep.claim)
+        lines.append(
+            f"  depth {dep.depth}  {printable(dep.subject)}  {printable(dep.field)}{qual}"
+            f"  {claim}  ({dep.edge_kind} {via}){stale}"
+        )
+    if blast_radius.truncated:
+        reason = (
+            "node limit"
+            if blast_radius.truncated_reason == "node_limit"
+            else "depth limit"
+            if blast_radius.truncated_reason == "depth_limit"
+            else "limit"
+        )
+        lines.append(
+            f"  (truncated at {reason}; inspect a Claim with cruxible get <CLM-...> "
+            "--detail dependents)"
+        )
+    return lines
 
 
 def claim_proof_based_on(proof: Mapping[str, Any]) -> tuple[str, ...]:

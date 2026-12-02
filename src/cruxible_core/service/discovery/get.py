@@ -27,6 +27,7 @@ from typing import Any, Literal, cast
 from cruxible_client.contracts import AcceptedCoordinate as ClientCoordinate
 from cruxible_client.contracts.approval_policy import ApprovalPolicy
 from cruxible_client.contracts.artifacts import ArtifactIdentity, parse_artifact_identity
+from cruxible_client.contracts.blast_radius import BlastRadius
 from cruxible_client.contracts.capabilities import capability_ref_for_identity
 from cruxible_client.contracts.capture_reads import BodyRestricted
 from cruxible_client.contracts.captures import (
@@ -163,6 +164,12 @@ from cruxible_core.indexes.query_selection import LIVE_SUBJECT_COUNT_SQL, PREDIC
 from cruxible_core.indexes.subject_identity import KeyReader, KeyTuple
 from cruxible_core.runtime.instance import PlaybillInstance
 from cruxible_core.runtime.request_scope import projection_request
+from cruxible_core.service.discovery.blast_radius import (
+    BlastRadiusSeed,
+    compute_blast_radius,
+    compute_subject_blast_radius,
+    has_live_dependents,
+)
 from cruxible_core.service.discovery.change_reasons import ChangeReasons
 from cruxible_core.service.discovery.claim_lines import served_claim_value, served_none
 from cruxible_core.service.discovery.contract_names import CaptureContractNames
@@ -1489,6 +1496,11 @@ def _claim_card(
     status = own.status if own is not None else "retired"
     with instance.bind_accepted_projection(coordinate) as projection:
         accepted_predicates = _live_predicates(projection)
+        dependents_exist = has_live_dependents(
+            projection.typed.connection,
+            claim.identity.name,
+            claim_digest=None if row is None else row.artifact_digest,
+        )
         contenders = tuple(
             cast(ClaimArtifact, projection.typed.source(f"Claim:{item.claim_id}"))
             for item in slot
@@ -1571,6 +1583,7 @@ def _claim_card(
             # contested, contradicted, uncovered or held), not on every
             # ordinary supported read.
             *((_render_get(surface, name, "why"),) if flags else ()),
+            *((_render_get(surface, name, "dependents"),) if dependents_exist else ()),
             _render_get(surface, _subject_ref(subject_path)),
         ),
     )
@@ -3439,6 +3452,27 @@ def _incoming(
     return GetIncoming(claims=claims), truncated, next_cursor
 
 
+def _dependents(
+    instance: PlaybillInstance,
+    coordinate: AcceptedProjectionCoordinate,
+    resolved: ResolvedRef,
+) -> BlastRadius:
+    """Bounded transitive ``based_on`` / ``backing_input`` dependents of one Claim or Subject."""
+
+    with instance.bind_accepted_projection(coordinate) as projection:
+        connection = projection.typed.connection
+        if resolved.kind == "claim":
+            result = compute_blast_radius(
+                connection,
+                (BlastRadiusSeed(_name(resolved.identity), "inspected"),),
+                include_empty=True,
+            )
+            assert result is not None
+            return result
+        path = resolved.path or f"subjects/{_name(resolved.identity)}.json"
+        return compute_subject_blast_radius(connection, path)
+
+
 # -- pairs ----------------------------------------------------------------------------
 
 
@@ -4118,6 +4152,8 @@ def service_playbill_get(
             limit=request.limit or GET_HISTORY_DEFAULT_LIMIT,
             continuation=continuation,
         )
+    elif request.detail == "dependents":
+        fields["dependents"] = _dependents(instance, coordinate, resolved)
     elif request.detail == "pairs":
         fields["pairs"], fields["truncated"], fields["next_cursor"] = _pairs(
             instance,

@@ -5311,6 +5311,7 @@ class Cruxible:
                         result.evidence,
                         result.history,
                         result.incoming,
+                        result.dependents,
                         result.pairs,
                         result.runs,
                         result.backlinks,
