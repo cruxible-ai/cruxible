@@ -212,6 +212,10 @@ def _columns(before: dict[str, Any] | None, after: dict[str, Any] | None) -> dic
     }
 
 
+#: Schema version for cached blast-radius target classification in ``review_builds.metadata``.
+_BLAST_RADIUS_CACHE_VERSION = 2
+
+
 def _build(
     connection: sqlite3.Connection,
     instance: PlaybillInstance,
@@ -521,6 +525,7 @@ def _build(
                     "prior_refusal_member_count": prior_refusal_member_count,
                     "cited_captures": sorted(cited),
                     "guided_definitions": sorted(definitions),
+                    "blast_radius_version": _BLAST_RADIUS_CACHE_VERSION,
                     "blast_radius_targets": blast_radius_targets,
                     "blast_radius_resolved_at": resolved_at_oid,
                     "blast_radius_resolved": resolved_blast_targets,
@@ -785,6 +790,7 @@ def service_review_summary(
             if admission.originating_line is None
             else admission.originating_line.identity.qualified,
         )
+        blast_version = metadata.pop("blast_radius_version", None)
         blast_targets = metadata.pop("blast_radius_targets", None)
         resolved_at = metadata.pop("blast_radius_resolved_at", None)
         resolved_targets = metadata.pop("blast_radius_resolved", None)
@@ -795,7 +801,11 @@ def service_review_summary(
         )
 
         blast_radius = None
-        if blast_targets is None or resolved_targets is None:
+        if (
+            blast_version != _BLAST_RADIUS_CACHE_VERSION
+            or blast_targets is None
+            or resolved_targets is None
+        ):
             if hasattr(evidence, "read_candidate"):
                 raw_targets = _fallback_blast_radius_targets(
                     instance,
@@ -808,6 +818,7 @@ def service_review_summary(
                     proposal_blast_radius_with_slot_snapshot(instance, raw_targets)
                 )
                 persisted = json.loads(built[3])
+                persisted["blast_radius_version"] = _BLAST_RADIUS_CACHE_VERSION
                 persisted["blast_radius_targets"] = raw_targets
                 persisted["blast_radius_resolved_at"] = new_at
                 persisted["blast_radius_resolved"] = new_resolved

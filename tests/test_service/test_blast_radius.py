@@ -2139,6 +2139,33 @@ def test_r3_rebind_classified_role_pin_change_round2_cache_migration_and_full_ap
     assert "Blast radius:" in full_confirm
     assert claim_c in full_confirm
 
+    # 3b. Round 3 cache row (unversioned, both target lists empty [] from old rebind skip)
+    # rebuilds once on first read and skips Git blob reads on the second read.
+    with sqlite3.connect(instance.proposal_review_projection_path()) as db:
+        rows = db.execute("SELECT candidate, metadata FROM review_builds").fetchall()
+        for cand_key, meta_raw in rows:
+            meta = json.loads(meta_raw)
+            meta["blast_radius_targets"] = []
+            meta["blast_radius_resolved"] = []
+            meta.pop("blast_radius_version", None)
+            db.execute(
+                "UPDATE review_builds SET metadata=? WHERE candidate=?",
+                (json.dumps(meta), cand_key),
+            )
+    rebuilt_rebind = service_review_summary(instance, proposal_id=pid, access=access)
+    assert rebuilt_rebind.blast_radius is not None
+    assert [d.claim for d in rebuilt_rebind.blast_radius.dependents] == [claim_c]
+
+    def _forbid_rebind(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("migrated rebind cache reread Git blobs on second warm request")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(instance, "blobs_at", _forbid_rebind)
+        mp.setattr(instance, "proposal_blobs", _forbid_rebind)
+        warm_rebind = service_review_summary(instance, proposal_id=pid, access=access)
+    assert warm_rebind.blast_radius is not None
+    assert [d.claim for d in warm_rebind.blast_radius.dependents] == [claim_c]
+
     # 2. Round 2 cache row (blast_radius_targets=[], no blast_radius_resolved) rebuilds once.
     empty_s = service_playbill_write(
         instance,
