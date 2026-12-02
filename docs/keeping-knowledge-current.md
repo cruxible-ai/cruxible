@@ -68,6 +68,20 @@ rows leave it out.
 
 ## Working the common rows
 
+### What can bring a Claim back for review
+
+- `FileEvidence` and `SectionEvidence` cover the exact cited bytes. Use them
+  for a call site, a configuration value, or a documented ruling. If someone
+  adds a caller in a new file, the old passage stays exact.
+- A complete scan Capture records its scope, query or tool, and matches.
+  `matches: []` establishes verified absence within that scope. If the scan
+  never completed, the answer is `unknown`. Rerun the scan and cite a new
+  Capture with matches in a contradicting attestation to surface the negative
+  Claim in `next`. [Scope-backed scans](evidence-and-admission.md#scope-backed-scans-for-negative-claims)
+  shows the CaptureContract and review commands.
+- An external change beyond cited passages and scanned scopes is outside the
+  workflow's coverage. `next` depends on observations someone records.
+
 ### Drift: a source changed under a Claim
 
 A supplier rewrote the catalog line that `bp-2210`'s fitment cites. The Claim

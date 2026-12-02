@@ -141,6 +141,18 @@ them. [Keeping knowledge current](keeping-knowledge-current.md)
 covers working through rows like these. More on writing documents and citing
 them is in [Documents and notes](documents-and-notes.md).
 
+## Match evidence to the scope of the Claim
+
+Cite a passage for a positive fact, a configuration value, or a documented
+ruling. `FileEvidence` and `SectionEvidence` track those exact bytes. To
+state “no uses of the retired helper in `src/`,” capture a complete search of
+`src/` with the query or tool and `matches: []`. Record verified absence as
+`none` when the field admits it. A missing or incomplete scan leaves the
+answer `unknown`. On a rerun, a match in a brand-new file can reopen the Claim
+in `next` when the new Capture is recorded as a contradiction. External
+changes outside cited passages and scanned scopes can go unnoticed. Follow
+the [starter scan recipe](evidence-and-admission.md#scope-backed-scans-for-negative-claims).
+
 ## Modeling habits
 
 The examples below use this vocabulary:

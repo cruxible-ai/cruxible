@@ -379,15 +379,7 @@ def security_judgment(client: TestClient, instance_id: str, workspace: Path) -> 
         _field("security.vulnerability.cve_id", key=True),
         _field("security.app_exposure.occurrence", objects=("security.occurrence",)),
         _field("security.app_exposure.vulnerability", objects=("security.vulnerability",)),
-        _field(
-            "security.app_exposure.justification",
-            schema=_enum(
-                "component_not_present",
-                "vulnerable_code_not_in_execute_path",
-                "vulnerable_code_cannot_be_controlled_by_adversary",
-                "inline_mitigations_already_exist",
-            ),
-        ),
+        _field("security.app_exposure.verdict", schema=_enum("affected")),
     ]
     kinds = {
         "security.inventory": ["security.inventory.slug"],
@@ -403,26 +395,25 @@ def security_judgment(client: TestClient, instance_id: str, workspace: Path) -> 
         ],
     }
     _define(client, instance_id, fields, kinds)
-    lab = workspace / "dockerized_labs/a9_uckv_lab/app.py"
-    lab.parent.mkdir(parents=True)
-    lab.write_text(
-        "import yaml\n\n\ndef load(file):\n"
-        "    data = yaml.load(file.stream, Loader=yaml.Loader)\n    return data\n",
+    forms = workspace / "introduction/forms.py"
+    forms.parent.mkdir()
+    forms.write_text(
+        "class NewUserForm(forms.Form):\n    email = forms.EmailField(required=True)\n",
         encoding="utf-8",
     )
     cx = _connect(client, instance_id, workspace)
     seeded_base = (
         cx.changes(because="Seed inventory, component, and vulnerability.")
         .set("security.inventory/sbom.cdx.json", "slug", "sbom.cdx.json")
-        .set("security.component/pkg-pypi-pyyaml-5.1", "slug", "pkg-pypi-pyyaml-5.1")
-        .set("security.vulnerability/cve-2020-14343", "cve_id", "CVE-2020-14343")
+        .set("security.component/pkg-pypi-django-4.2", "slug", "pkg-pypi-django-4.2")
+        .set("security.vulnerability/cve-2023-36053", "cve_id", "CVE-2023-36053")
         .write()
     )
     assert seeded_base.status == "accepted", seeded_base
     w = cx.world()
     seeded_occ = w.security.occurrence.define(
         inventory=w.security.inventory["sbom.cdx.json"],
-        component=w.security.component["pkg-pypi-pyyaml-5.1"],
+        component=w.security.component["pkg-pypi-django-4.2"],
     ).write(because="The SBOM import, as the page's run left it.")
     assert seeded_occ.status == "accepted", seeded_occ
     return cx

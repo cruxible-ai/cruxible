@@ -85,10 +85,16 @@ ClaimType:NAME`, so a meaning left out of the description is lost.
 
 Then offer one opt-in seed pass, run only if the user says yes: 5-10 real,
 linked starter Subjects from the project (existing architecture decisions, key
-invariants, active tasks or components), each value citing the Markdown section
+invariants, active tasks or components). For a positive observation,
+configuration value, or ruling, cite the exact bytes of the Markdown section
 (`SectionEvidence`, by heading path) or code line (`FileEvidence`,
-`PATH#TEXT` where the text occurs once in the file) it rests on, and each
-belief that depends on another pinned with `based_on`. Use the kinds and fields
+`PATH#TEXT` where the text occurs once in the file) it rests on. For “no uses
+in `src/`,” cite a complete scan Capture that records the scope, query or tool,
+and `matches: []`. If the scan was incomplete or never ran, the answer is
+`unknown`. Rerun that scope and cite any newly matching Capture in a
+contradicting attestation so the negative Claim shows in `cruxible next`.
+Changes outside cited passages and scanned scopes can go unnoticed. Pin each
+belief that depends on another with `based_on`. Use the kinds and fields
 the vocabulary just created, through `cruxible python` and the typed `World`:
 
 ~~~python

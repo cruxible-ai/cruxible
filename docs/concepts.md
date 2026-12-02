@@ -303,14 +303,18 @@ evidence is one or more of:
   example a supplier API response that a Procedure fetched (`--capture CAP-…`,
   or `--evidence-contract` for the newest one about the Subject).
 
-Which citation fits depends on what the judgment rests on. A quoted code line
-(`--evidence-file PATH#TEXT`) detects edits to *that exact passage* (surfacing
-`citation_drifted` when the line changes), so it is useful for pointing
-reviewers at a specific call site, but it cannot catch a semantic change
-elsewhere in the codebase, such as a new caller added in another file. Where an
-automated check exists (such as a scanner or static analyzer), cite its Capture
-too so the evidence moves whenever the check's answer does. Prose keeps quote
-and `--section` citations.
+Use a code quote (`FileEvidence`) or a heading citation (`SectionEvidence`)
+for a specific call site, configuration value, or documented ruling. It
+tracks the exact cited bytes and surfaces `citation_drifted` when they
+change. A new caller in an uncited file leaves the citation intact.
+
+To claim “no callers anywhere in `src/`,” cite a Capture of a completed scan
+with the scope, query or tool, and `matches: []`. That is verified absence
+within that scope. An unrun, failed, or incomplete scan leaves the answer
+unknown. On a rerun, a newly recorded match can reopen the Claim through a
+Capture-backed contradiction in `next`. Changes outside cited passages and
+scanned scopes can go unnoticed. See the [starter CaptureContract and review
+flow](evidence-and-admission.md#scope-backed-scans-for-negative-claims).
 
 A Capture's bytes are the document its producer returned, verbatim: the body an
 origin sent, the file read, the document a conversion produced, in whatever

@@ -62,10 +62,19 @@ cites it. A quoted code line (`--evidence-file PATH#TEXT`) or 1-indexed line ran
 `FileEvidence(file=PATH, lines=(START, END))`, MCP `{"kind": "file", "file":
 PATH, "lines": [START, END]}`) anchors to those exact bytes (must be unique in
 the file; capped at 200 lines / 16 KiB) and detects edits inside that passage
-without drifting on line shifts above it, not semantic changes elsewhere; a
-judgment that depends on code cites a check result where one exists (a
-scanner's finding), and prose keeps quote and section citations. Evidence belongs to each
-Claim: a decision and the values that rest on its reasoning (its date included)
+without drifting on line shifts above it. Use `FileEvidence` or
+`SectionEvidence` for a positive observation, configuration value, or
+documented ruling. For “no matches in `src/`” or “unreachable,” cite a complete
+search or analyzer Capture with the scope, query or tool, and `matches: []`.
+Verified absence is limited to the declared coverage. If the scan never ran
+or was incomplete, the answer is `unknown`. Rerun the scan and attach a new
+matching Capture with `cruxible claim attest CLAIM --contradict --capture CAP-…`
+to bring the Claim back in `cruxible next`. A new uncited file leaves old
+passages intact, and changes beyond passages and scanned scopes can go
+unnoticed.
+
+Evidence belongs to each Claim. A decision and the values that rest on its
+reasoning (its date included)
 cite the section written in the same change:
 `cx.section(FILE, heading=..., body=..., under=(...))` as `evidence=`, or CLI
 `--section FILE#Heading --section-body TEXT`. `cruxible section
