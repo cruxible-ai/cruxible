@@ -771,11 +771,26 @@ def held_here(manifest: Path, sequence: int) -> Iterator[bool]:
             yield False
 
 
-def released_pieces(directory: Path) -> dict[str, int]:
-    """Take the manifests (name -> sequence) released since the last call, for ``directory``."""
+def released_pieces(directory: Path, *, through: int | None = None) -> dict[str, int]:
+    """Take the manifests (name -> sequence) released since the last call, for ``directory``.
 
+    When ``through`` is given, only entries at or before ``through`` are taken;
+    entries above ``through`` stay queued for a later cutoff.
+    """
+
+    key = _hold_key(directory)
     with _HOLDS.lock:
-        return _HOLDS.released.pop(_hold_key(directory), {})
+        if through is None:
+            return _HOLDS.released.pop(key, {})
+        entries = _HOLDS.released.get(key)
+        if not entries:
+            return {}
+        taken = {name: sequence for name, sequence in entries.items() if sequence <= through}
+        for name in taken:
+            del entries[name]
+        if not entries:
+            _HOLDS.released.pop(key, None)
+        return taken
 
 
 def lock_piece_shared(piece: Path, manifest: Path) -> int:

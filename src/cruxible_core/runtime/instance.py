@@ -443,9 +443,12 @@ class PlaybillInstance:
         self._consumption_folded_on: date | None = None
         # Projection eviction: the cutoff sequence already applied (None until
         # the first pass in this process). A piece at or before it that a
-        # handle here held is tried again when the hold is released.
+        # handle here held is tried again when the hold is released; one found
+        # held outside this process (such as a transient fork->exec window)
+        # gets one deferred retry on the next acceptance before waiting for open.
         self._eviction_lock = threading.Lock()
         self._evicted_through: int | None = None
+        self._held_elsewhere: dict[str, tuple[int, int]] = {}
         # Retired accepted candidates rebuilt from their records, by digest.
         self._settled_candidates: dict[str, SettledCandidate] = {}
         self._quiet_checkpoints: QuietCheckpointWriter | None = None
@@ -2895,13 +2898,16 @@ class PlaybillInstance:
         activation and at open.
         """
 
-        with self._state_lock:
-            recovered = self._recovered
-        cutoff = recovered.head.sequence - max(self.retention.generations, 2)
         directory = self._validated_paths(self.root, self.descriptor.storage)["projections"]
         evicted: list[str] = []
         freed: list[int] = []
         with self._eviction_lock, retention_lock(directory):
+            # Snapshot head inside _eviction_lock so concurrent eviction passes
+            # never observe a stale cutoff after a newer pass already advanced it.
+            with self._state_lock:
+                recovered = self._recovered
+            head_sequence = recovered.head.sequence
+            cutoff = head_sequence - max(self.retention.generations, 2)
             first_pass = self._evicted_through is None
             if self._evicted_through is None:
                 candidates = self._listed_beyond(directory, recovered, cutoff)
@@ -2912,8 +2918,14 @@ class PlaybillInstance:
                     )
                     for sequence in range(max(self._evicted_through + 1, 0), cutoff + 1)
                 }
-            for name, sequence in released_pieces(directory).items():
+            for name, sequence in released_pieces(directory, through=cutoff).items():
                 candidates.setdefault(name, sequence)
+            retried_elsewhere: set[str] = set()
+            for name, (sequence, retry_at) in list(self._held_elsewhere.items()):
+                if retry_at <= head_sequence and sequence <= cutoff:
+                    del self._held_elsewhere[name]
+                    retried_elsewhere.add(name)
+                    candidates.setdefault(name, sequence)
             due = [(name, sequence) for name, sequence in candidates.items() if sequence <= cutoff]
             # The open's directory pass is the one that can find a backlog (an
             # instance that last ran an earlier release, say): it says so.
@@ -2929,9 +2941,14 @@ class PlaybillInstance:
             with progress as step:
                 for name, sequence in due:
                     # "waiting": its release here makes it a candidate again;
-                    # "held_elsewhere": the next open's directory pass retries it.
-                    if evict_or_wait(directory, name, sequence, freed=freed) == "evicted":
+                    # "held_elsewhere": gets one deferred retry on a later
+                    # acceptance (clearing transient fork->exec holds), and if
+                    # still held outside this process waits for the next open.
+                    outcome = evict_or_wait(directory, name, sequence, freed=freed)
+                    if outcome == "evicted":
                         evicted.append(name)
+                    elif outcome == "held_elsewhere" and name not in retried_elsewhere:
+                        self._held_elsewhere[name] = (sequence, head_sequence + 1)
                 if step is not None:
                     step.set(evicted=len(evicted), freed_bytes=sum(freed))
             if self._evicted_through is None or cutoff > self._evicted_through:

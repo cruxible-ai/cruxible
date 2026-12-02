@@ -484,3 +484,103 @@ def test_a_present_malformed_manifest_is_refused_not_rebuilt(tmp_path: Path) -> 
         instance.bind_accepted_projection(behind)
     assert not isinstance(refused.value, sqlite.ProjectionEvicted)
     assert sqlite._hold_key(manifest) not in sqlite._HOLDS.counts
+
+
+def test_rapid_writes_stay_within_default_retention_budget_and_evicted_at_reads_rebuild(
+    tmp_path: Path,
+) -> None:
+    """25 rapid writes under default retention (8) bound piece count and disk, and --at rebuilds."""
+
+    from cruxible_client.contracts.cas_contracts import BodyAccessContext
+    from cruxible_client.contracts.get_reads import GetRequest, GetSubjectCard
+    from cruxible_core.runtime.retention import DEFAULT_RETENTION
+    from cruxible_core.service.discovery.get import service_playbill_get
+
+    instance, _owner = seed_write_surface(tmp_path)
+    assert instance.retention == DEFAULT_RETENTION
+    assert instance.retention.generations == 8
+
+    _write(instance, _set(WI1, "title", "early-title-0"))
+    early = instance.accepted_coordinate()
+    for index in range(1, 25):
+        _write(instance, _set(WI1, "title", f"title-{index}"))
+
+    directory = _projections(instance)
+    pieces = list(directory.glob("piece-*.sqlite"))
+    assert len(pieces) <= instance.retention.generations + 2
+    assert _pieces(instance) == _referenced_pieces(instance)
+    total_bytes = sum(path.stat().st_size for path in directory.iterdir() if path.is_file())
+    assert total_bytes <= 25 * 1024 * 1024, f"projections/ too large: {total_bytes} bytes"
+    assert early.git_oid not in _manifest_oids(instance)
+
+    # Historical --at read against the evicted early generation rebuilds cleanly on miss.
+    access = BodyAccessContext(principal_id="reader", can_read_body=True)
+    historical = service_playbill_get(
+        instance,
+        request=GetRequest(ref=WI1, at=early.git_oid),
+        access=access,
+    )
+    assert isinstance(historical.card, GetSubjectCard)
+    titles = [claim.value for claim in historical.card.claims if claim.predicate == "title"]
+    assert titles == ["early-title-0"]
+    assert early.git_oid in _manifest_oids(instance)
+
+    head = service_playbill_get(instance, request=GetRequest(ref=WI1), access=access)
+    assert isinstance(head.card, GetSubjectCard)
+    head_titles = [claim.value for claim in head.card.claims if claim.predicate == "title"]
+    assert head_titles == ["title-24"]
+
+
+def test_transient_external_hold_is_retried_once_on_next_acceptance(tmp_path: Path) -> None:
+    """A piece transiently held outside this process clears on the next write without polling."""
+
+    import fcntl
+    import os
+
+    instance, _owner = seed_write_surface(tmp_path)
+    _write(instance, _set(WI1, "status", "ready"))
+    behind = instance.accepted_coordinate()
+    with instance.bind_accepted_projection(behind) as handle:
+        manifest_path = handle.manifest_path
+        piece = manifest_path.parent / handle.manifest.pieces[0].name
+
+    descriptor = os.open(piece, os.O_RDONLY)
+    fcntl.flock(descriptor, fcntl.LOCK_SH)
+    try:
+        instance.retention = RetentionSettings(generations=1)
+        _write(instance, _set(WI1, "status", "blocked"))
+        _write(instance, _set(WI1, "status", "done"))
+        assert behind.git_oid in _manifest_oids(instance)
+    finally:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)
+
+    # No new acceptance yet: not polled while head is unchanged.
+    assert instance.evict_projection_pieces() == ()
+    assert behind.git_oid in _manifest_oids(instance)
+
+    # Next acceptance triggers the single deferred retry and evicts the released piece.
+    _write(instance, _set(WI1, "status", "ready"))
+    assert behind.git_oid not in _manifest_oids(instance)
+    assert _pieces(instance) == _referenced_pieces(instance)
+
+
+def test_released_pieces_with_cutoff_preserves_newer_entries(tmp_path: Path) -> None:
+    """Draining released holds through an older cutoff must never discard newer releases."""
+
+    from cruxible_core.indexes import sqlite
+
+    directory = tmp_path / "projections"
+    directory.mkdir()
+    older = directory / "projection-older.json"
+    newer = directory / "projection-newer.json"
+    for manifest, sequence in ((older, 3), (newer, 5)):
+        sqlite._HOLDS.taken(sqlite._hold_key(manifest))
+        with sqlite.held_here(manifest, sequence) as here:
+            assert here
+        sqlite._HOLDS.dropped(sqlite._hold_key(manifest))
+
+    assert sqlite.released_pieces(directory, through=3) == {older.name: 3}
+    assert sqlite.released_pieces(directory, through=4) == {}
+    assert sqlite.released_pieces(directory, through=5) == {newer.name: 5}
+    assert sqlite.released_pieces(directory) == {}

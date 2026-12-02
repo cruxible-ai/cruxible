@@ -364,7 +364,7 @@ other:
 - **No cross-links needed?** Put them in separate instances on the same daemon.
   There is no extra daemon overhead, and each instance keeps its own `orient`
   and `next` surface, bearer credentials, approval policy, floor export, and
-  64-generation retention window.
+  8-generation retention window.
 
 Keep one workspace rule in mind: a directory holds a single `.cruxible/`
 binding, so one workspace folder attaches to at most one instance at a time. If

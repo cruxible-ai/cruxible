@@ -199,4 +199,4 @@ def test_orient_serves_the_retention_window_the_instance_uses(
     assert instance.retention == DEFAULT_RETENTION
     for section in (None, "generations"):
         result = service_playbill_orient(instance, section=section)
-        assert result.retention_generations == instance.retention.generations == 64
+        assert result.retention_generations == instance.retention.generations == 8
