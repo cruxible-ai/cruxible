@@ -683,32 +683,203 @@ def test_r2_failed_write_metadata_error_never_becomes_active_and_recovers(
 def test_r2_file_admission_is_o1_independent_of_rotation_history(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    lstat_counts: list[int] = []
+    # Active-epoch lookup + availability check must be constant O(1) across BOTH
+    # filesystem calls AND metadata/sort work (zero full-history reads or sort keys).
+    import cruxible_core.providers.provider_local_runtime as plr
+
     orig_lstat = os.lstat
 
+    work_counts: list[tuple[int, int, int, int]] = []
+    orig_loads = json.loads
+    orig_sort_key = plr._epoch_sort_key
+
     for n_epochs in (5, 50):
-        store = FileProviderSecretStore(tmp_path / f"custody-{n_epochs}")
+        store = FileProviderSecretStore(tmp_path / f"custody-o1-{n_epochs}")
         for idx in range(n_epochs):
             store.store_next("demo", "rot", f"secret-{idx}")
         registry = ProviderSecretResolverRegistry((store,))
-        count = 0
+        lstat_n = 0
+        loads_n = 0
+        sort_n = 0
+        read_meta_n = 0
+        orig_read_meta = store._read_meta
 
         def counting_lstat(*args: Any, **kwargs: Any) -> Any:
-            nonlocal count
-            count += 1
+            nonlocal lstat_n
+            lstat_n += 1
             return orig_lstat(*args, **kwargs)
 
+        def counting_loads(*args: Any, **kwargs: Any) -> Any:
+            nonlocal loads_n
+            loads_n += 1
+            return orig_loads(*args, **kwargs)
+
+        def counting_sort_key(epoch: str) -> Any:
+            nonlocal sort_n
+            sort_n += 1
+            return orig_sort_key(epoch)
+
+        def counting_read_meta(*args: Any, **kwargs: Any) -> Any:
+            nonlocal read_meta_n
+            read_meta_n += 1
+            return orig_read_meta(*args, **kwargs)
+
         monkeypatch.setattr(os, "lstat", counting_lstat)
+        monkeypatch.setattr(json, "loads", counting_loads)
+        monkeypatch.setattr(plr, "_epoch_sort_key", counting_sort_key)
+        monkeypatch.setattr(store, "_read_meta", counting_read_meta)
         try:
             plan = registry.build_plan({"token": LineSecretRef(realm="demo", name="rot")})
         finally:
             monkeypatch.setattr(os, "lstat", orig_lstat)
+            monkeypatch.setattr(json, "loads", orig_loads)
+            monkeypatch.setattr(plr, "_epoch_sort_key", orig_sort_key)
+            monkeypatch.setattr(store, "_read_meta", orig_read_meta)
         assert plan.references[0].epoch == str(n_epochs)
-        lstat_counts.append(count)
+        work_counts.append((lstat_n, loads_n, sort_n, read_meta_n))
 
-    # Active-epoch lookup + availability check must be constant O(1) (2 lstats, never O(n_epochs)).
-    assert lstat_counts[0] == lstat_counts[1]
-    assert lstat_counts[0] <= 2
+    assert work_counts[0] == work_counts[1]
+    assert work_counts[0] == (3, 1, 0, 0)
+
+    # Environment resolver must also do O(1) work (zero sort-key calls) for 5 vs 50
+    # retained epochs of the SAME credential.
+    env_sort_counts: list[int] = []
+    for n_epochs in (5, 50):
+        env_map = {
+            provider_environment_secret_key(
+                ProviderSecretReference(
+                    realm="demo", name="envrot", epoch=str(i), resolver_kind="environment"
+                )
+            ): f"v-{i}"
+            for i in range(1, n_epochs + 1)
+        }
+        env_res = EnvironmentProviderSecretResolver(env_map)
+        reg = ProviderSecretResolverRegistry((env_res,))
+        env_sort_n = 0
+
+        def counting_env_sort(epoch: str) -> Any:
+            nonlocal env_sort_n
+            env_sort_n += 1
+            return orig_sort_key(epoch)
+
+        monkeypatch.setattr(plr, "_epoch_sort_key", counting_env_sort)
+        try:
+            plan = reg.build_plan(
+                {"token": LineSecretRef(realm="demo", name="envrot", resolver_kind="environment")}
+            )
+        finally:
+            monkeypatch.setattr(plr, "_epoch_sort_key", orig_sort_key)
+        assert plan.references[0].epoch == str(n_epochs)
+        env_sort_counts.append(env_sort_n)
+    assert env_sort_counts == [0, 0]
+
+
+def test_r3_non_nfc_identifiers_refused_preventing_canonical_plan_collision(tmp_path: Path) -> None:
+    store = FileProviderSecretStore(tmp_path / "custody")
+    nfc_ref = store.store_next("demo", "a", "val-nfc", epoch="caf\u00e9")
+    assert nfc_ref.epoch == "caf\u00e9"
+
+    # Non-NFC NFD spelling must refuse at store, contract, and CLI boundaries.
+    with pytest.raises((ValidationError, ProviderLocalRuntimeRefused)):
+        store.store_next("demo", "a", "val-nfd", epoch="cafe\u0301")
+    with pytest.raises(ValidationError):
+        ProviderSecretReference(realm="demo", name="a", epoch="cafe\u0301", resolver_kind="file")
+    with pytest.raises(ValidationError):
+        LineSecretRef(realm="demo", name="cafe\u0301")
+
+    runner = CliRunner()
+    cli_nfd = runner.invoke(
+        cli,
+        [
+            "secret",
+            "set",
+            "demo/a",
+            "--epoch",
+            "cafe\u0301",
+            "--from-stdin",
+            "--state-root",
+            str(tmp_path / "cli"),
+        ],
+        input="tok\n",
+    )
+    assert cli_nfd.exit_code != 0
+
+
+def test_r3_interrupted_rotation_fsync_and_deletion_reconciliation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Inject directory fsync failure right after rotation metadata rename (1 -> 2).
+    custody = tmp_path / "custody-rot"
+    store = FileProviderSecretStore(custody)
+    ref1 = store.store_next("demo", "key", "v1")
+    assert ref1.epoch == "1"
+
+    orig_fsync = os.fsync
+    orig_replace = os.replace
+    saw_meta_replace = False
+    meta_filename = store._meta_filename("demo", "key")
+
+    def tracking_replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        nonlocal saw_meta_replace
+        orig_replace(src, dst, *args, **kwargs)
+        if dst == meta_filename:
+            saw_meta_replace = True
+
+    def failing_dir_fsync(fd: int) -> None:
+        if saw_meta_replace and stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError("simulated directory fsync error after rename")
+        orig_fsync(fd)
+
+    monkeypatch.setattr(os, "replace", tracking_replace)
+    monkeypatch.setattr(os, "fsync", failing_dir_fsync)
+    with pytest.raises(OSError, match="simulated directory fsync error"):
+        store.store_next("demo", "key", "v2")
+    monkeypatch.setattr(os, "replace", orig_replace)
+    monkeypatch.setattr(os, "fsync", orig_fsync)
+
+    # Reopen: list(), active_epoch(), exists(2), and resolve(2) must ALL agree on epoch 2.
+    reopened = FileProviderSecretStore(custody)
+    ref2 = ProviderSecretReference(realm="demo", name="key", epoch="2", resolver_kind="file")
+    assert reopened.active_epoch("demo", "key") == "2"
+    assert reopened.exists(ref2) is True
+    assert reopened.resolve(ref2) == "v2"
+    assert reopened.resolve(ref1) == "v1"
+    listed = [(r.epoch, r.active) for r in reopened.list()]
+    assert listed == [("1", False), ("2", True)]
+
+    # 2. Inject metadata-write failure during delete() of the only epoch:
+    # existing material must remain intact and retrying delete() must converge cleanly.
+    custody_del = tmp_path / "custody-del"
+    del_store = FileProviderSecretStore(custody_del)
+    only_ref = del_store.store_next("demo", "only", "val-only")
+    orig_write_meta = del_store._write_meta
+
+    def boom_meta(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("simulated metadata write error during delete")
+
+    monkeypatch.setattr(del_store, "_write_meta", boom_meta)
+    with pytest.raises(OSError, match="simulated metadata write error"):
+        del_store.delete("demo", "only")
+    monkeypatch.setattr(del_store, "_write_meta", orig_write_meta)
+
+    assert del_store.active_epoch("demo", "only") == "1"
+    assert del_store.exists(only_ref) is True
+    assert del_store.resolve(only_ref) == "val-only"
+    assert del_store.delete("demo", "only") == ("1",)
+    assert del_store.active_epoch("demo", "only") is None
+    assert del_store.exists(only_ref) is False
+    assert del_store.list() == ()
+
+    # 3. Missing item directory out-of-band still reconciles metadata on delete().
+    custody_ghost = tmp_path / "custody-ghost"
+    ghost_store = FileProviderSecretStore(custody_ghost)
+    ghost_ref = ghost_store.store_next("demo", "ghost", "val-ghost")
+    ghost_mat = ghost_store.material_path(ghost_ref)
+    ghost_mat.unlink()
+    ghost_mat.parent.rmdir()
+    assert ghost_store.delete("demo", "ghost") == ("1",)
+    assert ghost_store.list() == ()
+    assert ghost_store.active_epoch("demo", "ghost") is None
 
 
 def test_r2_bundle_limit_measured_on_exact_slot_keyed_child_payload(tmp_path: Path) -> None:

@@ -24,6 +24,7 @@ required field present, every present field valid). It raises
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Literal
 
@@ -175,6 +176,8 @@ class LineSecretRef(_Strict):
             or value != value.strip()
         ):
             raise ValueError("secret reference components must be plain nonempty names")
+        if unicodedata.normalize("NFC", value) != value:
+            raise ValueError("secret reference components must be Unicode NFC-normalized")
         return value
 
     @property

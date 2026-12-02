@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -54,6 +55,8 @@ class ProviderSecretReference(_StrictProviderExecutionModel):
             }
         ):
             raise ValueError("secret reference components must be plain nonempty names")
+        if unicodedata.normalize("NFC", value) != value:
+            raise ValueError("secret reference components must be Unicode NFC-normalized")
         return value
 
     @property
@@ -81,6 +84,8 @@ class ProviderSecretBindingIdentity(_StrictProviderExecutionModel):
             }
         ):
             raise ValueError("secret binding components must be plain nonempty names")
+        if unicodedata.normalize("NFC", value) != value:
+            raise ValueError("secret binding components must be Unicode NFC-normalized")
         return value
 
 
