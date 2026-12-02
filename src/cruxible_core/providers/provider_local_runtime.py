@@ -814,8 +814,20 @@ class FileProviderSecretStore:
                 with contextlib.suppress(OSError):
                     ancestor.rmdir()
                 raise
-        if self._anchor != self._anchor.parent and not missing_ancestors:
-            self._fsync_dir_path(self._anchor.parent)
+        # Unconditionally sync every ancestor directory from anchor.parent up to `/`
+        # so an interrupted or concurrent multi-level creation can never acknowledge a
+        # credential before every enclosing directory entry is durable.
+        anc = self._anchor.parent.resolve()
+        while True:
+            try:
+                self._fsync_dir_path(anc)
+            except OSError as exc:
+                if exc.errno in {errno.EACCES, errno.EPERM, errno.EINVAL, errno.EROFS}:
+                    break
+                raise
+            if anc == anc.parent:
+                break
+            anc = anc.parent
         cur_fd = self._open_anchor_fd()
         try:
             last_idx = len(self._rel_parts) - 1

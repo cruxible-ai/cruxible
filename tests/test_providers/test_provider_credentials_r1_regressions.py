@@ -1503,6 +1503,43 @@ def test_r9_new_state_root_parent_fsync_and_retry(
     assert retried.store_next("demo", "key", "val").epoch == "1"
 
 
+def test_r10_interrupted_nested_anchor_retry_syncs_all_ancestors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    orig_fsync = os.fsync
+    parent = tmp_path / "r10-parent"
+    parent.mkdir()
+    parent_ino = (os.stat(parent).st_dev, os.stat(parent).st_ino)
+    # Simulate an interrupted initializer that created `a` under `parent` and stopped
+    # before syncing `parent` (leaving `a` existing while `b/state` do not yet exist).
+    (parent / "a").mkdir()
+    target_state = parent / "a" / "b" / "state"
+
+    synced_inodes: set[tuple[int, int]] = set()
+
+    def trace_fsync(fd: int) -> None:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            synced_inodes.add((st.st_dev, st.st_ino))
+        orig_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", trace_fsync)
+    runner = CliRunner()
+    res = runner.invoke(
+        cli,
+        ["secret", "set", "demo/key", "--from-stdin", "--state-root", str(target_state), "--json"],
+        input="tok-r10\n",
+    )
+    monkeypatch.setattr(os, "fsync", orig_fsync)
+    assert res.exit_code == 0, res.output
+    assert json.loads(res.output)["epoch"] == "1"
+    a_ino = (os.stat(parent / "a").st_dev, os.stat(parent / "a").st_ino)
+    b_ino = (os.stat(parent / "a" / "b").st_dev, os.stat(parent / "a" / "b").st_ino)
+    assert parent_ino in synced_inodes
+    assert a_ino in synced_inodes
+    assert b_ino in synced_inodes
+
+
 def test_r2_bundle_limit_measured_on_exact_slot_keyed_child_payload(tmp_path: Path) -> None:
     store = FileProviderSecretStore(tmp_path / "custody")
     long_realm = "very-long-custody-realm-name"
