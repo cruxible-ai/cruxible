@@ -160,6 +160,21 @@ DECLARED_HAND_EDIT_CHANGES: Mapping[str, str] = {
         "with a shorter --state-root."
     ),
     "provider_replay_receipt_required": "record_the_durable_provider_completion_before_replay",
+    "secret_epoch_unavailable": (
+        "Store an active credential epoch in local custody with `cruxible secret set "
+        "<realm>/<name>`, or provide the environment secret key before retrying."
+    ),
+    "secret_resolver_not_installed": (
+        "Bind the secret slot to an installed local custody resolver ('file' or 'environment') "
+        "or leave resolver_kind unset."
+    ),
+    "secret_reference_invalid": (
+        "Bind each secret slot to a valid '<realm>/<name>' custody reference without "
+        "conflicting resolver_kind pins on the same reference."
+    ),
+    "secret_bundle_too_large": (
+        "Reduce the size or number of credentials bound to this Provider invocation."
+    ),
     "state_tap_refused": "restore_the_accepted_state_query_backend",
     "read_ceiling_exceeded": "raise_the_procedure_max_read_rows_or_narrow_the_query",
     "query_contract_violated": "correct_the_read_parameters_or_the_query_contract",

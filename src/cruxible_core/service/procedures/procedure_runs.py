@@ -119,6 +119,7 @@ from cruxible_client.contracts.procedures.results import (
     ProcedureInternalFailureCode,
     ProcedureJournalCoordinate,
     ProcedureNodeRefusal,
+    ProcedureNodeRefusalCode,
     ProcedureOperationalFailure,
     ProcedureOperationalFailureCode,
     ProcedureProviderBinding,
@@ -543,6 +544,11 @@ class ProviderRuntimeOperatorProtocol(Protocol):
         *,
         eligible_environment_pin_keys: tuple[str, ...],
     ) -> VerifiedProviderBinding: ...
+
+    def admit_secret_plan(
+        self,
+        slot_secrets: Mapping[str, Any],
+    ) -> ProviderSecretResolutionPlan: ...
 
 
 class ProcedureReadinessRequestV1(_StrictProcedureSurfaceModel):
@@ -1780,6 +1786,11 @@ def _plan_external_occurrences(
             implementation.implementation_digest,
             eligible_environment_pin_keys=eligible,
         )
+        secret_plan = (
+            provider_runtime_operator.admit_secret_plan(binding.secrets)
+            if binding.secrets
+            else ProviderSecretResolutionPlan()
+        )
         produces_capture = isinstance(node, CallNode) and node.acquires
         call_kind = "call"
         translation = translate_provider_budget(
@@ -1818,7 +1829,7 @@ def _plan_external_occurrences(
             "effect_class": operation.effect,
             "contracts": binding.contracts,
             "local_execution": local,
-            "secret_plan": ProviderSecretResolutionPlan(),
+            "secret_plan": secret_plan,
             "budget_translation": translation,
         }
         if isinstance(node, CallNode) and node.acquires:
@@ -2382,14 +2393,29 @@ def _provider_admission_terminal(
     """
 
     details = {"reason": {"code": exc.code, "detail": str(exc)}, **exc.details}
-    if exc.code == PROVIDER_RUNTIME_DIRECTORY_UNAVAILABLE:
+    if exc.code in {
+        PROVIDER_RUNTIME_DIRECTORY_UNAVAILABLE,
+        "secret_epoch_unavailable",
+        "secret_resolver_not_installed",
+    }:
+        op_code = cast(ProcedureOperationalFailureCode, exc.code)
         return "operational_failed", ProcedureOperationalFailure(
-            code=PROVIDER_RUNTIME_DIRECTORY_UNAVAILABLE,
+            code=op_code,
             message=str(exc),
             last_node_id=node_id,
             details=details,
             retryable=True,
-            repair=served_repair_for_refusal(PROVIDER_RUNTIME_DIRECTORY_UNAVAILABLE),
+            repair=served_repair_for_refusal(op_code),
+        )
+    if exc.code in {"secret_bundle_too_large", "secret_reference_invalid"}:
+        refusal_code = cast(ProcedureNodeRefusalCode, exc.code)
+        return "node_refused", ProcedureNodeRefusal(
+            code=refusal_code,
+            message=str(exc),
+            node_id=node_id,
+            details=details,
+            retryable=False,
+            repair=served_repair_for_refusal(refusal_code),
         )
     return "node_refused", ProcedureNodeRefusal(
         code="provider_unavailable",

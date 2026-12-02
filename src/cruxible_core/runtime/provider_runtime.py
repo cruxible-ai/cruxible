@@ -22,7 +22,11 @@ from pydantic import (
 
 from cruxible_client.contracts import ProviderLaneUnavailableCode
 from cruxible_client.contracts.artifacts import ArtifactPin
-from cruxible_client.contracts.provider_execution import VerifiedProviderBinding
+from cruxible_client.contracts.provider_execution import (
+    ProviderSecretResolutionPlan,
+    VerifiedProviderBinding,
+)
+from cruxible_client.contracts.provider_operations import LineSecretRef
 from cruxible_client.contracts.provider_registration import DeclaredOperation
 from cruxible_client.contracts.providers import AcceptedProvider
 from cruxible_core.providers.builtin_runtime import (
@@ -810,6 +814,21 @@ class ProviderRuntimeOperator:
             "no_compatible_artifact",
             "No operator deployment matches the accepted Line environment closure.",
         )
+
+    def admit_secret_plan(
+        self,
+        slot_secrets: Mapping[str, LineSecretRef],
+    ) -> ProviderSecretResolutionPlan:
+        """Resolve logical secret slot bindings to active local custody epochs at admission."""
+
+        if not slot_secrets:
+            return ProviderSecretResolutionPlan()
+        with self._lock:
+            self._lazy_rearm_locked()
+            if self.unavailable_reason is not None:
+                raise self.lane_refusal()
+            resolvers = self.secret_resolvers
+        return resolvers.build_plan(slot_secrets)
 
     def lane_refusal(self) -> ProviderLocalRuntimeRefused:
         """The refusal a Provider-backed operation carries while the lane is down.

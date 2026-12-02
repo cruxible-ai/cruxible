@@ -300,12 +300,31 @@ class Invoker:
 class Operator:
     """A ProviderRuntimeOperator whose deployments are already materialized."""
 
-    def __init__(self, invoker: Invoker | None = None) -> None:
+    def __init__(
+        self,
+        invoker: Invoker | None = None,
+        secret_resolvers: Any | None = None,
+    ) -> None:
         self.invoker = invoker or Invoker()
+        self.secret_resolvers = secret_resolvers
 
     def invoker_for(self, instance, *, accepted_oid, pins=()):  # type: ignore[no-untyped-def]
         del instance, accepted_oid, pins
         return self.invoker
+
+    def admit_secret_plan(self, slot_secrets: Mapping[str, Any]) -> Any:
+        from cruxible_client.contracts.provider_execution import ProviderSecretResolutionPlan
+
+        if not slot_secrets:
+            return ProviderSecretResolutionPlan()
+        if self.secret_resolvers is None:
+            from cruxible_core.providers.provider_process_leases import ProviderLocalRuntimeRefused
+
+            raise ProviderLocalRuntimeRefused(
+                "secret_resolver_not_installed",
+                "No secret resolver is configured on the test Operator.",
+            )
+        return self.secret_resolvers.build_plan(slot_secrets)
 
     def admit_line_provider(  # type: ignore[no-untyped-def]
         self,

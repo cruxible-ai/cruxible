@@ -424,11 +424,67 @@ class ProviderSecretResolverProtocol(Protocol):
     def resolve(self, reference: ProviderSecretReference) -> str: ...
 
 
+@dataclass(frozen=True)
+class StoredProviderSecretMetadata:
+    """Non-secret metadata describing one locally stored secret epoch."""
+
+    realm: str
+    name: str
+    epoch: str
+    active: bool
+    binding_identity_digest: str
+
+    @property
+    def ref(self) -> str:
+        return f"{self.realm}/{self.name}"
+
+
+def _epoch_sort_key(epoch: str) -> tuple[int, int, bytes]:
+    """Order numeric epochs numerically (``10`` > ``2``), others lexicographically."""
+
+    if epoch.isascii() and epoch.isdigit():
+        return (1, int(epoch), epoch.encode("utf-8"))
+    return (0, 0, epoch.encode("utf-8"))
+
+
 class EnvironmentProviderSecretResolver:
     resolver_kind = "environment"
 
     def __init__(self, values: Mapping[str, str] | None = None) -> None:
         self._values = os.environ if values is None else values
+
+    def exists(self, reference: ProviderSecretReference) -> bool:
+        return provider_environment_secret_key(reference) in self._values
+
+    def active_epoch(self, realm: str, name: str) -> str | None:
+        identity_digest = provider_secret_binding_identity_digest(
+            ProviderSecretBindingIdentity(realm=realm, name=name)
+        ).removeprefix("sha256:")
+        prefix = f"CRUXIBLE_PROVIDER_SECRET_{identity_digest}_"
+        epochs: list[str] = []
+        for key in self._values:
+            if not key.startswith(prefix):
+                continue
+            rest = key[len(prefix) :]
+            length_text, sep, epoch_hex = rest.partition("_")
+            if not sep or not length_text.isascii() or not length_text.isdigit():
+                continue
+            try:
+                raw_epoch = bytes.fromhex(epoch_hex)
+                if len(raw_epoch) != int(length_text):
+                    continue
+                epoch = raw_epoch.decode("utf-8")
+            except ValueError:
+                continue
+            if (
+                epoch
+                and not any(part in epoch for part in ("/", "\\", "\x00"))
+                and epoch not in {".", ".."}
+            ):
+                epochs.append(epoch)
+        if not epochs:
+            return None
+        return max(epochs, key=_epoch_sort_key)
 
     def resolve(self, reference: ProviderSecretReference) -> str:
         key = provider_environment_secret_key(reference)
@@ -450,6 +506,9 @@ def provider_environment_secret_key(reference: ProviderSecretReference) -> str:
     return f"CRUXIBLE_PROVIDER_SECRET_{identity_digest}_{len(epoch)}_{epoch.hex()}"
 
 
+_ACTIVE_DIR_NAME = ".active"
+
+
 class FileProviderSecretStore:
     """Local-operator-only, file-backed custody. It has no served management API."""
 
@@ -460,29 +519,191 @@ class FileProviderSecretStore:
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(root, 0o700)
 
-    def put(self, reference: ProviderSecretReference, material: str) -> None:
+    def _active_pointer_path(self, realm: str, name: str) -> Path:
+        identity_digest = provider_secret_binding_identity_digest(
+            ProviderSecretBindingIdentity(realm=realm, name=name)
+        ).removeprefix("sha256:")
+        return self.root / _ACTIVE_DIR_NAME / f"{identity_digest}.epoch"
+
+    def _write_atomic(self, target: Path, content: str, *, prefix: str) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(target.parent, 0o700)
+        descriptor, temporary = tempfile.mkstemp(dir=target.parent, prefix=prefix, text=True)
+        try:
+            os.fchmod(descriptor, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, target)
+            dir_fd = os.open(target.parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(temporary)
+
+    def _epoch_files(self, realm: str, name: str) -> list[str]:
+        secret_dir = self.root / realm / name
+        if secret_dir.is_symlink() or not secret_dir.is_dir():
+            return []
+        epochs: list[str] = []
+        for entry in secret_dir.iterdir():
+            if entry.name.startswith(".secret-") or entry.is_symlink() or not entry.is_file():
+                continue
+            epochs.append(entry.name)
+        return sorted(epochs, key=_epoch_sort_key)
+
+    def put(
+        self,
+        reference: ProviderSecretReference,
+        material: str,
+        *,
+        set_active: bool = True,
+    ) -> None:
         if reference.resolver_kind != self.resolver_kind:
             raise ProviderLocalRuntimeRefused(
                 "secret_reference_invalid", "file store received a non-file reference"
             )
         target = self._path(reference)
-        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(target.parent, 0o700)
-        descriptor, temporary = tempfile.mkstemp(dir=target.parent, prefix=".secret-", text=True)
-        try:
-            os.fchmod(descriptor, 0o600)
-            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                handle.write(material)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, target)
-        finally:
+        if target.is_symlink():
+            raise ProviderLocalRuntimeRefused(
+                "secret_reference_invalid", "file secret target may not be a symlink"
+            )
+        self._write_atomic(target, material, prefix=".secret-")
+        if set_active:
+            self._write_atomic(
+                self._active_pointer_path(reference.realm, reference.name),
+                reference.epoch,
+                prefix=".active-",
+            )
+
+    def exists(self, reference: ProviderSecretReference) -> bool:
+        target = self._path(reference)
+        return not target.is_symlink() and target.is_file()
+
+    def active_epoch(self, realm: str, name: str) -> str | None:
+        ProviderSecretBindingIdentity(realm=realm, name=name)
+        pointer = self._active_pointer_path(realm, name)
+        if not pointer.is_symlink() and pointer.is_file():
+            try:
+                pointed = pointer.read_text(encoding="utf-8").strip()
+            except OSError:
+                pointed = ""
+            if (
+                pointed
+                and not any(part in pointed for part in ("/", "\\", "\x00"))
+                and pointed not in {".", ".."}
+            ):
+                candidate = self.root / realm / name / pointed
+                if not candidate.is_symlink() and candidate.is_file():
+                    return pointed
+        epochs = self._epoch_files(realm, name)
+        if not epochs:
+            return None
+        return epochs[-1]
+
+    def next_epoch(self, realm: str, name: str) -> str:
+        ProviderSecretBindingIdentity(realm=realm, name=name)
+        numeric = [
+            int(item)
+            for item in self._epoch_files(realm, name)
+            if item.isascii() and item.isdigit()
+        ]
+        return str(max(numeric, default=0) + 1)
+
+    def list(self, *, realm: str | None = None) -> tuple[StoredProviderSecretMetadata, ...]:
+        """Return metadata for every stored secret epoch without reading secret bytes."""
+
+        if realm is not None:
+            ProviderSecretBindingIdentity(realm=realm, name="placeholder")
+        rows: list[StoredProviderSecretMetadata] = []
+        if not self.root.is_dir():
+            return ()
+        realm_dirs = sorted(
+            (
+                entry
+                for entry in self.root.iterdir()
+                if entry.name != _ACTIVE_DIR_NAME
+                and not entry.is_symlink()
+                and entry.is_dir()
+                and (realm is None or entry.name == realm)
+            ),
+            key=lambda item: item.name.encode("utf-8"),
+        )
+        for realm_dir in realm_dirs:
+            name_dirs = sorted(
+                (
+                    entry
+                    for entry in realm_dir.iterdir()
+                    if not entry.is_symlink() and entry.is_dir()
+                ),
+                key=lambda item: item.name.encode("utf-8"),
+            )
+            for name_dir in name_dirs:
+                epochs = self._epoch_files(realm_dir.name, name_dir.name)
+                if not epochs:
+                    continue
+                active = self.active_epoch(realm_dir.name, name_dir.name)
+                digest = provider_secret_binding_identity_digest(
+                    ProviderSecretBindingIdentity(realm=realm_dir.name, name=name_dir.name)
+                )
+                for epoch in epochs:
+                    rows.append(
+                        StoredProviderSecretMetadata(
+                            realm=realm_dir.name,
+                            name=name_dir.name,
+                            epoch=epoch,
+                            active=epoch == active,
+                            binding_identity_digest=digest,
+                        )
+                    )
+        return tuple(rows)
+
+    def delete(self, realm: str, name: str, *, epoch: str | None = None) -> tuple[str, ...]:
+        """Remove one epoch (or all epochs), updating the active pointer and pruning empty dirs."""
+
+        if epoch is not None:
+            ProviderSecretReference(realm=realm, name=name, epoch=epoch, resolver_kind="file")
+        else:
+            ProviderSecretBindingIdentity(realm=realm, name=name)
+        removed: list[str] = []
+        secret_dir = self.root / realm / name
+        if not secret_dir.is_symlink() and secret_dir.is_dir():
+            targets = self._epoch_files(realm, name) if epoch is None else [epoch]
+            for item in targets:
+                candidate = secret_dir / item
+                if not candidate.is_symlink() and candidate.is_file():
+                    candidate.unlink()
+                    removed.append(item)
+        remaining = self._epoch_files(realm, name)
+        pointer = self._active_pointer_path(realm, name)
+        if not remaining:
             with contextlib.suppress(FileNotFoundError):
-                os.unlink(temporary)
+                pointer.unlink()
+            with contextlib.suppress(OSError):
+                secret_dir.rmdir()
+            with contextlib.suppress(OSError):
+                (self.root / realm).rmdir()
+        else:
+            current_active = None
+            if not pointer.is_symlink() and pointer.is_file():
+                with contextlib.suppress(OSError):
+                    current_active = pointer.read_text(encoding="utf-8").strip()
+            if current_active not in remaining:
+                self._write_atomic(pointer, remaining[-1], prefix=".active-")
+        return tuple(removed)
 
     def resolve(self, reference: ProviderSecretReference) -> str:
+        target = self._path(reference)
+        if target.is_symlink():
+            raise ProviderLocalRuntimeRefused(
+                "secret_reference_invalid", "file secret target may not be a symlink"
+            )
         try:
-            return self._path(reference).read_text(encoding="utf-8")
+            return target.read_text(encoding="utf-8")
         except OSError as exc:
             raise ProviderLocalRuntimeRefused(
                 "secret_epoch_unavailable", f"file secret epoch {reference.epoch!r} absent"
@@ -496,13 +717,168 @@ class ProviderSecretResolverRegistry:
     def __init__(self, resolvers: tuple[ProviderSecretResolverProtocol, ...]) -> None:
         self._resolvers = {resolver.resolver_kind: resolver for resolver in resolvers}
 
-    def validate_plan(self, plan: ProviderSecretResolutionPlan) -> None:
+    def resolve_binding(
+        self,
+        realm: str,
+        name: str,
+        *,
+        resolver_kind: Literal["file", "environment"] | None = None,
+        purpose: str = "",
+    ) -> ProviderSecretReference:
+        """Resolve logical ``(realm, name)`` to an active custody epoch without reading bytes."""
+
+        if resolver_kind is not None:
+            resolver = self._resolvers.get(resolver_kind)
+            if resolver is None:
+                raise ProviderLocalRuntimeRefused(
+                    "secret_resolver_not_installed",
+                    f"secret resolver {resolver_kind!r} is not installed",
+                    details={"secret_ref": f"{realm}/{name}", "resolver_kind": resolver_kind},
+                )
+            active_fn = getattr(resolver, "active_epoch", None)
+            epoch = None if active_fn is None else active_fn(realm, name)
+            if epoch is None:
+                raise ProviderLocalRuntimeRefused(
+                    "secret_epoch_unavailable",
+                    f"secret {realm}/{name} has no active epoch in {resolver_kind} custody",
+                    details={"secret_ref": f"{realm}/{name}", "resolver_kind": resolver_kind},
+                )
+            return ProviderSecretReference(
+                realm=realm,
+                name=name,
+                epoch=epoch,
+                purpose=purpose,
+                resolver_kind=resolver_kind,
+            )
+        order: tuple[Literal["file", "environment"], ...] = ("file", "environment")
+        installed = [kind for kind in order if kind in self._resolvers]
+        if not installed:
+            raise ProviderLocalRuntimeRefused(
+                "secret_resolver_not_installed",
+                "no local secret resolver is installed",
+                details={"secret_ref": f"{realm}/{name}"},
+            )
+        for kind in installed:
+            resolver = self._resolvers[kind]
+            active_fn = getattr(resolver, "active_epoch", None)
+            epoch = None if active_fn is None else active_fn(realm, name)
+            if epoch is not None:
+                return ProviderSecretReference(
+                    realm=realm,
+                    name=name,
+                    epoch=epoch,
+                    purpose=purpose,
+                    resolver_kind=kind,
+                )
+        raise ProviderLocalRuntimeRefused(
+            "secret_epoch_unavailable",
+            f"secret {realm}/{name} is not configured in local custody; "
+            f"run `cruxible secret set {realm}/{name}`",
+            details={"secret_ref": f"{realm}/{name}"},
+        )
+
+    def build_plan(
+        self,
+        slot_secrets: Mapping[str, Any],
+    ) -> ProviderSecretResolutionPlan:
+        """Build and validate a :class:`ProviderSecretResolutionPlan` without reading bytes."""
+
+        if not slot_secrets:
+            return ProviderSecretResolutionPlan()
+        by_custody: dict[tuple[str, str], ProviderSecretReference] = {}
+        pinned_kinds: dict[tuple[str, str], Literal["file", "environment"] | None] = {}
+        slot_bindings: dict[str, str] = {}
+        for secret_slot, line_ref in sorted(
+            slot_secrets.items(), key=lambda item: item[0].encode("utf-8")
+        ):
+            key = (line_ref.realm, line_ref.name)
+            if key in by_custody:
+                prior_kind = pinned_kinds[key]
+                if (
+                    line_ref.resolver_kind is not None
+                    and prior_kind is not None
+                    and line_ref.resolver_kind != prior_kind
+                ):
+                    raise ProviderLocalRuntimeRefused(
+                        "secret_reference_invalid",
+                        f"secret {line_ref.ref!r} pins conflicting resolvers "
+                        f"({prior_kind!r} vs {line_ref.resolver_kind!r})",
+                        details={"secret_ref": line_ref.ref},
+                    )
+                if line_ref.resolver_kind is not None and prior_kind is None:
+                    by_custody[key] = self.resolve_binding(
+                        line_ref.realm,
+                        line_ref.name,
+                        resolver_kind=line_ref.resolver_kind,
+                        purpose=by_custody[key].purpose,
+                    )
+                    pinned_kinds[key] = line_ref.resolver_kind
+                resolved = by_custody[key]
+            else:
+                resolved = self.resolve_binding(
+                    line_ref.realm,
+                    line_ref.name,
+                    resolver_kind=line_ref.resolver_kind,
+                    purpose=secret_slot,
+                )
+                by_custody[key] = resolved
+                pinned_kinds[key] = line_ref.resolver_kind
+            slot_bindings[secret_slot] = resolved.ref
+        references = tuple(
+            sorted(
+                by_custody.values(),
+                key=lambda item: (item.realm.encode("utf-8"), item.name.encode("utf-8")),
+            )
+        )
+        digests = tuple(
+            sorted(
+                (
+                    provider_secret_binding_identity_digest(
+                        ProviderSecretBindingIdentity(realm=item.realm, name=item.name)
+                    )
+                    for item in references
+                ),
+                key=lambda item: item.encode("ascii"),
+            )
+        )
+        plan = ProviderSecretResolutionPlan(
+            references=references,
+            binding_identity_digests=digests,
+            slot_bindings=slot_bindings,
+        )
+        self.validate_plan(plan, check_availability=True)
+        return plan
+
+    def validate_plan(
+        self,
+        plan: ProviderSecretResolutionPlan,
+        *,
+        check_availability: bool = False,
+    ) -> None:
         for reference in plan.references:
-            if reference.resolver_kind not in self._resolvers:
+            resolver = self._resolvers.get(reference.resolver_kind)
+            if resolver is None:
                 raise ProviderLocalRuntimeRefused(
                     "secret_resolver_not_installed",
                     f"secret resolver {reference.resolver_kind!r} is not installed",
+                    details={
+                        "secret_ref": reference.ref,
+                        "resolver_kind": reference.resolver_kind,
+                    },
                 )
+            if check_availability:
+                exists_fn = getattr(resolver, "exists", None)
+                if exists_fn is not None and not exists_fn(reference):
+                    raise ProviderLocalRuntimeRefused(
+                        "secret_epoch_unavailable",
+                        f"secret {reference.ref} epoch {reference.epoch!r} is unavailable in "
+                        f"{reference.resolver_kind} custody",
+                        details={
+                            "secret_ref": reference.ref,
+                            "epoch": reference.epoch,
+                            "resolver_kind": reference.resolver_kind,
+                        },
+                    )
 
     def resolve(self, plan: ProviderSecretResolutionPlan) -> dict[str, str]:
         self.validate_plan(plan)
@@ -928,17 +1304,29 @@ class LocalProviderExecutionDriver:
                 "verified Provider binding contains an unknown dynamic endpoint form",
             )
         secrets = secret_resolvers.resolve(secret_plan)
+        if secret_plan.slot_bindings:
+            child_secrets = {
+                slot: secrets[custody_ref]
+                for slot, custody_ref in secret_plan.slot_bindings.items()
+            }
+            channel_refs = tuple(
+                ProviderRuntimeSecretRef(ref=slot, purpose=slot)
+                for slot in secret_plan.slot_bindings
+            )
+        else:
+            child_secrets = secrets
+            channel_refs = tuple(
+                ProviderRuntimeSecretRef(ref=item.ref, purpose=item.purpose)
+                for item in secret_plan.references
+            )
         with _open_secret_channel(
-            secrets,
+            child_secrets,
             join_timeout_seconds=process_leases.secret_writer_join_timeout_seconds,
         ) as secret_fd:
             channel = (
                 ProviderRuntimeSecretChannelSpec(
                     fd=secret_fd,
-                    refs=tuple(
-                        ProviderRuntimeSecretRef(ref=item.ref, purpose=item.purpose)
-                        for item in secret_plan.references
-                    ),
+                    refs=channel_refs,
                 )
                 if secret_fd is not None
                 else None

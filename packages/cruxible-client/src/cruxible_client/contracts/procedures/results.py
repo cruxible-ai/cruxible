@@ -186,6 +186,7 @@ ProcedureNodeRefusalCode: TypeAlias = Literal[
     "budget_output_size",
     "budget_cost",
     "secret_bundle_too_large",
+    "secret_reference_invalid",
     "operation_refused",
     "provider_protocol_violation",
 ]
