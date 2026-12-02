@@ -981,6 +981,159 @@ def test_r4_environment_resolver_ignores_non_canonical_key_spellings() -> None:
     assert exc.value.code == "secret_epoch_unavailable"
 
 
+def test_r5_interrupt_after_meta_rename_fsync_ordering_and_enospc_on_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+
+    orig_replace = os.replace
+    orig_fsync = os.fsync
+    orig_unlink = os.unlink
+
+    # 1a. KeyboardInterrupt right after authoritative os.replace during delete():
+    # pending marker MUST stay in place so reopen reconciles deletion cleanly.
+    del_custody = tmp_path / "r5-del-sigint"
+    del_store = FileProviderSecretStore(del_custody)
+    ref1 = del_store.store_next("demo", "key", "secret-1")
+    meta_name = del_store._meta_filename("demo", "key")
+
+    def interrupt_after_meta_replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        orig_replace(src, dst, *args, **kwargs)
+        if dst == meta_name:
+            raise KeyboardInterrupt("simulated SIGINT immediately after os.replace")
+
+    monkeypatch.setattr(os, "replace", interrupt_after_meta_replace)
+    with pytest.raises(KeyboardInterrupt):
+        del_store.delete("demo", "key")
+    monkeypatch.setattr(os, "replace", orig_replace)
+
+    # Pending marker MUST still exist before reopen.
+    pending_dir = del_custody / ".meta" / ".pending"
+    assert list(pending_dir.iterdir()) != []
+    reopened_del = FileProviderSecretStore(del_custody)
+    assert reopened_del.active_epoch("demo", "key") is None
+    assert reopened_del.exists(ref1) is False
+    with pytest.raises(ProviderLocalRuntimeRefused) as del_exc:
+        reopened_del.resolve(ref1)
+    assert del_exc.value.code == "secret_epoch_unavailable"
+    assert reopened_del.list() == ()
+
+    # 1b. KeyboardInterrupt right after authoritative os.replace during rotation 1 -> 2:
+    # pending marker MUST stay and epoch 2 material MUST NOT be unlinked.
+    rot_custody = tmp_path / "r5-rot-sigint"
+    rot_store = FileProviderSecretStore(rot_custody)
+    rot_ref1 = rot_store.store_next("demo", "rot", "v1")
+    rot_meta_name = rot_store._meta_filename("demo", "rot")
+
+    def interrupt_after_rot_replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        orig_replace(src, dst, *args, **kwargs)
+        if dst == rot_meta_name:
+            raise KeyboardInterrupt("simulated SIGINT immediately after rotation os.replace")
+
+    monkeypatch.setattr(os, "replace", interrupt_after_rot_replace)
+    with pytest.raises(KeyboardInterrupt):
+        rot_store.store_next("demo", "rot", "v2")
+    monkeypatch.setattr(os, "replace", orig_replace)
+
+    assert list((rot_custody / ".meta" / ".pending").iterdir()) != []
+    reopened_rot = FileProviderSecretStore(rot_custody)
+    rot_ref2 = ProviderSecretReference(realm="demo", name="rot", epoch="2", resolver_kind="file")
+    assert reopened_rot.active_epoch("demo", "rot") == "2"
+    assert reopened_rot.exists(rot_ref2) is True
+    assert reopened_rot.resolve(rot_ref2) == "v2"
+    assert reopened_rot.resolve(rot_ref1) == "v1"
+    assert [(r.epoch, r.active) for r in reopened_rot.list()] == [("1", False), ("2", True)]
+
+    # 2. Verify all modified directories are fsynced BEFORE the pending marker is unlinked.
+    sync_custody = tmp_path / "r5-fsync-order"
+    sync_store = FileProviderSecretStore(sync_custody)
+    sync_store.store_next("demo", "sync", "v1")
+    digest = sync_store._meta_filename("demo", "sync").removesuffix(".json")
+
+    def dir_inodes(*paths: Path) -> set[tuple[int, int]]:
+        out: set[tuple[int, int]] = set()
+        for p in paths:
+            st = os.stat(p)
+            out.add((st.st_dev, st.st_ino))
+        return out
+
+    # Trace rotation 1 -> 2.
+    synced_before_clear: set[tuple[int, int]] = set()
+    pending_cleared = False
+
+    def trace_fsync(fd: int) -> None:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode) and not pending_cleared:
+            synced_before_clear.add((st.st_dev, st.st_ino))
+        orig_fsync(fd)
+
+    def trace_unlink(path_arg: Any, *args: Any, **kwargs: Any) -> None:
+        nonlocal pending_cleared
+        if path_arg == digest:
+            pending_cleared = True
+        orig_unlink(path_arg, *args, **kwargs)
+
+    monkeypatch.setattr(os, "fsync", trace_fsync)
+    monkeypatch.setattr(os, "unlink", trace_unlink)
+    sync_store.store_next("demo", "sync", "v2")
+    monkeypatch.setattr(os, "fsync", orig_fsync)
+    monkeypatch.setattr(os, "unlink", orig_unlink)
+    assert pending_cleared is True
+    expected_rot_dirs = dir_inodes(
+        sync_custody / ".meta",
+        sync_custody / ".meta" / "active",
+        sync_custody / ".meta" / "live",
+        sync_custody / ".meta" / "live" / digest,
+        sync_custody / "items" / digest,
+    )
+    assert expected_rot_dirs <= synced_before_clear
+
+    # Trace deletion of all epochs.
+    del_synced: set[tuple[int, int]] = set()
+    pending_cleared = False
+    expected_del_dirs = dir_inodes(
+        sync_custody / ".meta",
+        sync_custody / ".meta" / "active",
+        sync_custody / ".meta" / "live",
+        sync_custody / ".meta" / "live" / digest,
+        sync_custody / "items",
+        sync_custody / "items" / digest,
+    )
+
+    def trace_del_fsync(fd: int) -> None:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode) and not pending_cleared:
+            del_synced.add((st.st_dev, st.st_ino))
+        orig_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", trace_del_fsync)
+    monkeypatch.setattr(os, "unlink", trace_unlink)
+    sync_store.delete("demo", "sync")
+    monkeypatch.setattr(os, "fsync", orig_fsync)
+    monkeypatch.setattr(os, "unlink", orig_unlink)
+    assert pending_cleared is True
+    assert expected_del_dirs <= del_synced
+
+    # 3. ENOSPC during pending-marker creation leaves ZERO new secret bytes on disk.
+    enospc_custody = tmp_path / "r5-enospc"
+    enospc_store = FileProviderSecretStore(enospc_custody)
+    enospc_store.store_next("demo", "space", "v1-material")
+
+    def fail_pending(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(enospc_store, "_set_pending", fail_pending)
+    with pytest.raises(OSError, match="No space left on device"):
+        enospc_store.store_next("demo", "space", "UNPUBLISHED-SECRET-BYTES")
+
+    reopened_space = FileProviderSecretStore(enospc_custody)
+    assert reopened_space.delete("demo", "space") == ("1",)
+    assert reopened_space.list() == ()
+    for file_path in enospc_custody.rglob("*"):
+        if file_path.is_file():
+            assert b"UNPUBLISHED-SECRET-BYTES" not in file_path.read_bytes()
+
+
 def test_r2_bundle_limit_measured_on_exact_slot_keyed_child_payload(tmp_path: Path) -> None:
     store = FileProviderSecretStore(tmp_path / "custody")
     long_realm = "very-long-custody-realm-name"

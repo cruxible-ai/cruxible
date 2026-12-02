@@ -1080,10 +1080,13 @@ class FileProviderSecretStore:
                 )
                 try:
                     os.fchmod(fd, 0o600)
+                    os.fsync(fd)
                 finally:
                     os.close(fd)
+                os.fsync(item_live_fd)
             finally:
                 os.close(item_live_fd)
+            os.fsync(live_fd)
         finally:
             os.close(live_fd)
 
@@ -1108,11 +1111,13 @@ class FileProviderSecretStore:
                 for item in epochs:
                     with contextlib.suppress(FileNotFoundError):
                         os.unlink(_live_marker_filename(item), dir_fd=item_live_fd)
+                os.fsync(item_live_fd)
             finally:
                 os.close(item_live_fd)
             if prune_dir:
                 with contextlib.suppress(OSError):
                     os.rmdir(digest, dir_fd=live_fd)
+            os.fsync(live_fd)
         finally:
             os.close(live_fd)
 
@@ -1220,10 +1225,12 @@ class FileProviderSecretStore:
                             for entry in os.listdir(item_live_fd):
                                 with contextlib.suppress(FileNotFoundError):
                                     os.unlink(entry, dir_fd=item_live_fd)
+                            os.fsync(item_live_fd)
                         finally:
                             os.close(item_live_fd)
                     with contextlib.suppress(OSError):
                         os.rmdir(digest, dir_fd=live_fd)
+                    os.fsync(live_fd)
                 finally:
                     os.close(live_fd)
             items_fd = self._open_child_dir(root_fd, _ITEMS_DIR_NAME)
@@ -1235,10 +1242,12 @@ class FileProviderSecretStore:
                             for entry in os.listdir(item_fd):
                                 with contextlib.suppress(FileNotFoundError):
                                     os.unlink(entry, dir_fd=item_fd)
+                            os.fsync(item_fd)
                         finally:
                             os.close(item_fd)
                     with contextlib.suppress(OSError):
                         os.rmdir(digest, dir_fd=items_fd)
+                    os.fsync(items_fd)
                 finally:
                     os.close(items_fd)
             os.fsync(meta_fd)
@@ -1284,6 +1293,7 @@ class FileProviderSecretStore:
                     os.fsync(item_live_fd)
                 finally:
                     os.close(item_live_fd)
+                os.fsync(live_fd)
             finally:
                 os.close(live_fd)
         else:
@@ -1296,10 +1306,12 @@ class FileProviderSecretStore:
                             for entry in os.listdir(item_live_fd):
                                 with contextlib.suppress(FileNotFoundError):
                                     os.unlink(entry, dir_fd=item_live_fd)
+                            os.fsync(item_live_fd)
                         finally:
                             os.close(item_live_fd)
                     with contextlib.suppress(OSError):
                         os.rmdir(digest, dir_fd=live_fd)
+                    os.fsync(live_fd)
                 finally:
                     os.close(live_fd)
 
@@ -1320,6 +1332,7 @@ class FileProviderSecretStore:
                 if not expected_items:
                     with contextlib.suppress(OSError):
                         os.rmdir(digest, dir_fd=items_fd)
+                os.fsync(items_fd)
             finally:
                 os.close(items_fd)
 
@@ -1420,6 +1433,7 @@ class FileProviderSecretStore:
                     os.close(tmp_fd)
             finally:
                 os.close(item_fd)
+            os.fsync(items_fd)
         finally:
             os.close(items_fd)
 
@@ -1487,14 +1501,6 @@ class FileProviderSecretStore:
                         "epochs are immutable and cannot be overwritten or reused",
                     )
                 chosen_epoch = epoch
-            self._write_epoch_exclusive(
-                root_fd,
-                realm,
-                name,
-                chosen_epoch,
-                material,
-                recover_uncommitted=True,
-            )
             used.add(chosen_epoch)
             live.add(chosen_epoch)
             chosen_next = (
@@ -1504,23 +1510,30 @@ class FileProviderSecretStore:
             )
             new_next_seq = max(next_seq, chosen_next)
             new_active = chosen_epoch if set_active else current_active
-            meta_published = False
+            # Create the pending recovery marker BEFORE writing any secret material so
+            # marker-creation failure (e.g. ENOSPC) leaves zero secret bytes on disk.
             self._set_pending(meta_fd, digest)
-            active_fd = self._ensure_child_dir(meta_fd, _ACTIVE_DIR_NAME)
+            active_fd: int | None = None
             active_filename = self._meta_filename(realm, name)
             active_tmp: str | None = None
             try:
-                # Stage & fsync the O(1) active pointer before the metadata rename so
-                # post-rename publication needs no extra fsync before consistency holds.
+                self._write_epoch_exclusive(
+                    root_fd,
+                    realm,
+                    name,
+                    chosen_epoch,
+                    material,
+                    recover_uncommitted=True,
+                )
+                active_fd = self._ensure_child_dir(meta_fd, _ACTIVE_DIR_NAME)
                 active_tmp = self._stage_json_file(
                     active_fd,
                     {"version": 1, "realm": realm, "name": name, "active": new_active},
                 )
 
                 def _on_meta_published() -> None:
-                    nonlocal meta_published
-                    meta_published = True
                     self._create_live_marker(meta_fd, realm, name, chosen_epoch)
+                    assert active_fd is not None
                     assert active_tmp is not None
                     os.replace(
                         active_tmp,
@@ -1528,6 +1541,7 @@ class FileProviderSecretStore:
                         src_dir_fd=active_fd,
                         dst_dir_fd=active_fd,
                     )
+                    os.fsync(active_fd)
 
                 self._write_meta(
                     meta_fd,
@@ -1547,15 +1561,26 @@ class FileProviderSecretStore:
                 )
                 self._clear_pending(meta_fd, digest)
             except BaseException:
-                if not meta_published:
+                # Decide pre- vs post-rename rollback strictly from committed on-disk
+                # .meta (never an in-memory boolean that an async signal can preempt).
+                try:
+                    committed = self._read_meta(meta_fd, realm, name)
+                except BaseException:
+                    committed = None
+                    meta_matches_pre = False
+                else:
+                    meta_matches_pre = committed == meta
+                if meta_matches_pre:
                     self._cleanup_uncommitted_epoch(root_fd, realm, name, chosen_epoch)
-                    self._clear_pending(meta_fd, digest)
+                    with contextlib.suppress(OSError):
+                        self._clear_pending(meta_fd, digest)
                 raise
             finally:
-                if active_tmp is not None:
-                    with contextlib.suppress(FileNotFoundError):
-                        os.unlink(active_tmp, dir_fd=active_fd)
-                os.close(active_fd)
+                if active_fd is not None:
+                    if active_tmp is not None:
+                        with contextlib.suppress(FileNotFoundError):
+                            os.unlink(active_tmp, dir_fd=active_fd)
+                    os.close(active_fd)
             return ProviderSecretReference(
                 realm=realm,
                 name=name,
@@ -1761,7 +1786,6 @@ class FileProviderSecretStore:
             # Stage active pointer and commit authoritative deletion metadata FIRST so
             # a pre-publish metadata failure leaves existing material untouched and
             # retryable; post-publish cleanup runs immediately after rename before fsync.
-            meta_published = False
             self._set_pending(meta_fd, digest)
             active_fd = self._ensure_child_dir(meta_fd, _ACTIVE_DIR_NAME)
             active_filename = self._meta_filename(realm, name)
@@ -1773,8 +1797,6 @@ class FileProviderSecretStore:
                 )
 
                 def _on_delete_published() -> None:
-                    nonlocal meta_published
-                    meta_published = True
                     assert active_tmp is not None
                     os.replace(
                         active_tmp,
@@ -1782,6 +1804,7 @@ class FileProviderSecretStore:
                         src_dir_fd=active_fd,
                         dst_dir_fd=active_fd,
                     )
+                    os.fsync(active_fd)
                     self._remove_live_markers(
                         meta_fd, realm, name, targets, prune_dir=(not remaining)
                     )
@@ -1794,11 +1817,13 @@ class FileProviderSecretStore:
                                     for item in targets:
                                         with contextlib.suppress(FileNotFoundError):
                                             os.unlink(_epoch_filename(item), dir_fd=del_item_fd)
+                                    os.fsync(del_item_fd)
                                 finally:
                                     os.close(del_item_fd)
                             if not remaining:
                                 with contextlib.suppress(OSError):
                                     os.rmdir(digest, dir_fd=del_items_fd)
+                            os.fsync(del_items_fd)
                         finally:
                             os.close(del_items_fd)
 
@@ -1820,8 +1845,18 @@ class FileProviderSecretStore:
                 )
                 self._clear_pending(meta_fd, digest)
             except BaseException:
-                if not meta_published:
-                    self._clear_pending(meta_fd, digest)
+                # Clear the pending marker ONLY if committed on-disk .meta is provably
+                # unchanged (pre-rename); an interrupt right after os.replace preserves
+                # the pending marker so the next call reconciles cleanly.
+                try:
+                    committed = self._read_meta(meta_fd, realm, name)
+                except BaseException:
+                    meta_matches_pre = False
+                else:
+                    meta_matches_pre = committed == meta
+                if meta_matches_pre:
+                    with contextlib.suppress(OSError):
+                        self._clear_pending(meta_fd, digest)
                 raise
             finally:
                 if active_tmp is not None:
