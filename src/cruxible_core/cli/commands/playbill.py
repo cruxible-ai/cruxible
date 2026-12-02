@@ -243,6 +243,9 @@ from cruxible_core.cli.commands.read_commands import (
     _cursor_page_line as _cursor_page_line,
 )
 from cruxible_core.cli.commands.read_commands import (
+    _dispatch_server_call,
+)
+from cruxible_core.cli.commands.read_commands import (
     _display_file_paths as _display_file_paths,
 )
 from cruxible_core.cli.commands.read_commands import (
@@ -292,9 +295,6 @@ from cruxible_core.cli.commands.read_commands import (
 )
 from cruxible_core.cli.commands.read_commands import (
     _render_orient as _render_orient,
-)
-from cruxible_core.cli.commands.read_commands import (
-    _server_call as _server_call,
 )
 from cruxible_core.cli.commands.read_commands import (
     _split_fields as _split_fields,
@@ -395,6 +395,7 @@ from cruxible_core.workspace_root import (
 )
 
 ResultT = TypeVar("ResultT")
+_server_call = _dispatch_server_call
 
 
 _AUTHORING_INPUT_ADAPTER: TypeAdapter[AuthoringInput] = TypeAdapter(AuthoringInput)

@@ -11,7 +11,6 @@ import os
 import shlex
 import subprocess
 import sys
-import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -115,9 +114,6 @@ def _parse_expiring_duration(
         raise click.BadParameter(str(exc)) from exc
 
 
-_PLAYBILL_SERVER_CALL_OVERRIDE_STATE = threading.local()
-
-
 def _dispatch_server_call(
     operation: Callable[[CruxibleClient, str], ResultT],
     *,
@@ -138,16 +134,15 @@ def _server_call(
     *,
     command_name: str,
 ) -> ResultT:
-    if not getattr(_PLAYBILL_SERVER_CALL_OVERRIDE_STATE, "active", False):
-        playbill_mod = sys.modules.get("cruxible_core.cli.commands.playbill")
-        if playbill_mod is not None:
-            override = getattr(playbill_mod, "_server_call", None)
-            if override is not None and override is not _server_call:
-                _PLAYBILL_SERVER_CALL_OVERRIDE_STATE.active = True
-                try:
-                    return cast(ResultT, override(operation, command_name=command_name))
-                finally:
-                    _PLAYBILL_SERVER_CALL_OVERRIDE_STATE.active = False
+    playbill_mod = sys.modules.get("cruxible_core.cli.commands.playbill")
+    if playbill_mod is not None:
+        override = getattr(playbill_mod, "_server_call", None)
+        if (
+            override is not None
+            and override is not _dispatch_server_call
+            and override is not _server_call
+        ):
+            return cast(ResultT, override(operation, command_name=command_name))
     return _dispatch_server_call(operation, command_name=command_name)
 
 

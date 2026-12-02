@@ -139,6 +139,8 @@ def test_contracts_exports_and_all_are_in_sync_and_resolve() -> None:
 
 
 def test_lazy_contract_submodules_import_in_fresh_process_without_cycles() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
     import cruxible_client.contracts as contracts
 
     # Every non-_root module backing a lazy export must import cleanly on its own
@@ -156,23 +158,21 @@ def test_lazy_contract_submodules_import_in_fresh_process_without_cycles() -> No
             "cruxible_client.contracts.providers",
         }
     )
-    probe = "import importlib, sys\nfor name in sys.argv[1:]:\n    importlib.import_module(name)\n"
-    # Run each previously cyclic/representative module in its own fresh process,
-    # plus direct top-level lazy imports from cruxible_client.contracts.
-    for mod in (
-        "cruxible_client.contracts.capture_layouts",
-        "cruxible_client.contracts.capture_contract_inputs",
-        "cruxible_client.contracts.provider_installation",
-        "cruxible_client.contracts.providers",
-        "cruxible_client.contracts.named_references",
-        "cruxible_client.contracts.procedures.line_specs",
-    ):
+    assert len(submodules) > 20
+
+    def _check_module(mod: str) -> tuple[str, int, str]:
         completed = subprocess.run(
-            [sys.executable, "-c", probe, mod],
+            [sys.executable, "-c", f"import importlib; importlib.import_module({mod!r})"],
             capture_output=True,
             text=True,
         )
-        assert completed.returncode == 0, f"failed importing {mod}:\n{completed.stderr}"
+        return mod, completed.returncode, completed.stderr
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        failures = [
+            (mod, stderr) for mod, rc, stderr in pool.map(_check_module, submodules) if rc != 0
+        ]
+    assert not failures, f"fresh-process submodule import failures: {failures}"
 
     # Direct fresh-process top-level lazy imports of CaptureContractInputRecord & ProviderCatalog
     for symbol in ("CaptureContractInputRecord", "ProviderCatalog", "InstalledProvider"):
@@ -183,18 +183,38 @@ def test_lazy_contract_submodules_import_in_fresh_process_without_cycles() -> No
         )
         assert completed.returncode == 0, f"failed importing {symbol}:\n{completed.stderr}"
 
-    # Ensure every single lazy export module imports cleanly when run directly.
-    assert len(submodules) > 20
+
+def test_cruxible_client_public_method_type_hints_resolve_at_runtime() -> None:
+    import inspect
+    import typing
+
+    from cruxible_client.transport.http import CruxibleClient
+
+    public_methods = [
+        (name, fn)
+        for name, fn in inspect.getmembers(CruxibleClient, predicate=inspect.isfunction)
+        if not name.startswith("_")
+    ]
+    assert public_methods
+    for name, fn in public_methods:
+        hints = typing.get_type_hints(fn)
+        assert isinstance(hints, dict), name
 
 
-def test_wrapping_playbill_server_call_does_not_recurse(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_wrapping_playbill_server_call_runs_once_for_both_entry_points(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from cruxible_core.cli.commands import playbill, read_commands
 
     seen: list[str] = []
+    monkeypatch.setattr(read_commands, "_require_instance_id", lambda: "inst_test")
     monkeypatch.setattr(
         read_commands,
-        "_dispatch_server_call",
-        lambda operation, *, command_name: (seen.append(f"dispatch:{command_name}"), "ok")[1],
+        "_dispatch_cli",
+        lambda remote_fn, _local_fn, *, allow_local, command_name: (
+            seen.append(f"dispatch:{command_name}"),
+            "ok",
+        )[1],
     )
     original = playbill._server_call
 
@@ -203,6 +223,13 @@ def test_wrapping_playbill_server_call_does_not_recurse(monkeypatch: pytest.Monk
         return original(operation, command_name=command_name)
 
     monkeypatch.setattr(playbill, "_server_call", spy)
-    result = read_commands._server_call(lambda client, instance_id: "unused", command_name="query")
-    assert result == "ok"
+
+    assert (
+        read_commands._server_call(lambda client, instance_id: "unused", command_name="query")
+        == "ok"
+    )
     assert seen == ["spy:query", "dispatch:query"]
+
+    seen.clear()
+    assert playbill._server_call(lambda client, instance_id: "unused", command_name="audit") == "ok"
+    assert seen == ["spy:audit", "dispatch:audit"]
