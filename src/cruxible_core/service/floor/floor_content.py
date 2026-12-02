@@ -160,6 +160,7 @@ _DEFINITION_REFS = (
     ("procedure-mandates/", "ProcedureMandate:"),
     ("lines/", "Line:"),
     ("triggers/", "Trigger:"),
+    ("sources/", "Source:"),
     ("query-definitions/", "query:"),
 )
 

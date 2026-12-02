@@ -67,6 +67,12 @@ from cruxible_client.contracts.query.definitions import parse_query_definition
 from cruxible_client.contracts.resolution_contracts import parse_resolution_contract
 from cruxible_client.contracts.runbooks import parse_runbook
 from cruxible_client.contracts.shapes import claim_value_kind, parse_contract, subject_value_kinds
+from cruxible_client.contracts.sources import (
+    RemoteSourceSpec,
+    SnapshotSourceSpec,
+    WorkspaceSourceSpec,
+    parse_source,
+)
 from cruxible_client.contracts.subject_kinds import parse_subject_kind
 from cruxible_client.contracts.subjects import parse_subject
 from cruxible_client.contracts.triggers import parse_trigger
@@ -250,6 +256,28 @@ OWNER_CODECS = (
         (("step_count", "INTEGER NOT NULL CHECK(step_count>=1)"),),
     ),
     OwnerCodec(
+        "source",
+        "Source",
+        "sources",
+        parse_source,
+        (
+            (
+                "source_class",
+                "TEXT NOT NULL CHECK(source_class IN ('workspace','remote','snapshot'))",
+            ),
+            ("observation", "TEXT NOT NULL CHECK(observation IN ('live','static'))"),
+            ("workspace_root", "TEXT"),
+            ("workspace_path", "TEXT"),
+            ("remote_uri", "TEXT"),
+            ("remote_provider", "TEXT"),
+            ("snapshot_digest", "TEXT"),
+            ("snapshot_bytes", "INTEGER"),
+            ("snapshot_label", "TEXT"),
+            ("media_type", "TEXT"),
+            ("document_id", "TEXT"),
+        ),
+    ),
+    OwnerCodec(
         "subject",
         "Subject",
         "subjects",
@@ -413,6 +441,8 @@ COMMON_COLUMNS = "identity,kind,format_tag,path,artifact_digest,predecessor_dige
 
 #: orient's Runbook count (D-R48 F1): the maintained singleton, one primary-key seek.
 RUNBOOK_LIVE_COUNT_SQL = "SELECT amount FROM runbook_live_count WHERE singleton=1"
+#: orient's governed Source count: the maintained singleton, one primary-key seek.
+SOURCE_LIVE_COUNT_SQL = "SELECT amount FROM source_live_count WHERE singleton=1"
 #: orient's capability count: the maintained singleton, never a count of the rows.
 CAPABILITY_COUNT_SQL = "SELECT amount FROM capability_count WHERE singleton=1"
 
@@ -644,6 +674,22 @@ WHEN OLD.lifecycle='live' BEGIN
  DELETE FROM runbook_live_count WHERE singleton=1 AND amount=1;
  UPDATE runbook_live_count SET amount=amount-1 WHERE singleton=1 AND amount>1;
 END""",
+            "CREATE INDEX sources_by_class ON sources(source_class,lifecycle,identity)",
+            "CREATE INDEX sources_by_workspace_locator ON sources(workspace_root,workspace_path,identity) WHERE source_class='workspace' AND lifecycle='live'",
+            "CREATE INDEX sources_by_document ON sources(document_id,identity) WHERE document_id IS NOT NULL",
+            "CREATE INDEX sources_by_snapshot_digest ON sources(snapshot_digest,identity) WHERE source_class='snapshot'",
+            "CREATE TABLE source_live_count ("
+            "singleton INTEGER PRIMARY KEY CHECK(singleton=1), amount INTEGER NOT NULL CHECK(amount>0)"
+            ") STRICT",
+            """CREATE TRIGGER source_live_count_insert AFTER INSERT ON sources
+WHEN NEW.lifecycle='live' BEGIN
+ INSERT INTO source_live_count VALUES (1,1) ON CONFLICT(singleton) DO UPDATE SET amount=amount+1;
+END""",
+            """CREATE TRIGGER source_live_count_delete AFTER DELETE ON sources
+WHEN OLD.lifecycle='live' BEGIN
+ DELETE FROM source_live_count WHERE singleton=1 AND amount=1;
+ UPDATE source_live_count SET amount=amount-1 WHERE singleton=1 AND amount>1;
+END""",
             # A Line or Runbook card's aimed-Trigger total and schedule kinds
             # (D-R48 F2): per (target_kind,target,schedule_kind), how many live
             # Triggers aim there. A revision, retirement or retarget replaces a
@@ -846,6 +892,21 @@ def owner_values(owner: OwnerCodec, source: Any) -> dict[str, SQLValue]:
         }
     if owner.kind == "runbook":
         return {"step_count": len(source.steps)}
+    if owner.kind == "source":
+        spec = source.spec
+        return {
+            "source_class": spec.source_class,
+            "observation": source.observation,
+            "workspace_root": spec.root if isinstance(spec, WorkspaceSourceSpec) else None,
+            "workspace_path": spec.path if isinstance(spec, WorkspaceSourceSpec) else None,
+            "remote_uri": spec.uri if isinstance(spec, RemoteSourceSpec) else None,
+            "remote_provider": spec.provider if isinstance(spec, RemoteSourceSpec) else None,
+            "snapshot_digest": spec.body_digest if isinstance(spec, SnapshotSourceSpec) else None,
+            "snapshot_bytes": spec.byte_length if isinstance(spec, SnapshotSourceSpec) else None,
+            "snapshot_label": spec.label if isinstance(spec, SnapshotSourceSpec) else None,
+            "media_type": source.media_type,
+            "document_id": source.document_id,
+        }
     if owner.kind == "note":
         return {
             "source_id": source.source_id,

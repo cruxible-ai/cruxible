@@ -699,6 +699,7 @@ def review_definition_lines(
         ReviewNoteDefinition,
         ReviewProviderDefinition,
         ReviewRunbookDefinition,
+        ReviewSourceDefinition,
         ReviewTriggerDefinition,
     )
 
@@ -753,6 +754,13 @@ def review_definition_lines(
         rows.extend(
             (str(index), _public_name(step)) for index, step in enumerate(detail.steps, start=1)
         )
+    elif isinstance(detail, ReviewSourceDefinition):
+        rows.append(("class", f"{detail.source_class} ({detail.observation})"))
+        rows.append(("locator", detail.locator))
+        if detail.media_type:
+            rows.append(("media type", detail.media_type))
+        if detail.document_id:
+            rows.append(("document", detail.document_id))
     elif isinstance(detail, ReviewTriggerDefinition):
         rows.append(("schedule", detail.schedule))
         rows.append(("target", _public_name(detail.target)))

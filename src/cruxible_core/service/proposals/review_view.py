@@ -42,6 +42,7 @@ from cruxible_client.contracts.proposal_summary import (
     ReviewProviderDefinition,
     ReviewProviderOperation,
     ReviewRunbookDefinition,
+    ReviewSourceDefinition,
     ReviewSummaryValue,
     ReviewTriggerDefinition,
 )
@@ -55,6 +56,12 @@ from cruxible_client.contracts.public_names import public_name
 from cruxible_client.contracts.read_values import summary_value, whole_value_read
 from cruxible_client.contracts.runbooks import Runbook
 from cruxible_client.contracts.shapes import coerce_field_type, render_type
+from cruxible_client.contracts.sources import (
+    RemoteSourceSpec,
+    SnapshotSourceSpec,
+    SourceRegistration,
+    WorkspaceSourceSpec,
+)
 from cruxible_client.contracts.text_display import short_provider_build
 from cruxible_client.contracts.triggers import ActionTarget, LineTarget, RunbookTarget, Trigger
 from cruxible_client.contracts.write import ChangeOutcome, capture_handle
@@ -654,8 +661,28 @@ def _provider_detail(provider: ProviderAny) -> ReviewProviderDefinition:
     )
 
 
+def _source_detail(source: SourceRegistration) -> ReviewSourceDefinition:
+    spec = source.spec
+    if isinstance(spec, WorkspaceSourceSpec):
+        locator = spec.path if spec.root == "default" else f"{spec.root}:{spec.path}"
+    elif isinstance(spec, RemoteSourceSpec):
+        locator = f"{spec.uri} ({spec.provider})" if spec.provider else spec.uri
+    else:
+        assert isinstance(spec, SnapshotSourceSpec)
+        short = spec.body_digest.removeprefix("sha256:")[:12]
+        prefix = f"{spec.label} " if spec.label else ""
+        locator = f"{prefix}cas:{short} ({spec.byte_length} B)"
+    return ReviewSourceDefinition(
+        source_class=source.source_class,
+        observation=source.observation,
+        locator=locator,
+        media_type=source.media_type,
+        document_id=source.document_id,
+    )
+
+
 def _detail(artifact_kind: str, artifact: Mapping[str, Any]) -> ReviewDefinitionDetail | None:
-    """The typed text block of a Line, Mandate, Runbook, Trigger, ClaimType, Document,
+    """The typed text block of a Line, Mandate, Runbook, Source, Trigger, ClaimType, Document,
     note or Provider; None for other kinds."""
 
     parse: dict[str, Callable[[Mapping[str, Any]], BaseModel]] = {
@@ -665,6 +692,7 @@ def _detail(artifact_kind: str, artifact: Mapping[str, Any]) -> ReviewDefinition
             description=(runbook := Runbook.model_validate(item)).description,
             steps=tuple(_step(step) for step in runbook.steps),
         ),
+        "source": lambda item: _source_detail(SourceRegistration.model_validate(item)),
         "trigger": lambda item: _trigger_detail(Trigger.model_validate(item)),
         "claim-type": lambda item: _claim_type_detail(ClaimType.model_validate(item)),
         "document": lambda item: _document_detail(DocumentShell.model_validate(item)),

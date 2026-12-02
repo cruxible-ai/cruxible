@@ -32,6 +32,7 @@ from cruxible_client.contracts.authoring.snapshot_digest import (
 from cruxible_client.contracts.authoring_landing import AuthoringAccept
 from cruxible_client.contracts.candidates import validate_candidate_timestamp
 from cruxible_client.contracts.canonical import (
+    ArtifactDigest,
     CanonicalValue,
     Sha256Value,
     canonical_bytes,
@@ -105,6 +106,7 @@ from cruxible_client.contracts.shapes import (
     contract_identity,
     contract_path,
 )
+from cruxible_client.contracts.sources import SourceSpec
 from cruxible_client.contracts.subject_kinds import (
     SubjectKeyPart,
     SubjectKeyRule,
@@ -1292,6 +1294,46 @@ class RunbookAuthoringPayload(_StrictAuthoringModel):
         return self
 
 
+class SourceAuthoringPayload(_StrictAuthoringModel):
+    """One governed SourceRegistration decision (`sources/<source_id>.json`)."""
+
+    tag: Literal["cruxible-source-authoring-payload-v1"] = "cruxible-source-authoring-payload-v1"
+    source_id: str
+    spec: SourceSpec | None = Field(default=None, exclude_if=lambda value: value is None)
+    media_type: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    document_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    replace: bool = Field(default=False, exclude_if=lambda value: not value)
+    retire: bool = Field(default=False, exclude_if=lambda value: not value)
+    predecessor_digest: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @field_validator("source_id")
+    @classmethod
+    def _source_id(cls, value: str) -> str:
+        from cruxible_client.contracts.sources import source_path
+
+        source_path(value)
+        return value
+
+    @field_validator("predecessor_digest")
+    @classmethod
+    def _predecessor_digest(cls, value: str | None) -> str | None:
+        if value is not None:
+            ArtifactDigest.from_tagged(value)
+        return value
+
+    @model_validator(mode="after")
+    def _shape(self) -> "SourceAuthoringPayload":
+        if self.retire:
+            if self.spec is not None or self.media_type is not None or self.document_id is not None:
+                raise ValueError("retiring a Source carries no spec, media_type, or document_id")
+            return self
+        if self.spec is None:
+            raise ValueError("registering a Source requires spec (workspace, remote, or snapshot)")
+        if self.document_id is not None and self.spec.source_class != "workspace":
+            raise ValueError("only workspace sources may point to a compiled document_id")
+        return self
+
+
 class SubjectKindAuthoringPayload(_StrictAuthoringModel):
     """One SubjectKind decision: how core names Subjects of one kind.
 
@@ -1752,6 +1794,7 @@ AuthoringChangeSetMember: TypeAlias = Annotated[
     | LineAuthoringPayload
     | TriggerAuthoringPayload
     | RunbookAuthoringPayload
+    | SourceAuthoringPayload
     | SubjectKindAuthoringPayload
     | ContractAuthoringPayload
     | CapabilityAuthoringPayload
@@ -1827,6 +1870,8 @@ def authoring_member_identity(payload: AuthoringChangeSetMember) -> str:
         return f"Trigger:{payload.name}"
     if isinstance(payload, RunbookAuthoringPayload):
         return f"Runbook:{payload.name}"
+    if isinstance(payload, SourceAuthoringPayload):
+        return f"Source:{payload.source_id}"
     if isinstance(payload, SubjectKindAuthoringPayload):
         return f"SubjectKind:{payload.name}"
     if isinstance(payload, ContractAuthoringPayload):
@@ -1919,6 +1964,7 @@ AuthoringPayload = Annotated[
     | LineAuthoringPayload
     | TriggerAuthoringPayload
     | RunbookAuthoringPayload
+    | SourceAuthoringPayload
     | SubjectKindAuthoringPayload
     | ContractAuthoringPayload
     | CapabilityAuthoringPayload
@@ -2870,6 +2916,7 @@ __all__ = [
     "ProcedureMandateAuthoringPayload",
     "TriggerAuthoringPayload",
     "RunbookAuthoringPayload",
+    "SourceAuthoringPayload",
     "RunbookStepAuthoring",
     "CaptureLandingByNameSchedule",
     "CaptureEventByNameWindow",

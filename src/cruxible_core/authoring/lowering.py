@@ -59,6 +59,7 @@ from cruxible_client.contracts.authoring.models import (
     ResolutionContractAuthoringPayload,
     RunbookAuthoringPayload,
     SelfSourceBody,
+    SourceAuthoringPayload,
     SubjectAuthoringPayload,
     SubjectCreationAuthoringPayload,
     SubjectKindAuthoringPayload,
@@ -316,7 +317,11 @@ from cruxible_core.claims.claim_type_migrations import (
     resolve_claim_type_succession,
 )
 from cruxible_core.claims.enum_resolution import tree_enum_resolver
-from cruxible_core.compiler.compiler import admits_revision_74, admits_revision_75
+from cruxible_core.compiler.compiler import (
+    admits_revision_74,
+    admits_revision_75,
+    admits_revision_76,
+)
 from cruxible_core.derived.derived_state import CandidateTree, SnapshotTree, fork_tree
 from cruxible_core.indexes.projection import AcceptedCoordinate, AcceptedProjectionCoordinate
 from cruxible_core.indexes.subject_aliases import (
@@ -5969,6 +5974,10 @@ def _member_primary_path(
         return trigger_path(member.name)
     if isinstance(member, RunbookAuthoringPayload):
         return runbook_path(member.name)
+    if isinstance(member, SourceAuthoringPayload):
+        from cruxible_client.contracts.sources import source_path
+
+        return source_path(member.source_id)
     if isinstance(member, SubjectKindAuthoringPayload):
         return subject_kind_path(member.name)
     if isinstance(member, ContractAuthoringPayload):
@@ -6489,6 +6498,24 @@ def _stage_change_set_member(
         runbook_member_path, content, digest = render_runbook_member(member, tree=staged_tree)
         candidate_tree = fork_tree(staged_tree)
         candidate_tree[runbook_member_path] = content
+        return candidate_tree, {"artifact_digest": digest}, set(), {}
+    if isinstance(member, SourceAuthoringPayload):
+        from cruxible_core.authoring.source_lowering import render_source_member
+
+        if not admits_revision_76(base.compiler):
+            _refuse(
+                "cruxible.authoring.source_requires_compiler_upgrade",
+                "source_id",
+                "Governed source registrations require compiler revision 76; this instance is "
+                "on an earlier revision.",
+                repair_kind="upgrade_compiler",
+                repair_description="Back up the instance, then run `cruxible compiler upgrade`.",
+            )
+        source_member_path, content, digest = render_source_member(
+            member, tree=staged_tree, bodies=instance.body_store()
+        )
+        candidate_tree = fork_tree(staged_tree)
+        candidate_tree[source_member_path] = content
         return candidate_tree, {"artifact_digest": digest}, set(), {}
     if isinstance(member, SubjectKindAuthoringPayload):
         kind_path, content, digest = _render_subject_kind_member(member, tree=staged_tree)
@@ -7556,6 +7583,10 @@ def _lower_authoring(
         from cruxible_core.authoring.runbook_lowering import lower_runbook
 
         return lower_runbook(instance, payload=intent.payload, base=base, base_tree=base_tree)
+    if isinstance(intent.payload, SourceAuthoringPayload):
+        from cruxible_core.authoring.source_lowering import lower_source
+
+        return lower_source(instance, payload=intent.payload, base=base, base_tree=base_tree)
     if isinstance(intent.payload, ClaimAuthoringPayload):
         return _lower_claim(
             instance,

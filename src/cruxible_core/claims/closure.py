@@ -133,6 +133,7 @@ class ArtifactDependencyStateV1(_StrictClosureModel):
         "trigger",
         "note",
         "runbook",
+        "source",
         "subject-kind",
         "query-definition",
         "exhaust-promotion",
@@ -286,6 +287,25 @@ def _parse_dependency_artifact(
                 artifact_digest=runbook_digest(runbook).tagged,
                 pins=(),
                 lifecycle=runbook.lifecycle,
+            )
+        if path.startswith("sources/"):
+            from cruxible_client.contracts.sources import (
+                SOURCE_PATH_RE,
+                parse_source,
+                source_digest,
+            )
+
+            if not SOURCE_PATH_RE.fullmatch(path):
+                return None
+            source = parse_source(content, path=path)
+            return ArtifactDependencyStateV1(
+                path=path,
+                artifact_kind="source",
+                artifact_tag=source.artifact_format,
+                identity=source.identity,
+                artifact_digest=source_digest(source).tagged,
+                pins=(),
+                lifecycle=source.lifecycle,
             )
         if path.startswith("triggers/"):
             from cruxible_client.contracts.triggers import parse_trigger, trigger_digest

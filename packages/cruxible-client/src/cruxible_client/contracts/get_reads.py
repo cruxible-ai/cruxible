@@ -86,6 +86,7 @@ GetRefKind = Literal[
     "contract",
     "capability",
     "runbook",
+    "source",
     "note",
 ]
 # Verdict problems a row or card carries; derived from the verdict machinery,
@@ -161,6 +162,7 @@ GET_DETAILS_BY_KIND: dict[str, tuple[str, ...]] = {
     "contract": ("summary", "history", "proof"),
     "capability": ("summary", "history", "proof"),
     "runbook": ("summary", "history", "proof"),
+    "source": ("summary", "history", "proof"),
     "note": ("summary", "history", "proof"),
 }
 
@@ -757,6 +759,28 @@ class GetNoteCard(_StrictGetModel):
     next: tuple[str, ...] = ()
 
 
+class GetSourceCard(_StrictGetModel):
+    """One governed SourceRegistration (`sources/<source_id>.json`)."""
+
+    #: ``Source:<source_id>``
+    source: str
+    source_id: str
+    source_class: Literal["workspace", "remote", "snapshot"]
+    observation: Literal["live", "static"]
+    lifecycle: str
+    root: str | None = Field(default=None, exclude_if=_omit_none)
+    path: str | None = Field(default=None, exclude_if=_omit_none)
+    uri: str | None = Field(default=None, exclude_if=_omit_none)
+    provider: str | None = Field(default=None, exclude_if=_omit_none)
+    body_digest: str | None = Field(default=None, exclude_if=_omit_none)
+    byte_length: int | None = Field(default=None, exclude_if=_omit_none)
+    label: str | None = Field(default=None, exclude_if=_omit_none)
+    media_type: str | None = Field(default=None, exclude_if=_omit_none)
+    document_id: str | None = Field(default=None, exclude_if=_omit_none)
+    artifact_digest: str | None = Field(default=None, exclude_if=_omit_none)
+    next: tuple[str, ...] = ()
+
+
 class GetProposalChange(_StrictGetModel):
     path: str
     change: str
@@ -867,6 +891,7 @@ GetCard = (
     | GetContractCard
     | GetCapabilityCard
     | GetRunbookCard
+    | GetSourceCard
     | GetNoteCard
 )
 
@@ -1281,6 +1306,7 @@ __all__ = [
     "GetCapabilityCard",
     "GetContractCard",
     "GetNoteCard",
+    "GetSourceCard",
     "GetNoteLink",
     "GetNotes",
     "GetContractField",

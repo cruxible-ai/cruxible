@@ -495,6 +495,7 @@ _GET_REF_KINDS: Mapping[str, RefKind] = {
     "contract": RefKind.CONTRACT,
     "capability": RefKind.CAPABILITY,
     "runbook": RefKind.RUNBOOK,
+    "source": RefKind.SOURCE,
     "note": RefKind.NOTE,
 }
 

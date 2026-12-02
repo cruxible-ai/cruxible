@@ -56,6 +56,7 @@ _LOCAL_KINDS = frozenset(
         "trigger",
         "note",
         "runbook",
+        "source",
         "document",
         "capture-contract",
         "claim",

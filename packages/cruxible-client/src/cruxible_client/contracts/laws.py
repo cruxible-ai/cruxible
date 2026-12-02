@@ -398,6 +398,16 @@ RUNBOOK_ACCEPTANCE_LAW = InstalledAcceptanceLaw(
     artifact_tag="cruxible-runbook-v1",
 )
 
+#: A governed evidence source registration (`sources/<source_id>.json`):
+#: workspace locator, remote URI, or static universal-CAS snapshot.
+SOURCE_ACCEPTANCE_LAW = InstalledAcceptanceLaw(
+    coordinate=_artifact_law_coordinate(
+        "cruxible.source.v1", "cruxible-source-v1", semantic_revision=1
+    ),
+    artifact_kind="source",
+    artifact_tag="cruxible-source-v1",
+)
+
 
 # A Line with no embedded trigger. Retiring it, or changing the event it
 # accepts, cannot strand live Triggers aimed at it: they move in the same set.
@@ -557,6 +567,7 @@ ACCEPTANCE_LAWS = AcceptanceLawRegistry(
         ATTESTATION_ACCEPTANCE_LAW,
         NOTE_ACCEPTANCE_LAW,
         RUNBOOK_ACCEPTANCE_LAW,
+        SOURCE_ACCEPTANCE_LAW,
         RESOLUTION_CONTRACT_ACCEPTANCE_LAW,
         CLAIM_ACCEPTANCE_LAW,
         CLAIM_TYPE_ACCEPTANCE_LAW,
