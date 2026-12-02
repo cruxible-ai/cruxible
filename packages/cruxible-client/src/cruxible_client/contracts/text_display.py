@@ -549,6 +549,11 @@ def write_outcome_lines(
         out(f"  {change_outcome_line(change, file_paths=file_paths)}")
     for subject in outcome.subjects_added:
         out(f"  + subject {subject}")
+    if outcome.blast_radius is not None:
+        from cruxible_client.contracts.get_text import blast_radius_lines
+
+        for line in blast_radius_lines(outcome.blast_radius):
+            out(line)
     if outcome.proposal is not None and outcome.status != "accepted":
         out(f"proposal: {outcome.proposal.proposal_id} ({outcome.proposal.state})")
     if outcome.approval is not None:
@@ -906,6 +911,10 @@ def render_review_summary(
         lines.append(
             f"Guidance for {_public_name(guide.definition)}: {_public_name(guide.document)}{title}"
         )
+    if review.blast_radius is not None:
+        from cruxible_client.contracts.get_text import blast_radius_lines
+
+        lines.extend(blast_radius_lines(review.blast_radius, header="Blast radius"))
     for finding in review.findings:
         value = finding.value
         if isinstance(value, Mapping) and "code" in value:

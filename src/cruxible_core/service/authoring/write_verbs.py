@@ -5559,6 +5559,7 @@ def _service_write(
         surface=request.surface,
         because=request.because,
     )
+    blast_radius = _write_blast_radius(instance, evaluated_at, plan, changes)
     return WriteOutcome(
         status="awaiting_approval",
         changes=changes,
@@ -5566,6 +5567,7 @@ def _service_write(
         proposal=WriteProposalRef(proposal_id=proposal_id, state=status.state),
         coordinate=compact_coordinate(instance, evaluated_at),
         approval=approval,
+        blast_radius=blast_radius,
         warnings=warnings,
         next=approval.approve or approval.activate,
     )
@@ -5715,6 +5717,30 @@ def _evaluated_head(
     )
 
 
+def _write_blast_radius(
+    instance: PlaybillInstance,
+    coordinate: AcceptedProjectionCoordinate,
+    plan: _Plan,
+    changes: tuple[ChangeOutcome, ...],
+    *,
+    use_predecessor_digest_for_revised: bool = False,
+) -> Any:
+    from cruxible_core.service.discovery.blast_radius import write_outcome_blast_radius
+
+    skip_reobserve = frozenset(
+        item.revises
+        for item in plan.changes
+        if item.revises is not None and item.unchanged_outcome is not None
+    )
+    return write_outcome_blast_radius(
+        instance,
+        coordinate,
+        changes,
+        skip_reobserve_claims=skip_reobserve,
+        use_predecessor_digest_for_revised=use_predecessor_digest_for_revised,
+    )
+
+
 def _accepted(
     instance: PlaybillInstance,
     *,
@@ -5748,6 +5774,13 @@ def _accepted(
         because=request.because,
     )
     first = next((item.subject for item in changes if item.subject is not None), None)
+    blast_radius = _write_blast_radius(
+        instance,
+        coordinate,
+        plan,
+        changes,
+        use_predecessor_digest_for_revised=True,
+    )
     return WriteOutcome(
         status="accepted",
         changes=changes,
@@ -5756,6 +5789,7 @@ def _accepted(
         coordinate=compact_coordinate(instance, coordinate),
         base=compact_coordinate(instance, head),
         accepted_coordinate=_full(coordinate) if request.full_coordinate else None,
+        blast_radius=blast_radius,
         warnings=warnings,
         next=_first_repair(warnings)
         or (None if first is None else _render_get(request.surface, first)),
@@ -5847,6 +5881,7 @@ def _dry_run(
     reason = _approval_reason(
         requires_approval=requires_approval, caller=caller, accept=request.accept
     )
+    blast_radius = _write_blast_radius(instance, head, plan, changes)
     commit = _render_commit(request.surface, compact.git_oid, accept=request.accept)
     if reason is None:
         return WriteOutcome(
@@ -5855,6 +5890,7 @@ def _dry_run(
             subjects_added=subjects_added,
             coordinate=compact,
             accepted_coordinate=_full(head) if request.full_coordinate else None,
+            blast_radius=blast_radius,
             warnings=warnings,
             next=commit,
         )
@@ -5869,6 +5905,7 @@ def _dry_run(
         subjects_added=subjects_added,
         coordinate=compact,
         accepted_coordinate=_full(head) if request.full_coordinate else None,
+        blast_radius=blast_radius,
         approval=ApprovalNeeded(
             reason=reason,
             minimum_approvals=1 if requires_approval else 0,

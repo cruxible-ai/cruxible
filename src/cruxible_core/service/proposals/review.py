@@ -18,6 +18,7 @@ from pydantic import (
 
 from cruxible_client.contracts import SemanticFieldDelta
 from cruxible_client.contracts.attestations import ApprovalStatement, approval_digest
+from cruxible_client.contracts.blast_radius import BlastRadius
 from cruxible_client.contracts.candidates import (
     CandidateMemberLawEvidence,
     CandidateRecord,
@@ -183,6 +184,9 @@ class ProposalReview(_StrictReviewModel):
     # Review guidance for the ClaimTypes and Procedure this proposal touches:
     # Documents linked `guides` them, read at the current head (bounded).
     guidance: tuple[ReviewGuidance, ...] = Field(default=(), exclude_if=lambda value: not value)
+    # Bounded transitive downstream Claims pinned to premises this proposal
+    # revises, retires, or contends with, read live at the current head.
+    blast_radius: BlastRadius | None = Field(default=None, exclude_if=lambda value: value is None)
     redactions: tuple[str, ...]
     projection_advisory: ProjectionAdvisory | None = None
     projection_evidence: ProjectionEvidence | None = None
@@ -672,6 +676,11 @@ def service_review_playbill_proposal(
             if proposal.admission.originating_line is None
             else proposal.admission.originating_line.identity.qualified,
         ),
+        blast_radius=_review_blast_radius(
+            instance,
+            members=reviewed_members,
+            candidate_tree=candidate_tree,
+        ),
         redactions=redactions,
         projection_advisory=_projection_advisory(
             members=reviewed_members,
@@ -1013,12 +1022,57 @@ def _originating_line_lines(review: ProposalReview) -> list[str]:
     )
 
 
+def _review_blast_radius(
+    instance: PlaybillInstance,
+    *,
+    members: tuple[ReviewedMember, ...],
+    candidate_tree: Mapping[str, bytes],
+) -> BlastRadius | None:
+    from cruxible_core.service.discovery.blast_radius import (
+        proposal_blast_radius,
+        proposal_member_blast_radius_target,
+    )
+    from cruxible_core.service.proposals.review_view import claim_type_cardinality
+
+    created_subjects = {
+        member.path
+        for member in members
+        if member.artifact_kind == "subject" and member.disposition == "create"
+    }
+    cardinality = claim_type_cardinality(lambda path: candidate_tree.get(path))
+    targets: list[dict[str, Any]] = []
+    for member in members:
+        if member.artifact_kind != "claim":
+            continue
+        target = proposal_member_blast_radius_target(
+            path=member.path,
+            disposition=member.disposition,
+            old=member.base_semantic_artifact,
+            new=member.candidate_semantic_artifact,
+            op=None,
+            cardinality=cardinality,
+        )
+        if target is not None and not (
+            target.get("kind") == "slot" and target.get("subject_path") in created_subjects
+        ):
+            targets.append(target)
+    return proposal_blast_radius(instance, targets)
+
+
 def _guidance_lines(review: ProposalReview) -> list[str]:
     return [
         f"Guidance for {item.definition}: {item.document}"
         + ("" if item.title is None else f" ({item.title})")
         for item in review.guidance
     ]
+
+
+def _blast_radius_lines(review: ProposalReview) -> list[str]:
+    if review.blast_radius is None:
+        return []
+    from cruxible_client.contracts.get_text import blast_radius_lines
+
+    return blast_radius_lines(review.blast_radius, header="Blast radius")
 
 
 def render_playbill_proposal_review_pointer(review: ProposalReview) -> str:
@@ -1047,6 +1101,7 @@ def render_playbill_proposal_review_pointer(review: ProposalReview) -> str:
                 "",
                 *proposal_change_lines(review),
                 *_guidance_lines(review),
+                *_blast_radius_lines(review),
                 *_compiler_upgrade_lines(review),
                 *_item_reason_lines(review),
                 *_prior_refusal_lines(review),

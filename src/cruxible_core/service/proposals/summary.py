@@ -235,6 +235,12 @@ def _build(
     # was extracted from a restricted kind without rereading any member.
     cited: set[str] = set()
     definitions: set[str] = set()
+    blast_radius_targets: list[dict[str, Any]] = []
+    created_subjects: set[str] = {
+        member.path
+        for member in candidate.members
+        if member.artifact_kind == "subject" and member.disposition == "create"
+    }
     evidence = {item.path: item for item in candidate.law_evidence}
     # The reviewer's view, from the same members: value changes and definitions.
     change_rows: list[tuple[tuple[str, ...], dict[str, Any]]] = []
@@ -327,6 +333,23 @@ def _build(
                     base_oid=base_oid,
                     read_claims=read_claims,
                 )
+                from cruxible_core.service.discovery.blast_radius import (
+                    proposal_member_blast_radius_target,
+                )
+
+                br_target = proposal_member_blast_radius_target(
+                    path=member.path,
+                    disposition=member.disposition,
+                    old=old,
+                    new=new,
+                    op=op,
+                    cardinality=cardinality,
+                )
+                if br_target is not None and not (
+                    br_target.get("kind") == "slot"
+                    and br_target.get("subject_path") in created_subjects
+                ):
+                    blast_radius_targets.append(br_target)
             elif member.artifact_kind == "subject" and member.disposition != "replace":
                 row_key, row_kind, row_field, op, row = subject_change_row(
                     path=member.path, disposition=member.disposition
@@ -491,12 +514,57 @@ def _build(
                     "prior_refusal_member_count": prior_refusal_member_count,
                     "cited_captures": sorted(cited),
                     "guided_definitions": sorted(definitions),
+                    "blast_radius_targets": blast_radius_targets,
                     "change_count": len(change_rows),
                     "definition_count": len(definition_rows),
                 }
             ),
         ),
     )
+
+
+def _fallback_blast_radius_targets(
+    instance: PlaybillInstance,
+    candidate: CandidateRecord,
+    base_oid: str,
+    tree_oid: str,
+    proposal_id: str,
+) -> list[dict[str, Any]]:
+    """Derive blast-radius targets for cached review_builds predating blast_radius_targets."""
+
+    from cruxible_core.service.discovery.blast_radius import proposal_member_blast_radius_target
+
+    created_subjects = {
+        member.path
+        for member in candidate.members
+        if member.artifact_kind == "subject" and member.disposition == "create"
+    }
+    cardinality = claim_type_cardinality(
+        lambda path: instance.proposal_blobs(tree_oid, (path,), proposal_id=proposal_id).get(path)
+    )
+    targets: list[dict[str, Any]] = []
+    claim_members = [m for m in candidate.members if m.artifact_kind == "claim"]
+    for start in range(0, len(claim_members), BATCH_SIZE):
+        batch = claim_members[start : start + BATCH_SIZE]
+        paths = tuple(member.path for member in batch)
+        base = instance.blobs_at(base_oid, paths)
+        proposed = instance.proposal_blobs(tree_oid, paths, proposal_id=proposal_id)
+        for member in batch:
+            old = json.loads(base[member.path]) if member.path in base else None
+            new = json.loads(proposed[member.path]) if member.path in proposed else None
+            target = proposal_member_blast_radius_target(
+                path=member.path,
+                disposition=member.disposition,
+                old=old,
+                new=new,
+                op=None,
+                cardinality=cardinality,
+            )
+            if target is not None and not (
+                target.get("kind") == "slot" and target.get("subject_path") in created_subjects
+            ):
+                targets.append(target)
+    return targets
 
 
 def _rows(
@@ -707,6 +775,18 @@ def service_review_summary(
             if admission.originating_line is None
             else admission.originating_line.identity.qualified,
         )
+        blast_targets = metadata.pop("blast_radius_targets", None)
+        if blast_targets is None:
+            blast_targets = _fallback_blast_radius_targets(
+                instance,
+                evidence.read_candidate(digest),
+                evaluation.evaluated_base_oid,
+                evaluation.evaluated_tree_oid,
+                admission.proposal_id,
+            )
+        from cruxible_core.service.discovery.blast_radius import proposal_blast_radius
+
+        blast_radius = proposal_blast_radius(instance, blast_targets)
         findings_key = _after(findings_after, cache_key, "findings", -1)
         if not isinstance(findings_key, int):
             raise ProposalIntegrityError("Invalid findings cursor; use findings_next_cursor")
@@ -737,6 +817,7 @@ def service_review_summary(
                 else None
             ),
             guidance=guidance,
+            blast_radius=blast_radius,
             groups=tuple(result),
             group_count=built[1],
             next_cursor=(

@@ -7,6 +7,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
+from cruxible_client.contracts.blast_radius import BlastRadius
 from cruxible_client.contracts.capture_reads import BodyRestricted
 from cruxible_client.contracts.doc_sections import SectionPath
 from cruxible_client.contracts.governance import (
@@ -382,6 +383,9 @@ class ProposalReviewSummary(_SummaryModel):
     # Review guidance for the ClaimTypes and Procedure this proposal touches,
     # read from the backlink index at the current head (bounded).
     guidance: tuple[ReviewGuidance, ...] = Field(default=(), exclude_if=lambda value: not value)
+    # Bounded transitive downstream Claims pinned to any Claim this proposal
+    # revises, retires, or contends with, read live at the current head.
+    blast_radius: BlastRadius | None = Field(default=None, exclude_if=_omit_none)
     groups: tuple[ReviewSummaryGroup, ...]
     group_count: int = Field(ge=0)
     next_cursor: str | None = None

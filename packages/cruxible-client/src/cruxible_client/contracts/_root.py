@@ -78,6 +78,7 @@ from cruxible_client.contracts.authoring_landing import (
 from cruxible_client.contracts.authoring_landing import (
     AuthoringRefused as AuthoringRefused,
 )
+from cruxible_client.contracts.blast_radius import BlastRadius
 from cruxible_client.contracts.canonical import Sha256Value
 from cruxible_client.contracts.capture_contract_inputs import (
     CaptureContractInputRecord as CaptureContractInputRecord,
@@ -1160,6 +1161,8 @@ class ProposalReview(BaseModel):
     documents: list[dict[str, Any]]
     #: Documents linked `guides` the ClaimTypes and Procedure the proposal touches.
     guidance: list[ReviewGuidance] = Field(default_factory=list, exclude_if=lambda value: not value)
+    #: Bounded transitive downstream Claims pinned to premises this proposal changes or contends.
+    blast_radius: BlastRadius | None = Field(default=None, exclude_if=lambda value: value is None)
     redactions: list[str]
     projection_advisory: ProjectionAdvisory | None = None
     projection_evidence: ProjectionEvidence | None = None

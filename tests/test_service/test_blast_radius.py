@@ -406,3 +406,245 @@ def test_get_detail_dependents_claim_subject_card_hint_and_historical(tmp_path) 
     assert dep_hist.dependents is not None
     assert dep_hist.dependents.dependents == ()
     assert render_get(dep_hist) == "(no live Claims depend on this Claim)"
+
+
+def test_write_dry_run_contend_retire_accept_and_live_proposal_review_blast_radius(
+    tmp_path,  # type: ignore[no-untyped-def]
+) -> None:
+    from cruxible_client.contracts.text_display import render_review_summary, render_write_outcome
+    from cruxible_client.contracts.write import WriteRequest
+    from cruxible_core.service.authoring.write_verbs import service_playbill_write
+    from cruxible_core.service.proposals.review import (
+        render_playbill_proposal_review_pointer,
+        service_review_playbill_proposal,
+    )
+    from cruxible_core.service.proposals.summary import service_review_summary
+    from cruxible_core.storage.cas import BodyAccessContext
+    from tests.core_support._write_support import KIND, caller, seed_write_surface
+
+    instance, _owner = seed_write_surface(tmp_path)
+    access = BodyAccessContext(principal_id="reviewer", can_read_body=True)
+
+    # Seed A <- B <- C chain.
+    seed = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Establish A <- B <- C dependency chain.",
+                "changes": [
+                    {"op": "create", "label": "a", "subject_kind": KIND, "key": "prem-a"},
+                    {"op": "set", "subject": {"created": "a"}, "field": "status", "value": "ready"},
+                    {"op": "create", "label": "b", "subject_kind": KIND, "key": "dep-b"},
+                    {
+                        "op": "set",
+                        "subject": {"created": "b"},
+                        "field": "status",
+                        "value": "ready",
+                        "based_on": ["a#status"],
+                    },
+                    {"op": "create", "label": "c", "subject_kind": KIND, "key": "dep-c"},
+                    {
+                        "op": "set",
+                        "subject": {"created": "c"},
+                        "field": "status",
+                        "value": "ready",
+                        "based_on": ["b#status"],
+                    },
+                ],
+            }
+        ),
+        caller=caller(),
+    )
+    assert seed.status == "accepted"
+    assert seed.blast_radius is None
+    claim_a = next(c.claim for c in seed.changes if c.subject == f"{KIND}/prem-a" and c.claim)
+    claim_b = next(c.claim for c in seed.changes if c.subject == f"{KIND}/dep-b" and c.claim)
+    claim_c = next(c.claim for c in seed.changes if c.subject == f"{KIND}/dep-c" and c.claim)
+    assert claim_a and claim_b and claim_c
+
+    # 1. Dry-run revision of A previews transitive blast radius (B depth 1, C depth 2).
+    dry_rev = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Reconsider premise A.",
+                "dry_run": True,
+                "changes": [
+                    {"op": "set", "subject": f"{KIND}/prem-a", "field": "status", "value": "done"}
+                ],
+            }
+        ),
+        caller=caller(),
+    )
+    assert dry_rev.status == "would_accept"
+    assert dry_rev.blast_radius is not None
+    assert dry_rev.blast_radius.roots[0].trigger == "revised"
+    assert [(d.claim, d.depth, d.via) for d in dry_rev.blast_radius.dependents] == [
+        (claim_b, 1, claim_a),
+        (claim_c, 2, claim_b),
+    ]
+    assert "blast radius: 2 downstream Claims" in render_write_outcome(dry_rev)
+
+    # 2. Same-value no-op restatement and same-value re-observation both have no blast radius.
+    noop = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Establish A <- B <- C dependency chain.",
+                "dry_run": True,
+                "changes": [
+                    {"op": "set", "subject": f"{KIND}/prem-a", "field": "status", "value": "ready"}
+                ],
+            }
+        ),
+        caller=caller(),
+    )
+    assert noop.status == "unchanged"
+    assert noop.blast_radius is None
+
+    reobserve = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Re-verify premise A with fresh own-words rationale.",
+                "dry_run": True,
+                "changes": [
+                    {"op": "set", "subject": f"{KIND}/prem-a", "field": "status", "value": "ready"}
+                ],
+            }
+        ),
+        caller=caller(),
+    )
+    assert reobserve.status == "would_accept"
+    assert reobserve.blast_radius is None
+
+    # 3. Dry-run retire of A previews blast radius with trigger="retired".
+    dry_retire = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Retire premise A.",
+                "dry_run": True,
+                "changes": [{"op": "retire", "target": claim_a}],
+            }
+        ),
+        caller=caller(),
+    )
+    assert dry_retire.status == "would_accept"
+    assert dry_retire.blast_radius is not None
+    assert dry_retire.blast_radius.roots[0].trigger == "retired"
+    assert [d.claim for d in dry_retire.blast_radius.dependents] == [claim_b, claim_c]
+
+    # 4. Dry-run --contend against A previews blast radius with trigger="contended".
+    dry_contend = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Challenge premise A with a contender.",
+                "dry_run": True,
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": f"{KIND}/prem-a",
+                        "field": "status",
+                        "value": "done",
+                        "contend": True,
+                    }
+                ],
+            }
+        ),
+        caller=caller(),
+    )
+    assert dry_contend.status == "would_accept"
+    assert dry_contend.blast_radius is not None
+    assert dry_contend.blast_radius.roots[0].trigger == "contended"
+    assert [d.claim for d in dry_contend.blast_radius.dependents] == [claim_b, claim_c]
+
+    # 5. Proposal awaiting approval (contending with A) shows blast_radius in WriteOutcome,
+    # ProposalReviewSummary, AND ProposalReview, and updates live when D lands after submission!
+    staged = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Stage challenge to premise A before approval.",
+                "accept": "never",
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": f"{KIND}/prem-a",
+                        "field": "status",
+                        "value": "done",
+                        "contend": True,
+                    }
+                ],
+            }
+        ),
+        caller=caller(),
+    )
+    assert staged.status == "awaiting_approval"
+    assert staged.proposal is not None
+    assert staged.blast_radius is not None
+    assert [d.claim for d in staged.blast_radius.dependents] == [claim_b, claim_c]
+
+    proposal_id = staged.proposal.proposal_id
+    summary_before = service_review_summary(instance, proposal_id=proposal_id, access=access)
+    assert summary_before.blast_radius is not None
+    assert summary_before.blast_radius.roots[0].trigger == "contended"
+    assert [d.claim for d in summary_before.blast_radius.dependents] == [claim_b, claim_c]
+    assert "Blast radius: 2 downstream Claims" in render_review_summary(summary_before)
+
+    # Land a new dependent D based_on C while the proposal awaits approval.
+    add_d = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Add downstream D pinned to C.",
+                "changes": [
+                    {"op": "create", "label": "d", "subject_kind": KIND, "key": "dep-d"},
+                    {
+                        "op": "set",
+                        "subject": {"created": "d"},
+                        "field": "status",
+                        "value": "ready",
+                        "based_on": [claim_c],
+                    },
+                ],
+            }
+        ),
+        caller=caller(),
+    )
+    assert add_d.status == "accepted"
+    claim_d = next(c.claim for c in add_d.changes if c.subject == f"{KIND}/dep-d" and c.claim)
+    assert claim_d is not None
+
+    # Warm ProposalReviewSummary AND detailed ProposalReview both reflect D live!
+    summary_live = service_review_summary(instance, proposal_id=proposal_id, access=access)
+    assert summary_live.blast_radius is not None
+    assert [d.claim for d in summary_live.blast_radius.dependents] == [claim_b, claim_c, claim_d]
+    assert summary_live.blast_radius.max_depth_reached == 3
+
+    detailed = service_review_playbill_proposal(
+        instance, proposal_id=proposal_id, detail=True, access=access
+    )
+    assert isinstance(detailed.blast_radius, type(summary_live.blast_radius))
+    assert detailed.blast_radius is not None
+    assert [d.claim for d in detailed.blast_radius.dependents] == [claim_b, claim_c, claim_d]
+    assert "Blast radius: 3 downstream Claims" in render_playbill_proposal_review_pointer(detailed)  # type: ignore[arg-type]
+
+    # 6. Accepted revision of A reports blast_radius without falsely marking fresh B already_stale.
+    accepted = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Overturn premise A.",
+                "changes": [
+                    {"op": "set", "subject": f"{KIND}/prem-a", "field": "status", "value": "done"}
+                ],
+            }
+        ),
+        caller=caller(),
+    )
+    assert accepted.status == "accepted"
+    assert accepted.blast_radius is not None
+    assert [d.claim for d in accepted.blast_radius.dependents] == [claim_b, claim_c, claim_d]
+    assert accepted.blast_radius.dependents[0].already_stale is False

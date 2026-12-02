@@ -51,6 +51,7 @@ from cruxible_client.contracts.authoring.models import (
     WorkingSelectionObservation,
     _canonical_base64,
 )
+from cruxible_client.contracts.blast_radius import BlastRadius
 from cruxible_client.contracts.captures import FOREIGN_SOURCE_MAX_BYTES
 from cruxible_client.contracts.codes import CurrentCode, code_told_union
 from cruxible_client.contracts.doc_sections import HeadingText, SectionPath, section_digest
@@ -1415,6 +1416,14 @@ class WriteOutcome(_StrictWriteModel):
         description="The full accepted coordinate, when the request asked for it.",
     )
     approval: ApprovalNeeded | None = Field(default=None, exclude_if=_omit_none)
+    blast_radius: BlastRadius | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description=(
+            "Bounded transitive downstream Claims pinned to any Claim this write revises, "
+            "retires, or contends with."
+        ),
+    )
     warnings: tuple[WriteWarning, ...] = Field(default=(), exclude_if=_omit_empty)
     refusal: WriteRefusal | None = Field(default=None, exclude_if=_omit_none)
     next: str | None = Field(default=None, exclude_if=_omit_none)

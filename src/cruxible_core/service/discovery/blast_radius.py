@@ -14,8 +14,9 @@ from __future__ import annotations
 import contextlib
 import sqlite3
 from collections import deque
-from collections.abc import Generator, Iterable
+from collections.abc import Callable, Generator, Iterable, Mapping
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 from cruxible_client.contracts.blast_radius import (
     BLAST_RADIUS_DEFAULT_MAX_DEPTH,
@@ -27,8 +28,14 @@ from cruxible_client.contracts.blast_radius import (
     BlastRadiusTrigger,
 )
 from cruxible_client.contracts.claims import BASED_ON_CLAIM_PIN_ROLE
+from cruxible_client.contracts.primitives import canonical_json
 from cruxible_core.indexes.subject_identity import subject_kind_of
 from cruxible_core.service.discovery.field_names import is_reserved_field_name
+
+if TYPE_CHECKING:
+    from cruxible_client.contracts.write import ChangeOutcome
+    from cruxible_core.indexes.projection import AcceptedProjectionCoordinate
+    from cruxible_core.runtime.instance import PlaybillInstance
 
 _TRIGGER_PRIORITY: dict[BlastRadiusTrigger, int] = {
     "retired": 0,
@@ -39,8 +46,8 @@ _TRIGGER_PRIORITY: dict[BlastRadiusTrigger, int] = {
 
 #: Single-claim metadata lookup by primary key.
 _CLAIM_META_SQL = (
-    "SELECT identity, artifact_digest, revision, lifecycle, subject_path, predicate, qualifier, "
-    "role FROM claims WHERE identity = ?"
+    "SELECT identity, artifact_digest, predecessor_digest, revision, lifecycle, subject_path, "
+    "predicate, qualifier, role FROM claims WHERE identity = ?"
 )
 
 #: Live Claims owned by one Subject, via the maintained subject-predicate index.
@@ -118,6 +125,7 @@ class _ClaimRow:
     identity: str
     claim_id: str
     artifact_digest: str
+    predecessor_digest: str | None
     revision: int
     lifecycle: str
     subject_path: str
@@ -171,12 +179,13 @@ def _load_claim(connection: sqlite3.Connection, identity: str) -> _ClaimRow | No
         identity=ident,
         claim_id=_short_claim_id(ident),
         artifact_digest=str(row[1]),
-        revision=int(row[2]),
-        lifecycle=str(row[3]),
-        subject_path=str(row[4]),
-        predicate=str(row[5]),
-        qualifier=None if row[6] is None else str(row[6]),
-        role=str(row[7]),
+        predecessor_digest=None if row[2] is None else str(row[2]),
+        revision=int(row[3]),
+        lifecycle=str(row[4]),
+        subject_path=str(row[5]),
+        predicate=str(row[6]),
+        qualifier=None if row[7] is None else str(row[7]),
+        role=str(row[8]),
     )
 
 
@@ -304,6 +313,7 @@ def compute_blast_radius(
     max_nodes: int = BLAST_RADIUS_DEFAULT_MAX_NODES,
     max_depth: int = BLAST_RADIUS_DEFAULT_MAX_DEPTH,
     include_empty: bool = False,
+    use_predecessor_digest_for_revised: bool = False,
 ) -> BlastRadius | None:
     """Walk bounded transitive downstream dependents from ``seeds`` over typed SQLite state.
 
@@ -351,7 +361,14 @@ def compute_blast_radius(
             )
         )
         visited.add(claim.identity)
-        queue.append((claim.identity, claim.artifact_digest, claim.claim_id, 0))
+        effective_digest = (
+            claim.predecessor_digest
+            if use_predecessor_digest_for_revised
+            and trigger == "revised"
+            and claim.predecessor_digest is not None
+            else claim.artifact_digest
+        )
+        queue.append((claim.identity, effective_digest, claim.claim_id, 0))
 
     dependents: list[BlastRadiusDependent] = []
     affected_subjects_set: set[str] = set()
@@ -458,10 +475,148 @@ def compute_subject_blast_radius(
     return result
 
 
+def write_outcome_blast_radius(
+    instance: PlaybillInstance,
+    coordinate: AcceptedProjectionCoordinate,
+    changes: Iterable[ChangeOutcome],
+    *,
+    skip_reobserve_claims: frozenset[str] = frozenset(),
+    use_predecessor_digest_for_revised: bool = False,
+) -> BlastRadius | None:
+    """Compute bounded blast radius for revised, retired, or contended Claims in a write.
+
+    Returns ``None`` immediately with zero projection binds when no change revises,
+    retires, or contends with an existing live Claim.
+    """
+
+    seeds: list[BlastRadiusSeed] = []
+    for change in changes:
+        if change.already_live:
+            continue
+        if change.op in ("set", "add"):
+            if change.revises is not None and change.revises not in skip_reobserve_claims:
+                seeds.append(BlastRadiusSeed(change.revises, "revised"))
+            for incumbent in change.contenders_created:
+                seeds.append(BlastRadiusSeed(incumbent, "contended"))
+        elif change.op == "retire":
+            if change.claim is not None:
+                seeds.append(BlastRadiusSeed(change.claim, "retired"))
+            for retired_dep in change.retired:
+                seeds.append(BlastRadiusSeed(retired_dep, "retired"))
+    if not seeds:
+        return None
+    with instance.bind_accepted_projection(coordinate) as projection:
+        return compute_blast_radius(
+            projection.typed.connection,
+            seeds,
+            use_predecessor_digest_for_revised=use_predecessor_digest_for_revised,
+        )
+
+
+def proposal_member_blast_radius_target(
+    *,
+    path: str,
+    disposition: str,
+    old: Mapping[str, Any] | None,
+    new: Mapping[str, Any] | None,
+    op: str | None,
+    cardinality: Callable[[str], str | None],
+) -> dict[str, Any] | None:
+    """Extract one compact blast-radius target descriptor for a proposed Claim member."""
+
+    claim_id = path.rsplit("/", 1)[-1].removesuffix(".json")
+    live_new = (
+        new is not None
+        and isinstance(new.get("lifecycle"), Mapping)
+        and new["lifecycle"].get("state", "live") == "live"
+    )
+    if disposition in {"retire", "delete"} or (disposition == "replace" and not live_new):
+        return {"kind": "claim", "claim": claim_id, "trigger": "retired"}
+    if disposition == "replace":
+        if op == "rebind":
+            return None
+        if old is not None and new is not None:
+            old_stmt = old.get("statement")
+            new_stmt = new.get("statement")
+            if isinstance(old_stmt, Mapping) and isinstance(new_stmt, Mapping):
+                same_object = canonical_json(old_stmt.get("object")) == canonical_json(
+                    new_stmt.get("object")
+                )
+                same_role = old_stmt.get("role") == new_stmt.get("role")
+                if same_object and same_role:
+                    return None
+        return {"kind": "claim", "claim": claim_id, "trigger": "revised"}
+    if disposition == "create" and new is not None:
+        stmt = new.get("statement")
+        if not isinstance(stmt, Mapping):
+            return None
+        predicate = str(stmt.get("predicate", ""))
+        if not predicate or cardinality(predicate) == "many":
+            return None
+        subject = stmt.get("subject")
+        if not isinstance(subject, Mapping):
+            return None
+        subject_path = subject.get("artifact_path")
+        if not isinstance(subject_path, str) or not subject_path:
+            return None
+        qualifier = stmt.get("qualifier")
+        return {
+            "kind": "slot",
+            "subject_path": subject_path,
+            "predicate": predicate,
+            "qualifier": None if qualifier is None else str(qualifier),
+            "exclude": claim_id,
+        }
+    return None
+
+
+def proposal_blast_radius(
+    instance: PlaybillInstance,
+    targets: Iterable[Mapping[str, Any]],
+) -> BlastRadius | None:
+    """Resolve proposal blast-radius targets live against current accepted head."""
+
+    target_list = list(targets)
+    if not target_list:
+        return None
+    head = instance.accepted_coordinate()
+    with instance.bind_accepted_projection(head) as projection:
+        connection = projection.typed.connection
+        seeds: list[BlastRadiusSeed] = []
+        for target in target_list:
+            kind = target.get("kind")
+            if kind == "claim":
+                claim_id = target.get("claim")
+                trigger = target.get("trigger")
+                if isinstance(claim_id, str) and trigger in ("revised", "retired", "contended"):
+                    seeds.append(BlastRadiusSeed(claim_id, trigger))
+            elif kind == "slot":
+                subject_path = target.get("subject_path")
+                predicate = target.get("predicate")
+                qualifier = target.get("qualifier")
+                exclude = target.get("exclude")
+                if isinstance(subject_path, str) and isinstance(predicate, str):
+                    incumbents = live_slot_incumbents(
+                        connection,
+                        subject_path=subject_path,
+                        predicate=predicate,
+                        qualifier=None if qualifier is None else str(qualifier),
+                        exclude_claim_ids=(str(exclude),) if isinstance(exclude, str) else (),
+                    )
+                    for incumbent in incumbents:
+                        seeds.append(BlastRadiusSeed(incumbent, "contended"))
+        if not seeds:
+            return None
+        return compute_blast_radius(connection, seeds)
+
+
 __all__ = [
     "BlastRadiusSeed",
     "compute_blast_radius",
     "compute_subject_blast_radius",
     "has_live_dependents",
     "live_slot_incumbents",
+    "proposal_blast_radius",
+    "proposal_member_blast_radius_target",
+    "write_outcome_blast_radius",
 ]
