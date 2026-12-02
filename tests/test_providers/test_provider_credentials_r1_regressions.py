@@ -1251,6 +1251,104 @@ def test_r6_meta_fsync_before_unlink_tmp_staging_reconciliation_and_rollback_eio
             assert b"FAILED-ROLLBACK-SECRET" not in file_path.read_bytes()
 
 
+def test_r7_staging_fsync_failure_and_first_write_parent_dir_fsyncs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+
+    orig_fsync = os.fsync
+    orig_unlink = os.unlink
+
+    # 1. Inject EIO into fsync(.tmp/<digest>) and fsync(.tmp) during rotation 1 -> 2:
+    # store_next() MUST propagate the error and retain .meta/.pending/<digest>.
+    tmp_err_custody = tmp_path / "r7-tmp-fsync-eio"
+    tmp_err_store = FileProviderSecretStore(tmp_err_custody)
+    tmp_err_store.store_next("demo", "key", "v1-ok")
+    digest = tmp_err_store._meta_filename("demo", "key").removesuffix(".json")
+    tmp_root = tmp_err_custody / ".tmp"
+    tmp_root_ino = (os.stat(tmp_root).st_dev, os.stat(tmp_root).st_ino)
+
+    def fail_tmp_fsync(fd: int) -> None:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            ino = (st.st_dev, st.st_ino)
+            stage_dir = tmp_root / digest
+            stage_ino = (
+                (os.stat(stage_dir).st_dev, os.stat(stage_dir).st_ino)
+                if stage_dir.exists()
+                else None
+            )
+            if ino == tmp_root_ino or (stage_ino is not None and ino == stage_ino):
+                raise OSError(errno.EIO, "simulated EIO on .tmp directory fsync")
+        orig_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_tmp_fsync)
+    with pytest.raises(OSError, match="simulated EIO on .tmp"):
+        tmp_err_store.store_next("demo", "key", "UNSYNCED-TMP-SECRET")
+    monkeypatch.setattr(os, "fsync", orig_fsync)
+
+    # Pending marker MUST still be present because staging cleanup fsync failed.
+    assert (tmp_err_custody / ".meta" / ".pending" / digest).exists()
+    reopened = FileProviderSecretStore(tmp_err_custody)
+    assert reopened.active_epoch("demo", "key") == "1"
+    assert reopened.delete("demo", "key") == ("1",)
+    assert reopened.list() == ()
+    for file_path in tmp_err_custody.rglob("*"):
+        if file_path.is_file():
+            assert b"UNSYNCED-TMP-SECRET" not in file_path.read_bytes()
+
+    # 2. On the VERY FIRST write to a fresh custody store, newly created directories
+    # (.meta, items, .tmp in root; .meta/live in .meta) MUST be fsynced in their parent
+    # directories BEFORE .meta/.pending/<digest> is unlinked.
+    fresh_custody = tmp_path / "r7-first-write-sync"
+    fresh_store = FileProviderSecretStore(fresh_custody)
+    fresh_digest = fresh_store._meta_filename("demo", "first").removesuffix(".json")
+    root_ino = (os.stat(fresh_custody).st_dev, os.stat(fresh_custody).st_ino)
+
+    events: list[tuple[str, tuple[int, int] | str]] = []
+    live_created_before_clear = False
+    meta_synced_after_live_created = False
+    root_synced_after_items_created = False
+    pending_cleared = False
+
+    def trace_first_fsync(fd: int) -> None:
+        nonlocal meta_synced_after_live_created, root_synced_after_items_created
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode) and not pending_cleared:
+            ino = (st.st_dev, st.st_ino)
+            events.append(("fsync", ino))
+            if (
+                ino == root_ino
+                and (fresh_custody / "items").exists()
+                and (fresh_custody / ".meta").exists()
+            ):
+                root_synced_after_items_created = True
+            meta_dir = fresh_custody / ".meta"
+            if meta_dir.exists():
+                meta_ino = (os.stat(meta_dir).st_dev, os.stat(meta_dir).st_ino)
+                if ino == meta_ino and (meta_dir / "live").exists():
+                    meta_synced_after_live_created = True
+        orig_fsync(fd)
+
+    def trace_first_unlink(path_arg: Any, *args: Any, **kwargs: Any) -> None:
+        nonlocal pending_cleared, live_created_before_clear
+        if path_arg == fresh_digest:
+            live_created_before_clear = (fresh_custody / ".meta" / "live").exists()
+            pending_cleared = True
+        orig_unlink(path_arg, *args, **kwargs)
+
+    monkeypatch.setattr(os, "fsync", trace_first_fsync)
+    monkeypatch.setattr(os, "unlink", trace_first_unlink)
+    fresh_store.store_next("demo", "first", "first-secret")
+    monkeypatch.setattr(os, "fsync", orig_fsync)
+    monkeypatch.setattr(os, "unlink", orig_unlink)
+
+    assert pending_cleared is True
+    assert live_created_before_clear is True
+    assert root_synced_after_items_created is True
+    assert meta_synced_after_live_created is True
+
+
 def test_r2_bundle_limit_measured_on_exact_slot_keyed_child_payload(tmp_path: Path) -> None:
     store = FileProviderSecretStore(tmp_path / "custody")
     long_realm = "very-long-custody-realm-name"

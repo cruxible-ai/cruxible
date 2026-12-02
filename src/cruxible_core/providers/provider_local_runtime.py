@@ -819,8 +819,10 @@ class FileProviderSecretStore:
 
     @staticmethod
     def _ensure_child_dir(parent_fd: int, name: str, *, enforce_mode: bool = True) -> int:
+        created = False
         try:
             os.mkdir(name, 0o700, dir_fd=parent_fd)
+            created = True
         except FileExistsError:
             pass
         try:
@@ -842,12 +844,14 @@ class FileProviderSecretStore:
                         f"secret custody directory component {name!r} may not be a symlink",
                     ) from exc
             raise
-        if enforce_mode:
-            try:
+        try:
+            if enforce_mode:
                 os.fchmod(child_fd, 0o700)
-            except BaseException:
-                os.close(child_fd)
-                raise
+            if created:
+                os.fsync(parent_fd)
+        except BaseException:
+            os.close(child_fd)
+            raise
         return child_fd
 
     @staticmethod
@@ -1460,19 +1464,18 @@ class FileProviderSecretStore:
                                     "epochs are immutable",
                                 ) from exc
                             os.fsync(item_fd)
+                            os.unlink(stage_name, dir_fd=stage_dir_fd)
+                            os.fsync(stage_dir_fd)
                         finally:
                             if fd != -1:
                                 os.close(fd)
                             with contextlib.suppress(FileNotFoundError):
                                 os.unlink(stage_name, dir_fd=stage_dir_fd)
-                            with contextlib.suppress(OSError):
-                                os.fsync(stage_dir_fd)
                     finally:
                         os.close(stage_dir_fd)
-                    with contextlib.suppress(OSError):
+                    with contextlib.suppress(FileNotFoundError):
                         os.rmdir(digest, dir_fd=tmp_fd)
-                    with contextlib.suppress(OSError):
-                        os.fsync(tmp_fd)
+                    os.fsync(tmp_fd)
                 finally:
                     os.close(tmp_fd)
             finally:
