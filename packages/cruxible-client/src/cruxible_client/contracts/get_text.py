@@ -840,7 +840,7 @@ def render_get(
             lines.append(f"{row.subject}  {row.predicate}{qualifier}  {row.claim}")
         return "\n".join(lines)
     if result.dependents is not None:
-        if not result.dependents.dependents:
+        if not result.dependents.dependents and not result.dependents.truncated:
             noun = "Claim" if result.kind == "claim" else "Subject"
             lines.append(f"(no live Claims depend on this {noun})")
             return "\n".join(lines)
@@ -892,9 +892,21 @@ def blast_radius_lines(
     def _id(value: str) -> str:
         return short_id(value) if short_id is not None else value
 
+    reason_labels = {
+        "node_limit": "node limit",
+        "depth_limit": "depth limit",
+        "root_limit": "root limit",
+        "scan_limit": "scan limit",
+    }
     total = len(blast_radius.dependents)
     if total == 0:
-        return []
+        if not blast_radius.truncated:
+            return []
+        reason = reason_labels.get(blast_radius.truncated_reason, "limit")
+        return [
+            f"{header}: incomplete (stopped at {reason}; live dependents may exist — "
+            "inspect a Claim with cruxible get <CLM-...> --detail dependents)"
+        ]
     subjects = blast_radius.affected_subject_count
     claim_word = "Claim" if total == 1 else "Claims"
     subject_word = "Subject" if subjects == 1 else "Subjects"
@@ -917,12 +929,6 @@ def blast_radius_lines(
             f"  {claim}  ({dep.edge_kind} {via}){stale}"
         )
     if blast_radius.truncated:
-        reason_labels = {
-            "node_limit": "node limit",
-            "depth_limit": "depth limit",
-            "root_limit": "root limit",
-            "scan_limit": "scan limit",
-        }
         reason = reason_labels.get(blast_radius.truncated_reason, "limit")
         lines.append(
             f"  (truncated at {reason}; inspect a Claim with cruxible get <CLM-...> "

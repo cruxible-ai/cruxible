@@ -212,12 +212,14 @@ def test_blast_radius_routes_are_flat_in_unrelated_population(
 # Hub fan-out (live and retired) and wide-Subject root-bound scale guard
 # ---------------------------------------------------------------------------
 
-HUB_SIZES = (60, 600)
+HUB_SIZES = (70, 700)
 HUB_ROUTES = (
     "live_hub_blast_radius",
     "live_hub_card_hint",
     "retired_hub_blast_radius",
     "retired_hub_card_hint",
+    "non_claim_pin_hub",
+    "retired_slot_incumbents",
     "wide_subject_blast_radius",
 )
 
@@ -249,6 +251,15 @@ def _hub_db(path: Path, fanout: int) -> Any:
             "live",
             "sha256:rh",
             "subjects/project.work_item/ret-hub.json",
+        ),
+        (
+            "CLM-nonclaimhub",
+            KIND,
+            "nc-hub",
+            f"{KIND}.status",
+            "live",
+            "sha256:nch",
+            f"subjects/{KIND}/nc-hub.json",
         ),
     ]
     for i in range(fanout):
@@ -283,6 +294,17 @@ def _hub_db(path: Path, fanout: int) -> Any:
                 "live",
                 f"sha256:ws{i}",
                 f"subjects/{KIND}/wide-subj.json",
+            )
+        )
+        rows.append(
+            (
+                f"CLM-rs-{i:05d}",
+                KIND,
+                "ret-slot",
+                f"{KIND}.status",
+                "retired",
+                f"sha256:rs{i}",
+                f"subjects/{KIND}/ret-slot.json",
             )
         )
 
@@ -339,6 +361,15 @@ def _hub_db(path: Path, fanout: int) -> Any:
         + [
             (f"Claim:CLM-rd-{i:05d}", "Claim:CLM-rethub", "sha256:rh", BASED_ON_CLAIM_PIN_ROLE)
             for i in range(fanout)
+        ]
+        + [
+            (
+                f"Subject:{KIND}/nc-{i:05d}",
+                "Claim:CLM-nonclaimhub",
+                "sha256:nch",
+                BASED_ON_CLAIM_PIN_ROLE,
+            )
+            for i in range(fanout)
         ],
     )
     conn.commit()
@@ -351,6 +382,7 @@ def _run_hub(conn: Any, route: str) -> Any:
         compute_blast_radius,
         compute_subject_blast_radius,
         has_live_dependents,
+        live_slot_incumbents_bounded,
     )
 
     if route == "live_hub_blast_radius":
@@ -373,15 +405,38 @@ def _run_hub(conn: Any, route: str) -> Any:
             (BlastRadiusSeed(claim_id="CLM-rethub", trigger="inspected"),),
             max_nodes=5,
             max_inspected=32,
-            include_empty=True,
+            include_empty=False,
         )
         assert res is not None and res.dependents == ()
         assert res.truncated is True and res.truncated_reason == "scan_limit"
         return (len(res.dependents), res.truncated_reason)
     if route == "retired_hub_card_hint":
         found = has_live_dependents(conn, "CLM-rethub", claim_digest="sha256:rh")
-        assert found is False
+        # Both sizes exceed scan_limit (64) so the conservative probe returns True.
+        assert found is True
         return found
+    if route == "non_claim_pin_hub":
+        res = compute_blast_radius(
+            conn,
+            (BlastRadiusSeed(claim_id="CLM-nonclaimhub", trigger="inspected"),),
+            max_nodes=5,
+            max_inspected=1,
+            include_empty=True,
+        )
+        assert res is not None and res.dependents == () and res.truncated is False
+        found = has_live_dependents(conn, "CLM-nonclaimhub", claim_digest="sha256:nch")
+        assert found is False
+        return (len(res.dependents), found)
+    if route == "retired_slot_incumbents":
+        incumbents, truncated = live_slot_incumbents_bounded(
+            conn,
+            subject_path=f"subjects/{KIND}/ret-slot.json",
+            predicate=f"{KIND}.status",
+            qualifier=None,
+            scan_limit=32,
+        )
+        assert incumbents == () and truncated is True
+        return (incumbents, truncated)
     res = compute_subject_blast_radius(
         conn,
         f"subjects/{KIND}/wide-subj.json",

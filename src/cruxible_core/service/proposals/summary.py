@@ -500,9 +500,13 @@ def _build(
         "INSERT INTO review_definitions VALUES (?,?,?)",
         [(digest, position, _json(row)) for position, (_, row) in enumerate(definition_rows)],
     )
-    from cruxible_core.service.discovery.blast_radius import resolve_proposal_slot_targets
+    from cruxible_core.service.discovery.blast_radius import (
+        resolve_proposal_slot_targets_at_head,
+    )
 
-    resolved_blast_targets = resolve_proposal_slot_targets(instance, blast_radius_targets)
+    resolved_at_oid, resolved_blast_targets, slots_truncated = (
+        resolve_proposal_slot_targets_at_head(instance, blast_radius_targets)
+    )
     connection.execute(
         "INSERT INTO review_builds VALUES (?,?,?,?,?)",
         (
@@ -517,7 +521,10 @@ def _build(
                     "prior_refusal_member_count": prior_refusal_member_count,
                     "cited_captures": sorted(cited),
                     "guided_definitions": sorted(definitions),
-                    "blast_radius_targets": resolved_blast_targets,
+                    "blast_radius_targets": blast_radius_targets,
+                    "blast_radius_resolved_at": resolved_at_oid,
+                    "blast_radius_resolved": resolved_blast_targets,
+                    "blast_radius_slots_truncated": slots_truncated,
                     "change_count": len(change_rows),
                     "definition_count": len(definition_rows),
                 }
@@ -779,34 +786,67 @@ def service_review_summary(
             else admission.originating_line.identity.qualified,
         )
         blast_targets = metadata.pop("blast_radius_targets", None)
+        resolved_at = metadata.pop("blast_radius_resolved_at", None)
+        resolved_targets = metadata.pop("blast_radius_resolved", None)
+        slots_truncated = bool(metadata.pop("blast_radius_slots_truncated", False))
+        from cruxible_core.service.discovery.blast_radius import (
+            proposal_blast_radius,
+            proposal_blast_radius_with_slot_snapshot,
+        )
+
+        blast_radius = None
         if blast_targets is None:
             if hasattr(evidence, "read_candidate"):
-                from cruxible_core.service.discovery.blast_radius import (
-                    resolve_proposal_slot_targets,
-                )
-
-                blast_targets = resolve_proposal_slot_targets(
+                raw_targets = _fallback_blast_radius_targets(
                     instance,
-                    _fallback_blast_radius_targets(
-                        instance,
-                        evidence.read_candidate(digest),
-                        evaluation.evaluated_base_oid,
-                        evaluation.evaluated_tree_oid,
-                        admission.proposal_id,
-                    ),
+                    evidence.read_candidate(digest),
+                    evaluation.evaluated_base_oid,
+                    evaluation.evaluated_tree_oid,
+                    admission.proposal_id,
+                )
+                blast_radius, new_at, new_resolved, new_truncated = (
+                    proposal_blast_radius_with_slot_snapshot(instance, raw_targets)
                 )
                 persisted = json.loads(built[3])
-                persisted["blast_radius_targets"] = blast_targets
+                persisted["blast_radius_targets"] = raw_targets
+                persisted["blast_radius_resolved_at"] = new_at
+                persisted["blast_radius_resolved"] = new_resolved
+                persisted["blast_radius_slots_truncated"] = new_truncated
                 with connection:
                     connection.execute(
                         "UPDATE review_builds SET metadata=? WHERE candidate=?",
                         (_json(persisted), cache_key),
                     )
+        elif blast_targets:
+            has_slots = any(
+                isinstance(item, Mapping) and item.get("kind") == "slot" for item in blast_targets
+            )
+            if has_slots:
+                current_head = instance.accepted_coordinate()
+                if resolved_at == current_head.git_oid and resolved_targets is not None:
+                    blast_radius = proposal_blast_radius(
+                        instance,
+                        resolved_targets,
+                        head=current_head,
+                        pre_truncated=slots_truncated,
+                    )
+                else:
+                    blast_radius, new_at, new_resolved, new_truncated = (
+                        proposal_blast_radius_with_slot_snapshot(
+                            instance, blast_targets, head=current_head
+                        )
+                    )
+                    persisted = json.loads(built[3])
+                    persisted["blast_radius_resolved_at"] = new_at
+                    persisted["blast_radius_resolved"] = new_resolved
+                    persisted["blast_radius_slots_truncated"] = new_truncated
+                    with connection:
+                        connection.execute(
+                            "UPDATE review_builds SET metadata=? WHERE candidate=?",
+                            (_json(persisted), cache_key),
+                        )
             else:
-                blast_targets = ()
-        from cruxible_core.service.discovery.blast_radius import proposal_blast_radius
-
-        blast_radius = proposal_blast_radius(instance, blast_targets)
+                blast_radius = proposal_blast_radius(instance, blast_targets)
         findings_key = _after(findings_after, cache_key, "findings", -1)
         if not isinstance(findings_key, int):
             raise ProposalIntegrityError("Invalid findings cursor; use findings_next_cursor")

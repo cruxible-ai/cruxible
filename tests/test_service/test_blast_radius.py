@@ -761,7 +761,8 @@ def test_c14_withheld_summary_keeps_structural_blast_radius_without_leaking_valu
     assert str(secret_value) not in str(detailed_redacted)
     assert secret_lexeme not in str(detailed_redacted["blast_radius"])
 
-    # Privileged key holder sees both the unwithheld summary (with secret_value) and blast_radius.
+    # Privileged key holder sees both the unwithheld summary & detailed review (with secret_value)
+    # and the same structural blast_radius.
     keyed = BodyAccessContext(
         principal_id="keyholder", can_read_body=True, can_read_restricted=True
     )
@@ -772,6 +773,16 @@ def test_c14_withheld_summary_keeps_structural_blast_radius_without_leaking_valu
     assert summary_keyed.blast_radius is not None
     assert [d.claim for d in summary_keyed.blast_radius.dependents] == [claim_b]
     assert summary_keyed.changes[0].change.after == secret_value
+
+    detailed_keyed_raw = service_review_playbill_proposal(
+        instance, proposal_id=proposal_id, detail=True, access=keyed
+    )
+    detailed_keyed = withhold_review_values(
+        instance, detailed_keyed_raw.model_dump(mode="json"), keyed
+    )
+    assert detailed_keyed.get("withheld") is None
+    assert str(secret_value) in str(detailed_keyed)
+    assert detailed_keyed["blast_radius"]["dependents"][0]["claim"] == claim_b
 
 
 def test_explain_query_plan_has_no_temp_btree_and_hub_vm_steps_are_bounded() -> None:
@@ -865,12 +876,15 @@ def test_explain_query_plan_has_no_temp_btree_and_hub_vm_steps_are_bounded() -> 
                 d,
                 [BlastRadiusSeed("CLM-HUB", "inspected")],
                 max_nodes=5,
-                include_empty=True,
+                max_inspected=32,
+                include_empty=False,
             ),
         )
         assert res is not None and res.dependents == ()  # type: ignore[attr-defined]
+        assert res.truncated is True and res.truncated_reason == "scan_limit"  # type: ignore[attr-defined]
         has_dep, s_has = _measure_vm_steps(db, lambda d=db: has_live_dependents(d, "CLM-HUB"))
-        assert has_dep is False
+        # Conservative when > scan_limit (64) retired rows exist so card never false-negatives.
+        assert has_dep is True
         ret_steps.append((s_walk, s_has))
     assert ret_steps[1][0] <= ret_steps[0][0] * 1.25 + 1024, ret_steps
     assert ret_steps[1][1] <= ret_steps[0][1] * 1.25 + 512, ret_steps
@@ -1264,31 +1278,37 @@ def test_legacy_cache_persists_once_ordinary_first_value_zero_binds_recompiled_a
         caller=caller(),
     )
     assert first_val.proposal is not None
-    # Warm cold build first, and confirm blast_radius_targets resolved to empty [].
+    # Warm cold build first: raw slot target is retained for head-change invalidation,
+    # while resolved snapshot at the current head is empty [].
     s1 = service_review_summary(instance, proposal_id=first_val.proposal.proposal_id, access=access)
     assert s1.blast_radius is None
     with sqlite3.connect(instance.proposal_review_projection_path()) as db:
         (meta_raw,) = db.execute("SELECT metadata FROM review_builds").fetchone()
-        assert json.loads(meta_raw)["blast_radius_targets"] == []
+        meta_parsed = json.loads(meta_raw)
+        assert len(meta_parsed["blast_radius_targets"]) == 1
+        assert meta_parsed["blast_radius_targets"][0]["kind"] == "slot"
+        assert meta_parsed["blast_radius_resolved"] == []
+        assert meta_parsed["blast_radius_resolved_at"] == instance.accepted_coordinate().git_oid
 
-    # Spy on bind_accepted_projection inside proposal_blast_radius: ZERO binds on warm reads.
+    # Spy on bind_accepted_projection inside proposal_blast_radius: ZERO binds on warm reads
+    # at the same head.
     from cruxible_core.service.discovery import blast_radius as br_mod
 
     blast_binds = 0
     orig_br = br_mod.proposal_blast_radius
 
-    def _spy_proposal_blast_radius(inst: object, targets: object) -> object:
+    def _spy_proposal_blast_radius(inst: object, targets: object, **kwargs: object) -> object:
         nonlocal blast_binds
         orig = inst.bind_accepted_projection  # type: ignore[attr-defined]
 
-        def _counting_bind(*args: object, **kwargs: object) -> object:
+        def _counting_bind(*args: object, **kw: object) -> object:
             nonlocal blast_binds
             blast_binds += 1
-            return orig(*args, **kwargs)
+            return orig(*args, **kw)
 
         with monkeypatch.context() as mp:
             mp.setattr(inst, "bind_accepted_projection", _counting_bind)
-            return orig_br(inst, targets)  # type: ignore[arg-type]
+            return orig_br(inst, targets, **kwargs)  # type: ignore[arg-type]
 
     with monkeypatch.context() as mp:
         mp.setattr(br_mod, "proposal_blast_radius", _spy_proposal_blast_radius)
@@ -1412,3 +1432,591 @@ def test_legacy_cache_persists_once_ordinary_first_value_zero_binds_recompiled_a
     assert recompiled.status == "awaiting_approval"
     assert recompiled.blast_radius is not None
     assert [d.claim for d in recompiled.blast_radius.dependents] == [claim_b]
+
+
+def test_r2_f1_recompiled_accepted_write_computes_radius_on_successor_base(
+    tmp_path,  # type: ignore[no-untyped-def]
+    monkeypatch,  # type: ignore[no-untyped-def]
+) -> None:
+    """Round 2 F1: when a concurrent write adds ``late based_on prem`` between submit and
+    activation, the recompiled accepted write reports ``late`` from the successor's hot base."""
+
+    from cruxible_client.contracts.write import WriteRequest
+    from cruxible_core.service.authoring import documents
+    from cruxible_core.service.authoring.write_verbs import service_playbill_write
+    from tests.core_support._write_support import KIND, caller, seed_write_surface
+
+    instance, _owner = seed_write_surface(tmp_path)
+    seed = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Seed prem with no dependents yet.",
+                "changes": [
+                    {"op": "create", "label": "p", "subject_kind": KIND, "key": "f1-prem"},
+                    {"op": "set", "subject": {"created": "p"}, "field": "status", "value": "ready"},
+                ],
+            }
+        ),
+        caller=caller(),
+    )
+    assert seed.status == "accepted"
+    prem_claim = next(c.claim for c in seed.changes if c.subject == f"{KIND}/f1-prem" and c.claim)
+    assert prem_claim is not None
+
+    orig_activate = documents.service_activate_playbill_proposal
+    injected: list[str] = []
+
+    def _race_then_activate(inst, **kwargs):  # type: ignore[no-untyped-def]
+        if not injected:
+            injected.append("pending")
+            late_out = service_playbill_write(
+                inst,
+                request=WriteRequest.model_validate(
+                    {
+                        "because": "Concurrent write adds late dependent on f1-prem.",
+                        "changes": [
+                            {"op": "create", "label": "l", "subject_kind": KIND, "key": "f1-late"},
+                            {
+                                "op": "set",
+                                "subject": {"created": "l"},
+                                "field": "status",
+                                "value": "ready",
+                                "based_on": [prem_claim],
+                            },
+                        ],
+                    }
+                ),
+                caller=caller(),
+            )
+            assert late_out.status == "accepted"
+            late_cid = next(
+                c.claim for c in late_out.changes if c.subject == f"{KIND}/f1-late" and c.claim
+            )
+            assert late_cid is not None
+            injected[0] = late_cid
+        return orig_activate(inst, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(documents, "service_activate_playbill_proposal", _race_then_activate)
+        accepted = service_playbill_write(
+            instance,
+            request=WriteRequest.model_validate(
+                {
+                    "because": "Revise f1-prem while racing against late dependent.",
+                    "changes": [
+                        {
+                            "op": "set",
+                            "subject": f"{KIND}/f1-prem",
+                            "field": "status",
+                            "value": "done",
+                        }
+                    ],
+                }
+            ),
+            caller=caller(),
+        )
+
+    assert injected and injected[0] != "pending"
+    assert accepted.status == "accepted"
+    assert accepted.blast_radius is not None
+    assert [d.claim for d in accepted.blast_radius.dependents] == [injected[0]]
+
+
+def test_r2_f2_warm_summary_invalidates_slot_occupancy_when_head_moves(
+    tmp_path,  # type: ignore[no-untyped-def]
+) -> None:
+    """Round 2 F2: warm summary re-resolves cached slot targets once accepted head advances."""
+
+    from cruxible_client.contracts.write import WriteRequest
+    from cruxible_core.service.authoring.write_verbs import service_playbill_write
+    from cruxible_core.service.proposals.review import service_review_playbill_proposal
+    from cruxible_core.service.proposals.summary import service_review_summary
+    from cruxible_core.storage.cas import BodyAccessContext
+    from tests.core_support._write_support import KIND, caller, seed_write_surface
+
+    instance, _owner = seed_write_surface(tmp_path)
+    access = BodyAccessContext(principal_id="reviewer", can_read_body=True)
+
+    created = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Create empty Subject for slot occupancy race.",
+                "changes": [{"op": "create", "label": "s", "subject_kind": KIND, "key": "f2-slot"}],
+            }
+        ),
+        caller=caller(),
+    )
+    assert created.status == "accepted"
+
+    staged = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Stage contending value on empty slot.",
+                "accept": "never",
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": f"{KIND}/f2-slot",
+                        "field": "status",
+                        "value": "done",
+                        "contend": True,
+                    }
+                ],
+            }
+        ),
+        caller=caller(),
+    )
+    assert staged.status == "awaiting_approval" and staged.proposal is not None
+    pid = staged.proposal.proposal_id
+
+    # Read summary once while slot is empty -> None.
+    s_before = service_review_summary(instance, proposal_id=pid, access=access)
+    assert s_before.blast_radius is None
+
+    # Accept an incumbent and a downstream Claim depending on it.
+    inc = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Occupy f2-slot and add dependent.",
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": f"{KIND}/f2-slot",
+                        "field": "status",
+                        "value": "ready",
+                    },
+                    {"op": "create", "label": "d", "subject_kind": KIND, "key": "f2-dep"},
+                    {
+                        "op": "set",
+                        "subject": {"created": "d"},
+                        "field": "status",
+                        "value": "ready",
+                        "based_on": [f"{KIND}/f2-slot#status"],
+                    },
+                ],
+            }
+        ),
+        caller=caller(),
+    )
+    assert inc.status == "accepted"
+    dep_claim = next(c.claim for c in inc.changes if c.subject == f"{KIND}/f2-dep" and c.claim)
+    assert dep_claim is not None
+
+    # Warm summary at the new head MUST agree with detailed review.
+    s_after = service_review_summary(instance, proposal_id=pid, access=access)
+    d_after = service_review_playbill_proposal(
+        instance, proposal_id=pid, detail=True, access=access
+    )
+    assert s_after.blast_radius is not None
+    assert d_after.blast_radius is not None
+    assert [d.claim for d in s_after.blast_radius.dependents] == [dep_claim]
+    assert [d.claim for d in d_after.blast_radius.dependents] == [dep_claim]
+
+
+def test_r2_f5_and_f7_mixed_unchanged_batch_and_identical_pins_stay_consistent(
+    tmp_path,  # type: ignore[no-untyped-def]
+) -> None:
+    """Round 2 F5 & F7: mixed changed+unchanged batches exclude unchanged roots on accept,
+    and repeating identical ``based_on`` pins with fresh rationale warns on zero surfaces."""
+
+    from cruxible_client.contracts.write import WriteRequest
+    from cruxible_core.service.authoring.write_verbs import service_playbill_write
+    from cruxible_core.service.proposals.review import service_review_playbill_proposal
+    from cruxible_core.service.proposals.summary import service_review_summary
+    from cruxible_core.storage.cas import BodyAccessContext
+    from tests.core_support._write_support import KIND, caller, seed_write_surface
+
+    instance, _owner = seed_write_surface(tmp_path)
+    access = BodyAccessContext(principal_id="reviewer", can_read_body=True)
+
+    # F5: p1 <- d1, p2 <- d2. Restate unpinned p1 with original rationale + based_on=[] while
+    # revising p2. Only d2 may appear on dry-run, pending, review, AND accepted.
+    orig_rationale = "Original rationale for p1."
+    s1 = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": orig_rationale,
+                "changes": [
+                    {"op": "create", "label": "p1", "subject_kind": KIND, "key": "f5-p1"},
+                    {
+                        "op": "set",
+                        "subject": {"created": "p1"},
+                        "field": "status",
+                        "value": "ready",
+                    },
+                    {"op": "create", "label": "d1", "subject_kind": KIND, "key": "f5-d1"},
+                    {
+                        "op": "set",
+                        "subject": {"created": "d1"},
+                        "field": "status",
+                        "value": "ready",
+                        "based_on": ["p1#status"],
+                    },
+                    {"op": "create", "label": "p2", "subject_kind": KIND, "key": "f5-p2"},
+                    {
+                        "op": "set",
+                        "subject": {"created": "p2"},
+                        "field": "status",
+                        "value": "ready",
+                    },
+                    {"op": "create", "label": "d2", "subject_kind": KIND, "key": "f5-d2"},
+                    {
+                        "op": "set",
+                        "subject": {"created": "d2"},
+                        "field": "status",
+                        "value": "ready",
+                        "based_on": ["p2#status"],
+                    },
+                ],
+            }
+        ),
+        caller=caller(),
+    )
+    assert s1.status == "accepted"
+    claim_d2 = next(c.claim for c in s1.changes if c.subject == f"{KIND}/f5-d2" and c.claim)
+    assert claim_d2 is not None
+
+    mixed_payload = {
+        "because": orig_rationale,
+        "changes": [
+            {
+                "op": "set",
+                "subject": f"{KIND}/f5-p1",
+                "field": "status",
+                "value": "ready",
+                "based_on": [],
+            },
+            {"op": "set", "subject": f"{KIND}/f5-p2", "field": "status", "value": "done"},
+        ],
+    }
+    dry = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate({**mixed_payload, "dry_run": True}),
+        caller=caller(),
+    )
+    assert dry.blast_radius is not None
+    assert [d.claim for d in dry.blast_radius.dependents] == [claim_d2]
+
+    pending = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate({**mixed_payload, "accept": "never"}),
+        caller=caller(),
+    )
+    assert pending.proposal is not None and pending.blast_radius is not None
+    assert [d.claim for d in pending.blast_radius.dependents] == [claim_d2]
+
+    accepted = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(mixed_payload),
+        caller=caller(),
+    )
+    assert accepted.status == "accepted"
+    assert accepted.changes[0].already_live is True
+    assert accepted.blast_radius is not None
+    assert [d.claim for d in accepted.blast_radius.dependents] == [claim_d2]
+
+    # F7: A <- B <- C. Restate B's value and exact pin [A] with a fresh rationale.
+    # Dry-run, pending, summary, detailed review, and accepted must ALL omit blast_radius.
+    chain = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Establish A <- B <- C for F7.",
+                "changes": [
+                    {"op": "create", "label": "a", "subject_kind": KIND, "key": "f7-a"},
+                    {"op": "set", "subject": {"created": "a"}, "field": "status", "value": "ready"},
+                    {"op": "create", "label": "b", "subject_kind": KIND, "key": "f7-b"},
+                    {
+                        "op": "set",
+                        "subject": {"created": "b"},
+                        "field": "status",
+                        "value": "ready",
+                        "based_on": ["a#status"],
+                    },
+                    {"op": "create", "label": "c", "subject_kind": KIND, "key": "f7-c"},
+                    {
+                        "op": "set",
+                        "subject": {"created": "c"},
+                        "field": "status",
+                        "value": "ready",
+                        "based_on": ["b#status"],
+                    },
+                ],
+            }
+        ),
+        caller=caller(),
+    )
+    assert chain.status == "accepted"
+    claim_a = next(c.claim for c in chain.changes if c.subject == f"{KIND}/f7-a" and c.claim)
+    assert claim_a is not None
+
+    restate_same_pin = {
+        "because": "Fresh rationale restating B with identical pin to A.",
+        "changes": [
+            {
+                "op": "set",
+                "subject": f"{KIND}/f7-b",
+                "field": "status",
+                "value": "ready",
+                "based_on": [claim_a],
+            }
+        ],
+    }
+    f7_dry = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate({**restate_same_pin, "dry_run": True}),
+        caller=caller(),
+    )
+    assert f7_dry.blast_radius is None
+
+    f7_pending = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate({**restate_same_pin, "accept": "never"}),
+        caller=caller(),
+    )
+    assert f7_pending.proposal is not None
+    assert f7_pending.blast_radius is None
+    f7_summary = service_review_summary(
+        instance, proposal_id=f7_pending.proposal.proposal_id, access=access
+    )
+    assert f7_summary.blast_radius is None
+    f7_detail = service_review_playbill_proposal(
+        instance, proposal_id=f7_pending.proposal.proposal_id, detail=True, access=access
+    )
+    assert f7_detail.blast_radius is None
+
+    f7_accepted = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(restate_same_pin),
+        caller=caller(),
+    )
+    assert f7_accepted.status == "accepted"
+    assert f7_accepted.blast_radius is None
+
+
+def test_r2_f3_f4_f6_f8_f9_bounded_scans_incomplete_warnings_history_and_root_exclusion() -> None:
+    """Round 2 F3, F4, F6, F8, F9: incomplete scans warn instead of false-negating,
+    history lookup uses versions_by_path with bounded VM steps, non-Claim pins and retired
+    slot claims stay O(budget), and >50 co-revised roots remain excluded."""
+
+    from cruxible_client.contracts.blast_radius import BlastRadius
+    from cruxible_client.contracts.get_reads import GetCoordinate, GetResult
+    from cruxible_client.contracts.get_text import blast_radius_lines, render_get
+    from cruxible_core.indexes.history.history_index import _SCHEMA as HISTORY_SCHEMA
+    from cruxible_core.indexes.history.history_index import HistoryReader
+    from cruxible_core.service.discovery.blast_radius import (
+        PriorDigestsResult,
+        live_slot_incumbents_bounded,
+    )
+
+    def _measure_vm_steps(conn: sqlite3.Connection, fn: object) -> tuple[object, int]:
+        steps = 0
+
+        def _tick() -> int:
+            nonlocal steps
+            steps += 1
+            return 0
+
+        conn.set_progress_handler(_tick, 1)
+        try:
+            res = fn()  # type: ignore[operator]
+        finally:
+            conn.set_progress_handler(None, 0)
+        return res, steps
+
+    # F3: 75 retired dependents before 1 live dependent -> card probe returns True (not False),
+    # while <64 retired dependents with no live dependent still returns False.
+    db_f3 = _make_db()
+    _, dig_f3 = _add_claim(db_f3, "CLM-F3")
+    for i in range(10):
+        cid = f"CLM-A{i:04d}"
+        _add_claim(db_f3, cid, subject_kind="task", subject_id=f"a{i:04d}", lifecycle="retired")
+        _add_based_on(db_f3, cid, "CLM-F3", pinned_digest=dig_f3)
+    assert has_live_dependents(db_f3, "CLM-F3") is False
+
+    for i in range(10, 75):
+        cid = f"CLM-A{i:04d}"
+        _add_claim(db_f3, cid, subject_kind="task", subject_id=f"a{i:04d}", lifecycle="retired")
+        _add_based_on(db_f3, cid, "CLM-F3", pinned_digest=dig_f3)
+    _add_claim(db_f3, "CLM-ZLIVE", subject_kind="task", subject_id="zlive", lifecycle="live")
+    _add_based_on(db_f3, "CLM-ZLIVE", "CLM-F3", pinned_digest=dig_f3)
+    assert has_live_dependents(db_f3, "CLM-F3") is True
+
+    # With 300 retired before 1 live and default scan budget (256), include_empty=False still
+    # returns a truncated BlastRadius (never None), and CLI text never says "no live Claims depend".
+    for i in range(75, 300):
+        cid = f"CLM-A{i:04d}"
+        _add_claim(db_f3, cid, subject_kind="task", subject_id=f"a{i:04d}", lifecycle="retired")
+        _add_based_on(db_f3, cid, "CLM-F3", pinned_digest=dig_f3)
+    br_incomplete = compute_blast_radius(
+        db_f3, [BlastRadiusSeed("CLM-F3", "revised")], include_empty=False
+    )
+    assert br_incomplete is not None
+    assert br_incomplete.dependents == ()
+    assert br_incomplete.truncated is True
+    assert br_incomplete.truncated_reason == "scan_limit"
+    rendered_lines = "\n".join(blast_radius_lines(br_incomplete))
+    assert "incomplete" in rendered_lines and "scan limit" in rendered_lines
+    get_res = GetResult(
+        ref="CLM-F3",
+        kind="claim",
+        detail="dependents",
+        coordinate=GetCoordinate(git_oid="a" * 12, generation=1),
+        evaluation_time="2026-12-01T00:00:00Z",
+        dependents=br_incomplete,
+    )
+    get_text = render_get(get_res)
+    assert "no live Claims depend" not in get_text
+    assert "incomplete" in get_text and "scan limit" in get_text
+
+    # F4: bounded versions_by_path lookup (zero TEMP B-TREE, flat VM steps at 60 vs 600 revs)
+    # and revision-33 truncation propagation.
+    hist_steps: list[int] = []
+    for n_revs in (60, 600):
+        hdb = sqlite3.connect(":memory:")
+        hdb.executescript(HISTORY_SCHEMA)
+        hdb.execute(
+            "INSERT INTO accepted_generations(sequence,git_oid,semantic_root,generation_root,"
+            "compiler_digest,schema_version,parent_sequence,candidate_digest,actor_id,"
+            "source_record_path,source_record_digest) VALUES (0,?,?,?,'sha256:0',1,NULL,"
+            "NULL,NULL,NULL,NULL)",
+            ("0" * 40, "sha256:" + "0" * 64, "sha256:" + "0" * 64),
+        )
+        hdb.executemany(
+            "INSERT INTO accepted_generations(sequence,git_oid,semantic_root,generation_root,"
+            "compiler_digest,schema_version,parent_sequence,candidate_digest,actor_id,"
+            "source_record_path,source_record_digest) VALUES (?,?,?,?,?,1,?,?,'a','p',?)",
+            [
+                (
+                    seq,
+                    f"{seq:040x}",
+                    f"sha256:{seq:064x}",
+                    f"sha256:{seq:064x}",
+                    "sha256:0",
+                    seq - 1,
+                    f"sha256:{seq:064x}",
+                    f"sha256:{seq:064x}",
+                )
+                for seq in range(1, n_revs + 1)
+            ],
+        )
+        hdb.executemany(
+            "INSERT INTO artifact_versions(identity,artifact_digest,occurrence_sequence,path,"
+            "predecessor_digest,artifact_revision) VALUES (?,?,?,?,?,?)",
+            [
+                (
+                    "Claim:CLM-HIST",
+                    f"sha256:{seq:064x}",
+                    seq,
+                    "claims/CLM-HIST.json",
+                    None if seq == 1 else f"sha256:{seq - 1:064x}",
+                    seq,
+                )
+                for seq in range(1, n_revs + 1)
+            ],
+        )
+        plan = hdb.execute(
+            "EXPLAIN QUERY PLAN SELECT artifact_digest, identity FROM artifact_versions "
+            "INDEXED BY versions_by_path WHERE path=? AND occurrence_sequence<=? "
+            "ORDER BY occurrence_sequence DESC LIMIT ?",
+            ("claims/CLM-HIST.json", n_revs, 33),
+        ).fetchall()
+        assert "TEMP B-TREE" not in " ".join(str(r) for r in plan).upper(), plan
+        reader = HistoryReader(hdb, sequence=n_revs)
+        (digs, trunc), steps = _measure_vm_steps(
+            hdb,
+            lambda r=reader: r.recent_digests_by_path(
+                "claims/CLM-HIST.json", identity="Claim:CLM-HIST", limit=32
+            ),
+        )  # type: ignore[misc]
+        assert len(digs) == 32 and trunc is True
+        hist_steps.append(steps)
+        hdb.close()
+    assert hist_steps[1] <= hist_steps[0] * 1.25 + 256, hist_steps
+
+    # Revision 33 with truncated prior digests propagates scan_limit & conservative card hint.
+    db_f4 = _make_db()
+    _add_claim(db_f4, "CLM-R33", revision=33, digest="sha256:" + "3" * 64)
+
+    def _trunc_lookup(_ident: str) -> PriorDigestsResult:
+        return PriorDigestsResult(digests=("sha256:" + "2" * 64,), truncated=True)
+
+    br_f4 = compute_blast_radius(
+        db_f4,
+        [BlastRadiusSeed("CLM-R33", "revised")],
+        include_empty=False,
+        prior_digests=_trunc_lookup,
+    )
+    assert br_f4 is not None and br_f4.truncated is True and br_f4.truncated_reason == "scan_limit"
+    assert has_live_dependents(db_f4, "CLM-R33", revision=33, prior_digests=_trunc_lookup) is True
+
+    # F6: non-Claim source pins (Subject:...) do not blow up VM steps at 75 vs 7,500.
+    nc_steps: list[tuple[int, int]] = []
+    for n_subj in (75, 7500):
+        db_f6 = _make_db()
+        _, dig_f6 = _add_claim(db_f6, "CLM-NC")
+        db_f6.executemany(
+            "INSERT INTO pins(source_identity,edge_kind,ordinal,target_identity,target_digest,"
+            "resolution_status,pin_role) VALUES (?,'required_pin',0,'Claim:CLM-NC',?,'resolved',?)",
+            [(f"Subject:task/s-{i:05d}", dig_f6, BASED_ON_CLAIM_PIN_ROLE) for i in range(n_subj)],
+        )
+        res_f6, s_w = _measure_vm_steps(
+            db_f6,
+            lambda d=db_f6: compute_blast_radius(
+                d, [BlastRadiusSeed("CLM-NC", "inspected")], max_inspected=1, include_empty=True
+            ),
+        )
+        assert isinstance(res_f6, BlastRadius) and res_f6.dependents == () and not res_f6.truncated
+        has_f6, s_h = _measure_vm_steps(db_f6, lambda d=db_f6: has_live_dependents(d, "CLM-NC"))
+        assert has_f6 is False
+        nc_steps.append((s_w, s_h))
+    assert nc_steps[1][0] <= nc_steps[0][0] * 1.25 + 256, nc_steps
+    assert nc_steps[1][1] <= nc_steps[0][1] * 1.25 + 256, nc_steps
+
+    # F8: 51 co-revised roots where seed #51 depends on seed #1 -> seed #51 stays excluded.
+    db_f8 = _make_db()
+    seeds_f8: list[BlastRadiusSeed] = []
+    _, dig_0 = _add_claim(db_f8, "CLM-R000", subject_id="r000")
+    seeds_f8.append(BlastRadiusSeed("CLM-R000", "revised"))
+    for i in range(1, 51):
+        cid = f"CLM-R{i:03d}"
+        _add_claim(db_f8, cid, subject_id=f"r{i:03d}")
+        seeds_f8.append(BlastRadiusSeed(cid, "revised"))
+    _add_based_on(db_f8, "CLM-R050", "CLM-R000", pinned_digest=dig_0)
+    br_f8 = compute_blast_radius(db_f8, seeds_f8, max_roots=50, include_empty=False)
+    assert br_f8 is not None
+    assert len(br_f8.roots) == 50
+    assert br_f8.truncated is True and br_f8.truncated_reason == "root_limit"
+    assert "CLM-R050" not in [d.claim for d in br_f8.dependents]
+
+    # F9: retired Claims on one (subject_path, predicate) are bounded in slot lookup.
+    slot_steps: list[int] = []
+    for n_ret in (300, 3000):
+        db_f9 = _make_db()
+        for i in range(n_ret):
+            _add_claim(
+                db_f9,
+                f"CLM-SR{i:05d}",
+                subject_kind="decision",
+                subject_id="slot-hub",
+                predicate="decision.choice",
+                lifecycle="retired",
+            )
+        (incumbents, truncated), s_slot = _measure_vm_steps(
+            db_f9,
+            lambda d=db_f9: live_slot_incumbents_bounded(
+                d,
+                subject_path="subjects/decision/slot-hub.json",
+                predicate="decision.choice",
+                qualifier=None,
+                scan_limit=64,
+            ),
+        )  # type: ignore[misc]
+        assert incumbents == () and truncated is True
+        slot_steps.append(s_slot)
+    assert slot_steps[1] <= slot_steps[0] * 1.25 + 256, slot_steps

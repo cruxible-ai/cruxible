@@ -746,6 +746,11 @@ class SettlementHandoff:
         #: The settle terminal's own condition check at the head it submits at,
         #: for the admission evaluation to use when its inputs are the same.
         self.settle_condition: DelegatedAuthorityVerdict | None = None
+        #: Optional caller callback invoked right before settlement activates a candidate
+        #: on its hot pre-activation base (including after recompilation or CAS retry).
+        self.before_activate: (
+            Callable[[AcceptedProjectionCoordinate, Any, Mapping[str, bytes]], None] | None
+        ) = None
 
     def submitted(
         self,

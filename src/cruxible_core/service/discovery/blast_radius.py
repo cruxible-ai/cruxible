@@ -33,7 +33,7 @@ from cruxible_client.contracts.blast_radius import (
     BlastRadiusRoot,
     BlastRadiusTrigger,
 )
-from cruxible_client.contracts.claims import BASED_ON_CLAIM_PIN_ROLE
+from cruxible_client.contracts.claims import BASED_ON_CLAIM_PIN_ROLE, claim_path
 from cruxible_client.contracts.primitives import canonical_json
 from cruxible_core.indexes.subject_identity import subject_kind_of
 from cruxible_core.service.discovery.field_names import is_reserved_field_name
@@ -72,43 +72,47 @@ _SUBJECT_CLAIMS_INDEXED_SQL = (
     "LIMIT ?"
 )
 
-#: Live Claims on one Subject slot (for detecting contended incumbents).
+#: Claims on one Subject/predicate slot in exact ``claims_by_subject_predicate`` order (bounded).
 _SLOT_LIVE_CLAIMS_SQL = (
-    "SELECT identity, qualifier FROM claims INDEXED BY claims_by_subject_predicate "
-    "WHERE subject_path = ? AND predicate = ? AND lifecycle = 'live' "
-    "ORDER BY subject_selector_scheme, subject_selector_value, identity"
+    "SELECT identity, lifecycle, qualifier FROM claims INDEXED BY claims_by_subject_predicate "
+    "WHERE subject_path = ? AND predicate = ? "
+    "ORDER BY subject_selector_scheme, subject_selector_value, identity "
+    "LIMIT ?"
 )
 
-#: Index-order stream of ``required_pin`` rows pointing to ``target_identity`` (NO temp B-tree).
+#: Index-order stream of Claim ``required_pin`` rows for ``target_identity`` (no temp B-tree).
 _DIRECT_REQUIRED_BY_TARGET_SQL = (
     "SELECT p.source_identity, p.pin_role, p.target_digest, "
     "c.artifact_digest, c.predecessor_digest, c.revision, c.lifecycle, "
     "c.subject_path, c.predicate, c.qualifier, c.role "
     "FROM pins AS p INDEXED BY pins_by_target "
-    "JOIN claims AS c ON c.identity = p.source_identity "
+    "LEFT JOIN claims AS c ON c.identity = p.source_identity "
     "WHERE p.target_identity = ? AND p.edge_kind = 'required_pin' "
+    "AND p.source_identity >= 'Claim:' AND p.source_identity < 'Claim;' "
     "ORDER BY p.source_identity, p.ordinal"
 )
 
-#: Index-order stream of resolved ``consumed_claim_input`` rows pointing to ``target_identity``.
+#: Index-order stream of resolved Claim ``consumed_claim_input`` rows for ``target_identity``.
 _DIRECT_CONSUMED_BY_TARGET_SQL = (
     "SELECT p.source_identity, p.target_digest, "
     "c.artifact_digest, c.predecessor_digest, c.revision, c.lifecycle, "
     "c.subject_path, c.predicate, c.qualifier, c.role "
     "FROM pins AS p INDEXED BY pins_by_target "
-    "JOIN claims AS c ON c.identity = p.source_identity "
+    "LEFT JOIN claims AS c ON c.identity = p.source_identity "
     "WHERE p.target_identity = ? AND p.edge_kind = 'consumed_claim_input' "
+    "AND p.source_identity >= 'Claim:' AND p.source_identity < 'Claim;' "
     "ORDER BY p.source_identity, p.ordinal"
 )
 
-#: Index-order stream of ``consumed_claim_input`` rows matching a ``target_digest``.
+#: Index-order stream of Claim ``consumed_claim_input`` rows matching a ``target_digest``.
 _DIRECT_UNRESOLVED_BY_DIGEST_SQL = (
     "SELECT p.source_identity, p.target_identity, p.target_digest, "
     "c.artifact_digest, c.predecessor_digest, c.revision, c.lifecycle, "
     "c.subject_path, c.predicate, c.qualifier, c.role "
     "FROM pins AS p INDEXED BY pins_by_target_digest "
-    "JOIN claims AS c ON c.identity = p.source_identity "
+    "LEFT JOIN claims AS c ON c.identity = p.source_identity "
     "WHERE p.target_digest = ? AND p.edge_kind = 'consumed_claim_input' "
+    "AND p.source_identity >= 'Claim:' AND p.source_identity < 'Claim;' "
     "ORDER BY p.source_identity, p.ordinal"
 )
 
@@ -116,8 +120,9 @@ _DIRECT_UNRESOLVED_BY_DIGEST_SQL = (
 _HAS_REQUIRED_CANDIDATES_SQL = (
     "SELECT p.pin_role, c.lifecycle "
     "FROM pins AS p INDEXED BY pins_by_target "
-    "JOIN claims AS c ON c.identity = p.source_identity "
+    "LEFT JOIN claims AS c ON c.identity = p.source_identity "
     "WHERE p.target_identity = ? AND p.edge_kind = 'required_pin' "
+    "AND p.source_identity >= 'Claim:' AND p.source_identity < 'Claim;' "
     "ORDER BY p.source_identity, p.ordinal "
     "LIMIT ?"
 )
@@ -125,8 +130,9 @@ _HAS_REQUIRED_CANDIDATES_SQL = (
 _HAS_CONSUMED_CANDIDATES_SQL = (
     "SELECT c.lifecycle "
     "FROM pins AS p INDEXED BY pins_by_target "
-    "JOIN claims AS c ON c.identity = p.source_identity "
+    "LEFT JOIN claims AS c ON c.identity = p.source_identity "
     "WHERE p.target_identity = ? AND p.edge_kind = 'consumed_claim_input' "
+    "AND p.source_identity >= 'Claim:' AND p.source_identity < 'Claim;' "
     "ORDER BY p.source_identity, p.ordinal "
     "LIMIT ?"
 )
@@ -134,8 +140,9 @@ _HAS_CONSUMED_CANDIDATES_SQL = (
 _HAS_UNRESOLVED_DIGEST_CANDIDATES_SQL = (
     "SELECT p.target_identity, c.lifecycle "
     "FROM pins AS p INDEXED BY pins_by_target_digest "
-    "JOIN claims AS c ON c.identity = p.source_identity "
+    "LEFT JOIN claims AS c ON c.identity = p.source_identity "
     "WHERE p.target_digest = ? AND p.edge_kind = 'consumed_claim_input' "
+    "AND p.source_identity >= 'Claim:' AND p.source_identity < 'Claim;' "
     "ORDER BY p.source_identity, p.ordinal "
     "LIMIT ?"
 )
@@ -236,54 +243,69 @@ def _load_claim(connection: sqlite3.Connection, identity: str) -> _ClaimRow | No
     return None if row is None else _row_to_claim(row)
 
 
+@dataclass(frozen=True)
+class PriorDigestsResult:
+    """Bounded historical digests returned for a Claim, with truncation flag."""
+
+    digests: tuple[str, ...]
+    truncated: bool = False
+
+
+PriorDigestsLookup = Callable[[str], PriorDigestsResult | Iterable[str]]
+
+
 def _candidate_digests(
     identity: str,
     artifact_digest: str | None,
     predecessor_digest: str | None,
     revision: int,
-    prior_digests: Callable[[str], Iterable[str]] | None,
-) -> tuple[str, ...]:
+    prior_digests: PriorDigestsLookup | None,
+) -> tuple[tuple[str, ...], bool]:
     digests: list[str] = []
     seen: set[str] = set()
     for d in (artifact_digest, predecessor_digest):
         if d is not None and d not in seen:
             seen.add(d)
             digests.append(d)
-    if revision > 1 and prior_digests is not None:
-        for d in prior_digests(identity):
+    truncated = False
+    if prior_digests is not None and (
+        revision > 2 or (revision > 1 and predecessor_digest is None)
+    ):
+        raw = prior_digests(identity)
+        if isinstance(raw, PriorDigestsResult):
+            extra: Iterable[str] = raw.digests
+            truncated = raw.truncated
+        else:
+            extra = raw
+        for d in extra:
             if d and d not in seen:
                 seen.add(d)
                 digests.append(d)
-    return tuple(digests)
+    return tuple(digests), truncated
 
 
 def history_prior_digests_lookup(
     instance: PlaybillInstance,
     coordinate: AcceptedProjectionCoordinate,
-) -> Callable[[str], tuple[str, ...]]:
-    """Lazy per-identity lookup of prior Claim digests from the accepted history index."""
+    *,
+    limit: int = _MAX_PRIOR_DIGESTS,
+) -> Callable[[str], PriorDigestsResult]:
+    """Lazy, bounded per-identity lookup of prior Claim digests via ``versions_by_path``."""
 
     from cruxible_core.indexes.projection import AcceptedCoordinate
 
-    cache: dict[str, tuple[str, ...]] = {}
+    cache: dict[str, PriorDigestsResult] = {}
     served = AcceptedCoordinate.from_internal(coordinate)
+    cap = max(1, limit)
 
-    def lookup(identity: str) -> tuple[str, ...]:
+    def lookup(identity: str) -> PriorDigestsResult:
         cached = cache.get(identity)
         if cached is not None:
             return cached
+        path = claim_path(_short_claim_id(identity))
         with instance.accepted_history_reader(at=served) as history:
-            occurrences = history.occurrences(identity)
-        found: list[str] = []
-        seen: set[str] = set()
-        for occ in reversed(occurrences):
-            digest = occ.artifact_digest
-            if digest and digest not in seen:
-                seen.add(digest)
-                found.append(digest)
-                if len(found) >= _MAX_PRIOR_DIGESTS:
-                    break
-        result = tuple(found)
+            digests, truncated = history.recent_digests_by_path(path, identity=identity, limit=cap)
+        result = PriorDigestsResult(digests=digests, truncated=truncated)
         cache[identity] = result
         return result
 
@@ -320,7 +342,12 @@ def _iter_direct_neighbors(
                 qualifier,
                 role,
             ) = row
-            if pin_role != BASED_ON_CLAIM_PIN_ROLE or lifecycle != "live":
+            if (
+                pin_role != BASED_ON_CLAIM_PIN_ROLE
+                or lifecycle != "live"
+                or dep_digest is None
+                or dep_rev is None
+            ):
                 continue
             return _NeighborRow(
                 source_identity=str(source_identity),
@@ -354,7 +381,7 @@ def _iter_direct_neighbors(
                 qualifier,
                 role,
             ) = row
-            if lifecycle != "live":
+            if lifecycle != "live" or dep_digest is None or dep_rev is None:
                 continue
             return _NeighborRow(
                 source_identity=str(source_identity),
@@ -422,7 +449,12 @@ def _iter_direct_neighbors(
                     qualifier,
                     role,
                 ) = row
-                if target_identity is not None or lifecycle != "live":
+                if (
+                    target_identity is not None
+                    or lifecycle != "live"
+                    or dep_digest is None
+                    or dep_rev is None
+                ):
                     continue
                 source = str(source_identity)
                 if source in seen_sources:
@@ -449,19 +481,33 @@ def has_live_dependents(
     claim_digest: str | None = None,
     predecessor_digest: str | None = None,
     revision: int = 1,
-    prior_digests: Callable[[str], Iterable[str]] | None = None,
+    prior_digests: PriorDigestsLookup | None = None,
     scan_limit: int = _HAS_DEPENDENTS_SCAN_LIMIT,
 ) -> bool:
-    """Bounded O(1) check whether a live Claim directly depends on ``claim_id``."""
+    """Bounded O(1) check whether a live Claim directly depends on ``claim_id``.
+
+    Returns ``True`` when a live dependent is found OR when the bounded probe hits its
+    scan cap / prior-digest cap before exhausting all candidates (conservative: never
+    suppresses the discovery hint on an incomplete scan).
+    """
 
     identity = _claim_identity(claim_id)
     limit = max(1, scan_limit)
-    for pin_role, lifecycle in connection.execute(_HAS_REQUIRED_CANDIDATES_SQL, (identity, limit)):
+    inconclusive = False
+
+    req_rows = connection.execute(_HAS_REQUIRED_CANDIDATES_SQL, (identity, limit + 1)).fetchall()
+    for pin_role, lifecycle in req_rows[:limit]:
         if pin_role == BASED_ON_CLAIM_PIN_ROLE and lifecycle == "live":
             return True
-    for (lifecycle,) in connection.execute(_HAS_CONSUMED_CANDIDATES_SQL, (identity, limit)):
+    if len(req_rows) > limit:
+        inconclusive = True
+
+    con_rows = connection.execute(_HAS_CONSUMED_CANDIDATES_SQL, (identity, limit + 1)).fetchall()
+    for (lifecycle,) in con_rows[:limit]:
         if lifecycle == "live":
             return True
+    if len(con_rows) > limit:
+        inconclusive = True
 
     digest = claim_digest
     pred = predecessor_digest
@@ -472,13 +518,53 @@ def has_live_dependents(
             digest = loaded.artifact_digest
             pred = loaded.predecessor_digest
             rev = loaded.revision
-    for candidate_digest in _candidate_digests(identity, digest, pred, rev, prior_digests):
-        for target_identity, lifecycle in connection.execute(
-            _HAS_UNRESOLVED_DIGEST_CANDIDATES_SQL, (candidate_digest, limit)
-        ):
+    candidate_digests, prior_truncated = _candidate_digests(
+        identity, digest, pred, rev, prior_digests
+    )
+    if prior_truncated:
+        inconclusive = True
+    for candidate_digest in candidate_digests:
+        dig_rows = connection.execute(
+            _HAS_UNRESOLVED_DIGEST_CANDIDATES_SQL, (candidate_digest, limit + 1)
+        ).fetchall()
+        for target_identity, lifecycle in dig_rows[:limit]:
             if target_identity is None and lifecycle == "live":
                 return True
-    return False
+        if len(dig_rows) > limit:
+            inconclusive = True
+    return inconclusive
+
+
+def live_slot_incumbents_bounded(
+    connection: sqlite3.Connection,
+    *,
+    subject_path: str,
+    predicate: str,
+    qualifier: str | None = None,
+    exclude_claim_ids: Iterable[str] = (),
+    scan_limit: int = BLAST_RADIUS_DEFAULT_MAX_INSPECTED,
+) -> tuple[tuple[str, ...], bool]:
+    """Bounded lookup of live Claim IDs occupying ``(subject_path, predicate, qualifier)``.
+
+    Returns ``(incumbent_ids, truncated)`` where ``truncated`` is True if more than
+    ``scan_limit`` rows exist on ``(subject_path, predicate)`` in index order.
+    """
+
+    cap = max(1, scan_limit)
+    excluded = {_claim_identity(cid) for cid in exclude_claim_ids}
+    rows = connection.execute(_SLOT_LIVE_CLAIMS_SQL, (subject_path, predicate, cap + 1)).fetchall()
+    truncated = len(rows) > cap
+    found: list[str] = []
+    for identity, lifecycle, row_qualifier in rows[:cap]:
+        if str(lifecycle) != "live":
+            continue
+        ident = str(identity)
+        if ident in excluded:
+            continue
+        norm_qual = None if row_qualifier is None else str(row_qualifier)
+        if norm_qual == qualifier:
+            found.append(_short_claim_id(ident))
+    return tuple(found), truncated
 
 
 def live_slot_incumbents(
@@ -488,21 +574,19 @@ def live_slot_incumbents(
     predicate: str,
     qualifier: str | None = None,
     exclude_claim_ids: Iterable[str] = (),
+    scan_limit: int = BLAST_RADIUS_DEFAULT_MAX_INSPECTED,
 ) -> tuple[str, ...]:
     """Live Claim IDs currently occupying ``(subject_path, predicate, qualifier)``."""
 
-    excluded = {_claim_identity(cid) for cid in exclude_claim_ids}
-    found: list[str] = []
-    for identity, row_qualifier in connection.execute(
-        _SLOT_LIVE_CLAIMS_SQL, (subject_path, predicate)
-    ):
-        ident = str(identity)
-        if ident in excluded:
-            continue
-        norm_qual = None if row_qualifier is None else str(row_qualifier)
-        if norm_qual == qualifier:
-            found.append(_short_claim_id(ident))
-    return tuple(found)
+    incumbents, _truncated = live_slot_incumbents_bounded(
+        connection,
+        subject_path=subject_path,
+        predicate=predicate,
+        qualifier=qualifier,
+        exclude_claim_ids=exclude_claim_ids,
+        scan_limit=scan_limit,
+    )
+    return incumbents
 
 
 def _walk_blast_radius(
@@ -513,23 +597,23 @@ def _walk_blast_radius(
     max_depth: int,
     max_inspected: int,
     include_empty: bool,
-    exclude_roots_from_dependents: bool,
-    roots_truncated: bool,
-    prior_digests: Callable[[str], Iterable[str]] | None,
+    excluded_identities: frozenset[str],
+    pre_truncated_reason: Literal["root_limit", "scan_limit"] | None,
+    prior_digests: PriorDigestsLookup | None,
 ) -> BlastRadius | None:
     if not loaded_roots:
         return (
             BlastRadius(
-                truncated=roots_truncated,
-                truncated_reason="root_limit" if roots_truncated else None,
+                truncated=pre_truncated_reason is not None,
+                truncated_reason=pre_truncated_reason,
             )
-            if include_empty
+            if (include_empty or pre_truncated_reason is not None)
             else None
         )
 
     roots: list[BlastRadiusRoot] = []
     enqueued: set[str] = set()
-    emitted: set[str] = set()
+    emitted: set[str] = set(excluded_identities)
     # Queue: (upstream_identity, upstream_digest, predecessor_digest, rev, root_id, depth)
     queue: deque[tuple[str, str, str | None, int, str, int]] = deque()
     for claim, trigger in loaded_roots:
@@ -546,8 +630,6 @@ def _walk_blast_radius(
             )
         )
         enqueued.add(claim.identity)
-        if exclude_roots_from_dependents:
-            emitted.add(claim.identity)
         queue.append(
             (
                 claim.identity,
@@ -565,9 +647,9 @@ def _walk_blast_radius(
     direct_count = 0
     transitive_count = 0
     max_depth_reached = 0
-    truncated = roots_truncated
+    truncated = pre_truncated_reason is not None
     truncated_reason: Literal["node_limit", "depth_limit", "root_limit", "scan_limit"] | None = (
-        "root_limit" if roots_truncated else None
+        pre_truncated_reason
     )
 
     while queue:
@@ -575,9 +657,13 @@ def _walk_blast_radius(
             queue.popleft()
         )
         next_depth = depth + 1
-        digests = _candidate_digests(
+        digests, prior_truncated = _candidate_digests(
             upstream_identity, upstream_digest, upstream_pred, upstream_rev, prior_digests
         )
+        if prior_truncated:
+            truncated = True
+            if truncated_reason in (None, "root_limit"):
+                truncated_reason = "scan_limit"
         neighbors = _iter_direct_neighbors(connection, upstream_identity, digests, budget)
         with contextlib.closing(neighbors):
             for neighbor in neighbors:
@@ -640,7 +726,7 @@ def _walk_blast_radius(
                 truncated_reason = "scan_limit"
             break
 
-    if not dependents and not include_empty:
+    if not dependents and not truncated and not include_empty:
         return None
 
     affected_subjects = tuple(sorted(affected_subjects_set))
@@ -667,11 +753,13 @@ def compute_blast_radius(
     max_inspected: int | None = None,
     include_empty: bool = False,
     exclude_roots_from_dependents: bool = True,
-    prior_digests: Callable[[str], Iterable[str]] | None = None,
+    pre_truncated_reason: Literal["root_limit", "scan_limit"] | None = None,
+    prior_digests: PriorDigestsLookup | None = None,
 ) -> BlastRadius | None:
     """Walk bounded transitive downstream dependents from ``seeds`` over typed SQLite state.
 
-    Returns ``None`` when ``include_empty`` is False and no live downstream dependents exist.
+    Returns ``None`` when ``include_empty`` is False, no live downstream dependents exist,
+    and the walk completed without truncation.
     """
 
     max_nodes = max(1, max_nodes)
@@ -690,10 +778,19 @@ def compute_blast_radius(
         if existing is None or _TRIGGER_PRIORITY[seed.trigger] < _TRIGGER_PRIORITY[existing]:
             deduped[identity] = seed.trigger
     if not deduped:
-        return BlastRadius() if include_empty else None
+        if include_empty or pre_truncated_reason is not None:
+            return BlastRadius(
+                truncated=pre_truncated_reason is not None,
+                truncated_reason=pre_truncated_reason,
+            )
+        return None
 
     sorted_ids = sorted(deduped)
     roots_truncated = len(sorted_ids) > max_roots
+    excluded_identities = frozenset(deduped) if exclude_roots_from_dependents else frozenset()
+    effective_pre_truncated: Literal["root_limit", "scan_limit"] | None = pre_truncated_reason
+    if roots_truncated and effective_pre_truncated is None:
+        effective_pre_truncated = "root_limit"
     loaded_roots: list[tuple[_ClaimRow, BlastRadiusTrigger]] = []
     for identity in sorted_ids[:max_roots]:
         claim = _load_claim(connection, identity)
@@ -708,8 +805,8 @@ def compute_blast_radius(
         max_depth=max_depth,
         max_inspected=scan_budget,
         include_empty=include_empty,
-        exclude_roots_from_dependents=exclude_roots_from_dependents,
-        roots_truncated=roots_truncated,
+        excluded_identities=excluded_identities,
+        pre_truncated_reason=effective_pre_truncated,
         prior_digests=prior_digests,
     )
 
@@ -722,7 +819,7 @@ def compute_subject_blast_radius(
     max_depth: int = BLAST_RADIUS_DEFAULT_MAX_DEPTH,
     max_roots: int = BLAST_RADIUS_DEFAULT_MAX_ROOTS,
     max_inspected: int | None = None,
-    prior_digests: Callable[[str], Iterable[str]] | None = None,
+    prior_digests: PriorDigestsLookup | None = None,
 ) -> BlastRadius:
     """Aggregate bounded transitive dependents across live Claims on ``subject_path``."""
 
@@ -760,8 +857,8 @@ def compute_subject_blast_radius(
         max_depth=max_depth,
         max_inspected=scan_budget,
         include_empty=True,
-        exclude_roots_from_dependents=False,
-        roots_truncated=roots_truncated,
+        excluded_identities=frozenset(),
+        pre_truncated_reason="root_limit" if roots_truncated else None,
         prior_digests=prior_digests,
     )
     assert result is not None
@@ -827,12 +924,50 @@ def write_outcome_seeds(
     return seeds
 
 
+def _resolve_slots_bounded(
+    connection: sqlite3.Connection,
+    slot_specs: Iterable[tuple[str, str, str | None, str | None]],
+    *,
+    scan_limit: int = BLAST_RADIUS_DEFAULT_MAX_INSPECTED,
+) -> tuple[list[str], bool]:
+    """Resolve multiple slot specs within one shared bounded scan budget."""
+
+    remaining = max(1, scan_limit)
+    found: list[str] = []
+    truncated = False
+    for subject_path, predicate, qualifier, exclude in slot_specs:
+        if remaining <= 0:
+            truncated = True
+            break
+        cap = remaining
+        rows = connection.execute(
+            _SLOT_LIVE_CLAIMS_SQL, (subject_path, predicate, cap + 1)
+        ).fetchall()
+        if len(rows) > cap:
+            truncated = True
+            remaining = 0
+        else:
+            remaining -= len(rows)
+        excluded = {_claim_identity(exclude)} if exclude is not None else set()
+        for identity, lifecycle, row_qualifier in rows[:cap]:
+            if str(lifecycle) != "live":
+                continue
+            ident = str(identity)
+            if ident in excluded:
+                continue
+            norm_qual = None if row_qualifier is None else str(row_qualifier)
+            if norm_qual == qualifier:
+                found.append(_short_claim_id(ident))
+    return found, truncated
+
+
 def write_outcome_blast_radius(
     instance: PlaybillInstance,
     coordinate: AcceptedProjectionCoordinate,
     changes: Iterable[ChangeOutcome],
     *,
     skip_reobserve_claims: frozenset[str] = frozenset(),
+    extra_slot_targets: Iterable[tuple[str, str, str | None, str | None]] = (),
 ) -> BlastRadius | None:
     """Compute bounded blast radius for revised, retired, or contended Claims in a write.
 
@@ -841,14 +976,28 @@ def write_outcome_blast_radius(
     """
 
     seeds = write_outcome_seeds(changes, skip_reobserve_claims=skip_reobserve_claims)
-    if not seeds:
+    slot_list = list(extra_slot_targets)
+    if not seeds and not slot_list:
         return None
     prior_digests = history_prior_digests_lookup(instance, coordinate)
     with instance.bind_accepted_projection(coordinate) as projection:
+        connection = projection.typed.connection
+        slots_truncated = False
+        if slot_list:
+            incumbents, slots_truncated = _resolve_slots_bounded(connection, slot_list)
+            for incumbent in incumbents:
+                seeds.append(BlastRadiusSeed(incumbent, "contended"))
+        if not seeds:
+            return (
+                BlastRadius(truncated=True, truncated_reason="scan_limit")
+                if slots_truncated
+                else None
+            )
         return compute_blast_radius(
-            projection.typed.connection,
+            connection,
             seeds,
             prior_digests=prior_digests,
+            pre_truncated_reason="scan_limit" if slots_truncated else None,
         )
 
 
@@ -901,67 +1050,88 @@ def proposal_member_blast_radius_target(
     return None
 
 
-def resolve_proposal_slot_targets(
+def resolve_proposal_slot_targets_at_head(
     instance: PlaybillInstance,
     targets: Iterable[Mapping[str, Any]],
-) -> list[dict[str, Any]]:
-    """Resolve candidate ``slot`` targets once into concrete contended ``claim`` targets.
+    *,
+    head: AcceptedProjectionCoordinate | None = None,
+    scan_limit: int = BLAST_RADIUS_DEFAULT_MAX_INSPECTED,
+) -> tuple[str | None, list[dict[str, Any]], bool]:
+    """Resolve candidate ``slot`` targets at ``head`` into ``(head_oid, resolved, truncated)``.
 
-    An ordinary first value on an existing Subject finds no live incumbent and drops out
-    here, so subsequent warm summary pages do zero projection binds for it. Actual
-    contending proposals keep concrete ``claim`` targets whose downstream graphs are
-    still walked live on every review read.
+    Callers persist the raw ``targets`` alongside ``(head_oid, resolved, truncated)`` so warm
+    summary pages at the same ``head_oid`` skip projection binds when empty while automatically
+    invalidating and re-resolving whenever accepted state advances.
     """
 
     target_list = [dict(item) for item in targets]
-    slot_targets = [item for item in target_list if item.get("kind") == "slot"]
-    if not slot_targets:
-        return target_list
-    resolved: list[dict[str, Any]] = [item for item in target_list if item.get("kind") != "slot"]
+    slot_specs: list[tuple[str, str, str | None, str | None]] = []
+    resolved: list[dict[str, Any]] = []
+    for item in target_list:
+        if item.get("kind") == "slot":
+            subject_path = item.get("subject_path")
+            predicate = item.get("predicate")
+            qualifier = item.get("qualifier")
+            exclude = item.get("exclude")
+            if isinstance(subject_path, str) and isinstance(predicate, str):
+                slot_specs.append(
+                    (
+                        subject_path,
+                        predicate,
+                        None if qualifier is None else str(qualifier),
+                        str(exclude) if isinstance(exclude, str) else None,
+                    )
+                )
+        else:
+            resolved.append(item)
+    if not slot_specs:
+        return (None if head is None else head.git_oid), resolved, False
+    resolved_head = instance.accepted_coordinate() if head is None else head
     seen_claims: set[tuple[str, str]] = {
         (str(item["claim"]), str(item["trigger"]))
         for item in resolved
         if item.get("kind") == "claim"
     }
-    head = instance.accepted_coordinate()
-    with instance.bind_accepted_projection(head) as projection:
-        connection = projection.typed.connection
-        for target in slot_targets:
-            subject_path = target.get("subject_path")
-            predicate = target.get("predicate")
-            qualifier = target.get("qualifier")
-            exclude = target.get("exclude")
-            if not isinstance(subject_path, str) or not isinstance(predicate, str):
-                continue
-            incumbents = live_slot_incumbents(
-                connection,
-                subject_path=subject_path,
-                predicate=predicate,
-                qualifier=None if qualifier is None else str(qualifier),
-                exclude_claim_ids=(str(exclude),) if isinstance(exclude, str) else (),
-            )
-            for incumbent in incumbents:
-                key = (incumbent, "contended")
-                if key not in seen_claims:
-                    seen_claims.add(key)
-                    resolved.append({"kind": "claim", "claim": incumbent, "trigger": "contended"})
+    with instance.bind_accepted_projection(resolved_head) as projection:
+        incumbents, truncated = _resolve_slots_bounded(
+            projection.typed.connection, slot_specs, scan_limit=scan_limit
+        )
+    for incumbent in incumbents:
+        key = (incumbent, "contended")
+        if key not in seen_claims:
+            seen_claims.add(key)
+            resolved.append({"kind": "claim", "claim": incumbent, "trigger": "contended"})
+    return resolved_head.git_oid, resolved, truncated
+
+
+def resolve_proposal_slot_targets(
+    instance: PlaybillInstance,
+    targets: Iterable[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Resolve candidate ``slot`` targets once into concrete contended ``claim`` targets."""
+
+    _head_oid, resolved, _truncated = resolve_proposal_slot_targets_at_head(instance, targets)
     return resolved
 
 
 def proposal_blast_radius(
     instance: PlaybillInstance,
     targets: Iterable[Mapping[str, Any]],
+    *,
+    head: AcceptedProjectionCoordinate | None = None,
+    pre_truncated: bool = False,
 ) -> BlastRadius | None:
     """Resolve proposal blast-radius targets live against current accepted head."""
 
     target_list = list(targets)
     if not target_list:
-        return None
-    head = instance.accepted_coordinate()
-    prior_digests = history_prior_digests_lookup(instance, head)
-    with instance.bind_accepted_projection(head) as projection:
+        return BlastRadius(truncated=True, truncated_reason="scan_limit") if pre_truncated else None
+    resolved_head = instance.accepted_coordinate() if head is None else head
+    prior_digests = history_prior_digests_lookup(instance, resolved_head)
+    with instance.bind_accepted_projection(resolved_head) as projection:
         connection = projection.typed.connection
         seeds: list[BlastRadiusSeed] = []
+        slot_specs: list[tuple[str, str, str | None, str | None]] = []
         for target in target_list:
             kind = target.get("kind")
             if kind == "claim":
@@ -975,31 +1145,127 @@ def proposal_blast_radius(
                 qualifier = target.get("qualifier")
                 exclude = target.get("exclude")
                 if isinstance(subject_path, str) and isinstance(predicate, str):
-                    incumbents = live_slot_incumbents(
-                        connection,
-                        subject_path=subject_path,
-                        predicate=predicate,
-                        qualifier=None if qualifier is None else str(qualifier),
-                        exclude_claim_ids=(str(exclude),) if isinstance(exclude, str) else (),
+                    slot_specs.append(
+                        (
+                            subject_path,
+                            predicate,
+                            None if qualifier is None else str(qualifier),
+                            str(exclude) if isinstance(exclude, str) else None,
+                        )
                     )
-                    for incumbent in incumbents:
-                        seeds.append(BlastRadiusSeed(incumbent, "contended"))
+        slots_truncated = pre_truncated
+        if slot_specs:
+            incumbents, truncated = _resolve_slots_bounded(connection, slot_specs)
+            slots_truncated = slots_truncated or truncated
+            for incumbent in incumbents:
+                seeds.append(BlastRadiusSeed(incumbent, "contended"))
         if not seeds:
-            return None
-        return compute_blast_radius(connection, seeds, prior_digests=prior_digests)
+            return (
+                BlastRadius(truncated=True, truncated_reason="scan_limit")
+                if slots_truncated
+                else None
+            )
+        return compute_blast_radius(
+            connection,
+            seeds,
+            prior_digests=prior_digests,
+            pre_truncated_reason="scan_limit" if slots_truncated else None,
+        )
+
+
+def proposal_blast_radius_with_slot_snapshot(
+    instance: PlaybillInstance,
+    targets: Iterable[Mapping[str, Any]],
+    *,
+    head: AcceptedProjectionCoordinate | None = None,
+    scan_limit: int = BLAST_RADIUS_DEFAULT_MAX_INSPECTED,
+) -> tuple[BlastRadius | None, str, list[dict[str, Any]], bool]:
+    """Resolve slot targets AND walk blast radius in one projection bind at ``head``.
+
+    Returns ``(blast_radius, head_oid, resolved_claim_targets, slots_truncated)`` so
+    callers can cache the head-pinned slot snapshot without binding the projection twice.
+    """
+
+    target_list = [dict(item) for item in targets]
+    resolved_head = instance.accepted_coordinate() if head is None else head
+    if not target_list:
+        return None, resolved_head.git_oid, [], False
+    claim_targets: list[dict[str, Any]] = []
+    slot_specs: list[tuple[str, str, str | None, str | None]] = []
+    seeds: list[BlastRadiusSeed] = []
+    seen_claims: set[tuple[str, str]] = set()
+    for target in target_list:
+        kind = target.get("kind")
+        if kind == "claim":
+            claim_id = target.get("claim")
+            trigger = target.get("trigger")
+            if isinstance(claim_id, str) and trigger in ("revised", "retired", "contended"):
+                key = (claim_id, trigger)
+                if key not in seen_claims:
+                    seen_claims.add(key)
+                    claim_targets.append({"kind": "claim", "claim": claim_id, "trigger": trigger})
+                seeds.append(BlastRadiusSeed(claim_id, trigger))
+        elif kind == "slot":
+            subject_path = target.get("subject_path")
+            predicate = target.get("predicate")
+            qualifier = target.get("qualifier")
+            exclude = target.get("exclude")
+            if isinstance(subject_path, str) and isinstance(predicate, str):
+                slot_specs.append(
+                    (
+                        subject_path,
+                        predicate,
+                        None if qualifier is None else str(qualifier),
+                        str(exclude) if isinstance(exclude, str) else None,
+                    )
+                )
+    prior_digests = history_prior_digests_lookup(instance, resolved_head)
+    with instance.bind_accepted_projection(resolved_head) as projection:
+        connection = projection.typed.connection
+        slots_truncated = False
+        if slot_specs:
+            incumbents, slots_truncated = _resolve_slots_bounded(
+                connection, slot_specs, scan_limit=scan_limit
+            )
+            for incumbent in incumbents:
+                key = (incumbent, "contended")
+                if key not in seen_claims:
+                    seen_claims.add(key)
+                    claim_targets.append(
+                        {"kind": "claim", "claim": incumbent, "trigger": "contended"}
+                    )
+                seeds.append(BlastRadiusSeed(incumbent, "contended"))
+        if not seeds:
+            br = (
+                BlastRadius(truncated=True, truncated_reason="scan_limit")
+                if slots_truncated
+                else None
+            )
+            return br, resolved_head.git_oid, claim_targets, slots_truncated
+        br = compute_blast_radius(
+            connection,
+            seeds,
+            prior_digests=prior_digests,
+            pre_truncated_reason="scan_limit" if slots_truncated else None,
+        )
+        return br, resolved_head.git_oid, claim_targets, slots_truncated
 
 
 __all__ = [
     "BlastRadiusSeed",
+    "PriorDigestsResult",
     "claim_statement_and_pins_unchanged",
     "compute_blast_radius",
     "compute_subject_blast_radius",
     "has_live_dependents",
     "history_prior_digests_lookup",
     "live_slot_incumbents",
+    "live_slot_incumbents_bounded",
     "proposal_blast_radius",
+    "proposal_blast_radius_with_slot_snapshot",
     "proposal_member_blast_radius_target",
     "resolve_proposal_slot_targets",
+    "resolve_proposal_slot_targets_at_head",
     "write_outcome_blast_radius",
     "write_outcome_seeds",
 ]

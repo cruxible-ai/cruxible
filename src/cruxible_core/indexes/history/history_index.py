@@ -1109,6 +1109,39 @@ class HistoryReader:
         ).fetchall()
         return tuple(ArtifactVersionLocation(*row) for row in rows)
 
+    def recent_digests_by_path(
+        self,
+        path: str,
+        *,
+        identity: str | None = None,
+        limit: int,
+    ) -> tuple[tuple[str, ...], bool]:
+        """Newest accepted digests for ``path`` up to ``limit``, in ``versions_by_path`` order.
+
+        Returns ``(digests, truncated)`` where ``truncated`` is True if older accepted
+        versions exist beyond ``limit``. One bounded index walk with no temporary B-tree.
+        """
+
+        cap = max(1, limit)
+        rows = self._connection.execute(
+            "SELECT artifact_digest, identity FROM artifact_versions "
+            "INDEXED BY versions_by_path "
+            "WHERE path=? AND occurrence_sequence<=? "
+            "ORDER BY occurrence_sequence DESC LIMIT ?",
+            (path, self.sequence, cap + 1),
+        ).fetchall()
+        truncated = len(rows) > cap
+        found: list[str] = []
+        seen: set[str] = set()
+        for artifact_digest, row_identity in rows[:cap]:
+            if identity is not None and str(row_identity) != identity:
+                continue
+            digest = str(artifact_digest)
+            if digest and digest not in seen:
+                seen.add(digest)
+                found.append(digest)
+        return tuple(found), truncated
+
     def artifact_occurrences(self) -> tuple[ArtifactVersionLocation, ...]:
         """Enumerate retained artifact appearances for whole-history curation."""
         return tuple(

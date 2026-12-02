@@ -5442,10 +5442,30 @@ def _service_write(
     if reason is None and status.state == "ready_to_activate":
         from cruxible_core.service.authoring.documents import service_activate_playbill_proposal
 
-        # Compute pre-acceptance blast radius on the still-hot pre-activation head so
-        # newly created same-batch dependents and post-retirement digests never pollute
-        # the preview or trigger a historical projection rebuild.
-        pre_blast_radius = _write_blast_radius(instance, evaluated_at, plan, changes)
+        # Compute pre-acceptance blast radius on the hot pre-activation base right before
+        # settlement activates the candidate (including recompiled successors and CAS retries),
+        # so newly created same-batch dependents, post-retirement digests, and head races
+        # never pollute the result or trigger a historical projection rebuild.
+        captured_blast: list[Any] = [None, False]
+
+        def _capture_pre_blast_radius(
+            base: AcceptedProjectionCoordinate,
+            cand: CandidateRecord,
+            cand_tree: Mapping[str, bytes],
+        ) -> None:
+            written = frozenset(member.path for member in getattr(cand, "members", ()))
+            captured_blast[0] = _write_blast_radius(
+                instance,
+                base,
+                plan,
+                changes,
+                written_paths=written,
+                candidate_bytes=cand_tree.get,
+                check_slots=(base.git_oid != evaluated_at.git_oid),
+            )
+            captured_blast[1] = True
+
+        handoff.before_activate = _capture_pre_blast_radius
         try:
             receipt = service_activate_playbill_proposal(
                 instance,
@@ -5472,7 +5492,18 @@ def _service_write(
                 surface=request.surface,
                 proposal_id=receipt.proposal_id,
             )
-            recompiled_blast_radius = _write_blast_radius(instance, checked_at, plan, changes)
+            recompiled_written, recompiled_blobs = _proposal_candidate_lookup(
+                instance, receipt.proposal_id, plan
+            )
+            recompiled_blast_radius = _write_blast_radius(
+                instance,
+                checked_at,
+                plan,
+                changes,
+                written_paths=recompiled_written,
+                candidate_bytes=recompiled_blobs,
+                check_slots=True,
+            )
             return WriteOutcome(
                 status="awaiting_approval",
                 changes=changes,
@@ -5501,6 +5532,11 @@ def _service_write(
             and receipt.status == "accepted"
             and receipt.accepted_coordinate is not None
         ):
+            pre_blast_radius = (
+                captured_blast[0]
+                if captured_blast[1]
+                else _write_blast_radius(instance, evaluated_at, plan, changes)
+            )
             return _accepted(
                 instance,
                 plan=plan,
@@ -5566,7 +5602,17 @@ def _service_write(
         surface=request.surface,
         because=request.because,
     )
-    blast_radius = _write_blast_radius(instance, evaluated_at, plan, changes)
+    pending_written, pending_blobs = _proposal_candidate_lookup(
+        instance, proposal_id, plan, candidate=candidate
+    )
+    blast_radius = _write_blast_radius(
+        instance,
+        evaluated_at,
+        plan,
+        changes,
+        written_paths=pending_written,
+        candidate_bytes=pending_blobs,
+    )
     return WriteOutcome(
         status="awaiting_approval",
         changes=changes,
@@ -5724,16 +5770,41 @@ def _evaluated_head(
     )
 
 
-def _skip_reobserve_claims(plan: _Plan) -> frozenset[str]:
-    """Same-value/role restatements that do not change ``based_on`` pins."""
+def _proposal_candidate_lookup(
+    instance: PlaybillInstance,
+    proposal_id: str,
+    plan: _Plan,
+    *,
+    candidate: CandidateRecord | None = None,
+) -> tuple[frozenset[str] | None, Callable[[str], bytes | None] | None]:
+    """Return ``(written_paths, candidate_bytes_lookup)`` for a pending/recompiled proposal.
 
-    return frozenset(
-        item.revises
+    Reads candidate blobs only for restatement revisions that need statement+pin comparison.
+    """
+
+    cand = candidate
+    tree_oid: str | None = None
+    try:
+        evaluation = instance.proposal_evidence().read_evaluation(proposal_id)
+        tree_oid = evaluation.evaluated_tree_oid
+        if cand is None and evaluation.candidate_digest is not None:
+            cand = instance.proposal_evidence().read_candidate(evaluation.candidate_digest)
+    except Exception:
+        pass
+    written = None if cand is None else frozenset(m.path for m in getattr(cand, "members", ()))
+    if tree_oid is None:
+        return written, None
+    restatement_paths = tuple(
+        claim_path(item.revises)
         for item in plan.changes
         if item.revises is not None
         and item.unchanged_outcome is not None
-        and (item.change is None or item.change.based_on is None)
+        and (written is None or claim_path(item.revises) in written)
     )
+    if not restatement_paths:
+        return written, None
+    blobs = instance.proposal_blobs(tree_oid, restatement_paths, proposal_id=proposal_id)
+    return written, blobs.get
 
 
 def _write_blast_radius(
@@ -5741,14 +5812,56 @@ def _write_blast_radius(
     coordinate: AcceptedProjectionCoordinate,
     plan: _Plan,
     changes: tuple[ChangeOutcome, ...],
+    *,
+    written_paths: frozenset[str] | None = None,
+    candidate_bytes: Callable[[str], bytes | None] | None = None,
+    check_slots: bool = False,
 ) -> Any:
-    from cruxible_core.service.discovery.blast_radius import write_outcome_blast_radius
+    from cruxible_core.service.discovery.blast_radius import (
+        claim_statement_and_pins_unchanged,
+        write_outcome_blast_radius,
+    )
 
+    skip: set[str] = set()
+    extra_slots: list[tuple[str, str, str | None, str | None]] = []
+    for item, outcome in zip(plan.changes, changes, strict=False):
+        if item.revises is not None:
+            path = claim_path(item.revises)
+            if written_paths is not None and path not in written_paths:
+                skip.add(item.revises)
+                continue
+            if item.unchanged_outcome is not None:
+                if candidate_bytes is not None:
+                    old_raw = instance.blob_at(coordinate.git_oid, path)
+                    new_raw = candidate_bytes(path)
+                    if old_raw is not None and new_raw is not None:
+                        if claim_statement_and_pins_unchanged(
+                            json.loads(old_raw), json.loads(new_raw)
+                        ):
+                            skip.add(item.revises)
+                elif item.change is None or item.change.based_on is None:
+                    skip.add(item.revises)
+        elif (
+            check_slots
+            and not outcome.already_live
+            and item.op == "set"
+            and item.slot is not None
+            and item.claim_type is not None
+            and item.claim_type.cardinality != "many"
+        ):
+            subject_path, predicate = item.slot
+            qualifier = (
+                None
+                if item.member is None or not hasattr(item.member, "statement")
+                else getattr(item.member.statement, "qualifier", None)
+            )
+            extra_slots.append((subject_path, predicate, qualifier, outcome.claim))
     return write_outcome_blast_radius(
         instance,
         coordinate,
         changes,
-        skip_reobserve_claims=_skip_reobserve_claims(plan),
+        skip_reobserve_claims=frozenset(skip),
+        extra_slot_targets=extra_slots,
     )
 
 
@@ -5765,8 +5878,6 @@ def _accepted(
     candidate: CandidateRecord | None = None,
     blast_radius: Any = None,
 ) -> WriteOutcome:
-    from cruxible_core.service.discovery.blast_radius import write_outcome_seeds
-
     coordinate = (
         instance.accepted_coordinate()
         if accepted is None
@@ -5788,10 +5899,6 @@ def _accepted(
         because=request.because,
     )
     first = next((item.subject for item in changes if item.subject is not None), None)
-    if blast_radius is not None and not write_outcome_seeds(
-        changes, skip_reobserve_claims=_skip_reobserve_claims(plan)
-    ):
-        blast_radius = None
     return WriteOutcome(
         status="accepted",
         changes=changes,
@@ -5892,7 +5999,15 @@ def _dry_run(
     reason = _approval_reason(
         requires_approval=requires_approval, caller=caller, accept=request.accept
     )
-    blast_radius = _write_blast_radius(instance, head, plan, changes)
+    changed_map = {} if computed.lowered is None else dict(computed.lowered.changed_members)
+    blast_radius = _write_blast_radius(
+        instance,
+        head,
+        plan,
+        changes,
+        written_paths=frozenset(changed_map),
+        candidate_bytes=changed_map.get,
+    )
     commit = _render_commit(request.surface, compact.git_oid, accept=request.accept)
     if reason is None:
         return WriteOutcome(

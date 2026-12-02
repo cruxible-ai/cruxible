@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Literal, cast
@@ -904,6 +904,7 @@ def service_activate_playbill_proposal(
     """Activate once, recompiling once if a head race invalidated the candidate."""
     from cruxible_core.service.proposals.recompile import lowering_origin
 
+    before_activate = None if handoff is None else handoff.before_activate
     try:
         result = _activate_candidate(
             instance,
@@ -911,6 +912,7 @@ def service_activate_playbill_proposal(
             activated_by=activated_by,
             mandate_digest=mandate_digest,
             handoff=handoff,
+            _before_activate=before_activate,
         )
     except (ProposalStale, SettlementIntegrityError) as exc:
         if isinstance(exc, ProposalStale) and exc.reason is not None:
@@ -932,7 +934,11 @@ def service_activate_playbill_proposal(
         ):
             return result
     return _activate_candidate(
-        instance, proposal_id=proposal_id, activated_by=activated_by, mandate_digest=mandate_digest
+        instance,
+        proposal_id=proposal_id,
+        activated_by=activated_by,
+        mandate_digest=mandate_digest,
+        _before_activate=before_activate,
     )
 
 
@@ -944,6 +950,10 @@ def _activate_candidate(
     mandate_digest: str | None = None,
     handoff: SettlementHandoff | None = None,
     _recompiled: bool = False,
+    _before_activate: Callable[
+        [AcceptedProjectionCoordinate, CandidateRecord, Mapping[str, bytes]], None
+    ]
+    | None = None,
 ) -> ActivationReceipt | ProposalRecompiled:
     """Settle, prebuild, and atomically activate one admitted candidate.
 
@@ -1005,6 +1015,7 @@ def _activate_candidate(
             activated_by=activated_by,
             mandate_digest=mandate_digest,
             _recompiled=True,
+            _before_activate=_before_activate,
         )
     submitted = None if handoff is None else handoff.take(proposal_id)
     in_hand = None if submitted is None else _submitted_for_activation(instance, submitted)
@@ -1065,6 +1076,8 @@ def _activate_candidate(
         else instance.proposal_evidence().read_approvals(candidate.candidate_digest)
     )
     _reconcile_proposal_notes(instance, proposal=proposal, candidate=candidate)
+    if _before_activate is not None:
+        _before_activate(base, candidate, candidate_tree)
     activation = instance.settle_and_activate(
         base=base,
         candidate_tree=candidate_tree,
