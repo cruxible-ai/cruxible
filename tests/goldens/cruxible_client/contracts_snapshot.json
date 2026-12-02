@@ -9854,6 +9854,27 @@
                 "title": "Retire",
                 "type": "boolean"
               },
+              "secrets": {
+                "additionalProperties": {
+                  "additionalProperties": {
+                    "$ref": "#/$defs/LineSecretRef"
+                  },
+                  "maxProperties": 16,
+                  "propertyNames": {
+                    "maxLength": 64,
+                    "minLength": 1
+                  },
+                  "type": "object"
+                },
+                "description": "Per slot (or '<invoke node>.<slot>'), secret slot -> '<realm>/<name>' or {realm, name, resolver_kind?}. Names logical local custody only; never an epoch or secret material.",
+                "maxProperties": 256,
+                "propertyNames": {
+                  "maxLength": 512,
+                  "minLength": 1
+                },
+                "title": "Secrets",
+                "type": "object"
+              },
               "trigger_input": {
                 "anyOf": [
                   {
@@ -9873,6 +9894,42 @@
               "procedure_name"
             ],
             "title": "LineInput",
+            "type": "object"
+          },
+          "LineSecretRef": {
+            "additionalProperties": false,
+            "description": "Governed logical custody reference bound to one provider operation secret slot.\n\nNames only logical ``(realm, name)`` and optional ``resolver_kind`` — never an\nepoch or secret material. Local operator custody resolves the active epoch at run\nadmission so credential rotation never requires a governance proposal or demotes\nsettle Mandates.",
+            "properties": {
+              "name": {
+                "title": "Name",
+                "type": "string"
+              },
+              "realm": {
+                "title": "Realm",
+                "type": "string"
+              },
+              "resolver_kind": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "file",
+                      "environment"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Resolver Kind"
+              }
+            },
+            "required": [
+              "realm",
+              "name"
+            ],
+            "title": "LineSecretRef",
             "type": "object"
           },
           "ListType": {
@@ -38393,6 +38450,7 @@
                   "budget_output_size",
                   "budget_cost",
                   "secret_bundle_too_large",
+                  "secret_reference_invalid",
                   "operation_refused",
                   "provider_protocol_violation"
                 ],
@@ -39083,6 +39141,7 @@
                   "budget_output_size",
                   "budget_cost",
                   "secret_bundle_too_large",
+                  "secret_reference_invalid",
                   "operation_refused",
                   "provider_protocol_violation"
                 ],
@@ -65580,6 +65639,7 @@
                   "budget_output_size",
                   "budget_cost",
                   "secret_bundle_too_large",
+                  "secret_reference_invalid",
                   "operation_refused",
                   "provider_protocol_violation"
                 ],
@@ -69691,6 +69751,7 @@
                   "budget_output_size",
                   "budget_cost",
                   "secret_bundle_too_large",
+                  "secret_reference_invalid",
                   "operation_refused",
                   "provider_protocol_violation"
                 ],
@@ -82075,7 +82136,7 @@
           },
           "ReviewLineBinding": {
             "additionalProperties": false,
-            "description": "One Line slot: the provider build (``name/<12 hex>``) and operation it is bound to.",
+            "description": "One Line slot: the provider build (``name/<12 hex>``), operation, and secret bindings.",
             "properties": {
               "operation": {
                 "title": "Operation",
@@ -82084,6 +82145,13 @@
               "provider": {
                 "title": "Provider",
                 "type": "string"
+              },
+              "secrets": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "title": "Secrets",
+                "type": "object"
               },
               "slot": {
                 "title": "Slot",
@@ -82479,6 +82547,14 @@
                   "type": "string"
                 },
                 "title": "Requires Extras",
+                "type": "array"
+              },
+              "secrets": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Secrets",
                 "type": "array"
               },
               "serves": {
@@ -84885,6 +84961,7 @@
                       "effect_widened",
                       "endpoints_widened",
                       "may_truncate_widened",
+                      "secrets_widened",
                       "judgment_claim_type",
                       "subject_creation",
                       "condition_coupling",
@@ -85948,6 +86025,7 @@
                       "effect_widened",
                       "endpoints_widened",
                       "may_truncate_widened",
+                      "secrets_widened",
                       "judgment_claim_type",
                       "subject_creation",
                       "condition_coupling",

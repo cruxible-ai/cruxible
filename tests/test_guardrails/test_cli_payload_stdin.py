@@ -25,6 +25,7 @@ ARTIFACT_FILES: dict[tuple[tuple[str, ...], str], str] = {
     (("files", "add"), "path"): "catalogued workspace file",
     (("block", "detach"), "paths"): "block pages",
     (("credential", "claim-bootstrap"), "secret_file"): "secret material",
+    (("secret", "set"), "from_file"): "secret material",
     (("server", "start"), "bootstrap_secret_file"): "secret material",
     (("get",), "output_path"): "output written by the command",
     (("kit", "build"), "out"): "output kit directory",

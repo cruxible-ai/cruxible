@@ -124,10 +124,16 @@ Once the kit's automation is accepted, a daily trigger at 14:00 UTC runs these
   only a hash. Client copies sit in plaintext in `cruxible.env` or in
   `CRUXIBLE_SERVER_BEARER_TOKEN` (core:server/credentials.py:118-127;
   client:authoring/principal_settings.py:20).
-- **Provider secrets**: read from `CRUXIBLE_PROVIDER_SECRET_*` environment
-  variables or the plaintext file store. They reach the provider process
-  through an inherited pipe, not its environment or command line
-  (core:providers/provider_local_runtime.py:429-452, 1270-1282).
+- **Provider secrets**: managed locally by the operator with
+  `cruxible secret set|list|remove` under `<state-root>/daemon/provider-secrets/`
+  (mode `0700` directories, `0600` files) or via `CRUXIBLE_PROVIDER_SECRET_*`
+  environment variables (`file` checked before `environment` unless a Line
+  pins `resolver_kind`). No served HTTP route, MCP tool, or SDK method reads or
+  mutates secret custody. Governed Lines name only logical `realm/name`
+  references; active epochs resolve at run admission and reach the provider
+  subprocess keyed by declared secret slot name over an inherited pipe, never
+  argv, inherited env, ledger artifacts, receipts, or logs
+  (core:cli/commands/secret.py; core:providers/provider_local_runtime.py).
 - **Registry and mirror tokens**: environment only
   (`CRUXIBLE_REGISTRY_PASSWORD`, `CRUXIBLE_MIRROR_TOKEN`)
   (client:artifacts/registry.py:140-150; client:contracts/ledger_mirror.py:18).

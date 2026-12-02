@@ -5917,3 +5917,35 @@ retains its genesis compiler; inspection reports the active compiler from
 accepted history. Unsupported transitions and downgrades are refused. Artifact
 format migrations are separate work. See [Upgrading](upgrading.md) for the
 whole flow, from installing a release to activating a compiler upgrade.
+
+## secret
+
+~~~text
+cruxible secret set REALM/NAME [--epoch EPOCH] [--from-stdin | --from-file PATH | --from-env VAR]
+  [--state-root DIR] [--json]
+cruxible secret list [--realm REALM] [--state-root DIR] [--json]
+cruxible secret remove REALM/NAME [--epoch EPOCH] [--state-root DIR] [--json]
+~~~
+
+Manage local operator-custody Provider secrets under
+`<state-root>/daemon/provider-secrets/` (defaults to `CRUXIBLE_STATE_ROOT` or
+`~/.cruxible`). These commands act strictly on local disk without talking to a
+daemon or requiring a workspace; no HTTP route, MCP tool, or SDK method exposes
+secret custody.
+
+`cruxible secret set REALM/NAME` stores a credential epoch (auto-incrementing
+`1`, `2`, ... when `--epoch` is omitted) and marks it active. Material is read
+from a hidden interactive prompt by default, or from `--from-stdin`,
+`--from-file`, or `--from-env`; values are never accepted as positional
+arguments or flags and never echoed back. Rotating a secret writes a new active
+epoch and takes effect on the next Provider run without changing governed Lines
+or demoting `settle` Mandates.
+
+`cruxible secret list` prints only non-secret metadata (`REALM/NAME`, epoch,
+active marker, and `binding_identity_digest`). `cruxible secret remove` removes
+one epoch (`--epoch`) or all epochs of `REALM/NAME`, updating the active pointer
+and pruning empty directories.
+
+Bind a Provider operation's declared secret slot to a logical `REALM/NAME`
+reference in a Line (`secrets` in `LineInput` / `ChangeSetDraft.line()`) or on a
+direct run (`cruxible procedure run --secret SLOT.SECRET_SLOT=REALM/NAME`).
