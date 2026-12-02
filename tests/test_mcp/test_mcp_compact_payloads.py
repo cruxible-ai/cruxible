@@ -739,6 +739,131 @@ def test_cruxible_query_claims_true_does_not_duplicate_long_row_strings(
     assert structured["rows"][0]["claims"]["summary"][1]["value"] == overturned_val
 
 
+def test_grouped_citation_source_unobserved_and_multi_stale_inputs_stay_compact(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cruxible_client.contracts.primitives import compact_json
+
+    source_id = "doc-feeds-rfc-08-session-migration.md-069a7d24d0a8"
+    expected_digest = "sha256:" + "a" * 64
+    prose = "Detailed architectural rationale describing session cookie migration rules. " * 4
+    findings = [
+        contracts.NextFinding(
+            severity="warning",
+            reason="citation_source_unobserved",
+            subject_identity=f"Claim:CLM-{i + 1:032x}",
+            detail={"expected_source_digest": expected_digest, "source_id": source_id},
+            repair=contracts.NextRepair(
+                operation="cruxible.set",
+                target=f"Claim:CLM-{i + 1:032x}",
+                required_change="re_ground_claim",
+                arguments={
+                    "subject": f"arch.decision/d{i:02d}",
+                    "field": "arch.decision.rationale",
+                    "role": "normative",
+                },
+                command=(
+                    f'cruxible_set(subject="arch.decision/d{i:02d}", '
+                    f'field="arch.decision.rationale", value="{prose}", '
+                    'role="normative", because="<TEXT>")'
+                ),
+                operands_to_add=("because",),
+            ),
+        )
+        for i in range(10)
+    ]
+    unobserved_item = contracts.NextItem(
+        item_id="sha256:" + "b" * 64,
+        severity="warning",
+        reason="citation_source_unobserved",
+        subject_identity="Claim:CLM-" + "0" * 32,
+        related_identities=[
+            *(f"Claim:CLM-{i + 1:032x}" for i in range(10)),
+            *(f"sha256:{i + 50:064x}" for i in range(10)),
+        ],
+        detail={"expected_source_digest": expected_digest, "source_id": source_id},
+        repair=contracts.NextRepair(
+            operation="cruxible.set",
+            target="Claim:CLM-" + "0" * 32,
+            required_change="re_ground_claim",
+            arguments={
+                "subject": "arch.premise/p1",
+                "field": "arch.premise.summary",
+                "role": "normative",
+            },
+            command=(
+                'cruxible_set(subject="arch.premise/p1", field="arch.premise.summary", '
+                'value="P1 summary", role="normative", because="<TEXT>")'
+            ),
+            operands_to_add=("because",),
+        ),
+        findings=findings,
+    )
+    stale_ids = [f"Claim:CLM-{i + 100:032x}" for i in range(6)]
+    stale_item = contracts.NextItem(
+        item_id="sha256:" + "c" * 64,
+        severity="repair",
+        reason="claim_dependency_stale",
+        subject_identity="Claim:CLM-" + "e" * 32,
+        related_identities=stale_ids,
+        detail={
+            "stale_inputs": [
+                {
+                    "source_claim_identity": cid,
+                    "impact_reasons": ["cruxible.impact.source_superseded"],
+                }
+                for cid in stale_ids
+            ]
+        },
+        repair=contracts.NextRepair(
+            operation="cruxible.claim.retire",
+            target="Claim:CLM-" + "e" * 32,
+            required_change="retire_claim_with_attribution",
+            arguments={"claim_id": "CLM-" + "e" * 32},
+            command=f'cruxible_retire(target="CLM-{"e" * 32}", because="<TEXT>")',
+            operands_to_add=("because",),
+            alternatives=tuple(
+                contracts.NextRepair(
+                    operation="cruxible.get",
+                    target="Claim:CLM-" + "e" * 32,
+                    required_change="read_what_changed_then_judge_the_claim",
+                    arguments={"ref": cid.removeprefix("Claim:")},
+                    command=f'cruxible_get(ref="{cid.removeprefix("Claim:")}")',
+                )
+                for cid in stale_ids
+            ),
+        ),
+    )
+    result = contracts.NextResult(
+        coordinate=_COORD,
+        evaluation_time="2026-10-01T00:00:00Z",
+        observed_domains=["accepted_state"],
+        unobserved_domains=[],
+        status=_healthy_next_status(),
+        items=[unobserved_item, stale_item],
+        total_items=2,
+        next_cursor=None,
+        result_digest=_RESULT_DIGEST,
+        attestation_head_digest=_ATTEST_HEAD,
+    )
+    monkeypatch.setattr(handlers, "handle_playbill_next", lambda *_a, **_k: result)
+    server = create_server()
+
+    text, structured = _run(_call_via_protocol(server, "cruxible_next", {"instance_id": "inst_1"}))
+    assert text == compact_json(structured)
+    assert prose not in text
+    assert expected_digest not in text
+    unobs, stale = structured["items"]
+    assert "related_identities" not in unobs
+    assert unobs["detail"] == {"source_id": source_id, "field_ref": "arch.premise/p1#summary"}
+    child0 = unobs["findings"][0]
+    assert "severity" not in child0 and "reason" not in child0
+    assert child0["detail"] == {"field_ref": "arch.decision/d00#rationale"}
+    assert child0["repair"] == {"operation": "cruxible.set"}
+    assert "related_identities" not in stale
+    assert stale["repair"]["alternatives"] == [{"operation": "cruxible.get"}]
+
+
 def test_default_profile_tools_emit_compact_single_line_json(
     monkeypatch: pytest.MonkeyPatch,
     mcp_daemon: object,

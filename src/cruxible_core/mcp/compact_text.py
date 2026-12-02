@@ -49,6 +49,7 @@ _CITATION_NOISE_KEYS: frozenset[str] = frozenset(
     {
         "citation_id",
         "expected_commitment_digest",
+        "expected_source_digest",
         "observed_window_digest",
         "original_span",
     }
@@ -202,10 +203,13 @@ def _compact_single_repair(
     args_map = arguments if isinstance(arguments, Mapping) else {}
 
     dedup_key = (reason or "", operation, operands)
+    can_dedup_op = operation in _DEDUP_REPAIR_OPERATIONS or (
+        reason == "citation_source_unobserved" and operation == "cruxible.set"
+    )
     dedup_hit = (
         not is_alternative
         and seen_templates is not None
-        and operation in _DEDUP_REPAIR_OPERATIONS
+        and can_dedup_op
         and isinstance(command, str)
         and dedup_key in seen_templates
     )
@@ -266,6 +270,17 @@ def _compact_single_repair(
                 ]
                 if ops:
                     out["alternatives"] = ops
+            elif (
+                reason == "claim_dependency_stale"
+                and len(alternatives) > 1
+                and all(
+                    isinstance(alt, Mapping) and alt.get("operation") == "cruxible.get"
+                    for alt in alternatives
+                )
+            ):
+                # Multi-source stale rows already list every source claim in
+                # detail.stale_inputs; avoid repeating N cruxible_get commands.
+                out["alternatives"] = [{"operation": "cruxible.get"}]
             else:
                 compact_alts = [
                     _compact_single_repair(
@@ -317,15 +332,18 @@ def _compact_next_item(
     *,
     is_delta: bool,
     seen_templates: set[tuple[str, str, tuple[str, ...]]],
+    parent_source_id: str | None = None,
+    parent_severity: str | None = None,
+    parent_reason: str | None = None,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {}
     if is_delta and isinstance(item.get("item_id"), str):
         out["item_id"] = item["item_id"]
     severity = item.get("severity")
-    if isinstance(severity, str):
+    if isinstance(severity, str) and severity != parent_severity:
         out["severity"] = severity
     reason = item.get("reason")
-    if isinstance(reason, str):
+    if isinstance(reason, str) and reason != parent_reason:
         out["reason"] = reason
     subject_identity = item.get("subject_identity")
     if isinstance(subject_identity, str):
@@ -336,37 +354,58 @@ def _compact_next_item(
     repair = item.get("repair")
     subj: str | None = None
     fld: str | None = None
-    if reason == "citation_drifted":
+    if reason in {"citation_drifted", "citation_source_unobserved"}:
         subj, fld = _extract_subject_field_from_repair(repair)
-
-    related = item.get("related_identities")
-    if isinstance(related, list) and related:
-        # For citation rows, the 71-char citation digest is redundant with the
-        # 12-hex citation handle in repair, and subjects/<subj>.json is
-        # redundant with detail.field_ref.
-        subject_path = f"subjects/{subj}.json" if subj is not None else None
-        filtered = [
-            ident
-            for ident in related
-            if not (
-                reason in {"citation_drifted", "citation_source_unobserved"}
-                and citation_id is not None
-                and ident == citation_id
-            )
-            and not (subject_path is not None and ident == subject_path)
-        ]
-        if filtered:
-            out["related_identities"] = filtered
 
     compact_detail = _compact_next_detail(
         detail,
         reason=reason if isinstance(reason, str) else None,
         subject_identity=subject_identity if isinstance(subject_identity, str) else None,
     )
+    if parent_source_id is not None and compact_detail.get("source_id") == parent_source_id:
+        compact_detail.pop("source_id", None)
     if subj is not None and fld is not None:
         compact_detail["field_ref"] = _format_subject_field_ref(subj, fld)
         if compact_detail.get("predicate") == fld:
             compact_detail.pop("predicate", None)
+
+    findings = item.get("findings")
+    finding_subjects = {
+        str(finding.get("subject_identity"))
+        for finding in (findings if isinstance(findings, list) else ())
+        if isinstance(finding, Mapping) and isinstance(finding.get("subject_identity"), str)
+    }
+    stale_raw = compact_detail.get("stale_inputs")
+    stale_sources = {
+        str(entry.get("source_claim_identity"))
+        for entry in (stale_raw if isinstance(stale_raw, list) else ())
+        if isinstance(entry, Mapping) and isinstance(entry.get("source_claim_identity"), str)
+    }
+
+    related = item.get("related_identities")
+    if isinstance(related, list) and related:
+        # Drop citation hashes, child finding subjects, stale_inputs sources,
+        # and subjects/<subj>.json already represented in detail/findings.
+        subject_path = f"subjects/{subj}.json" if subj is not None else None
+        is_citation = reason in {"citation_drifted", "citation_source_unobserved"}
+        filtered = [
+            ident
+            for ident in related
+            if not (
+                is_citation
+                and isinstance(ident, str)
+                and (
+                    ident.startswith("sha256:")
+                    or (citation_id is not None and ident == citation_id)
+                )
+            )
+            and not (subject_path is not None and ident == subject_path)
+            and ident not in finding_subjects
+            and ident not in stale_sources
+        ]
+        if filtered:
+            out["related_identities"] = filtered
+
     if compact_detail:
         out["detail"] = compact_detail
 
@@ -384,10 +423,21 @@ def _compact_next_item(
     if req is not None:
         out["repair_requires"] = req
 
-    findings = item.get("findings")
     if isinstance(findings, list) and findings:
+        child_parent_source = (
+            compact_detail.get("source_id")
+            if isinstance(compact_detail.get("source_id"), str)
+            else parent_source_id
+        )
         out["findings"] = [
-            _compact_next_item(finding, is_delta=False, seen_templates=seen_templates)
+            _compact_next_item(
+                finding,
+                is_delta=False,
+                seen_templates=seen_templates,
+                parent_source_id=child_parent_source,
+                parent_severity=severity if isinstance(severity, str) else parent_severity,
+                parent_reason=reason if isinstance(reason, str) else parent_reason,
+            )
             for finding in findings
             if isinstance(finding, Mapping)
         ]
@@ -799,7 +849,7 @@ def compact_output_schema(
             if "NextItem" in defs:
                 defs["NextItem"]["required"] = ["severity", "reason", "subject_identity"]
             if "NextFinding" in defs:
-                defs["NextFinding"]["required"] = ["severity", "reason", "subject_identity"]
+                defs["NextFinding"]["required"] = ["subject_identity"]
             if "NextRepair" in defs:
                 defs["NextRepair"]["required"] = ["operation"]
         return updated
