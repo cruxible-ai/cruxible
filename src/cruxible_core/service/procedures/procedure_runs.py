@@ -1716,6 +1716,47 @@ def _provider_nodes(
     return tuple(result)
 
 
+def _plan_nested_secret_plans(
+    bindings: Mapping[str, LineBinding] | None,
+    *,
+    provider_runtime_operator: ProviderRuntimeOperatorProtocol | None,
+    pre_admitted_secret_plans: Mapping[str, ProviderSecretResolutionPlan] | None = None,
+) -> dict[str, ProviderSecretResolutionPlan]:
+    """Resolve (or validate pre-admitted) secret plans for all invoked descendant slots."""
+
+    if pre_admitted_secret_plans:
+        nested_pre = sorted(
+            ((path, plan) for path, plan in pre_admitted_secret_plans.items() if "." in path),
+            key=lambda item: item[0].encode("utf-8"),
+        )
+        if nested_pre:
+            if provider_runtime_operator is None:
+                raise ProviderLocalRuntimeRefused(
+                    "provider_unavailable", "No daemon Provider runtime operator is installed."
+                )
+            validate_fn = getattr(provider_runtime_operator, "validate_secret_plan", None)
+            if callable(validate_fn):
+                for _path, plan in nested_pre:
+                    validate_fn(plan)
+            return dict(nested_pre)
+    if not bindings:
+        return {}
+    nested_with_secrets = sorted(
+        ((path, binding) for path, binding in bindings.items() if "." in path and binding.secrets),
+        key=lambda item: item[0].encode("utf-8"),
+    )
+    if not nested_with_secrets:
+        return {}
+    if provider_runtime_operator is None:
+        raise ProviderLocalRuntimeRefused(
+            "provider_unavailable", "No daemon Provider runtime operator is installed."
+        )
+    return {
+        path: provider_runtime_operator.admit_secret_plan(binding.secrets)
+        for path, binding in nested_with_secrets
+    }
+
+
 def _plan_external_occurrences(
     accepted_procedure: AcceptedProcedure,
     *,
@@ -1724,6 +1765,7 @@ def _plan_external_occurrences(
     runtime_policy: ProcedureRuntimePolicy,
     budget: ProcedureBudget,
     supplied_source_inputs: frozenset[str] = frozenset(),
+    pre_admitted_secret_plans: Mapping[str, ProviderSecretResolutionPlan] | None = None,
 ) -> tuple[ProviderExternalOccurrencePlan, ...]:
     """Plan every external Provider occurrence one admitted run will invoke.
 
@@ -1786,11 +1828,16 @@ def _plan_external_occurrences(
             implementation.implementation_digest,
             eligible_environment_pin_keys=eligible,
         )
-        secret_plan = (
-            provider_runtime_operator.admit_secret_plan(binding.secrets)
-            if binding.secrets
-            else ProviderSecretResolutionPlan()
-        )
+        if binding.secrets:
+            if pre_admitted_secret_plans and slot in pre_admitted_secret_plans:
+                secret_plan = pre_admitted_secret_plans[slot]
+                validate_fn = getattr(provider_runtime_operator, "validate_secret_plan", None)
+                if callable(validate_fn):
+                    validate_fn(secret_plan)
+            else:
+                secret_plan = provider_runtime_operator.admit_secret_plan(binding.secrets)
+        else:
+            secret_plan = ProviderSecretResolutionPlan()
         produces_capture = isinstance(node, CallNode) and node.acquires
         call_kind = "call"
         translation = translate_provider_budget(
@@ -3426,6 +3473,8 @@ def _plan_direct_external_run(
     budget: ProcedureBudget,
     acquisition: Mapping[str, LineAcquisitionRule] | None = None,
     ephemeral_spec_digest: str | None = None,
+    all_bindings: Mapping[str, LineBinding] | None = None,
+    pre_admitted_secret_plans: Mapping[str, ProviderSecretResolutionPlan] | None = None,
 ) -> (
     tuple[
         ProcedureAcquisitionPlan,
@@ -3466,12 +3515,23 @@ def _plan_direct_external_run(
     providers = _line_catalogs(instance, coordinate, accepted.procedure.pins)
     capture_contracts = _accepted_capture_contracts(instance, coordinate, accepted.procedure.pins)
     try:
+        local_pre_admitted = (
+            {k: v for k, v in pre_admitted_secret_plans.items() if "." not in k}
+            if pre_admitted_secret_plans
+            else None
+        )
         external_occurrences = _plan_external_occurrences(
             accepted,
             providers=providers,
             provider_runtime_operator=provider_runtime_operator,
             runtime_policy=runtime_policy,
             budget=budget,
+            pre_admitted_secret_plans=local_pre_admitted,
+        )
+        nested_secret_plans = _plan_nested_secret_plans(
+            all_bindings,
+            provider_runtime_operator=provider_runtime_operator,
+            pre_admitted_secret_plans=pre_admitted_secret_plans,
         )
     except ProviderLocalRuntimeRefused as exc:
         status, terminal = _provider_admission_terminal(
@@ -3535,6 +3595,7 @@ def _plan_direct_external_run(
             selection_decision_digest=selection_digest,
             external_occurrences=external_occurrences,
             ephemeral_spec_digest=ephemeral_spec_digest,
+            nested_secret_plans=nested_secret_plans,
         )
     except ValidationError as exc:
         # A planned occurrence whose effect class cannot occupy its node (a
@@ -3567,6 +3628,8 @@ def _prepare_direct_external_run(
     acquisition: Mapping[str, LineAcquisitionRule] | None = None,
     ephemeral_spec_digest: str | None = None,
     parameters: Mapping[str, object] | None = None,
+    all_bindings: Mapping[str, LineBinding] | None = None,
+    pre_admitted_secret_plans: Mapping[str, ProviderSecretResolutionPlan] | None = None,
 ) -> (
     tuple[
         PreparedProcedureRun,
@@ -3594,6 +3657,8 @@ def _prepare_direct_external_run(
         budget=budget,
         acquisition=acquisition,
         ephemeral_spec_digest=ephemeral_spec_digest,
+        all_bindings=all_bindings,
+        pre_admitted_secret_plans=pre_admitted_secret_plans,
     )
     if isinstance(planned, ProcedureRunStateV2):
         return planned
@@ -3824,6 +3889,7 @@ def service_run_playbill_procedure(
                 acquisition=request.acquisition,
                 ephemeral_spec_digest=ephemeral_spec_digest,
                 parameters=request.parameters,
+                all_bindings=spec_bindings,
             )
             if isinstance(planned, ProcedureRunStateV2):
                 return planned
@@ -3951,6 +4017,11 @@ def service_run_playbill_procedure(
                 _DeterministicClock(evaluation_time),
                 bindings=spec_bindings,
                 acquisition=dict(request.acquisition),
+                secret_plans=(
+                    dict(prepared.acquisition_plan.nested_secret_plans)
+                    if prepared.acquisition_plan is not None
+                    else {}
+                ),
             ),
         )
     except ProcedureBoundaryRefused as exc:
@@ -4728,6 +4799,10 @@ def _run_playbill_line(
             runtime_policy=runtime_policy,
             budget=budget,
         )
+        nested_secret_plans = _plan_nested_secret_plans(
+            accepted_line.line.bindings,
+            provider_runtime_operator=provider_runtime_operator,
+        )
     except ProviderLocalRuntimeRefused as exc:
         status, terminal = _provider_admission_terminal(
             exc,
@@ -4824,6 +4899,7 @@ def _run_playbill_line(
             selection_decision=selection,
             selection_decision_digest=selection_digest,
             external_occurrences=external_occurrences,
+            nested_secret_plans=nested_secret_plans,
         )
     except ValidationError as exc:
         # Same binding-closure defect as the direct-run planner: a planned
@@ -5143,6 +5219,7 @@ def _run_playbill_line(
                     mandates=dict(run_mandates),
                     bindings=dict(accepted_line.line.bindings),
                     acquisition=dict(accepted_line.line.acquisition),
+                    secret_plans=dict(nested_secret_plans),
                 ),
             )
         except ProcedureBoundaryRefused as exc:

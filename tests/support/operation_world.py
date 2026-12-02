@@ -326,6 +326,18 @@ class Operator:
             )
         return self.secret_resolvers.build_plan(slot_secrets)
 
+    def validate_secret_plan(self, plan: Any) -> None:
+        if not plan.references:
+            return
+        if self.secret_resolvers is None:
+            from cruxible_core.providers.provider_process_leases import ProviderLocalRuntimeRefused
+
+            raise ProviderLocalRuntimeRefused(
+                "secret_resolver_not_installed",
+                "No secret resolver is configured on the test Operator.",
+            )
+        self.secret_resolvers.validate_plan(plan, check_availability=True)
+
     def admit_line_provider(  # type: ignore[no-untyped-def]
         self,
         accepted_provider: AcceptedProvider,

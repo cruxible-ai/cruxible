@@ -52,8 +52,16 @@ def _parse_secret_ref(ref: str) -> tuple[str, str]:
 
 
 def _store(state_root: Path | None) -> tuple[Path, FileProviderSecretStore]:
-    root = state_root.expanduser().resolve() if state_root is not None else get_server_state_root()
-    return root, FileProviderSecretStore(root / "daemon" / "provider-secrets")
+    root = (
+        Path(os.path.abspath(state_root.expanduser()))
+        if state_root is not None
+        else get_server_state_root()
+    )
+    try:
+        store = FileProviderSecretStore(root / "daemon" / "provider-secrets", anchor=root)
+    except ProviderLocalRuntimeRefused as exc:
+        raise click.ClickException(str(exc)) from exc
+    return root, store
 
 
 def _strip_single_trailing_newline(value: str) -> str:
@@ -81,10 +89,11 @@ def _read_secret_material(
     if sources > 1:
         raise click.UsageError("--from-stdin, --from-file, and --from-env are mutually exclusive")
     if from_stdin:
-        raw = sys.stdin.read()
+        stdin_buffer = getattr(sys.stdin, "buffer", None)
+        raw = stdin_buffer.read().decode("utf-8") if stdin_buffer is not None else sys.stdin.read()
         material = _strip_single_trailing_newline(raw)
     elif from_file is not None:
-        material = _strip_single_trailing_newline(from_file.read_text(encoding="utf-8"))
+        material = _strip_single_trailing_newline(from_file.read_bytes().decode("utf-8"))
     elif from_env is not None:
         env_value = os.environ.get(from_env)
         if env_value is None:
@@ -227,8 +236,10 @@ def secret_list(
     root, store = _store(state_root)
     try:
         rows = store.list(realm=realm)
-    except (ValidationError, ProviderLocalRuntimeRefused) as exc:
+    except ValidationError as exc:
         raise click.BadParameter(str(exc), param_hint="--realm") from exc
+    except ProviderLocalRuntimeRefused as exc:
+        raise click.ClickException(str(exc)) from exc
     if output_json:
         _emit_json(
             {
@@ -287,8 +298,10 @@ def secret_remove(
     root, store = _store(state_root)
     try:
         removed = store.delete(realm, name, epoch=epoch)
-    except (ValidationError, ProviderLocalRuntimeRefused) as exc:
+    except ValidationError as exc:
         raise click.BadParameter(str(exc), param_hint="--epoch") from exc
+    except ProviderLocalRuntimeRefused as exc:
+        raise click.ClickException(str(exc)) from exc
     if not removed:
         qualifier = "" if epoch is None else f" epoch {epoch}"
         raise click.ClickException(f"secret {realm}/{name}{qualifier} not found")

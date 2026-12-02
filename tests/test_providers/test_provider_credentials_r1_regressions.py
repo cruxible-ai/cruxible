@@ -33,6 +33,7 @@ from cruxible_core.providers.provider_local_runtime import (
     provider_environment_secret_key,
 )
 from cruxible_core.providers.provider_process_leases import ProviderLocalRuntimeRefused
+from cruxible_core.providers.provider_runtime_contract import MAX_PROVIDER_SECRET_BUNDLE_BYTES
 from cruxible_core.service.procedures.procedure_runs import (
     ProcedureRunRequest,
     service_run_playbill_procedure,
@@ -107,13 +108,13 @@ def test_h1_nested_direct_run_with_no_parent_provider_nodes_isolates_child_secre
     store.store_next("demo", "b", "secret-val-b")
     registry = ProviderSecretResolverRegistry((store,))
 
-    seen_refs: list[tuple[str, ...]] = []
+    seen_refs: list[tuple[tuple[str, str], ...]] = []
 
     class _TrackingInvoker(Invoker):
         def invoke_provider(  # type: ignore[no-untyped-def]
             self, *, occurrence, context, invocation_id, bound, deadline
         ):
-            seen_refs.append(tuple(r.ref for r in occurrence.secret_plan.references))
+            seen_refs.append(tuple((r.ref, r.epoch) for r in occurrence.secret_plan.references))
             return super().invoke_provider(
                 occurrence=occurrence,
                 context=context,
@@ -158,7 +159,32 @@ def test_h1_nested_direct_run_with_no_parent_provider_nodes_isolates_child_secre
     assert run_a.status == "succeeded", run_a
     assert run_b.status == "succeeded", run_b
     assert run_a.run_id != run_b.run_id
-    assert seen_refs == [("demo/a",), ("demo/b",)]
+    assert seen_refs == [(("demo/a", "1"),), (("demo/b", "1"),)]
+
+    # Rotating demo/a from epoch 1 -> 2 at identical coordinate/evaluation_time/input
+    # MUST yield a distinct parent run_id and re-invoke the child with epoch 2.
+    rotated = store.store_next("demo", "a", "secret-val-a-v2")
+    assert rotated.epoch == "2"
+    run_a_v2 = service_run_playbill_procedure(
+        instance,
+        name="parent.proc",
+        request=ProcedureRunRequest.model_validate(
+            {
+                "input": {},
+                "parameters": {"value": 10},
+                "evaluation_time": NOW.isoformat(),
+                "secrets": {"child.compute": {"token": "demo/a"}},
+            }
+        ),
+        actor_context=actor(),
+        caller_rung=2,
+        daemon_clock=_Clock(NOW),
+        provider_runtime_operator=operator,  # type: ignore[arg-type]
+    )
+    assert run_a_v2.status == "succeeded", run_a_v2
+    assert run_a_v2.run_id != run_a.run_id
+    assert run_a_v2.run_id != run_b.run_id
+    assert seen_refs == [(("demo/a", "1"),), (("demo/b", "1"),), (("demo/a", "2"),)]
 
 
 def test_h2_epoch_immutability_remove_recreate_monotonicity_and_concurrency(
@@ -250,40 +276,107 @@ def test_h2_epoch_immutability_remove_recreate_monotonicity_and_concurrency(
     assert errors == []
     assert sorted(allocated, key=int) == ["1", "2", "3", "4"]
 
+    # Malformed metadata ({}, wrongly typed used_epochs, non-monotonic next_seq) must fail closed
+    # and never silently re-allocate epoch 1 after deletion.
+    store.delete("demo", "key")
+    meta_file = store.root / ".meta" / store._meta_filename("demo", "key")
+    for bad_payload in (
+        "{}",
+        json.dumps(
+            {
+                "version": 1,
+                "realm": "demo",
+                "name": "key",
+                "active": None,
+                "next_seq": 2,
+                "live_epochs": [],
+                "used_epochs": "1",
+            }
+        ),
+        json.dumps(
+            {
+                "version": 1,
+                "realm": "demo",
+                "name": "key",
+                "active": None,
+                "next_seq": 1,
+                "live_epochs": [],
+                "used_epochs": ["1"],
+            }
+        ),
+    ):
+        meta_file.write_text(bad_payload, encoding="utf-8")
+        with pytest.raises(ProviderLocalRuntimeRefused) as bad_meta:
+            store.store_next("demo", "key", "should-fail")
+        assert bad_meta.value.code == "secret_reference_invalid"
+
 
 def test_h3_and_h4_ancestor_symlinks_permissions_under_umask_022_and_dot_epochs(
     tmp_path: Path,
 ) -> None:
-    # Under umask 022, every custody directory (root, realm, name, .meta, .tmp) must be 0700.
+    # Under umask 022, every custody directory (root, items, item dir, .meta, .tmp) must be 0700.
     old_umask = os.umask(0o022)
     try:
         store = FileProviderSecretStore(tmp_path / "custody")
         ref = store.store_next("demo", "key", "secret-val")
+        mat = store.material_path(ref)
         assert stat.S_IMODE(store.root.stat().st_mode) == 0o700
-        assert stat.S_IMODE((store.root / "demo").stat().st_mode) == 0o700
-        assert stat.S_IMODE((store.root / "demo" / "key").stat().st_mode) == 0o700
+        assert stat.S_IMODE((store.root / "items").stat().st_mode) == 0o700
+        assert stat.S_IMODE(mat.parent.stat().st_mode) == 0o700
         assert stat.S_IMODE((store.root / ".meta").stat().st_mode) == 0o700
         assert stat.S_IMODE((store.root / ".tmp").stat().st_mode) == 0o700
-        assert stat.S_IMODE((store.root / "demo" / "key" / ref.epoch).stat().st_mode) == 0o600
+        assert stat.S_IMODE(mat.stat().st_mode) == 0o600
     finally:
         os.umask(old_umask)
 
-    # Ancestor symlink at realm level refuses write, read, exists, and delete.
+    # Ancestor symlink at <state-root>/daemon refuses CLI secret set and anchored store init.
     outside = tmp_path / "outside"
     outside.mkdir()
-    (store.root / "symrealm").symlink_to(outside)
+    sym_state = tmp_path / "sym-state"
+    sym_state.mkdir()
+    (sym_state / "daemon").symlink_to(outside)
+    with pytest.raises(ProviderLocalRuntimeRefused) as anc_exc:
+        FileProviderSecretStore(sym_state / "daemon" / "provider-secrets", anchor=sym_state)
+    assert anc_exc.value.code == "secret_reference_invalid"
+
+    runner = CliRunner()
+    sym_cli = runner.invoke(
+        cli,
+        [
+            "secret",
+            "set",
+            "demo/key",
+            "--from-stdin",
+            "--state-root",
+            str(sym_state),
+        ],
+        input="blocked\n",
+    )
+    assert sym_cli.exit_code != 0
+    assert list(outside.iterdir()) == []
+
+    # Symlink inside items/<digest> refuses write, read, exists, and delete.
     sym_ref = ProviderSecretReference(realm="symrealm", name="key", epoch="1", resolver_kind="file")
+    sym_item_dir = store.material_path(sym_ref).parent
+    sym_item_dir.symlink_to(outside)
     with pytest.raises(ProviderLocalRuntimeRefused) as w_exc:
         store.put(sym_ref, "nope")
     assert w_exc.value.code == "secret_reference_invalid"
+
+    # Leaf symlink replacing a committed epoch file refuses resolve and exists.
+    committed = store.store_next("demo", "leafsym", "real-val")
+    leaf_path = store.material_path(committed)
+    leaf_path.unlink()
+    (outside / "stolen").write_text("exfil", encoding="utf-8")
+    leaf_path.symlink_to(outside / "stolen")
     with pytest.raises(ProviderLocalRuntimeRefused) as r_exc:
-        store.resolve(sym_ref)
+        store.resolve(committed)
     assert r_exc.value.code == "secret_reference_invalid"
     with pytest.raises(ProviderLocalRuntimeRefused) as e_exc:
-        store.exists(sym_ref)
+        store.exists(committed)
     assert e_exc.value.code == "secret_reference_invalid"
     with pytest.raises(ProviderLocalRuntimeRefused) as d_exc:
-        store.delete("symrealm", "key")
+        store.delete("demo", "leafsym")
     assert d_exc.value.code == "secret_reference_invalid"
 
     # H4: dot-prefixed epoch refuses at store and CLI, never escaping list or remove.
@@ -291,7 +384,6 @@ def test_h3_and_h4_ancestor_symlinks_permissions_under_umask_022_and_dot_epochs(
         store.store_next("demo", "key", "hidden", epoch=".secret-fixture")
     assert dot_exc.value.code == "secret_reference_invalid"
 
-    runner = CliRunner()
     dot_cli = runner.invoke(
         cli,
         [
@@ -369,6 +461,41 @@ def test_m1_environment_admission_reads_zero_material_and_scales_o1_with_unrelat
         counts.append((mapping.iter_visits, mapping.getitem_calls))
     assert counts == [(0, 0), (0, 0)]
 
+    # Mutating os.environ (same-length or length-changing) never causes admission scans
+    # or exists/active_epoch disagreement; explicit refresh() picks up rotations cleanly.
+    ref6 = ProviderSecretReference(
+        realm="legal", name="env-m1", epoch="6", resolver_kind="environment"
+    )
+    key6 = provider_environment_secret_key(ref6)
+    monkeypatch.setenv("UNRELATED_TO_DROP", "x")
+    env_res_live = EnvironmentProviderSecretResolver()
+    reg_live = ProviderSecretResolverRegistry((env_res_live,))
+    monkeypatch.delenv("UNRELATED_TO_DROP")
+    monkeypatch.setenv(key6, "top-secret-env-value-v6")
+    # Clear monkeypatch's own os.environ lookups before checking admission/refresh.
+    getitem_calls.clear()
+    # Consistent before refresh: neither exists(6) nor active_epoch sees unrefreshed key.
+    assert env_res_live.exists(ref6) is False
+    assert (
+        reg_live.build_plan(
+            {"api_token": LineSecretRef(realm="legal", name="env-m1", resolver_kind="environment")}
+        )
+        .references[0]
+        .epoch
+        == "5"
+    )
+    env_res_live.refresh()
+    assert env_res_live.exists(ref6) is True
+    assert (
+        reg_live.build_plan(
+            {"api_token": LineSecretRef(realm="legal", name="env-m1", resolver_kind="environment")}
+        )
+        .references[0]
+        .epoch
+        == "6"
+    )
+    assert getitem_calls == []
+
 
 def test_m2_narrowing_secret_slots_on_build_move_retains_observation_settle(
     tmp_path: Path,
@@ -439,15 +566,171 @@ def test_m2_narrowing_secret_slots_on_build_move_retains_observation_settle(
     )
 
 
-def test_m3_secret_channel_preserves_exact_non_nfc_unicode_bytes() -> None:
-    raw_secret = "pass-e\u0301-raw"
-    assert len(raw_secret) == 11  # combining acute stays two code points
+def test_m3_secret_channel_preserves_exact_non_nfc_unicode_and_crlf_bytes(tmp_path: Path) -> None:
+    raw_secret = "pass-e\u0301-line1\r\nline2\rline3"
+    store = FileProviderSecretStore(tmp_path / "custody")
+    ref = store.store_next("demo", "exact", raw_secret)
+    assert store.resolve(ref) == raw_secret
+
+    # CLI --from-file also preserves internal CRLF and standalone CR (only strips trailing newline).
+    src_file = tmp_path / "secret.txt"
+    src_file.write_bytes((raw_secret + "\n").encode("utf-8"))
+    runner = CliRunner()
+    state_root = tmp_path / "cli-state"
+    res = runner.invoke(
+        cli,
+        [
+            "secret",
+            "set",
+            "demo/cliexact",
+            "--from-file",
+            str(src_file),
+            "--state-root",
+            str(state_root),
+            "--json",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    cli_store = FileProviderSecretStore(
+        state_root / "daemon" / "provider-secrets", anchor=state_root
+    )
+    cli_ref = ProviderSecretReference(
+        realm="demo", name="cliexact", epoch="1", resolver_kind="file"
+    )
+    assert cli_store.resolve(cli_ref) == raw_secret
+
+    registry = ProviderSecretResolverRegistry((store,))
+    plan = registry.build_plan({"api_token": LineSecretRef(realm="demo", name="exact")})
+    resolved = registry.resolve(plan)
+    assert resolved["demo/exact"] == raw_secret
+
     with _open_secret_channel({"api_token": raw_secret}, join_timeout_seconds=5.0) as fd:
         assert fd is not None
         with os.fdopen(fd, "rb") as handle:
             received = json.loads(handle.read().decode("utf-8"))
     assert received == {"api_token": raw_secret}
-    assert received["api_token"] != "pass-\u00e9-raw"
+    assert "\r\n" in received["api_token"]
+    assert "\rline3" in received["api_token"]
+    assert "e\u0301" in received["api_token"]
+
+
+def test_r2_case_distinct_credentials_and_epochs_isolated(tmp_path: Path) -> None:
+    store = FileProviderSecretStore(tmp_path / "custody")
+    ref_lo = store.store_next("demo", "lower", "val-lower")
+    ref_up = store.store_next("demo", "LOWER", "val-UPPER")
+    assert ref_lo.epoch == "1"
+    assert ref_up.epoch == "1"
+    assert store.resolve(ref_lo) == "val-lower"
+    assert store.resolve(ref_up) == "val-UPPER"
+
+    # Case-distinct explicit epochs on the same credential also stay isolated.
+    ref_va = store.store_next("demo", "lower", "val-va", epoch="va")
+    ref_vA = store.store_next("demo", "lower", "val-vA", epoch="vA")
+    assert store.resolve(ref_va) == "val-va"
+    assert store.resolve(ref_vA) == "val-vA"
+
+    listed = [(r.ref, r.epoch, r.active) for r in store.list()]
+    assert ("demo/lower", "1", False) in listed
+    assert ("demo/lower", "va", False) in listed
+    assert ("demo/lower", "vA", True) in listed
+    assert ("demo/LOWER", "1", True) in listed
+
+    # Removing demo/LOWER must leave demo/lower completely intact.
+    assert store.delete("demo", "LOWER") == ("1",)
+    assert store.active_epoch("demo", "LOWER") is None
+    assert store.active_epoch("demo", "lower") == "vA"
+    assert store.resolve(ref_lo) == "val-lower"
+    assert store.resolve(ref_va) == "val-va"
+    assert store.resolve(ref_vA) == "val-vA"
+
+
+def test_r2_failed_write_metadata_error_never_becomes_active_and_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    custody = tmp_path / "custody"
+    store = FileProviderSecretStore(custody)
+
+    def boom(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("simulated disk full during metadata commit")
+
+    monkeypatch.setattr(store, "_write_meta", boom)
+    with pytest.raises(OSError, match="simulated disk full"):
+        store.store_next("demo", "key", "uncommitted-val")
+
+    # Reopening the store must NOT see epoch 1 as active, existing, listed, or resolvable.
+    reopened = FileProviderSecretStore(custody)
+    assert reopened.active_epoch("demo", "key") is None
+    assert reopened.list() == ()
+    ref1 = ProviderSecretReference(realm="demo", name="key", epoch="1", resolver_kind="file")
+    assert reopened.exists(ref1) is False
+    with pytest.raises(ProviderLocalRuntimeRefused) as res_exc:
+        reopened.resolve(ref1)
+    assert res_exc.value.code == "secret_epoch_unavailable"
+
+    # Even if an uncommitted orphan file survived a hard crash (SIGKILL), admission stays
+    # strictly metadata-authoritative and a subsequent store_next explicitly recovers it.
+    orphan = reopened.material_path(ref1)
+    orphan.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    orphan.write_bytes(b"crashed-orphan")
+    assert reopened.active_epoch("demo", "key") is None
+    assert reopened.exists(ref1) is False
+    recovered = reopened.store_next("demo", "key", "clean-v1")
+    assert recovered.epoch == "1"
+    assert reopened.active_epoch("demo", "key") == "1"
+    assert reopened.resolve(recovered) == "clean-v1"
+
+
+def test_r2_file_admission_is_o1_independent_of_rotation_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lstat_counts: list[int] = []
+    orig_lstat = os.lstat
+
+    for n_epochs in (5, 50):
+        store = FileProviderSecretStore(tmp_path / f"custody-{n_epochs}")
+        for idx in range(n_epochs):
+            store.store_next("demo", "rot", f"secret-{idx}")
+        registry = ProviderSecretResolverRegistry((store,))
+        count = 0
+
+        def counting_lstat(*args: Any, **kwargs: Any) -> Any:
+            nonlocal count
+            count += 1
+            return orig_lstat(*args, **kwargs)
+
+        monkeypatch.setattr(os, "lstat", counting_lstat)
+        try:
+            plan = registry.build_plan({"token": LineSecretRef(realm="demo", name="rot")})
+        finally:
+            monkeypatch.setattr(os, "lstat", orig_lstat)
+        assert plan.references[0].epoch == str(n_epochs)
+        lstat_counts.append(count)
+
+    # Active-epoch lookup + availability check must be constant O(1) (2 lstats, never O(n_epochs)).
+    assert lstat_counts[0] == lstat_counts[1]
+    assert lstat_counts[0] <= 2
+
+
+def test_r2_bundle_limit_measured_on_exact_slot_keyed_child_payload(tmp_path: Path) -> None:
+    store = FileProviderSecretStore(tmp_path / "custody")
+    long_realm = "very-long-custody-realm-name"
+    long_name = "very-long-custody-secret-name"
+    slot = "k"
+    # Value whose slot-keyed JSON '{"k":"aaa..."}' is EXACTLY MAX_PROVIDER_SECRET_BUNDLE_BYTES.
+    overhead = len(json.dumps({slot: ""}, separators=(",", ":")).encode("utf-8"))
+    exact_value = "a" * (MAX_PROVIDER_SECRET_BUNDLE_BYTES - overhead)
+    store.store_next(long_realm, long_name, exact_value)
+    registry = ProviderSecretResolverRegistry((store,))
+    plan = registry.build_plan({slot: LineSecretRef(realm=long_realm, name=long_name)})
+    resolved = registry.resolve(plan)
+    assert resolved[f"{long_realm}/{long_name}"] == exact_value
+
+    # One byte over the slot-keyed limit must refuse with secret_bundle_too_large.
+    store.store_next(long_realm, long_name, exact_value + "b")
+    plan_over = registry.build_plan({slot: LineSecretRef(realm=long_realm, name=long_name)})
+    with pytest.raises(ProviderLocalRuntimeRefused) as over_exc:
+        registry.resolve(plan_over)
+    assert over_exc.value.code == "secret_bundle_too_large"
 
 
 def test_m4_malformed_secret_slot_name_rejected_at_request_and_authoring_boundary() -> None:

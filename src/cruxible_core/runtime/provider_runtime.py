@@ -415,7 +415,8 @@ class ProviderRuntimeOperator:
         if "secret store" in selected:
             try:
                 secret_store = FileProviderSecretStore(
-                    self.state_root / "daemon" / "provider-secrets"
+                    self.state_root / "daemon" / "provider-secrets",
+                    anchor=self.state_root,
                 )
                 self.secret_store = secret_store
                 self.secret_resolvers = ProviderSecretResolverRegistry(
@@ -829,6 +830,18 @@ class ProviderRuntimeOperator:
                 raise self.lane_refusal()
             resolvers = self.secret_resolvers
         return resolvers.build_plan(slot_secrets)
+
+    def validate_secret_plan(self, plan: ProviderSecretResolutionPlan) -> None:
+        """Verify an already-admitted secret plan remains available in local custody."""
+
+        if not plan.references:
+            return
+        with self._lock:
+            self._lazy_rearm_locked()
+            if self.unavailable_reason is not None:
+                raise self.lane_refusal()
+            resolvers = self.secret_resolvers
+        resolvers.validate_plan(plan, check_availability=True)
 
     def lane_refusal(self) -> ProviderLocalRuntimeRefused:
         """The refusal a Provider-backed operation carries while the lane is down.

@@ -465,21 +465,27 @@ _ENV_SECRET_PREFIX = "CRUXIBLE_PROVIDER_SECRET_"
 
 
 class EnvironmentProviderSecretResolver:
+    """Resolve provider secrets from ``CRUXIBLE_PROVIDER_SECRET_*`` environment variables.
+
+    Keys are indexed once at construction without reading secret values so admission
+    (``active_epoch`` and ``exists``) is strictly O(1) regardless of unrelated
+    environment variables. Process environments are static for a daemon's lifetime;
+    call :meth:`refresh` explicitly if an in-process caller mutates the underlying
+    mapping.
+    """
+
     resolver_kind = "environment"
 
     def __init__(self, values: Mapping[str, str] | None = None) -> None:
         self._values = os.environ if values is None else values
         self._index: dict[str, dict[str, str]] = {}
-        self._indexed_len = -1
         self.refresh()
 
     def refresh(self) -> None:
         """Index ``CRUXIBLE_PROVIDER_SECRET_*`` keys by binding digest without reading values."""
 
         index: dict[str, dict[str, str]] = {}
-        count = 0
         for key in iter(self._values):
-            count += 1
             if not key.startswith(_ENV_SECRET_PREFIX):
                 continue
             rest = key[len(_ENV_SECRET_PREFIX) :]
@@ -505,14 +511,8 @@ class EnvironmentProviderSecretResolver:
             ):
                 index.setdefault(identity_digest, {})[epoch] = key
         self._index = index
-        self._indexed_len = count
 
     def exists(self, reference: ProviderSecretReference) -> bool:
-        if self._values is os.environ:
-            raw_data = getattr(self._values, "_data", None)
-            encode_key = getattr(self._values, "encodekey", None)
-            if isinstance(raw_data, dict) and callable(encode_key):
-                return encode_key(provider_environment_secret_key(reference)) in raw_data
         identity_digest = provider_secret_binding_identity_digest(
             ProviderSecretBindingIdentity(realm=reference.realm, name=reference.name)
         ).removeprefix("sha256:")
@@ -522,21 +522,6 @@ class EnvironmentProviderSecretResolver:
         identity_digest = provider_secret_binding_identity_digest(
             ProviderSecretBindingIdentity(realm=realm, name=name)
         ).removeprefix("sha256:")
-        if self._values is os.environ:
-            if len(self._values) != self._indexed_len:
-                self.refresh()
-            else:
-                cached = self._index.get(identity_digest)
-                if cached:
-                    best = max(cached, key=_epoch_sort_key)
-                    raw_data = getattr(self._values, "_data", None)
-                    encode_key = getattr(self._values, "encodekey", None)
-                    if (
-                        isinstance(raw_data, dict)
-                        and callable(encode_key)
-                        and encode_key(cached[best]) not in raw_data
-                    ):
-                        self.refresh()
         epochs = self._index.get(identity_digest)
         if not epochs:
             return None
@@ -564,7 +549,11 @@ def provider_environment_secret_key(reference: ProviderSecretReference) -> str:
 
 _META_DIR_NAME = ".meta"
 _TMP_DIR_NAME = ".tmp"
+_ITEMS_DIR_NAME = "items"
 _LOCK_FILE_NAME = ".lock"
+_META_REQUIRED_KEYS = frozenset(
+    {"version", "realm", "name", "active", "next_seq", "live_epochs", "used_epochs"}
+)
 _DIR_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 _FILE_READ_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
 
@@ -582,47 +571,203 @@ def _validate_store_component(value: str, label: str) -> None:
         )
 
 
+def _identity_digest(realm: str, name: str) -> str:
+    return provider_secret_binding_identity_digest(
+        ProviderSecretBindingIdentity(realm=realm, name=name)
+    ).removeprefix("sha256:")
+
+
+def _epoch_filename(epoch: str) -> str:
+    return f"e_{hashlib.sha256(epoch.encode('utf-8')).hexdigest()}.bin"
+
+
+def _validate_meta(
+    parsed: object,
+    *,
+    expected_realm: str | None = None,
+    expected_name: str | None = None,
+) -> dict[str, Any]:
+    if not isinstance(parsed, dict) or set(parsed.keys()) != _META_REQUIRED_KEYS:
+        raise ProviderLocalRuntimeRefused(
+            "secret_reference_invalid", "secret custody metadata is malformed"
+        )
+    version = parsed["version"]
+    if not isinstance(version, int) or isinstance(version, bool) or version != 1:
+        raise ProviderLocalRuntimeRefused(
+            "secret_reference_invalid", "secret custody metadata version is invalid"
+        )
+    realm = parsed["realm"]
+    name = parsed["name"]
+    if not isinstance(realm, str) or not isinstance(name, str):
+        raise ProviderLocalRuntimeRefused(
+            "secret_reference_invalid", "secret custody metadata identity is malformed"
+        )
+    try:
+        ProviderSecretBindingIdentity(realm=realm, name=name)
+    except Exception as exc:
+        raise ProviderLocalRuntimeRefused(
+            "secret_reference_invalid", "secret custody metadata identity is invalid"
+        ) from exc
+    _validate_store_component(realm, "realm")
+    _validate_store_component(name, "name")
+    if expected_realm is not None and realm != expected_realm:
+        raise ProviderLocalRuntimeRefused(
+            "secret_reference_invalid", "secret custody metadata realm mismatch"
+        )
+    if expected_name is not None and name != expected_name:
+        raise ProviderLocalRuntimeRefused(
+            "secret_reference_invalid", "secret custody metadata name mismatch"
+        )
+    raw_used = parsed["used_epochs"]
+    raw_live = parsed["live_epochs"]
+    if not isinstance(raw_used, list) or not isinstance(raw_live, list):
+        raise ProviderLocalRuntimeRefused(
+            "secret_reference_invalid", "secret custody metadata epoch lists are malformed"
+        )
+    used_epochs: list[str] = []
+    used_seen: set[str] = set()
+    for item in raw_used:
+        if not isinstance(item, str):
+            raise ProviderLocalRuntimeRefused(
+                "secret_reference_invalid", "secret custody metadata used_epochs entry is invalid"
+            )
+        _validate_store_component(item, "epoch")
+        if item in used_seen:
+            raise ProviderLocalRuntimeRefused(
+                "secret_reference_invalid", "secret custody metadata has duplicate used_epochs"
+            )
+        used_seen.add(item)
+        used_epochs.append(item)
+    live_epochs: list[str] = []
+    live_seen: set[str] = set()
+    for item in raw_live:
+        if not isinstance(item, str) or item not in used_seen or item in live_seen:
+            raise ProviderLocalRuntimeRefused(
+                "secret_reference_invalid", "secret custody metadata live_epochs entry is invalid"
+            )
+        live_seen.add(item)
+        live_epochs.append(item)
+    active = parsed["active"]
+    if active is not None and (not isinstance(active, str) or active not in live_seen):
+        raise ProviderLocalRuntimeRefused(
+            "secret_reference_invalid", "secret custody metadata active pointer is invalid"
+        )
+    next_seq = parsed["next_seq"]
+    if not isinstance(next_seq, int) or isinstance(next_seq, bool) or next_seq < 1:
+        raise ProviderLocalRuntimeRefused(
+            "secret_reference_invalid", "secret custody metadata next_seq is invalid"
+        )
+    max_num = max((int(e) for e in used_epochs if e.isascii() and e.isdigit()), default=0)
+    if next_seq <= max_num:
+        raise ProviderLocalRuntimeRefused(
+            "secret_reference_invalid", "secret custody metadata next_seq is not monotonic"
+        )
+    return {
+        "version": 1,
+        "realm": realm,
+        "name": name,
+        "active": active,
+        "next_seq": next_seq,
+        "live_epochs": sorted(live_epochs, key=_epoch_sort_key),
+        "used_epochs": sorted(used_epochs, key=_epoch_sort_key),
+    }
+
+
 class FileProviderSecretStore:
     """Local-operator-only, file-backed custody. It has no served management API.
 
-    Every directory component is opened with ``O_NOFOLLOW | O_DIRECTORY`` and
-    forced to mode ``0700`` (ignoring umask); every secret file is mode ``0600``
-    and immutable once allocated. Metadata under ``.meta/`` tracks active epoch
-    and previously used epochs so neither overwrite nor remove-and-recreate can
-    silently reuse an epoch identifier.
+    Every directory component from the anchor down is opened with
+    ``O_NOFOLLOW | O_DIRECTORY`` and forced to mode ``0700`` (ignoring umask);
+    every secret file is mode ``0600``, stored under a collision-free logical
+    identity digest and epoch digest (immune to case-insensitive filesystems),
+    and immutable once allocated. Committed metadata under ``.meta/`` is
+    strictly authoritative for admission, listing, and monotonic epoch
+    allocation across deletions and interrupted writes.
     """
 
     resolver_kind = "file"
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, anchor: Path | None = None) -> None:
         self.root = root
+        if anchor is not None:
+            try:
+                rel = root.relative_to(anchor)
+            except ValueError as exc:
+                raise ProviderLocalRuntimeRefused(
+                    "secret_reference_invalid",
+                    "secret store root must lie inside its anchor directory",
+                ) from exc
+            if not rel.parts:
+                raise ProviderLocalRuntimeRefused(
+                    "secret_reference_invalid",
+                    "secret store root must be a subdirectory of its anchor",
+                )
+            self._anchor = anchor
+            self._rel_parts = rel.parts
+        else:
+            self._anchor = root.parent
+            self._rel_parts = (root.name,)
         self._init_root()
 
-    def _init_root(self) -> None:
-        if self.root.is_symlink():
-            raise ProviderLocalRuntimeRefused(
-                "secret_reference_invalid", "secret store root may not be a symlink"
-            )
-        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        root_fd = self._open_root_fd()
-        try:
-            os.fchmod(root_fd, 0o700)
-        finally:
-            os.close(root_fd)
+    def material_path(self, reference: ProviderSecretReference) -> Path:
+        """Return the collision-free on-disk material path for inspection and tests."""
 
-    def _open_root_fd(self) -> int:
+        _validate_store_component(reference.realm, "realm")
+        _validate_store_component(reference.name, "name")
+        _validate_store_component(reference.epoch, "epoch")
+        return (
+            self.root
+            / _ITEMS_DIR_NAME
+            / _identity_digest(reference.realm, reference.name)
+            / _epoch_filename(reference.epoch)
+        )
+
+    def _open_anchor_fd(self) -> int:
         try:
-            return os.open(self.root, _DIR_OPEN_FLAGS)
+            return os.open(self._anchor, _DIR_OPEN_FLAGS)
         except OSError as exc:
             if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
                 raise ProviderLocalRuntimeRefused(
                     "secret_reference_invalid",
-                    "secret store root must be a real directory, not a symlink",
+                    "secret store anchor must be a real directory, not a symlink",
                 ) from exc
             raise
 
+    def _init_root(self) -> None:
+        if self._anchor.is_symlink():
+            raise ProviderLocalRuntimeRefused(
+                "secret_reference_invalid", "secret store anchor may not be a symlink"
+            )
+        self._anchor.mkdir(parents=True, exist_ok=True)
+        cur_fd = self._open_anchor_fd()
+        try:
+            last_idx = len(self._rel_parts) - 1
+            for idx, part in enumerate(self._rel_parts):
+                next_fd = self._ensure_child_dir(cur_fd, part, enforce_mode=(idx == last_idx))
+                os.close(cur_fd)
+                cur_fd = next_fd
+        finally:
+            os.close(cur_fd)
+
+    def _open_root_fd(self) -> int:
+        cur_fd = self._open_anchor_fd()
+        try:
+            for part in self._rel_parts:
+                next_fd = self._open_child_dir(cur_fd, part)
+                if next_fd is None:
+                    raise ProviderLocalRuntimeRefused(
+                        "secret_reference_invalid",
+                        f"secret custody directory component {part!r} is missing",
+                    )
+                os.close(cur_fd)
+                cur_fd = next_fd
+            return cur_fd
+        except BaseException:
+            os.close(cur_fd)
+            raise
+
     @staticmethod
-    def _ensure_child_dir(parent_fd: int, name: str) -> int:
+    def _ensure_child_dir(parent_fd: int, name: str, *, enforce_mode: bool = True) -> int:
         try:
             os.mkdir(name, 0o700, dir_fd=parent_fd)
         except FileExistsError:
@@ -630,17 +775,28 @@ class FileProviderSecretStore:
         try:
             child_fd = os.open(name, _DIR_OPEN_FLAGS, dir_fd=parent_fd)
         except OSError as exc:
-            if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
+            if exc.errno == errno.ELOOP:
                 raise ProviderLocalRuntimeRefused(
                     "secret_reference_invalid",
-                    f"secret custody directory component {name!r} is not a real directory",
+                    f"secret custody directory component {name!r} may not be a symlink",
                 ) from exc
+            if exc.errno == errno.ENOTDIR:
+                try:
+                    st = os.lstat(name, dir_fd=parent_fd)
+                except OSError:
+                    st = None
+                if st is not None and stat.S_ISLNK(st.st_mode):
+                    raise ProviderLocalRuntimeRefused(
+                        "secret_reference_invalid",
+                        f"secret custody directory component {name!r} may not be a symlink",
+                    ) from exc
             raise
-        try:
-            os.fchmod(child_fd, 0o700)
-        except BaseException:
-            os.close(child_fd)
-            raise
+        if enforce_mode:
+            try:
+                os.fchmod(child_fd, 0o700)
+            except BaseException:
+                os.close(child_fd)
+                raise
         return child_fd
 
     @staticmethod
@@ -692,17 +848,20 @@ class FileProviderSecretStore:
 
     @staticmethod
     def _meta_filename(realm: str, name: str) -> str:
-        identity_digest = provider_secret_binding_identity_digest(
-            ProviderSecretBindingIdentity(realm=realm, name=name)
-        ).removeprefix("sha256:")
-        return f"{identity_digest}.json"
+        return f"{_identity_digest(realm, name)}.json"
 
-    def _read_meta(self, meta_fd: int, realm: str, name: str) -> dict[str, Any]:
-        filename = self._meta_filename(realm, name)
+    def _read_meta_file(
+        self,
+        meta_fd: int,
+        filename: str,
+        *,
+        expected_realm: str | None = None,
+        expected_name: str | None = None,
+    ) -> dict[str, Any] | None:
         try:
             fd = os.open(filename, _FILE_READ_FLAGS, dir_fd=meta_fd)
         except FileNotFoundError:
-            return {"active": None, "next_seq": 1, "used_epochs": []}
+            return None
         except OSError as exc:
             if exc.errno == errno.ELOOP:
                 raise ProviderLocalRuntimeRefused(
@@ -717,9 +876,9 @@ class FileProviderSecretStore:
                 raise ProviderLocalRuntimeRefused(
                     "secret_reference_invalid", "secret custody metadata is not a regular file"
                 )
-            with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            with os.fdopen(fd, "rb") as handle:
                 fd = -1
-                parsed = json.load(handle)
+                parsed = json.loads(handle.read().decode("utf-8"))
         except ProviderLocalRuntimeRefused:
             if fd != -1:
                 os.close(fd)
@@ -730,22 +889,25 @@ class FileProviderSecretStore:
             raise ProviderLocalRuntimeRefused(
                 "secret_reference_invalid", "secret custody metadata is corrupt"
             ) from exc
-        if not isinstance(parsed, dict):
-            raise ProviderLocalRuntimeRefused(
-                "secret_reference_invalid", "secret custody metadata is malformed"
-            )
-        active = parsed.get("active") if isinstance(parsed.get("active"), str) else None
-        raw_next = parsed.get("next_seq")
-        next_seq = raw_next if isinstance(raw_next, int) and not isinstance(raw_next, bool) else 1
-        raw_used = parsed.get("used_epochs")
-        used = (
-            [item for item in raw_used if isinstance(item, str)]
-            if isinstance(raw_used, list)
-            else []
+        validated = _validate_meta(
+            parsed, expected_realm=expected_realm, expected_name=expected_name
         )
-        return {"active": active, "next_seq": max(1, next_seq), "used_epochs": used}
+        if filename != self._meta_filename(validated["realm"], validated["name"]):
+            raise ProviderLocalRuntimeRefused(
+                "secret_reference_invalid", "secret custody metadata filename mismatch"
+            )
+        return validated
+
+    def _read_meta(self, meta_fd: int, realm: str, name: str) -> dict[str, Any] | None:
+        return self._read_meta_file(
+            meta_fd,
+            self._meta_filename(realm, name),
+            expected_realm=realm,
+            expected_name=name,
+        )
 
     def _write_meta(self, meta_fd: int, realm: str, name: str, data: dict[str, Any]) -> None:
+        validated = _validate_meta(data, expected_realm=realm, expected_name=name)
         filename = self._meta_filename(realm, name)
         tmp_name = f".meta-tmp-{py_secrets.token_hex(8)}"
         fd = os.open(
@@ -756,7 +918,7 @@ class FileProviderSecretStore:
         )
         try:
             os.fchmod(fd, 0o600)
-            payload = canonical_bytes(data)
+            payload = _EXACT_SECRET_JSON_ENCODER.encode(validated).encode("utf-8")
             with os.fdopen(fd, "wb") as handle:
                 fd = -1
                 handle.write(payload)
@@ -770,38 +932,34 @@ class FileProviderSecretStore:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(tmp_name, dir_fd=meta_fd)
 
-    def _list_epochs_fd(self, root_fd: int, realm: str, name: str) -> list[str]:
-        realm_fd = self._open_child_dir(root_fd, realm)
-        if realm_fd is None:
-            return []
-        try:
-            name_fd = self._open_child_dir(realm_fd, name)
-            if name_fd is None:
-                return []
-            try:
-                epochs: list[str] = []
-                for entry_name in os.listdir(name_fd):
-                    if entry_name.startswith("."):
-                        continue
-                    try:
-                        st = os.lstat(entry_name, dir_fd=name_fd)
-                    except OSError:
-                        continue
-                    if stat.S_ISREG(st.st_mode):
-                        epochs.append(entry_name)
-                return sorted(epochs, key=_epoch_sort_key)
-            finally:
-                os.close(name_fd)
-        finally:
-            os.close(realm_fd)
-
     def _write_epoch_exclusive(
-        self, root_fd: int, realm: str, name: str, epoch: str, material: str
+        self,
+        root_fd: int,
+        realm: str,
+        name: str,
+        epoch: str,
+        material: str,
+        *,
+        recover_uncommitted: bool = False,
     ) -> None:
-        realm_fd = self._ensure_child_dir(root_fd, realm)
+        digest = _identity_digest(realm, name)
+        epoch_file = _epoch_filename(epoch)
+        items_fd = self._ensure_child_dir(root_fd, _ITEMS_DIR_NAME)
         try:
-            name_fd = self._ensure_child_dir(realm_fd, name)
+            item_fd = self._ensure_child_dir(items_fd, digest)
             try:
+                if recover_uncommitted:
+                    try:
+                        orphan = os.lstat(epoch_file, dir_fd=item_fd)
+                    except FileNotFoundError:
+                        orphan = None
+                    if orphan is not None:
+                        if not stat.S_ISREG(orphan.st_mode):
+                            raise ProviderLocalRuntimeRefused(
+                                "secret_reference_invalid",
+                                "secret custody target is not a regular file",
+                            )
+                        os.unlink(epoch_file, dir_fd=item_fd)
                 tmp_fd = self._ensure_child_dir(root_fd, _TMP_DIR_NAME)
                 try:
                     stage_name = f"stage-{py_secrets.token_hex(12)}"
@@ -819,14 +977,14 @@ class FileProviderSecretStore:
                             handle.flush()
                             os.fsync(handle.fileno())
                         try:
-                            os.link(stage_name, epoch, src_dir_fd=tmp_fd, dst_dir_fd=name_fd)
+                            os.link(stage_name, epoch_file, src_dir_fd=tmp_fd, dst_dir_fd=item_fd)
                         except FileExistsError as exc:
                             raise ProviderLocalRuntimeRefused(
                                 "secret_reference_invalid",
                                 f"secret epoch {epoch!r} for {realm}/{name} already exists; "
                                 "epochs are immutable",
                             ) from exc
-                        os.fsync(name_fd)
+                        os.fsync(item_fd)
                     finally:
                         if fd != -1:
                             os.close(fd)
@@ -835,9 +993,31 @@ class FileProviderSecretStore:
                 finally:
                     os.close(tmp_fd)
             finally:
-                os.close(name_fd)
+                os.close(item_fd)
         finally:
-            os.close(realm_fd)
+            os.close(items_fd)
+
+    def _cleanup_uncommitted_epoch(self, root_fd: int, realm: str, name: str, epoch: str) -> None:
+        digest = _identity_digest(realm, name)
+        epoch_file = _epoch_filename(epoch)
+        with contextlib.suppress(OSError, ProviderLocalRuntimeRefused):
+            items_fd = self._open_child_dir(root_fd, _ITEMS_DIR_NAME)
+            if items_fd is None:
+                return
+            try:
+                item_fd = self._open_child_dir(items_fd, digest)
+                if item_fd is None:
+                    return
+                try:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(epoch_file, dir_fd=item_fd)
+                    os.fsync(item_fd)
+                finally:
+                    os.close(item_fd)
+                with contextlib.suppress(OSError):
+                    os.rmdir(digest, dir_fd=items_fd)
+            finally:
+                os.close(items_fd)
 
     def store_next(
         self,
@@ -858,10 +1038,16 @@ class FileProviderSecretStore:
             _validate_store_component(epoch, "epoch")
         with self._locked() as (root_fd, meta_fd):
             meta = self._read_meta(meta_fd, realm, name)
-            disk_epochs = self._list_epochs_fd(root_fd, realm, name)
-            used = set(meta["used_epochs"]) | set(disk_epochs)
-            max_num = max((int(e) for e in used if e.isascii() and e.isdigit()), default=0)
-            next_seq = max(int(meta["next_seq"]), max_num + 1)
+            if meta is None:
+                used: set[str] = set()
+                live: set[str] = set()
+                next_seq = 1
+                current_active: str | None = None
+            else:
+                used = set(meta["used_epochs"])
+                live = set(meta["live_epochs"])
+                next_seq = int(meta["next_seq"])
+                current_active = meta["active"]
             if epoch is None:
                 chosen_epoch = str(next_seq)
             else:
@@ -872,25 +1058,41 @@ class FileProviderSecretStore:
                         "epochs are immutable and cannot be overwritten or reused",
                     )
                 chosen_epoch = epoch
-            self._write_epoch_exclusive(root_fd, realm, name, chosen_epoch, material)
+            self._write_epoch_exclusive(
+                root_fd,
+                realm,
+                name,
+                chosen_epoch,
+                material,
+                recover_uncommitted=True,
+            )
             used.add(chosen_epoch)
+            live.add(chosen_epoch)
             chosen_next = (
                 int(chosen_epoch) + 1
                 if (chosen_epoch.isascii() and chosen_epoch.isdigit())
                 else next_seq
             )
             new_next_seq = max(next_seq, chosen_next)
-            new_active = chosen_epoch if set_active else meta["active"]
-            self._write_meta(
-                meta_fd,
-                realm,
-                name,
-                {
-                    "active": new_active,
-                    "next_seq": new_next_seq,
-                    "used_epochs": sorted(used, key=_epoch_sort_key),
-                },
-            )
+            new_active = chosen_epoch if set_active else current_active
+            try:
+                self._write_meta(
+                    meta_fd,
+                    realm,
+                    name,
+                    {
+                        "version": 1,
+                        "realm": realm,
+                        "name": name,
+                        "active": new_active,
+                        "next_seq": new_next_seq,
+                        "live_epochs": sorted(live, key=_epoch_sort_key),
+                        "used_epochs": sorted(used, key=_epoch_sort_key),
+                    },
+                )
+            except BaseException:
+                self._cleanup_uncommitted_epoch(root_fd, realm, name, chosen_epoch)
+                raise
             return ProviderSecretReference(
                 realm=realm,
                 name=name,
@@ -917,29 +1119,48 @@ class FileProviderSecretStore:
             set_active=set_active,
         )
 
+    def _epoch_file_exists_fd(self, root_fd: int, realm: str, name: str, epoch: str) -> bool:
+        items_fd = self._open_child_dir(root_fd, _ITEMS_DIR_NAME)
+        if items_fd is None:
+            return False
+        try:
+            item_fd = self._open_child_dir(items_fd, _identity_digest(realm, name))
+            if item_fd is None:
+                return False
+            try:
+                try:
+                    st = os.lstat(_epoch_filename(epoch), dir_fd=item_fd)
+                except FileNotFoundError:
+                    return False
+                if stat.S_ISLNK(st.st_mode):
+                    raise ProviderLocalRuntimeRefused(
+                        "secret_reference_invalid",
+                        "file secret target may not be a symlink",
+                    )
+                return stat.S_ISREG(st.st_mode)
+            finally:
+                os.close(item_fd)
+        finally:
+            os.close(items_fd)
+
     def exists(self, reference: ProviderSecretReference) -> bool:
         _validate_store_component(reference.realm, "realm")
         _validate_store_component(reference.name, "name")
         _validate_store_component(reference.epoch, "epoch")
         root_fd = self._open_root_fd()
         try:
-            realm_fd = self._open_child_dir(root_fd, reference.realm)
-            if realm_fd is None:
+            meta_fd = self._open_child_dir(root_fd, _META_DIR_NAME)
+            if meta_fd is None:
                 return False
             try:
-                name_fd = self._open_child_dir(realm_fd, reference.name)
-                if name_fd is None:
-                    return False
-                try:
-                    try:
-                        st = os.lstat(reference.epoch, dir_fd=name_fd)
-                    except FileNotFoundError:
-                        return False
-                    return stat.S_ISREG(st.st_mode)
-                finally:
-                    os.close(name_fd)
+                meta = self._read_meta(meta_fd, reference.realm, reference.name)
             finally:
-                os.close(realm_fd)
+                os.close(meta_fd)
+            if meta is None or reference.epoch not in meta["live_epochs"]:
+                return False
+            return self._epoch_file_exists_fd(
+                root_fd, reference.realm, reference.name, reference.epoch
+            )
         finally:
             os.close(root_fd)
 
@@ -949,19 +1170,21 @@ class FileProviderSecretStore:
         _validate_store_component(name, "name")
         root_fd = self._open_root_fd()
         try:
-            epochs = self._list_epochs_fd(root_fd, realm, name)
-            if not epochs:
-                return None
             meta_fd = self._open_child_dir(root_fd, _META_DIR_NAME)
-            if meta_fd is not None:
-                try:
-                    meta = self._read_meta(meta_fd, realm, name)
-                finally:
-                    os.close(meta_fd)
-                active = meta.get("active")
-                if isinstance(active, str) and active in epochs:
-                    return active
-            return epochs[-1]
+            if meta_fd is None:
+                return None
+            try:
+                meta = self._read_meta(meta_fd, realm, name)
+            finally:
+                os.close(meta_fd)
+            if meta is None:
+                return None
+            active = meta["active"]
+            if not isinstance(active, str):
+                return None
+            if not self._epoch_file_exists_fd(root_fd, realm, name, active):
+                return None
+            return active
         finally:
             os.close(root_fd)
 
@@ -969,84 +1192,57 @@ class FileProviderSecretStore:
         ProviderSecretBindingIdentity(realm=realm, name=name)
         _validate_store_component(realm, "realm")
         _validate_store_component(name, "name")
-        with self._locked() as (root_fd, meta_fd):
+        with self._locked() as (_root_fd, meta_fd):
             meta = self._read_meta(meta_fd, realm, name)
-            used = set(meta["used_epochs"]) | set(self._list_epochs_fd(root_fd, realm, name))
-            max_num = max((int(e) for e in used if e.isascii() and e.isdigit()), default=0)
-            return str(max(int(meta["next_seq"]), max_num + 1))
+            if meta is None:
+                return "1"
+            return str(int(meta["next_seq"]))
 
     def list(self, *, realm: str | None = None) -> tuple[StoredProviderSecretMetadata, ...]:
-        """Return metadata for every stored secret epoch without reading secret bytes."""
+        """Return metadata for every committed secret epoch without reading secret bytes."""
 
         if realm is not None:
             ProviderSecretBindingIdentity(realm=realm, name="placeholder")
             _validate_store_component(realm, "realm")
-        rows: list[StoredProviderSecretMetadata] = []
+        entries: list[dict[str, Any]] = []
         root_fd = self._open_root_fd()
         try:
             meta_fd = self._open_child_dir(root_fd, _META_DIR_NAME)
+            if meta_fd is None:
+                return ()
             try:
-                realm_names = sorted(
-                    (
-                        entry
-                        for entry in os.listdir(root_fd)
-                        if not entry.startswith(".") and (realm is None or entry == realm)
-                    ),
-                    key=lambda item: item.encode("utf-8"),
-                )
-                for realm_name in realm_names:
-                    try:
-                        st = os.lstat(realm_name, dir_fd=root_fd)
-                    except OSError:
+                for filename in sorted(os.listdir(meta_fd), key=lambda item: item.encode("utf-8")):
+                    if filename.startswith(".") or not filename.endswith(".json"):
                         continue
-                    if not stat.S_ISDIR(st.st_mode):
+                    meta = self._read_meta_file(meta_fd, filename)
+                    if meta is None or not meta["live_epochs"]:
                         continue
-                    realm_fd = self._open_child_dir(root_fd, realm_name)
-                    if realm_fd is None:
+                    if realm is not None and meta["realm"] != realm:
                         continue
-                    try:
-                        name_entries = sorted(
-                            (entry for entry in os.listdir(realm_fd) if not entry.startswith(".")),
-                            key=lambda item: item.encode("utf-8"),
-                        )
-                        for secret_name in name_entries:
-                            try:
-                                nst = os.lstat(secret_name, dir_fd=realm_fd)
-                            except OSError:
-                                continue
-                            if not stat.S_ISDIR(nst.st_mode):
-                                continue
-                            epochs = self._list_epochs_fd(root_fd, realm_name, secret_name)
-                            if not epochs:
-                                continue
-                            active: str | None = None
-                            if meta_fd is not None:
-                                meta = self._read_meta(meta_fd, realm_name, secret_name)
-                                pointed = meta.get("active")
-                                if isinstance(pointed, str) and pointed in epochs:
-                                    active = pointed
-                            if active is None:
-                                active = epochs[-1]
-                            digest = provider_secret_binding_identity_digest(
-                                ProviderSecretBindingIdentity(realm=realm_name, name=secret_name)
-                            )
-                            for epoch in epochs:
-                                rows.append(
-                                    StoredProviderSecretMetadata(
-                                        realm=realm_name,
-                                        name=secret_name,
-                                        epoch=epoch,
-                                        active=epoch == active,
-                                        binding_identity_digest=digest,
-                                    )
-                                )
-                    finally:
-                        os.close(realm_fd)
+                    entries.append(meta)
             finally:
-                if meta_fd is not None:
-                    os.close(meta_fd)
+                os.close(meta_fd)
         finally:
             os.close(root_fd)
+        entries.sort(key=lambda item: (item["realm"].encode("utf-8"), item["name"].encode("utf-8")))
+        rows: list[StoredProviderSecretMetadata] = []
+        for meta in entries:
+            secret_realm = meta["realm"]
+            secret_name = meta["name"]
+            active = meta["active"]
+            digest = provider_secret_binding_identity_digest(
+                ProviderSecretBindingIdentity(realm=secret_realm, name=secret_name)
+            )
+            for epoch in meta["live_epochs"]:
+                rows.append(
+                    StoredProviderSecretMetadata(
+                        realm=secret_realm,
+                        name=secret_name,
+                        epoch=epoch,
+                        active=epoch == active,
+                        binding_identity_digest=digest,
+                    )
+                )
         return tuple(rows)
 
     def delete(self, realm: str, name: str, *, epoch: str | None = None) -> tuple[str, ...]:
@@ -1061,58 +1257,64 @@ class FileProviderSecretStore:
         _validate_store_component(name, "name")
         with self._locked() as (root_fd, meta_fd):
             meta = self._read_meta(meta_fd, realm, name)
-            disk_before = self._list_epochs_fd(root_fd, realm, name)
-            used = set(meta["used_epochs"]) | set(disk_before)
-            max_num = max((int(e) for e in used if e.isascii() and e.isdigit()), default=0)
-            next_seq = max(int(meta["next_seq"]), max_num + 1)
+            if meta is None:
+                return ()
+            live_before = list(meta["live_epochs"])
+            targets = live_before if epoch is None else ([epoch] if epoch in live_before else [])
+            if not targets:
+                return ()
+            digest = _identity_digest(realm, name)
             removed: list[str] = []
-            realm_fd = self._open_child_dir(root_fd, realm)
-            if realm_fd is not None:
+            items_fd = self._open_child_dir(root_fd, _ITEMS_DIR_NAME)
+            if items_fd is not None:
                 try:
-                    name_fd = self._open_child_dir(realm_fd, name)
-                    if name_fd is not None:
+                    item_fd = self._open_child_dir(items_fd, digest)
+                    if item_fd is not None:
                         try:
-                            targets = disk_before if epoch is None else [epoch]
                             for item in targets:
+                                filename = _epoch_filename(item)
                                 try:
-                                    st = os.lstat(item, dir_fd=name_fd)
+                                    st = os.lstat(filename, dir_fd=item_fd)
                                 except FileNotFoundError:
+                                    removed.append(item)
                                     continue
                                 if not stat.S_ISREG(st.st_mode):
                                     raise ProviderLocalRuntimeRefused(
                                         "secret_reference_invalid",
                                         f"secret epoch {item!r} is not a regular file",
                                     )
-                                os.unlink(item, dir_fd=name_fd)
+                                os.unlink(filename, dir_fd=item_fd)
                                 removed.append(item)
-                                used.add(item)
                         finally:
-                            os.close(name_fd)
-                    remaining = self._list_epochs_fd(root_fd, realm, name)
-                    if not remaining:
+                            os.close(item_fd)
+                    remaining_set = set(live_before) - set(removed)
+                    if not remaining_set:
                         with contextlib.suppress(OSError):
-                            os.rmdir(name, dir_fd=realm_fd)
-                        with contextlib.suppress(OSError):
-                            os.rmdir(realm, dir_fd=root_fd)
+                            os.rmdir(digest, dir_fd=items_fd)
                 finally:
-                    os.close(realm_fd)
-            remaining = self._list_epochs_fd(root_fd, realm, name)
+                    os.close(items_fd)
+            else:
+                removed.extend(targets)
+            remaining = [item for item in live_before if item not in set(removed)]
             new_active = (
                 meta["active"]
                 if meta["active"] in remaining
                 else (remaining[-1] if remaining else None)
             )
-            if removed or used:
-                self._write_meta(
-                    meta_fd,
-                    realm,
-                    name,
-                    {
-                        "active": new_active,
-                        "next_seq": next_seq,
-                        "used_epochs": sorted(used, key=_epoch_sort_key),
-                    },
-                )
+            self._write_meta(
+                meta_fd,
+                realm,
+                name,
+                {
+                    "version": 1,
+                    "realm": realm,
+                    "name": name,
+                    "active": new_active,
+                    "next_seq": int(meta["next_seq"]),
+                    "live_epochs": remaining,
+                    "used_epochs": list(meta["used_epochs"]),
+                },
+            )
             return tuple(removed)
 
     def resolve(self, reference: ProviderSecretReference) -> str:
@@ -1121,21 +1323,38 @@ class FileProviderSecretStore:
         _validate_store_component(reference.epoch, "epoch")
         root_fd = self._open_root_fd()
         try:
-            realm_fd = self._open_child_dir(root_fd, reference.realm)
-            if realm_fd is None:
+            meta_fd = self._open_child_dir(root_fd, _META_DIR_NAME)
+            if meta_fd is None:
                 raise ProviderLocalRuntimeRefused(
                     "secret_epoch_unavailable", f"file secret epoch {reference.epoch!r} absent"
                 )
             try:
-                name_fd = self._open_child_dir(realm_fd, reference.name)
-                if name_fd is None:
+                meta = self._read_meta(meta_fd, reference.realm, reference.name)
+            finally:
+                os.close(meta_fd)
+            if meta is None or reference.epoch not in meta["live_epochs"]:
+                raise ProviderLocalRuntimeRefused(
+                    "secret_epoch_unavailable", f"file secret epoch {reference.epoch!r} absent"
+                )
+            items_fd = self._open_child_dir(root_fd, _ITEMS_DIR_NAME)
+            if items_fd is None:
+                raise ProviderLocalRuntimeRefused(
+                    "secret_epoch_unavailable", f"file secret epoch {reference.epoch!r} absent"
+                )
+            try:
+                item_fd = self._open_child_dir(
+                    items_fd, _identity_digest(reference.realm, reference.name)
+                )
+                if item_fd is None:
                     raise ProviderLocalRuntimeRefused(
                         "secret_epoch_unavailable",
                         f"file secret epoch {reference.epoch!r} absent",
                     )
                 try:
                     try:
-                        fd = os.open(reference.epoch, _FILE_READ_FLAGS, dir_fd=name_fd)
+                        fd = os.open(
+                            _epoch_filename(reference.epoch), _FILE_READ_FLAGS, dir_fd=item_fd
+                        )
                     except FileNotFoundError as exc:
                         raise ProviderLocalRuntimeRefused(
                             "secret_epoch_unavailable",
@@ -1158,16 +1377,16 @@ class FileProviderSecretStore:
                                 "secret_reference_invalid",
                                 "file secret target must be a regular file",
                             )
-                        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+                        with os.fdopen(fd, "rb") as handle:
                             fd = -1
-                            return handle.read()
+                            return handle.read().decode("utf-8")
                     finally:
                         if fd != -1:
                             os.close(fd)
                 finally:
-                    os.close(name_fd)
+                    os.close(item_fd)
             finally:
-                os.close(realm_fd)
+                os.close(items_fd)
         finally:
             os.close(root_fd)
 
@@ -1345,7 +1564,12 @@ class ProviderSecretResolverRegistry:
             reference.ref: self._resolvers[reference.resolver_kind].resolve(reference)
             for reference in plan.references
         }
-        payload = _secret_bundle_bytes(result)
+        delivered = (
+            {slot: result[custody_ref] for slot, custody_ref in plan.slot_bindings.items()}
+            if plan.slot_bindings
+            else result
+        )
+        payload = _secret_bundle_bytes(delivered)
         if len(payload) > MAX_PROVIDER_SECRET_BUNDLE_BYTES:
             raise ProviderLocalRuntimeRefused(
                 "secret_bundle_too_large",

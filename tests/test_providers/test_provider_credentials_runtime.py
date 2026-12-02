@@ -87,7 +87,7 @@ def test_file_secret_store_lifecycle_permissions_and_epoch_rotation(tmp_path: Pa
     assert store.exists(ref1)
     assert store.active_epoch("legal", "courtlistener") == "1"
     assert store.resolve(ref1) == "tok-secret-v1"
-    secret_file = store.root / "legal" / "courtlistener" / "1"
+    secret_file = store.material_path(ref1)
     assert stat.S_IMODE(secret_file.stat().st_mode) == 0o600
     assert stat.S_IMODE(secret_file.parent.stat().st_mode) == 0o700
 
@@ -124,7 +124,7 @@ def test_file_secret_store_lifecycle_permissions_and_epoch_rotation(tmp_path: Pa
     removed_all = store.delete("legal", "courtlistener")
     assert set(removed_all) == {"1", "2"}
     assert store.active_epoch("legal", "courtlistener") is None
-    assert not (store.root / "legal").exists()
+    assert not secret_file.parent.exists()
 
     # Path traversal in delete refuses.
     with pytest.raises(ValueError, match="plain nonempty names"):
