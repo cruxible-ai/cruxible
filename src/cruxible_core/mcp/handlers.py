@@ -1960,6 +1960,7 @@ def handle_playbill_procedure_run(
     input: Any,
     parameters: Any = None,
     bindings: dict[str, str] | None = None,
+    secrets: dict[str, dict[str, Any]] | None = None,
     resolution_contract: contracts.ResolutionContractReference | None = None,
     trigger_event: contracts.TriggerEventReference | None = None,
 ) -> contracts.ProcedureRunState:
@@ -1971,6 +1972,7 @@ def handle_playbill_procedure_run(
             "input": input,
             "parameters": {} if parameters is None else parameters,
             "bindings": bindings or {},
+            "secrets": secrets or {},
             "resolution_contract": resolution_contract,
             "trigger_event": trigger_event,
         }
@@ -1987,7 +1989,8 @@ def handle_playbill_procedure_run(
             at=None if request.at is None else request.at.model_dump(mode="json"),
             input=request.input,
             parameters=request.parameters,
-            **({"bindings": bindings} if bindings else {}),
+            bindings=bindings or None,
+            secrets=request.secrets or None,
         ),
         operation_name="cruxible_procedure_run",
     )

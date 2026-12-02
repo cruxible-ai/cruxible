@@ -1737,9 +1737,23 @@ class CruxibleClient:
         input: Any,
         parameters: Mapping[str, Any] | None = None,
         bindings: Mapping[str, str] | None = None,
+        secrets: Mapping[str, Mapping[str, Any]] | None = None,
         resolution_contract: contracts.ResolutionContractReference | None = None,
         trigger_event: contracts.TriggerEventReference | None = None,
     ) -> contracts.ProcedureRunState:
+        serialized_secrets = (
+            {
+                slot: {
+                    secret_slot: (
+                        ref.model_dump(mode="json") if isinstance(ref, BaseModel) else ref
+                    )
+                    for secret_slot, ref in slot_secrets.items()
+                }
+                for slot, slot_secrets in secrets.items()
+            }
+            if secrets
+            else None
+        )
         response = self._client.post(
             f"/api/v1/{instance_id}/procedures/{name}/runs",
             json={
@@ -1759,6 +1773,7 @@ class CruxibleClient:
                 "input": input,
                 **({"parameters": dict(parameters)} if parameters else {}),
                 **({"bindings": dict(bindings)} if bindings else {}),
+                **({"secrets": serialized_secrets} if serialized_secrets else {}),
             },
         )
         return self._parse_model(response, contracts.ProcedureRunState)

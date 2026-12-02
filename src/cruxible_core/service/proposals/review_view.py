@@ -483,6 +483,14 @@ def _line_detail(spec: LineSpec) -> ReviewLineDefinition:
                 slot=slot,
                 provider=short_provider_build(binding.build.target.name),
                 operation=binding.operation,
+                secrets={
+                    secret_slot: (
+                        secret_ref.ref
+                        if secret_ref.resolver_kind is None
+                        else f"{secret_ref.ref} ({secret_ref.resolver_kind})"
+                    )
+                    for secret_slot, secret_ref in binding.secrets.items()
+                },
             )
             for slot, binding in spec.bindings.items()
         ),
@@ -626,6 +634,10 @@ def _provider_detail(provider: ProviderAny) -> ReviewProviderDefinition:
                     entrypoint=operation.entrypoint,
                     declared_endpoints=() if row is None else row.declared_endpoints,
                     requires_extras=() if row is None else row.requires_extras,
+                    secrets=tuple(
+                        slot.name if slot.required else f"{slot.name} (optional)"
+                        for slot in operation.secrets
+                    ),
                 )
             )
     return ReviewProviderDefinition(

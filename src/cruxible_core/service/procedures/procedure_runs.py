@@ -69,7 +69,11 @@ from cruxible_client.contracts.procedures.artifacts import (
     procedure_path,
     procedure_runnability,
 )
-from cruxible_client.contracts.procedures.bindings import ProcedureBindings
+from cruxible_client.contracts.procedures.bindings import (
+    ProcedureBindings,
+    ProcedureSecretBindings,
+    normalize_procedure_secret_bindings,
+)
 from cruxible_client.contracts.procedures.contracts import LINE_RUN_INPUT
 from cruxible_client.contracts.procedures.line_specs import (
     AcceptedLineSpec,
@@ -580,6 +584,14 @@ class ProcedureRunRequest(_StrictProcedureSurfaceModel):
             "'<invoke node>.<slot>'. Omitted slots are fitted when the run is admitted."
         ),
     )
+    secrets: ProcedureSecretBindings = Field(
+        default_factory=dict,
+        description=(
+            "Per slot (or '<invoke node>.<slot>'), secret slot -> '<realm>/<name>' or "
+            "{realm, name, resolver_kind?}. Names logical local custody only; never an epoch "
+            "or secret material."
+        ),
+    )
     acquisition: dict[str, LineAcquisitionRule] = Field(
         default_factory=dict,
         description=(
@@ -596,6 +608,11 @@ class ProcedureRunRequest(_StrictProcedureSurfaceModel):
         ),
     )
     input: object
+
+    @field_validator("secrets", mode="before")
+    @classmethod
+    def _secrets(cls, value: object) -> object:
+        return normalize_procedure_secret_bindings(value)
 
     @field_validator("parameters", mode="before")
     @classmethod
@@ -984,6 +1001,7 @@ def direct_run_slot_bindings(
     name: str,
     coordinate: AcceptedProjectionCoordinate,
     requested: Mapping[str, str],
+    requested_secrets: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, LineBinding]:
     """A direct run's ephemeral bindings for every slot, its invoked children's included."""
 
@@ -1015,6 +1033,7 @@ def direct_run_slot_bindings(
             requested,
             fitter=memoized_slot_fitter(projection_capability_side(projection.typed)),
             builds=projection_build_reader(projection.typed),
+            requested_secrets=requested_secrets,
         )
 
 
@@ -3663,7 +3682,11 @@ def service_run_playbill_procedure(
     # A direct run has no accepted Line: it instantiates an ephemeral one, its
     # bindings named or fitted now and recorded with the run by digest.
     spec_bindings = direct_run_slot_bindings(
-        instance, name=name, coordinate=coordinate, requested=request.bindings
+        instance,
+        name=name,
+        coordinate=coordinate,
+        requested=request.bindings,
+        requested_secrets=request.secrets,
     )
     accepted = _accepted_procedure(
         instance,

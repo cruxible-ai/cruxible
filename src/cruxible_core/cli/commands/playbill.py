@@ -9315,6 +9315,12 @@ def _echo_terminal_egress(result: contracts.ProcedureRunState) -> None:
 
 @procedure_group.command("run")
 @click.option("--bind", "bind_values", multiple=True, help="Bind a Provider slot: slot=provider.")
+@click.option(
+    "--secret",
+    "secret_values",
+    multiple=True,
+    help="Bind a Provider secret slot: slot.secret_slot=realm/name.",
+)
 @click.argument("name")
 @click.argument("input_file", type=PayloadFile())
 @click.option(
@@ -9362,6 +9368,7 @@ def _echo_terminal_egress(result: contracts.ProcedureRunState) -> None:
 def run_procedure(
     name: str,
     bind_values: tuple[str, ...],
+    secret_values: tuple[str, ...],
     input_file: str,
     evaluation_time: str | None,
     at_file: str | None,
@@ -9382,6 +9389,20 @@ def run_procedure(
         if not sep or not slot or not provider or slot in bindings:
             raise click.BadParameter("use one slot=provider per slot", param_hint="--bind")
         bindings[slot] = provider
+    secrets: dict[str, dict[str, str]] = {}
+    for entry in secret_values:
+        lhs, sep, ref = entry.partition("=")
+        slot, dot, secret_slot = lhs.rpartition(".")
+        if not sep or not dot or not slot or not secret_slot or "/" not in ref:
+            raise click.BadParameter(
+                "use slot.secret_slot=realm/name per secret slot", param_hint="--secret"
+            )
+        slot_map = secrets.setdefault(slot, {})
+        if secret_slot in slot_map:
+            raise click.BadParameter(
+                f"duplicate secret binding for {slot}.{secret_slot}", param_hint="--secret"
+            )
+        slot_map[secret_slot] = ref
     resolution_contract = (
         None if contract_file is None else _read_model(contract_file, ResolutionContractReference)
     )
@@ -9397,7 +9418,8 @@ def run_procedure(
             at=None if at is None else at.model_dump(mode="json"),
             input=_read_mapping(input_file),
             **({"parameters": _read_mapping(parameters_file)} if parameters_file else {}),
-            **({"bindings": bindings} if bindings else {}),
+            bindings=bindings or None,
+            secrets=secrets or None,
         ),
         command_name="cruxible procedure run",
     )

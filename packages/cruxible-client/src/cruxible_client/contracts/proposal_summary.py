@@ -160,11 +160,12 @@ class ReviewChangeCount(_SummaryModel):
 
 
 class ReviewLineBinding(_SummaryModel):
-    """One Line slot: the provider build (``name/<12 hex>``) and operation it is bound to."""
+    """One Line slot: the provider build (``name/<12 hex>``), operation, and secret bindings."""
 
     slot: str
     provider: str
     operation: str
+    secrets: dict[str, str] = Field(default_factory=dict, exclude_if=_omit_empty)
 
 
 class ReviewLineDefinition(_SummaryModel):
@@ -280,6 +281,7 @@ class ReviewProviderOperation(_SummaryModel):
     entrypoint: str
     declared_endpoints: tuple[str, ...] = Field(default=(), exclude_if=_omit_empty)
     requires_extras: tuple[str, ...] = Field(default=(), exclude_if=_omit_empty)
+    secrets: tuple[str, ...] = Field(default=(), exclude_if=_omit_empty)
 
 
 class ReviewProviderDefinition(_SummaryModel):

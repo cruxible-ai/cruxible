@@ -49,13 +49,18 @@ from cruxible_client.contracts.procedures.line_specs import (
     SlotFitter,
     SlotNeed,
     binding_problem_repair,
+    binding_secret_problem,
     declared_kind,
     judge_slot_binding,
     operation_spelling,
     slot_fit,
     with_repair,
 )
-from cruxible_client.contracts.provider_operations import LineBinding, binding_pin
+from cruxible_client.contracts.provider_operations import (
+    LineBinding,
+    LineSecretRef,
+    binding_pin,
+)
 from cruxible_client.contracts.provider_registration import DeclaredOperation
 from cruxible_client.contracts.providers import ProviderV2
 from cruxible_client.contracts.repairs import HandEditInstruction, HandEditRepair
@@ -446,28 +451,28 @@ def _choose(
     fitter: SlotFitter,
     within: str | None = None,
     unfit: Sequence[tuple[str, BindingUnfitReason]] = (),
-) -> LineBinding:
+) -> tuple[LineBinding, DeclaredOperation]:
     """The one candidate that fits, or ``slot_unfilled`` / ``slot_ambiguous`` listing them.
 
     Each candidate is ``(spelling, binding, build, operation)``; a candidate with
     no build was already judged and is in ``unfit``.
     """
 
-    fitting: list[tuple[str, LineBinding]] = []
+    fitting: list[tuple[str, LineBinding, DeclaredOperation]] = []
     rejected = list(unfit)
     for spelling, binding, provider, operation in candidates:
         if provider is None or operation is None:
             continue
         if need.builtin:
-            fitting.append((_build_spelling(binding), binding))
+            fitting.append((_build_spelling(binding), binding, operation))
             continue
         fit = fitter(slot, need, provider, binding.build.artifact_digest, operation)
         if isinstance(fit, Fits):
-            fitting.append((_build_spelling(binding), binding))
+            fitting.append((_build_spelling(binding), binding, operation))
         else:
             rejected.append((spelling, fit))
     if len(fitting) == 1:
-        return fitting[0][1]
+        return fitting[0][1], fitting[0][2]
     effect = need.capability.effect
     if not fitting:
         raise _refuse(
@@ -487,7 +492,7 @@ def _choose(
             slot,
             need.spelling,
             effect,
-            [spelling for spelling, _ in fitting[:FIT_CANDIDATE_LIMIT]],
+            [spelling for spelling, _binding, _op in fitting[:FIT_CANDIDATE_LIMIT]],
             more=len(fitting) > FIT_CANDIDATE_LIMIT,
             within=within,
         ),
@@ -512,7 +517,7 @@ def _bind_unnamed(
     *,
     fitter: SlotFitter,
     builds: BuildReader,
-) -> LineBinding:
+) -> tuple[LineBinding, DeclaredOperation]:
     """Fit a slot across every live build: seek the capability's name, keep equal effects
     and fitting operations; exactly one must remain."""
 
@@ -548,7 +553,7 @@ def _bind_named(
     *,
     fitter: SlotFitter,
     builds: BuildReader,
-) -> LineBinding:
+) -> tuple[LineBinding, DeclaredOperation]:
     """A slot bound as the author names it: ``provider[/build][#operation]``.
 
     A named operation must pass ruling B1, serve the capability and fit. A named
@@ -603,7 +608,7 @@ def _bind_named(
         if verdict.problem is not None:
             code, message = verdict.problem
             raise _refuse(code, message, _verdict_repair(code, slot, need))
-        return LineBinding(build=pin, operation=operation.name)
+        return LineBinding(build=pin, operation=operation.name), operation
     for operation in offered:
         problem = judge_slot_binding(
             slot,
@@ -648,8 +653,9 @@ def resolve_slot_bindings(
     *,
     fitter: SlotFitter,
     builds: BuildReader,
+    requested_secrets: Mapping[str, Mapping[str, LineSecretRef]] | None = None,
 ) -> dict[str, LineBinding]:
-    """Every slot's exact ``{build, operation}``: as named, or fitted (note §2.4).
+    """Every slot's exact ``{build, operation, secrets}``: as named, or fitted (note §2.4).
 
     A requested ``provider[/build][#operation]`` names the build (a bare provider
     name is its most recently registered live build) and, optionally, the
@@ -666,14 +672,41 @@ def resolve_slot_bindings(
             f"Unknown slots: {unknown}; declared slots: {sorted(slots)}.",
             f"Bind only declared slots: {sorted(slots)}.",
         )
+    unknown_secret_slots = sorted(set(requested_secrets or ()) - set(slots))
+    if unknown_secret_slots:
+        raise _refuse(
+            "cruxible.procedure.slot_undeclared",
+            f"Unknown secret binding slots: {unknown_secret_slots}; declared slots: "
+            f"{sorted(slots)}.",
+            f"Bind secrets only for declared slots: {sorted(slots)}.",
+        )
     resolved: dict[str, LineBinding] = {}
     for key, need in sorted(slots.items()):
         reference = requested.get(key)
-        resolved[key] = (
+        binding, operation = (
             _bind_unnamed(connection, key, need, fitter=fitter, builds=builds)
             if reference is None
             else _bind_named(connection, key, need, reference, fitter=fitter, builds=builds)
         )
+        slot_secrets = (requested_secrets or {}).get(key)
+        if slot_secrets:
+            binding = LineBinding.model_validate(
+                {
+                    "build": binding.build,
+                    "operation": binding.operation,
+                    "secrets": dict(slot_secrets),
+                }
+            )
+        problem = binding_secret_problem(key, binding, operation, builtin=need.builtin)
+        if problem is not None:
+            code, message = problem
+            raise _refuse(
+                code,
+                message,
+                f"Bind each required secret slot on `{key}` to a logical `<realm>/<name>` "
+                "custody reference, and omit undeclared secret slots.",
+            )
+        resolved[key] = binding
     return resolved
 
 

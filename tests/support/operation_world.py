@@ -122,6 +122,7 @@ def operation(
     entrypoint: str = "demo.runtime:Provider",
     signature: tuple[str, str] = ("test.value@1", "test.value@1"),
     serves: tuple[str, ...] | None = None,
+    secrets: tuple[Mapping[str, object], ...] = (),
 ) -> DeclaredOperation:
     """One unpinned operation (``signature`` = in, out); ``refusals`` maps code -> absorbable.
 
@@ -147,6 +148,7 @@ def operation(
                 code: {"contract": "test.refusal@1", "absorbable": absorbable}
                 for code, absorbable in (refusals or {}).items()
             },
+            **({"secrets": [dict(item) for item in secrets]} if secrets else {}),
             "entrypoint": entrypoint,
         }
     )
@@ -380,6 +382,7 @@ def author_line(
     name: str = LINE,
     procedure: str = PROCEDURE,
     bindings: Mapping[str, str] | None = None,
+    secrets: Mapping[str, Mapping[str, object]] | None = None,
     parameters: Mapping[str, object] | None = None,
     max_authority: str | None = None,
     acquisition: Mapping[str, Mapping[str, object]] | None = None,
@@ -395,6 +398,11 @@ def author_line(
                 "name": name,
                 "procedure_name": procedure,
                 "bindings": dict(bindings or {}),
+                **(
+                    {"secrets": {slot: dict(refs) for slot, refs in secrets.items()}}
+                    if secrets
+                    else {}
+                ),
                 "acquisition": dict(acquisition or {}),
                 "findings": findings or {},
                 "parameters": {"value": 1} if parameters is None else dict(parameters),

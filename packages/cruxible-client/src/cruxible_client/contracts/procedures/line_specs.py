@@ -1090,13 +1090,13 @@ def line_binding_problem(
             code, message = verdict.problem
             repair = binding_problem_repair(code, key, need.spelling, builtin=need.builtin)
             return (code, message if repair is None else with_repair(message, repair))
-        secret_problem = _binding_secret_problem(key, binding, operation, builtin=need.builtin)
+        secret_problem = binding_secret_problem(key, binding, operation, builtin=need.builtin)
         if secret_problem is not None:
             return secret_problem
     return None
 
 
-def _binding_secret_problem(
+def binding_secret_problem(
     slot: str,
     binding: LineBinding,
     operation: DeclaredOperation,
@@ -1128,6 +1128,9 @@ def _binding_secret_problem(
     return None
 
 
+_binding_secret_problem = binding_secret_problem
+
+
 def _no_fit(
     slot: str,
     need: SlotNeed,
@@ -1153,6 +1156,7 @@ __all__ = [
     "SlotFitter",
     "SlotNeed",
     "binding_problem_repair",
+    "binding_secret_problem",
     "builtin_binding_problem",
     "declared_kind",
     "judge_slot_binding",

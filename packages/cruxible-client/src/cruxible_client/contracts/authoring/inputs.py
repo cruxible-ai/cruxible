@@ -76,7 +76,11 @@ from cruxible_client.contracts.procedures.authored import (
     lower_procedure_spec,
     refuse_closed_steps,
 )
-from cruxible_client.contracts.procedures.bindings import ProcedureBindings
+from cruxible_client.contracts.procedures.bindings import (
+    ProcedureBindings,
+    ProcedureSecretBindings,
+    normalize_procedure_secret_bindings,
+)
 from cruxible_client.contracts.procedures.line_specs import LineBudgetsInput, LineFindings
 from cruxible_client.contracts.proposal_models import (
     CHANGE_SET_RATIONALE_MAX_LENGTH,
@@ -472,6 +476,14 @@ class LineInput(_StrictInputModel):
             "child's slot is '<invoke node>.<slot>'. Omitted slots are fitted."
         ),
     )
+    secrets: ProcedureSecretBindings = Field(
+        default_factory=dict,
+        description=(
+            "Per slot (or '<invoke node>.<slot>'), secret slot -> '<realm>/<name>' or "
+            "{realm, name, resolver_kind?}. Names logical local custody only; never an epoch "
+            "or secret material."
+        ),
+    )
     findings: LineFindings = Field(default_factory=LineFindings)
     acquisition: dict[str, LineAcquisitionRule] = Field(
         default_factory=dict,
@@ -501,6 +513,11 @@ class LineInput(_StrictInputModel):
     )
     occurrence_epoch: int = Field(default=1, ge=1)
     retire: bool = False
+
+    @field_validator("secrets", mode="before")
+    @classmethod
+    def _secrets(cls, value: object) -> object:
+        return normalize_procedure_secret_bindings(value)
 
 
 class TriggerInput(_StrictInputModel):
@@ -965,6 +982,7 @@ def _line_payload(value: LineInput) -> LineAuthoringPayload:
         name=value.name,
         procedure_name=value.procedure_name,
         bindings=value.bindings,
+        secrets=value.secrets,
         acquisition=value.acquisition,
         findings=value.findings,
         max_authority=value.max_authority,

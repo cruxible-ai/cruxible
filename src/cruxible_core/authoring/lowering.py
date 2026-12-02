@@ -316,7 +316,7 @@ from cruxible_core.claims.claim_type_migrations import (
     resolve_claim_type_succession,
 )
 from cruxible_core.claims.enum_resolution import tree_enum_resolver
-from cruxible_core.compiler.compiler import admits_revision_74
+from cruxible_core.compiler.compiler import admits_revision_74, admits_revision_75
 from cruxible_core.derived.derived_state import CandidateTree, SnapshotTree, fork_tree
 from cruxible_core.indexes.projection import AcceptedCoordinate, AcceptedProjectionCoordinate
 from cruxible_core.indexes.subject_aliases import (
@@ -3232,10 +3232,10 @@ def _render_non_procedure_member(
 
 def _line_provider_resolver(
     instance: PlaybillInstance, base: AcceptedProjectionCoordinate, tree: Mapping[str, bytes]
-) -> Callable[[Mapping[str, Any], Mapping[str, str]], dict[str, Any]]:
+) -> Callable[[Mapping[str, Any], Mapping[str, str], Mapping[str, Any]], dict[str, Any]]:
     """Resolve a Line's slot bindings through the base's capability index.
 
-    ``(slots, requested) -> {slot: LineBinding}``: each requested
+    ``(slots, requested, requested_secrets) -> {slot: LineBinding}``: each requested
     ``provider[/build][#operation]`` names its build and operation; a slot left
     out is fitted (exactly one live operation must serve its capability and fit).
     Builds come from the base; the capability side from the staged tree.
@@ -3250,7 +3250,11 @@ def _line_provider_resolver(
 
     fitter = memoized_slot_fitter(tree_capability_side(tree))
 
-    def resolve(slots: Mapping[str, Any], requested: Mapping[str, str]) -> dict[str, Any]:
+    def resolve(
+        slots: Mapping[str, Any],
+        requested: Mapping[str, str],
+        requested_secrets: Mapping[str, Any] = {},
+    ) -> dict[str, Any]:
         with instance.bind_accepted_projection(base) as projection:
             return resolve_slot_bindings(
                 projection.typed.connection,
@@ -3258,6 +3262,7 @@ def _line_provider_resolver(
                 requested,
                 fitter=fitter,
                 builds=projection_build_reader(projection.typed),
+                requested_secrets=requested_secrets,
             )
 
     return resolve
@@ -3308,8 +3313,11 @@ def _render_line_member(
     payload: LineAuthoringPayload,
     *,
     tree: Mapping[str, bytes],
-    resolve_provider: Callable[[Mapping[str, Any], Mapping[str, str]], dict[str, Any]]
+    resolve_provider: Callable[
+        [Mapping[str, Any], Mapping[str, str], Mapping[str, Any]], dict[str, Any]
+    ]
     | None = None,
+    admits_v9: bool = True,
 ) -> tuple[str, bytes, str]:
     """Lower one Line decision into the exact Line its accepted closure pins.
 
@@ -3394,6 +3402,14 @@ def _render_line_member(
             repair_kind="replace_procedure_name",
             repair_description="Name a Procedure whose invoked children are accepted.",
         )
+    if not slots and payload.secrets:
+        _refuse(
+            "cruxible.procedure.slot_undeclared",
+            "secrets",
+            f"Unknown secret binding slots: {sorted(payload.secrets)}; declared slots: [].",
+            repair_kind="replace_secrets",
+            repair_description="Remove secret bindings; this Procedure declares no provider slots.",
+        )
     if slots and resolve_provider is None:
         _refuse(
             "cruxible.line.compiler_unsupported",
@@ -3402,7 +3418,20 @@ def _render_line_member(
             repair_kind="upgrade_compiler",
             repair_description="Author the Line through an instance.",
         )
-    bindings = {} if not slots else cast(Any, resolve_provider)(slots, dict(payload.bindings))
+    bindings = (
+        {}
+        if not slots
+        else cast(Any, resolve_provider)(slots, dict(payload.bindings), dict(payload.secrets))
+    )
+    if any(getattr(item, "secrets", None) for item in bindings.values()) and not admits_v9:
+        _refuse(
+            "cruxible.authoring.line_secrets_requires_compiler_upgrade",
+            "secrets",
+            "Line secret bindings need compiler revision 75 (provider-credentials); "
+            "this instance is on an earlier revision.",
+            repair_kind="upgrade_compiler",
+            repair_description="Back up the instance, then run `cruxible compiler upgrade`.",
+        )
     caps = procedure.definition.hard_caps
     budgets = (
         caps_line_budgets(caps)
@@ -6427,6 +6456,7 @@ def _stage_change_set_member(
             member,
             tree=staged_tree,
             resolve_provider=_line_provider_resolver(instance, base, staged_tree),
+            admits_v9=admits_revision_75(base.compiler),
         )
         candidate_tree = fork_tree(staged_tree)
         candidate_tree[line_path] = content
@@ -7602,6 +7632,7 @@ def _lower_authoring(
                 intent.payload,
                 tree=base_tree,
                 resolve_provider=_line_provider_resolver(instance, base, base_tree),
+                admits_v9=admits_revision_75(base.compiler),
             )
             if isinstance(intent.payload, LineAuthoringPayload)
             else _render_trigger_member(

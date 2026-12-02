@@ -8,7 +8,7 @@ from functools import wraps
 from typing import Annotated, Any, Callable, Literal
 
 from mcp.server.fastmcp import FastMCP
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, RootModel
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, RootModel, model_validator
 from pydantic.json_schema import SkipJsonSchema, WithJsonSchema
 from typing_extensions import TypeAliasType
 
@@ -58,7 +58,11 @@ from cruxible_client.contracts.kits import (
     KitStatus,
 )
 from cruxible_client.contracts.line_inbox import compact_inbox_list
-from cruxible_client.contracts.procedures.bindings import ProcedureBindings
+from cruxible_client.contracts.procedures.bindings import (
+    ProcedureBindings,
+    ProcedureSecretBindings,
+    normalize_procedure_secret_bindings,
+)
 from cruxible_client.contracts.provider_installation import (
     ProviderCatalog,
     ProviderInstallRequest,
@@ -164,6 +168,15 @@ class McpSourceBinding(BaseModel):
 
 class McpProcedureBindings(RootModel[ProcedureBindings]):
     """Provider choices keyed by the accepted Procedure's declared slot names."""
+
+
+class McpProcedureSecretBindings(RootModel[ProcedureSecretBindings]):
+    """Logical custody secret references keyed by Procedure slot, then secret slot."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize(cls, value: object) -> object:
+        return normalize_procedure_secret_bindings(value)
 
 
 def _root_aliases(rows: list[McpRootAlias] | None) -> dict[str, str] | None:
@@ -1742,6 +1755,7 @@ def register_tools(
             ),
         ] = None,
         bindings: McpProcedureBindings | None = None,
+        secrets: McpProcedureSecretBindings | None = None,
         evaluation_time: str | None = None,
         at: contracts.AcceptedCoordinate | None = None,
         resolution_contract: contracts.ResolutionContractReference | None = None,
@@ -1758,6 +1772,7 @@ def register_tools(
             input=input,
             parameters=parameters,
             bindings=None if bindings is None else bindings.root,
+            secrets=None if secrets is None else secrets.root,
         )
 
     @_tool

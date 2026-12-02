@@ -1305,6 +1305,7 @@ class ChangeSetDraft:
         name: str,
         procedure: str,
         bindings: Mapping[str, str] | None = None,
+        secrets: Mapping[str, Mapping[str, object]] | None = None,
         findings: LineFindings | None = None,
         acquisition: Mapping[str, Mapping[str, object]] | None = None,
         max_authority: Literal["observe", "propose", "settle"] | None = None,
@@ -1349,23 +1350,37 @@ class ChangeSetDraft:
 
         self._members.append(
             _ChangeSetMember(
-                payload=LineAuthoringPayload(
-                    name=name,
-                    procedure_name=procedure,
-                    findings=findings or LineFindings(),
-                    bindings={} if bindings is None else dict(bindings),
-                    acquisition={
-                        alias: LineAcquisitionRule.model_validate(rule)
-                        for alias, rule in (acquisition or {}).items()
-                    },
-                    max_authority=max_authority,
-                    trigger_input=trigger_input,
-                    parameters={} if parameters is None else parameters,
-                    budgets=None
-                    if budgets is None
-                    else LineBudgetsInput.model_validate(dict(budgets)),
-                    occurrence_epoch=occurrence_epoch,
-                    retire=retire,
+                payload=LineAuthoringPayload.model_validate(
+                    {
+                        "name": name,
+                        "procedure_name": procedure,
+                        "findings": findings or LineFindings(),
+                        "bindings": {} if bindings is None else dict(bindings),
+                        **(
+                            {
+                                "secrets": {
+                                    slot: dict(slot_secrets)
+                                    for slot, slot_secrets in secrets.items()
+                                }
+                            }
+                            if secrets
+                            else {}
+                        ),
+                        "acquisition": {
+                            alias: LineAcquisitionRule.model_validate(rule)
+                            for alias, rule in (acquisition or {}).items()
+                        },
+                        "max_authority": max_authority,
+                        "trigger_input": trigger_input,
+                        "parameters": {} if parameters is None else parameters,
+                        "budgets": (
+                            None
+                            if budgets is None
+                            else LineBudgetsInput.model_validate(dict(budgets))
+                        ),
+                        "occurrence_epoch": occurrence_epoch,
+                        "retire": retire,
+                    }
                 ),
                 expectations=(),
                 source_map=DiagnosticSourceMap(()),
@@ -6489,6 +6504,7 @@ class Procedure:
         input: Record | None = None,
         parameters: Record | None = None,
         bindings: Mapping[str, str] | None = None,
+        secrets: Mapping[str, Mapping[str, object]] | None = None,
         at: AcceptedCoordinate | None = None,
         resolution_contract: ResolutionContractReference | None = None,
         trigger_event: TriggerEventReference | None = None,
@@ -6525,7 +6541,8 @@ class Procedure:
             at=self._playbill._read_at(at or self._coordinate),
             input=normalize_canonical(normalized),
             parameters=supplied,
-            **({"bindings": bindings} if bindings else {}),
+            bindings=bindings or None,
+            secrets=secrets or None,
             resolution_contract=resolution_contract,
             trigger_event=trigger_event,
         )

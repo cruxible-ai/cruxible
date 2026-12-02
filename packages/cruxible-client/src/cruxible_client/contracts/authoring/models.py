@@ -75,7 +75,11 @@ from cruxible_client.contracts.procedure_runtime_policy import (
     ProcedureRuntimePolicy,
 )
 from cruxible_client.contracts.procedures.acquisition_rules import LineAcquisitionRule
-from cruxible_client.contracts.procedures.bindings import ProcedureBindings
+from cruxible_client.contracts.procedures.bindings import (
+    ProcedureBindings,
+    ProcedureSecretBindings,
+    normalize_procedure_secret_bindings,
+)
 from cruxible_client.contracts.procedures.line_specs import LineBudgetsInput, LineFindings
 from cruxible_client.contracts.procedures.windows import (
     CaptureEventNameSelector,
@@ -1119,6 +1123,9 @@ class LineAuthoringPayload(_StrictAuthoringModel):
     name: str
     procedure_name: str
     bindings: ProcedureBindings = Field(default_factory=dict)
+    secrets: ProcedureSecretBindings = Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
     findings: LineFindings = Field(default_factory=LineFindings)
     acquisition: dict[str, LineAcquisitionRule] = Field(default_factory=dict)
     # Caps this Line below its Procedure's capability; omitted, it is that capability.
@@ -1129,6 +1136,11 @@ class LineAuthoringPayload(_StrictAuthoringModel):
     epsilon: object = Field(default_factory=lambda: {"$decimal": "0.1"})
     occurrence_epoch: int = Field(default=1, ge=1)
     retire: bool = False
+
+    @field_validator("secrets", mode="before")
+    @classmethod
+    def _secrets(cls, value: object) -> object:
+        return normalize_procedure_secret_bindings(value)
 
     @field_validator("name", "procedure_name")
     @classmethod

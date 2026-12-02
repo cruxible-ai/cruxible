@@ -711,10 +711,10 @@ def review_definition_lines(
     if isinstance(detail, ReviewLineDefinition):
         rows.append(("procedure", detail.procedure))
         rows.append(("authority", detail.authority))
-        rows.extend(
-            ("binding", f"{binding.slot} -> {binding.provider}#{binding.operation}")
-            for binding in detail.bindings
-        )
+        for binding in detail.bindings:
+            rows.append(("binding", f"{binding.slot} -> {binding.provider}#{binding.operation}"))
+            for secret_slot, secret_ref in binding.secrets.items():
+                rows.append(("secret", f"{binding.slot}.{secret_slot} -> {secret_ref}"))
         rows.extend(
             ("parameter", f"{name} = {_summary_value_text(value)}")
             for name, value in detail.parameters.items()
@@ -802,6 +802,8 @@ def review_definition_lines(
                 facts.append(("endpoints", ", ".join(operation.declared_endpoints)))
             if operation.requires_extras:
                 facts.append(("extras", ", ".join(operation.requires_extras)))
+            if operation.secrets:
+                facts.append(("secrets", ", ".join(operation.secrets)))
             lines.extend(_table([(label, printable(value)) for label, value in facts], "      "))
     if isinstance(detail, ReviewMandateDefinition) and detail.scope:
         moves = any(scope.value is not None for scope in detail.scope)
