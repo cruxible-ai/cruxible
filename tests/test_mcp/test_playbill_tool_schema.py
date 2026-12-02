@@ -56,6 +56,7 @@ def test_get_publishes_its_protocol_enums_and_init_takes_only_a_principal() -> N
         "why",
         "history",
         "incoming",
+        "dependents",
         "pairs",
         "runs",
         "backlinks",

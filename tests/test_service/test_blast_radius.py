@@ -2020,3 +2020,220 @@ def test_r2_f3_f4_f6_f8_f9_bounded_scans_incomplete_warnings_history_and_root_ex
         assert incumbents == () and truncated is True
         slot_steps.append(s_slot)
     assert slot_steps[1] <= slot_steps[0] * 1.25 + 256, slot_steps
+
+
+def test_r3_rebind_classified_role_pin_change_round2_cache_migration_and_full_approve_render(
+    tmp_path,  # type: ignore[no-untyped-def]
+    monkeypatch,  # type: ignore[no-untyped-def]
+) -> None:
+    """Round 3 findings:
+    1. Same-value revision changing role + dropping based_on under revision_evidence='replace'
+       (classified as 'rebind' in summary display) still reports downstream dependents.
+    2. Round 2 cache row (blast_radius_targets=[] without blast_radius_resolved) rebuilds raw
+       targets once when head moved and persists snapshot so the next read skips blobs.
+    3. render_playbill_proposal_review (proposal approve --full) renders blast_radius lines.
+    """
+
+    import json
+
+    from cruxible_client.contracts.write import WriteRequest
+    from cruxible_core.service.authoring.write_verbs import service_playbill_write
+    from cruxible_core.service.proposals.review import (
+        render_playbill_proposal_review,
+        service_review_playbill_proposal,
+    )
+    from cruxible_core.service.proposals.summary import service_review_summary
+    from cruxible_core.storage.cas import BodyAccessContext
+    from tests.core_support._support import initialize_local
+    from tests.core_support._write_support import (
+        CLAIM_TYPES,
+        KIND,
+        caller,
+        seed_write_vocabulary,
+    )
+
+    instance, _owner = initialize_local(tmp_path)
+    replace_types = tuple(
+        ct.model_copy(update={"revision_evidence": "replace"})
+        if ct.predicate.endswith(".priority")
+        else ct
+        for ct in CLAIM_TYPES
+    )
+    seed_write_vocabulary(instance, claim_types=replace_types)
+    access = BodyAccessContext(principal_id="reviewer", can_read_body=True)
+
+    # 1. Seed A <- B (priority='high', role='observation') <- C.
+    seed = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Seed A <- B <- C for role+pin change under replace evidence.",
+                "changes": [
+                    {"op": "create", "label": "a", "subject_kind": KIND, "key": "r3-a"},
+                    {"op": "set", "subject": {"created": "a"}, "field": "status", "value": "ready"},
+                    {"op": "create", "label": "b", "subject_kind": KIND, "key": "r3-b"},
+                    {
+                        "op": "set",
+                        "subject": {"created": "b"},
+                        "field": "priority",
+                        "value": "high",
+                        "role": "observation",
+                        "based_on": ["a#status"],
+                    },
+                    {"op": "create", "label": "c", "subject_kind": KIND, "key": "r3-c"},
+                    {
+                        "op": "set",
+                        "subject": {"created": "c"},
+                        "field": "status",
+                        "value": "ready",
+                        "based_on": ["b#priority"],
+                    },
+                ],
+            }
+        ),
+        caller=caller(),
+    )
+    assert seed.status == "accepted", seed
+    claim_c = next(c.claim for c in seed.changes if c.subject == f"{KIND}/r3-c" and c.claim)
+    assert claim_c is not None
+
+    # Stage same value 'high' with role='normative', based_on=[] under revision_evidence='replace'.
+    staged = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Upgrade B to normative and drop premise pin.",
+                "accept": "never",
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": f"{KIND}/r3-b",
+                        "field": "priority",
+                        "value": "high",
+                        "role": "normative",
+                        "based_on": [],
+                    }
+                ],
+            }
+        ),
+        caller=caller(),
+    )
+    assert staged.status == "awaiting_approval" and staged.proposal is not None
+    assert staged.blast_radius is not None
+    assert [d.claim for d in staged.blast_radius.dependents] == [claim_c]
+    pid = staged.proposal.proposal_id
+
+    summary = service_review_summary(instance, proposal_id=pid, access=access)
+    assert summary.changes[0].change.op == "rebind"
+    assert summary.blast_radius is not None
+    assert [d.claim for d in summary.blast_radius.dependents] == [claim_c]
+
+    detailed = service_review_playbill_proposal(
+        instance, proposal_id=pid, detail=True, access=access
+    )
+    assert detailed.blast_radius is not None
+    assert [d.claim for d in detailed.blast_radius.dependents] == [claim_c]
+
+    # 3. Full approval confirmation (proposal approve --full) renders the blast radius and claim_c.
+    full_confirm = render_playbill_proposal_review(detailed)  # type: ignore[arg-type]
+    assert "Blast radius:" in full_confirm
+    assert claim_c in full_confirm
+
+    # 2. Round 2 cache row (blast_radius_targets=[], no blast_radius_resolved) rebuilds once.
+    empty_s = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Create empty Subject for Round 2 cache row test.",
+                "changes": [{"op": "create", "label": "e", "subject_kind": KIND, "key": "r3-slot"}],
+            }
+        ),
+        caller=caller(),
+    )
+    assert empty_s.status == "accepted"
+
+    slot_prop = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Stage contending value on empty r3-slot.",
+                "accept": "never",
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": f"{KIND}/r3-slot",
+                        "field": "status",
+                        "value": "done",
+                        "contend": True,
+                    }
+                ],
+            }
+        ),
+        caller=caller(),
+    )
+    assert slot_prop.proposal is not None
+    slot_pid = slot_prop.proposal.proposal_id
+    # Build cache, then rewrite metadata into the exact Round 2 shape.
+    service_review_summary(instance, proposal_id=slot_pid, access=access)
+    with sqlite3.connect(instance.proposal_review_projection_path()) as db:
+        rows = db.execute("SELECT candidate, metadata FROM review_builds").fetchall()
+        for cand_key, meta_raw in rows:
+            meta = json.loads(meta_raw)
+            if any(
+                isinstance(t, dict) and t.get("kind") == "slot"
+                for t in meta.get("blast_radius_targets", [])
+            ):
+                meta["blast_radius_targets"] = []
+                meta.pop("blast_radius_resolved", None)
+                meta.pop("blast_radius_resolved_at", None)
+                meta.pop("blast_radius_slots_truncated", None)
+                db.execute(
+                    "UPDATE review_builds SET metadata=? WHERE candidate=?",
+                    (json.dumps(meta), cand_key),
+                )
+
+    # Now occupy r3-slot and add a dependent.
+    occ = service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Occupy r3-slot and add dependent.",
+                "changes": [
+                    {
+                        "op": "set",
+                        "subject": f"{KIND}/r3-slot",
+                        "field": "status",
+                        "value": "ready",
+                    },
+                    {"op": "create", "label": "d", "subject_kind": KIND, "key": "r3-dep"},
+                    {
+                        "op": "set",
+                        "subject": {"created": "d"},
+                        "field": "status",
+                        "value": "ready",
+                        "based_on": [f"{KIND}/r3-slot#status"],
+                    },
+                ],
+            }
+        ),
+        caller=caller(),
+    )
+    assert occ.status == "accepted"
+    dep_id = next(c.claim for c in occ.changes if c.subject == f"{KIND}/r3-dep" and c.claim)
+    assert dep_id is not None
+
+    # First read migrates Round 2 row -> rebuilds raw targets and reports dep_id.
+    migrated = service_review_summary(instance, proposal_id=slot_pid, access=access)
+    assert migrated.blast_radius is not None
+    assert [d.claim for d in migrated.blast_radius.dependents] == [dep_id]
+
+    # Second read at same head must NOT touch blobs_at or proposal_blobs.
+    def _forbid(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("migrated cache reread Git blobs on second warm request")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(instance, "blobs_at", _forbid)
+        mp.setattr(instance, "proposal_blobs", _forbid)
+        warm = service_review_summary(instance, proposal_id=slot_pid, access=access)
+    assert warm.blast_radius is not None
+    assert [d.claim for d in warm.blast_radius.dependents] == [dep_id]

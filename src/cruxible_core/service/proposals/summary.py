@@ -795,7 +795,7 @@ def service_review_summary(
         )
 
         blast_radius = None
-        if blast_targets is None:
+        if blast_targets is None or resolved_targets is None:
             if hasattr(evidence, "read_candidate"):
                 raw_targets = _fallback_blast_radius_targets(
                     instance,
@@ -817,6 +817,8 @@ def service_review_summary(
                         "UPDATE review_builds SET metadata=? WHERE candidate=?",
                         (_json(persisted), cache_key),
                     )
+            elif blast_targets:
+                blast_radius = proposal_blast_radius(instance, blast_targets)
         elif blast_targets:
             has_slots = any(
                 isinstance(item, Mapping) and item.get("kind") == "slot" for item in blast_targets

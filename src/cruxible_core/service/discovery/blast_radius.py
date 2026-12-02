@@ -1021,8 +1021,6 @@ def proposal_member_blast_radius_target(
     if disposition in {"retire", "delete"} or (disposition == "replace" and not live_new):
         return {"kind": "claim", "claim": claim_id, "trigger": "retired"}
     if disposition == "replace":
-        if op == "rebind":
-            return None
         if claim_statement_and_pins_unchanged(old, new):
             return None
         return {"kind": "claim", "claim": claim_id, "trigger": "revised"}

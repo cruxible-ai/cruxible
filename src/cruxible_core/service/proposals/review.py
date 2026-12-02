@@ -1204,6 +1204,7 @@ def render_playbill_proposal_review(review: ProposalReview) -> str:
     if review.rationale is not None:
         lines.extend(("", "Rationale:", *(f"  {line}" for line in review.rationale.splitlines())))
     lines.extend(_compiler_upgrade_lines(review))
+    lines.extend(_blast_radius_lines(review))
     lines.extend(_item_reason_lines(review))
     lines.extend(_prior_refusal_lines(review))
     if review.projection_evidence is not None:
