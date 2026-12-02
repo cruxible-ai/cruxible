@@ -77,24 +77,25 @@ _WORLD_MEMBERS = frozenset(
 #: ``define()`` keywords that are not fields: a field leaf spelled like one is
 #: set with ``draft.set(...)`` instead.
 _DEFINE_OPTIONS = frozenset({"create_new", "expect_new", "evidence", "role"})
-#: ``edit()`` keywords that are not fields, as for ``define()``.
+#: ``edit()`` and ``edit.set()`` keywords that are not fields.
 _EDIT_OPTIONS = frozenset({"based_on", "contend", "evidence", "role"})
-
-#: ``based_on=`` on a write member: the Claims each value was judged from.
-_BASED_ON_PARAMETER = (
-    "    based_on: str | ClaimRef | ClaimView | WorldDraftPin"
-    " | Sequence[str | ClaimRef | ClaimView | WorldDraftPin] | None = ...,"
+_SET_OPTIONS = frozenset(
+    {"because", "evidence", "role", "contend", "based_on", "dry_run", "accept"}
+)
+_ADD_OPTIONS = frozenset(
+    {"because", "evidence", "role", "expect_absent", "based_on", "dry_run", "accept"}
+)
+_EDIT_ADD_OPTIONS = frozenset({"evidence", "role", "expect_absent", "based_on"})
+_NEW_OPTIONS = frozenset({"evidence", "role", "based_on"})
+#: Union of every write-method option keyword; fields colliding with any of
+#: these stay out of shared TypedDicts and are emitted explicitly where free.
+_ALL_WRITE_OPTIONS = (
+    _DEFINE_OPTIONS | _EDIT_OPTIONS | _SET_OPTIONS | _ADD_OPTIONS | _EDIT_ADD_OPTIONS | _NEW_OPTIONS
 )
 
 
-def _pin_member(world: World, kind: str, returns: str) -> list[str]:
-    """Type ``pin(field)`` over every field of this kind, its keys included, as runtime takes it.
-
-    Each predicate in full, and an unambiguous leaf as it stands and as its
-    escaped keyword (``keyword_name``: ``class_``, ``import_``). A leaf already
-    ending in ``_`` is offered only escaped: runtime reads one trailing
-    underscore as the escape (``World._write_field``).
-    """
+def _pin_names(world: World, kind: str) -> list[str]:
+    """Every ``pin(field)`` spelling runtime accepts for this kind, deterministically."""
 
     names: set[str] = set()
     for leaf, predicates in world._leaf_map(kind).items():
@@ -106,32 +107,13 @@ def _pin_member(world: World, kind: str, returns: str) -> list[str]:
         spelled = keyword_name(leaf)
         if spelled is not None:
             names.add(spelled)
-    if not names:
-        return []
-    spelled = ", ".join(repr(name) for name in _sorted(names))
-    return [
-        "def pin(  # type: ignore[override]",
-        f"    self, field: Literal[{spelled}] | ClaimTypeRef, /",
-        f") -> {returns}: ...",
-    ]
-
-
-def _fields_beside(lines: Iterable[str], options: Iterable[str]) -> list[str]:
-    """Field parameter lines less any a member's own keyword already spells.
-
-    A field whose leaf is a write keyword (``role``, ``based_on``) is reached by
-    its full predicate name; listing it again would repeat the parameter.
-    """
-
-    names = {option.strip().split(":", 1)[0] for option in options}
-    return [line for line in lines if line.strip().split(":", 1)[0] not in names]
+    return _sorted(names)
 
 
 _STUB_IMPORTS = (
-    "from collections.abc import Sequence",
-    "from collections.abc import Iterator",
+    "from collections.abc import Iterator, Sequence",
     "from datetime import date, datetime",
-    "from typing import Literal",
+    "from typing import Literal, Self, TypeAlias, TypedDict, Unpack",
     "",
     "from cruxible_client.authoring.compact_query import QueryResult",
     "from cruxible_client.authoring.sdk import ClaimView",
@@ -145,7 +127,6 @@ _STUB_IMPORTS = (
     "    SubjectRef,",
     ")",
     "from cruxible_client.authoring.section_evidence import AuthoredSection",
-    "from cruxible_client.contracts.shapes import FieldType",
     "from cruxible_client.authoring.world import (",
     "    KindNamespace,",
     "    Names,",
@@ -158,6 +139,7 @@ _STUB_IMPORTS = (
     "from cruxible_client.contracts.claim_types import ClaimTypeMemberDescription",
     "from cruxible_client.contracts.compact_query import QueryRequest",
     "from cruxible_client.contracts.projection import AcceptedCoordinate",
+    "from cruxible_client.contracts.shapes import FieldType",
     "from cruxible_client.contracts.write import (",
     "    Evidence,",
     "    WriteAccept,",
@@ -165,6 +147,93 @@ _STUB_IMPORTS = (
     "    WriteRetireReason,",
     "    WriteRole,",
     ")",
+)
+
+_STUB_PREAMBLE = (
+    "_Ev: TypeAlias = Evidence | AuthoredSection | None",
+    "_BasedOn: TypeAlias = str | ClaimRef | ClaimView | WorldDraftPin"
+    " | Sequence[str | ClaimRef | ClaimView | WorldDraftPin] | None",
+    "_SubjVal: TypeAlias = str | SubjectRef | WorldNewSubject",
+    "_SubjMany: TypeAlias = _SubjVal | Sequence[_SubjVal]",
+    "_SubjFilter: TypeAlias = str | SubjectRef",
+    '_BaseSel: TypeAlias = Literal["last_changed", "subject_id"]',
+    "",
+    "class _NewOpts(TypedDict, total=False):",
+    "    evidence: _Ev; role: WriteRole | None; based_on: _BasedOn",
+    "class _EditSetOpts(_NewOpts, total=False):",
+    "    contend: bool",
+    "class _EditAddOpts(_NewOpts, total=False):",
+    "    expect_absent: bool",
+    "class _RunOpts(TypedDict, total=False):",
+    "    dry_run: bool; accept: WriteAccept",
+    "class _SetOpts(_EditSetOpts, _RunOpts, total=False): ...",
+    "class _AddOpts(_EditAddOpts, _RunOpts, total=False): ...",
+    "",
+    "class _ClaimType(ClaimTypeRef):",
+    "    address: str",
+    "    coordinate: AcceptedCoordinate",
+    "    predicate: str",
+    "    value_type: FieldType",
+    "    cardinality: Cardinality",
+    "    allowed_subject_kinds: tuple[str, ...]",
+    "    permitted_roles: tuple[ClaimRole, ...]",
+    "    referent_sensitivity: ReferentSensitivity",
+    "    members: tuple[str, ...]",
+    "    description: str | None",
+    "    member_descriptions: tuple[ClaimTypeMemberDescription, ...]",
+    "    default_role: ClaimRole | None",
+    '    evidence_requirement: Literal["none", "self", "captured"]',
+    '    revision_evidence: Literal["replace", "accumulate"]',
+    "    def __call__(self, value: object) -> LiteralValue: ...",
+    "",
+    "class _Subject(SubjectRef):",
+    "    address: str",
+    "    coordinate: AcceptedCoordinate",
+    "    subject_kind: str",
+    "    subject_id: str",
+    "    claims: tuple[ClaimView, ...]",
+    "    def explain(self) -> object: ...",
+    "    def __getitem__(self, predicate: str | ClaimTypeRef) -> tuple[ClaimView, ...]: ...",
+    "    def set(self, /, *, because: str, **f: Unpack[_SetOpts]) -> WriteOutcome: ...",
+    "    def add(self, /, *, because: str, **f: Unpack[_AddOpts]) -> WriteOutcome: ...",
+    "    def retire(self, field: str | ClaimTypeRef, /, *, because: str,"
+    " reason: WriteRetireReason = ..., dry_run: bool = ...,"
+    " accept: WriteAccept = ...) -> WriteOutcome: ...",
+    "",
+    "class _Edit(WorldSubjectEdit):",
+    "    def set(self, /, **f: Unpack[_EditSetOpts]) -> Self: ...  # type: ignore[override]",
+    "    def add(self, /, **f: Unpack[_EditAddOpts]) -> Self: ...  # type: ignore[override]",
+    "    def retire(self, field: str | ClaimTypeRef, /, *,"
+    " reason: WriteRetireReason = ...) -> Self: ...",
+    "    def write(self, *, because: str, dry_run: bool = ...,"
+    " accept: WriteAccept = ...) -> WriteOutcome: ...",
+    "",
+    "class _New(WorldNewSubject):",
+    "    def set(self, /, **f: Unpack[_NewOpts]) -> Self: ...  # type: ignore[override]",
+    "    def add(self, /, **f: Unpack[_NewOpts]) -> Self: ...  # type: ignore[override]",
+    "    def write(self, *, because: str, dry_run: bool = ...,"
+    " accept: WriteAccept = ...) -> WriteOutcome: ...",
+    "",
+    "class _Query:",
+    "    def order_by(self, *fields: str) -> Self: ...",
+    "    def limit(self, count: int) -> Self: ...",
+    "    def request(self) -> QueryRequest: ...",
+    "    def run(self) -> QueryResult: ...",
+    "    def __iter__(self) -> Iterator[dict[str, object]]: ...",
+    "",
+    "class _Kind:",
+    "    subject_kind: str",
+    "    subject_ids: tuple[str, ...]",
+    "    def __contains__(self, subject_id: object) -> bool: ...",
+    "    def __len__(self) -> int: ...",
+    "",
+    "class _BaseWhere(TypedDict, total=False):",
+    "    subject_id: str | None; subject_id__ne: str | None; subject_id__lt: str | None;"
+    " subject_id__lte: str | None; subject_id__gt: str | None; subject_id__gte: str | None;"
+    " subject_id__in: Sequence[str] | None; subject_id__contains: str | None",
+    "    last_changed: int | None; last_changed__ne: int | None; last_changed__lt: int | None;"
+    " last_changed__lte: int | None; last_changed__gt: int | None; last_changed__gte: int | None;"
+    " last_changed__in: Sequence[int] | None",
 )
 
 
@@ -203,6 +272,18 @@ def _query_class_name(path: str) -> str:
     return "_Q_" + _encoded(path)
 
 
+def _filter_mixin_name(path: str) -> str:
+    """Return the shared where/select mixin inherited by a kind and its query."""
+
+    return "_F_" + _encoded(path)
+
+
+def _where_dict_name(path: str) -> str:
+    """Return the TypedDict carrying one kind's keyword filter parameters."""
+
+    return "_Where_" + _encoded(path)
+
+
 def _subject_class_name(path: str) -> str:
     """Return the class the Subjects of one accepted kind are typed as."""
 
@@ -221,8 +302,29 @@ def _edit_class_name(path: str) -> str:
     return "_E_" + _encoded(path)
 
 
+def _enum_alias_name(predicate: str) -> str:
+    """Return the module-level Literal alias name for an enum ClaimType."""
+
+    return "_L_" + _encoded(predicate)
+
+
+def _pin_alias_name(path: str) -> str:
+    """Return the module-level Literal alias name for one kind's ``pin()`` fields."""
+
+    return "_P_" + _encoded(path)
+
+
 def _sorted(values: Iterable[str]) -> list[str]:
     return sorted(values, key=lambda item: item.encode("utf-8"))
+
+
+def _needs_predicate_class(world: World, node: _Node) -> bool:
+    """Whether a predicate node declares anything beyond ``_ClaimType``."""
+
+    if node.subject_kind or node.children:
+        return True
+    claim_type = world.claim_type(node.path)
+    return bool(claim_type.members)
 
 
 class _Body:
@@ -301,7 +403,8 @@ def _children(
     """
 
     for child in _sorted(node.children):
-        path = node.children[child].path
+        child_node = node.children[child]
+        path = child_node.path
         if not _is_identifier(child):
             body.note(
                 f"{child!r} is not a Python attribute; reach it with "
@@ -314,56 +417,255 @@ def _children(
                 f"world.kind({path!r}) or world.claim_type({path!r})"
             )
             continue
-        body.declare(f"{child}: {_class_name(path)}")
-        if world is not None and node.children[child].structure is not None:
-            claim_type = world.claim_type(path)
-            if isinstance(claim_type, WorldClaimType):
-                doc = _meaning_docstring(claim_type)
-                if doc:
-                    body.declare_lines(doc)
+        if (
+            world is not None
+            and child_node.structure is not None
+            and not _needs_predicate_class(world, child_node)
+        ):
+            target = "_ClaimType"
+        else:
+            target = _class_name(path)
+        body.declare(f"{child}: {target}")
 
 
-def _subject_block(world: World, node: _Node) -> list[str]:
+#: A date or datetime field also takes the Python value, sent as its canonical text.
+_TEMPORAL_ANNOTATIONS = {"date": "str | date", "datetime": "str | datetime"}
+
+
+def _enum_aliases(world: World) -> list[str]:
+    """Module-level ``Literal`` aliases for every enum ClaimType, deterministically."""
+
+    lines: list[str] = []
+    for predicate in _sorted(world.predicates):
+        claim_type = world.claim_type(predicate)
+        if not claim_type.members:
+            continue
+        spelled = ", ".join(repr(member) for member in claim_type.members)
+        lines.append(f"{_enum_alias_name(predicate)}: TypeAlias = Literal[{spelled}]")
+    return lines
+
+
+def _write_annotation(claim_type: WorldClaimType) -> str:
+    """The value one write keyword takes: an enum member is its ``Literal`` alias."""
+
+    object_kind = claim_value_kind(claim_type.value_type)
+    if object_kind == "subject":
+        return "_SubjVal"
+    if claim_type.members:
+        return _enum_alias_name(claim_type.predicate)
+    temporal = _TEMPORAL_ANNOTATIONS.get(claim_type.value_type.kind)
+    if temporal is not None:
+        return temporal
+    declared = value_type_name(claim_type.value_type)
+    return {"string": "str", "integer": "int", "number": "int", "boolean": "bool"}.get(
+        str(declared), "str | int | bool"
+    )
+
+
+def _many_annotation(claim_type: WorldClaimType) -> str:
+    """Annotation for a many-valued write field (one item or a sequence)."""
+
+    if claim_value_kind(claim_type.value_type) == "subject":
+        return "_SubjMany"
+    item = _write_annotation(claim_type)
+    return f"{item} | Sequence[{item}]"
+
+
+def _field_entries(
+    world: World, kind: str, *, skip: frozenset[str] = frozenset()
+) -> dict[str, list[tuple[str, str]]]:
+    """Each write keyword of a kind as ``(name, annotation)``, grouped by cardinality."""
+
+    by_cardinality: dict[str, list[tuple[str, str]]] = {"one": [], "many": []}
+    for leaf, predicates in sorted(world._leaf_map(kind).items()):
+        spelled = keyword_name(leaf)
+        if len(predicates) != 1 or spelled is None or predicates[0] in skip:
+            continue
+        claim_type = world.claim_type(predicates[0])
+        if claim_type.cardinality.value == "many":
+            annotation = _many_annotation(claim_type)
+        else:
+            annotation = _write_annotation(claim_type)
+        by_cardinality[claim_type.cardinality.value].append((spelled, annotation))
+    return by_cardinality
+
+
+def _split_write_entries(
+    entries: list[tuple[str, str]],
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """Split field entries into TypedDict-safe entries and write-option-colliding entries."""
+
+    safe: list[tuple[str, str]] = []
+    colliding: list[tuple[str, str]] = []
+    for name, annotation in entries:
+        if name in _ALL_WRITE_OPTIONS:
+            colliding.append((name, annotation))
+        else:
+            safe.append((name, annotation))
+    return safe, colliding
+
+
+def _extra_params(entries: list[tuple[str, str]], forbidden: frozenset[str]) -> list[str]:
+    """Explicit optional keyword parameters for entries that do not collide with ``forbidden``."""
+
+    return [f"{name}: {annotation} = ..." for name, annotation in entries if name not in forbidden]
+
+
+def _typed_dict_block(
+    name: str, bases: tuple[str, ...], fields: Iterable[tuple[str, str]]
+) -> list[str]:
+    base_list = ", ".join((*bases, "TypedDict") if not bases else bases)
+    header = f"class {name}({base_list}, total=False):"
+    items = [f"{field_name}: {annotation}" for field_name, annotation in fields]
+    if not items:
+        return [f"{header} ..."]
+    return [header, f"    {'; '.join(items)}"]
+
+
+class _KindSchema:
+    """Shared TypedDict names, pin alias, and colliding extras for one Subject kind."""
+
+    def __init__(self, world: World, node: _Node) -> None:
+        self.kind = node.path
+        enc = _encoded(node.path)
+        keys = frozenset(() if node.identity is None else node.identity.keys)
+        all_fields = _field_entries(world, node.path)
+        non_key_fields = _field_entries(world, node.path, skip=keys)
+
+        one_non_key, one_non_key_extra = _split_write_entries(non_key_fields["one"])
+        one_all, one_all_extra = _split_write_entries(all_fields["one"])
+        one_key_only = [item for item in one_all if item not in one_non_key]
+
+        many_non_key, many_non_key_extra = _split_write_entries(non_key_fields["many"])
+        many_all, many_all_extra = _split_write_entries(all_fields["many"])
+        many_key_only = [item for item in many_all if item not in many_non_key]
+
+        self.one_extra_all = one_all_extra
+        self.one_extra_non_key = one_non_key_extra
+        self.many_extra_all = many_all_extra
+        self.many_extra_non_key = many_non_key_extra
+
+        self.blocks: list[list[str]] = []
+        # Pure field TypedDicts (no write options) feed define() and option-bearing dicts.
+        one_pure: str | None = None
+        many_pure: str | None = None
+        self.new_set_td: str | None = None
+        self.edit_set_td: str | None = None
+        self.subj_set_td: str | None = None
+        self.new_add_td: str | None = None
+        self.edit_add_td: str | None = None
+        self.subj_add_td: str | None = None
+        self.def_td: str | None = None
+
+        if one_non_key:
+            one_pure = f"_One_{enc}"
+            self.blocks.append(_typed_dict_block(one_pure, (), one_non_key))
+            if node.identity is not None:
+                self.new_set_td = f"_N1_{enc}"
+                self.blocks.append(_typed_dict_block(self.new_set_td, (one_pure, "_NewOpts"), ()))
+        if one_non_key or one_key_only:
+            self.edit_set_td = f"_E1_{enc}"
+            bases = (one_pure, "_EditSetOpts") if one_pure else ("_EditSetOpts",)
+            self.blocks.append(_typed_dict_block(self.edit_set_td, bases, one_key_only))
+            self.subj_set_td = f"_S1_{enc}"
+            self.blocks.append(
+                _typed_dict_block(self.subj_set_td, (self.edit_set_td, "_RunOpts"), ())
+            )
+
+        if many_non_key:
+            many_pure = f"_Many_{enc}"
+            self.blocks.append(_typed_dict_block(many_pure, (), many_non_key))
+            if node.identity is not None:
+                self.new_add_td = f"_NM_{enc}"
+                self.blocks.append(_typed_dict_block(self.new_add_td, (many_pure, "_NewOpts"), ()))
+        if many_non_key or many_key_only:
+            self.edit_add_td = f"_EM_{enc}"
+            bases = (many_pure, "_EditAddOpts") if many_pure else ("_EditAddOpts",)
+            self.blocks.append(_typed_dict_block(self.edit_add_td, bases, many_key_only))
+            self.subj_add_td = f"_SM_{enc}"
+            self.blocks.append(
+                _typed_dict_block(self.subj_add_td, (self.edit_add_td, "_RunOpts"), ())
+            )
+
+        if node.identity is not None:
+            if one_pure and many_pure:
+                self.def_td = f"_Def_{enc}"
+                self.blocks.append(_typed_dict_block(self.def_td, (one_pure, many_pure), ()))
+            else:
+                self.def_td = one_pure or many_pure
+
+        self.pin_names = _pin_names(world, node.path)
+        self.pin_alias: str | None = None
+        self.pin_type: str | None = None
+        if self.pin_names:
+            spelled = ", ".join(repr(name) for name in self.pin_names)
+            alias = _pin_alias_name(node.path)
+            self.blocks.append([f"{alias}: TypeAlias = Literal[{spelled}]"])
+            self.pin_alias = alias
+            self.pin_type = alias
+
+
+def _unpack_method(
+    name: str,
+    prefix: list[str],
+    *,
+    extras: list[str],
+    unpack_td: str,
+    returns: str,
+    override: bool = False,
+) -> str:
+    params = [*prefix, *extras, f"**f: Unpack[{unpack_td}]"]
+    suffix = "  # type: ignore[override]" if override else ""
+    return f"def {name}({', '.join(params)}) -> {returns}: ...{suffix}"
+
+
+def _subject_block(world: World, node: _Node, schema: _KindSchema) -> list[str]:
     """Type the Subjects of one accepted kind, predicate leaf by predicate leaf."""
 
-    lines = [f"class {_subject_class_name(node.path)}(SubjectRef):"]
-    lines.append(f'    """Subjects of accepted kind {node.path}."""')
-    lines.append("")
+    lines = [f"class {_subject_class_name(node.path)}(_Subject):"]
     body = _Body()
-    body.declare("address: str")
-    body.declare("coordinate: AcceptedCoordinate")
-    body.declare("subject_kind: str")
-    body.declare("subject_id: str")
-    body.declare("claims: tuple[ClaimView, ...]")
-    body.declare("def explain(self) -> object: ...")
-    body.declare(
-        "def __getitem__(self, predicate: str | ClaimTypeRef) -> tuple[ClaimView, ...]: ..."
-    )
     reachable = world._predicate_leaves(node.path)
     for leaf in _sorted(reachable):
         body.declare(f"{leaf}: tuple[ClaimView, ...]")
         doc = _meaning_docstring(world.claim_type(reachable[leaf]))
         if doc:
             body.declare_lines(doc)
-    _write_members(world, node.path, body)
+
+    set_extras = _extra_params(schema.one_extra_all, _SET_OPTIONS)
+    if schema.subj_set_td is not None or set_extras:
+        body.declare(
+            _unpack_method(
+                "set",
+                ["self", "/", "*", "because: str"],
+                extras=set_extras,
+                unpack_td=schema.subj_set_td or "_SetOpts",
+                returns="WriteOutcome",
+                override=True,
+            )
+        )
+    add_extras = _extra_params(schema.many_extra_all, _ADD_OPTIONS)
+    if schema.subj_add_td is not None or add_extras:
+        body.declare(
+            _unpack_method(
+                "add",
+                ["self", "/", "*", "because: str"],
+                extras=add_extras,
+                unpack_td=schema.subj_add_td or "_AddOpts",
+                returns="WriteOutcome",
+                override=True,
+            )
+        )
     # edit() alone starts an empty edit; field keywords are set on it at once.
-    body.declare_lines(
-        [
-            "def edit(",
-            "    self,",
-            "    /,",
-            "    *,",
-            "    evidence: Evidence | AuthoredSection | None = ...,",
-            "    role: WriteRole | None = ...,",
-            "    contend: bool = ...,",
-            _BASED_ON_PARAMETER,
-            *(
-                line
-                for line in _field_parameters(world, node.path)["one"]
-                if line.strip().split(":", 1)[0] not in _EDIT_OPTIONS
-            ),
-            f") -> {_edit_class_name(node.path)}: ...",
-        ]
+    edit_extras = _extra_params(schema.one_extra_all, _EDIT_OPTIONS)
+    edit_prefix = ["self", "/", "*"] if edit_extras else ["self", "/"]
+    body.declare(
+        _unpack_method(
+            "edit",
+            edit_prefix,
+            extras=edit_extras,
+            unpack_td=schema.edit_set_td or "_EditSetOpts",
+            returns=_edit_class_name(node.path),
+        )
     )
     for leaf, predicates in sorted(world._leaf_map(node.path).items()):
         if leaf in reachable or len(predicates) != 1:
@@ -376,166 +678,85 @@ def _subject_block(world: World, node: _Node) -> list[str]:
     return lines
 
 
-#: A date or datetime field also takes the Python value, sent as its canonical text.
-_TEMPORAL_ANNOTATIONS = {"date": "str | date", "datetime": "str | datetime"}
-
-
-def _write_annotation(claim_type: WorldClaimType) -> str:
-    """The value one write keyword takes: an enum member is a ``Literal``."""
-
-    object_kind = claim_value_kind(claim_type.value_type)
-    if object_kind == "subject":
-        return "str | SubjectRef | WorldNewSubject"
-    if claim_type.members:
-        return "Literal[" + ", ".join(repr(member) for member in claim_type.members) + "]"
-    temporal = _TEMPORAL_ANNOTATIONS.get(claim_type.value_type.kind)
-    if temporal is not None:
-        return temporal
-    declared = value_type_name(claim_type.value_type)
-    return {"string": "str", "integer": "int", "number": "int", "boolean": "bool"}.get(
-        str(declared), "str | int | bool"
-    )
-
-
-def _field_parameters(
-    world: World, kind: str, *, skip: frozenset[str] = frozenset()
-) -> dict[str, list[str]]:
-    """Each write keyword of a kind, as a parameter line, by the cardinality it holds.
-
-    A many-valued field takes one value or a sequence of them (``define()`` and
-    ``add()`` add each item, in order), so its annotation admits both.
-    """
-
-    by_cardinality: dict[str, list[str]] = {"one": [], "many": []}
-    for leaf, predicates in sorted(world._leaf_map(kind).items()):
-        spelled = keyword_name(leaf)
-        if len(predicates) != 1 or spelled is None or predicates[0] in skip:
-            continue
-        claim_type = world.claim_type(predicates[0])
-        annotation = _write_annotation(claim_type)
-        if claim_type.cardinality.value == "many":
-            annotation = f"{annotation} | Sequence[{annotation}]"
-        by_cardinality[claim_type.cardinality.value].append(f"    {spelled}: {annotation} = ...,")
-    return by_cardinality
-
-
-def _write_members(world: World, kind: str, body: _Body) -> None:
-    """Type ``set`` over single-value leaves and ``add`` over many-valued ones."""
-
-    by_cardinality = _field_parameters(world, kind)
-    common = [
-        "    because: str,",
-        "    evidence: Evidence | AuthoredSection | None = ...,",
-        "    role: WriteRole | None = ...,",
-    ]
-    tail = ["    dry_run: bool = ...,", "    accept: WriteAccept = ...,"]
-    set_options = [*common, "    contend: bool = ...,", _BASED_ON_PARAMETER, *tail]
-    body.declare_lines(
-        ["def set(", "    self,", "    /,", "    *,", *set_options]
-        + _fields_beside(by_cardinality["one"], set_options)
-        + [") -> WriteOutcome: ..."]
-    )
-    add_options = [*common, "    expect_absent: bool = ...,", _BASED_ON_PARAMETER, *tail]
-    body.declare_lines(
-        ["def add(", "    self,", "    /,", "    *,", *add_options]
-        + _fields_beside(by_cardinality["many"], add_options)
-        + [") -> WriteOutcome: ..."]
-    )
-    body.declare_lines(
-        [
-            "def retire(",
-            "    self,",
-            "    field: str | ClaimTypeRef,",
-            "    /,",
-            "    *,",
-            "    because: str,",
-            "    reason: WriteRetireReason = ...,",
-            *tail,
-            ") -> WriteOutcome: ...",
-        ]
-    )
-
-
-_SEND_MEMBER = [
-    "def write(",
-    "    self, *, because: str, dry_run: bool = ..., accept: WriteAccept = ...",
-    ") -> WriteOutcome: ...",
-]
-
-
-def _edit_block(world: World, node: _Node) -> list[str]:
+def _edit_block(node: _Node, schema: _KindSchema) -> list[str]:
     """Type ``subject.edit()``: the same changes as ``set``/``add``/``retire``, sent later."""
 
     edit = _edit_class_name(node.path)
-    lines = [f"class {edit}(WorldSubjectEdit):"]
-    lines.append(f'    """Changes to one Subject of accepted kind {node.path}, sent by write()."""')
-    lines.append("")
+    lines = [f"class {edit}(_Edit):"]
     body = _Body()
-    by_cardinality = _field_parameters(world, node.path)
-    common = [
-        "    evidence: Evidence | AuthoredSection | None = ...,",
-        "    role: WriteRole | None = ...,",
-    ]
-    # ``address`` is the runtime edit's own.
-    set_options = [*common, "    contend: bool = ...,", _BASED_ON_PARAMETER]
-    body.declare_lines(
-        ["def set(  # type: ignore[override]", "    self,", "    /,", "    *,", *set_options]
-        + [*_fields_beside(by_cardinality["one"], set_options), f") -> {edit}: ..."]
-    )
-    add_options = [*common, "    expect_absent: bool = ...,", _BASED_ON_PARAMETER]
-    body.declare_lines(
-        ["def add(  # type: ignore[override]", "    self,", "    /,", "    *,", *add_options]
-        + [*_fields_beside(by_cardinality["many"], add_options), f") -> {edit}: ..."]
-    )
-    body.declare_lines(
-        [
-            "def retire(",
-            "    self, field: str | ClaimTypeRef, /, *, reason: WriteRetireReason = ...",
-            f") -> {edit}: ...",
-        ]
-    )
-    pin = _pin_member(world, node.path, "str")
-    if pin:
-        body.declare_lines(pin)
-    body.declare_lines(_SEND_MEMBER)
+    set_extras = _extra_params(schema.one_extra_all, _EDIT_OPTIONS)
+    if schema.edit_set_td is not None or set_extras:
+        body.declare(
+            _unpack_method(
+                "set",
+                ["self", "/", "*"] if set_extras else ["self", "/"],
+                extras=set_extras,
+                unpack_td=schema.edit_set_td or "_EditSetOpts",
+                returns="Self",
+                override=True,
+            )
+        )
+    add_extras = _extra_params(schema.many_extra_all, _EDIT_ADD_OPTIONS)
+    if schema.edit_add_td is not None or add_extras:
+        body.declare(
+            _unpack_method(
+                "add",
+                ["self", "/", "*"] if add_extras else ["self", "/"],
+                extras=add_extras,
+                unpack_td=schema.edit_add_td or "_EditAddOpts",
+                returns="Self",
+                override=True,
+            )
+        )
+    if schema.pin_type is not None:
+        body.declare(
+            f"def pin(self, field: {schema.pin_type} | ClaimTypeRef, /) -> str: ..."
+            "  # type: ignore[override]"
+        )
     lines.extend(body.rendered())
     return lines
 
 
-def _new_block(world: World, node: _Node) -> list[str]:
+def _new_block(node: _Node, schema: _KindSchema) -> list[str]:
     """Type a new Subject's draft: ``define()`` returns it; ``set``/``add`` extend it."""
 
     draft = _new_class_name(node.path)
-    lines = [f"class {draft}(WorldNewSubject):"]
-    lines.append(f'    """A new Subject of accepted kind {node.path}, drafted by define()."""')
-    lines.append("")
+    lines = [f"class {draft}(_New):"]
     body = _Body()
-    # The key is the creation's to write: a draft takes every other field.
-    keys = frozenset(() if node.identity is None else node.identity.keys)
-    by_cardinality = _field_parameters(world, node.path, skip=keys)
-    common = [
-        "    evidence: Evidence | AuthoredSection | None = ...,",
-        "    role: WriteRole | None = ...,",
-    ]
-    # ``subject_kind`` and ``address`` are the runtime draft's own.
-    options = [*common, _BASED_ON_PARAMETER]
-    body.declare_lines(
-        ["def set(  # type: ignore[override]", "    self,", "    /,", "    *,", *options]
-        + [*_fields_beside(by_cardinality["one"], options), f") -> {draft}: ..."]
-    )
-    body.declare_lines(
-        ["def add(  # type: ignore[override]", "    self,", "    /,", "    *,", *options]
-        + [*_fields_beside(by_cardinality["many"], options), f") -> {draft}: ..."]
-    )
-    pin = _pin_member(world, node.path, "WorldDraftPin")
-    if pin:
-        body.declare_lines(pin)
-    body.declare_lines(_SEND_MEMBER)
+    set_extras = _extra_params(schema.one_extra_non_key, _NEW_OPTIONS)
+    if schema.new_set_td is not None or set_extras:
+        body.declare(
+            _unpack_method(
+                "set",
+                ["self", "/", "*"] if set_extras else ["self", "/"],
+                extras=set_extras,
+                unpack_td=schema.new_set_td or "_NewOpts",
+                returns="Self",
+                override=True,
+            )
+        )
+    add_extras = _extra_params(schema.many_extra_non_key, _NEW_OPTIONS)
+    if schema.new_add_td is not None or add_extras:
+        body.declare(
+            _unpack_method(
+                "add",
+                ["self", "/", "*"] if add_extras else ["self", "/"],
+                extras=add_extras,
+                unpack_td=schema.new_add_td or "_NewOpts",
+                returns="Self",
+                override=True,
+            )
+        )
+    if schema.pin_type is not None:
+        body.declare(
+            f"def pin(self, field: {schema.pin_type} | ClaimTypeRef, /) -> WorldDraftPin: ..."
+            "  # type: ignore[override]"
+        )
     lines.extend(body.rendered())
     return lines
 
 
-def _define_member(world: World, node: _Node, body: _Body) -> None:
+def _define_member(world: World, node: _Node, schema: _KindSchema, body: _Body) -> None:
     """Type ``define()`` by the kind's SubjectKind: its key, then every field as a keyword.
 
     A kind no live SubjectKind declares has no ``define()``: no new Subject of
@@ -549,14 +770,7 @@ def _define_member(world: World, node: _Node, body: _Body) -> None:
             "`cruxible authoring example subject-kind` prints one"
         )
         return
-    keys = set(identity.keys)
-    fields = _field_parameters(world, node.path, skip=frozenset(keys))
-    parameters = [
-        line
-        for line in (*fields["one"], *fields["many"])
-        if line.strip().split(":", 1)[0] not in _DEFINE_OPTIONS
-    ]
-    key_lines: list[str] = []
+    key_params: list[str] = []
     for word, predicate in identity.key_words().items():
         key_node = world._node_at(predicate)
         annotation = (
@@ -564,42 +778,40 @@ def _define_member(world: World, node: _Node, body: _Body) -> None:
             if key_node is not None and key_node.structure is not None
             else "str | int | bool"
         )
-        key_lines.append(f"    {word}: {annotation},")
-    options = [] if identity.rule == "minted" else ["    expect_new: bool = ...,"]
+        key_params.append(f"{word}: {annotation}")
+    options = [] if identity.rule == "minted" else ["expect_new: bool = ..."]
     if identity.rule == "keys" and not identity.unique:
-        options.insert(0, "    create_new: bool = ...,")
-    options += [
-        "    evidence: Evidence | AuthoredSection | None = ...,",
-        "    role: WriteRole | None = ...,",
-    ]
+        options.insert(0, "create_new: bool = ...")
+    options += ["evidence: _Ev = ...", "role: WriteRole | None = ..."]
     # One key is positional or by its leaf; a composite key's parts are keywords.
-    positional = key_lines if len(identity.keys) == 1 else []
-    keywords = [
-        *([] if positional else key_lines),
-        *options,
-        *sorted(parameters),
-    ]
-    body.declare_lines(
-        ["def define(", "    self,", *positional, *(["    *,", *keywords] if keywords else [])]
-        + [f") -> {_new_class_name(node.path)}: ..."]
+    positional = key_params if len(identity.keys) == 1 else []
+    extras = sorted(
+        _extra_params(
+            [*schema.one_extra_non_key, *schema.many_extra_non_key],
+            _DEFINE_OPTIONS,
+        )
     )
+    keywords = [*([] if positional else key_params), *options, *extras]
+    if schema.def_td is not None:
+        keywords.append(f"**f: Unpack[{schema.def_td}]")
+    params = ["self", *positional, *(["*", *keywords] if keywords else [])]
+    body.declare(f"def define({', '.join(params)}) -> {_new_class_name(node.path)}: ...")
 
 
-def _namespace_block(world: World, node: _Node, *, class_name: str) -> list[str]:
-    lines = [f"class {class_name}:"]
-    lines.append(f'    """{node.path}"""')
-    lines.append("")
+def _namespace_block(
+    world: World, node: _Node, *, class_name: str, schema: _KindSchema | None
+) -> list[str]:
+    if node.subject_kind:
+        lines = [f"class {class_name}(_Kind, {_filter_mixin_name(node.path)}):"]
+    else:
+        lines = [f"class {class_name}:"]
     body = _Body()
     if node.subject_kind:
+        assert schema is not None
         subject = _subject_class_name(node.path)
-        body.declare("subject_kind: str")
-        body.declare("subject_ids: tuple[str, ...]")
-        _define_member(world, node, body)
+        _define_member(world, node, schema, body)
         body.declare(f"def __getitem__(self, subject_id: str) -> {subject}: ...")
-        body.declare("def __contains__(self, subject_id: object) -> bool: ...")
         body.declare(f"def __iter__(self) -> Iterator[{subject}]: ...")
-        body.declare("def __len__(self) -> int: ...")
-        _query_members(world, node.path, body, include_run=False)
     else:
         body.declare("subject_kind: None")
     # Subjects are reached by id (`__getitem__`), never as attributes: one
@@ -621,13 +833,13 @@ def _value_annotation(claim_type: WorldClaimType) -> tuple[str, tuple[str, ...]]
 
     object_kind = claim_value_kind(claim_type.value_type)
     if object_kind == "subject":
-        return "str | SubjectRef", ("eq", "ne", "in", "exists", "contains")
+        return "_SubjFilter", ("eq", "ne", "in", "exists", "contains")
     members = claim_type.members
     if members:
-        spelled = ", ".join(repr(member) for member in members)
+        alias = _enum_alias_name(claim_type.predicate)
         if ordered_enum(claim_type.value_type) is not None:
             # An ordered enum also compares by declared rank.
-            return f"Literal[{spelled}]", (
+            return alias, (
                 "eq",
                 "ne",
                 *_ORDERED_OPERATORS,
@@ -635,7 +847,7 @@ def _value_annotation(claim_type: WorldClaimType) -> tuple[str, tuple[str, ...]]
                 "exists",
                 "contains",
             )
-        return f"Literal[{spelled}]", ("eq", "ne", "in", "exists", "contains")
+        return alias, ("eq", "ne", "in", "exists", "contains")
     declared = value_type_name(claim_type.value_type)
     if declared == "string":
         annotation = _TEMPORAL_ANNOTATIONS.get(claim_type.value_type.kind, "str")
@@ -649,15 +861,10 @@ def _value_annotation(claim_type: WorldClaimType) -> tuple[str, tuple[str, ...]]
     return "str | int | bool", ("eq", "ne", "in", "exists")
 
 
-def _filter_parameters(world: World, kind: str) -> tuple[list[str], list[str]]:
-    """Keyword filters and selectable field names for one kind, deterministically.
+def _filter_groups(world: World, kind: str) -> tuple[list[list[str]], list[str]]:
+    """Keyword filters grouped one line per field (beyond ``_BaseWhere``) and selectable fields."""
 
-    A leaf spelled with the documented escape (`keyword_name`: `self_`,
-    `class_`, `status__ne_`) never repeats the `self` parameter or collides
-    with another leaf's operator-suffixed keyword.
-    """
-
-    parameters: list[str] = []
+    groups: list[list[str]] = []
     fields: list[str] = ["subject_id", "last_changed"]
     for leaf, predicates in sorted(world._leaf_map(kind).items()):
         fields.extend(predicates)
@@ -666,6 +873,7 @@ def _filter_parameters(world: World, kind: str) -> tuple[list[str], list[str]]:
             continue
         fields.append(leaf)
         annotation, operators = _value_annotation(world.claim_type(predicates[0]))
+        group: list[str] = []
         for operator in operators:
             name = spelled if operator == "eq" else f"{spelled}__{operator}"
             if operator == "in":
@@ -676,87 +884,64 @@ def _filter_parameters(world: World, kind: str) -> tuple[list[str], list[str]]:
                 value = "str"
             else:
                 value = annotation
-            parameters.append(f"{name}: {value} | None = ...,")
-    for operator in ("eq", "ne", *_ORDERED_OPERATORS, "in", "contains"):
-        name = "subject_id" if operator == "eq" else f"subject_id__{operator}"
-        value = "Sequence[str]" if operator == "in" else "str"
-        parameters.append(f"{name}: {value} | None = ...,")
-    # The generation the Subject last changed in (shell or any Claim about it).
-    for operator in ("eq", "ne", *_ORDERED_OPERATORS, "in"):
-        name = "last_changed" if operator == "eq" else f"last_changed__{operator}"
-        value = "Sequence[int]" if operator == "in" else "int"
-        parameters.append(f"{name}: {value} | None = ...,")
-    return parameters, sorted(set(fields), key=lambda item: item.encode("utf-8"))
+            group.append(f"{name}: {value} | None")
+        groups.append(group)
+    return groups, sorted(set(fields), key=lambda item: item.encode("utf-8"))
 
 
-def _query_members(world: World, kind: str, body: _Body, *, include_run: bool) -> None:
-    query = _query_class_name(kind)
-    parameters, fields = _filter_parameters(world, kind)
-    body.declare_lines(
-        ["def where(", "    self,", "    *,", *(f"    {item}" for item in parameters)]
-        + [f") -> {query}: ..."]
+def _query_blocks(world: World, node: _Node, schema: _KindSchema) -> list[list[str]]:
+    """Emit the shared where/select mixin and query class for one accepted kind."""
+
+    query = _query_class_name(node.path)
+    mixin = _filter_mixin_name(node.path)
+    groups, fields = _filter_groups(world, node.path)
+    blocks: list[list[str]] = []
+    if groups:
+        where_dict = _where_dict_name(node.path)
+        blocks.append(
+            [
+                f"class {where_dict}(_BaseWhere, total=False):",
+                *(f"    {'; '.join(group)}" for group in groups),
+            ]
+        )
+    else:
+        where_dict = "_BaseWhere"
+    if schema.pin_alias is not None and set(fields) == set(schema.pin_names) | {
+        "last_changed",
+        "subject_id",
+    }:
+        select_type = f"{schema.pin_alias} | _BaseSel"
+    else:
+        spelled = ", ".join(f'"{name}"' for name in fields)
+        select_type = f"Literal[{spelled}]"
+    blocks.append(
+        [
+            f"class {mixin}:",
+            f"    def where(self, **f: Unpack[{where_dict}]) -> {query}: ...",
+            f"    def select(self, *fields: {select_type}) -> {query}: ...",
+        ]
     )
-    spelled = ", ".join(f'"{name}"' for name in fields)
-    body.declare_lines(
-        ["def select(", f"    self, *fields: Literal[{spelled}]", f") -> {query}: ..."]
-    )
-    if include_run:
-        body.declare(f"def order_by(self, *fields: str) -> {query}: ...")
-        body.declare(f"def limit(self, count: int) -> {query}: ...")
-        body.declare("def request(self) -> QueryRequest: ...")
-        body.declare("def run(self) -> QueryResult: ...")
-        body.declare("def __iter__(self) -> Iterator[dict[str, object]]: ...")
-
-
-def _query_block(world: World, node: _Node) -> list[str]:
-    """Type the compact query over one accepted kind, filter by filter."""
-
-    lines = [f"class {_query_class_name(node.path)}:"]
-    lines.append(f'    """A compact query over accepted kind {node.path}."""')
-    lines.append("")
-    body = _Body()
-    _query_members(world, node.path, body, include_run=True)
-    lines.extend(body.rendered())
-    return lines
+    blocks.append([f"class {query}({mixin}, _Query): ..."])
+    return blocks
 
 
 def _predicate_block(world: World, node: _Node) -> list[str]:
     claim_type = world.claim_type(node.path)
     assert isinstance(claim_type, WorldClaimType)
-    lines = [f"class {_class_name(node.path)}(ClaimTypeRef):"]
-    lines.append(f'    """{node.path}"""')
-    lines.append("")
-    lines.append(
+    lines = [f"class {_class_name(node.path)}(_ClaimType):"]
+    meta = (
         f"    # object_kind={claim_value_kind(claim_type.value_type)}"
         f" cardinality={claim_type.cardinality.value}"
         f" referent_sensitivity={claim_type.referent_sensitivity.value}"
+        f" permitted_roles={','.join(role.value for role in claim_type.permitted_roles)}"
+        f" allowed_subject_kinds={','.join(claim_type.allowed_subject_kinds)}"
     )
-    lines.append(
-        "    # permitted_roles=" + ",".join(role.value for role in claim_type.permitted_roles)
-    )
-    lines.append("    # allowed_subject_kinds=" + ",".join(claim_type.allowed_subject_kinds))
+    if subject_value_kinds(claim_type.value_type):
+        meta += " subject_value_kinds=" + ",".join(subject_value_kinds(claim_type.value_type))
+    lines.append(meta)
     if ordered_enum(claim_type.value_type) is not None:
         lines.append("    # ordered=true (members in ascending rank)")
-    if subject_value_kinds(claim_type.value_type):
-        lines.append(
-            "    # subject_value_kinds=" + ",".join(subject_value_kinds(claim_type.value_type))
-        )
     body = _Body()
-    body.declare("address: str")
-    body.declare("coordinate: AcceptedCoordinate")
-    body.declare("predicate: str")
-    body.declare("value_type: FieldType")
-    body.declare("cardinality: Cardinality")
-    body.declare("allowed_subject_kinds: tuple[str, ...]")
-    body.declare("permitted_roles: tuple[ClaimRole, ...]")
-    body.declare("referent_sensitivity: ReferentSensitivity")
-    body.declare("members: tuple[str, ...]")
-    body.declare("description: str | None")
-    body.declare("member_descriptions: tuple[ClaimTypeMemberDescription, ...]")
-    body.declare("default_role: ClaimRole | None")
-    body.declare('evidence_requirement: Literal["none", "self", "captured"]')
-    body.declare('revision_evidence: Literal["replace", "accumulate"]')
-    body.declare("def __call__(self, value: object) -> LiteralValue: ...")
     if node.subject_kind:
         body.declare(f"as_kind: {_kind_class_name(node.path)}")
         body.declare(
@@ -791,25 +976,37 @@ def _blocks(world: World, node: _Node) -> list[list[str]]:
         blocks.extend(_blocks(world, node.children[name]))
     if not node.path:
         return blocks
+    schema: _KindSchema | None = None
     if node.subject_kind:
-        blocks.append(_subject_block(world, node))
-        blocks.append(_edit_block(world, node))
+        schema = _KindSchema(world, node)
+        blocks.extend(schema.blocks)
+        blocks.append(_subject_block(world, node, schema))
+        blocks.append(_edit_block(node, schema))
         if node.identity is not None:
-            blocks.append(_new_block(world, node))
-        blocks.append(_query_block(world, node))
+            blocks.append(_new_block(node, schema))
+        blocks.extend(_query_blocks(world, node, schema))
     if node.structure is not None:
         if node.subject_kind:
-            blocks.append(_namespace_block(world, node, class_name=_kind_class_name(node.path)))
-        blocks.append(_predicate_block(world, node))
+            blocks.append(
+                _namespace_block(world, node, class_name=_kind_class_name(node.path), schema=schema)
+            )
+        if _needs_predicate_class(world, node):
+            blocks.append(_predicate_block(world, node))
     else:
-        blocks.append(_namespace_block(world, node, class_name=_class_name(node.path)))
+        blocks.append(
+            _namespace_block(world, node, class_name=_class_name(node.path), schema=schema)
+        )
     return blocks
 
 
 def render_world_stub(world: World) -> str:
     """Return the `.pyi` source for one world's vocabulary, byte-identical per vocabulary."""
 
-    lines = [*_STUB_IMPORTS, ""]
+    lines = [*_STUB_IMPORTS, "", *_STUB_PREAMBLE, ""]
+    enum_aliases = _enum_aliases(world)
+    if enum_aliases:
+        lines.extend(enum_aliases)
+        lines.append("")
     for block in _blocks(world, world._root):
         lines.extend(block)
         lines.append("")
@@ -873,27 +1070,30 @@ def render_world_stub(world: World) -> str:
             ") -> WriteOutcome: ...",
         ]
     )
-    _children(world._root, body, reserved=_WORLD_MEMBERS)
+    _children(world._root, body, reserved=_WORLD_MEMBERS, world=world)
     lines.extend(body.rendered())
     lines.append("")
     rendered = "\n".join(lines)
     digest = "sha256:" + hashlib.sha256(rendered.encode("utf-8")).hexdigest()
     header = [
-        f"# {STUB_HEADER_TAG}: generated by `cruxible stub` (floor delivery keeps",
-        f"# {WORLD_STUB_PATH} current).",
+        f"# {STUB_HEADER_TAG}: generated by `cruxible stub`"
+        f" (floor delivery keeps {WORLD_STUB_PATH} current).",
         f"# Vocabulary digest: {digest}",
-        "# The stub types the accepted vocabulary -- kinds, predicates, enum members,",
-        "# the keys define() takes -- and nothing else: it changes exactly when a",
-        "# ClaimType or a SubjectKind does. Subjects are typed by kind",
-        '# (world.<kind>["<id>"]), never one attribute per Subject.',
+        "# Closed vocabulary stub: unknown kinds, fields, and enum literals are type errors.",
         "#",
-        "# These classes are closed: a name the vocabulary did not accept is a type",
-        "# error, not `Any`. Bind the runtime object to them once --",
-        '#   world = cast("World", cx.world())',
-        "# -- and every kind, predicate and enum member below is checked.",
-        "#",
-        "# Query many Subjects of a kind in one call (avoid per-Subject loops):",
-        "#   rows = world.<kind>.where(...).select(...).run().rows",
+        "# Quickstart (type-check with `cruxible python --check script.py`):",
+        "#   from typing import TYPE_CHECKING, cast",
+        "#   from cruxible_client import Cruxible, FileEvidence",
+        "#   if TYPE_CHECKING: from world import World",
+        '#   w = cast("World", cx.world())',
+        "#   rows = w.<kind>.where(...).select(...).run().rows",
+        '#   a = w.<kind>.define(slug="...").set('
+        'field=..., evidence=FileEvidence(file="PATH#ANCHOR"),'
+        ' based_on=["kind/id#field"]).add(many_field=...)',
+        '#   b = w.<kind>["id"].edit(field=...)'
+        '  # or FileEvidence(file="PATH", lines=(10, 20)) for line range',
+        '#   w.write(a, b, because="...")  # atomic multi-subject write',
+        '#   cx.get("kind/id", detail="dependents")  # blast-radius inspection',
         "",
     ]
     return "\n".join(header) + "\n" + rendered

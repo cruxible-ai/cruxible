@@ -333,7 +333,8 @@ def test_the_cli_leaf_writes_a_vocabulary_stub_the_daemon_renders_identically(
     assert rendered.startswith(f"# {STUB_HEADER_TAG}:")
     assert stub_vocabulary_digest(rendered) is not None
     assert playbill.coordinate.git_oid not in rendered
-    assert "class _W_sec__vuln__severity(ClaimTypeRef):" in rendered
+    assert "class _ClaimType(ClaimTypeRef):" in rendered
+    assert "class _W_sec__vuln__severity(_ClaimType):" in rendered
     assert "    high: LiteralValue" in rendered
     assert rendered == playbill.world().stub()
     # The stub the daemon's own world renders is a file a type checker reads.

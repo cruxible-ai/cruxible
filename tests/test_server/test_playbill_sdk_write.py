@@ -257,16 +257,16 @@ def test_the_world_stub_types_set_with_enum_literals(pb: Cruxible) -> None:
     stub = pb.world().stub()
     ast.parse(stub)
     assert "def set(" in stub and "def add(" in stub and "def retire(" in stub
-    assert "evidence: Evidence | AuthoredSection | None" in stub
-    add = stub[stub.index("def add(") :]
-    assert "expect_absent: bool = ...," in add[: add.index(") -> WriteOutcome")]
-    assert "status: Literal['blocked', 'done', 'ready'] = ...," in stub
+    assert "_Ev: TypeAlias = Evidence | AuthoredSection | None" in stub
+    assert "evidence: _Ev" in stub
+    assert "expect_absent: bool" in stub
+    assert "Literal['blocked', 'done', 'ready']" in stub
+    assert "status: _L_project__work_item__status" in stub
     # A many-valued field takes one value or a sequence of them.
-    assert (
-        "governs: str | SubjectRef | WorldNewSubject | "
-        "Sequence[str | SubjectRef | WorldNewSubject] = ...,"
-    ) in stub
-    assert "ruling: str = ...," in stub
+    assert "_SubjVal: TypeAlias = str | SubjectRef | WorldNewSubject" in stub
+    assert "_SubjMany: TypeAlias = _SubjVal | Sequence[_SubjVal]" in stub
+    assert "governs: _SubjMany" in stub
+    assert "ruling: str" in stub
 
 
 def test_incoming_reads_the_edges_pointing_at_a_subject_over_http_and_the_sdk(
