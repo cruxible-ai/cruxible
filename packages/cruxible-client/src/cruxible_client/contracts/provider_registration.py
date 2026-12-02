@@ -78,6 +78,9 @@ _RESOLUTION_CODES = frozenset({LAYOUT_ROW_UNRESOLVED, LAYOUT_REF_UNRESOLVED})
 #: The most capability names one operation serves.
 MAX_SERVES = 16
 MAX_OPERATIONS = 256
+MAX_OPERATION_SECRETS = 16
+MAX_SECRET_SLOT_DESCRIPTION = 256
+_SECRET_SLOT_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 MAX_DECLARED_CONTRACTS = 1024
 MAX_DECLARED_CAPTURE_KINDS = 256
 MAX_BUILT_AGAINST = 512
@@ -208,6 +211,28 @@ class RegistrationRuntimeRequirement(_Strict):
         return self
 
 
+class DeclaredSecretSlot(_Strict):
+    """One named credential slot a non-pure provider operation declares."""
+
+    name: str
+    description: str = Field(min_length=1, max_length=MAX_SECRET_SLOT_DESCRIPTION)
+    required: bool = True
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, value: str) -> str:
+        if not _SECRET_SLOT_NAME_RE.fullmatch(value):
+            raise ValueError(f"secret slot name {value!r} is not a canonical lowercase identifier")
+        return value
+
+    @field_validator("description")
+    @classmethod
+    def _description(cls, value: str) -> str:
+        if unicodedata.normalize("NFC", value) != value or value != value.strip():
+            raise ValueError("a secret slot description is trimmed NFC text")
+        return value
+
+
 class OperationSource(_Strict):
     """Where an operation's code is.
 
@@ -273,6 +298,9 @@ class DeclaredOperation(_Strict):
     effect: OperationEffect
     may_truncate: bool = Field(default=False, exclude_if=lambda value: value is False)
     refusals: dict[str, OperationRefusal] = Field(default_factory=dict, exclude_if=_empty)
+    secrets: tuple[DeclaredSecretSlot, ...] = Field(
+        default=(), max_length=MAX_OPERATION_SECRETS, exclude_if=_empty
+    )
     entrypoint: str
 
     _contracts = field_validator("in_", "out", mode="before")(_contract_ref)
@@ -308,6 +336,23 @@ class DeclaredOperation(_Strict):
             if not _REFUSAL_CODE_RE.fullmatch(code):
                 raise ValueError(f"refusal code {code!r} is not a canonical identifier")
         return dict(sorted(value.items(), key=lambda item: _utf8(item[0])))
+
+    @field_validator("secrets")
+    @classmethod
+    def _secrets(cls, value: tuple[DeclaredSecretSlot, ...]) -> tuple[DeclaredSecretSlot, ...]:
+        names = tuple(slot.name for slot in value)
+        if names != tuple(sorted(set(names), key=_utf8)):
+            raise ValueError("secrets lists secret slots sorted by name and once each")
+        return value
+
+    @model_validator(mode="after")
+    def _secrets_require_external_effect(self) -> DeclaredOperation:
+        if self.secrets and self.effect == "pure":
+            raise ValueError(
+                "pure operations may not declare secret slots; credentials belong on "
+                "external_read or external_mutation operations"
+            )
+        return self
 
     def contract_refs(self) -> tuple[ContractRef, ...]:
         """Every Contract this operation names: in, out, then refusals by code."""
@@ -689,6 +734,9 @@ __all__ = [
     "BuiltAgainstCapability",
     "BuiltAgainstCaptureKind",
     "DeclaredOperation",
+    "DeclaredSecretSlot",
+    "MAX_OPERATION_SECRETS",
+    "MAX_SECRET_SLOT_DESCRIPTION",
     "OperationSource",
     "PackageRegistration",
     "ProviderDeclares",

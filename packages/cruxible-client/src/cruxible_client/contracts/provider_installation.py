@@ -253,6 +253,7 @@ SettleDemotion = Literal[
     "effect_widened",
     "endpoints_widened",
     "may_truncate_widened",
+    "secrets_widened",
     "judgment_claim_type",
     "subject_creation",
     "condition_coupling",

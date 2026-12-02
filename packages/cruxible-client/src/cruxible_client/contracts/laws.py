@@ -498,10 +498,28 @@ QUERY_DEFINITION_V4_ACCEPTANCE_LAW = InstalledAcceptanceLaw(
     artifact_kind="query-definition",
     artifact_tag="cruxible-query-definition-v4",
 )
+# A Provider build declaring operation secret slots. Builds without secret slots stay v6.
+PROVIDER_V7_ACCEPTANCE_LAW = InstalledAcceptanceLaw(
+    coordinate=_artifact_law_coordinate(
+        "cruxible.provider.v7", "cruxible-provider-v7", semantic_revision=1
+    ),
+    artifact_kind="provider",
+    artifact_tag="cruxible-provider-v7",
+)
+# A Line binding provider operation secret slots. Lines without secret bindings stay v8.
+LINE_V9_ACCEPTANCE_LAW = InstalledAcceptanceLaw(
+    coordinate=_artifact_law_coordinate(
+        "cruxible.line.v9", "cruxible-line-v9", semantic_revision=1
+    ),
+    artifact_kind="line",
+    artifact_tag="cruxible-line-v9",
+)
 #: Formats a kind admits for a new artifact beside its NAMED_REFERENCE_FORMATS
 #: entry: each is written only for content the named format cannot hold.
 NAMED_REFERENCE_SUCCESSOR_FORMATS: dict[str, frozenset[str]] = {
     "query-definition": frozenset({"cruxible-query-definition-v4"}),
+    "provider": frozenset({"cruxible-provider-v7"}),
+    "line": frozenset({"cruxible-line-v9"}),
 }
 
 #: A governed move of the accepted head to another installed compiler along one
@@ -527,6 +545,8 @@ ACCEPTANCE_LAWS = AcceptanceLawRegistry(
     (
         *NAMED_REFERENCE_LAWS,
         QUERY_DEFINITION_V4_ACCEPTANCE_LAW,
+        PROVIDER_V7_ACCEPTANCE_LAW,
+        LINE_V9_ACCEPTANCE_LAW,
         NAMED_PROVIDER_IDENTITY_LAW,
         LIGHT_CAPTURE_CONTRACT_LAW,
         PROVIDER_V3_ACCEPTANCE_LAW,

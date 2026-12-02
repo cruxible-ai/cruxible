@@ -286,7 +286,7 @@ class LineSpec(_StrictLineModel):
     the parameters or any binding is a new Line digest and renews the grant.
     """
 
-    artifact_format: Literal["cruxible-line-v8"] = "cruxible-line-v8"
+    artifact_format: Literal["cruxible-line-v8", "cruxible-line-v9"] = "cruxible-line-v8"
     identity: ArtifactIdentity
     occurrence_epoch: int = Field(ge=1, le=2**63 - 1)
     procedure: ArtifactPin
@@ -312,6 +312,19 @@ class LineSpec(_StrictLineModel):
     _bindings = field_validator("bindings")(_binding_keys)
     _acquisition = field_validator("acquisition")(validate_acquisition_keys)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _default_secret_format(cls, data: object) -> object:
+        if isinstance(data, Mapping) and "artifact_format" not in data:
+            bindings = data.get("bindings")
+            if isinstance(bindings, Mapping) and any(
+                (isinstance(b, Mapping) and bool(b.get("secrets")))
+                or bool(getattr(b, "secrets", None))
+                for b in bindings.values()
+            ):
+                return {**data, "artifact_format": "cruxible-line-v9"}
+        return data
+
     @model_validator(mode="after")
     def _shape(self) -> "LineSpec":
         if self.identity.kind != "Line" or not _LINE_NAME_RE.fullmatch(self.identity.name):
@@ -320,6 +333,12 @@ class LineSpec(_StrictLineModel):
             raise ValueError("a Line pins one exact Procedure version with role procedure")
         if (self.trigger_input is None) != (self.trigger_event is None):
             raise ValueError("a trigger input and its accepted trigger_event come together")
+        has_secrets = any(binding.secrets for binding in self.bindings.values())
+        if (self.artifact_format == "cruxible-line-v9") != has_secrets:
+            raise ValueError(
+                "a Line binding provider secret slots is cruxible-line-v9; "
+                "one without secret bindings stays cruxible-line-v8"
+            )
         return self
 
     @property
@@ -1071,6 +1090,41 @@ def line_binding_problem(
             code, message = verdict.problem
             repair = binding_problem_repair(code, key, need.spelling, builtin=need.builtin)
             return (code, message if repair is None else with_repair(message, repair))
+        secret_problem = _binding_secret_problem(key, binding, operation, builtin=need.builtin)
+        if secret_problem is not None:
+            return secret_problem
+    return None
+
+
+def _binding_secret_problem(
+    slot: str,
+    binding: LineBinding,
+    operation: DeclaredOperation,
+    *,
+    builtin: bool,
+) -> tuple[str, str] | None:
+    if builtin and binding.secrets:
+        return (
+            "cruxible.line.secret_slot_undeclared",
+            f"Slot {slot!r} binds core builtin {binding.spelling}, which declares no secret slots.",
+        )
+    declared = {item.name: item for item in operation.secrets}
+    extra = sorted(set(binding.secrets) - set(declared))
+    if extra:
+        return (
+            "cruxible.line.secret_slot_undeclared",
+            f"Slot {slot!r} ({binding.spelling}) binds undeclared secret slot(s): {extra}; "
+            f"declared: {sorted(declared)}.",
+        )
+    missing = sorted(
+        name for name, spec in declared.items() if spec.required and name not in binding.secrets
+    )
+    if missing:
+        return (
+            "cruxible.line.secret_slot_unbound",
+            f"Slot {slot!r} ({binding.spelling}) leaves required secret slot(s) unbound: "
+            f"{missing}; bind each to a logical realm/name secret reference.",
+        )
     return None
 
 

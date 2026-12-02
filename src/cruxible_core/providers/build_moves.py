@@ -144,13 +144,35 @@ class ProviderBuildMove:
                 fitter=fitter,
             )
             if verdict.problem is None:
+                declared_secrets = {item.name: item for item in operation.secrets}
+                missing_secrets = sorted(
+                    name
+                    for name, spec in declared_secrets.items()
+                    if spec.required and name not in binding.secrets
+                )
+                if missing_secrets:
+                    reasons.append(
+                        f"{operation.name} requires unbound secret slot(s): {missing_secrets}"
+                    )
+                    continue
+                carried_secrets = {
+                    name: ref for name, ref in binding.secrets.items() if name in declared_secrets
+                }
                 if operation.name == old.name:
-                    return LineBinding(build=self.target, operation=operation.name)
+                    return LineBinding(
+                        build=self.target, operation=operation.name, secrets=carried_secrets
+                    )
                 fitting.append(operation)
             elif need.pin.name in operation.serves or need.builtin:
                 reasons.append(verdict.problem[1])
         if len(fitting) == 1:
-            return LineBinding(build=self.target, operation=fitting[0].name)
+            target_secret_names = {item.name for item in fitting[0].secrets}
+            carried_secrets = {
+                name: ref for name, ref in binding.secrets.items() if name in target_secret_names
+            }
+            return LineBinding(
+                build=self.target, operation=fitting[0].name, secrets=carried_secrets
+            )
         if fitting:
             raise ProviderBuildMoveRefused(
                 f"{self.target.target.name} serves slot {slot!r} ({need.spelling}) with several "
@@ -252,6 +274,11 @@ def _rebound_line(
     return render_line_spec(
         line.model_copy(
             update={
+                "artifact_format": (
+                    "cruxible-line-v9"
+                    if any(b.secrets for b in bindings.values())
+                    else "cruxible-line-v8"
+                ),
                 "bindings": bindings,
                 "lifecycle": ArtifactLifecycle(
                     predecessor_digest=line_spec_digest(previous).tagged

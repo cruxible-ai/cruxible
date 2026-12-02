@@ -188,7 +188,11 @@ class ProviderV1(_StrictProviderModel):
         # format is the single artifact of its name. ``/`` is outside the name
         # grammar, so the two spellings never collide.
         name, slash, build = self.identity.name.partition("/")
-        built = self.artifact_format in {PROVIDER_BUILD_FORMAT, "cruxible-provider-v6"}
+        built = self.artifact_format in {
+            PROVIDER_BUILD_FORMAT,
+            "cruxible-provider-v6",
+            "cruxible-provider-v7",
+        }
         if (
             self.identity.kind != "Provider"
             or not _PROVIDER_NAME_RE.fullmatch(name)
@@ -830,10 +834,25 @@ class ProviderBuild(Provider):
 class NamedProviderBuild(ProviderBuild):
     """A provider build as this release accepts it: named references and typed operations."""
 
-    artifact_format: Literal["cruxible-provider-v6"] = "cruxible-provider-v6"  # type: ignore[assignment]
+    artifact_format: Literal["cruxible-provider-v6", "cruxible-provider-v7"] = (
+        "cruxible-provider-v6"  # type: ignore[assignment]
+    )
     capture_contracts: tuple[ArtifactNameRef, ...] = ()
     capture_contract_digests: ClassVar[tuple[str, ...]] = ()  # type: ignore[misc]
     pins: ClassVar[tuple[ArtifactPin, ...]] = ()  # type: ignore[misc]
+
+    @model_validator(mode="before")
+    @classmethod
+    def _default_secret_format(cls, data: object) -> object:
+        if isinstance(data, Mapping) and "artifact_format" not in data:
+            ops = data.get("operations")
+            if isinstance(ops, (list, tuple)) and any(
+                (isinstance(op, Mapping) and bool(op.get("secrets")))
+                or bool(getattr(op, "secrets", ()))
+                for op in ops
+            ):
+                return {**data, "artifact_format": "cruxible-provider-v7"}
+        return data
 
     @field_validator("capture_contracts")
     @classmethod
@@ -844,6 +863,16 @@ class NamedProviderBuild(ProviderBuild):
         ):
             raise ValueError("Provider capture declarations must name sorted unique contracts")
         return value
+
+    @model_validator(mode="after")
+    def _secret_format(self) -> NamedProviderBuild:
+        has_secrets = any(op.secrets for op in self.operations)
+        if (self.artifact_format == "cruxible-provider-v7") != has_secrets:
+            raise ValueError(
+                "a Provider build declaring operation secret slots is cruxible-provider-v7; "
+                "one without secret slots stays cruxible-provider-v6"
+            )
+        return self
 
 
 class NamedProviderIdentity(ProviderV1):

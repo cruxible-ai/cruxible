@@ -160,6 +160,10 @@ def build_move_refusal(
             return "endpoints_widened"
         if new_op.may_truncate and not old_op.may_truncate:
             return "may_truncate_widened"
+        old_secret_names = {item.name for item in old_op.secrets}
+        new_secret_names = {item.name for item in new_op.secrets}
+        if not new_secret_names <= old_secret_names or binding.secrets != previous.secrets:
+            return "secrets_widened"
     return None
 
 

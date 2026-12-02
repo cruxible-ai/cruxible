@@ -35,7 +35,7 @@ from cruxible_client.contracts.errors import ExecutionError
 PROVIDER_RUNTIME_PROTOCOL = "2.0"
 #: The cruxible-providers commit the vendored contract fixture was taken from
 #: (``tests/fixtures/provider_runtime_contract_v2.json``).
-PROVIDER_RUNTIME_CONTRACT_COMMIT = "40e8a84ddddc2a43e00ae0a20ca4ec24f5a9f91f"
+PROVIDER_RUNTIME_CONTRACT_COMMIT = "c8bcb5ef0a8d17d6acbb928ca56c45be5999b7ba"
 PROVIDER_RUNTIME_DYNAMIC_ENDPOINT_FORMS = (
     "dynamic:target-from-configuration",
     "dynamic:target-from-run-input",
