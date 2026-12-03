@@ -67,7 +67,13 @@ from cruxible_client.contracts.workspace_layout import (
     ensure_workspace_directory,
     workspace_path,
 )
-from cruxible_client.contracts.write import WriteAccept, write_accept
+from cruxible_client.contracts.write import (
+    WriteAccept,
+    WriteOutcome,
+    WriteRequest,
+    WriteSourceRegistration,
+    write_accept,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from cruxible_client.authoring.sdk import Cruxible
@@ -249,6 +255,30 @@ class SourceMutationResult(_StrictSourceModel):
             extra = f" ({self.body_digest[:19]}..., {self.byte_length} bytes)"
         verb = "Accepted" if self.status == "landed" else "Proposed"
         return f"{verb} Source:{self.source_id}{extra}"
+
+
+class SourceBatchMutationResult(_StrictSourceModel):
+    """Outcome of multi-path `cruxible source add PATH [PATH ...]`."""
+
+    status: Literal["landed", "unchanged", "proposed", "would_land", "refused"]
+    source_ids: tuple[str, ...]
+    source_class: SourceClass = "workspace"
+    outcome: WriteOutcome | None = None
+    diagnostics: tuple[str, ...] = ()
+    coordinate: AcceptedCoordinate | None = None
+
+    def __str__(self) -> str:
+        if self.status == "refused":
+            detail = "; ".join(self.diagnostics) or "preflight refused"
+            return f"Refused {len(self.source_ids)} source(s): {detail}"
+        if self.status == "unchanged":
+            return f"Unchanged ({len(self.source_ids)} source(s) already registered): " + ", ".join(
+                self.source_ids
+            )
+        if self.status == "would_land":
+            return f"Dry run OK for {len(self.source_ids)} source(s): " + ", ".join(self.source_ids)
+        verb = "Accepted" if self.status == "landed" else "Proposed"
+        return f"{verb} {len(self.source_ids)} source(s): " + ", ".join(self.source_ids)
 
 
 # -- local root aliases (.cruxible/files.local.yaml) ---------------------------------
@@ -1697,6 +1727,67 @@ def source_ingest_for(
     )
 
 
+def _resolve_workspace_source_spec(
+    workspace: Path,
+    *,
+    file_path: str,
+    root: str,
+    source_id: str | None = None,
+    media_type: str | None = None,
+    surface: Literal["cli", "sdk", "mcp"] = "cli",
+    aliases: Mapping[str, Path] | None = None,
+) -> tuple[str, WorkspaceSourceSpec, str | None]:
+    """Validate and normalize one workspace source path into ``(source_id, spec, media_type)``."""
+
+    ws_root = workspace.expanduser().resolve()
+    resolved_aliases = aliases if aliases is not None else load_local_root_aliases(ws_root)
+    base_dir = resolved_aliases.get(root)
+    raw_p = Path(file_path).expanduser()
+    if raw_p.is_absolute():
+        resolved = raw_p.resolve()
+        if base_dir is None or not resolved.is_relative_to(base_dir):
+            raise SourceFileError(
+                "cruxible.doc.path_outside_workspace",
+                f"Path {file_path!r} is outside root {root!r}.",
+                repair_line=(
+                    "Snapshot the external file into CAS with "
+                    f"{catalog_step(surface, 'ingest', file_path)} (or SnapshotEvidence / "
+                    "--evidence-snapshot), or configure a root alias in "
+                    ".cruxible/files.local.yaml."
+                ),
+            )
+        rel_posix = resolved.relative_to(base_dir).as_posix()
+        chosen_media = media_type or media_type_for(resolved)
+    else:
+        if base_dir is not None:
+            resolved = (base_dir / raw_p).resolve()
+            if not resolved.is_relative_to(base_dir):
+                raise SourceFileError(
+                    "cruxible.doc.path_outside_workspace",
+                    f"Path {file_path!r} escapes root {root!r}.",
+                    repair_line=(
+                        f"Snapshot the external file into CAS with "
+                        f"{catalog_step(surface, 'ingest', file_path)} (or SnapshotEvidence / "
+                        "--evidence-snapshot)."
+                    ),
+                )
+            rel_posix = resolved.relative_to(base_dir).as_posix()
+            chosen_media = media_type or media_type_for(resolved)
+        else:
+            posix = PurePosixPath(file_path)
+            if posix.is_absolute() or any(part in ("", ".", "..") for part in posix.parts):
+                raise SourceFileError(
+                    "cruxible.source.path_invalid",
+                    f"Workspace path {file_path!r} must be a normalized repo-relative path.",
+                    repair_line="Use a clean POSIX path relative to the named root.",
+                )
+            rel_posix = posix.as_posix()
+            chosen_media = media_type or media_type_for(Path(rel_posix))
+    chosen_id = source_id or default_workspace_source_id(rel_posix, root=root)
+    source_path(chosen_id)
+    return chosen_id, WorkspaceSourceSpec(root=root, path=rel_posix), chosen_media
+
+
 def source_add_for(
     client: CruxibleClient,
     instance_id: str,
@@ -1763,54 +1854,14 @@ def source_add_for(
                 "Workspace sources require a repo-relative PATH.",
                 repair_line="Pass a workspace path: " + catalog_step(surface, "add", "PATH"),
             )
-        ws_root = workspace.expanduser().resolve()
-        aliases = load_local_root_aliases(ws_root)
-        base_dir = aliases.get(root)
-        raw_p = Path(file_path).expanduser()
-        if raw_p.is_absolute():
-            resolved = raw_p.resolve()
-            if base_dir is None or not resolved.is_relative_to(base_dir):
-                raise SourceFileError(
-                    "cruxible.doc.path_outside_workspace",
-                    f"Path {file_path!r} is outside root {root!r}.",
-                    repair_line=(
-                        "Snapshot the external file into CAS with "
-                        f"{catalog_step(surface, 'ingest', file_path)} (or SnapshotEvidence / "
-                        "--evidence-snapshot), or configure a root alias in "
-                        ".cruxible/files.local.yaml."
-                    ),
-                )
-            rel_posix = resolved.relative_to(base_dir).as_posix()
-            chosen_media = media_type or media_type_for(resolved)
-        else:
-            # Normalize relative path; refuse parent traversal escaping the root.
-            if base_dir is not None:
-                resolved = (base_dir / raw_p).resolve()
-                if not resolved.is_relative_to(base_dir):
-                    raise SourceFileError(
-                        "cruxible.doc.path_outside_workspace",
-                        f"Path {file_path!r} escapes root {root!r}.",
-                        repair_line=(
-                            f"Snapshot the external file into CAS with "
-                            f"{catalog_step(surface, 'ingest', file_path)} (or SnapshotEvidence / "
-                            "--evidence-snapshot)."
-                        ),
-                    )
-                rel_posix = resolved.relative_to(base_dir).as_posix()
-                chosen_media = media_type or media_type_for(resolved)
-            else:
-                posix = PurePosixPath(file_path)
-                if posix.is_absolute() or any(part in ("", ".", "..") for part in posix.parts):
-                    raise SourceFileError(
-                        "cruxible.source.path_invalid",
-                        f"Workspace path {file_path!r} must be a normalized repo-relative path.",
-                        repair_line="Use a clean POSIX path relative to the named root.",
-                    )
-                rel_posix = posix.as_posix()
-                chosen_media = media_type or media_type_for(Path(rel_posix))
-        chosen_id = source_id or default_workspace_source_id(rel_posix, root=root)
-        source_path(chosen_id)
-        spec = WorkspaceSourceSpec(root=root, path=rel_posix)
+        chosen_id, spec, chosen_media = _resolve_workspace_source_spec(
+            workspace,
+            file_path=file_path,
+            root=root,
+            source_id=source_id,
+            media_type=media_type,
+            surface=surface,
+        )
 
     member = SourceAuthoringPayload(
         source_id=chosen_id,
@@ -1836,6 +1887,132 @@ def source_add_for(
         source_id=chosen_id,
         source_class=spec.source_class,
         outcome=outcome,
+        diagnostics=diagnostics,
+        coordinate=coord,
+    )
+
+
+def source_add_many_for(
+    client: CruxibleClient,
+    instance_id: str,
+    *,
+    workspace: Path,
+    file_paths: Sequence[str],
+    root: str = "default",
+    media_type: str | None = None,
+    document_id: str | None = None,
+    replace: bool = False,
+    because: str | None = None,
+    dry_run: bool = False,
+    accept: WriteAccept = "if_allowed",
+    surface: Literal["cli", "sdk", "mcp"] = "cli",
+) -> SourceBatchMutationResult:
+    """Register multiple workspace paths atomically in one `WriteRequest(sources=...)` write.
+
+    Idempotent when paths are already registered live with matching specs:
+    unchanged paths are skipped and an all-unchanged call returns ``unchanged``
+    with zero new ledger generations.
+    """
+
+    if not file_paths:
+        raise SourceFileError(
+            "cruxible.source.path_required",
+            "Workspace sources require at least one repo-relative PATH.",
+            repair_line="Pass one or more workspace paths: " + catalog_step(surface, "add", "PATH"),
+        )
+    if document_id is not None and len(file_paths) > 1:
+        raise SourceFileError(
+            "cruxible.source.document_id_single_only",
+            "--document-id is only supported when registering a single source path.",
+            repair_line=(
+                "Omit --document-id for multi-path registration, or register each path "
+                "individually."
+            ),
+        )
+
+    ws_root = workspace.expanduser().resolve()
+    aliases = load_local_root_aliases(ws_root)
+    seen: dict[str, WriteSourceRegistration] = {}
+    ordered_regs: list[WriteSourceRegistration] = []
+    for raw_path in file_paths:
+        chosen_id, spec, chosen_media = _resolve_workspace_source_spec(
+            ws_root,
+            file_path=raw_path,
+            root=root,
+            source_id=None,
+            media_type=media_type,
+            surface=surface,
+            aliases=aliases,
+        )
+        reg = WriteSourceRegistration(
+            source_id=chosen_id,
+            spec=spec,
+            media_type=chosen_media,
+            document_id=document_id,
+            replace=replace,
+        )
+        prior = seen.get(chosen_id)
+        if prior is not None:
+            if (
+                prior.spec == reg.spec
+                and prior.media_type == reg.media_type
+                and prior.document_id == reg.document_id
+            ):
+                continue
+            raise SourceFileError(
+                "cruxible.source.conflict",
+                f"Multiple paths map to conflicting definitions for Source:{chosen_id}.",
+                repair_line="Register conflicting paths with explicit --id NAME separately.",
+            )
+        seen[chosen_id] = reg
+        ordered_regs.append(reg)
+
+    if len(ordered_regs) > 500:
+        raise SourceFileError(
+            "cruxible.source.too_many",
+            f"Cannot register {len(ordered_regs)} sources in one write (max 500).",
+            repair_line="Split the registration into batches of at most 500 paths.",
+        )
+
+    source_ids = tuple(reg.source_id for reg in ordered_regs)
+    rationale = because or (
+        f"{'Update' if replace else 'Register'} {len(ordered_regs)} workspace "
+        f"source{'' if len(ordered_regs) == 1 else 's'}."
+    )
+    request = WriteRequest(
+        because=rationale,
+        sources=tuple(ordered_regs),
+        dry_run=dry_run,
+        accept=accept,
+        surface=surface,
+        full_coordinate=True,
+    )
+    write_outcome = client.write(instance_id, request=request)
+    status_map: dict[str, Literal["landed", "unchanged", "proposed", "would_land", "refused"]] = {
+        "accepted": "landed",
+        "unchanged": "unchanged",
+        "awaiting_approval": "proposed",
+        "would_accept": "would_land",
+        "would_await_approval": "would_land",
+        "refused": "refused",
+        "would_refuse": "refused",
+    }
+    mapped_status = status_map[write_outcome.status]
+    diagnostics: tuple[str, ...] = ()
+    if mapped_status == "refused" and write_outcome.refusal is not None:
+        diagnostics = (f"{write_outcome.refusal.code}: {write_outcome.refusal.message}",)
+    coord = (
+        None
+        if write_outcome.accepted_coordinate is None
+        else AcceptedCoordinate.model_validate(
+            write_outcome.accepted_coordinate.model_dump(mode="json")
+        )
+    )
+    return SourceBatchMutationResult(
+        status=mapped_status,
+        source_ids=source_ids,
+        source_class="workspace",
+        outcome=write_outcome,
         diagnostics=diagnostics,
         coordinate=coord,
     )
@@ -1979,6 +2156,35 @@ class Sources:
         self._observe_landing(result.coordinate)
         return result
 
+    def add_many(
+        self,
+        paths: Sequence[str | Path],
+        *,
+        root: str = "default",
+        media_type: str | None = None,
+        replace: bool = False,
+        because: str | None = None,
+        dry_run: bool = False,
+        accept: WriteAccept = "if_allowed",
+    ) -> SourceBatchMutationResult:
+        """Register multiple workspace paths atomically in one ledger write."""
+
+        result = source_add_many_for(
+            self._cx._client,
+            self._cx._instance_id,
+            workspace=self._cx._workspace_root,
+            file_paths=tuple(str(item) for item in paths),
+            root=root,
+            media_type=media_type,
+            replace=replace,
+            because=because,
+            dry_run=dry_run,
+            accept=accept,
+            surface="sdk",
+        )
+        self._observe_landing(result.coordinate)
+        return result
+
     def remove(
         self,
         source_id: str,
@@ -2112,6 +2318,7 @@ __all__ = [
     "SOURCES_LOCAL_FILE_PATH",
     "ParsedSourceFile",
     "SourceApplyResult",
+    "SourceBatchMutationResult",
     "SourceExportResult",
     "SourceFileEntry",
     "SourceFileError",
@@ -2130,6 +2337,7 @@ __all__ = [
     "resolve_workspace_sources",
     "resolve_workspace_sources_with_known",
     "source_add_for",
+    "source_add_many_for",
     "source_apply_for",
     "source_export_for",
     "source_file_to_file_catalog",

@@ -1067,9 +1067,9 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
         "read_commands", "get_by_ref", "Read one governed thing by reference, values first."
     ),
     "backlinks": _command(
-        "playbill",
+        "read_commands",
         "backlinks",
-        "What points into a Subject, ClaimType, Procedure or workspace section.",
+        "What points into a Subject, ClaimType, Procedure, file/source, or workspace section.",
     ),
     "section": _command(
         "playbill", "section_read", "Read one section of a catalogued file: FILE#Heading/Path."

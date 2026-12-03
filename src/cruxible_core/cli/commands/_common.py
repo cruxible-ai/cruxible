@@ -326,6 +326,35 @@ def echo_preview_next(status: str, coordinate: Any) -> None:
 #: Change-control parameters the follow-up command spells itself.
 _CHANGE_CONTROL_PARAMS = frozenset({"dry_run", "at", "yes", "output_json"})
 
+_RERUN_ROOT_SELECTORS = (
+    ("server_url", "--server-url"),
+    ("server_socket", "--server-socket"),
+    ("instance_id", "--instance-id"),
+    ("principal_id", "--principal-id"),
+    ("env_file", "--env-file"),
+)
+
+
+def _rerun_selectors() -> list[str]:
+    """The non-secret root selectors given on this command line, as argv tokens."""
+
+    ctx = click.get_current_context(silent=True)
+    if ctx is None:
+        return []
+    root = ctx.find_root()
+    argv: list[str] = []
+    for name, flag in _RERUN_ROOT_SELECTORS:
+        if root.get_parameter_source(name) != click.core.ParameterSource.COMMANDLINE:
+            continue
+        value = root.params.get(name)
+        if value not in (None, ""):
+            argv.extend([flag, str(value)])
+    if root.get_parameter_source(
+        "no_workspace"
+    ) == click.core.ParameterSource.COMMANDLINE and root.params.get("no_workspace"):
+        argv.append("--no-workspace")
+    return argv
+
 
 def commit_command(pin: str) -> str | None:
     """This invocation as the exact command that commits its preview at ``pin``.
@@ -339,7 +368,6 @@ def commit_command(pin: str) -> str | None:
     ctx = click.get_current_context(silent=True)
     if ctx is None:
         return None
-    from cruxible_core.cli.commands.playbill import _rerun_selectors
 
     chain: list[click.Context] = []
     node: click.Context | None = ctx

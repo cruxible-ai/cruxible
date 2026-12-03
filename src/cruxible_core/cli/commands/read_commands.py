@@ -1,4 +1,4 @@
-"""Thin read CLI commands (``orient``, ``query``, ``get``, ``next``, ``since``).
+"""Thin read CLI commands (``orient``, ``query``, ``get``, ``next``, ``since``, ``backlinks``).
 
 Kept separate from ``playbill.py`` so common read invocations avoid loading
 authoring, signing, block-detach, kit, and procedure command modules.
@@ -310,6 +310,26 @@ def _local_workspace_root(
             )
     return _LocalWorkspaceResult(
         workspace_root=found.root, note=note, source=found.source, git_root=git_root
+    )
+
+
+def _emit_git_workspace_note(resolution: _LocalWorkspaceResult) -> None:
+    _root_ctx_obj()["git_workspace_note"] = (
+        None
+        if resolution.note is None
+        else contracts.GitWorkspaceNote(
+            code=resolution.note.code,
+            cwd_workspace_root=str(resolution.note.cwd_workspace_root),
+            inherited_workspace_root=str(resolution.note.inherited_workspace_root),
+        )
+    )
+    if resolution.note is None:
+        return
+    note = resolution.note
+    click.echo(
+        f"Note [{note.code}]: CWD worktree {str(note.cwd_workspace_root)!r} takes "
+        f"precedence over inherited Git worktree {str(note.inherited_workspace_root)!r}.",
+        err=True,
     )
 
 
@@ -1085,14 +1105,14 @@ def query_group(
         again = _without_cursor(ctx.meta.get("playbill_query_args", []))
         click.echo(
             f"truncated: {result.remaining} more row{'' if result.remaining == 1 else 's'}; "
-            "next: cruxible query "
+            "narrow with --where field=value; next: cruxible query "
             + " ".join(shlex.quote(item) for item in again)
             + f" --cursor {result.next_cursor}"
         )
     elif result.truncated:
         click.echo(
             f"truncated: capped at {', '.join(result.capped) or 'the server cap'}; "
-            "narrow the query with --where"
+            "narrow the query with --where field=value"
         )
 
 
@@ -1457,7 +1477,124 @@ def orient(
             click.echo(f"SDK: cruxible python SCRIPT (types: {WORLD_STUB_PATH})")
 
 
+# -- backlinks ----------------------------------------------------------------
+
+
+@click.command("backlinks")
+@click.argument("ref", required=False)
+@click.option(
+    "--file",
+    "file_ref",
+    default=None,
+    help=(
+        "PATH or source_id: live Claims citing that file or governed source "
+        "(whole-file, line-span, anchor, snapshot, or section; instead of REF)."
+    ),
+)
+@click.option(
+    "--section",
+    "section_ref",
+    default=None,
+    help="FILE#Heading/Path: the Claims resting on that workspace section (instead of REF).",
+)
+@click.option("--limit", type=click.IntRange(1, 100), default=25, show_default=True)
+@click.option("--cursor", default=None, help="next_cursor of the previous page.")
+@click.option("--at", "at_oid", default=None, help="Accepted git oid or generation; default head.")
+@click.option(
+    "--workspace-root",
+    default=".",
+    show_default=True,
+    type=click.Path(file_okay=False),
+    help="Workspace whose files section rows are checked against for drift.",
+)
+@full_ids_option
+@json_option
+@handle_errors
+def backlinks(
+    ref: str | None,
+    file_ref: str | None,
+    section_ref: str | None,
+    limit: int,
+    cursor: str | None,
+    at_oid: str | None,
+    workspace_root: str,
+    output_json: bool,
+) -> None:
+    """What points into REF, --file PATH, or --section FILE#Heading/Path.
+
+    REF is a Subject (kind/id) -- the notes about it, Documents linked about
+    it, and the workspace sections its live Claims cite -- or a ClaimType or
+    Procedure: the Documents that guide it. --file PATH (or source_id) lists
+    every live Claim citing that workspace file or governed source across
+    whole-file, line-span, anchor, snapshot, and section citations. --section
+    FILE#Heading/Path lists the live Claims resting on that section. Each
+    section row says whether it changed since it was cited, against the file
+    in the workspace now.
+    """
+
+    from pydantic import ValidationError
+
+    from cruxible_client.authoring.backlink_sections import observe_drift, section_source
+    from cruxible_client.contracts.backlinks import BacklinksRequest
+    from cruxible_client.contracts.get_text import backlink_line, file_ref_shown
+
+    targets = sum(item is not None for item in (ref, file_ref, section_ref))
+    if targets != 1:
+        raise click.UsageError("pass REF, --file PATH, or --section FILE#Heading/Path")
+    workspace = Path(workspace_root)
+    section_parts: tuple[str, tuple[str, ...]] | None = None
+    if section_ref is not None:
+        path, mark, rest = section_ref.partition("#")
+        heading = tuple(item for item in rest.split("/") if item)
+        if not path or not mark or not heading:
+            raise click.UsageError("--section takes FILE#Heading/Path")
+        section_parts = (path, heading)
+
+    def _run_backlinks(client: Any, instance_id: str) -> tuple[Any, Mapping[str, str]]:
+        fields: dict[str, Any] = {"ref": ref}
+        if file_ref is not None:
+            fields = {
+                "file": section_source(workspace, file_ref, client=client, instance_id=instance_id),
+            }
+        elif section_parts is not None:
+            src_path, heading = section_parts
+            fields = {
+                "file": section_source(workspace, src_path, client=client, instance_id=instance_id),
+                "section": heading,
+            }
+        try:
+            req = BacklinksRequest(
+                **fields,
+                limit=limit,
+                cursor=cursor,
+                at=at_oid,
+                surface="cli",
+                full_ids=full_ids_requested(),
+            )
+        except ValidationError as exc:
+            raise click.UsageError(str(exc)) from None
+        raw = client.backlinks(instance_id, request=req)
+        observed = observe_drift(raw, workspace, client=client, instance_id=instance_id)
+        paths = _display_file_paths(workspace, client=client, instance_id=instance_id)
+        return observed, paths
+
+    result, file_paths = _server_call(_run_backlinks, command_name="cruxible backlinks")
+    if output_json:
+        _emit_json(result.model_dump(mode="json", exclude_none=True))
+        return
+    click.echo(
+        f"backlinks of {file_ref_shown(result.target, file_paths)} "
+        f"(generation {result.coordinate.generation}, "
+        f"{result.coordinate.git_oid}): {len(result.links)}"
+    )
+    for link in result.links:
+        click.echo("  " + backlink_line(link, file_paths=file_paths))
+    if result.next_cursor is not None:
+        click.echo(f"next: cruxible backlinks ... --cursor {result.next_cursor}")
+
+
 __all__ = [
+    "backlinks",
     "get_by_ref",
     "next_work",
     "orient",

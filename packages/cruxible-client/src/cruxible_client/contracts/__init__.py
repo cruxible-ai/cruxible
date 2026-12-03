@@ -1089,10 +1089,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "INBOX_ITEM_MAX_BYTES": ("cruxible_client.contracts.line_inbox", "INBOX_ITEM_MAX_BYTES"),
     "INBOX_LIST_DEFAULT_LIMIT": (
-        "cruxible_client.contracts.line_inbox",
+        "cruxible_client.contracts._read_limits",
         "INBOX_LIST_DEFAULT_LIMIT",
     ),
-    "INBOX_LIST_MAX_LIMIT": ("cruxible_client.contracts.line_inbox", "INBOX_LIST_MAX_LIMIT"),
+    "INBOX_LIST_MAX_LIMIT": ("cruxible_client.contracts._read_limits", "INBOX_LIST_MAX_LIMIT"),
     "INBOX_RECENT_DISPOSITIONS": (
         "cruxible_client.contracts.line_inbox",
         "INBOX_RECENT_DISPOSITIONS",

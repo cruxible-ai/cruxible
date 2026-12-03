@@ -1367,7 +1367,12 @@ def register_tools(
         ] = None,
         file: Annotated[
             str | None,
-            Field(description="With section: a workspace file; its Claims resting on it."),
+            Field(
+                description=(
+                    "A workspace file path or governed source_id; alone for all live Claims "
+                    "citing that file/source, or with section for one workspace section."
+                )
+            ),
         ] = None,
         section: Annotated[
             list[str] | None, Field(description="The heading path, as a list.")

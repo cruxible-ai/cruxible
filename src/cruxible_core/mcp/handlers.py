@@ -1670,8 +1670,8 @@ def handle_playbill_backlinks(
             )
         except ValidationError as exc:
             raise DataValidationError(
-                'Invalid backlinks request; example: {"ref": "kind/id"} or '
-                '{"file": "notes.md", "section": ["Triage"]}',
+                'Invalid backlinks request; example: {"ref": "kind/id"}, '
+                '{"file": "notes.md"}, or {"file": "notes.md", "section": ["Triage"]}',
                 errors=[
                     f"$.{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
                     for error in exc.errors(include_url=False)
