@@ -37,7 +37,13 @@ from cruxible_core.cli.commands._common import (
     brief_option,
     json_option,
 )
-from cruxible_core.cli.handles import echo_human, full_ids_option, handles_shown, short_handles
+from cruxible_core.cli.handles import (
+    echo_human,
+    full_ids_option,
+    full_ids_requested,
+    handles_shown,
+    short_handles,
+)
 from cruxible_core.cli.main import handle_errors
 from cruxible_core.cli.payloads import PayloadFile
 from cruxible_core.cli.payloads import model_field_errors as _model_field_errors
@@ -463,6 +469,7 @@ def get_by_ref(
                 "limit": limit,
                 "cursor": cursor,
                 "field": field_name,
+                "full_ids": full_ids_requested(),
             }
         )
     except (ValidationError, ValueError) as exc:
@@ -496,13 +503,19 @@ def get_by_ref(
     if output_json:
         if claim_summary and proof is not None:
             result = result.model_copy(
-                update={"proof": claim_proof_summary(proof, based_on_context=context)}
+                update={
+                    "proof": claim_proof_summary(
+                        proof, based_on_context=context, short_ids=not full_ids_requested()
+                    )
+                }
             )
         _emit_json(result.model_dump(mode="json"))
         return
     if claim_summary and proof is not None:
         echo_human(f"{result.ref}  ({result.coordinate.git_oid})")
-        for line in claim_proof_summary_lines(proof, based_on_context=context):
+        for line in claim_proof_summary_lines(
+            proof, based_on_context=context, short_ids=not full_ids_requested()
+        ):
             echo_human(line)
         return
     _emit_get_text(result, evidence_erased=_stale_claim_evidence_erased(request, result))
@@ -863,6 +876,7 @@ def _follow_entry(spec: str, option: str) -> dict[str, str]:
     is_flag=True,
     help="Show every cell whole (by default a cell past 60 characters is cut; ids never are).",
 )
+@full_ids_option
 @json_option
 @click.pass_context
 @handle_errors
@@ -1000,6 +1014,8 @@ def query_group(
         except ValueError as exc:
             raise click.BadParameter(str(exc), param_hint="--budgets") from exc
     try:
+        if full_ids_requested():
+            fields["full_ids"] = True
         request = QueryRequest.model_validate(fields)
     except ValidationError as exc:
         raise click.ClickException(f"invalid query: {_validation_problems(exc)}") from exc
@@ -1170,6 +1186,7 @@ def next_work(
             since_result_digest=since_result_digest,
             limit=limit,
             cursor=cursor,
+            full_ids=full_ids_requested(),
         )
 
     result = _server_call(
@@ -1332,6 +1349,7 @@ def since(
     ),
 )
 @click.option("--evaluation-time", default=None, help="Explicit ISO-8601 evaluation time.")
+@full_ids_option
 @json_option
 @handle_errors
 def orient(
@@ -1366,6 +1384,7 @@ def orient(
             evaluation_time=evaluation_time,
             surface="cli",
             vocabulary_at=vocabulary_at,
+            full_ids=full_ids_requested(),
         ),
         command_name="cruxible orient",
     )

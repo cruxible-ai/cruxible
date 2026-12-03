@@ -89,6 +89,13 @@ from cruxible_client.contracts.captures import (
     foreign_source_capture_contract,
     observed_content,
 )
+from cruxible_client.contracts.claim_handles import (
+    CLAIM_FULL_RE,
+    CLAIM_PREFIX_RE,
+    distinguishing_claim_handles,
+    parse_claim_slot_ref,
+    short_claim_id,
+)
 from cruxible_client.contracts.claim_type_structure import ClaimRole
 from cruxible_client.contracts.claim_types import (
     ClaimInverseObjectKey,
@@ -881,7 +888,7 @@ class _Planner:
         subject_path_value: str,
         predicate: str,
         live: tuple[_SlotClaim, ...],
-        verb: Literal["set", "retire"] = "set",
+        verb: Literal["set", "retire", "rebind"] = "set",
     ) -> None:
         """Refuse when the slot moved after the writer's read coordinate (decision a, Q05)."""
 
@@ -916,7 +923,7 @@ class _Planner:
             repair=self._slot_changed_repair(verb, subject),
         )
 
-    def _slot_changed_repair(self, verb: Literal["set", "retire"], subject: str) -> str:
+    def _slot_changed_repair(self, verb: Literal["set", "retire", "rebind"], subject: str) -> str:
         """Read the slot again and repeat the change at the new head; a set may contest."""
 
         surface = self.request.surface
@@ -930,6 +937,8 @@ class _Planner:
         read = _render_get(surface, subject)
         if verb == "retire":
             return f"Read it again ({read}); if it should still end, {again}"
+        if verb == "rebind":
+            return f"Read it again ({read}); if it should still be re-bound, {again}"
         return (
             f"Read it again ({read}); to replace what it holds now, {again}, or set it "
             f"with {_option(surface, 'contend')} to contest it"
@@ -1782,7 +1791,15 @@ class _Planner:
             created = based_on_created_slot(name)
             slot = None if created is not None else based_on_slot(name)
             if created is None and slot is None:
-                resolved.add(name)
+                resolved.add(
+                    self._resolve_claim_prefix(
+                        name,
+                        index=index,
+                        path=path,
+                        not_found_code="cruxible.write.based_on_not_found",
+                        ambiguous_code="cruxible.write.based_on_ambiguous",
+                    )
+                )
                 continue
             landing: _Bound | None
             if created is not None:
@@ -3244,6 +3261,128 @@ class _Planner:
 
         return self._revising_claims
 
+    def _resolve_claim_prefix(
+        self,
+        raw_id: str,
+        *,
+        index: int,
+        path: str,
+        not_found_code: str = "cruxible.write.claim_not_found",
+        ambiguous_code: str = "cruxible.write.claim_ambiguous",
+    ) -> str:
+        """Resolve a full ``CLM-<32 hex>`` or unique ``CLM-<4..31 hex>`` prefix to 32-hex."""
+
+        bare = _bare(raw_id)
+        if CLAIM_FULL_RE.fullmatch(bare):
+            return bare
+        if not CLAIM_PREFIX_RE.fullmatch(bare):
+            raise _refuse(
+                not_found_code,
+                f"no accepted Claim {bare}",
+                change=index,
+                repair="Name a live Claim as kind/id#field or CLM-<12+ hex>",
+                field_path=path,
+            )
+        lower = f"Claim:{bare}"
+        with self.instance.bind_accepted_projection(self.head) as projection:
+            rows = projection.typed.connection.execute(
+                "SELECT identity FROM claims WHERE identity >= ? AND identity < ? "
+                "ORDER BY identity LIMIT ?",
+                (lower, lower + "\uffff", 11),
+            ).fetchall()
+        matches = [str(row[0]).removeprefix("Claim:") for row in rows]
+        if not matches:
+            raise _refuse(
+                not_found_code,
+                f"no accepted Claim matches prefix {bare}",
+                change=index,
+                repair="Name a live Claim as kind/id#field or a unique CLM-<12+ hex> handle",
+                field_path=path,
+            )
+        if len(matches) > 1:
+            candidates = distinguishing_claim_handles(matches[:10])
+            raise _refuse(
+                ambiguous_code,
+                f"prefix {bare!r} matches {len(matches)} Claims; name a longer prefix",
+                change=index,
+                candidates=candidates,
+                repair="Name one of the listed Claims, or pass kind/id#field",
+                field_path=path,
+            )
+        return matches[0]
+
+    def _resolve_slot_claim_for_rebind(
+        self,
+        target: SlotRef,
+        *,
+        index: int,
+        path: str,
+    ) -> str:
+        """Resolve ``kind/id#field`` or ``SlotRef`` to the single live Claim to re-bind."""
+
+        subject_ref = target.subject if target.subject is not None else self.request.subject
+        if subject_ref is None:
+            raise _refuse(
+                "cruxible.write.subject_missing",
+                "rebind target names a field without a Subject",
+                change=index,
+                repair="Pass kind/id#field, or set a top-level subject on the write",
+                field_path=path,
+            )
+        owner = _named(subject_ref)
+        kind, _subject_id, subject_path = self.resolve_subject(owner, index=index, path=path)
+        info = self.resolve_field(kind, target.field, index=index, path=path)
+        name = self.field_name(info, kind)
+        live = (
+            self.slot_claims(subject_path, info.predicate)
+            if self.subject_exists(subject_path)
+            else ()
+        )
+        self.check_slot_unchanged(
+            index=index,
+            subject=owner,
+            field_name=name,
+            subject_path_value=subject_path,
+            predicate=info.predicate,
+            live=live,
+            verb="rebind",
+        )
+        if not live:
+            raise _refuse(
+                "cruxible.write.slot_empty",
+                f"{owner}#{name} holds no live Claim to re-bind",
+                change=index,
+                repair=f"Read it first: {_render_get(self.request.surface, owner)}",
+                field_path=path,
+            )
+        if target.value is not None:
+            (wanted,) = self.expected_keys(
+                info, target.value, index=index, field_name=name, path=f"{path}.value"
+            )
+            named = [item for item in live if _value_key(item.value) == wanted]
+            if not named:
+                held = [summary_value(item.value) for item in live]
+                raise _refuse(
+                    "cruxible.write.value_not_present",
+                    f"{owner}#{name} does not hold {_brief_shown(target.value)}; "
+                    f"it holds {_brief_shown(held[0] if len(held) == 1 else held)}",
+                    change=index,
+                    candidates=distinguishing_claim_handles([item.claim_id for item in live]),
+                    repair="Name one of the values it holds, or re-bind a listed Claim by handle",
+                    field_path=f"{path}.value",
+                )
+            live = tuple(named)
+        if len(live) > 1:
+            raise _refuse(
+                "cruxible.write.slot_ambiguous",
+                f"{owner}#{name} holds {len(live)} live Claims; name one Claim handle to re-bind",
+                change=index,
+                candidates=distinguishing_claim_handles([item.claim_id for item in live]),
+                repair="Re-bind one of the listed Claim handles",
+                field_path=path,
+            )
+        return live[0].claim_id
+
     def _live_claim(self, index: int, claim_id: str, *, path: str) -> ClaimArtifact:
         """One live Claim by ID at the head, refusing when it moved since the read."""
 
@@ -3410,9 +3549,20 @@ class _Planner:
 
         prefix = f"changes[{index}]"
         assert change.target is not None, "from_capture re-binds are expanded before planning"
-        claim_id = _bare(change.target)
+        raw_target = change.target
+        if isinstance(raw_target, SlotRef):
+            claim_id = self._resolve_slot_claim_for_rebind(
+                raw_target, index=index, path=f"{prefix}.target"
+            )
+        elif (slot := parse_claim_slot_ref(raw_target)) is not None:
+            claim_id = self._resolve_slot_claim_for_rebind(
+                SlotRef(subject=slot[0], field=slot[1]), index=index, path=f"{prefix}.target"
+            )
+        else:
+            claim_id = self._resolve_claim_prefix(raw_target, index=index, path=f"{prefix}.target")
         replacing = self._rebind_from.get(index)
-        retire_repair = f"Retire it: {_render_write_call(self.request.surface, 'retire', claim_id)}"
+        retire_call = _render_write_call(self.request.surface, "retire", short_claim_id(claim_id))
+        retire_repair = f"Retire it: {retire_call}"
         claim = self._live_claim(index, claim_id, path=f"{prefix}.target")
         statement = claim.statement
         evidence = change.evidence
@@ -3994,6 +4144,8 @@ class _Planner:
 
         prefix = f"changes[{index}].target"
         target = change.target
+        if isinstance(target, str) and (parsed_slot := parse_claim_slot_ref(target)) is not None:
+            target = SlotRef(subject=parsed_slot[0], field=parsed_slot[1])
         if isinstance(target, SlotRef):
             owner = _named(target.subject)
             kind, _subject_id, path = self.resolve_subject(
@@ -4058,7 +4210,7 @@ class _Planner:
                     field_path=prefix,
                 )
             return live[0].claim_id, owner, name, info.predicate, live[0].value
-        claim_id = _bare(target)
+        claim_id = self._resolve_claim_prefix(target, index=index, path=prefix)
         content = self.instance.blob_at(self.head.git_oid, claim_path(claim_id))
         if content is None:
             raise _refuse(
@@ -4957,7 +5109,11 @@ def _final_key(key: PendingKey) -> KeyTuple | None:
 def _names_subject(change: RetireChange) -> bool:
     """Whether a retire names a Subject (kind/id) rather than a Claim or a slot."""
 
-    return isinstance(change.target, str) and not _CLAIM_ID.fullmatch(change.target)
+    return (
+        isinstance(change.target, str)
+        and not _CLAIM_ID.fullmatch(change.target)
+        and parse_claim_slot_ref(change.target) is None
+    )
 
 
 def _render_write_call(surface: ReadSurface, verb: Literal["set", "retire"], *operands: str) -> str:
@@ -5298,6 +5454,10 @@ def service_playbill_write(
             outcome = outcome.model_copy(update={"accepted_coordinate": _full(pinned)})
     if outcome.hint is None and _all_uncovered(outcome):
         outcome = outcome.model_copy(update={"hint": ALL_UNCOVERED_HINT})
+    if not request.full_ids:
+        from cruxible_core.service.claims.shorten_payloads import shorten_write_outcome
+
+        outcome = shorten_write_outcome(outcome)
     return outcome
 
 

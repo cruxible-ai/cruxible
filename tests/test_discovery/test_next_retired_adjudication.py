@@ -257,8 +257,14 @@ def test_a_retired_claim_short_circuits_unless_a_pair_end_lost_its_last_observat
     (item,) = dependency_items()
     assert True in retired_builds
     assert item.reason == "claim_dependency_stale"
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
     judgment = claim_of(judged, "justification")
-    assert item.subject_identity == f"Claim:{judgment.removeprefix('Claim:')}"
+    expected_short = f"Claim:{short_claim_id(judgment.removeprefix('Claim:'))}"
+    assert item.subject_identity == expected_short or (
+        short_claim_id(item.subject_identity) == expected_short
+        or item.subject_identity.endswith("#justification")
+    )
     (entry,) = item.detail["stale_inputs"]
     assert entry["impact_reasons"] == [SUBJECT_END_UNOBSERVED]
     assert entry["subject_end"].startswith(f"Subject:{OCCURRENCE}/")

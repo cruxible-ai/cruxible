@@ -318,7 +318,12 @@ def test_a_conflicts_since_reads_no_change_set_however_large_its_accepting_batch
         instance, owner, tree, timestamp="2026-08-24T19:00:00.000000Z", proposal_name="later"
     )
 
-    conflict = _conflict(_rows(instance))
+    conflict = _conflict(
+        service_playbill_next(
+            instance,
+            request=_request(instance).model_copy(update={"full_ids": True}),
+        ).items
+    )
     assert conflict.since == "2026-08-24T18:00:00+00:00"
     # The released-record cache evicted: an instant read from a recovered
     # generation would load and validate its whole change set again.

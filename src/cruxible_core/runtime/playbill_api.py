@@ -1357,6 +1357,7 @@ def playbill_orient(
     surface: OrientSurface = "cli",
     caller_tools: tuple[str, ...] | None = None,
     vocabulary_at: str | None = None,
+    full_ids: bool = False,
 ) -> OrientResult:
     """The orient map; the caller is whoever ``whoami`` resolves the transport to."""
 
@@ -1394,6 +1395,7 @@ def playbill_orient(
         ),
         consumers_running=get_playbill_manager().consumer_runner.running,
         vocabulary_at=vocabulary_at,
+        full_ids=full_ids,
     )
 
 

@@ -175,8 +175,10 @@ def test_query_cells_show_the_slot_answer_and_name_each_claims_status(tmp_path: 
     ).rows
     assert sorted(row["status"]) == ["blocked", "ready"]
     # Each cell's Claims are typed QueryClaim entries, not loose dicts.
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
     cell = {item.value: item for item in row["claims"]["status"]}
-    assert cell["ready"].claim == winner and cell["ready"].status == "accepted"
+    assert cell["ready"].claim == short_claim_id(winner) and cell["ready"].status == "accepted"
     assert cell["blocked"].status in {"overturned", "ineligible"}
     assert {item.role for item in cell.values()} <= {"normative", "observation"}
 

@@ -40,6 +40,7 @@ from cruxible_client.contracts.captures import (
 from cruxible_client.contracts.captures import (
     contract_source_kinds,
 )
+from cruxible_client.contracts.claim_handles import distinguishing_claim_handles
 from cruxible_client.contracts.claim_reads import ClaimValueRecord, ClaimValuesRequest
 from cruxible_client.contracts.claim_types import (
     ClaimType,
@@ -848,7 +849,7 @@ def _resolve_slot_single_claim(
             context={"ref": resolved.display, "field": resolved.slot_field},
         )
     if len(live_identities) > 1:
-        candidates = tuple(_name(item) for item in live_identities[:_MAX_CANDIDATES])
+        candidates = distinguishing_claim_handles(live_identities[:_MAX_CANDIDATES])
         count_text = (
             f"more than {_MAX_CANDIDATES}"
             if len(live_identities) > _MAX_CANDIDATES
@@ -1374,7 +1375,7 @@ def _resolve_claim(projection: Any, name: str, *, ref: str, surface: ReadSurface
     if not matches:
         raise _not_found("Claim with prefix", ref, (), surface=surface)
     if len(matches) > 1:
-        raise _ambiguous(ref, [_name(item) for item in matches])
+        raise _ambiguous(ref, distinguishing_claim_handles(matches[:_MAX_CANDIDATES]))
     row = _envelope(projection, matches[0])
     return ResolvedRef("claim", matches[0], _name(matches[0]), row.path if row else None)
 
@@ -4336,14 +4337,18 @@ def service_playbill_get_with_path(
 ) -> tuple[GetResult, str | None]:
     """Resolve one reference, answer it at ``detail``, and return its ledger consumption path."""
 
+    from cruxible_core.service.claims.shorten_payloads import shorten_get_result
+
     if request.ref.startswith("file:"):
         from cruxible_core.service.authoring.doc_writes import read_doc_edits
 
         return read_doc_edits(instance, request=request, access=access), None
     if request.detail == "backlinks":
-        return _get_backlinks_with_path(instance, request, access=access)
+        res, path = _get_backlinks_with_path(instance, request, access=access)
+        return (res if request.full_ids else shorten_get_result(res)), path
     if request.detail == "notes":
-        return _get_notes_with_path(instance, request, access=access)
+        res, path = _get_notes_with_path(instance, request, access=access)
+        return (res if request.full_ids else shorten_get_result(res)), path
     continuation, at = _history_continuation(instance, request)
     coordinate = resolve_read_coordinate(instance, at)
     evaluation_time = (
@@ -4618,7 +4623,10 @@ def service_playbill_get_with_path(
         evaluation_time=evaluation_time,
         **fields,
     )
-    return result, _consumed_ledger_path(target)
+    consumed_path = _consumed_ledger_path(target)
+    if not request.full_ids:
+        result = shorten_get_result(result)
+    return result, consumed_path
 
 
 def service_playbill_get(
@@ -4674,6 +4682,7 @@ def _get_backlinks_with_path(
         cursor=request.cursor,
         at=request.at,
         surface=request.surface,
+        full_ids=request.full_ids,
     )
     resolved, coordinate = resolve_backlink_target(instance, backlinks_request, access=access)
     allowed = (

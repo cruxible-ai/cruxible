@@ -463,6 +463,7 @@ def orient(
             "vocabulary_file then says how many definitions it is behind."
         ),
     ),
+    full_ids: bool = Query(default=False),
 ) -> contracts.OrientResult:
     coordinate = _coordinate(git_oid, semantic_root, generation_root, compiler_digest)
     if at is not None and coordinate is not None:
@@ -478,6 +479,7 @@ def orient(
         surface=surface,
         caller_tools=None if caller_tools is None else tuple(name for name in caller_tools if name),
         vocabulary_at=vocabulary_at,
+        full_ids=full_ids,
     )
 
 

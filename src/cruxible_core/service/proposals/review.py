@@ -1056,7 +1056,10 @@ def _review_blast_radius(
             target.get("kind") == "slot" and target.get("subject_path") in created_subjects
         ):
             targets.append(target)
-    return proposal_blast_radius(instance, targets)
+    from cruxible_core.service.claims.shorten_payloads import shorten_blast_radius
+
+    blast = proposal_blast_radius(instance, targets)
+    return None if blast is None else shorten_blast_radius(blast)
 
 
 def _guidance_lines(review: ProposalReview) -> list[str]:

@@ -133,11 +133,13 @@ def test_values_records_each_claim_it_served(
     keys = {item.claim for item in values} - {item.claim for item in without_keys(values)}
     assert len(keys) == 1  # wi-1's slug key Claim
     assert {item.claim for item in without_keys(values)} == {title, status}
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
     served = [entry for entry in recorded if entry[0] == "playbill.claim.get"]
-    assert {name for _op, _at, names in served for name in names} == {
-        f"Claim:{title}",
-        f"Claim:{status}",
-        *(f"Claim:{key}" for key in keys),
+    assert {short_claim_id(name) for _op, _at, names in served for name in names} == {
+        f"Claim:{short_claim_id(title)}",
+        f"Claim:{short_claim_id(status)}",
+        *(f"Claim:{short_claim_id(key)}" for key in keys),
     }
     assert {str(at["git_oid"]) for _op, at, _names in served} == {world.coordinate.git_oid}
 
@@ -145,9 +147,11 @@ def test_values_records_each_claim_it_served(
     recorded.clear()
     page = pb.query(KIND, where=[{"field": "subject_id", "eq": "wi-1"}], select=["title"]).page
     assert "claims" not in page.rows[0]
-    assert [names for op, _at, names in recorded if op == "playbill.claim.get"] == [
-        (f"Claim:{title}",)
-    ]
+    assert [
+        tuple(short_claim_id(n) for n in names)
+        for op, _at, names in recorded
+        if op == "playbill.claim.get"
+    ] == [(f"Claim:{short_claim_id(title)}",)]
 
 
 def test_long_prose_titles_refuse_with_the_native_bound(

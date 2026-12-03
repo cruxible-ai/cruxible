@@ -5,7 +5,6 @@ from __future__ import annotations
 import getpass
 import json
 import os
-import re
 import shlex
 import sys
 import tempfile
@@ -330,7 +329,7 @@ from cruxible_core.cli.commands.read_commands import (
     since as since,
 )
 from cruxible_core.cli.context import load_cli_context
-from cruxible_core.cli.handles import echo_human, full_ids_option
+from cruxible_core.cli.handles import echo_human, full_ids_option, full_ids_requested
 from cruxible_core.cli.main import handle_errors
 from cruxible_core.cli.payloads import (
     PayloadFile,
@@ -6270,9 +6269,7 @@ def list_predictions(claim: str, output_json: bool) -> None:
     settlement are read with `cruxible get ResolutionContract:NAME` and `cruxible next`.
     """
 
-    request = contracts.ResolutionContractsRequest(
-        hypothesis=_full_claim_id(claim, command_name="cruxible prediction list")
-    )
+    request = contracts.ResolutionContractsRequest(hypothesis=claim)
     result = _server_call(
         lambda client, instance_id: client.list_predictions(instance_id, request=request),
         command_name="cruxible prediction list",
@@ -6359,11 +6356,7 @@ def settle_prediction(
         request = (
             contracts.SettleRequest.model_validate(_read_mapping(request_file))
             if request_file is not None
-            else contracts.SettleRequest(
-                observation=_full_claim_id(
-                    str(observation), command_name="cruxible prediction settle"
-                )
-            )
+            else contracts.SettleRequest(observation=str(observation))
         )
     except ValidationError as exc:
         raise click.ClickException(
@@ -6491,6 +6484,7 @@ def run_action(
         "evidence otherwise lapses after the ClaimType's unsure_hold_for (default 30 days)."
     ),
 )
+@full_ids_option
 @json_option
 @handle_errors
 def attest_claim(
@@ -6565,7 +6559,7 @@ def attest_claim(
     except (ValidationError, ValueError) as exc:
         raise click.UsageError(str(exc)) from None
     stance = selected[0]
-    claim = _full_claim_id(claim_id, command_name="cruxible claim attest").removeprefix("Claim:")
+    claim_ref = claim_id.removeprefix("Claim:")
     attested_at = datetime.now(UTC)
 
     def call(client: CruxibleClient, instance_id: str):  # type: ignore[no-untyped-def]
@@ -6577,7 +6571,7 @@ def attest_claim(
         appended = attest(
             client,
             instance_id,
-            claim_id=claim,
+            claim_id=claim_ref,
             stance=cast(ClaimStance, stance),
             signer=signer,
             attested_at=attested_at,
@@ -6592,14 +6586,17 @@ def attest_claim(
         )
         if output_json:
             return appended, None
-        return appended, _attestation_shown(client, instance_id, claim, appended, attested_at)
+        return (
+            appended,
+            _attestation_shown(client, instance_id, claim_ref, appended, attested_at),
+        )
 
     result, shown = _server_call(call, command_name="cruxible claim attest")
     if output_json:
         _emit_json(result.model_dump(mode="json"))
         return
-    click.echo(
-        f"Recorded {stance} on {claim} at {result.recorded_at.isoformat()} "
+    echo_human(
+        f"Recorded {stance} on {claim_ref} at {result.recorded_at.isoformat()} "
         f"(event {result.event_digest})"
     )
     if isinstance(shown, str):
@@ -7192,37 +7189,14 @@ def _finish_write(outcome: WriteOutcome, *, output_json: bool) -> None:
 def _write_request(model: type[ResultT], fields: Mapping[str, Any], *, example: str) -> ResultT:
     validator = getattr(model, "model_validate")
     try:
-        return cast(ResultT, validator({**fields, "surface": "cli"}))
+        return cast(
+            ResultT,
+            validator({**fields, "surface": "cli", "full_ids": full_ids_requested()}),
+        )
     except ValidationError as exc:
         raise click.UsageError(
             "; ".join(_model_field_errors(exc)) + f" (example: {example})"
         ) from None
-
-
-#: A Claim handle as human CLI text prints it: CLM- and fewer than its 32 hex.
-_CLAIM_HANDLE = re.compile(r"^(?:Claim:)?CLM-[0-9a-f]{4,31}$")
-
-
-def _full_claim_id(value: str, *, command_name: str) -> str:
-    """A Claim handle (CLM- plus a unique hex prefix) as the whole id it names.
-
-    Human output prints Claims by their 12-hex handle; a command that sends a
-    Claim id takes the handle back with one ``get`` read, which refuses an
-    unknown or ambiguous prefix. Anything else is returned as given.
-    """
-
-    if not _CLAIM_HANDLE.match(value):
-        return value
-    from cruxible_client.contracts.get_reads import GetClaimCard, GetRequest
-
-    request = GetRequest(ref=value.removeprefix("Claim:"), detail="summary", surface="cli")
-    result = _server_call(
-        lambda client, instance_id: client.get(instance_id, request=request),
-        command_name=command_name,
-    )
-    if not isinstance(result.card, GetClaimCard):
-        raise click.UsageError(f"{value} names no Claim; pass CLM- and its 32 hex")
-    return result.card.claim
 
 
 _BASED_ON_HELP = (
@@ -7233,7 +7207,7 @@ _BASED_ON_HELP = (
 
 
 def _based_on_option_value(based_on: tuple[str, ...], clear: bool) -> list[str] | None:
-    """--based-on IDs, [] for --clear-based-on, None to keep a revision's pins."""
+    """--based-on refs, [] for --clear-based-on, None to keep a revision's pins."""
 
     if clear and based_on:
         raise click.UsageError("pass --based-on or --clear-based-on, not both")
@@ -7241,7 +7215,7 @@ def _based_on_option_value(based_on: tuple[str, ...], clear: bool) -> list[str] 
         return []
     if not based_on:
         return None
-    return [_full_claim_id(item, command_name="cruxible --based-on") for item in based_on]
+    return list(based_on)
 
 
 def _expect_option_value(values: tuple[str, ...]) -> str | tuple[str, ...] | None:
@@ -7721,11 +7695,15 @@ def retire(
         raise click.UsageError("--with-claims retires a Subject: pass kind/id without FIELD")
     slot: dict[str, object] | None = None
     if field is not None:
+        from cruxible_client.contracts.claim_handles import parse_claim_slot_ref
+
+        if parse_claim_slot_ref(target) is not None:
+            raise click.UsageError(
+                "TARGET already names a field (kind/id#field); omit FIELD, or pass SUBJECT FIELD"
+            )
         slot = {"subject": target, "field": field}
         if value is not None:
             slot["value"] = value
-    if slot is None:
-        target = _full_claim_id(target, command_name="cruxible retire")
     request = _write_request(
         RetireRequest,
         {
@@ -7738,7 +7716,7 @@ def retire(
             "accept": "never" if no_accept else "if_allowed",
             "at": at_oid,
         },
-        example='cruxible retire CLM-0123456789abcdef0123456789abcdef --because "Wrong."',
+        example='cruxible retire dev.item/tidy-cli#status --because "Wrong."',
     )
     outcome = _server_call(
         lambda client, instance_id: client.retire(instance_id, request=request),
@@ -7839,7 +7817,7 @@ def rebind(
         change["from_capture"] = from_capture
     else:
         assert claim is not None
-        change["target"] = _full_claim_id(claim, command_name="cruxible rebind")
+        change["target"] = claim
     if citation is not None:
         change["citation"] = citation
     request = _write_request(
@@ -7852,7 +7830,7 @@ def rebind(
             "at": at_oid,
         },
         example=(
-            "cruxible rebind CLM-0123456789abcdef0123456789abcdef "
+            "cruxible rebind arch.premise/foo#status "
             '--section docs/acme.md#Pricing --because "The price moved to its own section."'
         ),
     )
@@ -8308,6 +8286,7 @@ def link(
     type=click.Path(file_okay=False),
     help="Workspace whose files section rows are checked against for drift.",
 )
+@full_ids_option
 @json_option
 @handle_errors
 def backlinks(
@@ -8342,7 +8321,14 @@ def backlinks(
             raise click.UsageError("--section takes FILE#Heading/Path")
         fields = {"file": section_source(workspace, path), "section": heading}
     try:
-        request = BacklinksRequest(**fields, limit=limit, cursor=cursor, at=at_oid, surface="cli")
+        request = BacklinksRequest(
+            **fields,
+            limit=limit,
+            cursor=cursor,
+            at=at_oid,
+            surface="cli",
+            full_ids=full_ids_requested(),
+        )
     except ValidationError as exc:
         raise click.UsageError(str(exc)) from None
     result = observe_drift(

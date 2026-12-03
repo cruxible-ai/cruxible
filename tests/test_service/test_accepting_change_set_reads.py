@@ -250,8 +250,13 @@ def test_a_fresh_claim_read_against_a_resident_record_visits_only_its_own_entrie
     assert fresh["small"] == fresh["large"]
     assert not {"records parsed", "records indexed", "whole records copied"} & set(fresh["large"])
     # The compiler's selection of one path carries that path's entries only.
+    from cruxible_core.service.claims.claim_refs import resolve_claim_ref
+
+    full_claim = resolve_claim_ref(
+        instance, instance.accepted_coordinate(), world["large"]["title"][3], require_live=False
+    ).claim_id
     with instance.accepted_history_reader() as history:
-        (location,) = history.member_history(claim_path(world["large"]["title"][3]))
+        (location,) = history.member_history(claim_path(full_claim))
         selection = history.read_member_selection(
             location, instance.retained_record_reader(), frozenset({location.member_path})
         )

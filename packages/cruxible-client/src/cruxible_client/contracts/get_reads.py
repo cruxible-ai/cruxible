@@ -217,6 +217,8 @@ class GetRequest(_StrictGetModel):
     # Also answer the full four-digest accepted coordinate, which only
     # ``detail="proof"`` carries otherwise (the SDK pins reads with it).
     full_coordinate: bool = False
+    # Keep full 32-hex Claim IDs in the answer instead of 12-hex short handles.
+    full_ids: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @field_validator("at")
     @classmethod

@@ -779,10 +779,11 @@ def _citation_drifted_changed(root: Path, _monkeypatch: pytest.MonkeyPatch) -> N
 
     assert row.detail["predicate"] == current.statement.predicate
     assert current.statement.subject.artifact_path in row.related_identities
-    subject_ref = current.statement.subject.artifact_path.removeprefix("subjects/")
-    assert next_claim_about(row) == (
-        f"{subject_ref.removesuffix('.json')} {current.statement.predicate}"
+    subject_ref = current.statement.subject.artifact_path.removeprefix("subjects/").removesuffix(
+        ".json"
     )
+    assert row.subject_identity == f"{subject_ref}#status"
+    assert next_claim_about(row) is None
     assert row.repair.required_change == "rebind_or_retire_drifted_claim"
     assert [item.operation for item in row.repair.alternatives] == [
         "cruxible.set",
@@ -1891,7 +1892,7 @@ def _evidence_unavailable(root: Path, _monkeypatch: pytest.MonkeyPatch) -> None:
     assert row.subject_identity == f"Capture:{capture}"
     assert row.detail["part"] == "envelope" and row.detail["state"] == "missing"
     assert row.related_identities and all(
-        item.startswith("Claim:") for item in row.related_identities
+        item.startswith("CLM-") or "#" in item for item in row.related_identities
     )
     assert row.repair.operation == EXPECTED_OPERATIONS["evidence_unavailable"]
     hidden = NextRequest(
@@ -1931,11 +1932,14 @@ def _claim_evidence_erased(root: Path, _monkeypatch: pytest.MonkeyPatch) -> None
     _drain(instance, now=WORLD_NOW + timedelta(minutes=1))
 
     row = _row(instance, "claim_evidence_erased", request())
-    assert row.subject_identity == f"Claim:{world.claim}"
+    assert row.subject_identity == "project.work_item/wi-1#severity"
+    assert row.detail.get("claim") == world.claim
     assert row.related_identities == (f"Capture:{world.capture}",)
     assert row.severity == "warning"
     assert row.repair.operation == EXPECTED_OPERATIONS["claim_evidence_erased"]
-    assert row.repair.command.startswith(f"cruxible rebind {world.claim} --citation ")
+    assert row.repair.command.startswith(
+        "cruxible rebind 'project.work_item/wi-1#severity' --citation "
+    )
 
     # The named repair, with the fresh observation the re-binder chooses.
     assert rebind(instance, world.claim, rescan(world)).refusal is None
@@ -2471,7 +2475,9 @@ def _prediction_settleable(root: Path, _monkeypatch: pytest.MonkeyPatch) -> None
         _request(instance).model_copy(update={"evaluation_time": worker.FIXED_CLOSES}),
     )
     assert row.subject_identity == contract.identity.qualified
-    assert row.related_identities and row.related_identities[0].startswith("Claim:")
+    assert row.related_identities and (
+        row.related_identities[0].startswith("CLM-") or "#" in row.related_identities[0]
+    )
     assert row.detail["anchor_event"] is None and row.detail["bound_contract_id"]
     assert row.repair.operation == EXPECTED_OPERATIONS["prediction_settleable"]
     hidden = NextRequest(

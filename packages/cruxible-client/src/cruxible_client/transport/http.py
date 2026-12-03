@@ -932,6 +932,7 @@ class CruxibleClient:
         surface: contracts.OrientSurface = "sdk",
         caller_tools: Sequence[str] | None = None,
         vocabulary_at: str | None = None,
+        full_ids: bool = False,
     ) -> contracts.OrientResult:
         """The orient map: kinds, artifacts, you, attention and next calls for ``surface``.
 
@@ -957,6 +958,8 @@ class CruxibleClient:
         ):
             if value is not None:
                 params[name] = value
+        if full_ids:
+            params["full_ids"] = "true"
         response = self._client.get(f"/api/v1/{instance_id}/orient", params=params)
         return self._parse_model(response, contracts.OrientResult)
 
@@ -1973,6 +1976,7 @@ class CruxibleClient:
         cursor: str | None = None,
         caller_surface: Literal["cli", "mcp", "sdk"] | None = None,
         caller_tools: Sequence[str] | None = None,
+        full_ids: bool = False,
     ) -> contracts.NextResult:
         payload: dict[str, Any] = {
             "tag": "playbill-next-request-v2",
@@ -1997,6 +2001,8 @@ class CruxibleClient:
             payload["caller_surface"] = caller_surface
         if caller_tools is not None:
             payload["caller_tools"] = list(caller_tools)
+        if full_ids:
+            payload["full_ids"] = True
         response = self._client.post(f"/api/v1/{instance_id}/next", json=payload)
         return self._parse_model(response, contracts.NextResult)
 

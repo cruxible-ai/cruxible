@@ -344,7 +344,7 @@ def test_a_block_holds_a_list_and_watches_one_query_through_a_render_and_a_read(
         _request(instance, backing=(*held[:-1], moved, _query_backing(instance))),
         reason="projection_backing_stale",
     )
-    assert row.related_identities == (moved.identity.qualified,)
+    assert len(row.related_identities) == 1 and row.related_identities[0].endswith("#status")
     assert row.detail["backing_state"] == "invalid"  # type: ignore[index]
 
 

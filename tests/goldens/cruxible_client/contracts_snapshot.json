@@ -4190,7 +4190,7 @@
             "description": "One Claim as a text line shows it: the Subject, the field, the value, the Claim.\n\nEvery surface that prints a line about a Claim (``since``, ``coverage\nresolve``, ``audit``, refusals) carries this and renders it through\n``get_display.render_claim_line``, so the line reads the same everywhere:\n``subject  field[qualifier] = value  [CLM-<12 hex>]``. ``subject`` is\n``kind/id``; ``field`` is the short field name ``get`` and ``orient`` show;\n``value`` is the summary value (a long string is a ``TruncatedText``\npreview). Digests and artifact paths stay in the typed record beside it.",
             "properties": {
               "claim": {
-                "pattern": "^CLM-[0-9a-f]{32}$",
+                "pattern": "^CLM-[0-9a-f]{12}(?:[0-9a-f]{20})?$",
                 "title": "Claim",
                 "type": "string"
               },
@@ -4720,7 +4720,7 @@
             "description": "One Claim as a text line shows it: the Subject, the field, the value, the Claim.\n\nEvery surface that prints a line about a Claim (``since``, ``coverage\nresolve``, ``audit``, refusals) carries this and renders it through\n``get_display.render_claim_line``, so the line reads the same everywhere:\n``subject  field[qualifier] = value  [CLM-<12 hex>]``. ``subject`` is\n``kind/id``; ``field`` is the short field name ``get`` and ``orient`` show;\n``value`` is the summary value (a long string is a ``TruncatedText``\npreview). Digests and artifact paths stay in the typed record beside it.",
             "properties": {
               "claim": {
-                "pattern": "^CLM-[0-9a-f]{32}$",
+                "pattern": "^CLM-[0-9a-f]{12}(?:[0-9a-f]{20})?$",
                 "title": "Claim",
                 "type": "string"
               },
@@ -23418,7 +23418,7 @@
           "json_name": "claim",
           "required": true,
           "schema": {
-            "pattern": "^CLM-[0-9a-f]{32}$",
+            "pattern": "^CLM-[0-9a-f]{12}(?:[0-9a-f]{20})?$",
             "title": "Claim",
             "type": "string"
           }
@@ -23592,7 +23592,7 @@
         "description": "One Claim as a text line shows it: the Subject, the field, the value, the Claim.\n\nEvery surface that prints a line about a Claim (``since``, ``coverage\nresolve``, ``audit``, refusals) carries this and renders it through\n``get_display.render_claim_line``, so the line reads the same everywhere:\n``subject  field[qualifier] = value  [CLM-<12 hex>]``. ``subject`` is\n``kind/id``; ``field`` is the short field name ``get`` and ``orient`` show;\n``value`` is the summary value (a long string is a ``TruncatedText``\npreview). Digests and artifact paths stay in the typed record beside it.",
         "properties": {
           "claim": {
-            "pattern": "^CLM-[0-9a-f]{32}$",
+            "pattern": "^CLM-[0-9a-f]{12}(?:[0-9a-f]{20})?$",
             "title": "Claim",
             "type": "string"
           },
@@ -27919,7 +27919,7 @@
             "description": "One Claim as a text line shows it: the Subject, the field, the value, the Claim.\n\nEvery surface that prints a line about a Claim (``since``, ``coverage\nresolve``, ``audit``, refusals) carries this and renders it through\n``get_display.render_claim_line``, so the line reads the same everywhere:\n``subject  field[qualifier] = value  [CLM-<12 hex>]``. ``subject`` is\n``kind/id``; ``field`` is the short field name ``get`` and ``orient`` show;\n``value`` is the summary value (a long string is a ``TruncatedText``\npreview). Digests and artifact paths stay in the typed record beside it.",
             "properties": {
               "claim": {
-                "pattern": "^CLM-[0-9a-f]{32}$",
+                "pattern": "^CLM-[0-9a-f]{12}(?:[0-9a-f]{20})?$",
                 "title": "Claim",
                 "type": "string"
               },
@@ -45438,7 +45438,7 @@
                 "$ref": "#/$defs/ClaimVersionReference"
               }
             ],
-            "description": "A Claim ID (CLM-... or Claim:CLM-...); the daemon resolves its accepted version. An exact ClaimVersionReference object is accepted as the advanced form.",
+            "description": "A Claim reference (kind/id#field or CLM-<12+ hex>); the daemon resolves its accepted version. An exact ClaimVersionReference object is accepted as the advanced form.",
             "title": "Claim"
           }
         },
@@ -45554,7 +45554,7 @@
                 "$ref": "#/$defs/ClaimVersionReference"
               }
             ],
-            "description": "A Claim ID (CLM-... or Claim:CLM-...); the daemon resolves its accepted version. An exact ClaimVersionReference object is accepted as the advanced form.",
+            "description": "A Claim reference (kind/id#field or CLM-<12+ hex>); the daemon resolves its accepted version. An exact ClaimVersionReference object is accepted as the advanced form.",
             "title": "Claim"
           },
           "tag": {
@@ -51792,7 +51792,7 @@
                     "$ref": "#/$defs/ClaimVersionReference"
                   }
                 ],
-                "description": "A Claim ID (CLM-... or Claim:CLM-...); the daemon resolves its accepted version. An exact ClaimVersionReference object is accepted as the advanced form.",
+                "description": "A Claim reference (kind/id#field or CLM-<12+ hex>); the daemon resolves its accepted version. An exact ClaimVersionReference object is accepted as the advanced form.",
                 "title": "Hypothesis"
               },
               "identity": {
@@ -94536,6 +94536,19 @@
             "type": "array"
           }
         },
+        "full_ids": {
+          "default": false,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "full_ids",
+          "required": false,
+          "schema": {
+            "default": false,
+            "title": "Full Ids",
+            "type": "boolean"
+          }
+        },
         "kind": {
           "default": null,
           "default_json_serializable": true,
@@ -96909,6 +96922,11 @@
             "maxItems": 4,
             "title": "Follow",
             "type": "array"
+          },
+          "full_ids": {
+            "default": false,
+            "title": "Full Ids",
+            "type": "boolean"
           },
           "kind": {
             "anyOf": [
@@ -104132,7 +104150,7 @@
                 "$ref": "#/$defs/ClaimVersionReference"
               }
             ],
-            "description": "A Claim ID (CLM-... or Claim:CLM-...); the daemon resolves its accepted version. An exact ClaimVersionReference object is accepted as the advanced form.",
+            "description": "A Claim reference (kind/id#field or CLM-<12+ hex>); the daemon resolves its accepted version. An exact ClaimVersionReference object is accepted as the advanced form.",
             "title": "Hypothesis"
           }
         },
@@ -104608,7 +104626,7 @@
                 "$ref": "#/$defs/ClaimVersionReference"
               }
             ],
-            "description": "A Claim ID (CLM-... or Claim:CLM-...); the daemon resolves its accepted version. An exact ClaimVersionReference object is accepted as the advanced form.",
+            "description": "A Claim reference (kind/id#field or CLM-<12+ hex>); the daemon resolves its accepted version. An exact ClaimVersionReference object is accepted as the advanced form.",
             "title": "Hypothesis"
           },
           "identity": {
@@ -104840,7 +104858,7 @@
                 "$ref": "#/$defs/ClaimVersionReference"
               }
             ],
-            "description": "A Claim ID (CLM-... or Claim:CLM-...); the daemon resolves its accepted version. An exact ClaimVersionReference object is accepted as the advanced form.",
+            "description": "A Claim reference (kind/id#field or CLM-<12+ hex>); the daemon resolves its accepted version. An exact ClaimVersionReference object is accepted as the advanced form.",
             "title": "Hypothesis"
           }
         }
@@ -104953,7 +104971,7 @@
                 "$ref": "#/$defs/ClaimVersionReference"
               }
             ],
-            "description": "A Claim ID (CLM-... or Claim:CLM-...); the daemon resolves its accepted version. An exact ClaimVersionReference object is accepted as the advanced form.",
+            "description": "A Claim reference (kind/id#field or CLM-<12+ hex>); the daemon resolves its accepted version. An exact ClaimVersionReference object is accepted as the advanced form.",
             "title": "Hypothesis"
           }
         },
@@ -108766,7 +108784,7 @@
                     "$ref": "#/$defs/ClaimVersionReference"
                   }
                 ],
-                "description": "A Claim ID (CLM-... or Claim:CLM-...); the daemon resolves its accepted version. An exact ClaimVersionReference object is accepted as the advanced form.",
+                "description": "A Claim reference (kind/id#field or CLM-<12+ hex>); the daemon resolves its accepted version. An exact ClaimVersionReference object is accepted as the advanced form.",
                 "title": "Claim"
               },
               "tag": {
@@ -108816,7 +108834,7 @@
                     "$ref": "#/$defs/ClaimVersionReference"
                   }
                 ],
-                "description": "A Claim ID (CLM-... or Claim:CLM-...); the daemon resolves its accepted version. An exact ClaimVersionReference object is accepted as the advanced form.",
+                "description": "A Claim reference (kind/id#field or CLM-<12+ hex>); the daemon resolves its accepted version. An exact ClaimVersionReference object is accepted as the advanced form.",
                 "title": "Claim"
               },
               "run_id": {
@@ -109723,7 +109741,7 @@
             "description": "One Claim as a text line shows it: the Subject, the field, the value, the Claim.\n\nEvery surface that prints a line about a Claim (``since``, ``coverage\nresolve``, ``audit``, refusals) carries this and renders it through\n``get_display.render_claim_line``, so the line reads the same everywhere:\n``subject  field[qualifier] = value  [CLM-<12 hex>]``. ``subject`` is\n``kind/id``; ``field`` is the short field name ``get`` and ``orient`` show;\n``value`` is the summary value (a long string is a ``TruncatedText``\npreview). Digests and artifact paths stay in the typed record beside it.",
             "properties": {
               "claim": {
-                "pattern": "^CLM-[0-9a-f]{32}$",
+                "pattern": "^CLM-[0-9a-f]{12}(?:[0-9a-f]{20})?$",
                 "title": "Claim",
                 "type": "string"
               },
@@ -110245,7 +110263,7 @@
             "description": "One Claim as a text line shows it: the Subject, the field, the value, the Claim.\n\nEvery surface that prints a line about a Claim (``since``, ``coverage\nresolve``, ``audit``, refusals) carries this and renders it through\n``get_display.render_claim_line``, so the line reads the same everywhere:\n``subject  field[qualifier] = value  [CLM-<12 hex>]``. ``subject`` is\n``kind/id``; ``field`` is the short field name ``get`` and ``orient`` show;\n``value`` is the summary value (a long string is a ``TruncatedText``\npreview). Digests and artifact paths stay in the typed record beside it.",
             "properties": {
               "claim": {
-                "pattern": "^CLM-[0-9a-f]{32}$",
+                "pattern": "^CLM-[0-9a-f]{12}(?:[0-9a-f]{20})?$",
                 "title": "Claim",
                 "type": "string"
               },
@@ -111006,7 +111024,7 @@
                 "$ref": "#/$defs/ClaimVersionReference"
               }
             ],
-            "description": "A Claim ID (CLM-... or Claim:CLM-...); the daemon resolves its accepted version. An exact ClaimVersionReference object is accepted as the advanced form.",
+            "description": "A Claim reference (kind/id#field or CLM-<12+ hex>); the daemon resolves its accepted version. An exact ClaimVersionReference object is accepted as the advanced form.",
             "title": "Claim"
           }
         },
@@ -111142,7 +111160,7 @@
                 "$ref": "#/$defs/ClaimVersionReference"
               }
             ],
-            "description": "A Claim ID (CLM-... or Claim:CLM-...); the daemon resolves its accepted version. An exact ClaimVersionReference object is accepted as the advanced form.",
+            "description": "A Claim reference (kind/id#field or CLM-<12+ hex>); the daemon resolves its accepted version. An exact ClaimVersionReference object is accepted as the advanced form.",
             "title": "Claim"
           },
           "run_id": {

@@ -868,6 +868,10 @@ def service_review_summary(
             "AND position>? ORDER BY position LIMIT ?",
             (cache_key, findings_key, MAX_FINDINGS + 1),
         ).fetchall()
+        from cruxible_core.service.claims.shorten_payloads import shorten_blast_radius
+
+        if blast_radius is not None:
+            blast_radius = shorten_blast_radius(blast_radius)
         summary = ProposalReviewSummary(
             proposal_id=admission.proposal_id,
             candidate_digest=digest,

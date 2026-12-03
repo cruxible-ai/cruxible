@@ -275,7 +275,11 @@ def test_citation_with_an_unreadable_envelope_rows_unavailable_and_answers_the_r
     assert len(unavailable) == 1
     row = unavailable[0]
     assert row.subject_identity == f"Capture:{citation.capture_digest}"
-    assert row.related_identities == (claim.identity.qualified,)
+    expected_slot = (
+        f"{claim.statement.subject.artifact_path.removeprefix('subjects/').removesuffix('.json')}"
+        f"#{claim.statement.predicate.rsplit('.', 1)[-1]}"
+    )
+    assert row.related_identities == (expected_slot,)
     assert row.detail["citation_id"] == citation.citation_id  # type: ignore[index]
     assert row.detail["capture_digest"] == citation.capture_digest  # type: ignore[index]
     assert "citation_drifted" not in {item.reason for item in result.items}

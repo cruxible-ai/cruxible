@@ -515,7 +515,9 @@ def _compact_next_item(
     if parent_source_id is not None and compact_detail.get("source_id") == parent_source_id:
         compact_detail.pop("source_id", None)
     if subj is not None and fld is not None:
-        compact_detail["field_ref"] = _format_subject_field_ref(subj, fld)
+        field_ref = _format_subject_field_ref(subj, fld)
+        if field_ref != subject_identity:
+            compact_detail["field_ref"] = field_ref
         if compact_detail.get("predicate") == fld:
             compact_detail.pop("predicate", None)
 

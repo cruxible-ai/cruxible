@@ -57,7 +57,6 @@ def test_short_handles_keeps_what_a_later_command_compares_exactly() -> None:
         f"Candidate: {PROPOSAL}",
         f"cruxible proposal approve X --candidate-digest {PROPOSAL}",
         f"next: --cursor {OID}",
-        f"cruxible block repin F B --claim {CLAIM}",
         f'cruxible write - <<< \'{{"changes": [{{"op": "retire", "target": "{CLAIM}"}}]}}\'',
         f"Capture:{PROPOSAL}",
         f"refs/proposals/owner/intent-{OID}",
@@ -72,6 +71,11 @@ def test_short_handles_keeps_what_a_later_command_compares_exactly() -> None:
     ]
     for text in kept:
         assert short_handles(text, (PROPOSAL,)) == text, text
+    # block repin --claim accepts 12-hex handles and kind/id#field now.
+    assert (
+        short_handles(f"cruxible block repin F B --claim {CLAIM}", (PROPOSAL,))
+        == "cruxible block repin F B --claim CLM-1234abcd1234"
+    )
 
 
 def test_render_get_short_id_keeps_claim_values_and_cited_headings_whole() -> None:
@@ -259,14 +263,19 @@ def test_write_get_and_the_claim_commands_round_trip_a_claim_handle(daemon: Path
     _accepted_kind(daemon)
     _ok("set", "project.work_item/wi-1", "slug", "wi-1", "--because", "First.")
     _ok("set", "project.work_item/wi-2", "slug", "wi-2", "--because", "Second.")
-    claim = _json(_ok("get", "project.work_item/wi-1", "--json"))["card"]["claims"][0]["claim"]
-    handle = claim[:16]
+    handle = _json(_ok("get", "project.work_item/wi-1", "--json"))["card"]["claims"][0]["claim"]
+    claim = _json(_ok("get", "project.work_item/wi-1", "--full-ids", "--json"))["card"]["claims"][
+        0
+    ]["claim"]
+    assert re.fullmatch(r"CLM-[0-9a-f]{12}", handle), handle
+    assert FULL_CLAIM.fullmatch(claim) and claim.startswith(handle)
 
     card = _ok("get", handle).stdout
     assert f"{handle}  verdict=" in card and claim not in card
     assert f"next: cruxible get {handle} --detail evidence" in card
     assert claim in _ok("get", handle, "--full-ids").stdout
-    assert _json(_ok("get", handle, "--json"))["card"]["claim"] == claim
+    assert _json(_ok("get", handle, "--json"))["card"]["claim"] == handle
+    assert _json(_ok("get", handle, "--full-ids", "--json"))["card"]["claim"] == claim
     history = _ok("get", "project.work_item/wi-1", "--detail", "history").stdout
     assert f"[{handle}]" in history and not FULL_OID.search(history)
 
@@ -277,7 +286,9 @@ def test_write_get_and_the_claim_commands_round_trip_a_claim_handle(daemon: Path
     assert pinned.exit_code == 0, pinned.output
     assert f"based on {handle}" in pinned.stdout
     assert not FULL_CLAIM.search(pinned.stdout)
-    written = _json(_ok("get", "project.work_item/wi-2", "--json"))["card"]["claims"][0]["claim"]
+    written = _json(_ok("get", "project.work_item/wi-2", "--full-ids", "--json"))["card"]["claims"][
+        0
+    ]["claim"]
     full = _run(
         "set",
         "project.work_item/wi-2",
@@ -292,7 +303,20 @@ def test_write_get_and_the_claim_commands_round_trip_a_claim_handle(daemon: Path
     as_json = json.loads(
         _ok("set", "project.work_item/wi-2", "slug", "wi-5", "--because", "Fifth.", "--json").stdout
     )
-    assert FULL_CLAIM.fullmatch(as_json["changes"][0]["claim"])
+    assert re.fullmatch(r"CLM-[0-9a-f]{12}", as_json["changes"][0]["claim"])
+    as_full_json = json.loads(
+        _ok(
+            "set",
+            "project.work_item/wi-2",
+            "slug",
+            "wi-6",
+            "--because",
+            "Sixth.",
+            "--full-ids",
+            "--json",
+        ).stdout
+    )
+    assert FULL_CLAIM.fullmatch(as_full_json["changes"][0]["claim"])
 
     retired = _run("retire", handle, "--because", "Wrong.")
     assert retired.exit_code == 0, retired.output

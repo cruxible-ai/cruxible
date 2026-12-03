@@ -412,7 +412,9 @@ def test_an_enum_mapping_re_authors_its_claims_and_cites_their_captures_again(wo
     _edit(workspace, edit)
     plan = cx.vocabulary.plan()
 
-    assert [(item.claim, item.action, item.becomes) for item in plan.claims] == [
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
+    assert [(short_claim_id(item.claim), item.action, item.becomes) for item in plan.claims] == [
         (claim, "re_author", "done") for claim in sorted(moved)
     ]
     assert plan.preflight.verdict == "passed", plan.preflight
@@ -443,7 +445,9 @@ def test_a_mapping_can_map_some_members_and_retire_the_rest(world) -> None:  # t
 
     _edit(workspace, edit)
     plan = cx.vocabulary.plan()
-    assert {(item.claim, item.action) for item in plan.claims} == {
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
+    assert {(short_claim_id(item.claim), item.action) for item in plan.claims} == {
         (moved, "re_author"),
         (retired, "retire"),
     }
@@ -470,7 +474,9 @@ def test_a_mapping_moves_claims_written_after_the_export(world) -> None:  # type
 
     _edit(workspace, edit)
     plan = cx.vocabulary.plan()
-    assert {(item.claim, item.action) for item in plan.claims} == {
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
+    assert {(short_claim_id(item.claim), item.action) for item in plan.claims} == {
         *((claim, "re_author") for claim in moved),
         (retired, "retire"),
     }

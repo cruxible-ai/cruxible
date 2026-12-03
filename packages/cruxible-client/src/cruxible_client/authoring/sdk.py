@@ -1662,7 +1662,7 @@ class ChangeSetDraft:
         Next: more members, then ``.submit()``.
         """
 
-        address = _address(claim, RefKind.CLAIM).removeprefix("Claim:")
+        address = self._playbill._resolve_full_claim_id(claim)
         self._members.append(
             _ChangeSetMember(
                 payload=ClaimRetirementMember(
@@ -4299,7 +4299,7 @@ class Cruxible:
 
     def rebind(
         self,
-        claim: str | ClaimRef | None = None,
+        claim: str | ClaimRef | SlotRef | None = None,
         *,
         because: str,
         file: str | None = None,
@@ -4446,6 +4446,27 @@ class Cruxible:
             claim_type_definition=claim_type_definition,
         )
 
+    def _resolve_full_claim_id(self, claim: str | ClaimRef) -> str:
+        """Resolve a 12-hex handle or ``kind/id#field`` to a canonical 32-hex Claim ID."""
+
+        from cruxible_client.contracts.claim_handles import CLAIM_FULL_RE
+
+        bare = _claim_id(claim)
+        if CLAIM_FULL_RE.fullmatch(bare):
+            return bare
+        coord = claim.coordinate if isinstance(claim, ClaimRef) else self._read_at()
+        try:
+            result = self._get(bare, "proof", None, coord)
+        except Exception:
+            return bare
+        if result.kind == "claim" and isinstance(result.proof, Mapping):
+            envelope = result.proof.get("envelope")
+            if isinstance(envelope, Mapping):
+                identity = envelope.get("identity")
+                if isinstance(identity, str):
+                    return identity.removeprefix("Claim:")
+        return bare
+
     def _claim_draft(
         self,
         *,
@@ -4477,13 +4498,15 @@ class Cruxible:
         resolved_dispositions: dict[str, Disposition] = {}
         original_dispositions: dict[str, str | ClaimRef] = {}
         for key, disposition_value in dispositions.items():
-            claim_id = _claim_id(key)
+            claim_id = self._resolve_full_claim_id(key)
             if claim_id in resolved_dispositions:
                 raise ValueError(f"duplicate normalized Claim disposition: {claim_id}")
             resolved_dispositions[claim_id] = _enum(
                 disposition_value, Disposition, label="claim disposition"
             )
-            original_dispositions[claim_id] = key
+            original_dispositions[claim_id] = (
+                ClaimRef(claim_id, key.coordinate) if isinstance(key, ClaimRef) else claim_id
+            )
         branches = tuple(item is not None for item in (supported_by, copied_from, self_source))
         if sum(branches) != 1:
             raise ValueError("exactly one of supported_by, copied_from, or self_source is required")
@@ -4605,6 +4628,14 @@ class Cruxible:
                 key=lambda item: item[0].encode("ascii"),
             )
         )
+        resolved_revises = None if revises is None else self._resolve_full_claim_id(revises)
+        revises_ref: str | ClaimRef | None = (
+            None
+            if resolved_revises is None
+            else ClaimRef(resolved_revises, revises.coordinate)
+            if isinstance(revises, ClaimRef)
+            else resolved_revises
+        )
         payload_values = dict(
             statement=AuthoringClaimStatement(
                 subject=keyed_subject
@@ -4620,7 +4651,7 @@ class Cruxible:
             rationale=rationale,
             source=source,
             citation_role=citation_role,
-            revises=(None if revises is None else _claim_id(revises)),
+            revises=resolved_revises,
             existing_claim_dispositions=tuple(
                 AuthoringExistingClaimDisposition(claim_id=claim_id, disposition=disposition.value)
                 for claim_id, disposition in sorted_dispositions
@@ -4655,9 +4686,9 @@ class Cruxible:
                     payload_path="statement.object.address",
                 )
             )
-        if revises is not None:
+        if revises_ref is not None:
             expectations.append(
-                _expectation(revises, expected=RefKind.CLAIM, payload_path="revises")
+                _expectation(revises_ref, expected=RefKind.CLAIM, payload_path="revises")
             )
         capture_ref = (
             supported_by
@@ -5467,9 +5498,8 @@ class Cruxible:
                     )
                 for (claim, preview), raw in zip(selected, result.claims, strict=True):
                     view = self._typed_claim_view(raw, claim)
-                    if not view.claim_id.removeprefix("Claim:").startswith(
-                        claim.removeprefix("Claim:")
-                    ):
+                    raw_id = str(raw.envelope.get("identity", "")).removeprefix("Claim:")
+                    if not raw_id.startswith(claim.removeprefix("Claim:")):
                         raise WholeValueUnavailable(
                             f"the batched read at {at[:12]} answered a different Claim"
                         )
@@ -5774,7 +5804,7 @@ class Cruxible:
 
     def attest(
         self,
-        claim: ClaimRef | str,
+        claim: ClaimRef | SlotRef | str,
         *,
         stance: ClaimStance,
         signer: ClaimAttestationSigner,
@@ -5798,7 +5828,15 @@ class Cruxible:
 
         from cruxible_client.authoring.attestations import attest_claim
 
-        identity = claim.address if isinstance(claim, ClaimRef) else claim
+        if isinstance(claim, ClaimRef):
+            identity = claim.address
+        elif isinstance(claim, SlotRef):
+            if claim.subject is None:
+                raise ValueError("SlotRef passed to attest must name a subject")
+            subject_str = claim.subject if isinstance(claim.subject, str) else str(claim.subject)
+            identity = f"{subject_str}#{claim.field}"
+        else:
+            identity = claim
         return attest_claim(
             self._client,
             self._instance_id,

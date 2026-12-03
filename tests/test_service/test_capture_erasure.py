@@ -94,9 +94,12 @@ def test_a_preview_names_what_would_go_and_writes_nothing(world: ErasureWorld) -
     assert preview.status == "would_erase"
     assert preview.erasure.body_digests == (world.body,)
     assert preview.erasure.capture_contract == world.contract.identity.qualified
-    assert preview.citing_claims == (world.claim,) and preview.citing_claim_count == 1
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
+    assert tuple(short_claim_id(c) for c in preview.citing_claims) == (world.claim,)
+    assert preview.citing_claim_count == 1
     # The only evidence this Claim has: a commit would leave it bare.
-    assert preview.left_without_evidence == (world.claim,)
+    assert tuple(short_claim_id(c) for c in preview.left_without_evidence) == (world.claim,)
     assert store.verify(world.body)
     assert not CaptureErasureStore(world.instance).root.exists()
 
@@ -308,8 +311,10 @@ def test_the_cost_is_the_capture_and_the_claims_citing_it(
 
     _erase(world, dry_run=False, at=_erase(world).coordinate.digest)
 
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
     # One citation lookup per citing Claim, per call (the preview and the commit).
-    assert looked_up == [f"Claim:{world.claim}"] * 2
+    assert [short_claim_id(item) for item in looked_up] == [f"Claim:{world.claim}"] * 2
 
 
 def test_the_worker_resurfaces_a_claim_left_bare_and_clears_it_when_rebound(
@@ -324,8 +329,10 @@ def test_the_worker_resurfaces_a_claim_left_bare_and_clears_it_when_rebound(
     _erase(world, dry_run=False, at=_erase(world).coordinate.digest)
     _drain(instance, now=NOW + timedelta(minutes=1))
 
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
     (bare,) = erased_claims(instance)
-    assert bare.claim_identity == f"Claim:{world.claim}"
+    assert short_claim_id(bare.claim_identity) == f"Claim:{world.claim}"
     assert bare.capture_digests == (world.capture,)
     assert evidence_findings(instance) == ()  # an erased body is no damage
 

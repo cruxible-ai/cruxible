@@ -79,9 +79,13 @@ def test_a_judgment_on_a_pair_whose_end_lost_its_observation_resurfaces(tmp_path
     # The import no longer lists the component: its scope observation is retired.
     accepted(write(instance, {"op": "retire", "target": scope, "reason": "was-rescinded"}))
     _assert_equivalent(instance, AT)  # behind: derived on read, as the fold folds
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
     (row,) = _stale(instance)
-    assert row.subject_identity == f"Claim:{judgment.removeprefix('Claim:')}"
-    assert row.related_identities == (f"Claim:{scope.removeprefix('Claim:')}",)
+    assert short_claim_id(row.subject_identity) == f"Claim:{judgment.removeprefix('Claim:')}"
+    assert tuple(short_claim_id(r) for r in row.related_identities) == (
+        f"Claim:{scope.removeprefix('Claim:')}",
+    )
     (entry,) = row.detail["stale_inputs"]
     assert entry["impact_reasons"] == [SUBJECT_END_UNOBSERVED]
     assert entry["subject_end"].startswith(f"Subject:{OCCURRENCE}/")
@@ -120,9 +124,11 @@ def _assert_repair_and_text(row: Any, *, judgment: str, end: str) -> None:
     `authoring example`); the text carries what the JSON carries."""
 
     from cruxible_client import contracts
+    from cruxible_client.contracts.claim_handles import short_claim_id
     from cruxible_client.contracts.text_display import next_lines
 
-    claim_id = judgment.removeprefix("Claim:")
+    claim_id = row.subject_identity.removeprefix("Claim:")
+    assert short_claim_id(claim_id) == judgment.removeprefix("Claim:")
     assert row.repair.operation == "cruxible.claim.retire"
     assert row.repair.arguments == {"claim_id": claim_id}
     assert row.repair.command == f"cruxible retire {claim_id} --because '<TEXT>'"

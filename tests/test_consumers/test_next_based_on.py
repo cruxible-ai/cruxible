@@ -60,13 +60,26 @@ def _check(instance: Any) -> None:
 
 
 def _read(instance: Any, claim_id: str) -> Any:
-    path = claim_path(claim_id)
+    from cruxible_client.contracts.claim_handles import CLAIM_FULL_RE
+    from cruxible_core.service.claims.claim_refs import resolve_claim_ref
+
+    bare = claim_id.removeprefix("Claim:")
+    full = (
+        bare
+        if CLAIM_FULL_RE.fullmatch(bare)
+        else resolve_claim_ref(
+            instance, instance.accepted_coordinate(), claim_id, require_live=False
+        ).claim_id
+    )
+    path = claim_path(full)
     return parse_claim(head_tree(instance)[path], path=path)
 
 
 def _based_on(instance: Any, claim_id: str) -> dict[str, str]:
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
     return {
-        pin.target.name: pin.artifact_digest
+        short_claim_id(pin.target.name): pin.artifact_digest
         for pin in _read(instance, claim_id).pins
         if pin.role == BASED_ON_CLAIM_PIN_ROLE
     }
@@ -133,8 +146,10 @@ def test_a_judgment_pins_its_observation_and_resurfaces_when_it_is_revised(
     )
     _assert_equivalent(instance, AT)  # behind: derived on read, as the fold folds
     (row,) = _stale(instance)
-    assert row.subject_identity == f"Claim:{judgment}"
-    assert row.related_identities == (f"Claim:{scope}",)
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
+    assert short_claim_id(row.subject_identity) == f"Claim:{judgment}"
+    assert tuple(short_claim_id(r) for r in row.related_identities) == (f"Claim:{scope}",)
     (entry,) = row.detail["stale_inputs"]
     assert entry["pin_role"] == BASED_ON_CLAIM_PIN_ROLE
     assert entry["used_artifact_digest"] != entry["current_artifact_digest"]
@@ -179,8 +194,10 @@ def test_retiring_the_observation_never_retires_the_judgment(tmp_path: Path) -> 
             item.get("pin_role") == BASED_ON_CLAIM_PIN_ROLE for item in row.detail["stale_inputs"]
         )
     ]
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
     (row,) = based
-    assert row.subject_identity == f"Claim:{judgment}"
+    assert short_claim_id(row.subject_identity) == f"Claim:{judgment}"
     _check(instance)
 
     # Dropping the pin clears the based-on entry; the Claim keeps its value.
@@ -234,8 +251,10 @@ def test_an_omitted_based_on_keeps_the_pins_a_revision_carries(tmp_path: Path) -
     )
     # A new value without based_on keeps the stale pin, so next keeps asking.
     assert _based_on(instance, judgment) == pinned
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
     (row,) = _stale(instance)
-    assert row.subject_identity == f"Claim:{judgment}"
+    assert short_claim_id(row.subject_identity) == f"Claim:{judgment}"
     _check(instance)
 
 
@@ -527,5 +546,5 @@ def test_the_write_contract_refuses_other_based_on_names(bad: str) -> None:
 
     from cruxible_client.contracts.write import SetChange
 
-    with pytest.raises(ValidationError, match="CLM-<32 hex> or kind/id#field"):
+    with pytest.raises(ValidationError, match="kind/id#field or CLM-<12\\+ hex>"):
         SetChange(field="f", value=1, based_on=(bad,))

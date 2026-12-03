@@ -106,7 +106,10 @@ def _refusal(instance: PlaybillInstance, ref: str, **fields: Any) -> ReadRefusal
 
 
 def test_every_claim_reference_form_reads_the_same_values_first_card(world: dict[str, Any]) -> None:
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
     instance, claim = world["instance"], world["claim"]
+    short = short_claim_id(claim)
     forms = (
         claim,
         f"Claim:{claim}",
@@ -118,13 +121,16 @@ def test_every_claim_reference_form_reads_the_same_values_first_card(world: dict
     card = cards[0]
     assert isinstance(card, GetClaimCard)
     assert all(item == card for item in cards)
-    assert card.claim == claim
+    assert card.claim == short
     assert card.subject == _SUBJECT
     assert (card.predicate, card.predicate_full) == ("status", PREDICATE)
     assert card.value == "ready"
     assert (card.verdict, card.status, card.revision) == ("supported", "accepted", 1)
     assert card.proposed_at is not None and card.contenders == () and card.flags == ()
-    assert card.next[0] == f'cruxible_get(ref="{claim}", detail="evidence")'
+    assert card.next[0] == f'cruxible_get(ref="{short}", detail="evidence")'
+    # full_ids=True returns the full 32-hex Claim ID.
+    full_card = _get(instance, claim, full_ids=True).card
+    assert isinstance(full_card, GetClaimCard) and full_card.claim == claim
     # An ordinary supported Claim has nothing notable for `why` to explain:
     # it is not offered as a next step.
     assert not any('detail="why"' in step for step in card.next)
@@ -134,13 +140,16 @@ def test_every_claim_reference_form_reads_the_same_values_first_card(world: dict
 
 
 def test_next_steps_are_rendered_for_the_callers_surface(world: dict[str, Any]) -> None:
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
     instance, claim = world["instance"], world["claim"]
+    short = short_claim_id(claim)
 
     cli = _get(instance, claim, surface="cli").card
     sdk = _get(instance, claim, surface="sdk").card
 
-    assert cli is not None and cli.next[0] == f"cruxible get {claim} --detail evidence"
-    assert sdk is not None and sdk.next[0] == f'cx.get("{claim}", detail="evidence")'
+    assert cli is not None and cli.next[0] == f"cruxible get {short} --detail evidence"
+    assert sdk is not None and sdk.next[0] == f'cx.get("{short}", detail="evidence")'
 
 
 def _stated(rows: Any) -> list[Any]:
@@ -766,8 +775,9 @@ def test_a_held_stale_dependency_shows_the_unsure_hold_next_parks(
     monkeypatch.setattr(next_module, "_bounded_claim_lineages", lineages)
     monkeypatch.setattr(next_module, "_claim_dependency_items", dependencies)
 
-    (row,) = _rows(_next(instance), "claim_dependency_stale", dependent.identity.qualified)
-    assert row.related_identities == (source.identity.qualified,)
+    (row,) = _rows(_next(instance), "claim_dependency_stale")
+    assert row.subject_identity == "project.work_item/wi-43#status"
+    assert row.related_identities == ("project.work_item/wi-42#status",)
     assert "unsure_hold" not in flags()
 
     # An examined unsure attestation on the dependent parks the row in next, and
@@ -979,10 +989,14 @@ def test_a_cut_value_round_trips_as_truncated_text_and_short_values_stay_themsel
 
 
 def test_subject_rows_name_the_claim_behind_each_value(world: dict[str, Any]) -> None:
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
     card = _get(world["instance"], _SUBJECT).card
 
     assert isinstance(card, GetSubjectCard)
-    assert [(row.claim, row.value) for row in _stated(card.claims)] == [(world["claim"], "ready")]
+    assert [(row.claim, row.value) for row in _stated(card.claims)] == [
+        (short_claim_id(world["claim"]), "ready")
+    ]
 
 
 def test_history_pages_newest_first_with_a_bound_cursor(tmp_path: Path) -> None:
@@ -1071,17 +1085,20 @@ def test_history_evidence_suggestions_read_the_cut_revision_not_the_latest(
         "_artifact_value",
         lambda item: long_value if item.lifecycle.predecessor_digest is None else "done",
     )
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
+    short = short_claim_id(claim)
     history = _get(world.instance, claim, detail="history", surface="cli").history
     assert history is not None
     current, old = history.revisions
     assert current.value == "done" and current.next == ()
     (step,) = old.next
     args = shlex.split(step)
-    assert args[:5] == ["cruxible", "get", claim, "--detail", "evidence"]
+    assert args[:5] == ["cruxible", "get", short, "--detail", "evidence"]
     assert args[5] == "--at"
-    read = _get(world.instance, claim, detail="evidence", at=args[6]).evidence
+    read = _get(world.instance, short, detail="evidence", at=args[6]).evidence
     assert read is not None and read.value == long_value
-    assert _get(world.instance, claim, detail="evidence").evidence.value == "done"
+    assert _get(world.instance, short, detail="evidence").evidence.value == "done"
 
 
 @pytest.mark.parametrize(
@@ -1092,21 +1109,24 @@ def test_cli_width_cuts_offer_evidence_without_changing_other_surfaces(
     monkeypatch: pytest.MonkeyPatch,
     value: object,
 ) -> None:
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
     monkeypatch.setattr(get_module, "_claim_value", lambda _row: value)
     monkeypatch.setattr(get_module, "_artifact_value", lambda _claim: value)
     instance = world["instance"]
     claim_id = world["claim"]
+    short = short_claim_id(claim_id)
     for surface in ("cli", "mcp", "sdk"):
         subject = _get(instance, _SUBJECT, surface=surface).card
         history = _get(instance, claim_id, detail="history", surface=surface).history
         assert isinstance(subject, GetSubjectCard)
         assert history is not None
         if surface == "cli":
-            assert f"cruxible get {claim_id} --detail evidence" in subject.next
+            assert f"cruxible get {short} --detail evidence" in subject.next
             assert (
                 history.revisions[0]
                 .next[0]
-                .startswith(f"cruxible get {claim_id} --detail evidence --at ")
+                .startswith(f"cruxible get {short} --detail evidence --at ")
             )
         else:
             assert not any("evidence" in step for step in subject.next)
@@ -1516,7 +1536,12 @@ def test_subject_field_ref_across_details_and_refusals(tmp_path: Path) -> None:
 
     proof = _get(instance, f"{p1}#status", detail="proof")
     assert proof.kind == "claim" and proof.ref == f"{p1}#status" and proof.proof is not None
-    assert proof.proof["envelope"]["identity"] == f"Claim:{status_claim}"
+    # Proof preserves the full canonical 32-hex Claim identity.
+    proof_identity = proof.proof["envelope"]["identity"]
+    assert (
+        proof_identity.startswith(f"Claim:{status_claim}")
+        and len(proof_identity) == len("Claim:CLM-") + 32
+    )
 
     # Why / evidence / proof on 0 live Claims -> ref_not_found naming history.
     for detail_name in ("why", "evidence", "proof"):

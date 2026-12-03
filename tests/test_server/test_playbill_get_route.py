@@ -191,11 +191,14 @@ def test_get_slot_ref_over_http_serves_claim_details_and_records_ledger_paths(
     assert why.status_code == 200, why.text
     why_body = why.json()
     assert why_body["kind"] == "claim" and why_body["ref"] == slot_ref
-    claim_id = why_body["why"]["claim"]["envelope"]["identity"].removeprefix("Claim:")
+    short_claim_id = why_body["why"]["claim"]["envelope"]["identity"].removeprefix("Claim:")
 
     proof = client.post(url, json={"ref": slot_ref, "detail": "proof"})
     assert proof.status_code == 200, proof.text
-    assert proof.json()["kind"] == "claim" and proof.json()["ref"] == slot_ref
+    proof_body = proof.json()
+    assert proof_body["kind"] == "claim" and proof_body["ref"] == slot_ref
+    claim_id = proof_body["proof"]["envelope"]["identity"].removeprefix("Claim:")
+    assert claim_id.startswith(short_claim_id) and len(short_claim_id) == len("CLM-") + 12
 
     # Consumption logs the exact ledger paths (no "#status" suffix, real claim_path).
     expected_subject_path = "subjects/project.work_item/wi-42.json"

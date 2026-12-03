@@ -1300,7 +1300,10 @@ def next_claim_about(item: NextItem) -> str | None:
     subject = next((ref for ref in item.related_identities if ref.startswith("subjects/")), None)
     if not isinstance(predicate, str) or subject is None:
         return None
-    return f"{subject.removeprefix('subjects/').removesuffix('.json')} {predicate}"
+    subject_name = subject.removeprefix("subjects/").removesuffix(".json")
+    if "#" in item.subject_identity and item.subject_identity.partition("#")[0] == subject_name:
+        return None
+    return f"{subject_name} {predicate}"
 
 
 def next_requirement_hint(

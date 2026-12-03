@@ -705,8 +705,14 @@ def attestation_request(
     """
 
     instance = world.instance
-    claim_id = world.claims[f"{subject}#status"]
-    coordinate = AcceptedCoordinate.from_internal(instance.accepted_coordinate())
+    raw_claim_id = world.claims[f"{subject}#status"]
+    internal_coord = instance.accepted_coordinate()
+    coordinate = AcceptedCoordinate.from_internal(internal_coord)
+    from cruxible_core.service.claims.claim_refs import resolve_claim_ref
+
+    claim_id = resolve_claim_ref(
+        instance, internal_coord, raw_claim_id, require_live=False
+    ).claim_id
     tree = instance.tree_at(coordinate.git_oid)
     path = claim_path(claim_id)
     claim = parse_claim(tree[path], path=path)

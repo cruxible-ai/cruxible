@@ -735,19 +735,23 @@ def backlinks_of_resolved(
 ) -> BacklinksResult:
     """One backlinks page of a resolved Subject, ClaimType or Procedure reference."""
 
+    from cruxible_core.service.claims.shorten_payloads import shorten_backlinks_result
+
     if getattr(resolved, "slot_predicate", None) is not None:
         raise _not_backlinkable(str(request.ref), "subject field")
     if resolved.kind == "subject":
-        return service_subject_backlinks(
+        res = service_subject_backlinks(
             instance,
             subject=resolved.identity.removeprefix("Subject:"),
             request=request,
             access=access,
         )
+        return res if request.full_ids else shorten_backlinks_result(res)
     if resolved.kind in ("claim_type", "procedure"):
-        return service_definition_guidance(
+        res = service_definition_guidance(
             instance, definition=resolved.identity, request=request, access=access
         )
+        return res if request.full_ids else shorten_backlinks_result(res)
     raise _not_backlinkable(str(request.ref), resolved.kind)
 
 
@@ -759,15 +763,18 @@ def service_playbill_backlinks(
 ) -> BacklinksResult:
     """Resolve the target the way ``get`` resolves a reference, then read its backlinks."""
 
+    from cruxible_core.service.claims.shorten_payloads import shorten_backlinks_result
+
     if request.file is not None:
         assert request.section is not None
-        return service_section_backlinks(
+        res = service_section_backlinks(
             instance,
             source_id=request.file,
             section=request.section,
             request=request,
             access=access,
         )
+        return res if request.full_ids else shorten_backlinks_result(res)
     resolved, _coordinate = resolve_backlink_target(instance, request, access=access)
     return backlinks_of_resolved(instance, resolved, request=request, access=access)
 

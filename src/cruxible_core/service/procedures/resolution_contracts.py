@@ -99,16 +99,23 @@ def resolve_claim_version(
 
     if isinstance(value, ClaimVersionReference):
         return value
-    claim_id = value.removeprefix("Claim:")
+    from cruxible_client.contracts.claim_handles import CLAIM_FULL_RE
+    from cruxible_core.service.claims.claim_refs import resolve_claim_ref
+
+    raw_ref = value.removeprefix("Claim:")
     coordinate = instance.accepted_coordinate() if at is None else at
+    if CLAIM_FULL_RE.fullmatch(raw_ref):
+        claim_id = raw_ref
+    else:
+        claim_id = resolve_claim_ref(instance, coordinate, value, require_live=False).claim_id
     path = claim_path(claim_id)
-    raw = instance.blob_at(coordinate.git_oid, path)
-    if raw is None:
+    blob = instance.blob_at(coordinate.git_oid, path)
+    if blob is None:
         raise ClaimNotFoundError(
             f"Claim {claim_id} is not accepted at the requested coordinate; "
             "find it with `cruxible query KIND --claims`"
         )
-    claim = parse_claim(raw, path=path)
+    claim = parse_claim(blob, path=path)
     artifact_digest = claim_artifact_digest(claim).tagged
     with instance.accepted_history_reader(
         at=AcceptedCoordinate.from_internal(coordinate)

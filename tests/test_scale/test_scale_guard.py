@@ -708,7 +708,7 @@ def _contradict(subject: int) -> Callable[[World], None]:
 
     def prepare(world: World) -> None:
         _worlds.tick(world, "facts")
-        world.prepared = world.claims[f"{world.subject(subject)}#status"]
+        world.prepared = f"{world.subject(subject)}#status"
         _worlds.append_attestation(
             world,
             _worlds.attestation_request(
@@ -729,7 +729,7 @@ def _contradiction_resurfaced(world: World, units: Any) -> None:
         if item.reason == "claim_contradicting_evidence_available"
         and item.detail.get("attestation_basis") == "examined_existing"
     ]
-    assert [item.subject_identity for item in rows] == [f"Claim:{world.prepared}"], rows
+    assert [item.subject_identity for item in rows] == [world.prepared], rows
 
 
 def _attestation_member(world: World) -> object:

@@ -31,6 +31,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeAlias, cast
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     BeforeValidator,
     ConfigDict,
@@ -53,6 +54,11 @@ from cruxible_client.contracts.authoring.models import (
 )
 from cruxible_client.contracts.blast_radius import BlastRadius
 from cruxible_client.contracts.captures import FOREIGN_SOURCE_MAX_BYTES
+from cruxible_client.contracts.claim_handles import (
+    CLAIM_ANY_ID_RE,
+    CLAIM_ID_INPUT_PATTERN,
+    parse_claim_slot_ref,
+)
 from cruxible_client.contracts.codes import CurrentCode, code_told_union
 from cruxible_client.contracts.doc_sections import HeadingText, SectionPath, section_digest
 from cruxible_client.contracts.get_reads import GetCoordinate, ReadSurface
@@ -70,7 +76,16 @@ SUBJECT_KIND_PATTERN = r"[a-z][a-z0-9_]{0,63}(?:\.[a-z][a-z0-9_]{0,63})*"
 #: its case and spelling: ``security.vulnerability/CVE-2021-44228``.
 SUBJECT_REF_TEXT_PATTERN = r"[^\x00-\x1f\x7f]{1,1024}"
 SUBJECT_REF_PATTERN = rf"^{SUBJECT_KIND_PATTERN}/{SUBJECT_REF_TEXT_PATTERN}$"
-CLAIM_ID_PATTERN = r"^(?:Claim:)?CLM-[0-9a-f]{32}$"
+CLAIM_ID_PATTERN = CLAIM_ID_INPUT_PATTERN
+CLAIM_SLOT_REF_PATTERN = (
+    rf"^(?:Subject:|@)?{SUBJECT_KIND_PATTERN}/[^\x00-\x1f\x7f#]{{1,1024}}"
+    r"#[a-z][a-z0-9_]{0,63}(?:\.[a-z][a-z0-9_]{0,63})*$"
+)
+CLAIM_REF_PATTERN = (
+    rf"^(?:(?:Claim:)?CLM-[0-9a-f]{{4,32}}|"
+    rf"(?:Subject:|@)?{SUBJECT_KIND_PATTERN}/[^\x00-\x1f\x7f#]{{1,1024}}"
+    r"#[a-z][a-z0-9_]{0,63}(?:\.[a-z][a-z0-9_]{0,63})*)$"
+)
 CAPTURE_DIGEST_PATTERN = r"^sha256:[0-9a-f]{64}$"
 CAPTURE_HANDLE_PATTERN = r"^CAP-[0-9a-f]{12,64}$"
 CAPTURE_REF_PATTERN = r"^(?:sha256:[0-9a-f]{64}|CAP-[0-9a-f]{12,64})$"
@@ -109,9 +124,19 @@ SubjectRef = Annotated[
         description="kind/id (or kind/alias, kind/key; '@' optional).",
     ),
 ]
+_CLAIM_REF_RE = re.compile(CLAIM_REF_PATTERN)
+
+
+def _validate_claim_ref(value: str) -> str:
+    if not _CLAIM_REF_RE.fullmatch(value):
+        raise ValueError("must be kind/id#field or CLM- plus 4..32 lowercase hex")
+    return value
+
+
 ClaimId = Annotated[
     str,
-    Field(pattern=CLAIM_ID_PATTERN, description="CLM-… (or Claim:CLM-…)."),
+    AfterValidator(_validate_claim_ref),
+    Field(description="kind/id#field or CLM-…"),
 ]
 FieldName = Annotated[
     str,
@@ -731,7 +756,7 @@ def _based_on_ids(value: tuple[str, ...] | None) -> tuple[str, ...] | None:
     names: set[str] = set()
     for item in value:
         name = item.removeprefix("Claim:")
-        if _CLAIM_ID.fullmatch(name):
+        if CLAIM_ANY_ID_RE.fullmatch(item):
             names.add(name)
             continue
         created = based_on_created_slot(item)
@@ -741,7 +766,7 @@ def _based_on_ids(value: tuple[str, ...] | None) -> tuple[str, ...] | None:
         slot = based_on_slot(item)
         if slot is None:
             raise ValueError(
-                "based_on names Claims as CLM-<32 hex> or kind/id#field (label#field for "
+                "based_on names Claims as kind/id#field or CLM-<12+ hex> (label#field for "
                 "a Subject a create change of this write labels)"
             )
         names.add(f"{slot[0]}#{slot[1]}")
@@ -799,7 +824,11 @@ class AddChange(_StrictWriteModel):
 
 
 def _with_claims_target(target: object, with_claims: bool) -> None:
-    if with_claims and not (isinstance(target, str) and _SUBJECT_REF.fullmatch(target)):
+    if with_claims and not (
+        isinstance(target, str)
+        and _SUBJECT_REF.fullmatch(target)
+        and parse_claim_slot_ref(target) is None
+    ):
         raise ValueError("with_claims retires a Subject's Claims, so the target is kind/id")
 
 
@@ -847,7 +876,7 @@ class RebindChange(_StrictWriteModel):
     # Capture on the fresh one (``evidence`` a capture), at most 500. The class
     # docstring is the MCP tool text too, so this note stays out of it.
     op: Literal["rebind"] = "rebind"
-    target: ClaimId | None = Field(default=None, exclude_if=_omit_none)
+    target: ClaimId | SlotRef | None = Field(default=None, exclude_if=_omit_none)
     from_capture: str | None = Field(
         default=None,
         pattern=CAPTURE_REF_PATTERN,
@@ -1034,6 +1063,7 @@ class _WriteRequestBase(_StrictWriteModel):
     )
     surface: ReadSurface = "mcp"
     full_coordinate: bool = False
+    full_ids: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @field_validator("at")
     @classmethod
@@ -1082,7 +1112,11 @@ def _refuse_definition_target(value: object) -> object:
     """A definition is not a value: say how it does retire."""
 
     match = _DEFINITION_TARGET.match(value) if isinstance(value, str) else None
-    if match is None or match.group(1) == "Claim":
+    if (
+        match is None
+        or match.group(1) == "Claim"
+        or (isinstance(value, str) and parse_claim_slot_ref(value) is not None)
+    ):
         return value
     kind = match.group(1)
     if kind in {"ClaimType", "SubjectKind"}:
@@ -1174,7 +1208,7 @@ def as_write_request(
     if isinstance(request, WriteRequest):
         return request
     common = request.model_dump(
-        include={"because", "dry_run", "accept", "at", "surface", "full_coordinate"}
+        include={"because", "dry_run", "accept", "at", "surface", "full_coordinate", "full_ids"}
     )
     common["at"] = request.at
     return WriteRequest(changes=(request.change(),), **common)

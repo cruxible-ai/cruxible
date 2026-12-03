@@ -263,7 +263,9 @@ def test_add_puts_one_more_value_in_a_many_valued_field(served: _ServiceClient) 
 
 def test_retire_takes_a_claim_id_or_a_subject_and_field(served: _ServiceClient) -> None:
     status = json.loads(_run("set", WI1, "status", "ready", "--because", "x", "--json").stdout)
-    title = json.loads(_run("set", WI1, "title", "Old", "--because", "x", "--json").stdout)
+    title = json.loads(
+        _run("set", WI1, "title", "Old", "--because", "x", "--full-ids", "--json").stdout
+    )
     by_id = _run("retire", status["changes"][0]["claim"], "--because", "Withdrawn.")
     assert by_id.exit_code == 0, by_id.output
     assert "retire project.work_item/wi-1 status: ready" in by_id.output
@@ -271,7 +273,7 @@ def test_retire_takes_a_claim_id_or_a_subject_and_field(served: _ServiceClient) 
     assert by_slot.exit_code == 0, by_slot.output
     request = served.requests[-1]
     assert isinstance(request, RetireRequest) and request.reason == "was-wrong"
-    # Text names the Claim by its handle; --full-ids prints it whole.
+    # Text names the Claim by its 12-hex handle; --full-ids prints it whole.
     assert title["changes"][0]["claim"][:16] in by_slot.output
     assert title["changes"][0]["claim"] not in by_slot.output
 

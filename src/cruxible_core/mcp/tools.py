@@ -292,7 +292,9 @@ class McpRetireChange(RetireChange):
 class McpRebindChange(RebindChange):
     __doc__ = RebindChange.__doc__
 
-    target: str = Field(description="CLM-…")
+    target: Annotated[str | SlotRef, WithJsonSchema({"type": "string"})] = Field(
+        description="kind/id#field or CLM-…"
+    )
     # MCP cites file and section text only, never a fresh Capture, so the
     # Capture-wide re-bind (which needs one) is not offered here.
     from_capture: SkipJsonSchema[str | None] = None
@@ -1062,7 +1064,10 @@ def register_tools(
     def cruxible_claim_attest(
         instance_id: InstanceId = None,
         *,
-        claim_id: str,
+        claim_id: Annotated[
+            str,
+            Field(description="kind/id#field or CLM-…"),
+        ],
         stance: Literal["support", "contradict", "unsure"],
         because: Annotated[
             str | None,
@@ -1524,12 +1529,7 @@ def register_tools(
         *,
         target: Annotated[
             str | SlotRef,
-            Field(
-                description=(
-                    'CLM-…, a Subject kind/id, or {"subject", "field"} (+"value" for one '
-                    "of several)."
-                )
-            ),
+            Field(description='kind/id#field, CLM-…, kind/id, or {"subject","field"} (+"value").'),
         ],
         because: Annotated[str, Field(description="Why it ends.")],
         with_claims: Annotated[

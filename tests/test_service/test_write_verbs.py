@@ -476,7 +476,9 @@ def _read_path_verdicts(instance: PlaybillInstance, *fields: str) -> dict[str, s
             predicates=tuple(sorted(f"{KIND}.{field}" for field in fields)),
         ),
     )
-    return {write_verbs._bare(row.claim_id): row.verdict for row in result.values}
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
+    return {short_claim_id(write_verbs._bare(row.claim_id)): row.verdict for row in result.values}
 
 
 def test_a_commit_reports_the_admitted_candidates_verdicts_without_reading_them_back(
@@ -760,13 +762,16 @@ def test_default_role_implies_the_role_and_an_explicit_role_overrides_it(
     explicit = _write(instance, _set(WI2, "priority", "low", role="normative"))
     assert explicit.status == "accepted", explicit
     from cruxible_client.contracts.claims import claim_path, parse_claim
+    from cruxible_core.service.claims.claim_refs import resolve_claim_ref
 
-    tree = instance.tree_at(instance.accepted_coordinate().git_oid)
+    coord = instance.accepted_coordinate()
+    tree = instance.tree_at(coord.git_oid)
     roles = {}
     for outcome in (implied, explicit):
         claim_id = outcome.changes[0].claim
         assert claim_id is not None
-        path = claim_path(claim_id.removeprefix("Claim:"))
+        full = resolve_claim_ref(instance, coord, claim_id, require_live=False).claim_id
+        path = claim_path(full)
         roles[outcome.changes[0].subject] = parse_claim(tree[path], path=path).statement.role
     assert roles == {WI1: "observation", WI2: "normative"}
 
@@ -1613,8 +1618,10 @@ def test_a_contender_between_preflight_and_admission_publishes_nothing(
 
 
 def _live_status_claims(instance: PlaybillInstance) -> set[str]:
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
     return {
-        item.identity.removeprefix("Claim:")
+        short_claim_id(item.identity.removeprefix("Claim:"))
         for item in read_live_values(
             instance,
             instance.accepted_coordinate(),
@@ -2456,10 +2463,19 @@ def test_with_claims_names_a_subject_target() -> None:
 
 
 def _claim_citations(instance: PlaybillInstance, claim: str) -> tuple[Any, ...]:
+    from cruxible_client.contracts.claim_handles import CLAIM_FULL_RE
     from cruxible_client.contracts.claims import claim_path, parse_claim
+    from cruxible_core.service.claims.claim_refs import resolve_claim_ref
 
-    path = claim_path(claim)
-    content = instance.blob_at(instance.accepted_coordinate().git_oid, path)
+    coord = instance.accepted_coordinate()
+    bare = claim.removeprefix("Claim:")
+    full = (
+        bare
+        if CLAIM_FULL_RE.fullmatch(bare)
+        else resolve_claim_ref(instance, coord, claim, require_live=False).claim_id
+    )
+    path = claim_path(full)
+    content = instance.blob_at(coord.git_oid, path)
     assert content is not None
     return tuple(parse_claim(content, path=path).backing.citations)  # type: ignore[union-attr]
 
@@ -2668,10 +2684,19 @@ def _cited_source(instance: PlaybillInstance, digest: str) -> str | None:
 
 
 def _contract_pins(instance: PlaybillInstance, claim: str) -> set[str]:
+    from cruxible_client.contracts.claim_handles import CLAIM_FULL_RE
     from cruxible_client.contracts.claims import claim_path, parse_claim
+    from cruxible_core.service.claims.claim_refs import resolve_claim_ref
 
-    path = claim_path(claim)
-    content = instance.blob_at(instance.accepted_coordinate().git_oid, path)
+    coord = instance.accepted_coordinate()
+    bare = claim.removeprefix("Claim:")
+    full = (
+        bare
+        if CLAIM_FULL_RE.fullmatch(bare)
+        else resolve_claim_ref(instance, coord, claim, require_live=False).claim_id
+    )
+    path = claim_path(full)
+    content = instance.blob_at(coord.git_oid, path)
     assert content is not None
     return {
         pin.target.name

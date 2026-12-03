@@ -61,6 +61,7 @@ class BacklinksRequest(_StrictBacklinkModel):
     cursor: str | None = Field(default=None, min_length=1)
     at: AcceptedCoordinate | str | None = None
     surface: ReadSurface = "mcp"
+    full_ids: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
     def _one_target(self) -> BacklinksRequest:
