@@ -338,22 +338,43 @@ class WorkspaceFiles:
                 isinstance(raw_portable, dict)
                 and raw_portable.get("format") == "cruxible-sources-v1"
             ):
-                from cruxible_client.authoring.source_file import load_source_file
+                from cruxible_client.authoring.source_file import load_source_file_full
                 from cruxible_client.contracts.sources import WorkspaceSourceSpec
 
-                entries: list[FileCatalogEntry] = []
-                parsed_entries, _is_legacy = load_source_file(portable_paths[0])
-                for sid, item in parsed_entries.items():
+                entries: list[FileCatalogEntryAny] = []
+                parsed = load_source_file_full(portable_paths[0])
+                for sid, item in parsed.entries.items():
                     if not item.retired and isinstance(item.spec, WorkspaceSourceSpec):
-                        entries.append(
-                            FileCatalogEntry(
-                                name=sid,
-                                locator=item.spec.path,
-                                root_alias=None if item.spec.root == "default" else item.spec.root,
-                                media_type=item.media_type,
-                                document_id=item.document_id,
+                        if item.has_document_declaration:
+                            entries.append(
+                                FileCatalogEntry(
+                                    name=sid,
+                                    locator=item.spec.path,
+                                    root_alias=(
+                                        None if item.spec.root == "default" else item.spec.root
+                                    ),
+                                    document_id=item.document_id,
+                                    document_kind=item.document_kind,
+                                    title=item.title,
+                                    media_type=item.media_type,
+                                    governance_scope=item.governance_scope,
+                                    compiler_profile=item.compiler_profile or "document-v1",
+                                    required_tier=item.required_tier or "graph_write",
+                                    public_uri=item.public_uri,
+                                    links=item.links,
+                                )
                             )
-                        )
+                        else:
+                            entries.append(
+                                FileCatalogEntry(
+                                    name=sid,
+                                    locator=item.spec.path,
+                                    root_alias=(
+                                        None if item.spec.root == "default" else item.spec.root
+                                    ),
+                                )
+                            )
+                entries.extend(parsed.procedure_projections)
                 portable = FileCatalog(catalog_kind="portable", entries=tuple(entries))
             else:
                 portable = FileCatalog.model_validate(raw_portable)

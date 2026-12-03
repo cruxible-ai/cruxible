@@ -5834,18 +5834,18 @@ with --help for its exact options.
 
 ~~~text
 cruxible source ingest PATH [--id SOURCE_ID] [--label NAME] [--media-type TYPE]
-  [--replace] [--because TEXT] [--dry-run] [--accept MODE] [--json]
+  [--replace] [--because TEXT] [--dry-run] [--no-accept] [--json]
 cruxible source add [SOURCE_ID] [PATH] [--root NAME] [--uri URL --provider NAME]
   [--media-type TYPE] [--document-id ID] [--replace] [--because TEXT]
-  [--workspace-root DIR] [--dry-run] [--accept MODE] [--json]
-cruxible source remove SOURCE_ID [--because TEXT] [--dry-run] [--accept MODE] [--json]
+  [--workspace-root DIR] [--dry-run] [--no-accept] [--json]
+cruxible source remove SOURCE_ID [--because TEXT] [--dry-run] [--no-accept] [--json]
 cruxible source list [--class workspace|remote|snapshot] [--root NAME] [--path PATH]
   [--include-retired] [--limit N] [--cursor TOKEN] [--at OID] [--json]
 cruxible source show SOURCE_ID [--detail summary|history|proof] [--at OID] [--json]
 cruxible source export [FILE] [--workspace-root DIR] [--force] [--json]
 cruxible source plan [FILE] [--workspace-root DIR] [--json]
 cruxible source apply [FILE] [--workspace-root DIR] [--because TEXT]
-  [--dry-run] [--accept MODE] [--json]
+  [--dry-run] [--no-accept] [--json]
 ~~~
 
 Manage governed `SourceRegistration` artifacts (`sources/<source_id>.json`) in

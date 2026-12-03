@@ -93,14 +93,25 @@ def _resolve_section_file(
     """Resolve ``file`` (source_id or path) from governed sources or local metadata."""
 
     from cruxible_client.authoring.files import catalog_step
-    from cruxible_client.authoring.source_file import resolve_workspace_sources
+    from cruxible_client.authoring.source_file import resolve_workspace_sources_with_known
 
     root = workspace.expanduser().resolve()
-    resolved_sources = resolve_workspace_sources(root, client=client, instance_id=instance_id)
+    resolved_sources, ledger_known = resolve_workspace_sources_with_known(
+        root, client=client, instance_id=instance_id
+    )
 
     if file in resolved_sources:
         _shown, local_p = resolved_sources[file]
         return file, local_p, root
+    if file in ledger_known:
+        raise SectionReadError(
+            "cruxible.doc.file_not_catalogued",
+            f"{file!r} is retired or not a live local workspace source in accepted state.",
+            repair=(
+                "Name a live registered workspace source by its path or source_id, "
+                "or register it: " + catalog_step(surface, "add", file)
+            ),
+        )
 
     raw_p = Path(file).expanduser()
     candidate = raw_p.resolve() if raw_p.is_absolute() else (root / raw_p).resolve()
@@ -119,11 +130,20 @@ def _resolve_section_file(
             repair=f"Pass one source_id (e.g. {sorted(matches)[0][0]}#Heading).",
         )
 
-    # Fall back to WorkspaceFiles when files.yaml exists (for exact catalog error messaging)
+    # Fall back to WorkspaceFiles when files.yaml exists (only for sources not governed in ledger)
     if (root / ".cruxible" / "files.yaml").is_file() or (root / "files.yaml").is_file():
         try:
             catalog = workspace_files(root)
             name = catalog.file_name(file)
+            if name in ledger_known:
+                raise SectionReadError(
+                    "cruxible.doc.file_not_catalogued",
+                    f"{name!r} is retired or moved in accepted state; local files.yaml is stale.",
+                    repair=(
+                        "Refresh local files.yaml (`cruxible source export`) or name a live "
+                        "registered workspace source."
+                    ),
+                )
             located = catalog.path_for_file(name)
             return name, located, catalog.workspace
         except SourceSelectionError as exc:

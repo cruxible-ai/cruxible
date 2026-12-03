@@ -8427,46 +8427,29 @@ def section_read(locator: str, workspace_root: str, output_json: bool) -> None:
     from cruxible_core.cli.commands._common import _echo_refusal
 
     try:
-        result = read_section(Path(workspace_root), locator)
-    except SectionReadError as exc:
-        if exc.code == "cruxible.doc.file_not_catalogued":
-            try:
-                result = _server_call(
-                    lambda client, instance_id: read_section(
-                        Path(workspace_root),
-                        locator,
-                        client=client,
-                        instance_id=instance_id,
-                    ),
-                    command_name="cruxible section",
-                )
-            except SectionReadError as remote_exc:
-                _echo_refusal(
-                    "not read",
-                    code=remote_exc.code,
-                    message=remote_exc.message,
-                    candidates=remote_exc.candidates,
-                    repair=remote_exc.repair,
-                )
-                raise SystemExit(1) from None
-            except Exception:  # noqa: BLE001 - offline or unconfigured workspace keeps local refusal
-                _echo_refusal(
-                    "not read",
-                    code=exc.code,
-                    message=exc.message,
-                    candidates=exc.candidates,
-                    repair=exc.repair,
-                )
-                raise SystemExit(1) from None
-        else:
-            _echo_refusal(
-                "not read",
-                code=exc.code,
-                message=exc.message,
-                candidates=exc.candidates,
-                repair=exc.repair,
+        try:
+            result = _server_call(
+                lambda client, instance_id: read_section(
+                    Path(workspace_root),
+                    locator,
+                    client=client,
+                    instance_id=instance_id,
+                ),
+                command_name="cruxible section",
             )
-            raise SystemExit(1) from None
+        except SectionReadError:
+            raise
+        except Exception:  # noqa: BLE001 - offline or unconfigured workspace uses local mirror
+            result = read_section(Path(workspace_root), locator)
+    except SectionReadError as exc:
+        _echo_refusal(
+            "not read",
+            code=exc.code,
+            message=exc.message,
+            candidates=exc.candidates,
+            repair=exc.repair,
+        )
+        raise SystemExit(1) from None
     if output_json:
         _emit_json(result.model_dump(mode="json"))
         return

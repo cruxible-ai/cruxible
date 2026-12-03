@@ -272,6 +272,18 @@ def source_remove(
     default=None,
     help="Filter by source class.",
 )
+@click.option(
+    "--root",
+    "source_root",
+    default=None,
+    help="Filter workspace sources by logical root name.",
+)
+@click.option(
+    "--path",
+    "source_path_filter",
+    default=None,
+    help="Filter workspace sources by normalized repo-relative POSIX path.",
+)
 @click.option("--include-retired", is_flag=True, help="Include retired sources.")
 @click.option("--limit", default=200, show_default=True, type=int, help="Maximum rows per page.")
 @click.option("--cursor", default=None, help="Keyset pagination cursor from a previous page.")
@@ -280,6 +292,8 @@ def source_remove(
 @handle_errors
 def source_list(
     source_class: str | None,
+    source_root: str | None,
+    source_path_filter: str | None,
     include_retired: bool,
     limit: int,
     cursor: str | None,
@@ -295,6 +309,8 @@ def source_list(
                 instance_id,
                 source_class=cast(SourceClass | None, source_class),
                 include_retired=include_retired,
+                root=source_root,
+                path=source_path_filter,
                 after=cursor,
                 limit=limit,
                 at=at_oid,
@@ -333,15 +349,17 @@ def source_list(
     show_default=True,
     help="Level of detail to display.",
 )
+@click.option("--at", "at_oid", default=None, help="Read at an explicit accepted Git OID.")
 @json_option
 @handle_errors
-def source_show(source_id: str, detail: str, output_json: bool) -> None:
+def source_show(source_id: str, detail: str, at_oid: str | None, output_json: bool) -> None:
     """Show one governed SourceRegistration (`Source:<source_id>`)."""
 
     ref = source_id if source_id.startswith("Source:") else f"Source:{source_id}"
     request = GetRequest(
         ref=ref,
         detail=cast(Literal["summary", "history", "proof"], detail),
+        at=at_oid,
         surface="cli",
     )
     result = _server_call(
@@ -371,6 +389,7 @@ def source_show(source_id: str, detail: str, output_json: bool) -> None:
 
 
 @source_group.command("export")
+@click.argument("file", required=False, type=click.Path(dir_okay=False))
 @click.option(
     "--file",
     "file_path",
@@ -392,6 +411,7 @@ def source_show(source_id: str, detail: str, output_json: bool) -> None:
 @json_option
 @handle_errors
 def source_export(
+    file: str | None,
     file_path: str | None,
     force: bool,
     workspace_root: str | None,
@@ -399,13 +419,14 @@ def source_export(
 ) -> None:
     """Export governed SourceRegistrations to .cruxible/files.yaml."""
 
+    chosen = file_path if file_path is not None else file
     ws = _workspace_dir(workspace_root, command_name="cruxible source export", required=False)
     result = _server_call(
         lambda client, instance_id: source_export_for(
             client,
             instance_id,
             workspace=ws,
-            path=None if file_path is None else Path(file_path),
+            path=None if chosen is None else Path(chosen),
             force=force,
         ),
         command_name="cruxible source export",
