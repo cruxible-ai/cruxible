@@ -121,7 +121,10 @@ def test_compact_query_prints_a_table_of_values_flags_and_the_next_command(
     assert "dev.roadmap_item/perf, dev.roadmap_item/ops" in lines[1]
     assert lines[1].rstrip().endswith("stale")
     assert "note: showing 12 of 13 predicates" in result.output
-    assert lines[-1].startswith("truncated: 7 more rows; next: cruxible query dev.roadmap_item")
+    assert lines[-1].startswith(
+        "truncated: 7 more rows; narrow with --where field=value; "
+        "next: cruxible query dev.roadmap_item"
+    )
     assert lines[-1].endswith("--cursor CURSOR")
 
 
@@ -369,7 +372,9 @@ def test_a_limit_past_one_page_follows_the_cursor_into_one_table(
     assert [request.cursor for request in client.requests] == [None, "500", "1000", "1500"]
     lines = result.output.splitlines()
     assert sum(1 for line in lines if line.startswith("dev.item/")) == 2000
-    assert lines[-1].startswith("truncated: 600 more rows; next: cruxible query dev.item")
+    assert lines[-1].startswith(
+        "truncated: 600 more rows; narrow with --where field=value; next: cruxible query dev.item"
+    )
     assert lines[-1].endswith("--limit 2000 --cursor 2000")
 
     as_json = json.loads(_run("dev.item", "--limit", "1200", "--json").output)
@@ -410,7 +415,7 @@ def test_a_capped_answer_says_so_without_a_next_command(monkeypatch: pytest.Monk
 
     assert result.exit_code == 0, result.output
     assert result.output.splitlines()[-1] == (
-        "truncated: capped at max_results=5000; narrow the query with --where"
+        "truncated: capped at max_results=5000; narrow the query with --where field=value"
     )
 
 

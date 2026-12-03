@@ -11,34 +11,24 @@ Zero-overlap split with `cruxible files`:
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 import click
 
-from cruxible_client.authoring.source_file import (
-    SourceApplyResult,
-    SourceMutationResult,
-    source_add_for,
-    source_apply_for,
-    source_export_for,
-    source_ingest_for,
-    source_plan_for,
-    source_remove_for,
-)
-from cruxible_client.contracts.get_reads import GetRequest, GetSourceCard
-from cruxible_client.contracts.sources import (
-    RemoteSourceSpec,
-    SnapshotSourceSpec,
-    SourceClass,
-    SourceListResponse,
-    WorkspaceSourceSpec,
-)
 from cruxible_core.cli.commands._common import (
     _emit_json,
     json_option,
 )
-from cruxible_core.cli.commands.read_commands import _local_workspace_root, _server_call
+from cruxible_core.cli.commands.read_commands import (
+    _emit_git_workspace_note,
+    _local_workspace_root,
+    _server_call,
+)
 from cruxible_core.cli.main import handle_errors
+
+if TYPE_CHECKING:
+    from cruxible_client.authoring.source_file import SourceApplyResult, SourceMutationResult
+    from cruxible_client.contracts.sources import SourceClass, SourceListResponse
 
 
 def _workspace_dir(
@@ -46,8 +36,6 @@ def _workspace_dir(
 ) -> Path:
     if repository_root is not None:
         return Path(repository_root).expanduser().resolve()
-    from cruxible_core.cli.commands.playbill import _emit_git_workspace_note
-
     resolution = _local_workspace_root(required=command_name if required else None)
     _emit_git_workspace_note(resolution)
     if resolution.workspace_root is not None:
@@ -121,6 +109,8 @@ def source_ingest(
     output_json: bool,
 ) -> None:
     """Upload PATH (UTF-8 or binary, up to 16 MiB) to CAS as a governed snapshot Source."""
+
+    from cruxible_client.authoring.source_file import source_ingest_for
 
     result = _server_call(
         lambda client, instance_id: source_ingest_for(
@@ -210,6 +200,8 @@ def source_add(
         command_name="cruxible source add",
         required=not is_remote,
     )
+    from cruxible_client.authoring.source_file import source_add_for
+
     result = _server_call(
         lambda client, instance_id: source_add_for(
             client,
@@ -248,6 +240,8 @@ def source_remove(
     output_json: bool,
 ) -> None:
     """Retire SOURCE_ID from the governed source registry."""
+
+    from cruxible_client.authoring.source_file import source_remove_for
 
     result = _server_call(
         lambda client, instance_id: source_remove_for(
@@ -302,12 +296,18 @@ def source_list(
 ) -> None:
     """List governed SourceRegistrations from accepted state."""
 
+    from cruxible_client.contracts.sources import (
+        RemoteSourceSpec,
+        SnapshotSourceSpec,
+        WorkspaceSourceSpec,
+    )
+
     response = cast(
-        SourceListResponse,
+        "SourceListResponse",
         _server_call(
             lambda client, instance_id: client.list_sources(
                 instance_id,
-                source_class=cast(SourceClass | None, source_class),
+                source_class=cast("SourceClass | None", source_class),
                 include_retired=include_retired,
                 root=source_root,
                 path=source_path_filter,
@@ -354,6 +354,8 @@ def source_list(
 @handle_errors
 def source_show(source_id: str, detail: str, at_oid: str | None, output_json: bool) -> None:
     """Show one governed SourceRegistration (`Source:<source_id>`)."""
+
+    from cruxible_client.contracts.get_reads import GetRequest, GetSourceCard
 
     ref = source_id if source_id.startswith("Source:") else f"Source:{source_id}"
     request = GetRequest(
@@ -419,6 +421,8 @@ def source_export(
 ) -> None:
     """Export governed SourceRegistrations to .cruxible/files.yaml."""
 
+    from cruxible_client.authoring.source_file import source_export_for
+
     chosen = file_path if file_path is not None else file
     ws = _workspace_dir(workspace_root, command_name="cruxible source export", required=False)
     result = _server_call(
@@ -453,6 +457,8 @@ def source_plan(
     output_json: bool,
 ) -> None:
     """Show what applying .cruxible/files.yaml (or FILE) would add, replace, or retire."""
+
+    from cruxible_client.authoring.source_file import source_plan_for
 
     ws = _workspace_dir(workspace_root, command_name="cruxible source plan", required=False)
     plan = _server_call(
@@ -492,6 +498,8 @@ def source_apply(
     output_json: bool,
 ) -> None:
     """Apply .cruxible/files.yaml (or legacy catalog FILE) changes as one governed change set."""
+
+    from cruxible_client.authoring.source_file import source_apply_for
 
     ws = _workspace_dir(workspace_root, command_name="cruxible source apply", required=False)
     result = _server_call(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import getpass
+import importlib
 import json
 import os
 import shlex
@@ -13,205 +14,20 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 import click
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
-from cruxible_client import (
-    CruxibleClient,
-    contracts,
-    observe_next_workspace,
-)
-from cruxible_client._error_base import CoreError, printable
-from cruxible_client.artifacts import (
-    is_layout,
-    unpack_artifact,
-    write_layout,
-)
-from cruxible_client.authoring.attestations import (
-    local_attestation_signer_from_environment,
-    principal_records,
-)
-from cruxible_client.authoring.bind import bind_catalogued_selection_input
-from cruxible_client.authoring.blocks import repin_projection_block, sync_projection_blocks
-from cruxible_client.authoring.context import ContextResolutionError, resolve_context
-from cruxible_client.authoring.doc_writes import write_workspace
-from cruxible_client.authoring.examples import (
-    AUTHORING_EXAMPLE_FACTORIES,
-    AUTHORING_EXAMPLE_NAMES,
-    AuthoringExampleName,
-    authoring_example,
-    authoring_example_note,
-    document_example,
-)
-from cruxible_client.authoring.files import (
-    compile_client_file_context,
-    load_file_catalog,
-    root_aliases,
-)
-from cruxible_client.authoring.folder_identity import write_folder_identity
-from cruxible_client.authoring.inputs import AuthoringInput, ClaimInput
-from cruxible_client.authoring.principal_settings import principal_key, principal_key_missing
-from cruxible_client.authoring.sdk_types import SourceSelectionError
-from cruxible_client.authoring.selectors import WorkspaceFiles
-from cruxible_client.authoring.signing import sign_runtime_credential_mint
-from cruxible_client.authoring.vocabulary_file import (
-    vocabulary_apply_for,
-    vocabulary_export_for,
-    vocabulary_plan_for,
-)
-from cruxible_client.authoring.workspace import (
-    WorkspaceAttachmentError,
-    daemon_floor_delivery,
-    floor_export_parts,
-    observe_projection_coverage,
-    validate_workspace_config_write,
-    write_workspace_config,
-    write_workspace_floor,
-    write_workspace_floor_delta,
-)
-from cruxible_client.authoring.world_stub import render_world_stub_for, write_world_stub
-from cruxible_client.authoring.write_evidence import (
-    rebind_evidence,
-)
-from cruxible_client.compatibility import require_authoring_compatibility
-from cruxible_client.contracts.artifacts import parse_artifact_identity
-from cruxible_client.contracts.attestations import ApprovalStatement
-from cruxible_client.contracts.authoring.models import BlockSyncResult
-from cruxible_client.contracts.authoring_landing import AuthoringAccept
-from cruxible_client.contracts.builtin_claim_types import BUILTIN_CLAIM_TYPES, BuiltinClaimTypeName
-from cruxible_client.contracts.canonical import canonical_bytes
-from cruxible_client.contracts.capture_contract_inputs import (
-    CaptureContractInputRecord,
-    capture_contract_input_template,
-)
-from cruxible_client.contracts.claim_attestations import (
-    ClaimStance,
-)
-from cruxible_client.contracts.codes import normalize_code
-from cruxible_client.contracts.compiler_upgrade_landing import (
-    CompilerUpgradeLanded,
-    CompilerUpgradeProposed,
-    CompilerUpgradeResult,
-    CompilerUpgradeSigningKey,
-)
-from cruxible_client.contracts.documents import DocumentShell
-from cruxible_client.contracts.duplicates import (
+from cruxible_client import contracts
+from cruxible_client.contracts._read_limits import (
     DUPLICATES_AUDIT_DEFAULT_LIMIT,
     DUPLICATES_AUDIT_MAX_LIMIT,
+    INBOX_LIST_DEFAULT_LIMIT,
+    INBOX_LIST_MAX_LIMIT,
+    PRINCIPAL_KEY_ENV,
+    PROPOSAL_LIST_DEFAULT_LIMIT,
+    PROPOSAL_LIST_MAX_LIMIT,
 )
-from cruxible_client.contracts.errors import (
-    CanonicalEncodingError,
-    ReviewedCandidateChanged,
-)
-from cruxible_client.contracts.file_catalog import FileCatalog, FileCompilationBundle
-from cruxible_client.contracts.get_text import attestation_counts_text as _attestation_counts_text
-from cruxible_client.contracts.get_text import backlink_line as _backlink_line
-from cruxible_client.contracts.get_text import (
-    file_ref_shown,
-    history_lines,
-    proposed_reason_lines,
-)
-
-# Re-exported under the names the CLI's tests read them by.
-from cruxible_client.contracts.get_text import (  # noqa: F401
-    get_value_text as _get_value_text,
-)
-from cruxible_client.contracts.get_text import (  # noqa: F401
-    provider_operation_line as _provider_operation_line,
-)
-from cruxible_client.contracts.get_text import run_node_line as _run_node_line
-from cruxible_client.contracts.kit_requires import KitRequirement
-from cruxible_client.contracts.kits import (
-    InstalledKit,
-    KitAddRequest,
-    KitAutomationTemplate,
-    KitBuildRequest,
-    KitBundle,
-    KitChangeResult,
-    KitFileBytes,
-    KitManifest,
-    KitRecipeSpec,
-    KitRemoveRequest,
-    KitRequirementStatus,
-    KitScriptSpec,
-    kit_version_key,
-)
-from cruxible_client.contracts.line_dispatch import LineDispatchItem, LineEvaluateResult
-from cruxible_client.contracts.line_inbox import compact_inbox_list
-from cruxible_client.contracts.principals import is_canonical_principal_id
-from cruxible_client.contracts.procedures.results import (
-    ProcedureHaltTerminal,
-    ProcedureTerminalEgressChild,
-)
-from cruxible_client.contracts.procedures.windows import TriggerEventReference
-from cruxible_client.contracts.proposal_models import canonical_proposal_ref_name
-from cruxible_client.contracts.proposal_summary import ReviewDefinition
-from cruxible_client.contracts.provider_installation import (
-    ProviderInstallRequest,
-    ProviderInstallResult,
-    ProviderMoveRequest,
-    ProviderRetireRequest,
-)
-from cruxible_client.contracts.public_names import public_name as _public_name
-from cruxible_client.contracts.repair_spelling import render_repair
-from cruxible_client.contracts.repairs import RepairOperation
-from cruxible_client.contracts.resolution_contracts import ResolutionContractReference
-from cruxible_client.contracts.text_display import (  # noqa: F401
-    NEXT_STATUS_ATTENTION as _NEXT_STATUS_ATTENTION,
-)
-from cruxible_client.contracts.text_display import (
-    awaiting_text,
-    landing_lines,
-    render_review_summary,
-    short_oid,
-    write_outcome_lines,
-)
-from cruxible_client.contracts.text_display import (  # noqa: F401
-    next_claim_about as _next_claim_about,
-)
-from cruxible_client.contracts.text_display import (  # noqa: F401
-    next_requirement_hint as _next_requirement_hint,
-)
-from cruxible_client.contracts.types import PrincipalKind, PrincipalRecord
-from cruxible_client.contracts.validation_messages import validation_summary
-from cruxible_client.contracts.workspace_layout import WorkspaceDirectoryConflict
-from cruxible_client.contracts.write import (
-    AddChange,
-    AppendSection,
-    Change,
-    ContractEvidence,
-    DocOp,
-    FileEvidence,
-    RetireRequest,
-    SetChange,
-    SetRequest,
-    SnapshotEvidence,
-    SubjectRef,
-    WriteOutcome,
-    WriteRequest,
-    WriteSourceRegistration,
-    as_write_request,
-    capture_handle,
-)
-from cruxible_client.errors import DataValidationError
-from cruxible_client.kits import (
-    KIT_ARTIFACT,
-    add_kit_files,
-    check_kit_updates,
-    compact_kit_change,
-    kit_automation_template,
-    read_kit_build_files,
-    resolve_kit,
-    resolve_kit_image,
-    stage_kit_providers,
-    with_automation_template,
-    write_kit_directory,
-)
-from cruxible_core.adapters.block_detach import detach_projection_pages
-from cruxible_core.claims.claim_type_inputs import ClaimTypeInputRecord, claim_type_input_template
-from cruxible_core.claims.claim_type_migrations import ClaimTypeMigrationRequest
 from cruxible_core.cli.commands._common import (
     _activate_server_instance,
     _can_confirm,
@@ -233,6 +49,9 @@ from cruxible_core.cli.commands._common import (
     json_option,
     no_daemon_message,
 )
+from cruxible_core.cli.commands._common import (
+    _rerun_selectors as _rerun_selectors,
+)
 from cruxible_core.cli.commands.read_commands import (
     _based_on_context as _based_on_context,
 )
@@ -247,6 +66,9 @@ from cruxible_core.cli.commands.read_commands import (
 )
 from cruxible_core.cli.commands.read_commands import (
     _emit_get_text as _emit_get_text,
+)
+from cruxible_core.cli.commands.read_commands import (
+    _emit_git_workspace_note as _emit_git_workspace_note,
 )
 from cruxible_core.cli.commands.read_commands import (
     _follow_entry as _follow_entry,
@@ -291,9 +113,6 @@ from cruxible_core.cli.commands.read_commands import (
     _read_since_access_profile as _read_since_access_profile,
 )
 from cruxible_core.cli.commands.read_commands import (
-    _render_orient as _render_orient,
-)
-from cruxible_core.cli.commands.read_commands import (
     _split_fields as _split_fields,
 )
 from cruxible_core.cli.commands.read_commands import (
@@ -310,6 +129,9 @@ from cruxible_core.cli.commands.read_commands import (
 )
 from cruxible_core.cli.commands.read_commands import (
     _write_body as _write_body,
+)
+from cruxible_core.cli.commands.read_commands import (
+    backlinks as backlinks,
 )
 from cruxible_core.cli.commands.read_commands import (
     get_by_ref as get_by_ref,
@@ -336,28 +158,15 @@ from cruxible_core.cli.payloads import (
     read_payload_document,
     read_payload_text,
 )
-from cruxible_core.cli.payloads import model_field_errors as _model_field_errors
-from cruxible_core.cli.payloads import read_mapping as _read_mapping
-from cruxible_core.cli.payloads import read_model as _read_model
-from cruxible_core.cli.principal_settings import (
-    PRINCIPAL_KEY_ENV,
-    PRINCIPAL_SETTINGS_FILE,
-    default_key_dir,
-    write_principal_settings,
+from cruxible_core.cli.payloads import (
+    model_field_errors as _model_field_errors,
 )
-from cruxible_core.cli.provider_wheels import (
-    install_provider_wheel,
-    stage_kit_provider_directory,
+from cruxible_core.cli.payloads import (
+    read_mapping as _read_mapping,
 )
-from cruxible_core.coverage.adapter import (
-    WorkingPathBindingsV1,
-    WorkingSourceObservation,
+from cruxible_core.cli.payloads import (
+    read_model as _read_model,
 )
-from cruxible_core.coverage.contracts import CoverageAccessProfile, CoverageResultV3
-from cruxible_core.coverage.render import (
-    render_coverage_manifest,
-)
-from cruxible_core.coverage.workspace import bindings_from_mapping, observe_workspace
 from cruxible_core.curation.curation_calibration import (
     AUDIT_BUDGET_DEFAULT_MAX_BYTES,
     AUDIT_BUDGET_DEFAULT_MAX_ROWS,
@@ -366,42 +175,641 @@ from cruxible_core.curation.curation_calibration import (
     AUDIT_BUDGET_MIN_MAX_BYTES,
     AUDIT_BUDGET_MIN_MAX_ROWS,
 )
-from cruxible_core.floor.workspace_advertisement import containing_git_workspace_root
-from cruxible_core.governance.init_custody import init_resume_marker, prepare_init_custody
-from cruxible_core.governance.keys import (
-    GeneratedKeyMaterial,
-    generate_client_principal_key,
-    preview_client_principal,
-    validate_client_principal_key_target,
-)
-from cruxible_core.indexes.projection import AcceptedCoordinate
-from cruxible_core.kits.base_kit import bundled_kit_reference
-from cruxible_core.ledger.signing import LocalEd25519ApprovalSigner
 from cruxible_core.server.config import get_runtime_bearer_token, get_server_state_root
-from cruxible_core.service.procedures.procedure_runs import (
-    LineRunRequest,
-)
-from cruxible_core.service.proposals.review import (
-    ProposalReview,
-    render_playbill_approval_summary,
-    render_playbill_proposal_review,
-    render_playbill_proposal_review_pointer,
-)
-from cruxible_core.workspace_root import (
-    resolve_workspace_root,
-)
+
+if TYPE_CHECKING:
+    from pydantic import (
+        TypeAdapter,
+        ValidationError,
+    )
+
+    from cruxible_client import (
+        CruxibleClient,
+        observe_next_workspace,
+    )
+    from cruxible_client._error_base import (
+        CoreError,
+        printable,
+    )
+    from cruxible_client.artifacts import (
+        is_layout,
+        unpack_artifact,
+        write_layout,
+    )
+    from cruxible_client.authoring.attestations import (
+        local_attestation_signer_from_environment,
+        principal_records,
+    )
+    from cruxible_client.authoring.bind import bind_catalogued_selection_input
+    from cruxible_client.authoring.blocks import (
+        repin_projection_block,
+        sync_projection_blocks,
+    )
+    from cruxible_client.authoring.context import (
+        ContextResolutionError,
+        resolve_context,
+    )
+    from cruxible_client.authoring.doc_writes import write_workspace
+    from cruxible_client.authoring.examples import (
+        AUTHORING_EXAMPLE_FACTORIES,
+        AUTHORING_EXAMPLE_NAMES,
+        AuthoringExampleName,
+        authoring_example,
+        authoring_example_note,
+        document_example,
+    )
+    from cruxible_client.authoring.files import (
+        compile_client_file_context,
+        load_file_catalog,
+        root_aliases,
+    )
+    from cruxible_client.authoring.folder_identity import write_folder_identity
+    from cruxible_client.authoring.inputs import (
+        AuthoringInput,
+        ClaimInput,
+    )
+    from cruxible_client.authoring.principal_settings import (
+        principal_key,
+        principal_key_missing,
+    )
+    from cruxible_client.authoring.sdk_types import SourceSelectionError
+    from cruxible_client.authoring.selectors import WorkspaceFiles
+    from cruxible_client.authoring.signing import sign_runtime_credential_mint
+    from cruxible_client.authoring.vocabulary_file import (
+        vocabulary_apply_for,
+        vocabulary_export_for,
+        vocabulary_plan_for,
+    )
+    from cruxible_client.authoring.workspace import (
+        WorkspaceAttachmentError,
+        daemon_floor_delivery,
+        floor_export_parts,
+        observe_projection_coverage,
+        validate_workspace_config_write,
+        write_workspace_config,
+        write_workspace_floor,
+        write_workspace_floor_delta,
+    )
+    from cruxible_client.authoring.world_stub import (
+        render_world_stub_for,
+        write_world_stub,
+    )
+    from cruxible_client.authoring.write_evidence import rebind_evidence
+    from cruxible_client.compatibility import require_authoring_compatibility
+    from cruxible_client.contracts.artifacts import parse_artifact_identity
+    from cruxible_client.contracts.attestations import ApprovalStatement
+    from cruxible_client.contracts.authoring.models import BlockSyncResult
+    from cruxible_client.contracts.authoring_landing import AuthoringAccept
+    from cruxible_client.contracts.builtin_claim_types import (
+        BuiltinClaimTypeName,
+    )
+    from cruxible_client.contracts.canonical import canonical_bytes
+    from cruxible_client.contracts.capture_contract_inputs import (
+        CaptureContractInputRecord,
+        capture_contract_input_template,
+    )
+    from cruxible_client.contracts.claim_attestations import ClaimStance
+    from cruxible_client.contracts.codes import normalize_code
+    from cruxible_client.contracts.compiler_upgrade_landing import (
+        CompilerUpgradeLanded,
+        CompilerUpgradeProposed,
+        CompilerUpgradeResult,
+        CompilerUpgradeSigningKey,
+    )
+    from cruxible_client.contracts.documents import DocumentShell
+    from cruxible_client.contracts.errors import (
+        CanonicalEncodingError,
+        ReviewedCandidateChanged,
+    )
+    from cruxible_client.contracts.file_catalog import (
+        FileCatalog,
+        FileCompilationBundle,
+    )
+    from cruxible_client.contracts.get_text import (
+        attestation_counts_text as _attestation_counts_text,
+    )
+    from cruxible_client.contracts.get_text import (
+        history_lines,
+        proposed_reason_lines,
+    )
+    from cruxible_client.contracts.get_text import (
+        run_node_line as _run_node_line,
+    )
+    from cruxible_client.contracts.kit_requires import KitRequirement
+    from cruxible_client.contracts.kits import (
+        InstalledKit,
+        KitAddRequest,
+        KitAutomationTemplate,
+        KitBuildRequest,
+        KitBundle,
+        KitChangeResult,
+        KitFileBytes,
+        KitManifest,
+        KitRecipeSpec,
+        KitRemoveRequest,
+        KitRequirementStatus,
+        KitScriptSpec,
+        kit_version_key,
+    )
+    from cruxible_client.contracts.line_dispatch import (
+        LineDispatchItem,
+        LineEvaluateResult,
+    )
+    from cruxible_client.contracts.line_inbox import compact_inbox_list
+    from cruxible_client.contracts.principals import is_canonical_principal_id
+    from cruxible_client.contracts.procedures.results import (
+        ProcedureHaltTerminal,
+        ProcedureTerminalEgressChild,
+    )
+    from cruxible_client.contracts.procedures.windows import TriggerEventReference
+    from cruxible_client.contracts.proposal_models import canonical_proposal_ref_name
+    from cruxible_client.contracts.proposal_summary import ReviewDefinition
+    from cruxible_client.contracts.provider_installation import (
+        ProviderInstallRequest,
+        ProviderInstallResult,
+        ProviderMoveRequest,
+        ProviderRetireRequest,
+    )
+    from cruxible_client.contracts.public_names import public_name as _public_name
+    from cruxible_client.contracts.repair_spelling import render_repair
+    from cruxible_client.contracts.repairs import RepairOperation
+    from cruxible_client.contracts.resolution_contracts import ResolutionContractReference
+    from cruxible_client.contracts.text_display import (
+        landing_lines,
+        render_review_summary,
+        short_oid,
+        write_outcome_lines,
+    )
+    from cruxible_client.contracts.types import (
+        PrincipalKind,
+        PrincipalRecord,
+    )
+    from cruxible_client.contracts.validation_messages import validation_summary
+    from cruxible_client.contracts.workspace_layout import WorkspaceDirectoryConflict
+    from cruxible_client.contracts.write import (
+        AddChange,
+        AppendSection,
+        Change,
+        ContractEvidence,
+        FileEvidence,
+        RetireRequest,
+        SetChange,
+        SetRequest,
+        SnapshotEvidence,
+        WriteOutcome,
+        WriteRequest,
+        as_write_request,
+        capture_handle,
+    )
+    from cruxible_client.errors import DataValidationError
+    from cruxible_client.kits import (
+        KIT_ARTIFACT,
+        add_kit_files,
+        check_kit_updates,
+        compact_kit_change,
+        kit_automation_template,
+        read_kit_build_files,
+        resolve_kit,
+        resolve_kit_image,
+        stage_kit_providers,
+        with_automation_template,
+        write_kit_directory,
+    )
+    from cruxible_core.adapters.block_detach import detach_projection_pages
+    from cruxible_core.claims.claim_type_inputs import (
+        ClaimTypeInputRecord,
+        claim_type_input_template,
+    )
+    from cruxible_core.claims.claim_type_migrations import ClaimTypeMigrationRequest
+    from cruxible_core.cli.principal_settings import (
+        PRINCIPAL_SETTINGS_FILE,
+        default_key_dir,
+        write_principal_settings,
+    )
+    from cruxible_core.cli.provider_wheels import (
+        install_provider_wheel,
+        stage_kit_provider_directory,
+    )
+    from cruxible_core.coverage.adapter import (
+        WorkingPathBindingsV1,
+        WorkingSourceObservation,
+    )
+    from cruxible_core.coverage.contracts import (
+        CoverageAccessProfile,
+        CoverageResultV3,
+    )
+    from cruxible_core.coverage.render import render_coverage_manifest
+    from cruxible_core.coverage.workspace import (
+        bindings_from_mapping,
+        observe_workspace,
+    )
+    from cruxible_core.floor.workspace_advertisement import containing_git_workspace_root
+    from cruxible_core.governance.init_custody import (
+        init_resume_marker,
+        prepare_init_custody,
+    )
+    from cruxible_core.governance.keys import (
+        GeneratedKeyMaterial,
+        generate_client_principal_key,
+        preview_client_principal,
+        validate_client_principal_key_target,
+    )
+    from cruxible_core.indexes.projection import AcceptedCoordinate
+    from cruxible_core.kits.base_kit import bundled_kit_reference
+    from cruxible_core.ledger.signing import LocalEd25519ApprovalSigner
+    from cruxible_core.service.procedures.procedure_runs import LineRunRequest
+    from cruxible_core.service.proposals.review import (
+        ProposalReview,
+        render_playbill_approval_summary,
+        render_playbill_proposal_review,
+        render_playbill_proposal_review_pointer,
+    )
+    from cruxible_core.workspace_root import resolve_workspace_root
 
 ResultT = TypeVar("ResultT")
 _server_call = _dispatch_server_call
 
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "AUTHORING_EXAMPLE_FACTORIES": (
+        "cruxible_client.authoring.examples",
+        "AUTHORING_EXAMPLE_FACTORIES",
+    ),
+    "AUTHORING_EXAMPLE_NAMES": ("cruxible_client.authoring.examples", "AUTHORING_EXAMPLE_NAMES"),
+    "AcceptedCoordinate": ("cruxible_core.indexes.projection", "AcceptedCoordinate"),
+    "AddChange": ("cruxible_client.contracts.write", "AddChange"),
+    "AppendSection": ("cruxible_client.contracts.write", "AppendSection"),
+    "ApprovalStatement": ("cruxible_client.contracts.attestations", "ApprovalStatement"),
+    "AuthoringAccept": ("cruxible_client.contracts.authoring_landing", "AuthoringAccept"),
+    "AuthoringExampleName": ("cruxible_client.authoring.examples", "AuthoringExampleName"),
+    "AuthoringInput": ("cruxible_client.authoring.inputs", "AuthoringInput"),
+    "BUILTIN_CLAIM_TYPES": ("cruxible_client.contracts.builtin_claim_types", "BUILTIN_CLAIM_TYPES"),
+    "BaseModel": ("pydantic", "BaseModel"),
+    "BlockSyncResult": ("cruxible_client.contracts.authoring.models", "BlockSyncResult"),
+    "BuiltinClaimTypeName": (
+        "cruxible_client.contracts.builtin_claim_types",
+        "BuiltinClaimTypeName",
+    ),
+    "CanonicalEncodingError": ("cruxible_client.contracts.errors", "CanonicalEncodingError"),
+    "CaptureContractInputRecord": (
+        "cruxible_client.contracts.capture_contract_inputs",
+        "CaptureContractInputRecord",
+    ),
+    "Change": ("cruxible_client.contracts.write", "Change"),
+    "ClaimInput": ("cruxible_client.authoring.inputs", "ClaimInput"),
+    "ClaimStance": ("cruxible_client.contracts.claim_attestations", "ClaimStance"),
+    "ClaimTypeInputRecord": ("cruxible_core.claims.claim_type_inputs", "ClaimTypeInputRecord"),
+    "ClaimTypeMigrationRequest": (
+        "cruxible_core.claims.claim_type_migrations",
+        "ClaimTypeMigrationRequest",
+    ),
+    "CompilerUpgradeLanded": (
+        "cruxible_client.contracts.compiler_upgrade_landing",
+        "CompilerUpgradeLanded",
+    ),
+    "CompilerUpgradeProposed": (
+        "cruxible_client.contracts.compiler_upgrade_landing",
+        "CompilerUpgradeProposed",
+    ),
+    "CompilerUpgradeResult": (
+        "cruxible_client.contracts.compiler_upgrade_landing",
+        "CompilerUpgradeResult",
+    ),
+    "CompilerUpgradeSigningKey": (
+        "cruxible_client.contracts.compiler_upgrade_landing",
+        "CompilerUpgradeSigningKey",
+    ),
+    "ConfigDict": ("pydantic", "ConfigDict"),
+    "ContextResolutionError": ("cruxible_client.authoring.context", "ContextResolutionError"),
+    "ContractEvidence": ("cruxible_client.contracts.write", "ContractEvidence"),
+    "CoreError": ("cruxible_client._error_base", "CoreError"),
+    "CoverageAccessProfile": ("cruxible_core.coverage.contracts", "CoverageAccessProfile"),
+    "CoverageResultV3": ("cruxible_core.coverage.contracts", "CoverageResultV3"),
+    "CruxibleClient": ("cruxible_client", "CruxibleClient"),
+    "DataValidationError": ("cruxible_client.errors", "DataValidationError"),
+    "DocOp": ("cruxible_client.contracts.write", "DocOp"),
+    "DocumentShell": ("cruxible_client.contracts.documents", "DocumentShell"),
+    "Field": ("pydantic", "Field"),
+    "FileCatalog": ("cruxible_client.contracts.file_catalog", "FileCatalog"),
+    "FileCompilationBundle": ("cruxible_client.contracts.file_catalog", "FileCompilationBundle"),
+    "FileEvidence": ("cruxible_client.contracts.write", "FileEvidence"),
+    "GeneratedKeyMaterial": ("cruxible_core.governance.keys", "GeneratedKeyMaterial"),
+    "InstalledKit": ("cruxible_client.contracts.kits", "InstalledKit"),
+    "KIT_ARTIFACT": ("cruxible_client.kits", "KIT_ARTIFACT"),
+    "KitAddRequest": ("cruxible_client.contracts.kits", "KitAddRequest"),
+    "KitAutomationTemplate": ("cruxible_client.contracts.kits", "KitAutomationTemplate"),
+    "KitBuildRequest": ("cruxible_client.contracts.kits", "KitBuildRequest"),
+    "KitBundle": ("cruxible_client.contracts.kits", "KitBundle"),
+    "KitChangeResult": ("cruxible_client.contracts.kits", "KitChangeResult"),
+    "KitFileBytes": ("cruxible_client.contracts.kits", "KitFileBytes"),
+    "KitManifest": ("cruxible_client.contracts.kits", "KitManifest"),
+    "KitRecipeSpec": ("cruxible_client.contracts.kits", "KitRecipeSpec"),
+    "KitRemoveRequest": ("cruxible_client.contracts.kits", "KitRemoveRequest"),
+    "KitRequirement": ("cruxible_client.contracts.kit_requires", "KitRequirement"),
+    "KitRequirementStatus": ("cruxible_client.contracts.kits", "KitRequirementStatus"),
+    "KitScriptSpec": ("cruxible_client.contracts.kits", "KitScriptSpec"),
+    "LineDispatchItem": ("cruxible_client.contracts.line_dispatch", "LineDispatchItem"),
+    "LineEvaluateResult": ("cruxible_client.contracts.line_dispatch", "LineEvaluateResult"),
+    "LineRunRequest": ("cruxible_core.service.procedures.procedure_runs", "LineRunRequest"),
+    "LocalEd25519ApprovalSigner": ("cruxible_core.ledger.signing", "LocalEd25519ApprovalSigner"),
+    "PRINCIPAL_SETTINGS_FILE": ("cruxible_core.cli.principal_settings", "PRINCIPAL_SETTINGS_FILE"),
+    "PrincipalKind": ("cruxible_client.contracts.types", "PrincipalKind"),
+    "PrincipalRecord": ("cruxible_client.contracts.types", "PrincipalRecord"),
+    "ProcedureHaltTerminal": (
+        "cruxible_client.contracts.procedures.results",
+        "ProcedureHaltTerminal",
+    ),
+    "ProcedureTerminalEgressChild": (
+        "cruxible_client.contracts.procedures.results",
+        "ProcedureTerminalEgressChild",
+    ),
+    "ProposalReview": ("cruxible_core.service.proposals.review", "ProposalReview"),
+    "ProviderInstallRequest": (
+        "cruxible_client.contracts.provider_installation",
+        "ProviderInstallRequest",
+    ),
+    "ProviderInstallResult": (
+        "cruxible_client.contracts.provider_installation",
+        "ProviderInstallResult",
+    ),
+    "ProviderMoveRequest": (
+        "cruxible_client.contracts.provider_installation",
+        "ProviderMoveRequest",
+    ),
+    "ProviderRetireRequest": (
+        "cruxible_client.contracts.provider_installation",
+        "ProviderRetireRequest",
+    ),
+    "RepairOperation": ("cruxible_client.contracts.repairs", "RepairOperation"),
+    "ResolutionContractReference": (
+        "cruxible_client.contracts.resolution_contracts",
+        "ResolutionContractReference",
+    ),
+    "RetireRequest": ("cruxible_client.contracts.write", "RetireRequest"),
+    "ReviewDefinition": ("cruxible_client.contracts.proposal_summary", "ReviewDefinition"),
+    "ReviewedCandidateChanged": ("cruxible_client.contracts.errors", "ReviewedCandidateChanged"),
+    "SetChange": ("cruxible_client.contracts.write", "SetChange"),
+    "SetRequest": ("cruxible_client.contracts.write", "SetRequest"),
+    "SnapshotEvidence": ("cruxible_client.contracts.write", "SnapshotEvidence"),
+    "SourceSelectionError": ("cruxible_client.authoring.sdk_types", "SourceSelectionError"),
+    "SubjectRef": ("cruxible_client.contracts.write", "SubjectRef"),
+    "TriggerEventReference": (
+        "cruxible_client.contracts.procedures.windows",
+        "TriggerEventReference",
+    ),
+    "TypeAdapter": ("pydantic", "TypeAdapter"),
+    "ValidationError": ("pydantic", "ValidationError"),
+    "WorkingPathBindingsV1": ("cruxible_core.coverage.adapter", "WorkingPathBindingsV1"),
+    "WorkingSourceObservation": ("cruxible_core.coverage.adapter", "WorkingSourceObservation"),
+    "WorkspaceAttachmentError": ("cruxible_client.authoring.workspace", "WorkspaceAttachmentError"),
+    "WorkspaceDirectoryConflict": (
+        "cruxible_client.contracts.workspace_layout",
+        "WorkspaceDirectoryConflict",
+    ),
+    "WorkspaceFiles": ("cruxible_client.authoring.selectors", "WorkspaceFiles"),
+    "WriteOutcome": ("cruxible_client.contracts.write", "WriteOutcome"),
+    "WriteRequest": ("cruxible_client.contracts.write", "WriteRequest"),
+    "WriteSourceRegistration": ("cruxible_client.contracts.write", "WriteSourceRegistration"),
+    "_NEXT_STATUS_ATTENTION": ("cruxible_client.contracts.text_display", "NEXT_STATUS_ATTENTION"),
+    "_attestation_counts_text": ("cruxible_client.contracts.get_text", "attestation_counts_text"),
+    "_awaiting_text": ("cruxible_client.contracts.text_display", "awaiting_text"),
+    "_backlink_line": ("cruxible_client.contracts.get_text", "backlink_line"),
+    "_get_value_text": ("cruxible_client.contracts.get_text", "get_value_text"),
+    "_next_claim_about": ("cruxible_client.contracts.text_display", "next_claim_about"),
+    "_next_requirement_hint": ("cruxible_client.contracts.text_display", "next_requirement_hint"),
+    "_provider_operation_line": ("cruxible_client.contracts.get_text", "provider_operation_line"),
+    "_public_name": ("cruxible_client.contracts.public_names", "public_name"),
+    "_render_orient": ("cruxible_core.cli.commands.read_commands", "_render_orient"),
+    "_run_node_line": ("cruxible_client.contracts.get_text", "run_node_line"),
+    "add_kit_files": ("cruxible_client.kits", "add_kit_files"),
+    "as_write_request": ("cruxible_client.contracts.write", "as_write_request"),
+    "authoring_example": ("cruxible_client.authoring.examples", "authoring_example"),
+    "authoring_example_note": ("cruxible_client.authoring.examples", "authoring_example_note"),
+    "awaiting_text": ("cruxible_client.contracts.text_display", "awaiting_text"),
+    "bind_catalogued_selection_input": (
+        "cruxible_client.authoring.bind",
+        "bind_catalogued_selection_input",
+    ),
+    "bindings_from_mapping": ("cruxible_core.coverage.workspace", "bindings_from_mapping"),
+    "bundled_kit_reference": ("cruxible_core.kits.base_kit", "bundled_kit_reference"),
+    "canonical_bytes": ("cruxible_client.contracts.canonical", "canonical_bytes"),
+    "canonical_proposal_ref_name": (
+        "cruxible_client.contracts.proposal_models",
+        "canonical_proposal_ref_name",
+    ),
+    "capture_contract_input_template": (
+        "cruxible_client.contracts.capture_contract_inputs",
+        "capture_contract_input_template",
+    ),
+    "capture_handle": ("cruxible_client.contracts.write", "capture_handle"),
+    "check_kit_updates": ("cruxible_client.kits", "check_kit_updates"),
+    "claim_type_input_template": (
+        "cruxible_core.claims.claim_type_inputs",
+        "claim_type_input_template",
+    ),
+    "compact_inbox_list": ("cruxible_client.contracts.line_inbox", "compact_inbox_list"),
+    "compact_kit_change": ("cruxible_client.kits", "compact_kit_change"),
+    "compile_client_file_context": (
+        "cruxible_client.authoring.files",
+        "compile_client_file_context",
+    ),
+    "containing_git_workspace_root": (
+        "cruxible_core.floor.workspace_advertisement",
+        "containing_git_workspace_root",
+    ),
+    "daemon_floor_delivery": ("cruxible_client.authoring.workspace", "daemon_floor_delivery"),
+    "default_key_dir": ("cruxible_core.cli.principal_settings", "default_key_dir"),
+    "detach_projection_pages": ("cruxible_core.adapters.block_detach", "detach_projection_pages"),
+    "document_example": ("cruxible_client.authoring.examples", "document_example"),
+    "file_ref_shown": ("cruxible_client.contracts.get_text", "file_ref_shown"),
+    "floor_export_parts": ("cruxible_client.authoring.workspace", "floor_export_parts"),
+    "generate_client_principal_key": (
+        "cruxible_core.governance.keys",
+        "generate_client_principal_key",
+    ),
+    "history_lines": ("cruxible_client.contracts.get_text", "history_lines"),
+    "init_resume_marker": ("cruxible_core.governance.init_custody", "init_resume_marker"),
+    "install_provider_wheel": ("cruxible_core.cli.provider_wheels", "install_provider_wheel"),
+    "is_canonical_principal_id": (
+        "cruxible_client.contracts.principals",
+        "is_canonical_principal_id",
+    ),
+    "is_layout": ("cruxible_client.artifacts", "is_layout"),
+    "kit_automation_template": ("cruxible_client.kits", "kit_automation_template"),
+    "kit_version_key": ("cruxible_client.contracts.kits", "kit_version_key"),
+    "landing_lines": ("cruxible_client.contracts.text_display", "landing_lines"),
+    "load_file_catalog": ("cruxible_client.authoring.files", "load_file_catalog"),
+    "local_attestation_signer_from_environment": (
+        "cruxible_client.authoring.attestations",
+        "local_attestation_signer_from_environment",
+    ),
+    "normalize_code": ("cruxible_client.contracts.codes", "normalize_code"),
+    "observe_next_workspace": ("cruxible_client", "observe_next_workspace"),
+    "observe_projection_coverage": (
+        "cruxible_client.authoring.workspace",
+        "observe_projection_coverage",
+    ),
+    "observe_workspace": ("cruxible_core.coverage.workspace", "observe_workspace"),
+    "parse_artifact_identity": ("cruxible_client.contracts.artifacts", "parse_artifact_identity"),
+    "prepare_init_custody": ("cruxible_core.governance.init_custody", "prepare_init_custody"),
+    "preview_client_principal": ("cruxible_core.governance.keys", "preview_client_principal"),
+    "principal_key": ("cruxible_client.authoring.principal_settings", "principal_key"),
+    "principal_key_missing": (
+        "cruxible_client.authoring.principal_settings",
+        "principal_key_missing",
+    ),
+    "principal_records": ("cruxible_client.authoring.attestations", "principal_records"),
+    "printable": ("cruxible_client._error_base", "printable"),
+    "proposed_reason_lines": ("cruxible_client.contracts.get_text", "proposed_reason_lines"),
+    "read_kit_build_files": ("cruxible_client.kits", "read_kit_build_files"),
+    "rebind_evidence": ("cruxible_client.authoring.write_evidence", "rebind_evidence"),
+    "render_coverage_manifest": ("cruxible_core.coverage.render", "render_coverage_manifest"),
+    "render_playbill_approval_summary": (
+        "cruxible_core.service.proposals.review",
+        "render_playbill_approval_summary",
+    ),
+    "render_playbill_proposal_review": (
+        "cruxible_core.service.proposals.review",
+        "render_playbill_proposal_review",
+    ),
+    "render_playbill_proposal_review_pointer": (
+        "cruxible_core.service.proposals.review",
+        "render_playbill_proposal_review_pointer",
+    ),
+    "render_repair": ("cruxible_client.contracts.repair_spelling", "render_repair"),
+    "render_review_summary": ("cruxible_client.contracts.text_display", "render_review_summary"),
+    "render_world_stub_for": ("cruxible_client.authoring.world_stub", "render_world_stub_for"),
+    "repin_projection_block": ("cruxible_client.authoring.blocks", "repin_projection_block"),
+    "require_authoring_compatibility": (
+        "cruxible_client.compatibility",
+        "require_authoring_compatibility",
+    ),
+    "resolve_context": ("cruxible_client.authoring.context", "resolve_context"),
+    "resolve_kit": ("cruxible_client.kits", "resolve_kit"),
+    "resolve_kit_image": ("cruxible_client.kits", "resolve_kit_image"),
+    "resolve_workspace_root": ("cruxible_core.workspace_root", "resolve_workspace_root"),
+    "root_aliases": ("cruxible_client.authoring.files", "root_aliases"),
+    "short_oid": ("cruxible_client.contracts.text_display", "short_oid"),
+    "sign_runtime_credential_mint": (
+        "cruxible_client.authoring.signing",
+        "sign_runtime_credential_mint",
+    ),
+    "stage_kit_provider_directory": (
+        "cruxible_core.cli.provider_wheels",
+        "stage_kit_provider_directory",
+    ),
+    "stage_kit_providers": ("cruxible_client.kits", "stage_kit_providers"),
+    "sync_projection_blocks": ("cruxible_client.authoring.blocks", "sync_projection_blocks"),
+    "unpack_artifact": ("cruxible_client.artifacts", "unpack_artifact"),
+    "validate_client_principal_key_target": (
+        "cruxible_core.governance.keys",
+        "validate_client_principal_key_target",
+    ),
+    "validate_workspace_config_write": (
+        "cruxible_client.authoring.workspace",
+        "validate_workspace_config_write",
+    ),
+    "validation_summary": ("cruxible_client.contracts.validation_messages", "validation_summary"),
+    "vocabulary_apply_for": ("cruxible_client.authoring.vocabulary_file", "vocabulary_apply_for"),
+    "vocabulary_export_for": ("cruxible_client.authoring.vocabulary_file", "vocabulary_export_for"),
+    "vocabulary_plan_for": ("cruxible_client.authoring.vocabulary_file", "vocabulary_plan_for"),
+    "with_automation_template": ("cruxible_client.kits", "with_automation_template"),
+    "write_folder_identity": ("cruxible_client.authoring.folder_identity", "write_folder_identity"),
+    "write_kit_directory": ("cruxible_client.kits", "write_kit_directory"),
+    "write_layout": ("cruxible_client.artifacts", "write_layout"),
+    "write_outcome_lines": ("cruxible_client.contracts.text_display", "write_outcome_lines"),
+    "write_principal_settings": (
+        "cruxible_core.cli.principal_settings",
+        "write_principal_settings",
+    ),
+    "write_workspace": ("cruxible_client.authoring.doc_writes", "write_workspace"),
+    "write_workspace_config": ("cruxible_client.authoring.workspace", "write_workspace_config"),
+    "write_workspace_floor": ("cruxible_client.authoring.workspace", "write_workspace_floor"),
+    "write_workspace_floor_delta": (
+        "cruxible_client.authoring.workspace",
+        "write_workspace_floor_delta",
+    ),
+    "write_world_stub": ("cruxible_client.authoring.world_stub", "write_world_stub"),
+}
 
-_AUTHORING_INPUT_ADAPTER: TypeAdapter[AuthoringInput] = TypeAdapter(AuthoringInput)
-_CLAIM_TYPE_MIGRATION_ADAPTER: TypeAdapter[ClaimTypeMigrationRequest] = TypeAdapter(
-    ClaimTypeMigrationRequest
-)
+
+def _lazy(name: str) -> Any:
+    """Resolve one deferred import, caching it in module globals (preserving monkeypatches)."""
+
+    g = globals()
+    if name in g:
+        return g[name]
+    mod_name, attr = _LAZY_IMPORTS[name]
+    value = getattr(importlib.import_module(mod_name), attr)
+    g[name] = value
+    return value
+
+
+def _ensure(*names: str) -> None:
+    """Populate module globals for ``names`` on first call (respects existing monkeypatches)."""
+
+    g = globals()
+    for name in names:
+        if name not in g:
+            mod_name, attr = _LAZY_IMPORTS[name]
+            g[name] = getattr(importlib.import_module(mod_name), attr)
+
+
+class _LazyChoice(click.Choice[str]):
+    """Click Choice whose choices load only when the command parses or renders help."""
+
+    def __init__(self, loader: Callable[[], Sequence[str]]) -> None:
+        self._loader = loader
+        self._loaded: tuple[str, ...] | None = None
+        super().__init__(())
+
+    @property
+    def choices(self) -> Sequence[str]:
+        if self._loaded is None:
+            self._loaded = tuple(self._loader())
+        return self._loaded
+
+    @choices.setter
+    def choices(self, value: Sequence[str]) -> None:
+        if value:
+            self._loaded = tuple(value)
+
+
+_AUTHORING_INPUT_ADAPTER_CACHE: TypeAdapter[AuthoringInput] | None = None
+_CLAIM_TYPE_MIGRATION_ADAPTER_CACHE: TypeAdapter[ClaimTypeMigrationRequest] | None = None
+
+
+def _authoring_input_adapter() -> TypeAdapter[AuthoringInput]:
+    global _AUTHORING_INPUT_ADAPTER_CACHE
+    if _AUTHORING_INPUT_ADAPTER_CACHE is None:
+        _ensure("AuthoringInput", "TypeAdapter")
+        _AUTHORING_INPUT_ADAPTER_CACHE = TypeAdapter(AuthoringInput)
+    return _AUTHORING_INPUT_ADAPTER_CACHE
+
+
+def _claim_type_migration_adapter() -> TypeAdapter[ClaimTypeMigrationRequest]:
+    global _CLAIM_TYPE_MIGRATION_ADAPTER_CACHE
+    if _CLAIM_TYPE_MIGRATION_ADAPTER_CACHE is None:
+        _ensure("ClaimTypeMigrationRequest", "TypeAdapter")
+        _CLAIM_TYPE_MIGRATION_ADAPTER_CACHE = TypeAdapter(ClaimTypeMigrationRequest)
+    return _CLAIM_TYPE_MIGRATION_ADAPTER_CACHE
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _lazy(name)
+    if name == "_WriteFileV1":
+        return _write_file_v1_cls()
+    if name == "_LineEvaluateDispatched":
+        return _line_evaluate_dispatched_cls()
+    if name == "_AUTHORING_INPUT_ADAPTER":
+        return _authoring_input_adapter()
+    if name == "_CLAIM_TYPE_MIGRATION_ADAPTER":
+        return _claim_type_migration_adapter()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _authoring_examples_for(payload: Mapping[str, Any]) -> tuple[str, ...]:
+    _ensure("AUTHORING_EXAMPLE_FACTORIES")
     kind = payload.get("kind")
     if kind == "procedure":
         return ("procedure",)
@@ -429,9 +837,10 @@ def _validation_path(location: tuple[object, ...]) -> str:
 
 
 def _read_authoring_input(path: str) -> AuthoringInput:
+    _ensure("ValidationError")
     payload = _read_mapping(path)
     try:
-        return _AUTHORING_INPUT_ADAPTER.validate_python(payload)
+        return _authoring_input_adapter().validate_python(payload)
     except ValidationError as exc:
         examples = ", ".join(
             f"cruxible authoring example {name}" for name in _authoring_examples_for(payload)
@@ -447,6 +856,7 @@ def _read_authoring_input(path: str) -> AuthoringInput:
 
 def _explicit_workspace_root(value: str) -> Path:
     """``--workspace PATH``: the workspace root PATH resolves to; any folder, Git or not."""
+    _ensure("WorkspaceDirectoryConflict", "resolve_workspace_root")
 
     try:
         selected = Path(value).expanduser().resolve(strict=True)
@@ -468,26 +878,6 @@ def _workspace_config_transport() -> dict[str, str]:
     if obj.get("server_url"):
         return {"server_url": str(obj["server_url"])}
     raise click.UsageError("Server mode is required to attach a workspace")
-
-
-def _emit_git_workspace_note(resolution: _LocalWorkspaceResult) -> None:
-    _root_ctx_obj()["git_workspace_note"] = (
-        None
-        if resolution.note is None
-        else contracts.GitWorkspaceNote(
-            code=resolution.note.code,
-            cwd_workspace_root=str(resolution.note.cwd_workspace_root),
-            inherited_workspace_root=str(resolution.note.inherited_workspace_root),
-        )
-    )
-    if resolution.note is None:
-        return
-    note = resolution.note
-    click.echo(
-        f"Note [{note.code}]: CWD worktree {str(note.cwd_workspace_root)!r} takes "
-        f"precedence over inherited Git worktree {str(note.inherited_workspace_root)!r}.",
-        err=True,
-    )
 
 
 def _existing_workspace_root() -> Path | None:
@@ -571,6 +961,7 @@ def _creation_workspace(
 
 
 def _write_bundle(path: str, bundle: FileCompilationBundle) -> None:
+    _ensure("canonical_bytes")
     output = Path(path).expanduser()
     output.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -581,10 +972,12 @@ def _write_bundle(path: str, bundle: FileCompilationBundle) -> None:
 
 
 def _root_aliases(values: tuple[str, ...]) -> dict[str, Path]:
+    _ensure("root_aliases")
     return root_aliases(values)
 
 
 def _catalog(portable_path: str, local_path: str | None) -> FileCatalog:
+    _ensure("load_file_catalog")
     return load_file_catalog(
         Path(portable_path).expanduser(),
         None if local_path is None else Path(local_path).expanduser(),
@@ -599,6 +992,7 @@ def _compile_remote_context(
     repository_root: Path,
     aliases: dict[str, Path],
 ) -> FileCompilationBundle:
+    _ensure("compile_client_file_context")
     from cruxible_client.authoring.source_file import load_local_root_aliases
 
     merged_aliases = {
@@ -621,7 +1015,7 @@ def playbill_group() -> None:
     """Govern Documents through Cruxible's proposal and acceptance ledger."""
 
 
-for _read_command in (get_by_ref, next_work, orient, query_group, since):
+for _read_command in (backlinks, get_by_ref, next_work, orient, query_group, since):
     playbill_group.add_command(_read_command)
 
 
@@ -661,6 +1055,7 @@ def attach_workspace(
     the same way; `cruxible init` in the folder then creates its ledger and the
     world stub.
     """
+    _ensure("WorkspaceAttachmentError", "write_workspace_config")
 
     resolution = _local_workspace_root(required="cruxible workspace attach")
     _emit_git_workspace_note(resolution)
@@ -831,6 +1226,7 @@ LEDGER_MIRROR_OFF = (
 
 def _ledger_mirror_off_line(workspace: Path) -> str | None:
     """The plain line saying the ledger mirror is off, when the folder is not Git."""
+    _ensure("containing_git_workspace_root")
 
     return None if containing_git_workspace_root(workspace) == workspace else LEDGER_MIRROR_OFF
 
@@ -841,6 +1237,7 @@ def _write_world_stub(workspace: Path, instance_id: str) -> None:
     With floor delivery on, the daemon keeps it current from then on; `cruxible
     stub` writes it explicitly.
     """
+    _ensure("render_world_stub_for", "write_world_stub")
 
     rendered = _dispatch_cli(
         lambda client: render_world_stub_for(client, instance_id, workspace=workspace),
@@ -917,6 +1314,7 @@ def create_host(
     output_json: bool,
 ) -> None:
     """Allocate an empty host and remember it as the active instance."""
+    _ensure("validate_workspace_config_write", "write_workspace_config")
 
     git_workspace = _creation_workspace(workspace_path, fallback_to_start=False).workspace_root
     workspace_root = (
@@ -1072,6 +1470,15 @@ def init_playbill(
     instance and changes nothing. The host a remembered context names belongs to
     another folder, so it is never initialized here and never replaced.
     """
+    _ensure(
+        "default_key_dir",
+        "prepare_init_custody",
+        "require_authoring_compatibility",
+        "short_oid",
+        "validate_workspace_config_write",
+        "write_principal_settings",
+        "write_workspace_config",
+    )
 
     # Independent approval needs a non-creator approver: init creates `reviewer`,
     # in its own custody directory (the default one sits beside the owner's).
@@ -1416,6 +1823,7 @@ def _record_folder_identity(
     credential decides who acts, and a TCP daemon's folder is not this one. The
     record names a principal ID and its key directory, never a key or a token.
     """
+    _ensure("write_folder_identity")
 
     if workspace is None or token is not None or not _root_ctx_obj().get("server_socket"):
         return None
@@ -1457,6 +1865,7 @@ def _acting_principal_key_dir() -> tuple[str, Path] | None:
 
 def _os_principal_id() -> str:
     """The owner principal ID a bare init defaults to: the OS username, lowercased."""
+    _ensure("is_canonical_principal_id")
 
     try:
         name = getpass.getuser().strip().lower()
@@ -1487,6 +1896,7 @@ def _create_host_for_init(
     socket), so a folder already attached to another host refuses here, before
     any host exists.
     """
+    _ensure("write_workspace_config")
 
     _echo_creation_write_target({})
     created = _dispatch_cli(
@@ -1519,6 +1929,7 @@ def _target_init_folder(folder: Path) -> str | None:
     explicitly). An instance named explicitly or by the environment keeps its
     precedence.
     """
+    _ensure("ContextResolutionError", "WorkspaceDirectoryConflict", "resolve_context")
 
     obj = _root_ctx_obj()
     source = str(obj.get("target_instance_source") or "")
@@ -1583,6 +1994,7 @@ def _remember_initialized_host(instance_id: str, *, workspace: Path | None) -> N
 
 def _initialized_host(instance_id: str) -> contracts.HostInspection | None:
     """The host's inspection when the daemon reports it initialized, else None."""
+    _ensure("CoreError")
 
     try:
         inspection = _dispatch_cli(
@@ -1641,6 +2053,7 @@ def _refuse_reinit(
     initialized, means this init would only fail later: name the host, how it
     was selected, and the ways forward.
     """
+    _ensure("CoreError", "init_resume_marker", "validate_client_principal_key_target")
 
     source = str(_root_ctx_obj().get("target_instance_source") or "context")
     repair = (
@@ -1684,6 +2097,7 @@ def _refuse_reinit(
 
 def _init_custody_roots(workspace: Path | None) -> tuple[Path, ...]:
     """Where init never puts a key: the workspace and the local daemon state root."""
+    _ensure("CoreError")
 
     roots = [] if workspace is None else [workspace]
     try:
@@ -1728,6 +2142,7 @@ def _mint_owner_credential(
     principal's fresh key signs its consent. With auth off nothing is minted:
     the configured principal ID is the identity.
     """
+    _ensure("sign_runtime_credential_mint")
 
     if get_runtime_bearer_token() is None:
         # An auth-on daemon answers nothing without a bearer credential.
@@ -1804,6 +2219,7 @@ def decommission_instance(
     performs it, and the state cannot be reversed. So it previews first; the
     confirmation is that preview's coordinate: ``--commit --at OID``.
     """
+    _ensure("printable")
 
     result = _server_call(
         lambda client, instance_id: client.decommission_instance(
@@ -1922,6 +2338,7 @@ def _echo_publication_detail(detail: str | None) -> None:
     Each line is indented under ``Detail:`` and escaped, so a remote's message
     keeps its shape but cannot pass for a line of this command's own output.
     """
+    _ensure("printable")
 
     if detail is None:
         return
@@ -2071,6 +2488,7 @@ def install_provider(
     live Lines binding other builds of the provider to this build, in the same
     proposal (``provider move --to`` it, as one review).
     """
+    _ensure("ProviderInstallRequest", "install_provider_wheel")
     if only and not move:
         raise click.UsageError("--only names Lines to move; it requires --move")
     if package_or_wheel.endswith(".whl"):
@@ -2247,6 +2665,7 @@ def publish_provider(  # noqa: PLR0913
 @handle_errors
 def retire_provider(build: str, dry_run: bool | None, at: str | None, output_json: bool) -> None:
     """Retire NAME/BUILD when no live definition pins it; keep its runtime environment."""
+    _ensure("ProviderRetireRequest", "printable")
     request = ProviderRetireRequest(build=build, dry_run=dry_run, at=at)
     result = _server_call(
         lambda client, instance_id: client.retire_provider(instance_id, request),
@@ -2289,6 +2708,7 @@ def move_provider(
     Under compiler revision 74 an observation-only settle grant the move leaves
     pure and non-widening keeps settle, and its enabled Line stays enabled.
     """
+    _ensure("ProviderMoveRequest")
     request = ProviderMoveRequest(
         provider=provider, to=to, only=tuple(sorted(set(only))), dry_run=dry_run, at=at
     )
@@ -2404,6 +2824,7 @@ def _pull_reference(source: str, origin: str) -> str:
 
 def _kit_directory_file(source: str, path: str | None) -> Path | None:
     """Where a kit file is on disk when ``source`` is a kit directory (not a layout)."""
+    _ensure("is_layout")
 
     directory = Path(source).expanduser()
     if path is None or not directory.is_dir() or is_layout(directory):
@@ -2449,6 +2870,7 @@ def _exit_if_kit_blocked(result: KitChangeResult) -> None:
 
 
 def _echo_kit_refusals(result: KitChangeResult) -> None:
+    _ensure("printable")
     if result.detail:
         click.echo(printable(result.detail))
     for refusal in result.refusals:
@@ -2483,6 +2905,7 @@ def _echo_kit_change(
 ) -> None:
     """One kit change. ``blocked_plan`` (kit remove) puts a blocked change's refusal
     and repair first, then its plan as counts per kind, or listed after them."""
+    _ensure("_public_name", "printable")
 
     refusal_first = blocked_plan is not None and result.status in {"blocked", "would_block"}
     version = "" if result.version is None else f" {result.version}"
@@ -2697,6 +3120,14 @@ def build_kit(
     every slot the kit's Procedures declare. --automation-template names and
     checks the automation template adopters tailor and submit.
     """
+    _ensure(
+        "KitAutomationTemplate",
+        "KitBuildRequest",
+        "add_kit_files",
+        "read_kit_build_files",
+        "stage_kit_provider_directory",
+        "write_kit_directory",
+    )
     if out.exists():
         raise click.UsageError(f"{out} already exists")
     recipes, scripts, adoption_files = _read_kit_adoption_specs(recipes_file, scripts_file)
@@ -2761,6 +3192,14 @@ def _read_kit_adoption_specs(
     ``path`` is its path in the kit, read relative to the workspace root (never
     the caller's current directory) and refused outside it, as ``--file`` is.
     """
+    _ensure(
+        "KitFileBytes",
+        "KitRecipeSpec",
+        "KitScriptSpec",
+        "ValidationError",
+        "read_kit_build_files",
+        "validation_summary",
+    )
 
     def specs(path: str | None, model: Any, label: str) -> tuple[Any, ...]:
         if path is None:
@@ -2920,6 +3359,15 @@ def add_kit(
     prepared refuses the add before anything is proposed.
     It previews by default; commit with ``--commit --at OID``.
     """
+    _ensure(
+        "KitAddRequest",
+        "bundled_kit_reference",
+        "compact_kit_change",
+        "kit_automation_template",
+        "resolve_kit",
+        "stage_kit_providers",
+        "with_automation_template",
+    )
     # ``base`` is the base kit this core bundles, read before any directory or registry.
     bundle, origin = bundled_kit_reference(kit) or resolve_kit(kit)
     # Checked before the daemon, so a bad template refuses before anything is proposed.
@@ -2983,6 +3431,13 @@ def pull_kit(reference: str, out: Path, layout: bool, output_json: bool) -> None
     registry reference such as ``security`` (highest published semver release) or
     ``security:1.4.0``.
     """
+    _ensure(
+        "KIT_ARTIFACT",
+        "resolve_kit_image",
+        "unpack_artifact",
+        "write_kit_directory",
+        "write_layout",
+    )
     if out.exists():
         raise click.UsageError(f"{out} already exists")
     # The layout keeps the published bytes exactly, so it carries the same digest.
@@ -3025,6 +3480,7 @@ def kit_status(offline: bool, output_json: bool) -> None:
     (short timeout) to show the latest available version; installing it stays
     explicit (kit add REFERENCE or kit add REFERENCE:VERSION).
     """
+    _ensure("_public_name", "check_kit_updates", "kit_version_key", "printable")
     result = check_kit_updates(
         _server_call(
             lambda client, instance_id: client.kit_status(instance_id),
@@ -3158,6 +3614,7 @@ def remove_kit(
     removal prints the refusal and its repair first, then counts per kind;
     --detail lists each path.
     """
+    _ensure("KitRemoveRequest")
     request = KitRemoveRequest(kit_id=kit_id, dry_run=dry_run, at=at)
     result = _server_call(
         lambda client, instance_id: client.remove_kit(instance_id, request),
@@ -3197,36 +3654,6 @@ def _verified_installed_kit(
 
 #: Root options that select where a command goes (never a secret), kept in the
 #: rerun command ``kit adopt`` prints.
-_RERUN_ROOT_SELECTORS = (
-    ("server_url", "--server-url"),
-    ("server_socket", "--server-socket"),
-    ("instance_id", "--instance-id"),
-    ("principal_id", "--principal-id"),
-    ("env_file", "--env-file"),
-)
-
-
-def _rerun_selectors() -> list[str]:
-    """The non-secret root selectors given on this command line, as argv tokens."""
-
-    ctx = click.get_current_context(silent=True)
-    if ctx is None:
-        return []
-    root = ctx.find_root()
-    argv: list[str] = []
-    for name, flag in _RERUN_ROOT_SELECTORS:
-        if root.get_parameter_source(name) != click.core.ParameterSource.COMMANDLINE:
-            continue
-        value = root.params.get(name)
-        if value not in (None, ""):
-            argv.extend([flag, str(value)])
-    if root.get_parameter_source(
-        "no_workspace"
-    ) == click.core.ParameterSource.COMMANDLINE and root.params.get("no_workspace"):
-        argv.append("--no-workspace")
-    return argv
-
-
 def _adopt_target_line() -> str:
     """Where the change goes: the instance and the daemon transport."""
 
@@ -3396,6 +3823,7 @@ def adopt_kit(
     network origins, and each Trigger's schedule. At a terminal it previews and
     asks; elsewhere it previews unless --yes or --no-accept submits.
     """
+    _ensure("printable")
 
     from cruxible_client.contracts.kit_recipes import (
         KitRecipeError,
@@ -3565,6 +3993,7 @@ def run_kit_script(
     the script is a local Python process with your CLI session and environment.
     The daemon governs any proposal it submits, under the approval policy.
     """
+    _ensure("printable")
 
     from cruxible_core.cli.commands.python_runner import _run, child_environment
 
@@ -3644,6 +4073,7 @@ def propose_document(
 
     --no-accept keeps the proposal for someone to activate.
     """
+    _ensure("DocumentShell", "document_example")
 
     if (envelope is None) == (not template):
         raise click.UsageError("choose exactly one of --envelope or --template")
@@ -3734,6 +4164,7 @@ def erase_capture(
     commit that preview with --commit --at DIGEST. A refusal prints its
     repair.
     """
+    _ensure("ValidationError", "_public_name", "capture_handle", "printable", "validation_summary")
 
     from cruxible_client.contracts.capture_erasure import CaptureEraseRequest
 
@@ -3800,9 +4231,9 @@ def proposal_group() -> None:
 )
 @click.option(
     "--limit",
-    default=contracts.PROPOSAL_LIST_DEFAULT_LIMIT,
+    default=PROPOSAL_LIST_DEFAULT_LIMIT,
     show_default=True,
-    type=click.IntRange(1, contracts.PROPOSAL_LIST_MAX_LIMIT),
+    type=click.IntRange(1, PROPOSAL_LIST_MAX_LIMIT),
     help="Proposals per page.",
 )
 @click.option("--cursor", default=None, help="Continue a previous page of the same listing.")
@@ -4020,6 +4451,13 @@ def review_proposal(
     """Read a proposal before approving it: its value changes and what each cites, and its
     definitions. ``--json`` adds the stored fields grouped by kind; ``--detail`` is the
     full candidate review."""
+    _ensure(
+        "ProposalReview",
+        "observe_next_workspace",
+        "observe_projection_coverage",
+        "render_playbill_proposal_review_pointer",
+        "render_review_summary",
+    )
 
     workspace = Path(workspace_root)
     grouped = output_json or any(item is not None for item in (summary_after, summary_group))
@@ -4225,6 +4663,15 @@ def _approve_one(
     `emit_json=False` leaves the receipt to the caller (an ordered batch prints
     one document over every proposal); text output is printed either way.
     """
+    _ensure(
+        "ApprovalStatement",
+        "LocalEd25519ApprovalSigner",
+        "PrincipalRecord",
+        "ProposalReview",
+        "ReviewedCandidateChanged",
+        "render_playbill_approval_summary",
+        "render_playbill_proposal_review",
+    )
 
     # The prompt shows the reviewer's view `proposal review` prints (its first page),
     # with --json too: the disclosure then goes to stderr, where the prompt goes.
@@ -4446,6 +4893,12 @@ def _approve_in_order(
     and reach, required approvals, compiler-upgrade and earlier-refusal notices)
     or, with `--full`, its full review (with --yes, before each is signed).
     """
+    _ensure(
+        "CoreError",
+        "ProposalReview",
+        "render_playbill_approval_summary",
+        "render_playbill_proposal_review",
+    )
 
     def _resolve_and_review(
         client: CruxibleClient, instance_id: str
@@ -4553,6 +5006,7 @@ def _approve_in_order(
 
 def _batch_summary_lines(reviews: Sequence[ProposalReview], *, signer: str) -> list[str]:
     """One numbered row per proposal: short id, proposer, change counts, candidate digest."""
+    _ensure("printable")
 
     lines = [f"Approving {len(reviews)} proposals in order as {signer}:"]
     for index, review in enumerate(reviews, start=1):
@@ -4613,6 +5067,7 @@ def _batch_outcome_lines(
     failed: Mapping[str, Any] | None,
     not_attempted: Sequence[str],
 ) -> list[str]:
+    _ensure("printable")
     total = len(approved) + (failed is not None) + len(not_attempted)
     shown = " ".join(_short_proposal_id(str(item["proposal_id"])) for item in approved)
     lines = [f"Approved {len(approved)} of {total}" + (f": {shown}" if shown else "")]
@@ -4997,6 +5452,7 @@ def _file_catalog_and_root(
     portable_catalog: str | None, local_catalog: str | None, repository_root: str | None
 ) -> tuple[FileCatalog, Path]:
     """The catalog the other commands use, discovered the same way unless named."""
+    _ensure("WorkspaceFiles")
 
     if repository_root is not None:
         root = Path(repository_root).expanduser().resolve()
@@ -5129,6 +5585,7 @@ def propose_files(
     (--no-accept keeps the proposal); one that needs an approver waits for
     them. The compilation it came from is recorded with it.
     """
+    _ensure("FileCompilationBundle")
 
     if bundle_path is not None and (
         portable_catalog or local_catalog or root_alias or repository_root
@@ -5249,6 +5706,15 @@ def add_principal(
     `--dry-run` evaluates the registration and writes nothing: no key, no
     settings, no proposal.
     """
+    _ensure(
+        "PrincipalKind",
+        "canonical_proposal_ref_name",
+        "generate_client_principal_key",
+        "principal_records",
+        "require_authoring_compatibility",
+        "sign_runtime_credential_mint",
+        "write_principal_settings",
+    )
 
     principal_kind = cast(PrincipalKind, kind)
     try:
@@ -5407,6 +5873,7 @@ def _approve_with_key(
     signer_id: str,
     private_key_path: Path,
 ) -> contracts.ProposalApprovalResult:
+    _ensure("ApprovalStatement", "LocalEd25519ApprovalSigner", "PrincipalRecord")
     challenge = client.prepare_approval(instance_id, proposal_id, signer_id=signer_id)
     principal = PrincipalRecord.model_validate(challenge.signer_principal)
     signer = LocalEd25519ApprovalSigner.open(
@@ -5424,6 +5891,7 @@ def _approve_with_key(
 def _principal_add_next_steps(
     outcome: _PrincipalAddOutcome, principal_id: str, custody: Path, permission_mode: str
 ) -> list[str]:
+    _ensure("PRINCIPAL_SETTINGS_FILE")
     if outcome.activated:
         return []
     if outcome.proposal_id is None:
@@ -5463,6 +5931,7 @@ def _preview_principal_change(
     The record carries a throwaway in-memory public key; the change set, the
     principal-lifecycle law and the approval it needs are exactly the commit's.
     """
+    _ensure("preview_client_principal", "principal_records")
 
     def call(client: CruxibleClient, instance_id: str) -> contracts.ProposalInspection:
         matches = principal_records(client, instance_id)
@@ -5516,6 +5985,7 @@ def _principal_successor(
     acting with the old file until the change is active (activation is signed
     with the current key); the output names the new file to load then.
     """
+    _ensure("generate_client_principal_key", "principal_records", "require_authoring_compatibility")
 
     generated: list[tuple[str, GeneratedKeyMaterial]] = []
 
@@ -5578,6 +6048,7 @@ def _successor_settings(
     command: str,
 ) -> Path:
     """Write the settings file beside a successor key, carrying the remembered token."""
+    _ensure("write_principal_settings")
 
     from cruxible_client.authoring.principal_settings import read_principal_settings
     from cruxible_core.cli.context import principal_binding
@@ -5680,6 +6151,7 @@ def revoke_principal(
     principal_id: str, proposal_name: str, dry_run: bool | None, at: str | None, output_json: bool
 ) -> None:
     """Propose revoking a principal (and, once active, every credential that acts as it)."""
+    _ensure("principal_records")
 
     def call(client: CruxibleClient, instance_id: str) -> contracts.ProposalInspection:
         matches = principal_records(client, instance_id)
@@ -5747,6 +6219,7 @@ def propose_capture_contract(
     output_json: bool,
 ) -> None:
     """Propose one CaptureContract; it lands when policy and your tier allow."""
+    _ensure("CaptureContractInputRecord", "capture_contract_input_template")
     if (input_path is None) == (not template):
         raise click.UsageError("provide exactly one of --input or --template")
     if expanded and not template:
@@ -5809,7 +6282,7 @@ def propose_capture_contract(
 )
 @click.option(
     "--builtin",
-    type=click.Choice(sorted(BUILTIN_CLAIM_TYPES)),
+    type=_LazyChoice(lambda: sorted(_lazy("BUILTIN_CLAIM_TYPES"))),
     help="Adopt a built-in ClaimType this instance does not hold yet (new instances start "
     "with them).",
 )
@@ -5834,6 +6307,12 @@ def propose_claim_type(
     An edit of a ClaimType that live Claims use carries them to the new
     version. --no-accept keeps the proposal for someone to activate.
     """
+    _ensure(
+        "BuiltinClaimTypeName",
+        "ClaimTypeInputRecord",
+        "ValidationError",
+        "claim_type_input_template",
+    )
 
     if sum((input_path is not None, template, builtin is not None)) != 1:
         raise click.UsageError("provide exactly one of --input, --template or --builtin")
@@ -5910,6 +6389,7 @@ def _echo_proposal(
     A principal change never lands on submit: it needs its proposer's own
     signature, so its next line is that approval.
     """
+    _ensure("_public_name", "printable")
 
     admission = inspection.proposal.get("admission") or {}
     evaluation = inspection.proposal.get("evaluation") or {}
@@ -5954,6 +6434,7 @@ def _echo_landing(outcome: contracts.AuthoringLanding | None, warnings: Sequence
 
     ``warnings`` (S7): each kit-bundled definition the change retires.
     """
+    _ensure("landing_lines", "printable")
 
     for warning in warnings:
         click.echo(f"warning: {printable(warning)}", err=True)
@@ -5991,6 +6472,7 @@ def retire_claim_type(
     and your tier allow, like any change set. The SDK spelling is
     ``cx.changes(rationale=...).retire_claim_type(predicate)``.
     """
+    _ensure("printable")
 
     from cruxible_client.authoring.inputs import ChangeSetInput, ClaimTypeSuccessionInput
     from cruxible_client.contracts.claim_types import ClaimType, retired_successor
@@ -6047,9 +6529,10 @@ def migrate_claim_type(request_file: str, no_accept: bool, output_json: bool) ->
     set; --no-accept (or "accept": "never" in the request) keeps the proposal.
     To retire fields, ``cruxible claim-type retire`` needs no request file.
     """
+    _ensure("ValidationError", "validation_summary")
 
     try:
-        request = _CLAIM_TYPE_MIGRATION_ADAPTER.validate_python(_read_mapping(request_file))
+        request = _claim_type_migration_adapter().validate_python(_read_mapping(request_file))
     except ValidationError as exc:
         raise click.ClickException(
             f"Invalid ClaimType migration: {validation_summary(exc)}"
@@ -6172,6 +6655,7 @@ def propose_prediction(request_file: str, output_json: bool) -> None:
     approve and activate it like any other, then settle it with `prediction
     settle` once a later observation is accepted.
     """
+    _ensure("ValidationError", "validation_summary")
 
     try:
         request = contracts.PredictRequest.model_validate(_read_mapping(request_file))
@@ -6220,6 +6704,7 @@ def settle_prediction(
     `cruxible next` names; the daemon resolves the exact contract, window and
     observation version from it and `--observation CLM-...`.
     """
+    _ensure("ValidationError", "validation_summary")
 
     if (observation is None) == (request_file is None):
         raise click.UsageError(
@@ -6388,6 +6873,13 @@ def attest_claim(
     contested `next` rows until what you examined changes. --json prints the
     structured append result.
     """
+    _ensure(
+        "ClaimStance",
+        "ContractEvidence",
+        "ValidationError",
+        "_attestation_counts_text",
+        "local_attestation_signer_from_environment",
+    )
 
     from cruxible_client.authoring.attestations import attest_claim as attest
     from cruxible_client.authoring.write_evidence import rebind_evidence
@@ -6483,6 +6975,7 @@ def _attestation_shown(
     client: Any, instance_id: str, claim: str, appended: Any, attested_at: datetime
 ) -> Any:
     """The Claim's own account of the event just recorded, or why it could not be read."""
+    _ensure("CoreError", "printable")
 
     from cruxible_client.contracts.get_reads import GetRequest
 
@@ -6526,7 +7019,10 @@ def authoring_group() -> None:
 
 @authoring_group.command("example")
 @click.argument(
-    "name", required=False, metavar="[NAME]", type=click.Choice(AUTHORING_EXAMPLE_NAMES)
+    "name",
+    required=False,
+    metavar="[NAME]",
+    type=_LazyChoice(lambda: _lazy("AUTHORING_EXAMPLE_NAMES")),
 )
 @click.option(
     "--attestation-claim-id",
@@ -6575,6 +7071,12 @@ def authoring_example_command(
     `trigger` and `procedure-mandate` are accepted together as members of one
     change set.
     """
+    _ensure(
+        "AUTHORING_EXAMPLE_NAMES",
+        "AuthoringExampleName",
+        "authoring_example",
+        "authoring_example_note",
+    )
 
     if name is None:
         if attestation_claim_id is not None or capture_digest is not None:
@@ -6708,6 +7210,7 @@ def bind_authoring_selection(
     several matches, --window-lines widens the cited window), derives the exact
     observation and compiles the Claim as a new staged intent.
     """
+    _ensure("ClaimInput", "bind_catalogued_selection_input")
 
     if workspace_root is not None:
         workspace = Path(workspace_root).expanduser().resolve()
@@ -7031,21 +7534,55 @@ def authoring_intent_status(intent_id: str) -> None:
 # -- the write verbs: set, retire, write --------------------------------------------
 
 
-class _WriteFileV1(BaseModel):
-    """What ``cruxible write FILE`` reads: the changes, and why."""
+_WRITE_FILE_V1_CLS: Any = None
 
-    model_config = ConfigDict(extra="forbid")
 
-    because: str | None = Field(
-        default=None, min_length=1, description="Why; --because overrides it."
-    )
-    subject: SubjectRef | None = Field(
-        default=None,
-        description="The Subject (kind/id) of every change that names none.",
-    )
-    changes: list[Change] = Field(default_factory=list, max_length=500)
-    docs: list[DocOp] = Field(default_factory=list, max_length=500)
-    sources: list[WriteSourceRegistration] = Field(default_factory=list, max_length=500)
+def _write_file_v1_cls() -> type[Any]:
+    global _WRITE_FILE_V1_CLS
+    if _WRITE_FILE_V1_CLS is None:
+        from pydantic import BaseModel as _BaseModel
+        from pydantic import ConfigDict as _ConfigDict
+        from pydantic import Field as _Field
+
+        from cruxible_client.contracts.write import (
+            Change as _Change,
+        )
+        from cruxible_client.contracts.write import (
+            DocOp as _DocOp,
+        )
+        from cruxible_client.contracts.write import (
+            SubjectRef as _SubjectRef,
+        )
+        from cruxible_client.contracts.write import (
+            WriteSourceRegistration as _WriteSourceRegistration,
+        )
+
+        class _WriteFileV1(_BaseModel):
+            """What ``cruxible write FILE`` reads: the changes, and why."""
+
+            model_config = _ConfigDict(extra="forbid")
+
+            because: str | None = _Field(
+                default=None, min_length=1, description="Why; --because overrides it."
+            )
+            subject: _SubjectRef | None = _Field(
+                default=None,
+                description="The Subject (kind/id) of every change that names none.",
+            )
+            changes: list[_Change] = _Field(default_factory=list, max_length=500)
+            docs: list[_DocOp] = _Field(default_factory=list, max_length=500)
+            sources: list[_WriteSourceRegistration] = _Field(default_factory=list, max_length=500)
+
+        _WriteFileV1.model_rebuild(
+            _types_namespace={
+                "_SubjectRef": _SubjectRef,
+                "_Change": _Change,
+                "_DocOp": _DocOp,
+                "_WriteSourceRegistration": _WriteSourceRegistration,
+            }
+        )
+        _WRITE_FILE_V1_CLS = _WriteFileV1
+    return cast("type[Any]", _WRITE_FILE_V1_CLS)
 
 
 def _write_options(function: Callable[..., Any]) -> Callable[..., Any]:
@@ -7073,12 +7610,10 @@ def _write_options(function: Callable[..., Any]) -> Callable[..., Any]:
 
 def _write_text(outcome: WriteOutcome) -> None:
     # Claims, generations and the proposal by their handles; --full-ids keeps them whole.
+    _ensure("write_outcome_lines")
     proposal_id = None if outcome.proposal is None else outcome.proposal.proposal_id
     for text, err in write_outcome_lines(outcome):
         echo_human(text, digests=(proposal_id,), err=err)
-
-
-_awaiting_text = awaiting_text
 
 
 def _finish_write(outcome: WriteOutcome, *, output_json: bool) -> None:
@@ -7091,6 +7626,7 @@ def _finish_write(outcome: WriteOutcome, *, output_json: bool) -> None:
 
 
 def _write_request(model: type[ResultT], fields: Mapping[str, Any], *, example: str) -> ResultT:
+    _ensure("ValidationError")
     validator = getattr(model, "model_validate")
     try:
         return cast(
@@ -7147,6 +7683,7 @@ def _evidence_option_value(
     snapshot_section: str | None = None,
     snapshot_replace: bool = False,
 ) -> dict[str, Any] | None:
+    _ensure("FileEvidence", "SnapshotEvidence", "ValidationError")
     if evidence_snapshot is None and (
         snapshot_id is not None or snapshot_section is not None or snapshot_replace
     ):
@@ -7239,6 +7776,7 @@ def _section_option_value(
     with the body and cites the new section by the append's id: prose and
     the Claim it backs land in one write. Returns (None, []) without --section.
     """
+    _ensure("AppendSection", "ValidationError")
 
     from cruxible_client.authoring.write_evidence import rebind_evidence
     from cruxible_client.contracts.write import SectionEvidence
@@ -7405,6 +7943,7 @@ def set_value(
     write appends it and cites it in one step (reasoning past a 280-character
     --because goes there).
     """
+    _ensure("SetRequest", "WriteRequest", "as_write_request")
 
     if expect_absent and expect:
         raise click.UsageError("pass --expect or --expect-absent, not both")
@@ -7591,6 +8130,7 @@ def add_value(
     FIELD does not hold VALUE (retire a value it holds in the same write file).
     --section-body appends the --section heading and cites it in the same write.
     """
+    _ensure("WriteRequest")
 
     section_evidence, docs = _section_option_value(
         section_ref,
@@ -7689,6 +8229,7 @@ def retire(
     Subjects whose value it is must be re-pointed or retired first (the refusal
     lists each). To merge, alias the survivor with this Subject's id first.
     """
+    _ensure("RetireRequest")
 
     if value is not None and field is None:
         raise click.UsageError("VALUE needs FIELD: cruxible retire SUBJECT FIELD VALUE")
@@ -7822,6 +8363,7 @@ def rebind(
     Claim citing CAP onto NEW in one write, each replacing its citation of
     CAP; it takes no --citation.
     """
+    _ensure("WriteRequest", "rebind_evidence")
 
     if (claim is None) == (from_capture is None):
         raise click.UsageError("pass CLAIM or --from-capture CAP, not both")
@@ -7935,11 +8477,12 @@ def write_changes(
     With a Python environment, the typed SDK (cruxible python, with
     .cruxible/world.pyi) writes the same changes without hand-written JSON.
     """
+    _ensure("AddChange", "DataValidationError", "SetChange", "ValidationError", "WriteRequest")
 
     if schema and example:
         raise click.UsageError("pass --schema or --example, not both")
     if schema:
-        _emit_json(_WriteFileV1.model_json_schema())
+        _emit_json(_write_file_v1_cls().model_json_schema())
         return
     if example:
         from cruxible_client.authoring.examples import WRITE_FILE_EXAMPLE
@@ -7955,7 +8498,7 @@ def write_changes(
     if isinstance(payload, list):
         payload = {"changes": payload}
     try:
-        parsed = _WriteFileV1.model_validate(payload)
+        parsed = _write_file_v1_cls().model_validate(payload)
     except ValidationError as exc:
         raise DataValidationError(
             f"{source} is not a valid write file (cruxible write --schema prints it)",
@@ -8003,6 +8546,7 @@ def _workspace_write(
     output_json: bool,
 ) -> None:
     """Send a write through the workspace seam: cited files/snapshots are observed here."""
+    _ensure("write_workspace")
 
     from cruxible_client.contracts.errors import WriteRefusalError
     from cruxible_core.cli.commands._common import _echo_refusal, _get_client
@@ -8098,6 +8642,7 @@ def note(
     section. Same governance as write; the file is written once admitted. A
     note retains the section's bytes; backlinks on each Subject list it.
     """
+    _ensure("WriteRequest")
 
     request = _write_request(
         WriteRequest,
@@ -8304,116 +8849,6 @@ def link(
         raise SystemExit(1)
 
 
-@playbill_group.command("backlinks")
-@click.argument("ref", required=False)
-@click.option(
-    "--file",
-    "file_ref",
-    default=None,
-    help=(
-        "PATH or source_id: live Claims citing that file or governed source "
-        "(whole-file, line-span, anchor, snapshot, or section; instead of REF)."
-    ),
-)
-@click.option(
-    "--section",
-    "section_ref",
-    default=None,
-    help="FILE#Heading/Path: the Claims resting on that workspace section (instead of REF).",
-)
-@click.option("--limit", type=click.IntRange(1, 100), default=25, show_default=True)
-@click.option("--cursor", default=None, help="next_cursor of the previous page.")
-@click.option("--at", "at_oid", default=None, help="Accepted git oid or generation; default head.")
-@click.option(
-    "--workspace-root",
-    default=".",
-    show_default=True,
-    type=click.Path(file_okay=False),
-    help="Workspace whose files section rows are checked against for drift.",
-)
-@full_ids_option
-@json_option
-@handle_errors
-def backlinks(
-    ref: str | None,
-    file_ref: str | None,
-    section_ref: str | None,
-    limit: int,
-    cursor: str | None,
-    at_oid: str | None,
-    workspace_root: str,
-    output_json: bool,
-) -> None:
-    """What points into REF, --file PATH, or --section FILE#Heading/Path.
-
-    REF is a Subject (kind/id) -- the notes about it, Documents linked about
-    it, and the workspace sections its live Claims cite -- or a ClaimType or
-    Procedure: the Documents that guide it. --file PATH (or source_id) lists
-    every live Claim citing that workspace file or governed source across
-    whole-file, line-span, anchor, snapshot, and section citations. --section
-    FILE#Heading/Path lists the live Claims resting on that section. Each
-    section row says whether it changed since it was cited, against the file
-    in the workspace now.
-    """
-
-    from cruxible_client.authoring.backlink_sections import observe_drift, section_source
-    from cruxible_client.contracts.backlinks import BacklinksRequest
-
-    targets = sum(item is not None for item in (ref, file_ref, section_ref))
-    if targets != 1:
-        raise click.UsageError("pass REF, --file PATH, or --section FILE#Heading/Path")
-    workspace = Path(workspace_root)
-    section_parts: tuple[str, tuple[str, ...]] | None = None
-    if section_ref is not None:
-        path, mark, rest = section_ref.partition("#")
-        heading = tuple(item for item in rest.split("/") if item)
-        if not path or not mark or not heading:
-            raise click.UsageError("--section takes FILE#Heading/Path")
-        section_parts = (path, heading)
-
-    def _run_backlinks(client: Any, instance_id: str) -> tuple[Any, Mapping[str, str]]:
-        fields: dict[str, Any] = {"ref": ref}
-        if file_ref is not None:
-            fields = {
-                "file": section_source(workspace, file_ref, client=client, instance_id=instance_id),
-            }
-        elif section_parts is not None:
-            src_path, heading = section_parts
-            fields = {
-                "file": section_source(workspace, src_path, client=client, instance_id=instance_id),
-                "section": heading,
-            }
-        try:
-            req = BacklinksRequest(
-                **fields,
-                limit=limit,
-                cursor=cursor,
-                at=at_oid,
-                surface="cli",
-                full_ids=full_ids_requested(),
-            )
-        except ValidationError as exc:
-            raise click.UsageError(str(exc)) from None
-        raw = client.backlinks(instance_id, request=req)
-        observed = observe_drift(raw, workspace, client=client, instance_id=instance_id)
-        paths = _display_file_paths(workspace, client=client, instance_id=instance_id)
-        return observed, paths
-
-    result, file_paths = _server_call(_run_backlinks, command_name="cruxible backlinks")
-    if output_json:
-        _emit_json(result.model_dump(mode="json", exclude_none=True))
-        return
-    click.echo(
-        f"backlinks of {file_ref_shown(result.target, file_paths)} "
-        f"(generation {result.coordinate.generation}, "
-        f"{result.coordinate.git_oid}): {len(result.links)}"
-    )
-    for link in result.links:
-        click.echo("  " + _backlink_line(link, file_paths=file_paths))
-    if result.next_cursor is not None:
-        click.echo(f"next: cruxible backlinks ... --cursor {result.next_cursor}")
-
-
 @playbill_group.command("section")
 @click.argument("locator")
 @click.option(
@@ -8477,11 +8912,13 @@ def section_read(locator: str, workspace_root: str, output_json: bool) -> None:
 
 
 def _echo_history(history: Any) -> None:
+    _ensure("history_lines")
     for line in history_lines(history):
         click.echo(line)
 
 
 def _echo_proposed_reason(reason: Any) -> None:
+    _ensure("proposed_reason_lines")
     for line in proposed_reason_lines(reason):
         click.echo(line)
 
@@ -8590,6 +9027,12 @@ def repin_projection(
     fields). A body that is still its query's rendering is rendered again, so
     a repin never stamps an old table current.
     """
+    _ensure(
+        "CanonicalEncodingError",
+        "canonical_bytes",
+        "parse_artifact_identity",
+        "repin_projection_block",
+    )
 
     if (clear_claims and claims) or (clear_queries and queries) or (clear_artifacts and artifacts):
         raise click.ClickException("a backing category cannot be cleared and replaced together")
@@ -8702,6 +9145,7 @@ def sync_projection(
     report. Exits non-zero on a refusal, which a require_current block's drift
     is.
     """
+    _ensure("sync_projection_blocks")
 
     result = _server_call(
         lambda client, instance_id: sync_projection_blocks(
@@ -8747,6 +9191,7 @@ def detach_projection(
     governed state. ``--dry-run`` reports what would change; ``--commit --at``
     commits only if the pages still hold the bytes the preview read.
     """
+    _ensure("detach_projection_pages")
 
     root = Path(workspace_root).expanduser().resolve()
     pages = tuple(Path(item).expanduser().resolve() for item in paths)
@@ -8786,6 +9231,7 @@ def _block_repair_line(repair: Any, *, path: str | None = None) -> str:
     file name); the line is the CLI form, ``block repin FILE BLOCK_ID``, naming
     the page by ``path`` (the workspace path people read and type) when known.
     """
+    _ensure("RepairOperation", "normalize_code", "render_repair")
 
     if not isinstance(repair, RepairOperation):
         return render_repair(repair, surface="cli")
@@ -8886,6 +9332,7 @@ def propose_compiler_upgrade(
     activation is one-way, so the command previews first. Otherwise it proposes
     and the result names why it stopped and the next step.
     """
+    _ensure("CompilerUpgradeResult")
     from cruxible_client.contracts.types import CompilerCoordinate
 
     def call(client: CruxibleClient, instance_id: str) -> CompilerUpgradeResult:
@@ -8937,6 +9384,7 @@ def _signing_key(
     finds the reviewer's remembered key or refuses with the repair. The path
     stays on this client.
     """
+    _ensure("CompilerUpgradeSigningKey", "principal_key")
 
     obj = _root_ctx_obj()
     from_option = (
@@ -8973,6 +9421,7 @@ def _signing_key(
 
 def _missing_signing_key_help(instance_id: str, signer_id: str) -> str:
     """No key signs as the signer here: the repairs, never another principal's key."""
+    _ensure("principal_key_missing")
 
     del instance_id
     return principal_key_missing(signer_id, client="cli")
@@ -9005,6 +9454,7 @@ def _land_compiler_upgrade(
     asks for no independent approval; under one, the creator never counts, so
     nothing is signed and the eligible approver's `proposal approve` lands it.
     """
+    _ensure("CompilerUpgradeLanded", "CompilerUpgradeProposed", "CompilerUpgradeResult")
     proposal_id = _admitted_proposal_id(proposed)
     candidate = proposed.proposal.get("candidate")
     stop: CompilerUpgradeProposed | None = None
@@ -9111,6 +9561,7 @@ def _land_compiler_upgrade(
 
 def _echo_compiler_upgrade(result: CompilerUpgradeResult) -> None:
     """The proposal, its one-way notice, the key used, and what happened or what is next."""
+    _ensure("CompilerUpgradeLanded", "printable")
     inspection = result.proposal
     notice = inspection.compiler_upgrade
     if notice is not None:
@@ -9155,6 +9606,7 @@ def procedure_group() -> None:
 
 def _cli_repair(repair: Any) -> str:
     """Render a served repair as the CLI command that performs it."""
+    _ensure("render_repair")
 
     return render_repair(repair, surface="cli")
 
@@ -9175,6 +9627,7 @@ def _counts_text(counts: Any) -> str:
 
 def _echo_run_outcome(result: contracts.ProcedureRunState, label: str) -> None:
     """Lead with the answer: the result on success, the code and repair on refusal."""
+    _ensure("ProcedureHaltTerminal")
 
     counts = getattr(result, "counts", None)
     attention = counts is not None and counts.needs_attention
@@ -9226,6 +9679,7 @@ def _echo_source_observations(result: contracts.ProcedureRunState) -> None:
     A run with no Source occurrence prints nothing extra. `--json` already
     carries the whole receipt; this is the one-glance version of it.
     """
+    _ensure("_run_node_line")
 
     for observation in result.source_observations:
         receipt = observation.source_read_receipt
@@ -9441,6 +9895,7 @@ def run_procedure(
     Exits 1 after its output (`--json` too) when the run refused or failed:
     admission_refused, node_refused, operational_failed, internal_failed.
     """
+    _ensure("AcceptedCoordinate", "ResolutionContractReference", "TriggerEventReference")
 
     bindings = {}
     for binding in bind_values:
@@ -9525,6 +9980,7 @@ def procedure_measure(
     output_json: bool,
 ) -> None:
     """Evaluate due measurements from real evidence; retry replays, never duplicates."""
+    _ensure("AcceptedCoordinate")
 
     at = None if at_file is None else _read_model(at_file, AcceptedCoordinate)
     request = contracts.ProcedureMeasureRequest(
@@ -9572,6 +10028,7 @@ def procedure_dispose(
     output_json: bool,
 ) -> None:
     """Record a judgment on the latest measurement answer; find IDs with readings or get."""
+    _ensure("ValidationError", "validation_summary")
     try:
         request = contracts.ProcedureResolutionDispositionRequest(
             resolution_id=resolution_id, verdict=verdict, reason=reason
@@ -9634,6 +10091,7 @@ def procedure_readings(
     A measurement reads `pending` before its window opens, `open` while it is open
     and unresolved (run `cruxible procedure measure`), `resolved`, or `expired`.
     """
+    _ensure("AcceptedCoordinate")
 
     request = contracts.ProcedureReadingsRequest(
         run_id=run_id,
@@ -9706,9 +10164,9 @@ def _inbox_row(envelope: Any) -> str:
 )
 @click.option(
     "--limit",
-    default=contracts.INBOX_LIST_DEFAULT_LIMIT,
+    default=INBOX_LIST_DEFAULT_LIMIT,
     show_default=True,
-    type=click.IntRange(1, contracts.INBOX_LIST_MAX_LIMIT),
+    type=click.IntRange(1, INBOX_LIST_MAX_LIMIT),
     help="Items per page.",
 )
 @click.option("--cursor", default=None, help="Continue a previous page of the same listing.")
@@ -9722,6 +10180,7 @@ def inbox_list(
     Each row is the item's id, status, Line, posting terminal, seen count and a
     one-line title; `inbox get ITEM` shows every field and the whole payload.
     """
+    _ensure("compact_inbox_list")
 
     result = compact_inbox_list(
         _server_call(
@@ -10076,6 +10535,7 @@ def _observation_grant_scope(
     client: CruxibleClient, instance_id: str, line: str, mandate: Any
 ) -> Any:
     """What ``scope: observations`` lowers to for LINE at the head, read as lowering reads it."""
+    _ensure("CoreError")
 
     from cruxible_client.contracts.claim_types import ClaimType
     from cruxible_client.contracts.get_reads import GetRequest
@@ -10186,6 +10646,7 @@ def grant_line(
     the kinds --create-subjects names. The grant is an ordinary Mandate pinned to
     LINE's exact version; it lands when policy and your tier allow.
     """
+    _ensure("ValidationError", "printable")
 
     from cruxible_client.authoring.inputs import ChangeSetInput
     from cruxible_client.contracts.authoring.inputs import ProcedureMandateInput
@@ -10365,7 +10826,7 @@ def evaluate_line(
     items: list[Any] = [
         item for occurrence_id in newly_enqueued for item in dispatch(occurrence_id).items
     ]
-    combined = _LineEvaluateDispatched(evaluations=tuple(pages), dispatched=tuple(items))
+    combined = _line_evaluate_dispatched_cls()(evaluations=tuple(pages), dispatched=tuple(items))
     if output_json:
         _emit_json(combined.model_dump(mode="json"))
         return
@@ -10377,13 +10838,40 @@ def evaluate_line(
         _echo_line_dispatch_item(item)
 
 
-class _LineEvaluateDispatched(BaseModel):
-    """`line evaluate --dispatch`: every evaluated page, then each enqueued dispatch."""
+_LINE_EVALUATE_DISPATCHED_CLS: Any = None
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    tag: Literal["playbill-line-evaluate-dispatch-v1"] = "playbill-line-evaluate-dispatch-v1"
-    evaluations: tuple[LineEvaluateResult, ...]
-    dispatched: tuple[LineDispatchItem, ...]
+
+def _line_evaluate_dispatched_cls() -> type[Any]:
+    global _LINE_EVALUATE_DISPATCHED_CLS
+    if _LINE_EVALUATE_DISPATCHED_CLS is None:
+        from pydantic import BaseModel as _BaseModel
+        from pydantic import ConfigDict as _ConfigDict
+
+        from cruxible_client.contracts.line_dispatch import (
+            LineDispatchItem as _LineDispatchItem,
+        )
+        from cruxible_client.contracts.line_dispatch import (
+            LineEvaluateResult as _LineEvaluateResult,
+        )
+
+        class _LineEvaluateDispatched(_BaseModel):
+            """`line evaluate --dispatch`: every evaluated page, then each enqueued dispatch."""
+
+            model_config = _ConfigDict(extra="forbid", frozen=True)
+            tag: Literal["playbill-line-evaluate-dispatch-v1"] = (
+                "playbill-line-evaluate-dispatch-v1"
+            )
+            evaluations: tuple[_LineEvaluateResult, ...]
+            dispatched: tuple[_LineDispatchItem, ...]
+
+        _LineEvaluateDispatched.model_rebuild(
+            _types_namespace={
+                "_LineEvaluateResult": _LineEvaluateResult,
+                "_LineDispatchItem": _LineDispatchItem,
+            }
+        )
+        _LINE_EVALUATE_DISPATCHED_CLS = _LineEvaluateDispatched
+    return cast("type[Any]", _LINE_EVALUATE_DISPATCHED_CLS)
 
 
 def _echo_line_evaluation(result: LineEvaluateResult) -> None:
@@ -10523,6 +11011,7 @@ def run_line(
     the Line is enabled; the run is recorded on the Line's history. Exits 1
     after its output (`--json` too) when the run refused or failed.
     """
+    _ensure("LineRunRequest", "ResolutionContractReference", "TriggerEventReference")
 
     resolution_contract = (
         None if contract_file is None else _read_model(contract_file, ResolutionContractReference)
@@ -10745,6 +11234,7 @@ def audit(
     output_json: bool,
 ) -> None:
     """Read the deterministic verification patrol without changing governed state."""
+    _ensure("CoverageAccessProfile")
 
     profile = (
         CoverageAccessProfile(
@@ -10825,6 +11315,7 @@ def world_stub(out_path: str | None) -> None:
     .cruxible/world.pyi, and with floor delivery on the daemon keeps that file
     current; this is the explicit write (standard output, or --out).
     """
+    _ensure("render_world_stub_for")
 
     rendered = _server_call(
         lambda client, instance_id: render_world_stub_for(
@@ -10878,6 +11369,7 @@ def export_vocabulary(force: bool, output_json: bool) -> None:
     otherwise; every entry is checked by lowering it back. The header records the
     accepted coordinate it was read at, which plan and apply read against.
     """
+    _ensure("vocabulary_export_for")
 
     workspace = _vocabulary_workspace("cruxible vocabulary export")
     result = _server_call(
@@ -10903,6 +11395,7 @@ def plan_vocabulary(file: str | None, output_json: bool) -> None:
     moves are listed first; definitions the file leaves out are listed as left
     as they are.
     """
+    _ensure("vocabulary_plan_for")
 
     workspace = _vocabulary_workspace("cruxible vocabulary plan")
     plan = _server_call(
@@ -10927,6 +11420,7 @@ def apply_vocabulary(
     file: str | None, rationale: str | None, no_accept: bool, output_json: bool
 ) -> None:
     """Submit the vocabulary file's changes as one change set; lands when policy allows."""
+    _ensure("vocabulary_apply_for")
 
     workspace = _vocabulary_workspace("cruxible vocabulary apply")
     result = _server_call(
@@ -10969,6 +11463,12 @@ def export_floor(
     output_json: bool,
 ) -> None:
     """Write the accepted greppable floor to a deterministic local tree."""
+    _ensure(
+        "daemon_floor_delivery",
+        "floor_export_parts",
+        "write_workspace_floor",
+        "write_workspace_floor_delta",
+    )
 
     include: tuple[contracts.FloorExportPart, ...] = ("discovery",) if with_discovery else ()
     workspace_resolution = _local_workspace_root(required="cruxible floor export")
@@ -11095,6 +11595,7 @@ def _coverage_bindings(
 
     The catalog is the one path-to-source mapping; coverage never infers one.
     """
+    _ensure("SourceSelectionError", "WorkspaceFiles", "bindings_from_mapping")
 
     try:
         declared: dict[str, str] = WorkspaceFiles(root).coverage_bindings()
@@ -11132,6 +11633,7 @@ def _coverage_observations(
     as changed is asked about whole, which is what makes an edit's drift
     visible without the caller having to guess which window moved.
     """
+    _ensure("observe_workspace")
 
     grep_text = None if grep_path is None else read_payload_text(grep_path)
     return observe_workspace(
@@ -11150,6 +11652,7 @@ def _resolved_coverage_answer(
     command_name: str,
 ) -> tuple[CoverageResultV3, tuple[contracts.ClaimLine, ...]]:
     """The frozen answer and, beside it, the Claim lines its cards address."""
+    _ensure("CoverageResultV3")
 
     result = _server_call(
         lambda client, instance_id: client.resolve_coverage(
@@ -11207,6 +11710,7 @@ def resolve_coverage(
     Changes no accepted state. It writes the coverage manifest cache, and a
     consumption receipt when the daemon runs with CRUXIBLE_CONSUMPTION_RECEIPTS=on.
     """
+    _ensure("render_coverage_manifest")
 
     if root is not None:
         working_root = Path(root).expanduser().resolve()
