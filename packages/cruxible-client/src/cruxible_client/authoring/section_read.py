@@ -202,8 +202,8 @@ def _resolve_section_file(
                         f"{name!r} is retired or moved in accepted state; local files.yaml "
                         "is stale.",
                         repair=(
-                            "Refresh local files.yaml (`cruxible source export`) or name a live "
-                            "registered workspace source."
+                            f"Refresh local files.yaml ({catalog_step(surface, 'export')}) or "
+                            "name a live registered workspace source."
                         ),
                     )
                 located = catalog.path_for_file(name)

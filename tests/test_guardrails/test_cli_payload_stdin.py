@@ -23,6 +23,7 @@ ARTIFACT_FILES: dict[tuple[tuple[str, ...], str], str] = {
     (("authoring", "bind"), "source_path"): "cited workspace file",
     (("block", "sync"), "paths"): "block pages",
     (("source", "apply"), "file"): "declarative sources file",
+    (("source", "export"), "file"): "output sources file written by the command",
     (("source", "export"), "file_path"): "output sources file written by the command",
     (("source", "ingest"), "path"): "local file to snapshot into CAS",
     (("source", "plan"), "file"): "declarative sources file",
