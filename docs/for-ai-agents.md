@@ -14,21 +14,32 @@ examples use the car parts example from
 
 Pick the surface by what the agent can run:
 
-1. **The typed Python SDK, whenever the agent can run code.** It is the
-   primary authoring surface: `.cruxible/world.pyi` types the instance's kinds,
-   fields and enum members, so a wrong name fails in the editor or pyright, not
-   at the daemon; `define()`, `AuthoredSection` and `based_on` take Python
-   values instead of JSON shapes. `cruxible python script.py` (or `-c CODE`, or
-   `- <<'PY'`) runs it with the CLI's own interpreter and connection, from any
-   repository, whatever its language or virtual environment. See [Writing from
-   the SDK](#writing-from-the-sdk).
-2. **MCP, for a general agent with no code environment.** The tools below.
-3. **The CLI, for shell inspection, people and backup.** `cruxible orient`,
-   `cruxible next`, `cruxible proposal review` and `approve`; `cruxible write
-   --example` prints a worked write file to start from.
+1. **Primary path: CLI + typed Python SDK + Workspace Floor.** Whenever the
+   agent has a shell and Python environment, use these three together:
+   - **CLI** for fast reads, reverse citations, governed sources, and review
+     (`cruxible orient`, `cruxible next`, `cruxible query`, `cruxible get`,
+     `cruxible backlinks`, `cruxible source`, `cruxible proposal review`,
+     `cruxible proposal approve`).
+   - **Typed Python SDK** as the primary authoring surface: `cruxible stub`
+     writes `.cruxible/world.pyi` (also kept current by `init` and floor
+     delivery) so the instance's kinds, fields and enum members are checked in
+     the editor or pyright, not at the daemon; `Cruxible.connect()` and
+     `cx.world()` accept Python values (`define()`, `AuthoredSection`,
+     `based_on`) instead of raw JSON shapes. `cruxible python script.py` (or
+     `-c CODE`, or `- <<'PY'`) runs with the CLI's own interpreter and
+     connection, from any repository, whatever its language or virtual
+     environment. See [Writing from the SDK](#writing-from-the-sdk).
+   - **Workspace Floor** (`.cruxible/floor/current/<kind>/INDEX`,
+     `.cruxible/floor/changes/INDEX`, and a `< 1 KB` `manifest.json` with
+     per-file hashes split into `checksums.json`) for instant local grep and
+     recent-change orientation.
+2. **Optional / secondary: MCP, for MCP-only clients.** Use `cruxible mcp` when
+   the host has no shell or code environment. MCP read and write payloads are
+   compacted to keep context overhead low.
 
-**MCP.** An MCP client launches `cruxible mcp` (`uvx cruxible mcp` from the
-registry listing). Every tool runs on a daemon; the server is only its client.
+**MCP (optional).** An MCP-only client launches `cruxible mcp` (`uvx cruxible
+mcp` from the registry listing). Every tool runs on a daemon; the server is
+only its client.
 
 ~~~json
 {
@@ -83,8 +94,9 @@ cruxible authoring submit policy.json
 
 Some operator acts have no MCP tool, so an agent asks for them or runs them
 as CLI steps: making a principal's key (`cruxible principal add NAME --key-dir
-DIR`, and `cruxible init` for the owner's and the reviewer's), registering a
-file in the file catalog (`cruxible files add PATH`), and stopping the daemon
+DIR`, and `cruxible init` for the owner's and the reviewer's), managing
+governed sources (`cruxible source add PATH [PATH ...]`, `cruxible source
+ingest PATH`, `cruxible source export|plan|apply`), and stopping the daemon
 (`cruxible server stop`).
 
 First setup on one machine, in order:
@@ -159,18 +171,23 @@ from a kit, and `create-state`, `automate-state` and `review-state` cover the
 work after that. Optional Claude Code and Codex plugin bundles (which package
 the same five skills with `uvx cruxible mcp`) also live in `plugins/README.md`.
 
-The `default` profile advertises 13 tools, the everyday loop: `orient`,
+The `default` MCP profile advertises 13 tools, the everyday loop: `orient`,
 `query`, `get`, `next`, `set`, `retire`, `write`, `proposal_list`,
 `proposal_review`, `proposal_approve`, `proposal_activate`, `whoami` and
-`server_info` (each prefixed `cruxible_`). Set `CRUXIBLE_MCP_PROFILE=full` for
-the rest: authoring, ClaimTypes, Procedures, Lines, predictions, files,
-coverage, blocks, kits and providers. Profiles change what is
-advertised; the credential's tier still gates every call.
+`server_info` (each prefixed `cruxible_`), with compact read and write payloads
+so MCP-only clients stay within tight token budgets. Set
+`CRUXIBLE_MCP_PROFILE=full` for the rest: authoring, ClaimTypes, Procedures,
+Lines, predictions, files, coverage, blocks, kits and providers. Profiles
+change what is advertised; the credential's tier still gates every call.
 
-**CLI.** The same operations, with `--json` for structured output. After
+**CLI.** Primary shell interface, with `--json` for structured output and
+`--full-ids` when full 32-hex Claim IDs are needed (default output prints
+human-readable `kind/id#field` refs and 12-hex `CLM-` short handles). After
 `cruxible init` or `cruxible context use`, commands need no flags.
 
-**Python.** `cruxible-client` is the SDK:
+**Python.** `cruxible-client` is the typed SDK (`cruxible stub` writes
+`.cruxible/world.pyi`, or `cruxible python --check script.py` checks against
+it):
 
 ~~~python
 from cruxible_client import Cruxible
@@ -340,30 +357,53 @@ Cruxible even when the `next` queue is clean:
 ~~~markdown
 ## Project state (Cruxible)
 This repo tracks settled decisions, tasks, and cited facts in Cruxible.
-- Start with `cruxible orient` and `cruxible next` (or the Cruxible MCP tools)
-  before making decisions or re-deriving settled facts.
+- Start with `cruxible orient`, `cruxible next`, and `.cruxible/floor/changes/INDEX`
+  (or the optional Cruxible MCP tools) before making decisions or re-deriving settled facts.
 - Before editing a file that may back a ruling, check
-  `cruxible coverage resolve --file PATH`.
-- Record settled rulings and status changes in Cruxible instead of adding
-  parallel Markdown plans.
+  `cruxible backlinks --file PATH` (or `cruxible backlinks --section FILE#Heading/Path`).
+- Before revising a foundational Claim, inspect downstream impact with
+  `cruxible get kind/id#field --detail dependents`.
+- Record settled rulings and status changes in Cruxible (via `cruxible python`
+  and `cx.world()`, or CLI `set`/`write`) instead of adding parallel Markdown plans.
 ~~~
 
 ### 3. Read what the task needs
 
 Cheapest first ([Asking questions](asking-questions.md)):
 
-- **Grep the floor** to find things by name. `.cruxible/floor/current/<kind>/<id>.yaml`
-  holds one Subject per file, and `.cruxible/floor/ontology/` describes every
-  kind and field. Without a shell, `query --contains TEXT` searches every value.
+- **Recent changes (`changes/INDEX`)**: read `.cruxible/floor/changes/INDEX`
+  first for "what changed recently?". It lists the last 25 accepted generations
+  newest-first (`gen <seq>`, timestamp, actor, human `kind/id#field` refs, and
+  single-line rationale), so you never need to scan `changes/*.json` or
+  `manifest.json` (`manifest.json` is a `< 1 KB` root header; per-file SHA-256
+  hashes live in `checksums.json`).
+- **Grep the floor** to find things by name. `.cruxible/floor/current/<kind>/INDEX`
+  gives one tab-separated row per Subject of that kind,
+  `.cruxible/floor/current/<kind>/<id>.yaml` holds one Subject per file, and
+  `.cruxible/floor/ontology/` describes every kind and field. Without a shell,
+  `query --contains TEXT` searches every value.
 - **`query`** answers across many Subjects as rows with flags: `--where`,
   `--select`, `--follow`, `--order-by`, or a saved question with `--name` and
-  `--param`. A wrong kind, field or enum member is refused with the nearest
-  valid names, never answered empty.
-- **`get`** reads one thing by any reference you have seen (`kind/id`, a Claim
-  ID, a definition such as `ClaimType:catalog.part.fits`, a proposal ID), with
-  `--detail evidence|why|history|proof` going deeper.
-- **`coverage resolve --file PATH`** says which Claims rest on a file you are
-  about to edit, and which of its lines they cite.
+  `--param`. When a page is truncated, `cruxible query` emits a 1-line filter
+  hint (`--where` / `--limit`) so you narrow rather than paging blindly. A
+  wrong kind, field or enum member is refused with the nearest valid names,
+  never answered empty.
+- **`get`** reads one thing by any reference you have seen (`kind/id#field`,
+  `kind/id`, a 12-hex `CLM-` handle, a definition such as
+  `ClaimType:catalog.part.fits`, a proposal ID), with `--detail
+  evidence|why|history|dependents|proof` going deeper. `cruxible get
+  kind/id#field --detail dependents` returns every downstream dependent Claim
+  (`based_on` / `derived_from`) without manual graph crawling.
+- **Human-readable Claim refs and 12-hex handles**: `kind/id#field` refs work
+  across `get`, `next`, `query`, `backlinks`, and floor cards/INDEX. Default
+  CLI, SDK, and MCP output prints 12-hex `CLM-` short handles; pass
+  `--full-ids` (SDK `full_ids=True`) when full 32-hex IDs are needed.
+- **File and section reverse citations (`backlinks`)**:
+  - `cruxible backlinks --file PATH` (or source ID) lists every live Claim
+    citing that file across whole-file, line-span, anchor, snapshot, and
+    section citations (paginated, O(limit)).
+  - `cruxible backlinks --section FILE#Heading/Path` lists live Claims resting
+    on that section with live workspace drift.
 
 The floor follows accepted state shortly after each change; confirm with
 `get` or `query` before you act. A page or table in a document can be behind
@@ -381,7 +421,22 @@ in the SDK).
 - **Values**: `set`, `add`, `retire`, and `write` for several changes as one,
   each with a `because` and, where you have it, evidence ([Building team
   knowledge](building-team-knowledge.md), [Evidence and
-  admission](evidence-and-admission.md)).
+  admission](evidence-and-admission.md)). Check `WriteOutcome.blast_radius`
+  (and the blast-radius summary printed by CLI/MCP writes) when revising or
+  retiring a Claim that downstream Claims depend on.
+- **Governed sources (`cruxible source ...`)**: workspace files, remote URIs,
+  and external snapshots are registered directly in the accepted ledger rather
+  than managed primarily through `.cruxible/files.yaml`:
+  - `cruxible source add PATH [PATH ...]` registers one or more workspace files
+    atomically with auto-derived IDs; pass `--id ID PATH` for an explicit
+    source ID, or `--uri URL --provider NAME` for a remote source.
+  - `cruxible source ingest PATH` uploads an external local file (UTF-8 or
+    binary, up to 16 MiB) into CAS as an immutable snapshot (`--replace`
+    advances a named slot and triggers incremental `citation_drifted`); inline
+    one-step citations use `--evidence-snapshot` or `cx.snapshot(...)`.
+  - `cruxible source list|show|remove|export|plan|apply` inspects and syncs the
+    registry. `.cruxible/files.yaml` is an optional Git-tracked declarative
+    view, and `cruxible source apply` migrates legacy `files.yaml` catalogs.
 - **Notes**: write the reasoning into a document section in the same `write`
   as the Claims that cite it (`cx.section(FILE, heading=..., body=...)` as
   `evidence=`, or `set --section FILE#Heading --section-body ...`); a Subject's
@@ -397,9 +452,11 @@ in the SDK).
 
 ### 5. Check
 
-Every write reports each change's verdict. Anything other than `supported`
-is a signal, not a success: `uncovered` usually means the field's rules don't
-admit your evidence for that role. Run `next` again after a batch of work.
+Every write reports each change's verdict and, when revising or retiring a
+Claim with downstream dependents, its `blast_radius` (`WriteOutcome.blast_radius`
+in the SDK). Anything other than `supported` is a signal, not a success:
+`uncovered` usually means the field's rules don't admit your evidence for that
+role. Run `next` again after a batch of work.
 
 ## Writing from the SDK
 
@@ -420,9 +477,9 @@ The value verbs on each surface:
 
 | | One change | Several, atomically |
 |---|---|---|
-| MCP | `cruxible_set`, `cruxible_retire` | `cruxible_write` (`set`, `add`, `retire` changes, plus `docs`) |
-| CLI | `cruxible set`, `add`, `retire`, `rebind` | `cruxible write FILE` or `write -` |
 | SDK | `subject.set(...)`, `subject.add(...)`, `subject.retire(...)`, `cx.rebind(...)` | `w.write(draft, subject.edit()..., because=...)` (or `cx.changes(because=...)` for untyped batches) |
+| CLI | `cruxible set`, `add`, `retire`, `rebind` | `cruxible write FILE` or `write -` |
+| MCP (optional) | `cruxible_set`, `cruxible_retire` | `cruxible_write` (`set`, `add`, `retire` changes, plus `docs`) |
 
 A typed world write can author the note and the Claim that cites it together:
 
@@ -572,7 +629,8 @@ mapping moves), and `apply` submits it as one change set. The SDK spelling is
 vocabulary](evolving-your-vocabulary.md#the-vocabulary-file) has the format.
 
 Citations need no rule: a field admits your own words and passages of
-catalogued workspace files and sections unless it requires captured evidence.
+registered workspace files, sections, and ingested snapshots unless it requires
+captured evidence.
 A field backed by a particular kind of source lists its shaped
 CaptureContracts in `evidence: [CONTRACT, ...]` (vocabulary file, `claim-type
 propose`, or the SDK's `field(..., evidence=[...])`); `captured` then means a
@@ -675,10 +733,15 @@ automation](lines-and-automation.md) guide walks through one. From the SDK:
 
 1. Treat accepted coordinates as state and proposals as provisional. A
    proposal isn't accepted state, and an approval isn't activation.
-2. Read before you write: grep the floor or `query` for an existing Subject or
-   Claim before creating an adjacent one.
+2. Read before you write: check `.cruxible/floor/changes/INDEX` for recent
+   generations, grep `.cruxible/floor/current/<kind>/INDEX` or run `query` for
+   an existing Subject or Claim before creating an adjacent one, check
+   `cruxible backlinks --file PATH` before editing a cited file, and inspect
+   `cruxible get kind/id#field --detail dependents` before revising a
+   foundational Claim.
 3. Cite where a value came from. Your own words are the default evidence; a
-   file passage or a Capture is checkable. Check the verdict on every write.
+   file passage, section, ingested snapshot, or Capture is checkable. Check the
+   verdict and `WriteOutcome.blast_radius` on every write.
 4. Record disagreement as evidence (`claim attest --contradict`, or the value
    you observed), never as an inverse field.
 5. Put reasoning in a document section the Claim cites, not in a field.

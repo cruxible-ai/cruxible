@@ -18,4 +18,7 @@ For file/Document section replacement, the current section observation is
 are immutable; editing the relationship's facts cannot retarget its ends.
 
 For a declared projection block, use `cruxible block repin FILE ID`: `FILE` is
-a workspace file path or catalog name, not a Source identity.
+a workspace file path or catalog name, not a Source identity. Register
+workspace, remote, and snapshot sources directly in the governed ledger with
+`cruxible source add` / `cruxible source ingest`; `.cruxible/files.yaml` is an
+optional declarative view managed via `cruxible source export|plan|apply`.

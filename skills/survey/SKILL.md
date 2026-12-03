@@ -5,7 +5,7 @@ description: Assess a project that has no Cruxible instance or vocabulary yet, r
 
 # Survey a project
 
-> Requires the `cruxible` CLI or MCP server (`uv tool install cruxible` or `pip install cruxible`).
+> Primary path: `cruxible` CLI, typed Python SDK (`cruxible python`, `cruxible stub` -> `.cruxible/world.pyi`), and Workspace Floor (`.cruxible/floor/`); MCP is optional for MCP-only clients (compact read payloads). Install with `uv tool install cruxible` or `pip install cruxible`.
 
 A survey answers two questions before anything is written:
 
@@ -119,20 +119,33 @@ with Cruxible.connect() as cx:
     print(w.write(db, pool, because="Seed: first cited decisions", dry_run=True))
 ~~~
 
-Check it first with `cruxible python --check seed.py` (the cast is what lets it
-catch a kind, field or enum value the vocabulary does not have), run it with
-`dry_run=True`, then again without, or use
-`cruxible write FILE` when working shell-only. Read the result back with
-`cruxible get`, `cruxible orient`, or `w.<kind>.where(...).select(...).run().rows`
-in Python (avoid per-Subject `get` loops). `create-state` covers writes, evidence,
-and vocabulary changes from there; [governance](references/governance-flow.md)
-covers proposals that wait for review. Report the assessment as agreed, the
-accepted references and coordinate, and any proposal still awaiting approval.
-Then point the user to `cruxible console` (State graph) to see their repo as
-live state, and suggest editing one cited section or line and running
-`cruxible next`: the citation shows as `citation_drifted`, and once the belief
-it backs is revised, everything pinned `based_on` that belief wakes as
-`claim_dependency_stale`.
+Check it first with `cruxible python --check seed.py` (refresh
+`.cruxible/world.pyi` anytime with `cruxible stub`; the cast is what lets the
+checker catch a kind, field or enum value the vocabulary does not have), run it
+with `dry_run=True`, then again without, or use `cruxible write FILE` when
+working shell-only. Register workspace files proactively with
+`cruxible source add PATH [PATH ...]` (or `--id ID PATH` for an explicit source
+ID, `--uri URL --provider NAME` for remote sources) and upload external local
+files as immutable CAS-backed snapshots (up to 16 MiB) with
+`cruxible source ingest PATH` (`--replace` advances a named slot and triggers
+incremental `citation_drifted`); `.cruxible/files.yaml` is only an optional
+declarative view (`cruxible source export|plan|apply`). Read the result back
+with `cruxible get kind/id#field` (12-hex `CLM-` handles by default;
+`--full-ids` when full 32-hex IDs are needed), `cruxible orient`,
+`.cruxible/floor/current/<kind>/INDEX`, `.cruxible/floor/changes/INDEX` (last
+25 accepted generations newest-first), or
+`w.<kind>.where(...).select(...).run().rows` in Python (avoid per-Subject `get`
+loops). `create-state` covers writes, evidence, and vocabulary changes from
+there; [governance](references/governance-flow.md) covers proposals that wait
+for review. Report the assessment as agreed, the accepted references and
+coordinate, and any proposal still awaiting approval. Then point the user to
+`cruxible console` (State graph) to see their repo as live state, and suggest
+checking `cruxible backlinks --file PATH` / `cruxible backlinks --section
+FILE#Heading/Path` or `cruxible get kind/id#field --detail dependents` (and
+`WriteOutcome.blast_radius` on writes), or editing one cited section or line
+and running `cruxible next`: the citation shows as `citation_drifted`, and once
+the belief it backs is revised, everything pinned `based_on` that belief wakes
+as `claim_dependency_stale`.
 
 Once the initial vocabulary is accepted, hand the reality-alignment candidates
 to `automate-state` (or an automated kit via `adopt-kit`) to wire Procedures,

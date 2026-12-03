@@ -5,15 +5,19 @@ description: Start from a Cruxible kit, install or upgrade it, and tailor its au
 
 # Start from a kit
 
-> Requires the `cruxible` CLI or MCP server (`uv tool install cruxible` or `pip install cruxible`).
+> Primary path: `cruxible` CLI, typed Python SDK (`cruxible python`, `cruxible stub` -> `.cruxible/world.pyi`), and Workspace Floor (`.cruxible/floor/`); MCP is optional for MCP-only clients (compact read payloads). Install with `uv tool install cruxible` or `pip install cruxible`.
 
 A kit is a starting point, not a schema to adopt: a seed of vocabulary,
 queries, Procedures with their provider packages, guidance Documents,
 reference pages and an automation template. Claims, principals, approval policy and local automation
-belong to the instance, which is the user's to grow. Read `cruxible orient`
-and `cruxible kit status` to see what exists. ClaimType descriptions explain
-each field's meaning; governed Documents linked by `guides` carry domain
-guidance. Build on those meanings rather than adding a parallel model.
+belong to the instance, which is the user's to grow. Read `cruxible orient`,
+`cruxible kit status`, and `.cruxible/floor/current/<kind>/INDEX` (plus
+`.cruxible/floor/changes/INDEX` for recent accepted changes) to see what
+exists; after installing a kit, floor delivery refreshes `.cruxible/world.pyi`
+(or run `cruxible stub`) so Python SDK scripts type-check against the new
+vocabulary. ClaimType descriptions explain each field's meaning; governed
+Documents linked by `guides` carry domain guidance. Build on those meanings
+rather than adding a parallel model.
 
 A registry version names a release; its digest identifies the bytes. `cruxible
 kit pull NAME:VERSION --out DIRECTORY` fetches and verifies without installing.

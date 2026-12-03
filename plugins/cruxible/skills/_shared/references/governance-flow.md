@@ -11,9 +11,16 @@ Ceremony scales with what a change can widen:
   one approval for a pure `provider publish FILE --move` that keeps settle and
   enablement when no operation widens, and `line enable --runbook RUNBOOK`.
 - **Hot, ordinary writes:** daily judgment under the instance's policy, no
-  extra grant. Read `next`, pin judgments to the observations they rest on
-  (`--based-on kind/id#field`), and read the `procedure_output` Captures pure
-  derives emit instead of copying them into Claims.
+  extra grant. Prefer the CLI, typed Python SDK (`cruxible python`,
+  `.cruxible/world.pyi`), and Workspace Floor (`.cruxible/floor/changes/INDEX`
+  for recent accepted changes); MCP is optional for MCP-only clients (with
+  compact read payloads). Read `next`, address single-claim slots by
+  `kind/id#field` (or 12-hex `CLM-` handles; `--full-ids` for full 32-hex IDs),
+  pin judgments to the observations they rest on (`--based-on kind/id#field`),
+  check `cruxible get kind/id#field --detail dependents` and
+  `WriteOutcome.blast_radius` before/after revising foundational Claims, and
+  read the `procedure_output` Captures pure derives emit instead of copying
+  them into Claims.
 
 Never approve your own proposal, including when daemon auth is off or the local
 policy allows self-approval. A second agent (normally a subagent) acting as its

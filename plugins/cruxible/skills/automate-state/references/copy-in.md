@@ -8,10 +8,15 @@ of these holds:
 - a cross-source join needs the value;
 - the source forgets.
 
-Otherwise a governed Document points to the source. Cite a file passage or
-section for a specific positive observation, configuration value, or ruling.
-The citation follows those exact bytes. A useful external record does not
-by itself justify a new Subject or mirrored table.
+Otherwise a governed Document points to the source, or the governed source
+registry tracks it directly (`cruxible source add PATH [PATH ...]` for
+workspace files, `--id ID PATH` for an explicit source ID, `--uri URL
+--provider NAME` for remote sources, and `cruxible source ingest PATH` for
+CAS-backed immutable snapshots up to 16 MiB, with `--replace` advancing a named
+slot and triggering incremental `citation_drifted`). Cite a file passage,
+section, or snapshot for a specific positive observation, configuration value,
+or ruling. The citation follows those exact bytes. A useful external record
+does not by itself justify a new Subject or mirrored table.
 
 For a negative Claim, such as “no matches in `src/`,” retain a complete scan
 as a Capture with the scope, query or tool, and `matches: []`. That is verified

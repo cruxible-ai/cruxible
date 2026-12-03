@@ -5,26 +5,42 @@ description: Diagnose requested questions about Cruxible state, evidence, propos
 
 # Review state
 
-> Requires the `cruxible` CLI or MCP server (`uv tool install cruxible` or `pip install cruxible`).
+> Primary path: `cruxible` CLI, typed Python SDK (`cruxible python`, `cruxible stub` -> `.cruxible/world.pyi`), and Workspace Floor (`.cruxible/floor/`); MCP is optional for MCP-only clients (compact read payloads). Install with `uv tool install cruxible` or `pip install cruxible`.
 
 An instance describes its own vocabulary through `cruxible orient` (the
-index), ClaimType descriptions (`cruxible get ClaimType:NAME`), named queries and governed Documents linked by
-`guides`. Read the part relevant to the user's question. A requested diagnosis
-does not imply an audit of every kind or permission to repair the instance.
+index), ClaimType descriptions (`cruxible get ClaimType:NAME`), named queries,
+governed Documents linked by `guides`, and the Workspace Floor
+(`.cruxible/floor/current/<kind>/INDEX` and `.cruxible/floor/ontology/`). Read
+the part relevant to the user's question. A requested diagnosis does not imply
+an audit of every kind or permission to repair the instance.
+
+For "what changed recently?", read `.cruxible/floor/changes/INDEX` first: it
+lists the last 25 accepted generations newest-first (`gen <seq>`, timestamp,
+actor, human `kind/id#field` refs, and single-line rationale) so you never need
+to scan `changes/*.json` or `manifest.json` (which is a `< 1 KB` root header
+with per-file SHA-256 hashes split into `checksums.json`). Use `cruxible since`
+for every changed member after a specific generation.
 
 `next` reports attention and served repairs; `query` answers questions as
-rows with verdict flags; `get` exposes a reference's summary, evidence, why
-and history. Evidence belongs to each Claim: `query KIND --claims` names the
-Claims behind each cell, and `get CLAIM --detail evidence` shows what one
-rests on. Distinguish an explicit none from an unknown or unexamined value.
-A stored Claim is not automatically supported, and a proposal is not accepted
-state. Name the evidence and coordinate behind a conclusion. Before
-re-deriving one, check whether an accepted Claim already answers the question;
-cite it instead of recomputing, and use `next` to see what changed since.
-`since` lists what was accepted after a generation you name (a coordinate
-carries one): each changed member and how it changed, so the state itself
-answers what happened since last time and no separate end-of-session report
-is needed.
+rows with verdict flags (emitting a 1-line `--where` / `--limit` filter hint
+when truncated); `get` exposes a reference's summary, evidence, why, history,
+and downstream dependents (`cruxible get kind/id#field --detail dependents`
+lists downstream dependent Claims via `based_on` / `derived_from` without
+manual graph crawling, and writes surface `WriteOutcome.blast_radius`).
+Human-readable `kind/id#field` refs work across `get`, `next`, `query`,
+`backlinks`, and floor cards/INDEX; default CLI, SDK, and MCP output prints
+12-hex `CLM-` short handles (`--full-ids` when full 32-hex IDs are needed).
+Evidence belongs to each Claim: `query KIND --claims` names the Claims behind
+each cell, and `get kind/id#field --detail evidence` shows what one rests on.
+To find every live Claim resting on a file or section, run
+`cruxible backlinks --file PATH` (or source ID; covers whole-file, line-span,
+anchor, snapshot, and section citations, paginated in O(limit)) or
+`cruxible backlinks --section FILE#Heading/Path` (with live workspace drift).
+Distinguish an explicit none from an unknown or unexamined value. A stored
+Claim is not automatically supported, and a proposal is not accepted state.
+Name the evidence and coordinate behind a conclusion. Before re-deriving one,
+check whether an accepted Claim already answers the question; cite it instead
+of recomputing, and use `next` to see what changed since.
 
 Pair Subjects have immutable ends and facts of their own. Follow served
 pair/backlink cursors; hidden counts do not disclose hidden members. Governed
