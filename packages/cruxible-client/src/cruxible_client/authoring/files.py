@@ -83,12 +83,21 @@ def load_file_catalog(
     for path in (portable_path, local_path):
         if path is not None and path.name in {"sources.yaml", "sources.local.yaml"}:
             raise FileCatalogRenameRequired((path,))
-    portable = FileCatalog.model_validate(yaml.safe_load(portable_path.read_bytes()))
-    local = (
-        None
-        if local_path is None
-        else FileCatalog.model_validate(yaml.safe_load(local_path.read_bytes()))
-    )
+    raw_portable = yaml.safe_load(portable_path.read_bytes())
+    local: FileCatalog | None = None
+    if local_path is not None:
+        raw_local = yaml.safe_load(local_path.read_bytes())
+        if not (
+            isinstance(raw_local, dict)
+            and "root_aliases" in raw_local
+            and "catalog_kind" not in raw_local
+        ):
+            local = FileCatalog.model_validate(raw_local)
+    if isinstance(raw_portable, dict) and raw_portable.get("format") == "cruxible-sources-v1":
+        from cruxible_client.authoring.source_file import source_file_to_file_catalog
+
+        return source_file_to_file_catalog(portable_path, local=local)
+    portable = FileCatalog.model_validate(raw_portable)
     return merge_file_catalogs(portable, local)
 
 

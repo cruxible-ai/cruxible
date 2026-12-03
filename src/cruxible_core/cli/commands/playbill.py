@@ -600,12 +600,20 @@ def _compile_remote_context(
     repository_root: Path,
     aliases: dict[str, Path],
 ) -> FileCompilationBundle:
+    from cruxible_client.authoring.source_file import load_local_root_aliases
+
+    merged_aliases = {
+        name: path
+        for name, path in load_local_root_aliases(repository_root).items()
+        if name != "default"
+    }
+    merged_aliases.update(aliases)
     return compile_client_file_context(
         client,
         instance_id,
         catalog=catalog,
         repository_root=repository_root,
-        aliases=aliases,
+        aliases=merged_aliases,
     )
 
 
@@ -8437,9 +8445,8 @@ def section_read(locator: str, workspace_root: str, output_json: bool) -> None:
                 ),
                 command_name="cruxible section",
             )
-        except SectionReadError:
-            raise
-        except Exception:  # noqa: BLE001 - offline or unconfigured workspace uses local mirror
+        except click.UsageError:
+            # Unconfigured / offline workspace with no target instance falls back locally.
             result = read_section(Path(workspace_root), locator)
     except SectionReadError as exc:
         _echo_refusal(

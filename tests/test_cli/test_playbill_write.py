@@ -106,6 +106,8 @@ class _ServiceClient:
             )
             return SourceListResponse(git_oid=coordinate.git_oid, items=items)
         if path is not None:
+            if source_class is not None and source_class != "workspace":
+                return SourceListResponse(git_oid=coordinate.git_oid, items=())
             found = workspace_source_by_locator(
                 self.instance, coordinate, root=root or "default", path=path
             )
@@ -121,6 +123,7 @@ class _ServiceClient:
             source_class=source_class,
             include_retired=include_retired,
             cited_only=cited_only,
+            root=root,
             after=after,
             limit=limit,
         )

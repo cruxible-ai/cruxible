@@ -260,6 +260,60 @@ def service_erase_capture(
     )
 
 
+def _snapshot_historically_accepted(
+    instance: PlaybillInstance,
+    *,
+    digest: str,
+    envelope: CaptureEnvelopeAny,
+    source_id: str,
+    coord_digest: str,
+) -> bool:
+    """Verify accepted ledger provenance for a snapshot Capture whose citation moved or retired.
+
+    O(revisions of the cited Claim and Source): uses the indexed accepted history
+    for the single Claim named in the Capture selector to prove an accepted Claim
+    cited ``digest`` while ``sources/<source_id>.json`` held ``coord_digest``.
+    """
+
+    from cruxible_client.contracts.claims import claim_path, parse_claim
+    from cruxible_client.contracts.sources import SnapshotSourceSpec, parse_source, source_path
+
+    if not isinstance(envelope.source, ExternalSourceReference):
+        return False
+    selector = envelope.source.selector
+    claim_id = selector.get("claim_id") if isinstance(selector, Mapping) else None
+    if not isinstance(claim_id, str) or not claim_id:
+        return False
+    try:
+        c_path = claim_path(claim_id)
+        s_path = source_path(source_id)
+    except ValueError:
+        return False
+    with instance.accepted_history_reader() as history:
+        claim_locations = history.member_history(c_path)
+        for location in reversed(claim_locations):
+            gen_oid = history.generation(location.sequence).git_oid
+            claim_raw = instance.blob_at(gen_oid, c_path)
+            if claim_raw is None:
+                continue
+            try:
+                claim = parse_claim(claim_raw, path=c_path)
+            except (CruxibleError, ValueError):
+                continue
+            if digest not in claim.backing.capture_digests:
+                continue
+            source_raw = instance.blob_at(gen_oid, s_path)
+            if source_raw is None:
+                continue
+            try:
+                src = parse_source(source_raw, path=s_path)
+            except (CruxibleError, ValueError):
+                continue
+            if isinstance(src.spec, SnapshotSourceSpec) and src.spec.body_digest == coord_digest:
+                return True
+    return False
+
+
 def _checked(
     instance: PlaybillInstance,
     head: AcceptedProjectionCoordinate,
@@ -329,32 +383,13 @@ def _checked(
             isinstance(envelope.source, ExternalSourceReference)
             and envelope.source.coordinate_type == SNAPSHOT_SOURCE_COORDINATE_TYPE
         ):
-            accepted_cap = connection.execute(
-                "SELECT c.contract_digest, c.evidence_commitment_digest, c.logical_source_id, "
-                "sr.coordinate_type "
-                "FROM captures c "
-                "JOIN source_references sr ON sr.source_ref_key = c.source_ref_key "
-                "WHERE c.capture_digest=? LIMIT 1",
-                (digest,),
-            ).fetchone()
-            if accepted_cap is None:
-                raise _refuse(
-                    "cruxible.capture.erasure_unavailable",
-                    f"Capture {digest} is not an accepted snapshot Capture of this instance",
-                    repair_line="Erase only Captures accepted in ledger state",
-                    digest=digest,
-                )
             coord_digest = (
                 envelope.source.coordinate.get("source_content_digest")
                 if isinstance(envelope.source.coordinate, Mapping)
                 else None
             )
             if (
-                str(accepted_cap[0]) != envelope.capture_contract_digest
-                or str(accepted_cap[1]) != envelope.commitment.digest
-                or str(accepted_cap[2]) != envelope.source.source_identity
-                or str(accepted_cap[3]) != SNAPSHOT_SOURCE_COORDINATE_TYPE
-                or not isinstance(coord_digest, str)
+                not isinstance(coord_digest, str)
                 or getattr(contract, "shape", None) != "snapshot_source"
                 or contract.identity.name
                 != snapshot_source_contract_id(envelope.source.source_identity)
@@ -363,6 +398,37 @@ def _checked(
                     "cruxible.capture.erasure_unavailable",
                     f"Capture {digest} snapshot provenance does not match accepted state",
                     repair_line="Pass the digest of an accepted snapshot Capture",
+                    digest=digest,
+                )
+            accepted_cap = connection.execute(
+                "SELECT c.contract_digest, c.evidence_commitment_digest, c.logical_source_id, "
+                "sr.coordinate_type "
+                "FROM captures c "
+                "JOIN source_references sr ON sr.source_ref_key = c.source_ref_key "
+                "WHERE c.capture_digest=? LIMIT 1",
+                (digest,),
+            ).fetchone()
+            proven_accepted = False
+            if accepted_cap is not None:
+                proven_accepted = (
+                    str(accepted_cap[0]) == envelope.capture_contract_digest
+                    and str(accepted_cap[1]) == envelope.commitment.digest
+                    and str(accepted_cap[2]) == envelope.source.source_identity
+                    and str(accepted_cap[3]) == SNAPSHOT_SOURCE_COORDINATE_TYPE
+                )
+            else:
+                proven_accepted = _snapshot_historically_accepted(
+                    instance,
+                    digest=digest,
+                    envelope=envelope,
+                    source_id=envelope.source.source_identity,
+                    coord_digest=coord_digest,
+                )
+            if not proven_accepted:
+                raise _refuse(
+                    "cruxible.capture.erasure_unavailable",
+                    f"Capture {digest} is not an accepted snapshot Capture of this instance",
+                    repair_line="Erase only Captures accepted in ledger state",
                     digest=digest,
                 )
             for body_digest in bodies:
@@ -388,8 +454,22 @@ def _checked(
                     "SELECT c.capture_digest, c.contract_digest "
                     "FROM source_references sr "
                     "JOIN captures c ON c.source_ref_key = sr.source_ref_key "
-                    "WHERE sr.cas_content_digest=? AND c.capture_digest != ?",
-                    (body_digest, digest, body_digest, digest, body_digest, digest),
+                    "WHERE sr.cas_content_digest=? AND c.capture_digest != ? "
+                    "UNION "
+                    "SELECT c.capture_digest, c.contract_digest "
+                    "FROM source_references sr "
+                    "JOIN captures c ON c.source_ref_key = sr.source_ref_key "
+                    "WHERE sr.external_source_content_digest=? AND c.capture_digest != ?",
+                    (
+                        body_digest,
+                        digest,
+                        body_digest,
+                        digest,
+                        body_digest,
+                        digest,
+                        body_digest,
+                        digest,
+                    ),
                 ).fetchall()
                 for _other_cap_digest, other_contract_digest in other_caps:
                     other_path = projection.citations.capture_contract_path(

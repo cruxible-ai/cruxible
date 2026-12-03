@@ -93,25 +93,162 @@ def _resolve_section_file(
     """Resolve ``file`` (source_id or path) from governed sources or local metadata."""
 
     from cruxible_client.authoring.files import catalog_step
-    from cruxible_client.authoring.source_file import resolve_workspace_sources_with_known
+    from cruxible_client.authoring.source_file import (
+        load_local_root_aliases,
+        load_local_workspace_sources,
+        resolve_workspace_source_path,
+    )
+    from cruxible_client.contracts.sources import SourceRegistration, WorkspaceSourceSpec
 
     root = workspace.expanduser().resolve()
-    resolved_sources, ledger_known = resolve_workspace_sources_with_known(
-        root, client=client, instance_id=instance_id
-    )
+    aliases = load_local_root_aliases(root)
 
+    # Configured daemon path: O(1) keyed source lookups; fail closed on registry errors.
+    if client is not None and instance_id is not None and hasattr(client, "list_sources"):
+
+        def _lookup_by_id(sid: str) -> SourceRegistration | None:
+            try:
+                page = client.list_sources(
+                    instance_id, source_id=sid, include_retired=True, limit=1
+                )
+            except Exception as exc:  # noqa: BLE001 - never silently serve stale local mirror
+                raise SectionReadError(
+                    "cruxible.doc.registry_unavailable",
+                    f"Cannot verify governed source {sid!r} from the daemon: {exc}",
+                    repair="Restore daemon connectivity and retry.",
+                ) from exc
+            if not page.items:
+                return None
+            return SourceRegistration.model_validate(page.items[0].source.model_dump(mode="json"))
+
+        def _lookup_by_locator(root_name: str, rel_posix: str) -> SourceRegistration | None:
+            try:
+                page = client.list_sources(
+                    instance_id,
+                    source_class="workspace",
+                    root=root_name,
+                    path=rel_posix,
+                    include_retired=False,
+                    limit=1,
+                )
+            except Exception as exc:  # noqa: BLE001 - never silently serve stale local mirror
+                raise SectionReadError(
+                    "cruxible.doc.registry_unavailable",
+                    f"Cannot verify governed source for {rel_posix!r} from the daemon: {exc}",
+                    repair="Restore daemon connectivity and retry.",
+                ) from exc
+            if not page.items:
+                return None
+            return SourceRegistration.model_validate(page.items[0].source.model_dump(mode="json"))
+
+        if "/" not in file and "\\" not in file and not file.startswith("."):
+            reg = _lookup_by_id(file)
+            if reg is not None:
+                if reg.lifecycle.state != "live" or not isinstance(reg.spec, WorkspaceSourceSpec):
+                    raise SectionReadError(
+                        "cruxible.doc.file_not_catalogued",
+                        f"{file!r} is retired or not a live local workspace source in "
+                        "accepted state.",
+                        repair=(
+                            "Name a live registered workspace source by its path or source_id, "
+                            "or register it: " + catalog_step(surface, "add", file)
+                        ),
+                    )
+                local_p = resolve_workspace_source_path(
+                    root, root=reg.spec.root, path=reg.spec.path, aliases=aliases
+                )
+                if local_p is None:
+                    raise SectionReadError(
+                        "cruxible.doc.file_not_catalogued",
+                        f"{file!r} lives in root {reg.spec.root!r}, which is unmapped or "
+                        "targets a protected path on this host.",
+                        repair=(
+                            f"Map {reg.spec.root!r} under root_aliases in "
+                            ".cruxible/files.local.yaml."
+                        ),
+                    )
+                return reg.source_id, local_p, root
+
+        raw_p = Path(file).expanduser()
+        candidate = raw_p.resolve() if raw_p.is_absolute() else (root / raw_p).resolve()
+        alias_order = [
+            ("default", aliases["default"]),
+            *(
+                (k, aliases[k])
+                for k in sorted(aliases, key=lambda item: item.encode("utf-8"))
+                if k != "default"
+            ),
+        ]
+        for alias_name, alias_dir in alias_order:
+            if not candidate.is_relative_to(alias_dir):
+                continue
+            rel_posix = candidate.relative_to(alias_dir).as_posix()
+            reg = _lookup_by_locator(alias_name, rel_posix)
+            if reg is not None and isinstance(reg.spec, WorkspaceSourceSpec):
+                local_p = resolve_workspace_source_path(
+                    root, root=reg.spec.root, path=reg.spec.path, aliases=aliases
+                )
+                if local_p is not None:
+                    return reg.source_id, local_p, root
+
+        # Unimported legacy local catalog fallback: verify the name is not superseded in ledger.
+        if (root / ".cruxible" / "files.yaml").is_file() or (root / "files.yaml").is_file():
+            try:
+                catalog = workspace_files(root)
+                name = catalog.file_name(file)
+                if _lookup_by_id(name) is not None:
+                    raise SectionReadError(
+                        "cruxible.doc.file_not_catalogued",
+                        f"{name!r} is retired or moved in accepted state; local files.yaml "
+                        "is stale.",
+                        repair=(
+                            "Refresh local files.yaml (`cruxible source export`) or name a live "
+                            "registered workspace source."
+                        ),
+                    )
+                located = catalog.path_for_file(name)
+                return name, located, catalog.workspace
+            except SourceSelectionError as exc:
+                raise SectionReadError(
+                    "cruxible.doc.file_not_catalogued",
+                    str(exc).removeprefix(f"{exc.code}: "),
+                    repair=(
+                        "Name a registered workspace source by its path or source_id, "
+                        "or register it: " + catalog_step(surface, "add", file)
+                    ),
+                ) from None
+            except ValueError:
+                pass
+
+        sample_names: list[str] = []
+        try:
+            sample_page = client.list_sources(
+                instance_id, source_class="workspace", include_retired=False, limit=5
+            )
+            sample_names = [str(item.source.source_id) for item in sample_page.items[:5]]
+        except Exception:  # noqa: BLE001 - error hint only
+            sample_names = []
+        if sample_names:
+            known = ", ".join(sorted(sample_names))
+            raise SectionReadError(
+                "cruxible.doc.file_not_catalogued",
+                f"{file!r} is not a registered workspace source (registered: {known}).",
+                repair=(
+                    "Name a registered workspace source by its path or source_id, "
+                    "or register it: " + catalog_step(surface, "add", file)
+                ),
+            )
+        raise SectionReadError(
+            "cruxible.doc.file_not_catalogued",
+            f"{file!r} is not registered as a workspace source.",
+            repair="Register it first: " + catalog_step(surface, "add", file),
+        )
+
+    # Offline / unconfigured local-only path.
+    resolved_sources = load_local_workspace_sources(root)
     if file in resolved_sources:
         _shown, local_p = resolved_sources[file]
         return file, local_p, root
-    if file in ledger_known:
-        raise SectionReadError(
-            "cruxible.doc.file_not_catalogued",
-            f"{file!r} is retired or not a live local workspace source in accepted state.",
-            repair=(
-                "Name a live registered workspace source by its path or source_id, "
-                "or register it: " + catalog_step(surface, "add", file)
-            ),
-        )
 
     raw_p = Path(file).expanduser()
     candidate = raw_p.resolve() if raw_p.is_absolute() else (root / raw_p).resolve()
@@ -130,20 +267,10 @@ def _resolve_section_file(
             repair=f"Pass one source_id (e.g. {sorted(matches)[0][0]}#Heading).",
         )
 
-    # Fall back to WorkspaceFiles when files.yaml exists (only for sources not governed in ledger)
     if (root / ".cruxible" / "files.yaml").is_file() or (root / "files.yaml").is_file():
         try:
             catalog = workspace_files(root)
             name = catalog.file_name(file)
-            if name in ledger_known:
-                raise SectionReadError(
-                    "cruxible.doc.file_not_catalogued",
-                    f"{name!r} is retired or moved in accepted state; local files.yaml is stale.",
-                    repair=(
-                        "Refresh local files.yaml (`cruxible source export`) or name a live "
-                        "registered workspace source."
-                    ),
-                )
             located = catalog.path_for_file(name)
             return name, located, catalog.workspace
         except SourceSelectionError as exc:

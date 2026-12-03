@@ -990,6 +990,93 @@ def load_source_file_full(
     )
 
 
+def source_file_to_file_catalog(
+    path: Path,
+    *,
+    local: FileCatalog | None = None,
+) -> FileCatalog:
+    """Convert a `cruxible-sources-v1` or legacy file into a `FileCatalog` with named roots."""
+
+    from cruxible_client.contracts.file_catalog import (
+        FileCatalogEntryAny,
+        merge_file_catalogs,
+    )
+
+    parsed = load_source_file_full(path)
+    entries: list[FileCatalogEntryAny] = []
+    for sid, item in parsed.entries.items():
+        if not item.retired and isinstance(item.spec, WorkspaceSourceSpec):
+            root_alias = None if item.spec.root == "default" else item.spec.root
+            if item.has_document_declaration:
+                entries.append(
+                    FileCatalogEntry(
+                        name=sid,
+                        locator=item.spec.path,
+                        root_alias=root_alias,
+                        document_id=item.document_id,
+                        document_kind=item.document_kind,
+                        title=item.title,
+                        media_type=item.media_type,
+                        governance_scope=item.governance_scope,
+                        compiler_profile=item.compiler_profile or "document-v1",
+                        required_tier=item.required_tier or "graph_write",
+                        public_uri=item.public_uri,
+                        links=item.links,
+                    )
+                )
+            else:
+                entries.append(
+                    FileCatalogEntry(
+                        name=sid,
+                        locator=item.spec.path,
+                        root_alias=root_alias,
+                    )
+                )
+    entries.extend(parsed.procedure_projections)
+    has_named_root = any(
+        entry.root_alias is not None or Path(entry.locator).is_absolute() for entry in entries
+    )
+    if not has_named_root:
+        portable = FileCatalog(catalog_kind="portable", entries=tuple(entries))
+        return merge_file_catalogs(portable, local)
+    if local is None:
+        return FileCatalog(catalog_kind="merged", entries=tuple(entries))
+    if local.catalog_kind != "local":
+        raise SourceFileError("cruxible.source_file.invalid", "file-catalog overlay must be local")
+    merged: dict[tuple[str, str], FileCatalogEntryAny] = {}
+    for entry in entries:
+        key = (
+            ("document", entry.name)
+            if isinstance(entry, FileCatalogEntry)
+            else ("procedure", entry.procedure_identity.qualified)
+        )
+        merged[key] = entry
+    for entry in local.entries:
+        key = (
+            ("document", entry.name)
+            if isinstance(entry, FileCatalogEntry)
+            else ("procedure", entry.procedure_identity.qualified)
+        )
+        previous = merged.get(key)
+        if previous is not None:
+            if not isinstance(previous, type(entry)):
+                raise SourceFileError(
+                    "cruxible.source_file.invalid",
+                    "local catalog ambiguously changes an entry kind",
+                )
+            if isinstance(entry, FileCatalogEntry) and isinstance(previous, FileCatalogEntry):
+                if (
+                    previous.document_id != entry.document_id
+                    or previous.compiler_profile != entry.compiler_profile
+                ):
+                    raise SourceFileError(
+                        "cruxible.source_file.invalid",
+                        "local catalog ambiguously changes a file target/profile",
+                    )
+        merged[key] = entry
+    return FileCatalog(catalog_kind="merged", entries=tuple(merged.values()))
+
+
 def load_source_file(
     path: Path,
     *,
@@ -1185,6 +1272,7 @@ def _build_source_plan(
     coordinate: AcceptedCoordinate,
     governed: Mapping[str, SourceRegistration],
     at: str | None = None,
+    surface: Literal["cli", "mcp", "sdk"] = "cli",
 ) -> SourcePlan:
     base_governed: dict[str, SourceRegistration] | None = None
     if (
@@ -1200,8 +1288,16 @@ def _build_source_plan(
                 at=parsed.based_on_git_oid,
                 need_coordinate=False,
             )
-        except Exception:  # noqa: BLE001 - fall back to head digests if based_on oid is unknown
-            base_governed = None
+        except Exception as exc:  # noqa: BLE001 - fail closed so concurrent edits are never clobbered
+            raise SourceFileError(
+                "cruxible.source_file.baseline_unreadable",
+                f"{target}: cannot read baseline sources at based_on coordinate "
+                f"{parsed.based_on_git_oid}: {exc}",
+                repair_line=(
+                    "Retry when the daemon can read the baseline coordinate, or re-export "
+                    f"from current accepted state: {_export_force_step(surface)}."
+                ),
+            ) from exc
 
     plan_entries: list[SourcePlanEntry] = []
     entries = parsed.entries
@@ -1343,6 +1439,7 @@ def source_plan_for(
         coordinate=coordinate,
         governed=governed,
         at=at,
+        surface=surface,
     )
 
 
@@ -1356,7 +1453,7 @@ def source_export_for(
     at: str | None = None,
     surface: Literal["cli", "mcp", "sdk"] = "cli",
 ) -> SourceExportResult:
-    """Write governed sources to `.cruxible/files.yaml` (or PATH).
+    """Write governed sources to `.cruxible/files.yaml` (or existing root `files.yaml` / PATH).
 
     Without ``force=True``, refuses if an existing file has unapplied changes,
     malformed YAML, or unimported legacy `.cruxible/files.yaml` entries. Preserves
@@ -1365,7 +1462,7 @@ def source_export_for(
 
     root = workspace.expanduser().resolve()
     ensure_workspace_directory(root)
-    target = path.expanduser().resolve() if path is not None else workspace_path(root, "files.yaml")
+    target = path.expanduser().resolve() if path is not None else _default_sources_file_path(root)
     coordinate, governed = read_governed_sources(client, instance_id, include_retired=False, at=at)
     existing_parsed: ParsedSourceFile | None = None
     if target.is_file():
@@ -1389,6 +1486,7 @@ def source_export_for(
                 coordinate=coordinate,
                 governed=governed,
                 at=at,
+                surface=surface,
             )
             if existing_plan.actionable:
                 if existing_plan.legacy_format:
@@ -1471,6 +1569,7 @@ def source_apply_for(
         parsed=parsed,
         coordinate=coordinate,
         governed=governed,
+        surface=surface,
     )
     actionable = plan.actionable
     if not actionable:
@@ -2033,6 +2132,7 @@ __all__ = [
     "source_add_for",
     "source_apply_for",
     "source_export_for",
+    "source_file_to_file_catalog",
     "source_ingest_for",
     "source_plan_for",
     "source_remove_for",

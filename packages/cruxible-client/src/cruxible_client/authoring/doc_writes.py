@@ -325,6 +325,7 @@ def _observe_snapshot_evidence(
     client_factory: Callable[[], tuple[Any, str | None]] | None = None,
     dry_run: bool = False,
     surface: Literal["cli", "mcp", "sdk"] = "cli",
+    pending_uploads: dict[str, tuple[bytes, str]] | None = None,
 ) -> tuple[SnapshotEvidence, WriteSourceRegistration | None]:
     """Upload a local file (inside or outside workspace) to CAS and build its observation.
 
@@ -400,25 +401,28 @@ def _observe_snapshot_evidence(
     except SnapshotSelectionError as exc:
         raise WriteRefusalError(exc.code, str(exc), repair_line=exc.repair_line) from exc
     if not dry_run:
-        if (client is None or instance_id is None) and client_factory is not None:
-            client, instance_id = client_factory()
-        if client is None or instance_id is None or not hasattr(client, "upload_cas_bytes"):
-            from cruxible_client.authoring.files import catalog_step
+        if pending_uploads is not None:
+            pending_uploads.setdefault(digest, (content, resolved.name))
+        else:
+            if (client is None or instance_id is None) and client_factory is not None:
+                client, instance_id = client_factory()
+            if client is None or instance_id is None or not hasattr(client, "upload_cas_bytes"):
+                from cruxible_client.authoring.files import catalog_step
 
-            raise WriteRefusalError(
-                "cruxible.snapshot.upload_unavailable",
-                "Uploading a local snapshot requires an active daemon client connection.",
-                repair_line=(
-                    "Connect to the daemon or ingest the snapshot first: "
-                    + catalog_step(surface, "ingest", str(resolved))
-                ),
-            )
-        stored = client.upload_cas_bytes(instance_id, content, filename=resolved.name)
-        if stored.digest != digest:
-            raise WriteRefusalError(
-                "cruxible.snapshot.digest_mismatch",
-                "Uploaded CAS digest did not match local snapshot bytes.",
-            )
+                raise WriteRefusalError(
+                    "cruxible.snapshot.upload_unavailable",
+                    "Uploading a local snapshot requires an active daemon client connection.",
+                    repair_line=(
+                        "Connect to the daemon or ingest the snapshot first: "
+                        + catalog_step(surface, "ingest", str(resolved))
+                    ),
+                )
+            stored = client.upload_cas_bytes(instance_id, content, filename=resolved.name)
+            if stored.digest != digest:
+                raise WriteRefusalError(
+                    "cruxible.snapshot.digest_mismatch",
+                    "Uploaded CAS digest did not match local snapshot bytes.",
+                )
     updated = SnapshotEvidence(
         source_id=source_id,
         observation=obs,
@@ -775,6 +779,7 @@ def _write_workspace(
             state.record_indices.append(len(records))
             records.append((op.file, state, observation))
         changes: list[Change] = []
+        pending_uploads: dict[str, tuple[bytes, str]] = {}
         for change in request.changes:
             if isinstance(change, AboutChange):
                 changes.append(_observe_about(change, sections=sections, load=load))
@@ -789,7 +794,8 @@ def _write_workspace(
                 evidence = SectionEvidence(
                     file=target[0], section=target[1], own_words=evidence.own_words
                 )
-            # Snapshot evidence: upload local bytes to CAS and attach atomic registration.
+            # Snapshot evidence: validate locally first; defer CAS uploads until the
+            # entire batch passes local checks so a refused change leaves zero CAS bytes.
             if isinstance(
                 change, SetChange | AddChange | CreateChange | RebindChange
             ) and isinstance(evidence, SnapshotEvidence):
@@ -801,6 +807,7 @@ def _write_workspace(
                     client_factory=client_factory,
                     dry_run=request.dry_run,
                     surface=request.surface,
+                    pending_uploads=pending_uploads,
                 )
                 if snap_reg is not None and snap_reg.source_id not in auto_sources:
                     auto_sources[snap_reg.source_id] = snap_reg
@@ -895,6 +902,28 @@ def _write_workspace(
                 ),
                 document_id=state.entry.document_id if state.entry is not None else None,
             )
+
+    if pending_uploads and not request.dry_run:
+        c, iid = _ensure_client()
+        if c is None or iid is None or not hasattr(c, "upload_cas_bytes"):
+            from cruxible_client.authoring.files import catalog_step
+
+            first_name = next(iter(pending_uploads.values()))[1]
+            raise WriteRefusalError(
+                "cruxible.snapshot.upload_unavailable",
+                "Uploading a local snapshot requires an active daemon client connection.",
+                repair_line=(
+                    "Connect to the daemon or ingest the snapshot first: "
+                    + catalog_step(request.surface, "ingest", first_name)
+                ),
+            )
+        for digest, (content, filename) in pending_uploads.items():
+            stored = c.upload_cas_bytes(iid, content, filename=filename)
+            if stored.digest != digest:
+                raise WriteRefusalError(
+                    "cruxible.snapshot.digest_mismatch",
+                    "Uploaded CAS digest did not match local snapshot bytes.",
+                )
 
     observed = request.model_copy(
         update={

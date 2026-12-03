@@ -1146,6 +1146,8 @@ def playbill_list_sources(
         )
         return SourceListResponse(git_oid=coordinate.git_oid, items=items, next_cursor=None)
     if path is not None:
+        if source_class is not None and source_class != "workspace":
+            return SourceListResponse(git_oid=coordinate.git_oid, items=(), next_cursor=None)
         found = workspace_source_by_locator(instance, coordinate, root=root or "default", path=path)
         items = (
             (SourceListItem(source=found[0], artifact_digest=found[1]),)
@@ -1159,6 +1161,7 @@ def playbill_list_sources(
         source_class=source_class,
         include_retired=include_retired,
         cited_only=cited_only,
+        root=root,
         limit=max(1, min(limit, 500)),
         after=after,
     )

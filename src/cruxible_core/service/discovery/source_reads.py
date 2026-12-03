@@ -94,6 +94,7 @@ def list_registered_sources(
     source_class: SourceClass | None = None,
     include_retired: bool = False,
     cited_only: bool = False,
+    root: str | None = None,
     limit: int = 200,
     after: str | None = None,
 ) -> tuple[tuple[tuple[SourceRegistration, str], ...], str | None]:
@@ -101,16 +102,23 @@ def list_registered_sources(
 
     Returns ``(((source, artifact_digest), ...), next_cursor)`` in deterministic
     ``identity`` order, O(page size) via the ``sources`` / ``sources_by_class`` index.
-    When ``cited_only=True``, collects only sources cited by accepted Captures,
-    linked to live Notes, or bound to governed Documents via indexed UNIONs so
-    uncited workspace sources are never scanned.
+    When ``cited_only=True``, drives from a materialized indexed UNION of cited,
+    noted, and Document-linked identities via ``CROSS JOIN`` so uncited sources
+    are never scanned (O(relevant) even when zero rows match).
     """
+
+    if root is not None and source_class is not None and source_class != "workspace":
+        return (), None
 
     clauses: list[str] = []
     params: list[Any] = []
-    if source_class is not None:
+    effective_class = "workspace" if root is not None else source_class
+    if effective_class is not None:
         clauses.append("s.source_class=?")
-        params.append(source_class)
+        params.append(effective_class)
+    if root is not None:
+        clauses.append("s.workspace_root=?")
+        params.append(root)
     if not include_retired:
         clauses.append("s.lifecycle='live'")
     if after is not None:
@@ -119,7 +127,7 @@ def list_registered_sources(
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     if cited_only:
         sql = (
-            "WITH relevant(identity) AS ("
+            "WITH relevant(identity) AS MATERIALIZED ("
             "SELECT identity FROM sources WHERE document_id IS NOT NULL "
             "UNION "
             "SELECT 'Source:' || logical_source_id FROM captures "
@@ -128,7 +136,7 @@ def list_registered_sources(
             "SELECT 'Source:' || source_id FROM notes WHERE lifecycle='live'"
             ") "
             f"SELECT s.identity, s.artifact_digest FROM relevant r "
-            f"JOIN sources s ON s.identity = r.identity {where} "
+            f"CROSS JOIN sources s ON s.identity = r.identity {where} "
             "ORDER BY s.identity LIMIT ?"
         )
     else:
