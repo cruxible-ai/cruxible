@@ -6126,11 +6126,39 @@ def _dry_run(
 ) -> WriteOutcome:
     """Preview the write on its own path: preflight and evaluation, then stop (R12)."""
 
+    # Inline snapshot dry-runs intentionally skip CAS upload; carry their
+    # verified client-observed sizes into DryRunBodyStore so lowering checks
+    # every source and claim law in memory without touching CAS on disk.
+    inline_snapshot_digests = {
+        ev.observation.source_content_digest
+        for change_item in request.changes
+        for ev in (getattr(change_item, "evidence", None),)
+        if isinstance(ev, SnapshotEvidence) and ev.observation is not None
+    }
+    dry_run_snapshot_sizes = {
+        reg.spec.body_digest: reg.spec.byte_length
+        for reg in request.sources
+        if isinstance(reg.spec, SnapshotSourceSpec)
+        and reg.spec.body_digest in inline_snapshot_digests
+    }
+    for change_item in request.changes:
+        ev = getattr(change_item, "evidence", None)
+        if (
+            isinstance(ev, SnapshotEvidence)
+            and ev.observation is not None
+            and ev.observation.source_content_digest in dry_run_snapshot_sizes
+        ):
+            sel = ev.observation.selector
+            if sel.mode == "span" and sel.start_byte is not None and sel.end_byte is not None:
+                dry_run_snapshot_sizes[ev.observation.selected_bytes_digest] = (
+                    sel.end_byte - sel.start_byte
+                )
     intent, computed = coordinator.preview(
         actor=caller.actor,
         payload=lowered.payload,
         canonical_timestamp=timestamp,
         intent_id=operation,
+        dry_run_snapshot_sizes=dry_run_snapshot_sizes or None,
     )
     if computed.lowered is not None:
         _bind_pending(instance, plan, lowered, head=head, operation=intent.intent_id, preview=True)

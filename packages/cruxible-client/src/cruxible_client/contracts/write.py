@@ -480,6 +480,7 @@ class SnapshotEvidence(_StrictWriteModel):
         spec: str,
         *,
         source_id: str | None = None,
+        section: SectionPath | None = None,
         whole: bool = False,
         replace: bool = False,
         media_type: str | None = None,
@@ -495,6 +496,7 @@ class SnapshotEvidence(_StrictWriteModel):
                     snapshot=matched["path"],
                     source_id=source_id,
                     lines=(start, end),
+                    section=section,
                     whole=whole,
                     replace=replace,
                     media_type=media_type,
@@ -502,6 +504,7 @@ class SnapshotEvidence(_StrictWriteModel):
         return cls(
             snapshot=spec,
             source_id=source_id,
+            section=section,
             whole=whole,
             replace=replace,
             media_type=media_type,

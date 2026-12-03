@@ -24,6 +24,7 @@ from cruxible_client.contracts.write import (
     RebindChange,
     SectionEvidence,
     SetChange,
+    SnapshotEvidence,
 )
 
 
@@ -32,24 +33,48 @@ def observe_evidence(evidence: Evidence | None, *, workspace: Path) -> Evidence 
 
     if not isinstance(evidence, FileEvidence | SectionEvidence) or evidence.observation is not None:
         return evidence
+    from cruxible_client._safe_files import read_regular_file
+    from cruxible_client.authoring.selectors import FileSelector
+    from cruxible_client.authoring.source_file import load_local_workspace_sources
+
+    root = workspace.expanduser().resolve()
     named = evidence.file if isinstance(evidence, SectionEvidence) else evidence.path
-    # A path or a catalog name: one resolver for every citation.
-    cited = catalogued_path(workspace, named)
-    path = Path(cited) if Path(cited).is_absolute() else workspace / cited
-    catalogs = (workspace_path(workspace, "files.yaml"), workspace / "files.yaml")
-    catalogued = any(item.is_file() for item in catalogs)
-    if path.is_file() and (
-        not catalogued or not workspace_files(workspace).entries_for_path(path.resolve())
-    ):
-        # Re-binds read a file already cited; a write citing a new file catalogues it.
-        raise WriteRefusalError(
-            "cruxible.doc.file_uncatalogued",
-            f"{cited} is not in the workspace's file catalog",
-            repair_line=f"Catalogue it first: cruxible files add {cited}",
-        )
-    files = workspace_files(workspace)
+    # A path or a source/catalog name: one resolver for every citation.
+    cited = catalogued_path(root, named)
+    path = Path(cited) if Path(cited).is_absolute() else root / cited
+    resolved = path.resolve()
+    local_sources = load_local_workspace_sources(root)
+    selector: FileSelector | None = None
+    if named in local_sources and local_sources[named][1].is_file():
+        local_p = local_sources[named][1]
+        selector = FileSelector(path=local_p, source_id=named, content=read_regular_file(local_p))
+    elif path.is_file():
+        matches = [
+            (sid, local_p)
+            for sid, (_shown, local_p) in local_sources.items()
+            if local_p == resolved
+        ]
+        if len(matches) == 1:
+            selector = FileSelector(
+                path=matches[0][1],
+                source_id=matches[0][0],
+                content=read_regular_file(matches[0][1]),
+            )
+    if selector is None:
+        catalogs = (workspace_path(root, "files.yaml"), root / "files.yaml")
+        catalogued = any(item.is_file() for item in catalogs)
+        if path.is_file() and (
+            not catalogued or not workspace_files(root).entries_for_path(resolved)
+        ):
+            # Re-binds read a file already cited; a write citing a new file registers it.
+            raise WriteRefusalError(
+                "cruxible.doc.file_uncatalogued",
+                f"{cited} is not registered as a workspace source",
+                repair_line=f"Register it first: cruxible source add {cited}",
+            )
+        selector = workspace_files(root).select(cited)
     if isinstance(evidence, SectionEvidence):
-        selection = files.select(cited).section(*evidence.section)
+        selection = selector.section(*evidence.section)
         return evidence.model_copy(
             update={
                 "observation": selection.observation(),
@@ -57,7 +82,6 @@ def observe_evidence(evidence: Evidence | None, *, workspace: Path) -> Evidence 
                 "own_words": evidence.own_words or False,
             }
         )
-    selector = files.select(cited)
     selection = (
         selector.lines(*evidence.lines)
         if evidence.lines is not None
@@ -86,20 +110,38 @@ def rebind_evidence(
     file: str | None = None,
     section: str | None = None,
     capture: str | None = None,
+    snapshot: str | None = None,
+    snapshot_id: str | None = None,
+    snapshot_section: str | None = None,
+    snapshot_replace: bool = False,
     workspace: Path,
-) -> FileEvidence | SectionEvidence | CaptureEvidence:
+) -> FileEvidence | SectionEvidence | CaptureEvidence | SnapshotEvidence:
     """What a re-bind cites now: ``FILE#ANCHOR`` or ``FILE:START-END`` (file),
-    ``FILE#Heading/Path`` (section),
-    or a fresh Capture (a digest or ``CAP-`` handle) under the replaced citation's contract.
+    ``FILE#Heading/Path`` (section), ``PATH[#ANCHOR|:LINES]`` or registered snapshot
+    ``SOURCE_ID[#ANCHOR|:LINES]`` (snapshot), or a fresh Capture (a digest or ``CAP-``
+    handle) under the replaced citation's contract.
 
-    FILE is a catalogued file's path or its catalog name; ``FILE#`` names a
+    FILE is a workspace file's path or source name; ``FILE#`` names a
     file's preamble. A heading that itself holds ``/`` is cited through a
     ``write`` change instead, whose section is a heading list.
     """
 
-    if sum(item is not None for item in (file, section, capture)) != 1:
+    if sum(item is not None for item in (file, section, capture, snapshot)) != 1:
         raise ValueError(
-            "pass one of file (FILE#ANCHOR), section (FILE#Heading/Path) or capture (CAP-...)"
+            "pass one of file (FILE#ANCHOR), section (FILE#Heading/Path), "
+            "snapshot (PATH[#ANCHOR|:LINES]), or capture (CAP-...)"
+        )
+    if snapshot is not None:
+        parsed_section = (
+            tuple(part.strip() for part in snapshot_section.split("/") if part.strip())
+            if snapshot_section is not None
+            else None
+        )
+        return SnapshotEvidence.parse(
+            snapshot,
+            source_id=snapshot_id,
+            section=parsed_section,
+            replace=snapshot_replace,
         )
     if capture is not None:
         return CaptureEvidence(capture=capture)

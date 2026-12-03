@@ -1,0 +1,1469 @@
+"""Governed SourceRegistration operations, `.cruxible/files.yaml` view, and root aliases.
+
+The ledger (`sources/<source_id>.json`) is the sole authority for governed sources
+(`workspace`, `remote`, `snapshot`). `.cruxible/files.yaml` is an optional declarative
+Git-tracked view managed by `cruxible source export|plan|apply` (mirroring
+`.cruxible/vocabulary.yaml`). Legacy `catalog_kind: portable` `.cruxible/files.yaml`
+catalogs are accepted directly by `plan` and `apply` for one-command migration
+(`cruxible source apply`).
+
+Machine-local root aliases live in gitignored `.cruxible/files.local.yaml`:
+
+```yaml
+root_aliases:
+  partner-repo: /abs/path/to/partner-repo
+```
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from collections.abc import Mapping, Sequence
+from pathlib import Path, PurePosixPath
+from tempfile import NamedTemporaryFile
+from typing import TYPE_CHECKING, Any, Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, ValidationError
+
+from cruxible_client._error_base import CoreError
+from cruxible_client._safe_files import read_regular_file
+from cruxible_client.authoring.files import media_type_for
+from cruxible_client.authoring.floor_apply import write_workspace_file
+from cruxible_client.contracts.authoring.models import (
+    AUTHORING_SDK_CONTRACT_SNAPSHOT_DIGEST,
+    AUTHORING_SDK_VERSION,
+    AuthoringProgramOperation,
+    AuthoringProgramStamp,
+    ChangeSetAuthoringPayload,
+    SourceAuthoringPayload,
+    authoring_program_digest,
+)
+from cruxible_client.contracts.authoring_landing import AuthoringLanding, landing_for_surface
+from cruxible_client.contracts.file_catalog import FileCatalog, FileCatalogEntry
+from cruxible_client.contracts.projection import AcceptedCoordinate
+from cruxible_client.contracts.sources import (
+    SNAPSHOT_SOURCE_MAX_BYTES,
+    RemoteSourceSpec,
+    SnapshotSourceSpec,
+    SourceClass,
+    SourceListResponse,
+    SourceRegistration,
+    SourceSpec,
+    WorkspaceSourceSpec,
+    default_snapshot_source_id,
+    default_workspace_source_id,
+    source_path,
+)
+from cruxible_client.contracts.workspace_layout import (
+    WORKSPACE_DIRECTORY,
+    ensure_workspace_directory,
+    workspace_path,
+)
+from cruxible_client.contracts.write import WriteAccept, write_accept
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from cruxible_client.authoring.sdk import Cruxible
+    from cruxible_client.transport.http import CruxibleClient
+
+SOURCES_FILE_FORMAT = "cruxible-sources-v1"
+SOURCES_FILE_PATH = f"{WORKSPACE_DIRECTORY}/files.yaml"
+SOURCES_LOCAL_FILE_PATH = f"{WORKSPACE_DIRECTORY}/files.local.yaml"
+
+_EXPORT_HEADER = (
+    "# Cruxible governed sources: workspace files, remote sources, and CAS snapshots.",
+    "# Written by `cruxible source export`. Edit it, then `cruxible source plan`",
+    "# and `cruxible source apply`. A source left out is untouched; only",
+    "# `retired: true` retires.",
+)
+
+
+class SourceFileError(CoreError):
+    """Typed refusal for `.cruxible/files.yaml` or `cruxible source` client operations."""
+
+    def __init__(self, code: str, message: str, *, repair_line: str | None = None) -> None:
+        self.error_code = code
+        self.repair_line = repair_line
+        full = f"{code}: {message}" + (f"; repair: {repair_line}" if repair_line else "")
+        super().__init__(full)
+
+
+class _StrictSourceModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class SourceFileEntry(_StrictSourceModel):
+    """One declarative source entry parsed from `.cruxible/files.yaml`."""
+
+    source_id: str
+    spec: SourceSpec | None = None
+    media_type: str | None = None
+    document_id: str | None = None
+    retired: bool = False
+
+
+class SourcePlanEntry(_StrictSourceModel):
+    """One planned change between `.cruxible/files.yaml` and accepted ledger sources."""
+
+    action: Literal["add", "replace", "retire", "unchanged", "left_as_is"]
+    source_id: str
+    source_class: SourceClass | None = None
+    summary: str
+
+
+class SourcePlan(_StrictSourceModel):
+    """Diff between `.cruxible/files.yaml` and the daemon's governed sources."""
+
+    coordinate: AcceptedCoordinate
+    path: str
+    legacy_format: bool = False
+    entries: tuple[SourcePlanEntry, ...] = ()
+
+    @property
+    def actionable(self) -> tuple[SourcePlanEntry, ...]:
+        return tuple(e for e in self.entries if e.action in ("add", "replace", "retire"))
+
+    def __str__(self) -> str:
+        lines: list[str] = []
+        if self.legacy_format:
+            lines.append(
+                f"Legacy catalog {self.path} (run `cruxible source apply` to import into ledger):"
+            )
+        else:
+            lines.append(f"Source plan for {self.path}:")
+        counts = {
+            kind: sum(1 for e in self.entries if e.action == kind)
+            for kind in ("add", "replace", "retire", "unchanged", "left_as_is")
+        }
+        for entry in self.actionable:
+            lines.append(f"  {entry.action:7s} {entry.source_id}  ({entry.summary})")
+        if not self.actionable:
+            lines.append("  No changes (all declared sources match accepted state).")
+        lines.append(
+            f"Summary: {counts['add']} add, {counts['replace']} replace, "
+            f"{counts['retire']} retire, {counts['unchanged']} unchanged, "
+            f"{counts['left_as_is']} left as is."
+        )
+        return "\n".join(lines)
+
+
+class SourceExportResult(_StrictSourceModel):
+    """Outcome of `cruxible source export`."""
+
+    coordinate: AcceptedCoordinate
+    path: str
+    sources: int
+    written: bool = True
+
+    def __str__(self) -> str:
+        return f"Exported {self.sources} governed source(s) to {self.path}"
+
+
+class SourceApplyResult(_StrictSourceModel):
+    """Outcome of `cruxible source apply`."""
+
+    status: Literal["unchanged", "landed", "proposed", "would_land", "refused"]
+    plan: SourcePlan
+    outcome: AuthoringLanding | None = None
+    diagnostics: tuple[str, ...] = ()
+    next: str | None = None
+
+    def __str__(self) -> str:
+        if self.status == "unchanged":
+            return f"No changes to apply from {self.plan.path}."
+        if self.status == "would_land":
+            return f"Dry run OK: {len(self.plan.actionable)} source change(s) ready to apply."
+        if self.status == "refused":
+            detail = "; ".join(self.diagnostics) or "preflight refused"
+            return f"Source apply refused: {detail}"
+        if self.status == "landed":
+            suffix = f"\nnext: {self.next}" if self.next else ""
+            return (
+                f"Applied {len(self.plan.actionable)} source change(s) from {self.plan.path}."
+                f"{suffix}"
+            )
+        return (
+            f"Proposed {len(self.plan.actionable)} source change(s) from {self.plan.path} "
+            "(awaiting approval)."
+        )
+
+
+class SourceMutationResult(_StrictSourceModel):
+    """Outcome of `cruxible source ingest`, `add`, or `remove`."""
+
+    status: Literal["landed", "proposed", "would_land", "refused"]
+    source_id: str
+    source_class: SourceClass | None = None
+    body_digest: str | None = None
+    byte_length: int | None = None
+    outcome: AuthoringLanding | None = None
+    diagnostics: tuple[str, ...] = ()
+    coordinate: AcceptedCoordinate | None = None
+
+    def __str__(self) -> str:
+        if self.status == "refused":
+            detail = "; ".join(self.diagnostics) or "preflight refused"
+            return f"Refused Source:{self.source_id}: {detail}"
+        if self.status == "would_land":
+            return f"Dry run OK for Source:{self.source_id}."
+        extra = ""
+        if self.body_digest is not None and self.byte_length is not None:
+            extra = f" ({self.body_digest[:19]}..., {self.byte_length} bytes)"
+        verb = "Accepted" if self.status == "landed" else "Proposed"
+        return f"{verb} Source:{self.source_id}{extra}"
+
+
+# -- local root aliases (.cruxible/files.local.yaml) ---------------------------------
+
+
+def load_local_root_aliases(workspace: Path) -> dict[str, Path]:
+    """Read machine-local `root_aliases` from gitignored `.cruxible/files.local.yaml`.
+
+    Always includes `"default": workspace.resolve()`. Compatible with legacy
+    `catalog_kind: local` files (which have no `root_aliases` mapping and return
+    only `{"default": root}`).
+    """
+
+    root = workspace.expanduser().resolve()
+    aliases: dict[str, Path] = {"default": root}
+    local_path = workspace_path(root, "files.local.yaml")
+    if not local_path.is_file():
+        return aliases
+    try:
+        loaded = yaml.safe_load(read_regular_file(local_path))
+    except (OSError, ValueError, yaml.YAMLError):
+        return aliases
+    if not isinstance(loaded, Mapping):
+        return aliases
+    raw_aliases = loaded.get("root_aliases")
+    if not isinstance(raw_aliases, Mapping):
+        return aliases
+    for name, value in raw_aliases.items():
+        if not isinstance(name, str) or not name or name == "default" or not isinstance(value, str):
+            continue
+        candidate = Path(value).expanduser()
+        resolved = (candidate if candidate.is_absolute() else root / candidate).resolve()
+        aliases[name] = resolved
+    return aliases
+
+
+def local_observed_roots(workspace: Path) -> tuple[str, ...]:
+    """Sorted unique root names currently mapped to existing directories on this host."""
+
+    aliases = load_local_root_aliases(workspace)
+    present = [name for name, directory in aliases.items() if directory.is_dir()]
+    return tuple(sorted(set(present), key=lambda item: item.encode("utf-8")))
+
+
+def resolve_workspace_source_path(
+    workspace: Path,
+    *,
+    root: str,
+    path: str,
+    aliases: Mapping[str, Path] | None = None,
+) -> Path | None:
+    """Resolve a governed workspace Source's `(root, path)` on this machine, or None if unmapped."""
+
+    resolved_aliases = dict(aliases) if aliases is not None else load_local_root_aliases(workspace)
+    base = resolved_aliases.get(root)
+    if base is None:
+        return None
+    base_resolved = base.expanduser().resolve()
+    candidate = (base_resolved / PurePosixPath(path)).resolve()
+    if not candidate.is_relative_to(base_resolved):
+        return None
+    return candidate
+
+
+# -- reading governed sources ---------------------------------------------------------
+
+
+def read_governed_sources(
+    client: Any,
+    instance_id: str,
+    *,
+    source_class: SourceClass | None = None,
+    include_retired: bool = False,
+    at: str | None = None,
+) -> tuple[AcceptedCoordinate, dict[str, SourceRegistration]]:
+    """Page all governed SourceRegistrations from the daemon at one consistent coordinate."""
+
+    coordinate: AcceptedCoordinate | None = None
+    pinned_at = at
+    if hasattr(client, "head"):
+        head = client.head(instance_id, at=at)
+        coordinate = AcceptedCoordinate.model_validate(head.coordinate.model_dump(mode="json"))
+        pinned_at = coordinate.git_oid
+    sources: dict[str, SourceRegistration] = {}
+    after: str | None = None
+    while True:
+        page = client.list_sources(
+            instance_id,
+            source_class=source_class,
+            include_retired=include_retired,
+            after=after,
+            limit=200,
+            at=pinned_at,
+        )
+        if pinned_at is None:
+            pinned_at = page.git_oid
+        if coordinate is None:
+            coordinate = AcceptedCoordinate(
+                git_oid=page.git_oid,
+                semantic_root="sha256:" + "0" * 64,
+                generation_root="sha256:" + "0" * 64,
+                compiler_digest="sha256:" + "0" * 64,
+            )
+        for item in page.items:
+            reg = SourceRegistration.model_validate(item.source.model_dump(mode="json"))
+            sources[reg.source_id] = reg
+        if page.next_cursor is None:
+            break
+        after = page.next_cursor
+    assert coordinate is not None
+    return coordinate, sources
+
+
+def load_local_workspace_sources(workspace: Path) -> dict[str, tuple[str, Path]]:
+    """Map `source_id -> (display_path, local_path)` from local workspace files (no daemon calls).
+
+    Reads (in priority order):
+    1. `.cruxible/floor/sources/LEDGER` (`workspace:<root>:<path>` + `files.local.yaml`)
+    2. `.cruxible/files.yaml` (both `cruxible-sources-v1` and legacy `catalog_kind: portable`)
+    """
+
+    root = workspace.expanduser().resolve()
+    aliases = load_local_root_aliases(root)
+    resolved: dict[str, tuple[str, Path]] = {}
+
+    ledger_path = workspace_path(root, "floor/sources/LEDGER")
+    if ledger_path.is_file():
+        try:
+            text = read_regular_file(ledger_path).decode("utf-8", errors="replace")
+        except OSError:
+            text = ""
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or line.startswith("source_id"):
+                continue
+            parts = line.split("\t")
+            if len(parts) < 3:
+                continue
+            sid = parts[0].strip()
+            locator = parts[2].strip()
+            if not locator.startswith("workspace:"):
+                continue
+            rest = locator.removeprefix("workspace:")
+            ws_root, sep, rel = rest.partition(":")
+            if not sep or not ws_root or not rel:
+                continue
+            local_p = resolve_workspace_source_path(root, root=ws_root, path=rel, aliases=aliases)
+            if local_p is not None:
+                display = (
+                    local_p.relative_to(root).as_posix()
+                    if local_p.is_relative_to(root)
+                    else str(local_p)
+                )
+                resolved[sid] = (display, local_p)
+
+    files_yaml = _default_sources_file_path(root)
+    if files_yaml.is_file():
+        try:
+            entries, _legacy = load_source_file(files_yaml)
+        except SourceFileError:
+            entries = {}
+        for sid, entry in entries.items():
+            if sid in resolved or entry.retired or not isinstance(entry.spec, WorkspaceSourceSpec):
+                continue
+            local_p = resolve_workspace_source_path(
+                root, root=entry.spec.root, path=entry.spec.path, aliases=aliases
+            )
+            if local_p is not None:
+                display = (
+                    local_p.relative_to(root).as_posix()
+                    if local_p.is_relative_to(root)
+                    else str(local_p)
+                )
+                resolved[sid] = (display, local_p)
+
+    return resolved
+
+
+def resolve_workspace_sources(
+    workspace: Path,
+    *,
+    client: Any = None,
+    instance_id: str | None = None,
+) -> dict[str, tuple[str, Path]]:
+    """Map `source_id -> (display_path, local_path)` from governed ledger sources and local files.
+
+    When ``client`` and ``instance_id`` are supplied (and expose ``list_sources``),
+    live governed ``workspace`` SourceRegistrations are authoritative; local files
+    only fill in entries not yet in the ledger (e.g. unimported legacy catalogs).
+    """
+
+    root = workspace.expanduser().resolve()
+    aliases = load_local_root_aliases(root)
+    result: dict[str, tuple[str, Path]] = {}
+    if client is not None and instance_id is not None and hasattr(client, "list_sources"):
+        try:
+            _coord, governed = read_governed_sources(
+                client, instance_id, source_class="workspace", include_retired=False
+            )
+        except Exception:  # noqa: BLE001 - fall back to local metadata when daemon unreachable
+            governed = {}
+        for sid, reg in governed.items():
+            if not isinstance(reg.spec, WorkspaceSourceSpec):
+                continue
+            local_p = resolve_workspace_source_path(
+                root, root=reg.spec.root, path=reg.spec.path, aliases=aliases
+            )
+            if local_p is not None:
+                display = (
+                    local_p.relative_to(root).as_posix()
+                    if local_p.is_relative_to(root)
+                    else str(local_p)
+                )
+                result[sid] = (display, local_p)
+    for sid, item in load_local_workspace_sources(root).items():
+        result.setdefault(sid, item)
+    return result
+
+
+def find_workspace_source_by_path(
+    governed: Mapping[str, SourceRegistration],
+    *,
+    root: str,
+    rel_path: str,
+) -> SourceRegistration | None:
+    """Find a live governed workspace SourceRegistration matching `(root, rel_path)`."""
+
+    normalized = PurePosixPath(rel_path).as_posix()
+    for reg in governed.values():
+        if (
+            reg.lifecycle.state == "live"
+            and isinstance(reg.spec, WorkspaceSourceSpec)
+            and reg.spec.root == root
+            and reg.spec.path == normalized
+        ):
+            return reg
+    return None
+
+
+# -- declarative .cruxible/files.yaml parsing & rendering -----------------------------
+
+
+def _default_sources_file_path(workspace: Path) -> Path:
+    root = workspace.expanduser().resolve()
+    candidates = (workspace_path(root, "files.yaml"), root / "files.yaml")
+    for item in candidates:
+        if item.is_file():
+            return item
+    return workspace_path(root, "files.yaml")
+
+
+def _parse_entry_dict(source_id: str, raw: Mapping[str, Any]) -> SourceFileEntry:
+    source_path(source_id)
+    if raw.get("retired") is True:
+        return SourceFileEntry(source_id=source_id, retired=True)
+    source_class = raw.get("class") or raw.get("source_class")
+    media_type = raw.get("media_type")
+    document_id = raw.get("document_id")
+    if source_class == "workspace" or (source_class is None and "path" in raw):
+        spec: SourceSpec = WorkspaceSourceSpec(
+            root=str(raw.get("root", "default")),
+            path=str(raw["path"]),
+        )
+    elif source_class == "remote" or (source_class is None and "uri" in raw):
+        spec = RemoteSourceSpec(
+            uri=str(raw["uri"]),
+            provider=str(raw["provider"]),
+        )
+    elif source_class == "snapshot" or (source_class is None and "body_digest" in raw):
+        spec = SnapshotSourceSpec(
+            body_digest=str(raw["body_digest"]),
+            byte_length=int(raw["byte_length"]),
+            label=str(raw["label"]),
+        )
+    else:
+        raise SourceFileError(
+            "cruxible.source_file.invalid",
+            f"Source {source_id!r} must declare class workspace, remote, snapshot, "
+            "or retired: true.",
+            repair_line="Specify `class: workspace|remote|snapshot` or `retired: true`.",
+        )
+    return SourceFileEntry(
+        source_id=source_id,
+        spec=spec,
+        media_type=None if media_type is None else str(media_type),
+        document_id=None if document_id is None else str(document_id),
+        retired=False,
+    )
+
+
+def load_source_file(path: Path) -> tuple[dict[str, SourceFileEntry], bool]:
+    """Parse `.cruxible/files.yaml` in either `cruxible-sources-v1` or legacy `FileCatalog` format.
+
+    Returns ``(entries_by_source_id, is_legacy)``.
+    """
+
+    if not path.is_file():
+        raise SourceFileError(
+            "cruxible.source_file.missing",
+            f"No source file found at {path}.",
+            repair_line=(
+                "Run `cruxible source export` to create .cruxible/files.yaml from the ledger."
+            ),
+        )
+    try:
+        loaded = yaml.safe_load(read_regular_file(path))
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        raise SourceFileError(
+            "cruxible.source_file.unreadable",
+            f"{path}: {exc}",
+            repair_line="Fix YAML syntax or run `cruxible source export --force`.",
+        ) from exc
+    if not isinstance(loaded, Mapping):
+        raise SourceFileError(
+            "cruxible.source_file.invalid",
+            f"{path} must hold a YAML mapping.",
+            repair_line="Run `cruxible source export --force` to regenerate .cruxible/files.yaml.",
+        )
+
+    # Legacy FileCatalog format (`catalog_kind: portable`, `entries: [...]`) -> one-command import!
+    if "catalog_kind" in loaded or ("entries" in loaded and "sources" not in loaded):
+        try:
+            catalog = FileCatalog.model_validate(loaded)
+        except ValidationError as exc:
+            raise SourceFileError(
+                "cruxible.source_file.invalid",
+                f"{path}: invalid legacy file catalog: {exc}",
+                repair_line=(
+                    "Fix the legacy catalog entries before running `cruxible source apply`."
+                ),
+            ) from exc
+        entries: dict[str, SourceFileEntry] = {}
+        for item in catalog.entries:
+            if not isinstance(item, FileCatalogEntry):
+                continue
+            entries[item.name] = SourceFileEntry(
+                source_id=item.name,
+                spec=WorkspaceSourceSpec(
+                    root=item.root_alias or "default",
+                    path=PurePosixPath(item.locator).as_posix(),
+                ),
+                media_type=item.media_type,
+                document_id=item.document_id,
+                retired=False,
+            )
+        return entries, True
+
+    fmt = loaded.get("format")
+    if fmt is not None and fmt != SOURCES_FILE_FORMAT:
+        raise SourceFileError(
+            "cruxible.source_file.unsupported_format",
+            f"{path} declares format {fmt!r}; expected {SOURCES_FILE_FORMAT!r}.",
+            repair_line="Run `cruxible source export --force` to regenerate .cruxible/files.yaml.",
+        )
+    raw_sources = loaded.get("sources", {})
+    if raw_sources is None:
+        raw_sources = {}
+    if not isinstance(raw_sources, Mapping):
+        raise SourceFileError(
+            "cruxible.source_file.invalid",
+            f"{path}: `sources` must be a mapping of source_id to definition.",
+            repair_line="Run `cruxible source export --force` to regenerate .cruxible/files.yaml.",
+        )
+    entries = {}
+    for source_id, raw in raw_sources.items():
+        if not isinstance(source_id, str) or not isinstance(raw, Mapping):
+            raise SourceFileError(
+                "cruxible.source_file.invalid",
+                f"{path}: each entry under `sources` must map source_id to a mapping.",
+                repair_line="Check entries under `sources:` in .cruxible/files.yaml.",
+            )
+        try:
+            entries[source_id] = _parse_entry_dict(source_id, raw)
+        except (ValidationError, ValueError) as exc:
+            raise SourceFileError(
+                "cruxible.source_file.invalid",
+                f"{path}: source {source_id!r}: {exc}",
+                repair_line="Fix the source definition in .cruxible/files.yaml.",
+            ) from exc
+    return entries, False
+
+
+def _entry_summary(entry: SourceFileEntry | SourceRegistration) -> str:
+    if isinstance(entry, SourceFileEntry) and entry.retired:
+        return "retire"
+    spec = entry.spec
+    if isinstance(spec, WorkspaceSourceSpec):
+        return f"workspace {spec.root}:{spec.path}"
+    if isinstance(spec, RemoteSourceSpec):
+        return f"remote {spec.provider} {spec.uri}"
+    if isinstance(spec, SnapshotSourceSpec):
+        return f"snapshot {spec.label} ({spec.byte_length} bytes)"
+    return "unknown"
+
+
+def _same_entry(entry: SourceFileEntry, current: SourceRegistration) -> bool:
+    return (
+        current.lifecycle.state == "live"
+        and not entry.retired
+        and entry.spec == current.spec
+        and entry.media_type == current.media_type
+        and entry.document_id == current.document_id
+    )
+
+
+def _render_sources_yaml(
+    coordinate: AcceptedCoordinate, governed: Mapping[str, SourceRegistration]
+) -> str:
+    rendered_sources: dict[str, dict[str, object]] = {}
+    for source_id in sorted(governed, key=lambda item: item.encode("utf-8")):
+        reg = governed[source_id]
+        if reg.lifecycle.state != "live":
+            continue
+        spec = reg.spec
+        entry: dict[str, object] = {"class": reg.source_class}
+        if isinstance(spec, WorkspaceSourceSpec):
+            if spec.root != "default":
+                entry["root"] = spec.root
+            entry["path"] = spec.path
+        elif isinstance(spec, RemoteSourceSpec):
+            entry["uri"] = spec.uri
+            entry["provider"] = spec.provider
+        elif isinstance(spec, SnapshotSourceSpec):
+            entry["body_digest"] = spec.body_digest
+            entry["byte_length"] = spec.byte_length
+            entry["label"] = spec.label
+        if reg.media_type is not None:
+            entry["media_type"] = reg.media_type
+        if reg.document_id is not None:
+            entry["document_id"] = reg.document_id
+        rendered_sources[source_id] = entry
+    payload = {
+        "format": SOURCES_FILE_FORMAT,
+        "based_on": {
+            "git_oid": coordinate.git_oid,
+            "semantic_root": coordinate.semantic_root,
+            "generation_root": coordinate.generation_root,
+            "compiler_digest": coordinate.compiler_digest,
+        },
+        "sources": rendered_sources,
+    }
+    body = yaml.safe_dump(payload, sort_keys=False, allow_unicode=True)
+    return "\n".join(_EXPORT_HEADER) + "\n" + body
+
+
+def _source_program_stamp(operation: str, decisions: Mapping[str, object]) -> AuthoringProgramStamp:
+    op = AuthoringProgramOperation(operation=operation, decisions=dict(decisions))
+    return AuthoringProgramStamp(
+        program_digest=authoring_program_digest(
+            sdk_contract_snapshot_digest=AUTHORING_SDK_CONTRACT_SNAPSHOT_DIGEST,
+            operations=(op,),
+        ),
+        sdk_version=AUTHORING_SDK_VERSION,
+        sdk_contract_snapshot_digest=AUTHORING_SDK_CONTRACT_SNAPSHOT_DIGEST,
+    )
+
+
+def submit_source_members(
+    client: Any,
+    instance_id: str,
+    members: Sequence[SourceAuthoringPayload],
+    *,
+    rationale: str,
+    dry_run: bool = False,
+    accept: WriteAccept = "if_allowed",
+    surface: Literal["cli", "sdk", "mcp"] = "cli",
+    ignore_diagnostic_codes: frozenset[str] = frozenset(),
+) -> tuple[
+    Literal["landed", "proposed", "would_land", "refused"],
+    AuthoringLanding | None,
+    tuple[str, ...],
+    AcceptedCoordinate | None,
+]:
+    """Compile, preflight, and (unless dry_run) submit governed SourceAuthoringPayloads."""
+
+    payload = ChangeSetAuthoringPayload(members=tuple(members), rationale=rationale)
+    stamp = _source_program_stamp(
+        "cruxible.source.submit",
+        {"sources": [member.source_id for member in members]},
+    )
+    if dry_run:
+        compiled = client.compile_authoring(
+            instance_id,
+            payload=payload.model_dump(mode="json"),
+            reference_expectations=[],
+            program_stamp=stamp.model_dump(mode="json"),
+        )
+        preflight = getattr(compiled, "preflight", None) or compiled
+        if preflight.verdict != "passed":
+            raw_diags = preflight.frontier.diagnostics if preflight.frontier else ()
+            kept = [item for item in raw_diags if item.code not in ignore_diagnostic_codes]
+            if kept or not raw_diags:
+                diags = tuple(f"{item.code}: {item.message}" for item in kept)
+                return "refused", None, diags, None
+        return "would_land", None, (), None
+
+    submitted = client.submit_authoring(
+        instance_id,
+        payload=payload.model_dump(mode="json"),
+        reference_expectations=[],
+        program_stamp=stamp.model_dump(mode="json"),
+        accept=write_accept(accept),
+    )
+    preflight = submitted.preflight
+    if preflight is not None and preflight.verdict != "passed":
+        diags = tuple(
+            f"{item.code}: {item.message}"
+            for item in (preflight.frontier.diagnostics if preflight.frontier else ())
+        )
+        return "refused", None, diags, None
+    outcome = landing_for_surface(submitted.outcome, surface)
+    if outcome is not None and outcome.status == "refused":
+        diags = (f"{outcome.code}: {outcome.message}",) if hasattr(outcome, "code") else ()
+        return "refused", outcome, diags, None
+    if outcome is not None and outcome.status == "landed":
+        coord = AcceptedCoordinate.model_validate(
+            outcome.accepted_coordinate.model_dump(mode="json")
+        )
+        return "landed", outcome, (), coord
+    return "proposed", outcome, (), None
+
+
+# -- export / plan / apply ------------------------------------------------------------
+
+
+def source_plan_for(
+    client: CruxibleClient,
+    instance_id: str,
+    *,
+    workspace: Path,
+    path: Path | None = None,
+) -> SourcePlan:
+    """Compare `.cruxible/files.yaml` (or FILE) against governed ledger sources; writes nothing."""
+
+    target = (
+        path.expanduser().resolve() if path is not None else _default_sources_file_path(workspace)
+    )
+    entries, is_legacy = load_source_file(target)
+    coordinate, governed = read_governed_sources(client, instance_id, include_retired=False)
+    plan_entries: list[SourcePlanEntry] = []
+    for source_id in sorted(entries, key=lambda item: item.encode("utf-8")):
+        entry = entries[source_id]
+        current = governed.get(source_id)
+        if entry.retired:
+            if current is None:
+                plan_entries.append(
+                    SourcePlanEntry(
+                        action="unchanged",
+                        source_id=source_id,
+                        summary="already absent/retired",
+                    )
+                )
+            else:
+                plan_entries.append(
+                    SourcePlanEntry(
+                        action="retire",
+                        source_id=source_id,
+                        source_class=current.source_class,
+                        summary=_entry_summary(current),
+                    )
+                )
+        elif current is None:
+            assert entry.spec is not None
+            plan_entries.append(
+                SourcePlanEntry(
+                    action="add",
+                    source_id=source_id,
+                    source_class=entry.spec.source_class,
+                    summary=_entry_summary(entry),
+                )
+            )
+        elif _same_entry(entry, current):
+            plan_entries.append(
+                SourcePlanEntry(
+                    action="unchanged",
+                    source_id=source_id,
+                    source_class=current.source_class,
+                    summary=_entry_summary(current),
+                )
+            )
+        else:
+            assert entry.spec is not None
+            plan_entries.append(
+                SourcePlanEntry(
+                    action="replace",
+                    source_id=source_id,
+                    source_class=entry.spec.source_class,
+                    summary=_entry_summary(entry),
+                )
+            )
+    for source_id in sorted(governed, key=lambda item: item.encode("utf-8")):
+        if source_id not in entries:
+            current = governed[source_id]
+            plan_entries.append(
+                SourcePlanEntry(
+                    action="left_as_is",
+                    source_id=source_id,
+                    source_class=current.source_class,
+                    summary=_entry_summary(current),
+                )
+            )
+    return SourcePlan(
+        coordinate=coordinate,
+        path=str(target),
+        legacy_format=is_legacy,
+        entries=tuple(plan_entries),
+    )
+
+
+def source_export_for(
+    client: CruxibleClient,
+    instance_id: str,
+    *,
+    workspace: Path,
+    path: Path | None = None,
+    force: bool = False,
+) -> SourceExportResult:
+    """Write governed sources to `.cruxible/files.yaml` (or PATH).
+
+    Without ``force=True``, refuses if an existing file has unapplied changes or
+    unimported legacy `.cruxible/files.yaml` entries, naming `cruxible source apply`.
+    """
+
+    root = workspace.expanduser().resolve()
+    ensure_workspace_directory(root)
+    target = path.expanduser().resolve() if path is not None else workspace_path(root, "files.yaml")
+    if target.is_file() and not force:
+        try:
+            existing_plan = source_plan_for(client, instance_id, workspace=root, path=target)
+        except SourceFileError as exc:
+            raise SourceFileError(
+                "cruxible.source_file.export_refused",
+                f"{target} cannot be read cleanly: {exc}",
+                repair_line="Fix the file or pass --force to overwrite it from accepted state.",
+            ) from exc
+        if existing_plan.actionable:
+            if existing_plan.legacy_format:
+                raise SourceFileError(
+                    "cruxible.source_file.legacy_unimported",
+                    f"{target} holds {len(existing_plan.actionable)} legacy file catalog "
+                    "entry/entries not yet imported into the ledger.",
+                    repair_line=(
+                        "Import them first with `cruxible source apply`, or pass "
+                        "`cruxible source export --force` to overwrite."
+                    ),
+                )
+            raise SourceFileError(
+                "cruxible.source_file.unapplied_changes",
+                f"{target} holds {len(existing_plan.actionable)} change(s) not in accepted state.",
+                repair_line=(
+                    "Run `cruxible source apply` to submit them first, or pass "
+                    "`cruxible source export --force` to overwrite."
+                ),
+            )
+    coordinate, governed = read_governed_sources(client, instance_id, include_retired=False)
+    content = _render_sources_yaml(coordinate, governed).encode("utf-8")
+    if target.is_relative_to(root):
+        written = write_workspace_file(root, target.relative_to(root).as_posix(), content)
+    else:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.is_file() and read_regular_file(target) == content:
+            written = False
+        else:
+            with NamedTemporaryFile(
+                dir=target.parent, prefix=f".{target.name}.", delete=False
+            ) as tmp:
+                tmp.write(content)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+                tmp_path = Path(tmp.name)
+            os.replace(tmp_path, target)
+            written = True
+    return SourceExportResult(
+        coordinate=coordinate,
+        path=str(target),
+        sources=len(governed),
+        written=written,
+    )
+
+
+def source_apply_for(
+    client: CruxibleClient,
+    instance_id: str,
+    *,
+    workspace: Path,
+    path: Path | None = None,
+    because: str | None = None,
+    accept: WriteAccept = "if_allowed",
+    dry_run: bool = False,
+    surface: Literal["cli", "sdk", "mcp"] = "cli",
+) -> SourceApplyResult:
+    """Submit all changes in `.cruxible/files.yaml` (or FILE) as one governed change set."""
+
+    root = workspace.expanduser().resolve()
+    target = path.expanduser().resolve() if path is not None else _default_sources_file_path(root)
+    entries, _is_legacy = load_source_file(target)
+    plan = source_plan_for(client, instance_id, workspace=root, path=target)
+    actionable = plan.actionable
+    if not actionable:
+        return SourceApplyResult(status="unchanged", plan=plan)
+    members: list[SourceAuthoringPayload] = []
+    for item in actionable:
+        entry = entries[item.source_id]
+        if item.action == "retire":
+            members.append(SourceAuthoringPayload(source_id=item.source_id, retire=True))
+        else:
+            assert entry.spec is not None
+            members.append(
+                SourceAuthoringPayload(
+                    source_id=item.source_id,
+                    spec=entry.spec,
+                    media_type=entry.media_type,
+                    document_id=entry.document_id,
+                    replace=item.action == "replace",
+                )
+            )
+    rationale = because or (
+        f"Import {len(members)} legacy source(s) from {target.name}."
+        if plan.legacy_format
+        else f"Apply {len(members)} source change(s) from {target.name}."
+    )
+    status, outcome, diagnostics, _coord = submit_source_members(
+        client,
+        instance_id,
+        members,
+        rationale=rationale,
+        dry_run=dry_run,
+        accept=accept,
+        surface=surface,
+    )
+    next_hint = (
+        "cruxible source export --force"
+        if status == "landed" and plan.legacy_format
+        else "cruxible source export"
+        if status == "landed"
+        else None
+    )
+    return SourceApplyResult(
+        status=status,
+        plan=plan,
+        outcome=outcome,
+        diagnostics=diagnostics,
+        next=next_hint,
+    )
+
+
+# -- single-source governed mutations (ingest / add / remove) -------------------------
+
+
+def source_ingest_for(
+    client: CruxibleClient,
+    instance_id: str,
+    *,
+    file_path: Path,
+    source_id: str | None = None,
+    label: str | None = None,
+    media_type: str | None = None,
+    replace: bool = False,
+    because: str | None = None,
+    dry_run: bool = False,
+    accept: WriteAccept = "if_allowed",
+    surface: Literal["cli", "sdk", "mcp"] = "cli",
+) -> SourceMutationResult:
+    """Upload a local file (UTF-8 or binary, up to 16 MiB) to CAS as a snapshot Source."""
+
+    resolved = file_path.expanduser().resolve()
+    if not resolved.is_file():
+        raise SourceFileError(
+            "cruxible.snapshot.file_missing",
+            f"No regular file at {file_path}.",
+            repair_line="Pass the path to an existing file to ingest.",
+        )
+    content = read_regular_file(resolved)
+    if not content:
+        raise SourceFileError(
+            "cruxible.snapshot.empty",
+            f"{file_path} is empty; snapshots must hold at least one byte.",
+            repair_line="Ingest a nonempty file.",
+        )
+    if len(content) > SNAPSHOT_SOURCE_MAX_BYTES:
+        raise SourceFileError(
+            "cruxible.snapshot.too_large",
+            f"{file_path} holds {len(content)} bytes, exceeding the "
+            f"{SNAPSHOT_SOURCE_MAX_BYTES}-byte limit.",
+            repair_line=f"Keep snapshots at or under {SNAPSHOT_SOURCE_MAX_BYTES} bytes.",
+        )
+    digest = "sha256:" + hashlib.sha256(content).hexdigest()
+    display_label = label or resolved.name
+    chosen_id = source_id or default_snapshot_source_id(display_label, body_digest=digest)
+    source_path(chosen_id)
+    chosen_media = media_type or media_type_for(resolved)
+
+    ignore_codes: frozenset[str] = frozenset()
+    if not dry_run:
+        stored = client.upload_cas_bytes(instance_id, content, filename=display_label)
+        if stored.digest != digest:
+            raise SourceFileError(
+                "cruxible.snapshot.digest_mismatch",
+                "Uploaded CAS digest did not match local bytes.",
+            )
+    else:
+        # Dry run writes nothing to CAS: preflight still checks compiler rev,
+        # permissions, conflict, revival, and class invariants on the daemon.
+        ignore_codes = frozenset({"cruxible.source.snapshot_body_missing"})
+
+    member = SourceAuthoringPayload(
+        source_id=chosen_id,
+        spec=SnapshotSourceSpec(
+            body_digest=digest,
+            byte_length=len(content),
+            label=display_label,
+        ),
+        media_type=chosen_media,
+        replace=replace,
+    )
+    rationale = because or (
+        f"{'Replace' if replace else 'Ingest'} snapshot {chosen_id} ({display_label})."
+    )
+    status, outcome, diagnostics, coord = submit_source_members(
+        client,
+        instance_id,
+        (member,),
+        rationale=rationale,
+        dry_run=dry_run,
+        accept=accept,
+        surface=surface,
+        ignore_diagnostic_codes=ignore_codes,
+    )
+    return SourceMutationResult(
+        status=status,
+        source_id=chosen_id,
+        source_class="snapshot",
+        body_digest=digest,
+        byte_length=len(content),
+        outcome=outcome,
+        diagnostics=diagnostics,
+        coordinate=coord,
+    )
+
+
+def source_add_for(
+    client: CruxibleClient,
+    instance_id: str,
+    *,
+    workspace: Path,
+    source_id: str | None = None,
+    file_path: str | None = None,
+    root: str = "default",
+    uri: str | None = None,
+    provider: str | None = None,
+    media_type: str | None = None,
+    document_id: str | None = None,
+    replace: bool = False,
+    because: str | None = None,
+    dry_run: bool = False,
+    accept: WriteAccept = "if_allowed",
+    surface: Literal["cli", "sdk", "mcp"] = "cli",
+) -> SourceMutationResult:
+    """Register a governed `workspace` or `remote` SourceRegistration in the ledger."""
+
+    is_remote = uri is not None or provider is not None
+    if is_remote:
+        if uri is None or provider is None:
+            raise SourceFileError(
+                "cruxible.source.remote_incomplete",
+                "Remote sources require both --uri and --provider.",
+                repair_line="Pass both --uri URL and --provider PROVIDER_NAME.",
+            )
+        if file_path is not None:
+            raise SourceFileError(
+                "cruxible.source.class_conflict",
+                "Pass either a workspace PATH or --uri/--provider for a remote source, not both.",
+                repair_line="Omit PATH when registering a remote source.",
+            )
+        if document_id is not None:
+            raise SourceFileError(
+                "cruxible.source.document_id_workspace_only",
+                "document_id is only supported on workspace sources.",
+                repair_line="Drop --document-id on remote sources.",
+            )
+        if not source_id:
+            raise SourceFileError(
+                "cruxible.source.id_required",
+                "Remote sources require an explicit SOURCE_ID.",
+                repair_line="Pass SOURCE_ID: cruxible source add ID --uri URL --provider NAME.",
+            )
+        source_path(source_id)
+        spec: SourceSpec = RemoteSourceSpec(uri=uri, provider=provider)
+        chosen_id = source_id
+        chosen_media = media_type
+    else:
+        if file_path is None:
+            raise SourceFileError(
+                "cruxible.source.path_required",
+                "Workspace sources require a repo-relative PATH.",
+                repair_line="Pass PATH: cruxible source add [ID] PATH [--root NAME].",
+            )
+        ws_root = workspace.expanduser().resolve()
+        aliases = load_local_root_aliases(ws_root)
+        base_dir = aliases.get(root)
+        raw_p = Path(file_path).expanduser()
+        if raw_p.is_absolute():
+            resolved = raw_p.resolve()
+            if base_dir is None or not resolved.is_relative_to(base_dir):
+                raise SourceFileError(
+                    "cruxible.doc.path_outside_workspace",
+                    f"Path {file_path!r} is outside root {root!r}.",
+                    repair_line=(
+                        "Use `cruxible source ingest PATH` (or `--evidence-snapshot`) to "
+                        "snapshot an external file into CAS, or configure a root alias in "
+                        ".cruxible/files.local.yaml."
+                    ),
+                )
+            rel_posix = resolved.relative_to(base_dir).as_posix()
+            chosen_media = media_type or media_type_for(resolved)
+        else:
+            # Normalize relative path; refuse parent traversal escaping the root.
+            if base_dir is not None:
+                resolved = (base_dir / raw_p).resolve()
+                if not resolved.is_relative_to(base_dir):
+                    raise SourceFileError(
+                        "cruxible.doc.path_outside_workspace",
+                        f"Path {file_path!r} escapes root {root!r}.",
+                        repair_line=(
+                            "Use `cruxible source ingest PATH` (or `--evidence-snapshot`) to "
+                            "snapshot an external file into CAS."
+                        ),
+                    )
+                rel_posix = resolved.relative_to(base_dir).as_posix()
+                chosen_media = media_type or media_type_for(resolved)
+            else:
+                posix = PurePosixPath(file_path)
+                if posix.is_absolute() or any(part in ("", ".", "..") for part in posix.parts):
+                    raise SourceFileError(
+                        "cruxible.source.path_invalid",
+                        f"Workspace path {file_path!r} must be a normalized repo-relative path.",
+                        repair_line="Use a clean POSIX path relative to the named root.",
+                    )
+                rel_posix = posix.as_posix()
+                chosen_media = media_type or media_type_for(Path(rel_posix))
+        chosen_id = source_id or default_workspace_source_id(rel_posix, root=root)
+        source_path(chosen_id)
+        spec = WorkspaceSourceSpec(root=root, path=rel_posix)
+
+    member = SourceAuthoringPayload(
+        source_id=chosen_id,
+        spec=spec,
+        media_type=chosen_media,
+        document_id=document_id,
+        replace=replace,
+    )
+    rationale = because or (
+        f"{'Update' if replace else 'Register'} {spec.source_class} source {chosen_id}."
+    )
+    status, outcome, diagnostics, coord = submit_source_members(
+        client,
+        instance_id,
+        (member,),
+        rationale=rationale,
+        dry_run=dry_run,
+        accept=accept,
+        surface=surface,
+    )
+    return SourceMutationResult(
+        status=status,
+        source_id=chosen_id,
+        source_class=spec.source_class,
+        outcome=outcome,
+        diagnostics=diagnostics,
+        coordinate=coord,
+    )
+
+
+def source_remove_for(
+    client: CruxibleClient,
+    instance_id: str,
+    *,
+    source_id: str,
+    because: str | None = None,
+    dry_run: bool = False,
+    accept: WriteAccept = "if_allowed",
+    surface: Literal["cli", "sdk", "mcp"] = "cli",
+) -> SourceMutationResult:
+    """Retire a governed SourceRegistration in the ledger."""
+
+    source_path(source_id)
+    member = SourceAuthoringPayload(source_id=source_id, retire=True)
+    rationale = because or f"Retire source {source_id}."
+    status, outcome, diagnostics, coord = submit_source_members(
+        client,
+        instance_id,
+        (member,),
+        rationale=rationale,
+        dry_run=dry_run,
+        accept=accept,
+        surface=surface,
+    )
+    return SourceMutationResult(
+        status=status,
+        source_id=source_id,
+        outcome=outcome,
+        diagnostics=diagnostics,
+        coordinate=coord,
+    )
+
+
+class Sources:
+    """Governed source registry and optional `.cruxible/files.yaml` view: ``cx.sources``.
+
+    Next: ``cx.sources.ingest(path)`` for detached snapshots, ``cx.sources.add(path)``
+    for workspace/remote sources, ``cx.sources.list()``, or ``cx.sources.export()`` /
+    ``plan()`` / ``apply()`` for the declarative `.cruxible/files.yaml` view.
+    """
+
+    def __init__(self, cx: Cruxible) -> None:
+        self._cx = cx
+
+    def _observe_landing(self, coord: AcceptedCoordinate | None) -> None:
+        if coord is not None:
+            from cruxible_client.authoring.sdk import _coordinate
+
+            self._cx._observe_read(_coordinate(coord), expected=None)
+
+    def ingest(
+        self,
+        path: str | Path,
+        *,
+        source_id: str | None = None,
+        label: str | None = None,
+        media_type: str | None = None,
+        replace: bool = False,
+        because: str | None = None,
+        dry_run: bool = False,
+        accept: WriteAccept = "if_allowed",
+    ) -> SourceMutationResult:
+        """Upload a local file (UTF-8 or binary, up to 16 MiB) to CAS as a snapshot Source."""
+
+        result = source_ingest_for(
+            self._cx._client,
+            self._cx._instance_id,
+            file_path=Path(path),
+            source_id=source_id,
+            label=label,
+            media_type=media_type,
+            replace=replace,
+            because=because,
+            dry_run=dry_run,
+            accept=accept,
+            surface="sdk",
+        )
+        self._observe_landing(result.coordinate)
+        return result
+
+    def add(
+        self,
+        name_or_path: str | Path | None = None,
+        path: str | Path | None = None,
+        *,
+        source_id: str | None = None,
+        root: str = "default",
+        uri: str | None = None,
+        provider: str | None = None,
+        media_type: str | None = None,
+        document_id: str | None = None,
+        replace: bool = False,
+        because: str | None = None,
+        dry_run: bool = False,
+        accept: WriteAccept = "if_allowed",
+    ) -> SourceMutationResult:
+        """Register a governed ``workspace`` or ``remote`` Source in the ledger.
+
+        Workspace forms: ``cx.sources.add("docs/spec.md")`` or
+        ``cx.sources.add("spec", "docs/spec.md", root="default")``.
+        Remote form: ``cx.sources.add("jira-proj", uri="https://...", provider="jira")``.
+        """
+
+        is_remote = uri is not None or provider is not None
+        chosen_id = source_id
+        chosen_path: str | None = None
+        if is_remote:
+            if path is not None:
+                raise TypeError("remote sources take (source_id, uri=..., provider=...), not path")
+            if chosen_id is None and name_or_path is not None:
+                chosen_id = str(name_or_path)
+        else:
+            if path is not None:
+                if chosen_id is None and name_or_path is not None:
+                    chosen_id = str(name_or_path)
+                chosen_path = str(path)
+            elif name_or_path is not None:
+                chosen_path = str(name_or_path)
+        result = source_add_for(
+            self._cx._client,
+            self._cx._instance_id,
+            workspace=self._cx._workspace_root,
+            source_id=chosen_id,
+            file_path=chosen_path,
+            root=root,
+            uri=uri,
+            provider=provider,
+            media_type=media_type,
+            document_id=document_id,
+            replace=replace,
+            because=because,
+            dry_run=dry_run,
+            accept=accept,
+            surface="sdk",
+        )
+        self._observe_landing(result.coordinate)
+        return result
+
+    def remove(
+        self,
+        source_id: str,
+        *,
+        because: str | None = None,
+        dry_run: bool = False,
+        accept: WriteAccept = "if_allowed",
+    ) -> SourceMutationResult:
+        """Retire a governed Source from the ledger."""
+
+        result = source_remove_for(
+            self._cx._client,
+            self._cx._instance_id,
+            source_id=source_id,
+            because=because,
+            dry_run=dry_run,
+            accept=accept,
+            surface="sdk",
+        )
+        self._observe_landing(result.coordinate)
+        return result
+
+    def list(
+        self,
+        *,
+        source_class: SourceClass | None = None,
+        include_retired: bool = False,
+        root: str | None = None,
+        path: str | None = None,
+        limit: int = 200,
+        cursor: str | None = None,
+        at: str | None = None,
+    ) -> SourceListResponse:
+        """List governed SourceRegistrations at this context's coordinate (or ``at``)."""
+
+        pinned = at
+        if pinned is None and self._cx._pinned and self._cx._coordinate is not None:
+            pinned = self._cx._coordinate.git_oid
+        response: SourceListResponse = self._cx._client.list_sources(
+            self._cx._instance_id,
+            source_class=source_class,
+            include_retired=include_retired,
+            root=root,
+            path=path,
+            after=cursor,
+            limit=limit,
+            at=pinned,
+        )
+        return response
+
+    def get(
+        self,
+        source_id: str,
+        *,
+        detail: Literal["summary", "history", "proof"] = "summary",
+    ) -> Any:
+        """Read one governed SourceRegistration (`Source:<source_id>`)."""
+
+        ref = source_id if source_id.startswith("Source:") else f"Source:{source_id}"
+        return self._cx.get(ref, detail=detail)
+
+    def export(
+        self,
+        path: str | Path | None = None,
+        *,
+        force: bool = False,
+    ) -> SourceExportResult:
+        """Export governed sources to ``.cruxible/files.yaml`` (or ``path``)."""
+
+        return source_export_for(
+            self._cx._client,
+            self._cx._instance_id,
+            workspace=self._cx._workspace_root,
+            path=None if path is None else Path(path),
+            force=force,
+        )
+
+    def plan(self, path: str | Path | None = None) -> SourcePlan:
+        """Preview what applying ``.cruxible/files.yaml`` (or ``path``) would change."""
+
+        return source_plan_for(
+            self._cx._client,
+            self._cx._instance_id,
+            workspace=self._cx._workspace_root,
+            path=None if path is None else Path(path),
+        )
+
+    def apply(
+        self,
+        path: str | Path | None = None,
+        *,
+        because: str | None = None,
+        dry_run: bool = False,
+        accept: WriteAccept = "if_allowed",
+    ) -> SourceApplyResult:
+        """Submit changes in ``.cruxible/files.yaml`` (or legacy catalog) as one change set."""
+
+        result = source_apply_for(
+            self._cx._client,
+            self._cx._instance_id,
+            workspace=self._cx._workspace_root,
+            path=None if path is None else Path(path),
+            because=because,
+            dry_run=dry_run,
+            accept=accept,
+            surface="sdk",
+        )
+        if result.outcome is not None and result.outcome.status == "landed":
+            self._observe_landing(
+                AcceptedCoordinate.model_validate(
+                    result.outcome.accepted_coordinate.model_dump(mode="json")
+                )
+            )
+        return result
+
+
+__all__ = [
+    "SOURCES_FILE_FORMAT",
+    "SOURCES_FILE_PATH",
+    "SOURCES_LOCAL_FILE_PATH",
+    "SourceApplyResult",
+    "SourceExportResult",
+    "SourceFileEntry",
+    "SourceFileError",
+    "SourceMutationResult",
+    "SourcePlan",
+    "SourcePlanEntry",
+    "Sources",
+    "find_workspace_source_by_path",
+    "load_local_root_aliases",
+    "load_local_workspace_sources",
+    "load_source_file",
+    "local_observed_roots",
+    "read_governed_sources",
+    "resolve_workspace_source_path",
+    "resolve_workspace_sources",
+    "source_add_for",
+    "source_apply_for",
+    "source_export_for",
+    "source_ingest_for",
+    "source_plan_for",
+    "source_remove_for",
+    "submit_source_members",
+]

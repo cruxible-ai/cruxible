@@ -138,6 +138,7 @@ from cruxible_client.contracts.write import (
     RetireRequest,
     SectionEvidence,
     SetRequest,
+    SnapshotEvidence,
     WriteAccept,
     WriteOutcome,
     WriteRequest,
@@ -1651,30 +1652,35 @@ def handle_playbill_backlinks(
     from cruxible_client.contracts.backlinks import BacklinksRequest
 
     workspace = optional_mcp_workspace_root()
-    try:
-        request = BacklinksRequest(
-            ref=ref,
-            file=None if file is None else section_source(workspace, file),
-            section=None if section is None else tuple(section),
-            limit=limit,
-            cursor=cursor,
-            at=at,
-            surface="mcp",
-        )
-    except ValidationError as exc:
-        raise DataValidationError(
-            'Invalid backlinks request; example: {"ref": "kind/id"} or '
-            '{"file": "notes.md", "section": ["Triage"]}',
-            errors=[
-                f"$.{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
-                for error in exc.errors(include_url=False)
-            ],
-        ) from exc
-    result = _daemon_call(
-        lambda client: client.backlinks(instance_id, request=request),
-        operation_name="cruxible_backlinks",
-    )
-    return observe_drift(result, workspace)
+
+    def _run(client: Any) -> BacklinksResult:
+        try:
+            request = BacklinksRequest(
+                ref=ref,
+                file=(
+                    None
+                    if file is None
+                    else section_source(workspace, file, client=client, instance_id=instance_id)
+                ),
+                section=None if section is None else tuple(section),
+                limit=limit,
+                cursor=cursor,
+                at=at,
+                surface="mcp",
+            )
+        except ValidationError as exc:
+            raise DataValidationError(
+                'Invalid backlinks request; example: {"ref": "kind/id"} or '
+                '{"file": "notes.md", "section": ["Triage"]}',
+                errors=[
+                    f"$.{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
+                    for error in exc.errors(include_url=False)
+                ],
+            ) from exc
+        raw = client.backlinks(instance_id, request=request)
+        return observe_drift(raw, workspace, client=client, instance_id=instance_id)
+
+    return _daemon_call(_run, operation_name="cruxible_backlinks")
 
 
 def handle_playbill_get(
@@ -1714,17 +1720,22 @@ def handle_playbill_get(
                 for error in exc.errors(include_url=False)
             ],
         ) from exc
-    result = _daemon_call(
-        lambda client: client.get(instance_id, request=request), operation_name="cruxible_get"
-    )
-    if isinstance(result, GetResult) and (
-        result.backlinks is not None or result.notes is not None or result.kind == "subject"
-    ):
-        from cruxible_client.authoring.backlink_sections import observe_get_drift
 
-        # Section rows and note pointers checked against the MCP workspace, as
-        # cruxible_backlinks does.
-        result = observe_get_drift(result, optional_mcp_workspace_root())
+    def _run_get(client: Any) -> GetResult:
+        res: GetResult = client.get(instance_id, request=request)
+        if isinstance(res, GetResult) and (
+            res.backlinks is not None or res.notes is not None or res.kind == "subject"
+        ):
+            from cruxible_client.authoring.backlink_sections import observe_get_drift
+
+            # Section rows and note pointers checked against the MCP workspace, as
+            # cruxible_backlinks does.
+            res = observe_get_drift(
+                res, optional_mcp_workspace_root(), client=client, instance_id=instance_id
+            )
+        return res
+
+    result = _daemon_call(_run_get, operation_name="cruxible_get")
     if (
         isinstance(result, GetResult)
         and result.kind == "claim"
@@ -1814,16 +1825,18 @@ def handle_playbill_set(instance_id: str, **fields: Any) -> WriteOutcome:
     """Put one value in one field of one Subject."""
 
     request = _write_request(SetRequest, "cruxible_set", fields)
-    if isinstance(request.evidence, FileEvidence | SectionEvidence):
-        # Through the workspace write, as cruxible_write: the cited file is read
-        # here and catalogued when the catalog did not name it.
-        return write_workspace(
-            as_write_request(request),
-            workspace=mcp_workspace_root(),
-            submit=lambda observed: _daemon_call(
-                lambda client: client.write(instance_id, request=observed),
-                operation_name="cruxible_set",
+    if isinstance(request.evidence, FileEvidence | SectionEvidence | SnapshotEvidence):
+        # Through the workspace write, as cruxible_write: cited files and snapshots
+        # are observed here and auto-registered into the governed ledger.
+        return _daemon_call(
+            lambda client: write_workspace(
+                as_write_request(request),
+                workspace=mcp_workspace_root(),
+                submit=lambda observed: client.write(instance_id, request=observed),
+                client=client,
+                instance_id=instance_id,
             ),
+            operation_name="cruxible_set",
         )
     return _daemon_call(
         lambda client: client.set(instance_id, request=request), operation_name="cruxible_set"
@@ -1845,20 +1858,24 @@ def handle_playbill_write(instance_id: str, **fields: Any) -> WriteOutcome:
     request = _write_request(WriteRequest, "cruxible_write", fields)
     if not request.docs and not any(
         isinstance(c, AboutChange)
-        or isinstance(getattr(c, "evidence", None), FileEvidence | SectionEvidence)
+        or isinstance(
+            getattr(c, "evidence", None), FileEvidence | SectionEvidence | SnapshotEvidence
+        )
         for c in request.changes
     ):
         return _daemon_call(
             lambda client: client.write(instance_id, request=request),
             operation_name="cruxible_write",
         )
-    return write_workspace(
-        request,
-        workspace=mcp_workspace_root(),
-        submit=lambda observed: _daemon_call(
-            lambda client: client.write(instance_id, request=observed),
-            operation_name="cruxible_write",
+    return _daemon_call(
+        lambda client: write_workspace(
+            request,
+            workspace=mcp_workspace_root(),
+            submit=lambda observed: client.write(instance_id, request=observed),
+            client=client,
+            instance_id=instance_id,
         ),
+        operation_name="cruxible_write",
     )
 
 
@@ -1902,13 +1919,15 @@ def handle_playbill_link(
             at=at,
             surface="mcp",
         )
-        return write_workspace(
-            request,
-            workspace=mcp_workspace_root(),
-            submit=lambda observed: _daemon_call(
-                lambda client: client.write(instance_id, request=observed),
-                operation_name="cruxible_link",
+        return _daemon_call(
+            lambda client: write_workspace(
+                request,
+                workspace=mcp_workspace_root(),
+                submit=lambda observed: client.write(instance_id, request=observed),
+                client=client,
+                instance_id=instance_id,
             ),
+            operation_name="cruxible_link",
         )
     if because is not None:
         raise DataValidationError(

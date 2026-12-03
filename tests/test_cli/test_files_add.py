@@ -1,15 +1,21 @@
-"""`files add` / `files remove`: typed edits of the workspace catalog, no hand-written YAML."""
+"""Workspace catalog helpers (`cx.files`) and zero-overlap CLI split (`files` vs `source`)."""
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 import yaml
-from click.testing import CliRunner, Result
+from click.testing import CliRunner
 
-from cruxible_client.authoring.files import FileCatalogEditError, add_catalog_entry
+from cruxible_client.authoring.files import (
+    FileCatalogEditError,
+    WorkspaceCatalog,
+    add_catalog_entry,
+    catalog_file,
+    remove_catalog_entry,
+)
 from cruxible_client.authoring.selectors import WorkspaceFiles
 from cruxible_core.cli.main import cli
 
@@ -23,17 +29,10 @@ def workspace(tmp_path: Path) -> Path:
     return root
 
 
-def _add(root: Path, *args: str) -> Result:
-    return CliRunner().invoke(cli, ["files", "add", *args, "--root", str(root)])
-
-
 def test_add_creates_the_catalog_and_the_workspace_reads_it(workspace: Path) -> None:
-    result = _add(workspace, "standup", str(workspace / "notes" / "standup.md"))
-    assert result.exit_code == 0, result.output
-    assert (
-        "Added file standup -> notes/standup.md (no Document: cite it, or project blocks "
-        "into it)" in result.output
-    )
+    edit = WorkspaceCatalog(workspace).add("standup", "notes/standup.md")
+    assert edit.status == "added"
+    assert edit.entry.locator == "notes/standup.md"
     catalog = workspace / ".cruxible" / "files.yaml"
     assert yaml.safe_load(catalog.read_text()) == {
         "catalog_kind": "portable",
@@ -46,47 +45,34 @@ def test_add_creates_the_catalog_and_the_workspace_reads_it(workspace: Path) -> 
 
 
 def test_add_declares_a_document_and_keeps_entries_sorted(workspace: Path) -> None:
-    assert _add(workspace, "standup", str(workspace / "notes" / "standup.md")).exit_code == 0
-    result = CliRunner().invoke(
-        cli,
-        [
-            "files",
-            "add",
-            "status-page",
-            str(workspace / "notes" / "status.md"),
-            "--document-id",
-            "status",
-            "--document-kind",
-            "page",
-            "--title",
-            "Status",
-            "--scope",
-            "team",
-            "--root",
-            str(workspace),
-            "--json",
-        ],
+    cat = WorkspaceCatalog(workspace)
+    assert cat.add("standup", "notes/standup.md").status == "added"
+    edit = cat.add(
+        "status-page",
+        "notes/status.md",
+        document_id="status",
+        document_kind="page",
+        title="Status",
+        governance_scope=("team",),
     )
-    assert result.exit_code == 0, result.output
-    payload = json.loads(result.output)
-    assert payload["status"] == "added"
-    assert payload["entry"]["media_type"] == "text/markdown"
+    assert edit.status == "added"
+    assert edit.entry.media_type == "text/markdown"
     entries = yaml.safe_load((workspace / ".cruxible" / "files.yaml").read_text())["entries"]
     assert [entry["name"] for entry in entries] == ["standup", "status-page"]
     assert entries[1]["governance_scope"] == ["team"]
 
 
 def test_a_duplicate_name_refuses_unless_replace(workspace: Path) -> None:
-    path = str(workspace / "notes" / "standup.md")
-    assert _add(workspace, "standup", path).exit_code == 0
+    cat = WorkspaceCatalog(workspace)
+    assert cat.add("standup", "notes/standup.md").status == "added"
     before = (workspace / ".cruxible" / "files.yaml").read_bytes()
-    refused = _add(workspace, "standup", str(workspace / "notes" / "status.md"))
-    assert refused.exit_code != 0
-    assert "cruxible.files.catalog_edit_refused (entry_exists)" in refused.output
+    with pytest.raises(FileCatalogEditError) as refused:
+        cat.add("standup", "notes/status.md")
+    assert refused.value.reason == "entry_exists"
     assert (workspace / ".cruxible" / "files.yaml").read_bytes() == before
-    replaced = _add(workspace, "standup", str(workspace / "notes" / "status.md"), "--replace")
-    assert replaced.exit_code == 0, replaced.output
-    assert "Replaced file standup -> notes/status.md" in replaced.output
+    replaced = cat.add("standup", "notes/status.md", replace=True)
+    assert replaced.status == "replaced"
+    assert replaced.entry.locator == "notes/status.md"
 
 
 @pytest.mark.parametrize(
@@ -139,19 +125,19 @@ def test_paths_outside_the_workspace_or_missing_refuse(workspace: Path, tmp_path
 
 
 def test_remove_drops_one_entry_and_the_file_with_the_last(workspace: Path) -> None:
-    assert _add(workspace, "standup", str(workspace / "notes" / "standup.md")).exit_code == 0
-    assert _add(workspace, "status-page", str(workspace / "notes" / "status.md")).exit_code == 0
-    runner = CliRunner()
-    first = runner.invoke(cli, ["files", "remove", "standup", "--root", str(workspace)])
-    assert first.exit_code == 0, first.output
+    cat = WorkspaceCatalog(workspace)
+    cat.add("standup", "notes/standup.md")
+    cat.add("status-page", "notes/status.md")
+    first = remove_catalog_entry(workspace, name="standup")
+    assert first.status == "removed"
+    assert not first.catalog_removed
     entries = yaml.safe_load((workspace / ".cruxible" / "files.yaml").read_text())["entries"]
     assert [entry["name"] for entry in entries] == ["status-page"]
-    missing = runner.invoke(cli, ["files", "remove", "standup", "--root", str(workspace)])
-    assert missing.exit_code != 0
-    assert "entry_missing" in missing.output
-    last = runner.invoke(cli, ["files", "remove", "status-page", "--root", str(workspace)])
-    assert last.exit_code == 0, last.output
-    assert "the catalog file is gone" in last.output
+    with pytest.raises(FileCatalogEditError) as missing:
+        remove_catalog_entry(workspace, name="standup")
+    assert missing.value.reason == "entry_missing"
+    last = remove_catalog_entry(workspace, name="status-page")
+    assert last.status == "removed" and last.catalog_removed
     assert not (workspace / ".cruxible" / "files.yaml").exists()
 
 
@@ -194,27 +180,35 @@ def test_old_catalog_names_refuse_with_a_rename_repair_and_no_reads(
             assert f"rename {old} to {new}" in str(refused.value)
     assert old.read_bytes() == b"invalid YAML; must never be read"
     assert not new.exists()
-    result = _add(workspace, "standup", str(workspace / "notes/standup.md"))
-    assert result.exit_code != 0
-    assert "cruxible.files.catalog_rename_required" in result.output
-    assert str(new) in result.output
 
 
 def test_old_overlay_is_not_silently_ignored_with_a_new_portable_catalog(workspace: Path) -> None:
     from cruxible_client.contracts.file_catalog import FileCatalogRenameRequired
 
-    assert _add(workspace, "standup", str(workspace / "notes/standup.md")).exit_code == 0
+    WorkspaceCatalog(workspace).add("standup", "notes/standup.md")
     old = workspace / ".cruxible/sources.local.yaml"
     old.write_text("not read")
     with pytest.raises(FileCatalogRenameRequired):
         WorkspaceFiles(workspace)
 
 
-def test_public_catalog_cli_cuts_old_names() -> None:
+def test_public_catalog_cli_cuts_old_names_and_enforces_zero_overlap() -> None:
     runner = CliRunner()
     old = runner.invoke(cli, ["sources", "--help"])
     assert old.exit_code != 0
     assert "No such command 'sources'" in old.output
+    # Zero-overlap CLI split: `cruxible files` keeps only compile|check|propose.
+    assert runner.invoke(cli, ["files", "add"]).exit_code == 2
+    assert runner.invoke(cli, ["files", "remove"]).exit_code == 2
+    files_help = runner.invoke(cli, ["files", "--help"])
+    assert files_help.exit_code == 0
+    for expected in ("compile", "check", "propose"):
+        assert expected in files_help.output
+    # `cruxible source` owns ingest|add|remove|list|show|export|plan|apply.
+    source_help = runner.invoke(cli, ["source", "--help"])
+    assert source_help.exit_code == 0
+    for expected in ("ingest", "add", "remove", "list", "show", "export", "plan", "apply"):
+        assert expected in source_help.output
     repin = runner.invoke(cli, ["block", "repin", "--help"])
     assert repin.exit_code == 0
     assert "FILE BLOCK_ID" in repin.output
@@ -235,43 +229,23 @@ def test_depublish_help_names_the_stored_file_identity() -> None:
     )
 
 
-def test_add_text_names_the_document_an_entry_declares(workspace: Path) -> None:
-    result = _add(
-        workspace,
-        "status-page",
-        str(workspace / "notes" / "status.md"),
-        "--document-id",
-        "status",
-        "--document-kind",
-        "page",
-        "--title",
-        "Status",
-        "--scope",
-        "team",
-    )
-    assert result.exit_code == 0, result.output
-    assert "Added file status-page -> notes/status.md (Document status)" in result.output
-
-
-def test_the_sdk_catalogues_a_file_exactly_as_the_cli_does(workspace: Path, tmp_path: Path) -> None:
-    """F23: ``cx.files.add`` shares ``cruxible files add``'s implementation."""
-
-    from typing import Any, cast
-
+def test_the_sdk_catalog_helper_declares_documents_and_removes_them(
+    workspace: Path, tmp_path: Path
+) -> None:
     from cruxible_client.authoring.sdk import Cruxible
 
     twin = tmp_path / "twin"
     (twin / "notes").mkdir(parents=True)
     (twin / "notes" / "status.md").write_text("# Status\n", encoding="utf-8")
-    cli_result = CliRunner().invoke(
-        cli,
-        [
-            "files", "add", "status-page", str(workspace / "notes" / "status.md"),
-            "--document-id", "status", "--document-kind", "page", "--title", "Status",
-            "--scope", "team", "--scope", "ops", "--root", str(workspace), "--json",
-        ],
-    )  # fmt: skip
-    assert cli_result.exit_code == 0, cli_result.output
+    direct = catalog_file(
+        workspace,
+        name="status-page",
+        path=workspace / "notes" / "status.md",
+        document_id="status",
+        document_kind="page",
+        title="Status",
+        governance_scope=("team", "ops"),
+    )
     cx = Cruxible(
         client=cast(Any, None),
         instance_id="inst",
@@ -287,7 +261,7 @@ def test_the_sdk_catalogues_a_file_exactly_as_the_cli_does(workspace: Path, tmp_
         title="Status",
         governance_scope=("team", "ops"),
     )
-    assert edit.model_dump(mode="json") == json.loads(cli_result.output)
+    assert edit.model_dump(mode="json") == direct.model_dump(mode="json")
     assert (twin / ".cruxible" / "files.yaml").read_bytes() == (
         workspace / ".cruxible" / "files.yaml"
     ).read_bytes()
@@ -297,25 +271,14 @@ def test_the_sdk_catalogues_a_file_exactly_as_the_cli_does(workspace: Path, tmp_
     assert cx.files.remove("status-page").catalog_removed
 
 
-def test_name_is_optional_and_a_bad_one_refuses_with_a_valid_example(
-    workspace: Path, tmp_path: Path
-) -> None:
+def test_name_is_optional_and_a_bad_one_refuses_with_a_valid_example(workspace: Path) -> None:
     """Walkthrough S15: PATH alone takes the name a citing write gives it."""
 
-    from cruxible_client.authoring.files import WorkspaceCatalog
-
-    refused = _add(workspace, "notes/standup.md", str(workspace / "notes" / "standup.md"))
-    assert refused.exit_code != 0
-    assert "'notes/standup.md' is not a catalog name" in refused.output
-    assert "e.g. doc-notes-standup.md" in refused.output
-    assert "pattern" not in refused.output and "pydantic" not in refused.output
+    with pytest.raises(FileCatalogEditError) as refused:
+        WorkspaceCatalog(workspace).add("notes/standup.md", "notes/standup.md")
+    assert "'notes/standup.md' is not a catalog name" in str(refused.value)
+    assert "e.g. doc-notes-standup.md" in str(refused.value)
     assert not (workspace / ".cruxible" / "files.yaml").exists()
 
-    added = _add(workspace, str(workspace / "notes" / "standup.md"))
-    assert added.exit_code == 0, added.output
-    assert "Added file doc-notes-standup.md -> notes/standup.md" in added.output
-    assert _add(workspace, "a", "b", "c").exit_code != 0
-
-    # The SDK takes the same one-argument form.
     edit = WorkspaceCatalog(workspace).add("notes/status.md")
     assert (edit.name, edit.entry.locator) == ("doc-notes-status.md", "notes/status.md")

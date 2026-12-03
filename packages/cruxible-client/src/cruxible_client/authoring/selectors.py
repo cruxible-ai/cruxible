@@ -317,22 +317,52 @@ class WorkspaceFiles:
             raise SourceSelectionError(
                 "workspace must contain exactly one .cruxible/files.yaml or files.yaml"
             )
+        self._root_aliases: dict[str, Path] = {}
         try:
-            portable = FileCatalog.model_validate(
-                yaml.safe_load(read_regular_file(portable_paths[0]))
-            )
+            raw_portable = yaml.safe_load(read_regular_file(portable_paths[0]))
             local_path = workspace_path(self.workspace, "files.local.yaml")
-            local = (
-                None
-                if not local_path.is_file()
-                else FileCatalog.model_validate(yaml.safe_load(read_regular_file(local_path)))
-            )
+            local: FileCatalog | None = None
+            if local_path.is_file():
+                raw_local = yaml.safe_load(read_regular_file(local_path))
+                if (
+                    isinstance(raw_local, dict)
+                    and "root_aliases" in raw_local
+                    and "catalog_kind" not in raw_local
+                ):
+                    from cruxible_client.authoring.source_file import load_local_root_aliases
+
+                    self._root_aliases = load_local_root_aliases(self.workspace)
+                else:
+                    local = FileCatalog.model_validate(raw_local)
+            if (
+                isinstance(raw_portable, dict)
+                and raw_portable.get("format") == "cruxible-sources-v1"
+            ):
+                from cruxible_client.authoring.source_file import load_source_file
+                from cruxible_client.contracts.sources import WorkspaceSourceSpec
+
+                entries: list[FileCatalogEntry] = []
+                parsed_entries, _is_legacy = load_source_file(portable_paths[0])
+                for sid, item in parsed_entries.items():
+                    if not item.retired and isinstance(item.spec, WorkspaceSourceSpec):
+                        entries.append(
+                            FileCatalogEntry(
+                                name=sid,
+                                locator=item.spec.path,
+                                root_alias=None if item.spec.root == "default" else item.spec.root,
+                                media_type=item.media_type,
+                                document_id=item.document_id,
+                            )
+                        )
+                portable = FileCatalog(catalog_kind="portable", entries=tuple(entries))
+            else:
+                portable = FileCatalog.model_validate(raw_portable)
             self.catalog = merge_file_catalogs(portable, local)
         except ValidationError as exc:
             raise SourceSelectionError(
                 f"file catalog is invalid: {_format_catalog_validation(exc)}"
             ) from exc
-        except (OSError, ValueError, yaml.YAMLError) as exc:
+        except (OSError, ValueError, yaml.YAMLError, CoreError) as exc:
             raise SourceSelectionError(f"file catalog is invalid: {exc}") from exc
         self._file_entries = tuple(
             entry for entry in self.catalog.entries if isinstance(entry, FileCatalogEntry)
@@ -340,7 +370,7 @@ class WorkspaceFiles:
         self._by_name = {entry.name: entry for entry in self._file_entries}
         self._by_path: dict[Path, list[FileCatalogEntry]] = {}
         for entry in self.file_entries:
-            if entry.root_alias is None:
+            if entry.root_alias is None or entry.root_alias in self._root_aliases:
                 try:
                     resolved = self._resolved_path(entry)
                 except SourceSelectionError:
@@ -379,9 +409,18 @@ class WorkspaceFiles:
             else entry.procedure_identity.qualified
         )
         if entry.root_alias is not None:
-            raise SourceSelectionError(
-                f"catalog entry {label!r} uses root_alias; S1 requires a merged absolute overlay"
-            )
+            alias_root = self._root_aliases.get(entry.root_alias)
+            if alias_root is None:
+                raise SourceSelectionError(
+                    f"catalog entry {label!r} uses root_alias; "
+                    "S1 requires a merged absolute overlay"
+                )
+            resolved = (alias_root / entry.locator).expanduser().resolve()
+            if not resolved.is_relative_to(alias_root):
+                raise SourceSelectionError(
+                    f"catalog entry {label!r} escapes root {entry.root_alias!r}"
+                )
+            return resolved
         locator = Path(entry.locator)
         path = locator if locator.is_absolute() else self.workspace / locator
         resolved = path.expanduser().resolve()
@@ -409,12 +448,12 @@ class WorkspaceFiles:
         resolved = self.locate(requested)
         matches = self.entries_for_path(resolved)
         if not matches:
-            # F8: a write citing the file catalogues it itself; a selection does not.
+            # F8: a write citing the file registers it itself; a selection does not.
             raise SourceSelectionError(
                 f"path {requested!s} is not in the workspace file catalog, and a selection "
                 "reads only catalogued files; cite it in a write instead "
-                '(evidence=FileEvidence(file="PATH#ANCHOR")), which catalogues it, or '
-                "catalogue it first: cruxible files add PATH"
+                '(evidence=FileEvidence(file="PATH#ANCHOR")), which registers it, or '
+                "register it first: cruxible source add PATH"
             )
         if len(matches) != 1:
             raise SourceSelectionError(
@@ -522,8 +561,8 @@ def catalogued_path(workspace: Path, file: str) -> str:
 
     Every citation (``--evidence-file NAME#ANCHOR``, ``--section NAME#Heading``,
     a write's evidence or doc op, an attestation, ``link``) resolves through
-    this one rule: an existing path wins; otherwise a catalog name maps to the
-    file the catalog locates (relative to the workspace when inside it);
+    this one rule: an existing path wins; otherwise a registered source or catalog
+    name maps to the file it locates (relative to the workspace when inside it);
     otherwise ``file`` comes back unchanged, for the caller to refuse as a path.
     """
 
@@ -531,6 +570,15 @@ def catalogued_path(workspace: Path, file: str) -> str:
     root = workspace.expanduser().resolve()
     if path.is_absolute() or (root / path).exists():
         return file
+    try:
+        from cruxible_client.authoring.source_file import load_local_workspace_sources
+
+        local_sources = load_local_workspace_sources(root)
+        if file in local_sources:
+            shown, _located = local_sources[file]
+            return shown
+    except (ValueError, OSError, CoreError):
+        pass
     if not any(
         item.is_file() for item in (workspace_path(root, "files.yaml"), root / "files.yaml")
     ):
@@ -556,10 +604,21 @@ def catalog_file_paths(workspace: Path | None) -> Mapping[str, str]:
 
     if workspace is None:
         return MappingProxyType({})
+    root = workspace.expanduser().resolve()
+    paths: dict[str, str] = {}
     try:
-        return workspace_files(workspace).display_paths
+        from cruxible_client.authoring.source_file import load_local_workspace_sources
+
+        for sid, (shown, _located) in load_local_workspace_sources(root).items():
+            paths[sid] = shown
     except (OSError, ValueError, CoreError):
-        return MappingProxyType({})
+        pass
+    try:
+        for sid, shown in workspace_files(root).display_paths.items():
+            paths.setdefault(sid, shown)
+    except (OSError, ValueError, CoreError):
+        pass
+    return MappingProxyType(paths)
 
 
 __all__ = [

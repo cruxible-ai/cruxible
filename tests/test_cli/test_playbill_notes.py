@@ -106,10 +106,18 @@ def test_backlinks_text_names_a_cited_file_by_its_current_path(
     assert text.exit_code == 0, text.output
     assert " notes.md#Triage" in text.output and "doc-notes.md" not in text.output
 
-    # The file moves and its catalog entry follows: text reads the new path.
+    # The file moves and its governed source registration follows: text reads the new path.
     (tmp_path / "triage").mkdir()
     (tmp_path / "notes.md").rename(tmp_path / "triage" / "notes.md")
-    moved = _run("files", "add", "doc-notes.md", "triage/notes.md", "--replace")
+    moved = _run(
+        "source",
+        "add",
+        "doc-notes.md",
+        "triage/notes.md",
+        "--replace",
+        "--workspace-root",
+        str(tmp_path),
+    )
     assert moved.exit_code == 0, moved.output
     text = _run("backlinks", WI1)
     assert " triage/notes.md#Triage" in text.output, text.output
@@ -117,8 +125,8 @@ def test_backlinks_text_names_a_cited_file_by_its_current_path(
     assert section.exit_code == 0, section.output
     assert "backlinks of triage/notes.md#Triage" in section.output
 
-    # No catalog entry maps the name any more: text shows the stored name.
-    removed = _run("files", "remove", "doc-notes.md")
+    # No live source registration maps the name any more: text shows the stored name.
+    removed = _run("source", "remove", "doc-notes.md")
     assert removed.exit_code == 0, removed.output
     text = _run("backlinks", WI1)
     assert text.exit_code == 0, text.output

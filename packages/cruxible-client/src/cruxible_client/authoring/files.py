@@ -635,18 +635,18 @@ class WorkspaceCatalog:
 def catalog_step(
     surface: Literal["cli", "mcp", "sdk"], verb: Literal["add", "remove"], *operands: str
 ) -> str:
-    """A file-catalog edit as the caller's own client runs it: a refusal's repair.
+    """A source-registry edit as the caller's own client runs it: a refusal's repair.
 
-    The SDK edits the catalog itself (``cx.files``). No MCP tool does, so an MCP
-    caller is told the command is the CLI's, as a rendered repair says of any
-    operation its client has no form for.
+    The SDK edits the governed source registry through ``cx.sources``. No MCP
+    tool does, so an MCP caller is told the command is the CLI's, as a rendered
+    repair says of any operation its client has no form for.
     """
 
     if surface == "sdk":
-        return f"cx.files.{verb}({', '.join(json.dumps(item) for item in operands)})"
-    line = f"cruxible files {verb} {shlex.join(operands)}"
+        return f"cx.sources.{verb}({', '.join(json.dumps(item) for item in operands)})"
+    line = f"cruxible source {verb} {shlex.join(operands)}"
     if surface == "mcp":
-        return f"{line}  (on the CLI; MCP has no tool that edits the file catalog)"
+        return f"{line}  (on the CLI; MCP has no tool that edits the source registry)"
     return line
 
 

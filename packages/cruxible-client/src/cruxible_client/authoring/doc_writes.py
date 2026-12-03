@@ -7,17 +7,18 @@ parsing/indexing is cached by revision; nothing inventories instance Claims.
 from __future__ import annotations
 
 import base64
+import hashlib
 import shlex
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
-from cruxible_client._safe_files import ContainmentError, HeldRoot
+from cruxible_client._safe_files import ContainmentError, HeldRoot, read_regular_file
 from cruxible_client.authoring.files import (
-    CatalogEnsured,
     FileCatalogEditError,
     default_catalog_name,
-    ensure_catalog_entries,
+    media_type_for,
 )
 from cruxible_client.authoring.page_writes import PageWriteError, replace_page_file
 from cruxible_client.authoring.sdk_types import (
@@ -31,6 +32,11 @@ from cruxible_client.authoring.selectors import (
     catalogued_path,
     source_content_for_observation,
     workspace_files,
+)
+from cruxible_client.authoring.source_file import (
+    load_local_root_aliases,
+    read_governed_sources,
+    resolve_workspace_source_path,
 )
 from cruxible_client.contracts.authoring.models import WorkingDigestCoordinate
 from cruxible_client.contracts.declared_blocks import (
@@ -53,6 +59,20 @@ from cruxible_client.contracts.file_catalog import FileCatalogEntry
 from cruxible_client.contracts.get_reads import ReadSurface
 from cruxible_client.contracts.repair_spelling import render_repair
 from cruxible_client.contracts.repairs import RepairOperation
+from cruxible_client.contracts.snapshot_selectors import (
+    SnapshotSelectionError,
+    select_snapshot_observation,
+)
+from cruxible_client.contracts.sources import (
+    SNAPSHOT_SOURCE_MAX_BYTES,
+    SnapshotSourceSpec,
+    SourceFormatError,
+    SourceRegistration,
+    WorkspaceSourceSpec,
+    default_snapshot_source_id,
+    default_workspace_source_id,
+    source_path,
+)
 from cruxible_client.contracts.workspace_layout import workspace_path
 from cruxible_client.contracts.write import (
     AboutChange,
@@ -69,9 +89,11 @@ from cruxible_client.contracts.write import (
     ReplaceSection,
     SectionEvidence,
     SetChange,
+    SnapshotEvidence,
     WriteOutcome,
     WriteRefusal,
     WriteRequest,
+    WriteSourceRegistration,
 )
 
 
@@ -84,7 +106,11 @@ def _path(workspace: Path, file: str) -> Path:
         raise DocSectionError(
             "path_outside_workspace",
             f"{file} is outside the workspace",
-            repair=f"Name a file inside the workspace ({workspace}), by its path from there",
+            repair=(
+                f"Name a file inside the workspace ({workspace}), or use "
+                "--evidence-snapshot PATH[#ANCHOR] (SnapshotEvidence) to snapshot an "
+                "external file into CAS"
+            ),
         )
     if any(
         part.casefold() in {".cruxible", ".git"} for part in (*candidate.parts, *resolved.parts)
@@ -206,12 +232,16 @@ class _File:
     original: bytes | None
     current: bytes | None
     entry: FileCatalogEntry | None
+    ws_root: str = "default"
+    rel_path: str = ""
     ops: list[DocOp] = field(default_factory=list)
     edits: list[SectionEdit] = field(default_factory=list)
     record_indices: list[int] = field(default_factory=list)
     citations: dict[tuple[str, ...], bytes] = field(default_factory=dict)
-    #: Cited, not catalogued and not edited: the write catalogues it once admitted.
+    #: Cited and newly registered into the governed ledger on this write.
     catalogue: bool = False
+    #: Whether this write needs to emit a governed WriteSourceRegistration.
+    register_in_ledger: bool = False
 
 
 def _observe_about(
@@ -259,16 +289,11 @@ def _observe_about(
 def _catalogue_cited(
     request: WriteRequest, outcome: WriteOutcome, workspace: Path, states: Iterable[_File]
 ) -> WriteOutcome:
-    """Catalogue each cited workspace file the catalog did not name, once admitted.
+    """Report newly ledger-registered workspace sources in ``outcome.catalogued``.
 
-    By the code ``files add`` uses (one locked read-modify-write of the
-    catalog), under the name the write sent, which its citation carries. A name
-    another file took meanwhile is never overwritten and never swapped for a
-    free one (the citation would name the wrong file): the entry is refused and
-    the outcome says written=false with the repair. The same file catalogued
-    under that name by a concurrent write counts as catalogued. A dry run
-    reports the files it would catalogue and writes nothing; a refused write
-    catalogues nothing.
+    Writes auto-register workspace sources directly into the governed ledger
+    (``sources/<source_id>.json``) via ``WriteRequest.sources`` and never mutate
+    ``.cruxible/files.yaml``.
     """
 
     cited = [state for state in states if state.catalogue and not state.ops]
@@ -280,56 +305,134 @@ def _catalogue_cited(
         written = False
     else:
         return outcome
-    catalogued: list[CataloguedFile] = []
-    missed: list[str] = []
-    ensured: dict[Path, CatalogEnsured] = {}
-    if written:
-        # One locked read-modify-write for every cited file, not one per file.
-        try:
-            results = ensure_catalog_entries(
-                workspace, [(state.source_id, state.path) for state in cited]
+    catalogued = tuple(
+        CataloguedFile(
+            file=state.rel_path or state.path.relative_to(workspace).as_posix(),
+            name=state.source_id,
+            written=written,
+        )
+        for state in cited
+    )
+    return outcome.model_copy(update={"catalogued": catalogued})
+
+
+def _observe_snapshot_evidence(
+    evidence: SnapshotEvidence,
+    *,
+    workspace: Path,
+    client: Any,
+    instance_id: str | None,
+    dry_run: bool = False,
+) -> tuple[SnapshotEvidence, WriteSourceRegistration | None]:
+    """Upload a local file (inside or outside workspace) to CAS and build its observation.
+
+    If ``evidence.snapshot`` is not an existing file and looks like a registered
+    ``source_id`` (no path separator), convert it to a registered-snapshot citation
+    so the daemon resolves it directly from CAS without re-uploading.
+    """
+
+    if evidence.observation is not None or evidence.snapshot is None:
+        return evidence, None
+    raw_path, has_hash, inline_anchor = evidence.snapshot.partition("#")
+    anchor = inline_anchor if has_hash else evidence.anchor
+    candidate = Path(raw_path).expanduser()
+    resolved = candidate.resolve() if candidate.is_absolute() else (workspace / candidate).resolve()
+    if not resolved.is_file():
+        # Check cwd fallback for relative CLI paths when workspace != cwd
+        cwd_candidate = candidate.resolve()
+        if cwd_candidate.is_file():
+            resolved = cwd_candidate
+        else:
+            # If it has no path separator and is a valid source_id (and caller did not
+            # request a new explicit slot via --snapshot-id), treat as registered source_id.
+            if evidence.source_id is None and "/" not in raw_path and "\\" not in raw_path:
+                try:
+                    source_path(raw_path)
+                except SourceFormatError:
+                    pass
+                else:
+                    return (
+                        SnapshotEvidence(
+                            source_id=raw_path,
+                            anchor=anchor,
+                            lines=evidence.lines,
+                            section=evidence.section,
+                            whole=evidence.whole
+                            or (
+                                anchor is None
+                                and evidence.lines is None
+                                and evidence.section is None
+                            ),
+                            replace=evidence.replace,
+                            media_type=evidence.media_type,
+                        ),
+                        None,
+                    )
+            raise WriteRefusalError(
+                "cruxible.snapshot.file_missing",
+                f"No snapshot file at {raw_path!r}.",
+                repair_line=(
+                    "Pass an existing local file path to --evidence-snapshot / SnapshotEvidence, "
+                    "or cite an already-ingested snapshot source_id."
+                ),
             )
-        except (FileCatalogEditError, OSError) as exc:
-            results = tuple(
-                CatalogEnsured(
-                    state.source_id,
-                    state.path,
-                    "refused",
-                    error=exc
-                    if isinstance(exc, FileCatalogEditError)
-                    else FileCatalogEditError("catalog_invalid", str(exc)),
-                )
-                for state in cited
+    content = read_regular_file(resolved)
+    if not content:
+        raise WriteRefusalError(
+            "cruxible.snapshot.empty",
+            f"{raw_path!r} is empty; snapshots must hold at least one byte.",
+            repair_line="Snapshot a nonempty file.",
+        )
+    if len(content) > SNAPSHOT_SOURCE_MAX_BYTES:
+        raise WriteRefusalError(
+            "cruxible.snapshot.too_large",
+            f"{raw_path!r} holds {len(content)} bytes, exceeding the "
+            f"{SNAPSHOT_SOURCE_MAX_BYTES}-byte limit.",
+            repair_line=f"Keep snapshots at or under {SNAPSHOT_SOURCE_MAX_BYTES} bytes.",
+        )
+    if dry_run:
+        digest = "sha256:" + hashlib.sha256(content).hexdigest()
+    else:
+        if client is None or instance_id is None or not hasattr(client, "upload_cas_bytes"):
+            raise WriteRefusalError(
+                "cruxible.snapshot.upload_unavailable",
+                "Uploading a local snapshot requires an active daemon client connection.",
+                repair_line=(
+                    "Connect to the daemon or ingest the snapshot first with "
+                    "`cruxible source ingest`."
+                ),
             )
-        ensured = {item.path: item for item in results}
-    for state in cited:
-        relative = state.path.relative_to(workspace).as_posix()
-        added = written
-        result = ensured.get(state.path)
-        if result is not None and result.status == "path_catalogued":
-            # The write landed; its citation names this file by a name the
-            # catalog gives another meanwhile-made entry for the same path.
-            added = False
-            missed.append(
-                f"{relative} is catalogued as {result.catalogued_as} now; re-cite it "
-                "to name it that way"
-            )
-        elif result is not None and result.status == "refused":
-            # The write landed; only the catalog entry is missing.
-            added = False
-            taken = result.error is not None and result.error.reason == "entry_exists"
-            missed.append(
-                f"{state.source_id} is catalogued for another file; catalogue "
-                f"{relative} under another name (cruxible files add NAME "
-                f"{shlex.quote(relative)}) and re-cite it"
-                if taken
-                else f"cruxible files add {state.source_id} {shlex.quote(relative)}"
-            )
-        catalogued.append(CataloguedFile(file=relative, name=state.source_id, written=added))
-    update: dict[str, object] = {"catalogued": tuple(catalogued)}
-    if missed:
-        update["next"] = "; ".join(filter(None, [outcome.next, *missed]))
-    return outcome.model_copy(update=update)
+        stored = client.upload_cas_bytes(instance_id, content, filename=resolved.name)
+        digest = stored.digest
+    source_id = evidence.source_id or default_snapshot_source_id(resolved.name, body_digest=digest)
+    try:
+        obs = select_snapshot_observation(
+            content,
+            source_id=source_id,
+            anchor=anchor,
+            lines=evidence.lines,
+            section=evidence.section,
+            whole=evidence.whole,
+        )
+    except SnapshotSelectionError as exc:
+        raise WriteRefusalError(exc.code, str(exc), repair_line=exc.repair_line) from exc
+    updated = SnapshotEvidence(
+        source_id=source_id,
+        observation=obs,
+        replace=evidence.replace,
+        media_type=evidence.media_type,
+    )
+    reg = WriteSourceRegistration(
+        source_id=source_id,
+        spec=SnapshotSourceSpec(
+            body_digest=digest,
+            byte_length=len(content),
+            label=resolved.name,
+        ),
+        media_type=evidence.media_type or media_type_for(resolved),
+        replace=evidence.replace,
+    )
+    return updated, reg
 
 
 def write_workspace(
@@ -337,6 +440,8 @@ def write_workspace(
     *,
     workspace: Path,
     submit: Callable[[WriteRequest], WriteOutcome],
+    client: Any = None,
+    instance_id: str | None = None,
 ) -> WriteOutcome:
     """Observe Q, submit without paths, then write Q only after admission.
 
@@ -346,28 +451,60 @@ def write_workspace(
     """
     if not request.docs and not any(
         isinstance(c, AboutChange)
-        or isinstance(getattr(c, "evidence", None), FileEvidence | SectionEvidence)
+        or isinstance(
+            getattr(c, "evidence", None),
+            FileEvidence | SectionEvidence | SnapshotEvidence,
+        )
         for c in request.changes
     ):
         return submit(request)
     root = workspace.expanduser().resolve()
     if not root.is_dir():
-        return _write_workspace(request, workspace=root, submit=submit, held=None)
+        return _write_workspace(
+            request,
+            workspace=root,
+            submit=submit,
+            held=None,
+            client=client,
+            instance_id=instance_id,
+        )
     with HeldRoot(root) as held:
-        outcome = _write_workspace(request, workspace=root, submit=submit, held=held)
-    return _with_file_paths(outcome, root)
+        outcome = _write_workspace(
+            request,
+            workspace=root,
+            submit=submit,
+            held=held,
+            client=client,
+            instance_id=instance_id,
+        )
+    return _with_file_paths(outcome, root, client=client, instance_id=instance_id)
 
 
-def _with_file_paths(outcome: WriteOutcome, workspace: Path) -> WriteOutcome:
+def _with_file_paths(
+    outcome: WriteOutcome,
+    workspace: Path,
+    *,
+    client: Any = None,
+    instance_id: str | None = None,
+) -> WriteOutcome:
     """The outcome, its text naming a note's (or edited section's) file by workspace path.
 
-    Only an outcome naming a file by catalog name reads the catalog: once,
-    after the write (a notes file it created is catalogued by then).
+    Only an outcome naming a file by source name reads the governed registry or catalog.
     """
 
     if not any(change.file for change in outcome.changes) and all(doc.file for doc in outcome.docs):
         return outcome
-    paths = catalog_file_paths(workspace)
+    paths: dict[str, str] = dict(catalog_file_paths(workspace))
+    if client is not None and instance_id is not None and hasattr(client, "list_sources"):
+        try:
+            _coord, governed = read_governed_sources(
+                client, instance_id, source_class="workspace", include_retired=False
+            )
+        except Exception:  # noqa: BLE001 - best-effort display paths
+            governed = {}
+        for source_id, reg in governed.items():
+            if isinstance(reg.spec, WorkspaceSourceSpec) and reg.spec.root == "default":
+                paths.setdefault(source_id, reg.spec.path)
     return outcome.with_file_paths(paths) if paths else outcome
 
 
@@ -377,42 +514,115 @@ def _write_workspace(
     workspace: Path,
     submit: Callable[[WriteRequest], WriteOutcome],
     held: HeldRoot | None,
+    client: Any = None,
+    instance_id: str | None = None,
 ) -> WriteOutcome:
     files: dict[Path, _File] = {}
     records: list[tuple[str, _File, DocEditObservation]] = []
+    auto_sources: dict[str, WriteSourceRegistration] = {
+        item.source_id: item for item in request.sources
+    }
     catalog = None
     if any(
         p.is_file() for p in (workspace_path(workspace, "files.yaml"), workspace / "files.yaml")
     ):
-        catalog = workspace_files(workspace)
+        try:
+            catalog = workspace_files(workspace)
+        except (OSError, ValueError, SourceSelectionError):
+            catalog = None
+
+    governed_ws: dict[str, SourceRegistration] = {}
+    governed_by_path: dict[Path, SourceRegistration] = {}
+    local_aliases: Mapping[str, Path] = (
+        load_local_root_aliases(workspace) if workspace.is_dir() else {"default": workspace}
+    )
+    if client is not None and instance_id is not None and hasattr(client, "list_sources"):
+        try:
+            _coord, governed_ws = read_governed_sources(
+                client, instance_id, source_class="workspace", include_retired=False
+            )
+        except Exception:  # noqa: BLE001 - fall back when client does not expose list_sources
+            governed_ws = {}
+        for reg in governed_ws.values():
+            if isinstance(reg.spec, WorkspaceSourceSpec):
+                resolved_p = resolve_workspace_source_path(
+                    workspace, root=reg.spec.root, path=reg.spec.path, aliases=local_aliases
+                )
+                if resolved_p is not None:
+                    governed_by_path[resolved_p] = reg
 
     def load(
         file: str, *, name: str | None = None, editing: bool = False, citing: bool = False
     ) -> _File:
-        # A path or a catalog name, as every citation names a file.
-        path = _path(workspace, catalogued_path(workspace, file))
+        ws_root = "default"
+        rel_path = ""
+        gov_reg: SourceRegistration | None = None
+        if file in governed_ws and isinstance(governed_ws[file].spec, WorkspaceSourceSpec):
+            gov_reg = governed_ws[file]
+            assert isinstance(gov_reg.spec, WorkspaceSourceSpec)
+            ws_root = gov_reg.spec.root
+            rel_path = gov_reg.spec.path
+            resolved_gov = resolve_workspace_source_path(
+                workspace, root=ws_root, path=rel_path, aliases=local_aliases
+            )
+            if resolved_gov is None:
+                raise DocSectionError(
+                    "root_unmapped",
+                    f"Source {file!r} lives in root {ws_root!r}, which is not mapped on this host.",
+                    repair=f"Map {ws_root!r} under root_aliases in .cruxible/files.local.yaml.",
+                )
+            path = resolved_gov
+        else:
+            # A path or a catalog name, as every citation names a file.
+            path = _path(workspace, catalogued_path(workspace, file))
+            rel_path = path.relative_to(workspace).as_posix()
+            gov_reg = governed_by_path.get(path)
         if path in files:
             return files[path]
         matches = () if catalog is None else catalog.entries_for_path(path)
-        if len(matches) > 1:
+        if len(matches) > 1 and gov_reg is None:
             raise DocSectionError(
                 "catalog_ambiguous", "The file has multiple catalog names; choose one binding."
             )
         entry = matches[0] if matches else None
-        if entry is None and not editing and not citing:
+        if gov_reg is None and entry is None and not editing and not citing:
             raise DocSectionError(
                 "file_uncatalogued",
-                "Catalogue the file before linking its existing sections.",
-                repair=f"Catalogue it first: cruxible files add {shlex.quote(file)}",
+                "Register the file before linking its existing sections.",
+                repair=f"Register it first: cruxible source add {shlex.quote(file)}",
             )
-        source_id = entry.name if entry else name or default_catalog_name(workspace, path)
-        if entry is None and catalog is not None:
-            if source_id in catalog._by_name:
+        if gov_reg is not None:
+            source_id = gov_reg.source_id
+            needs_ledger_reg = False
+        else:
+            source_id = (
+                entry.name
+                if entry is not None
+                else name
+                or (
+                    default_workspace_source_id(rel_path, root=ws_root)
+                    if rel_path
+                    else default_catalog_name(workspace, path)
+                )
+            )
+            needs_ledger_reg = True
+            if source_id in governed_ws:
+                raise DocSectionError(
+                    "catalog_name_exists",
+                    f"Another file is already registered as {source_id}.",
+                    repair=(
+                        f"Register {file} under another name first (cruxible source add "
+                        f"NAME {shlex.quote(file)}), then cite it"
+                        if citing and not editing
+                        else "Choose a distinct name for the new file"
+                    ),
+                )
+            if entry is None and catalog is not None and source_id in catalog._by_name:
                 raise DocSectionError(
                     "catalog_name_exists",
                     f"Another file is already catalogued as {source_id}.",
                     repair=(
-                        f"Catalogue {file} under another name first (cruxible files add "
+                        f"Register {file} under another name first (cruxible source add "
                         f"NAME {shlex.quote(file)}), then cite it"
                         if citing and not editing
                         else "Choose a distinct name for the new file"
@@ -420,11 +630,23 @@ def _write_workspace(
                 )
         if any(f.source_id == source_id and f.path != path for f in files.values()):
             raise DocSectionError(
-                "catalog_name_exists", "Choose distinct catalog names for the new files."
+                "catalog_name_exists", "Choose distinct source names for the new files."
             )
-        content = _read(held, workspace, path)
-        state = _File(path, source_id, content, content, entry)
-        state.catalogue = entry is None and not editing
+        if ws_root == "default" and path.is_relative_to(workspace):
+            content = _read(held, workspace, path)
+        else:
+            content = read_regular_file(path) if path.is_file() else None
+        state = _File(
+            path,
+            source_id,
+            content,
+            content,
+            entry,
+            ws_root=ws_root,
+            rel_path=rel_path,
+        )
+        state.catalogue = gov_reg is None and entry is None and not editing
+        state.register_in_ledger = needs_ledger_reg
         files[path] = state
         return state
 
@@ -490,9 +712,23 @@ def _write_workspace(
                 evidence = SectionEvidence(
                     file=target[0], section=target[1], own_words=evidence.own_words
                 )
+            # Snapshot evidence: upload local bytes to CAS and attach atomic registration.
+            if isinstance(
+                change, SetChange | AddChange | CreateChange | RebindChange
+            ) and isinstance(evidence, SnapshotEvidence):
+                updated_snap, snap_reg = _observe_snapshot_evidence(
+                    evidence,
+                    workspace=workspace,
+                    client=client,
+                    instance_id=instance_id,
+                    dry_run=request.dry_run,
+                )
+                if snap_reg is not None and snap_reg.source_id not in auto_sources:
+                    auto_sources[snap_reg.source_id] = snap_reg
+                change = change.model_copy(update={"evidence": updated_snap})
             # A rebind's new text is read here too, so one write re-cites every
             # Claim an edited section drifted (and sees this write's own edits).
-            if isinstance(
+            elif isinstance(
                 change, SetChange | AddChange | CreateChange | RebindChange
             ) and isinstance(evidence, SectionEvidence | FileEvidence):
                 cited = evidence.file if isinstance(evidence, SectionEvidence) else evidence.path
@@ -568,10 +804,24 @@ def _write_workspace(
             repair_line=exc.repair if isinstance(exc, DocSectionError) else None,
         ) from exc
 
+    for state in files.values():
+        if state.register_in_ledger and state.source_id not in auto_sources and state.rel_path:
+            auto_sources[state.source_id] = WriteSourceRegistration(
+                source_id=state.source_id,
+                spec=WorkspaceSourceSpec(root=state.ws_root, path=state.rel_path),
+                media_type=(
+                    state.entry.media_type
+                    if state.entry is not None and state.entry.media_type is not None
+                    else media_type_for(state.path)
+                ),
+                document_id=state.entry.document_id if state.entry is not None else None,
+            )
+
     observed = request.model_copy(
         update={
             "changes": tuple(changes),
             **({"docs": tuple(observations)} if request.docs else {}),
+            **({"sources": tuple(auto_sources.values())} if auto_sources else {}),
         }
     )
     outcome = submit(observed)
@@ -632,15 +882,7 @@ def _write_workspace(
                 for index, changed in zip(state.record_indices, applied, strict=True)
                 if changed and (token := outcomes[index].confirmation) is not None
             )
-            if state.entry is None:
-                # One locked, idempotent catalog merge after the file is written:
-                # a concurrent writer that catalogued the same file (under this
-                # name or another) leaves nothing to add, and a retry after a
-                # crash between these steps adds the single missing binding.
-                (ensured,) = ensure_catalog_entries(workspace, [(state.source_id, state.path)])
-                if ensured.error is not None:
-                    raise ensured.error
-            elif state.entry.is_document:
+            if state.entry is not None and state.entry.is_document:
                 followup = (
                     f"cruxible files propose --file {shlex.quote(state.source_id)} "
                     f"--name doc-revision --root {shlex.quote(str(workspace))}"

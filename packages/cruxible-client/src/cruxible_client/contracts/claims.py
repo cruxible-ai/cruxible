@@ -1118,7 +1118,12 @@ def _resolve_cited_source_window(
         mode = window.get("mode") if isinstance(window, Mapping) else None
         start = window.get("start_byte") if isinstance(window, Mapping) else None
         end = window.get("end_byte") if isinstance(window, Mapping) else None
-        if isinstance(page_digest, str) and store.verify(page_digest):
+        virtual_fn = getattr(store, "virtual_byte_length", None)
+        if (
+            isinstance(page_digest, str)
+            and store.verify(page_digest)
+            and not (callable(virtual_fn) and virtual_fn(page_digest) is not None)
+        ):
             page = store.read(page_digest, access=_WINDOW_ACCESS)
             if len(page) == coordinate.get("source_byte_length"):
                 if source.coordinate_type == SNAPSHOT_SOURCE_COORDINATE_TYPE and mode == "whole":
@@ -1131,7 +1136,11 @@ def _resolve_cited_source_window(
                     and 0 <= start <= end <= len(page)
                 ):
                     return CitedSourceWindow(source.source_identity, page, start, end)
-        if commitment.materialization == "cas" and store.verify(commitment.digest):
+        if (
+            commitment.materialization == "cas"
+            and store.verify(commitment.digest)
+            and not (callable(virtual_fn) and virtual_fn(commitment.digest) is not None)
+        ):
             selected = store.read(commitment.digest, access=_WINDOW_ACCESS)
             return CitedSourceWindow(
                 source.source_identity, selected, 0, len(selected), whole_source=False

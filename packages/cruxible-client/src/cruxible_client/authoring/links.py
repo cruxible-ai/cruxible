@@ -249,7 +249,10 @@ def _overlay_entry(root: Path, name: str) -> FileCatalogEntry | None:
     if not path.is_file():
         return None
     try:
-        catalog = FileCatalog.model_validate(yaml.safe_load(path.read_bytes()))
+        loaded = yaml.safe_load(path.read_bytes())
+        if isinstance(loaded, dict) and "root_aliases" in loaded and "catalog_kind" not in loaded:
+            return None
+        catalog = FileCatalog.model_validate(loaded)
     except (ValueError, OSError, yaml.YAMLError) as exc:
         raise WriteRefusalError(
             LINK_FILE_OVERLAID,
@@ -339,18 +342,64 @@ def link_guides(
             "or link the section about Subjects with --about",
         )
     root = workspace.expanduser().resolve()
+    from_ledger = False
     with _catalog_lock(root):
+        entry: FileCatalogEntry | None = None
+        path: Path | None = None
         try:
             files = workspace_files(root)
         except ValueError:
-            raise WriteRefusalError(
-                LINK_FILE_UNREGISTERED,
-                f"{file} is not a registered workspace file (the workspace has no file catalog)",
-                repair_line="Register it first: " + catalog_step(surface, "add", file),
-            ) from None
-        entry, path = _guidance_entry(files, file, root=root, surface=surface)
+            files = None
+        if files is not None:
+            try:
+                entry, path = _guidance_entry(files, file, root=root, surface=surface)
+            except WriteRefusalError as exc:
+                if exc.error_code != LINK_FILE_UNREGISTERED:
+                    raise
+        if entry is None or path is None:
+            # Check governed workspace sources in the ledger (write-registered or `source add`).
+            from cruxible_client.authoring.source_file import resolve_workspace_sources
+
+            resolved_sources = resolve_workspace_sources(
+                root, client=client, instance_id=instance_id
+            )
+            matched_sid: str | None = None
+            matched_path: Path | None = None
+            matched_display: str | None = None
+            if file in resolved_sources:
+                matched_sid = file
+                matched_display, matched_path = resolved_sources[file]
+            else:
+                raw_p = Path(file).expanduser()
+                candidate = raw_p.resolve() if raw_p.is_absolute() else (root / raw_p).resolve()
+                hits = [
+                    (sid, shown, local_p)
+                    for sid, (shown, local_p) in resolved_sources.items()
+                    if local_p == candidate
+                ]
+                if len(hits) > 1:
+                    names = ", ".join(sid for sid, _, _ in sorted(hits))
+                    raise WriteRefusalError(
+                        LINK_FILE_AMBIGUOUS,
+                        f"{file} is registered under several names ({names}); guidance links "
+                        "the one page its Document compiles from",
+                        repair_line="Keep one entry: "
+                        + catalog_step(surface, "remove", sorted(hits)[-1][0]),
+                    )
+                if len(hits) == 1:
+                    matched_sid, matched_display, matched_path = hits[0]
+            if matched_sid is None or matched_path is None or matched_display is None:
+                raise WriteRefusalError(
+                    LINK_FILE_UNREGISTERED,
+                    f"{file} is not a registered workspace file"
+                    + (" (the workspace has no file catalog)" if files is None else ""),
+                    repair_line="Register it first: " + catalog_step(surface, "add", file),
+                )
+            entry = FileCatalogEntry(name=matched_sid, locator=matched_display)
+            path = matched_path
+            from_ledger = True
         catalog_path = _portable_catalog_path(root)
-        portable = _read_portable(catalog_path)
+        portable = _read_portable(catalog_path) if catalog_path.is_file() else ()
         original = next(
             (
                 item
@@ -359,7 +408,7 @@ def link_guides(
             ),
             None,
         )
-        if original is None:
+        if original is None and not from_ledger:
             raise WriteRefusalError(
                 LINK_FILE_UNREGISTERED,
                 f"{entry.name} is catalogued only in the local overlay; guidance is recorded "
@@ -378,8 +427,10 @@ def link_guides(
                 "links are recorded in the portable catalog",
                 repair_line=f"Drop {entry.name} from .cruxible/files.local.yaml, then link again",
             )
-        # The merged entry is the portable one (no overlay names it).
-        entry = original
+        # The merged entry is the portable one (or the newly promoted governed source).
+        if original is not None:
+            entry = original
+            from_ledger = False
         current = {link.target_identity: link for link in entry.links if link.relation == "guides"}
         others = tuple(link for link in entry.links if link.relation != "guides")
         if unlink:
@@ -436,13 +487,21 @@ def link_guides(
         # receipt. Any of it is reported as a catalog_conflict to re-run.
         try:
             with _catalog_lock(root):
-                portable = _read_portable(catalog_path)
+                portable = _read_portable(catalog_path) if catalog_path.is_file() else ()
                 now = [
                     item
                     for item in portable
                     if isinstance(item, FileCatalogEntry) and item.name == entry.name
                 ]
-                if now == [original] and _overlay_entry(root, original.name) is None:
+                if from_ledger and not now and _overlay_entry(root, entry.name) is None:
+                    _write_portable(catalog_path, (*portable, revised))
+                    written = True
+                elif (
+                    not from_ledger
+                    and original is not None
+                    and now == [original]
+                    and _overlay_entry(root, original.name) is None
+                ):
                     _write_portable(
                         catalog_path,
                         tuple(revised if item == original else item for item in portable),

@@ -3063,45 +3063,82 @@ def build_snapshot_selection_capture(
         contract = accepted_contract
     if not store.verify(source_content_digest):
         raise CaptureFormatError("snapshot source content is unavailable in CAS")
-    source_bytes = store.read(
-        source_content_digest,
-        access=BodyAccessContext(principal_id="playbill-service", can_read_body=True),
-    )
-    if len(source_bytes) != source_byte_length:
-        raise CaptureFormatError("snapshot source byte length differs from CAS body")
-    if len(source_bytes) > contract.selection_budget.max_bytes:
-        raise CaptureFormatError("snapshot source exceeds its accepted byte budget")
-
-    mode = selector.get("mode")
-    if mode == "whole":
-        if source_content_digest != selected_bytes_digest:
-            raise CaptureFormatError("whole snapshot selection digest differs from source body")
-        committed_digest = source_content_digest
-        committed_length = len(source_bytes)
-    elif mode == "span":
-        start = selector.get("start_byte")
-        end = selector.get("end_byte")
-        if (
-            not isinstance(start, int)
-            or not isinstance(end, int)
-            or isinstance(start, bool)
-            or isinstance(end, bool)
-            or start < 0
-            or end <= start
-            or end > len(source_bytes)
-        ):
-            raise CaptureFormatError("snapshot span window is out of bounds for the snapshot body")
-        selected = source_bytes[start:end]
-        actual_digest = CasDigest(hashlib.sha256(selected).hexdigest()).tagged
-        if actual_digest != selected_bytes_digest:
-            raise CaptureFormatError("snapshot span bytes digest does not reproduce from CAS body")
-        stored = store.store(selected)
-        if stored.digest != actual_digest:
-            raise CasError("snapshot span CAS digest did not reproduce")
-        committed_digest = stored.digest
-        committed_length = len(selected)
+    virtual_len_fn = getattr(store, "virtual_byte_length", None)
+    virtual_len = virtual_len_fn(source_content_digest) if callable(virtual_len_fn) else None
+    if isinstance(virtual_len, int):
+        if virtual_len != source_byte_length:
+            raise CaptureFormatError("snapshot source byte length differs from CAS body")
+        if virtual_len > contract.selection_budget.max_bytes:
+            raise CaptureFormatError("snapshot source exceeds its accepted byte budget")
+        mode = selector.get("mode")
+        if mode == "whole":
+            if source_content_digest != selected_bytes_digest:
+                raise CaptureFormatError("whole snapshot selection digest differs from source body")
+            committed_digest = source_content_digest
+            committed_length = virtual_len
+        elif mode == "span":
+            start = selector.get("start_byte")
+            end = selector.get("end_byte")
+            if (
+                not isinstance(start, int)
+                or not isinstance(end, int)
+                or isinstance(start, bool)
+                or isinstance(end, bool)
+                or start < 0
+                or end <= start
+                or end > virtual_len
+            ):
+                raise CaptureFormatError(
+                    "snapshot span window is out of bounds for the snapshot body"
+                )
+            committed_digest = selected_bytes_digest
+            committed_length = end - start
+        else:
+            raise CaptureFormatError(f"unsupported snapshot selection mode: {mode!r}")
     else:
-        raise CaptureFormatError(f"unsupported snapshot selection mode: {mode!r}")
+        source_bytes = store.read(
+            source_content_digest,
+            access=BodyAccessContext(principal_id="playbill-service", can_read_body=True),
+        )
+        if len(source_bytes) != source_byte_length:
+            raise CaptureFormatError("snapshot source byte length differs from CAS body")
+        if len(source_bytes) > contract.selection_budget.max_bytes:
+            raise CaptureFormatError("snapshot source exceeds its accepted byte budget")
+
+        mode = selector.get("mode")
+        if mode == "whole":
+            if source_content_digest != selected_bytes_digest:
+                raise CaptureFormatError("whole snapshot selection digest differs from source body")
+            committed_digest = source_content_digest
+            committed_length = len(source_bytes)
+        elif mode == "span":
+            start = selector.get("start_byte")
+            end = selector.get("end_byte")
+            if (
+                not isinstance(start, int)
+                or not isinstance(end, int)
+                or isinstance(start, bool)
+                or isinstance(end, bool)
+                or start < 0
+                or end <= start
+                or end > len(source_bytes)
+            ):
+                raise CaptureFormatError(
+                    "snapshot span window is out of bounds for the snapshot body"
+                )
+            selected = source_bytes[start:end]
+            actual_digest = CasDigest(hashlib.sha256(selected).hexdigest()).tagged
+            if actual_digest != selected_bytes_digest:
+                raise CaptureFormatError(
+                    "snapshot span bytes digest does not reproduce from CAS body"
+                )
+            stored = store.store(selected)
+            if stored.digest != actual_digest:
+                raise CasError("snapshot span CAS digest did not reproduce")
+            committed_digest = stored.digest
+            committed_length = len(selected)
+        else:
+            raise CaptureFormatError(f"unsupported snapshot selection mode: {mode!r}")
 
     coordinate = {
         "source_byte_length": source_byte_length,
@@ -4398,41 +4435,59 @@ def _verify_capture_once(
         ):
             if not store.verify(envelope.commitment.digest):
                 raise CaptureFormatError("bounded external Capture material is unavailable")
-            material = store.read(
-                envelope.commitment.digest,
-                access=BodyAccessContext(
-                    principal_id="playbill-compiler",
-                    can_read_body=True,
-                ),
+            virtual_fn = getattr(store, "virtual_byte_length", None)
+            virtual_material_len = (
+                virtual_fn(envelope.commitment.digest)
+                if callable(virtual_fn)
+                and isinstance(envelope.source, ExternalSourceReference)
+                and envelope.source.coordinate_type == SNAPSHOT_SOURCE_COORDINATE_TYPE
+                else None
             )
-            if len(material) > contract.selection_budget.max_bytes:
-                raise CaptureFormatError("external Capture material exceeds its contract")
-            # Located own words are exact retained bytes, as their CAS form is:
-            # the commitment's length must reproduce from them too.
-            if located_self_source and len(material) != envelope.commitment.byte_length:
-                raise CaptureFormatError("Capture source byte length does not reproduce")
-            material_evidence = (
-                envelope.production_evidence if isinstance(envelope, CaptureEnvelope) else None
-            )
-            if (
-                isinstance(envelope, CaptureEnvelope)
-                and isinstance(material_evidence, ProviderInvocationCaptureEvidence)
-                and is_workspace_file_signature(material_evidence.operation_signature_digest)
-            ):
-                if not isinstance(resolved_receipt, ProviderProducerReceiptResolution) or (
-                    resolved_receipt.source_read_receipt is None
-                ):
-                    raise CaptureFormatError("workspace.file source-read receipt is unavailable")
-                # A workspace.file Capture commits the exact bytes core read; the
-                # structuring output digested by the invocation receipt is not
-                # the material. The bytes are the read's bytes, exactly.
-                source_read = resolved_receipt.source_read_receipt
+            if isinstance(virtual_material_len, int):
+                if virtual_material_len > contract.selection_budget.max_bytes:
+                    raise CaptureFormatError("external Capture material exceeds its contract")
+                if virtual_material_len != envelope.commitment.byte_length:
+                    raise CaptureFormatError("Capture source byte length does not reproduce")
+            else:
+                material = store.read(
+                    envelope.commitment.digest,
+                    access=BodyAccessContext(
+                        principal_id="playbill-compiler",
+                        can_read_body=True,
+                    ),
+                )
+                if len(material) > contract.selection_budget.max_bytes:
+                    raise CaptureFormatError("external Capture material exceeds its contract")
+                # Located own words are exact retained bytes, as their CAS form is:
+                # the commitment's length must reproduce from them too.
+                if located_self_source and len(material) != envelope.commitment.byte_length:
+                    raise CaptureFormatError("Capture source byte length does not reproduce")
+                material_evidence = (
+                    envelope.production_evidence if isinstance(envelope, CaptureEnvelope) else None
+                )
                 if (
-                    "sha256:" + hashlib.sha256(material).hexdigest() != source_read.bytes_digest
-                    or len(material) != source_read.byte_length
-                    or envelope.commitment.digest != source_read.bytes_digest
+                    isinstance(envelope, CaptureEnvelope)
+                    and isinstance(material_evidence, ProviderInvocationCaptureEvidence)
+                    and is_workspace_file_signature(material_evidence.operation_signature_digest)
                 ):
-                    raise CaptureFormatError("workspace.file material is not the bytes core read")
+                    if not isinstance(resolved_receipt, ProviderProducerReceiptResolution) or (
+                        resolved_receipt.source_read_receipt is None
+                    ):
+                        raise CaptureFormatError(
+                            "workspace.file source-read receipt is unavailable"
+                        )
+                    # A workspace.file Capture commits the exact bytes core read; the
+                    # structuring output digested by the invocation receipt is not
+                    # the material. The bytes are the read's bytes, exactly.
+                    source_read = resolved_receipt.source_read_receipt
+                    if (
+                        "sha256:" + hashlib.sha256(material).hexdigest() != source_read.bytes_digest
+                        or len(material) != source_read.byte_length
+                        or envelope.commitment.digest != source_read.bytes_digest
+                    ):
+                        raise CaptureFormatError(
+                            "workspace.file material is not the bytes core read"
+                        )
     if isinstance(envelope.source, CasSourceReference):
         if envelope.source.content_digest != envelope.commitment.digest:
             raise CaptureFormatError("Capture CAS source differs from its commitment")

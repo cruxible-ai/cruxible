@@ -61,6 +61,170 @@ class _ServiceClient:
     def write(self, instance_id: str, *, request: WriteRequest) -> WriteOutcome:
         return self._answer(instance_id, request)
 
+    def head(self, instance_id: str, *, at: Any = None) -> Any:
+        from cruxible_core.service.discovery.orient import service_playbill_head
+
+        assert instance_id == "inst_write"
+        return service_playbill_head(self.instance, at=at)
+
+    def list_sources(
+        self,
+        instance_id: str,
+        *,
+        source_class: Any = None,
+        include_retired: bool = False,
+        root: str | None = None,
+        path: str | None = None,
+        after: str | None = None,
+        limit: int = 200,
+        at: str | None = None,
+    ) -> Any:
+        from cruxible_client.contracts.sources import SourceListItem, SourceListResponse
+        from cruxible_core.service.discovery.source_reads import (
+            list_registered_sources,
+            workspace_source_by_locator,
+        )
+        from cruxible_core.service.read_refusals import resolve_read_coordinate
+
+        assert instance_id == "inst_write"
+        coordinate = resolve_read_coordinate(self.instance, at=at)
+        if path is not None:
+            found = workspace_source_by_locator(
+                self.instance, coordinate, root=root or "default", path=path
+            )
+            items = (
+                (SourceListItem(source=found[0], artifact_digest=found[1]),)
+                if found is not None
+                else ()
+            )
+            return SourceListResponse(git_oid=coordinate.git_oid, items=items)
+        rows, next_cursor = list_registered_sources(
+            self.instance,
+            coordinate,
+            source_class=source_class,
+            include_retired=include_retired,
+            after=after,
+            limit=limit,
+        )
+        return SourceListResponse(
+            git_oid=coordinate.git_oid,
+            items=tuple(SourceListItem(source=src, artifact_digest=digest) for src, digest in rows),
+            next_cursor=next_cursor,
+        )
+
+    def compile_authoring(
+        self,
+        instance_id: str,
+        *,
+        payload: dict[str, Any],
+        intent_id: str | None = None,
+        reference_expectations: list[dict[str, Any]] | None = None,
+        program_stamp: dict[str, Any] | None = None,
+    ) -> Any:
+        from pydantic import TypeAdapter
+
+        from cruxible_client.contracts.authoring.models import (
+            AuthoringPayload,
+            AuthoringProgramStamp,
+            AuthoringReferenceExpectation,
+        )
+        from cruxible_client.contracts.candidates import canonical_candidate_timestamp
+        from cruxible_client.contracts.temporal import utc_now
+        from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
+        from cruxible_core.runtime.playbill_api import _authoring_preflight_result
+
+        assert instance_id == "inst_write"
+        coordinator = AuthoringIntentCoordinator.for_instance(self.instance)
+        parsed = TypeAdapter(AuthoringPayload).validate_python(payload)
+        expectations = (
+            tuple(
+                AuthoringReferenceExpectation.model_validate(item)
+                for item in reference_expectations
+            )
+            if reference_expectations is not None
+            else None
+        )
+        stamp = (
+            AuthoringProgramStamp.model_validate(program_stamp)
+            if program_stamp is not None
+            else None
+        )
+        actor = caller().actor
+        result = coordinator.compile(
+            actor=actor,
+            payload=parsed,
+            canonical_timestamp=canonical_candidate_timestamp(utc_now()),
+            intent_id=intent_id,
+            reference_expectations=expectations,
+            program_stamp=stamp,
+        )
+        return _authoring_preflight_result(coordinator, actor=actor, result=result)
+
+    def submit_authoring(
+        self,
+        instance_id: str,
+        *,
+        payload: dict[str, Any] | None = None,
+        intent_id: str | None = None,
+        reference_expectations: list[dict[str, Any]] | None = None,
+        program_stamp: dict[str, Any] | None = None,
+        accept: Any = "if_allowed",
+    ) -> Any:
+        from pydantic import TypeAdapter
+
+        from cruxible_client.contracts.authoring.models import (
+            AuthoringPayload,
+            AuthoringProgramStamp,
+            AuthoringReferenceExpectation,
+        )
+        from cruxible_client.contracts.candidates import canonical_candidate_timestamp
+        from cruxible_client.contracts.temporal import utc_now
+        from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
+        from cruxible_core.runtime.playbill_api import _authoring_preflight_result
+        from cruxible_core.service.authoring.landing import service_land_authoring_submit
+
+        assert instance_id == "inst_write"
+        assert payload is not None
+        coordinator = AuthoringIntentCoordinator.for_instance(self.instance)
+        parsed = TypeAdapter(AuthoringPayload).validate_python(payload)
+        expectations = (
+            tuple(
+                AuthoringReferenceExpectation.model_validate(item)
+                for item in reference_expectations
+            )
+            if reference_expectations is not None
+            else None
+        )
+        stamp = (
+            AuthoringProgramStamp.model_validate(program_stamp)
+            if program_stamp is not None
+            else None
+        )
+        actor = caller().actor
+        result = coordinator.compile_and_submit(
+            actor=actor,
+            payload=parsed,
+            canonical_timestamp=canonical_candidate_timestamp(utc_now()),
+            intent_id=intent_id,
+            reference_expectations=expectations,
+            program_stamp=stamp,
+        )
+        submitted = service_land_authoring_submit(
+            coordinator,
+            actor=actor,
+            submitted=result,
+            accept=accept,
+            may_activate=True,
+        )
+        preflight = result.intent.last_preflight
+        if preflight is None:
+            return submitted
+        return submitted.model_copy(
+            update={
+                "preflight": _authoring_preflight_result(coordinator, actor=actor, result=preflight)
+            }
+        )
+
 
 @pytest.fixture
 def served(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> _ServiceClient:

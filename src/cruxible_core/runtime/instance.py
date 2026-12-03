@@ -203,6 +203,7 @@ from cruxible_core.storage.cas import (
     ContentAddressedBodyStore,
     DryRunBodyStore,
     dry_run_held_bodies,
+    dry_run_virtual_sizes,
 )
 from cruxible_core.storage.preview_fence import is_previewing, refuse_write_while_previewing
 from cruxible_core.storage.read_positions import unpositioned_operation
@@ -1019,7 +1020,10 @@ class PlaybillInstance:
         held = dry_run_held_bodies()
         if held is None:
             return store
-        return cast(ContentAddressedBodyStore, DryRunBodyStore(store, held))
+        return cast(
+            ContentAddressedBodyStore,
+            DryRunBodyStore(store, held, virtual_sizes=dry_run_virtual_sizes()),
+        )
 
     def _disk_body_store(self) -> ContentAddressedBodyStore:
         paths = self._validated_paths(self.root, self.descriptor.storage)

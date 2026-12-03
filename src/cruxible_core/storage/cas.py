@@ -13,7 +13,7 @@ import sys
 import threading
 import weakref
 from collections import OrderedDict
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -838,25 +838,32 @@ class ContentAddressedBodyStore:
 _DRY_RUN_BODIES: ContextVar[dict[str, bytes] | None] = ContextVar(
     "cruxible_cas_dry_run_bodies", default=None
 )
+_DRY_RUN_VIRTUAL_SIZES: ContextVar[dict[str, int] | None] = ContextVar(
+    "cruxible_cas_dry_run_virtual_sizes", default=None
+)
 
 
 @contextmanager
-def dry_run_bodies() -> Iterator[dict[str, bytes]]:
+def dry_run_bodies(*, virtual_sizes: Mapping[str, int] | None = None) -> Iterator[dict[str, bytes]]:
     """Hold every body stored in this context in memory, so a dry run writes nothing.
 
     A dry run takes the same path as the write it previews up to the commit, and
     that path stores bodies as it lowers (for example, a self-source Capture).
     Inside this context the instance's body store is a ``DryRunBodyStore``: the
     bodies it stores are held here and read back from here, and nothing reaches
-    the store on disk. The context is per call (a context variable), so a
+    the store on disk. ``virtual_sizes`` optionally registers digest->byte_length
+    entries for inline snapshot dry-runs whose bytes were intentionally not
+    uploaded to CAS. The context is per call (a context variable), so a
     concurrent write in another request is unaffected.
     """
 
     held: dict[str, bytes] = {}
     token = _DRY_RUN_BODIES.set(held)
+    vtoken = _DRY_RUN_VIRTUAL_SIZES.set(dict(virtual_sizes) if virtual_sizes else None)
     try:
         yield held
     finally:
+        _DRY_RUN_VIRTUAL_SIZES.reset(vtoken)
         _DRY_RUN_BODIES.reset(token)
 
 
@@ -866,12 +873,25 @@ def dry_run_held_bodies() -> dict[str, bytes] | None:
     return _DRY_RUN_BODIES.get()
 
 
+def dry_run_virtual_sizes() -> dict[str, int] | None:
+    """Digest -> byte_length entries declared for dry-run snapshot verification."""
+
+    return _DRY_RUN_VIRTUAL_SIZES.get()
+
+
 class DryRunBodyStore:
     """A body store that reads through to ``base`` and holds new bodies in memory."""
 
-    def __init__(self, base: ContentAddressedBodyStore, held: dict[str, bytes]) -> None:
+    def __init__(
+        self,
+        base: ContentAddressedBodyStore,
+        held: dict[str, bytes],
+        *,
+        virtual_sizes: Mapping[str, int] | None = None,
+    ) -> None:
         self._base = base
         self._held = held
+        self._virtual_sizes: dict[str, int] = dict(virtual_sizes) if virtual_sizes else {}
 
     digest_bytes = staticmethod(ContentAddressedBodyStore.digest_bytes)
 
@@ -897,7 +917,21 @@ class DryRunBodyStore:
     def holds(self, digest: str) -> bool:
         """Whether this preview supplies the body independently of disk presence."""
 
-        return digest in self._held
+        return digest in self._held or digest in self._virtual_sizes
+
+    def virtual_byte_length(self, digest: str) -> int | None:
+        """Byte length for a dry-run snapshot body not uploaded to CAS, or None."""
+
+        return self._virtual_sizes.get(digest)
+
+    def file_identity(self, digest: str) -> tuple[int, int, int, int, int] | None:
+        held = self._held.get(digest)
+        if held is not None:
+            return (0, 0, len(held), 0, 0)
+        virtual = self._virtual_sizes.get(digest)
+        if virtual is not None:
+            return (0, 0, virtual, 0, 0)
+        return self._base.file_identity(digest)
 
     def verify(self, digest: str) -> bool:
         from cruxible_core.storage.read_positions import PositionedBodies
@@ -960,4 +994,5 @@ __all__ = [
     "DryRunBodyStore",
     "dry_run_bodies",
     "dry_run_held_bodies",
+    "dry_run_virtual_sizes",
 ]

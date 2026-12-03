@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import difflib
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -82,35 +82,95 @@ def parse_section_locator(locator: str) -> tuple[str, SectionPath]:
     return file, tuple(item.strip() for item in rest.split("/") if item.strip())
 
 
-def read_section(
-    workspace: Path, locator: str, *, surface: Literal["cli", "mcp", "sdk"] = "cli"
-) -> SectionRead:
-    """The section a locator names, read from the catalogued file as it is now.
-
-    ``surface`` words a refusal's catalog repair for the caller's own client.
-    """
+def _resolve_section_file(
+    workspace: Path,
+    file: str,
+    *,
+    surface: Literal["cli", "mcp", "sdk"],
+    client: Any = None,
+    instance_id: str | None = None,
+) -> tuple[str, Path, Path]:
+    """Resolve ``file`` (source_id or path) from governed sources or local metadata."""
 
     from cruxible_client.authoring.files import catalog_step
+    from cruxible_client.authoring.source_file import resolve_workspace_sources
 
-    file, heading = parse_section_locator(locator)
-    try:
-        catalog = workspace_files(workspace)
-        name = catalog.file_name(file)
-        located = catalog.path_for_file(name)
-    except SourceSelectionError as exc:
+    root = workspace.expanduser().resolve()
+    resolved_sources = resolve_workspace_sources(root, client=client, instance_id=instance_id)
+
+    if file in resolved_sources:
+        _shown, local_p = resolved_sources[file]
+        return file, local_p, root
+
+    raw_p = Path(file).expanduser()
+    candidate = raw_p.resolve() if raw_p.is_absolute() else (root / raw_p).resolve()
+    matches = [
+        (sid, local_p)
+        for sid, (_shown, local_p) in resolved_sources.items()
+        if local_p == candidate
+    ]
+    if len(matches) == 1:
+        return matches[0][0], matches[0][1], root
+    if len(matches) > 1:
+        names = ", ".join(sid for sid, _ in sorted(matches))
         raise SectionReadError(
             "cruxible.doc.file_not_catalogued",
-            str(exc).removeprefix(f"{exc.code}: "),
-            repair="Name a file files.yaml catalogues, by its path or name, or catalogue it: "
-            + catalog_step(surface, "add", file),
-        ) from None
-    except ValueError as exc:
+            f"{file!r} matches multiple registered sources ({names}); name one source_id directly.",
+            repair=f"Pass one source_id (e.g. {sorted(matches)[0][0]}#Heading).",
+        )
+
+    # Fall back to WorkspaceFiles when files.yaml exists (for exact catalog error messaging)
+    if (root / ".cruxible" / "files.yaml").is_file() or (root / "files.yaml").is_file():
+        try:
+            catalog = workspace_files(root)
+            name = catalog.file_name(file)
+            located = catalog.path_for_file(name)
+            return name, located, catalog.workspace
+        except SourceSelectionError as exc:
+            raise SectionReadError(
+                "cruxible.doc.file_not_catalogued",
+                str(exc).removeprefix(f"{exc.code}: "),
+                repair=(
+                    "Name a registered workspace source by its path or source_id, "
+                    "or register it: " + catalog_step(surface, "add", file)
+                ),
+            ) from None
+        except ValueError:
+            pass
+    if resolved_sources:
+        known = ", ".join(sorted(resolved_sources)[:5])
         raise SectionReadError(
-            "cruxible.doc.catalog_unreadable",
-            str(exc),
-            repair="Run it from the workspace, or pass --workspace-root.",
-        ) from None
-    root = catalog.workspace
+            "cruxible.doc.file_not_catalogued",
+            f"{file!r} is not a registered workspace source (registered: {known}).",
+            repair=(
+                "Name a registered workspace source by its path or source_id, "
+                "or register it: " + catalog_step(surface, "add", file)
+            ),
+        )
+    raise SectionReadError(
+        "cruxible.doc.file_not_catalogued",
+        f"{file!r} is not registered as a workspace source.",
+        repair="Register it first: " + catalog_step(surface, "add", file),
+    )
+
+
+def read_section(
+    workspace: Path,
+    locator: str,
+    *,
+    surface: Literal["cli", "mcp", "sdk"] = "cli",
+    client: Any = None,
+    instance_id: str | None = None,
+) -> SectionRead:
+    """The section a locator names, read from the registered workspace file as it is now.
+
+    ``surface`` words a refusal's repair for the caller's own client.
+    """
+
+    file, heading = parse_section_locator(locator)
+    name, located, root = _resolve_section_file(
+        workspace, file, surface=surface, client=client, instance_id=instance_id
+    )
     shown = located.relative_to(root).as_posix() if located.is_relative_to(root) else str(located)
     try:
         content = read_regular_file(located)
