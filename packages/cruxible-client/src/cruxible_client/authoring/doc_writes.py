@@ -12,7 +12,7 @@ import shlex
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from cruxible_client._safe_files import ContainmentError, HeldRoot, read_regular_file
 from cruxible_client.authoring.files import (
@@ -323,6 +323,7 @@ def _observe_snapshot_evidence(
     client: Any,
     instance_id: str | None,
     dry_run: bool = False,
+    surface: Literal["cli", "mcp", "sdk"] = "cli",
 ) -> tuple[SnapshotEvidence, WriteSourceRegistration | None]:
     """Upload a local file (inside or outside workspace) to CAS and build its observation.
 
@@ -394,12 +395,14 @@ def _observe_snapshot_evidence(
         digest = "sha256:" + hashlib.sha256(content).hexdigest()
     else:
         if client is None or instance_id is None or not hasattr(client, "upload_cas_bytes"):
+            from cruxible_client.authoring.files import catalog_step
+
             raise WriteRefusalError(
                 "cruxible.snapshot.upload_unavailable",
                 "Uploading a local snapshot requires an active daemon client connection.",
                 repair_line=(
-                    "Connect to the daemon or ingest the snapshot first with "
-                    "`cruxible source ingest`."
+                    "Connect to the daemon or ingest the snapshot first: "
+                    + catalog_step(surface, "ingest", str(resolved))
                 ),
             )
         stored = client.upload_cas_bytes(instance_id, content, filename=resolved.name)
@@ -722,6 +725,7 @@ def _write_workspace(
                     client=client,
                     instance_id=instance_id,
                     dry_run=request.dry_run,
+                    surface=request.surface,
                 )
                 if snap_reg is not None and snap_reg.source_id not in auto_sources:
                     auto_sources[snap_reg.source_id] = snap_reg

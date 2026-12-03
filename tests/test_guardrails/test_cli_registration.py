@@ -48,6 +48,7 @@ def _command_modules() -> list[ModuleType]:
         "secret",
         "server",
         "skills",
+        "source_commands",
         "hook",
     }
     return modules
@@ -113,8 +114,9 @@ def test_every_command_registered_on_a_group_is_in_the_lazy_cli_map() -> None:
     # group adds one. `action` (manual internal-action fire) adds one more, and
     # `vocabulary` (the vocabulary file) one more; `curation` left with 0.5.0.
     # `skills` (the bundled agent skills) adds one; `hook` (the session-start
-    # attention hook) adds one; `secret` (local Provider secret custody) adds one.
-    assert len(groups) == 34, f"expected 34 Cruxible/host groups, found {len(groups)}"
+    # attention hook) adds one; `secret` (local Provider secret custody) adds one;
+    # `source` (governed source registry) adds one.
+    assert len(groups) == 35, f"expected 35 Cruxible/host groups, found {len(groups)}"
 
     problems: list[str] = []
     for group, origin in groups:
@@ -155,9 +157,11 @@ def test_every_command_defined_in_the_commands_package_is_reachable() -> None:
     # `link` adds one; `python` adds one; `line grant` adds one; `provider publish` adds one;
     # `section` (read one workspace section) adds one; kit recipes and scripts add
     # `kit adopt` and `kit run`; `skills list|install` add two; `hook
-    # session-start|install` add two; `secret set|list|remove` add three.
-    assert len(leaf_claims) == 129, (
-        f"expected 129 Cruxible/host leaf commands, found {len(leaf_claims)}"
+    # session-start|install` add two; `secret set|list|remove` add three;
+    # `source ingest|add|remove|list|show|export|plan|apply` add eight while
+    # `files add|remove` leave (+6 net).
+    assert len(leaf_claims) == 135, (
+        f"expected 135 Cruxible/host leaf commands, found {len(leaf_claims)}"
     )
 
     reachable = set(leaf_claims)

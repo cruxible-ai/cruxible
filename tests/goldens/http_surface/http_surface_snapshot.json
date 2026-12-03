@@ -292,6 +292,9 @@
   "/api/v1/{instance_id}/since": {
     "POST": "SinceResult"
   },
+  "/api/v1/{instance_id}/sources": {
+    "GET": "SourceListResponse"
+  },
   "/api/v1/{instance_id}/uploads": {
     "POST": "CaptureUploadSession"
   },
@@ -300,6 +303,9 @@
   },
   "/api/v1/{instance_id}/uploads/{upload_id}/complete": {
     "POST": "CaptureUploadCompleteResult"
+  },
+  "/api/v1/{instance_id}/uploads/{upload_id}/complete-cas": {
+    "POST": "CasObjectResult"
   },
   "/api/v1/{instance_id}/uploads/{upload_id}/parts/{part}": {
     "POST": "CaptureUploadSession"

@@ -98,7 +98,7 @@ def test_source_registration_validation_and_canonical_roundtrip() -> None:
 
     # Reject host paths, protected dirs, credentials, observation mismatch, invalid document_id
     for bad_path in (
-        "/tmp/ruling.md",
+        "/var/data/ruling.md",
         "../outside.md",
         ".git/config",
         ".cruxible/files.yaml",
@@ -114,7 +114,7 @@ def test_source_registration_validation_and_canonical_roundtrip() -> None:
     ):
         with pytest.raises(ValidationError):
             RemoteSourceSpec(uri=bad_uri)
-    for bad_label in ("/tmp/ruling.md", "sub/ruling.md", "../ruling.md", "a\\b.md"):
+    for bad_label in ("/var/data/ruling.md", "sub/ruling.md", "../ruling.md", "a\\b.md"):
         with pytest.raises(ValidationError):
             SnapshotSourceSpec(
                 body_digest=_sha256(payload), byte_length=len(payload), label=bad_label
@@ -145,7 +145,7 @@ def test_deterministic_source_ids(tmp_path: Path) -> None:
     assert default_workspace_source_id("docs/guide.md", root="other").startswith("doc-other-")
 
     digest = _sha256(b"external ruling")
-    sid = default_snapshot_source_id("/tmp/secret-dir/feeds/Ruling #1.md", body_digest=digest)
+    sid = default_snapshot_source_id("/var/spool/feeds/Ruling #1.md", body_digest=digest)
     assert "tmp" not in sid and "secret-dir" not in sid and "feeds" not in sid
     assert sid.startswith("snap-ruling-1-")
     assert sid.endswith(digest.removeprefix("sha256:")[:12])

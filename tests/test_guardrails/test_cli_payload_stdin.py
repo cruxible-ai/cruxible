@@ -22,7 +22,10 @@ from cruxible_core.cli.payloads import PayloadFile
 ARTIFACT_FILES: dict[tuple[tuple[str, ...], str], str] = {
     (("authoring", "bind"), "source_path"): "cited workspace file",
     (("block", "sync"), "paths"): "block pages",
-    (("files", "add"), "path"): "catalogued workspace file",
+    (("source", "apply"), "file"): "declarative sources file",
+    (("source", "export"), "file_path"): "output sources file written by the command",
+    (("source", "ingest"), "path"): "local file to snapshot into CAS",
+    (("source", "plan"), "file"): "declarative sources file",
     (("block", "detach"), "paths"): "block pages",
     (("credential", "claim-bootstrap"), "secret_file"): "secret material",
     (("secret", "set"), "from_file"): "secret material",

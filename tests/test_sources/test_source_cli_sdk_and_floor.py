@@ -322,11 +322,17 @@ def test_source_export_plan_apply_and_legacy_one_command_migration(
         )
     )
 
-    # `export` without `--force` refuses legacy unimported entries naming `cruxible source apply`.
+    # `export` without `--force` refuses legacy unimported entries, worded for the caller's surface.
     with pytest.raises(SourceFileError) as legacy_refused:
         cx.sources.export()
     assert legacy_refused.value.error_code == "cruxible.source_file.legacy_unimported"
-    assert "cruxible source apply" in (legacy_refused.value.repair_line or "")
+    assert "cx.sources.apply()" in (legacy_refused.value.repair_line or "")
+
+    cli_legacy_refused = runner.invoke(
+        cli, [*prefix, "source", "export", "--workspace-root", str(workspace)]
+    )
+    assert cli_legacy_refused.exit_code != 0
+    assert "cruxible source apply" in cli_legacy_refused.output
 
     # `plan` previews importing both legacy entries.
     legacy_plan = cx.sources.plan()

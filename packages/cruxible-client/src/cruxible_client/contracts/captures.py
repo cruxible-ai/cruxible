@@ -4435,14 +4435,14 @@ def _verify_capture_once(
         ):
             if not store.verify(envelope.commitment.digest):
                 raise CaptureFormatError("bounded external Capture material is unavailable")
-            virtual_fn = getattr(store, "virtual_byte_length", None)
-            virtual_material_len = (
-                virtual_fn(envelope.commitment.digest)
-                if callable(virtual_fn)
-                and isinstance(envelope.source, ExternalSourceReference)
+            virtual_material_len: int | None = None
+            if (
+                isinstance(envelope.source, ExternalSourceReference)
                 and envelope.source.coordinate_type == SNAPSHOT_SOURCE_COORDINATE_TYPE
-                else None
-            )
+            ):
+                virtual_fn = getattr(store, "virtual_byte_length", None)
+                if callable(virtual_fn):
+                    virtual_material_len = virtual_fn(envelope.commitment.digest)
             if isinstance(virtual_material_len, int):
                 if virtual_material_len > contract.selection_budget.max_bytes:
                     raise CaptureFormatError("external Capture material exceeds its contract")

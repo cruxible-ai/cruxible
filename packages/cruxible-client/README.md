@@ -986,6 +986,58 @@ Catalogues a workspace file under a source name in `.cruxible/files.yaml`, or re
 
 **Conditions and effects:** Writes only the catalog file. A relative path is read from the workspace root. An existing name refuses (`entry_exists`) unless `replace=True`. The Document fields are all or none: give `document_id`, `document_kind`, `title`, `media_type` and `governance_scope` together to declare a Document, or none of them for an evidence-only entry; some but not all raises `FileCatalogEditError` (`cruxible.files.catalog_edit_refused`, `entry_invalid`). A duplicate Document target refuses.
 
+<a id="api-cruxible-sources"></a>
+
+### `Cruxible.sources`
+
+[Source](src/cruxible_client/authoring/source_file.py)
+
+```text
+sources.ingest(path: str | Path, *, source_id=None, label=None, media_type=None,
+               replace=False, because=None, dry_run=False, accept="if_allowed") -> SourceMutationResult
+sources.add(name_or_path=None, path=None, *, source_id=None, root="default",
+            uri=None, provider=None, media_type=None, document_id=None,
+            replace=False, because=None, dry_run=False, accept="if_allowed") -> SourceMutationResult
+sources.remove(source_id: str, *, because=None, dry_run=False, accept="if_allowed") -> SourceMutationResult
+sources.list(*, source_class=None, include_retired=False, root=None, path=None,
+             limit=200, cursor=None, at=None) -> SourceListResponse
+sources.get(source_id: str, *, detail="summary") -> Any
+sources.export(path=None, *, force=False) -> SourceExportResult
+sources.plan(path=None) -> SourcePlan
+sources.apply(path=None, *, because=None, dry_run=False, accept="if_allowed") -> SourceApplyResult
+```
+
+Manages governed `SourceRegistration` artifacts (`workspace`, `remote`, and `snapshot` sources) in the accepted ledger, plus the optional declarative `.cruxible/files.yaml` view (`export`, `plan`, `apply`, including one-command migration from legacy `catalog_kind: portable` catalogs).
+
+**Conditions and effects:** `ingest` uploads local bytes (UTF-8 or binary, up to 16 MiB) into the universal CAS and submits a `snapshot` source registration (`dry_run=True` validates without uploading bytes to CAS). `add` and `remove` register or retire governed sources in the ledger without mutating `.cruxible/files.yaml`. `export` refuses unapplied changes or unimported legacy entries unless `force=True`.
+
+<a id="api-cruxible-snapshot"></a>
+
+### `Cruxible.snapshot`
+
+[Source](src/cruxible_client/authoring/sdk.py)
+
+```text
+snapshot(spec: str | Path, *, source_id: str | None = None,
+         anchor: str | None = None, lines: tuple[int, int] | None = None,
+         section: str | Sequence[str] | None = None,
+         media_type: str | None = None, replace: bool = False) -> SnapshotEvidence
+```
+
+Builds a `SnapshotEvidence` value for one-step inline external-file evidence (`cx.set(..., evidence=cx.snapshot("/path/to/file.md#Anchor"))` or `cx.snapshot("/path/to/invoice.pdf")`) or for citing an already-ingested snapshot slot (`cx.snapshot("brief-slot", section="Brief/Alpha")`).
+
+**Conditions and effects:** Does not upload bytes until the enclosing write executes; with `dry_run=True`, the write validates the snapshot source and selection without writing bytes to CAS. Binary snapshots support whole-file citations only; passing a text selector against binary bytes refuses with `cruxible.snapshot.binary_selector_unsupported`.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `spec` | Required | Local file path (with optional `#ANCHOR` or `:START-END` suffix) or registered snapshot `source_id`. |
+| `source_id` | `None` | Explicit reusable snapshot slot name (otherwise derived from basename and content digest). |
+| `anchor` | `None` | Exact unique text anchor inside a UTF-8 snapshot. |
+| `lines` | `None` | Inclusive 1-based `(start, end)` line span inside a UTF-8 snapshot. |
+| `section` | `None` | Markdown heading path (`"Heading/Sub"` or tuple) inside a UTF-8 snapshot. |
+| `media_type` | `None` | Optional explicit media type recorded on the snapshot source. |
+| `replace` | `False` | When `True`, advances an existing named snapshot slot to the new content. |
+
 ## Reads and discovery
 
 <a id="api-cruxible-capture"></a>

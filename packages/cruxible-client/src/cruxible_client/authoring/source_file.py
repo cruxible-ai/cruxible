@@ -29,7 +29,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from cruxible_client._error_base import CoreError
 from cruxible_client._safe_files import read_regular_file
-from cruxible_client.authoring.files import media_type_for
+from cruxible_client.authoring.files import catalog_step, media_type_for
 from cruxible_client.authoring.floor_apply import write_workspace_file
 from cruxible_client.contracts.authoring.models import (
     AUTHORING_SDK_CONTRACT_SNAPSHOT_DIGEST,
@@ -502,7 +502,17 @@ def _parse_entry_dict(source_id: str, raw: Mapping[str, Any]) -> SourceFileEntry
     )
 
 
-def load_source_file(path: Path) -> tuple[dict[str, SourceFileEntry], bool]:
+def _export_force_step(surface: Literal["cli", "mcp", "sdk"]) -> str:
+    if surface == "sdk":
+        return "cx.sources.export(force=True)"
+    return catalog_step(surface, "export", "--force")
+
+
+def load_source_file(
+    path: Path,
+    *,
+    surface: Literal["cli", "mcp", "sdk"] = "cli",
+) -> tuple[dict[str, SourceFileEntry], bool]:
     """Parse `.cruxible/files.yaml` in either `cruxible-sources-v1` or legacy `FileCatalog` format.
 
     Returns ``(entries_by_source_id, is_legacy)``.
@@ -513,7 +523,7 @@ def load_source_file(path: Path) -> tuple[dict[str, SourceFileEntry], bool]:
             "cruxible.source_file.missing",
             f"No source file found at {path}.",
             repair_line=(
-                "Run `cruxible source export` to create .cruxible/files.yaml from the ledger."
+                f"Create .cruxible/files.yaml from the ledger: {catalog_step(surface, 'export')}."
             ),
         )
     try:
@@ -522,13 +532,13 @@ def load_source_file(path: Path) -> tuple[dict[str, SourceFileEntry], bool]:
         raise SourceFileError(
             "cruxible.source_file.unreadable",
             f"{path}: {exc}",
-            repair_line="Fix YAML syntax or run `cruxible source export --force`.",
+            repair_line=f"Fix YAML syntax or regenerate it: {_export_force_step(surface)}.",
         ) from exc
     if not isinstance(loaded, Mapping):
         raise SourceFileError(
             "cruxible.source_file.invalid",
             f"{path} must hold a YAML mapping.",
-            repair_line="Run `cruxible source export --force` to regenerate .cruxible/files.yaml.",
+            repair_line=f"Regenerate .cruxible/files.yaml: {_export_force_step(surface)}.",
         )
 
     # Legacy FileCatalog format (`catalog_kind: portable`, `entries: [...]`) -> one-command import!
@@ -540,7 +550,8 @@ def load_source_file(path: Path) -> tuple[dict[str, SourceFileEntry], bool]:
                 "cruxible.source_file.invalid",
                 f"{path}: invalid legacy file catalog: {exc}",
                 repair_line=(
-                    "Fix the legacy catalog entries before running `cruxible source apply`."
+                    "Fix the legacy catalog entries before running "
+                    f"{catalog_step(surface, 'apply')}."
                 ),
             ) from exc
         entries: dict[str, SourceFileEntry] = {}
@@ -564,7 +575,7 @@ def load_source_file(path: Path) -> tuple[dict[str, SourceFileEntry], bool]:
         raise SourceFileError(
             "cruxible.source_file.unsupported_format",
             f"{path} declares format {fmt!r}; expected {SOURCES_FILE_FORMAT!r}.",
-            repair_line="Run `cruxible source export --force` to regenerate .cruxible/files.yaml.",
+            repair_line=f"Regenerate .cruxible/files.yaml: {_export_force_step(surface)}.",
         )
     raw_sources = loaded.get("sources", {})
     if raw_sources is None:
@@ -573,7 +584,7 @@ def load_source_file(path: Path) -> tuple[dict[str, SourceFileEntry], bool]:
         raise SourceFileError(
             "cruxible.source_file.invalid",
             f"{path}: `sources` must be a mapping of source_id to definition.",
-            repair_line="Run `cruxible source export --force` to regenerate .cruxible/files.yaml.",
+            repair_line=f"Regenerate .cruxible/files.yaml: {_export_force_step(surface)}.",
         )
     entries = {}
     for source_id, raw in raw_sources.items():
@@ -743,13 +754,14 @@ def source_plan_for(
     *,
     workspace: Path,
     path: Path | None = None,
+    surface: Literal["cli", "mcp", "sdk"] = "cli",
 ) -> SourcePlan:
     """Compare `.cruxible/files.yaml` (or FILE) against governed ledger sources; writes nothing."""
 
     target = (
         path.expanduser().resolve() if path is not None else _default_sources_file_path(workspace)
     )
-    entries, is_legacy = load_source_file(target)
+    entries, is_legacy = load_source_file(target, surface=surface)
     coordinate, governed = read_governed_sources(client, instance_id, include_retired=False)
     plan_entries: list[SourcePlanEntry] = []
     for source_id in sorted(entries, key=lambda item: item.encode("utf-8")):
@@ -828,11 +840,12 @@ def source_export_for(
     workspace: Path,
     path: Path | None = None,
     force: bool = False,
+    surface: Literal["cli", "mcp", "sdk"] = "cli",
 ) -> SourceExportResult:
     """Write governed sources to `.cruxible/files.yaml` (or PATH).
 
     Without ``force=True``, refuses if an existing file has unapplied changes or
-    unimported legacy `.cruxible/files.yaml` entries, naming `cruxible source apply`.
+    unimported legacy `.cruxible/files.yaml` entries.
     """
 
     root = workspace.expanduser().resolve()
@@ -840,12 +853,17 @@ def source_export_for(
     target = path.expanduser().resolve() if path is not None else workspace_path(root, "files.yaml")
     if target.is_file() and not force:
         try:
-            existing_plan = source_plan_for(client, instance_id, workspace=root, path=target)
+            existing_plan = source_plan_for(
+                client, instance_id, workspace=root, path=target, surface=surface
+            )
         except SourceFileError as exc:
             raise SourceFileError(
                 "cruxible.source_file.export_refused",
                 f"{target} cannot be read cleanly: {exc}",
-                repair_line="Fix the file or pass --force to overwrite it from accepted state.",
+                repair_line=(
+                    "Fix the file or overwrite it from accepted state: "
+                    f"{_export_force_step(surface)}."
+                ),
             ) from exc
         if existing_plan.actionable:
             if existing_plan.legacy_format:
@@ -854,16 +872,16 @@ def source_export_for(
                     f"{target} holds {len(existing_plan.actionable)} legacy file catalog "
                     "entry/entries not yet imported into the ledger.",
                     repair_line=(
-                        "Import them first with `cruxible source apply`, or pass "
-                        "`cruxible source export --force` to overwrite."
+                        f"Import them first with {catalog_step(surface, 'apply')}, or "
+                        f"overwrite with {_export_force_step(surface)}."
                     ),
                 )
             raise SourceFileError(
                 "cruxible.source_file.unapplied_changes",
                 f"{target} holds {len(existing_plan.actionable)} change(s) not in accepted state.",
                 repair_line=(
-                    "Run `cruxible source apply` to submit them first, or pass "
-                    "`cruxible source export --force` to overwrite."
+                    f"Submit them first with {catalog_step(surface, 'apply')}, or "
+                    f"overwrite with {_export_force_step(surface)}."
                 ),
             )
     coordinate, governed = read_governed_sources(client, instance_id, include_retired=False)
@@ -907,8 +925,8 @@ def source_apply_for(
 
     root = workspace.expanduser().resolve()
     target = path.expanduser().resolve() if path is not None else _default_sources_file_path(root)
-    entries, _is_legacy = load_source_file(target)
-    plan = source_plan_for(client, instance_id, workspace=root, path=target)
+    entries, _is_legacy = load_source_file(target, surface=surface)
+    plan = source_plan_for(client, instance_id, workspace=root, path=target, surface=surface)
     actionable = plan.actionable
     if not actionable:
         return SourceApplyResult(status="unchanged", plan=plan)
@@ -1096,7 +1114,16 @@ def source_add_for(
             raise SourceFileError(
                 "cruxible.source.id_required",
                 "Remote sources require an explicit SOURCE_ID.",
-                repair_line="Pass SOURCE_ID: cruxible source add ID --uri URL --provider NAME.",
+                repair_line=(
+                    "Pass an explicit source_id with uri and provider: "
+                    + (
+                        'cx.sources.add("ID", uri="https://...", provider="NAME")'
+                        if surface == "sdk"
+                        else catalog_step(
+                            surface, "add", "ID", "--uri", "URL", "--provider", "NAME"
+                        )
+                    )
+                ),
             )
         source_path(source_id)
         spec: SourceSpec = RemoteSourceSpec(uri=uri, provider=provider)
@@ -1107,7 +1134,7 @@ def source_add_for(
             raise SourceFileError(
                 "cruxible.source.path_required",
                 "Workspace sources require a repo-relative PATH.",
-                repair_line="Pass PATH: cruxible source add [ID] PATH [--root NAME].",
+                repair_line="Pass a workspace path: " + catalog_step(surface, "add", "PATH"),
             )
         ws_root = workspace.expanduser().resolve()
         aliases = load_local_root_aliases(ws_root)
@@ -1120,8 +1147,9 @@ def source_add_for(
                     "cruxible.doc.path_outside_workspace",
                     f"Path {file_path!r} is outside root {root!r}.",
                     repair_line=(
-                        "Use `cruxible source ingest PATH` (or `--evidence-snapshot`) to "
-                        "snapshot an external file into CAS, or configure a root alias in "
+                        "Snapshot the external file into CAS with "
+                        f"{catalog_step(surface, 'ingest', file_path)} (or SnapshotEvidence / "
+                        "--evidence-snapshot), or configure a root alias in "
                         ".cruxible/files.local.yaml."
                     ),
                 )
@@ -1136,8 +1164,9 @@ def source_add_for(
                         "cruxible.doc.path_outside_workspace",
                         f"Path {file_path!r} escapes root {root!r}.",
                         repair_line=(
-                            "Use `cruxible source ingest PATH` (or `--evidence-snapshot`) to "
-                            "snapshot an external file into CAS."
+                            f"Snapshot the external file into CAS with "
+                            f"{catalog_step(surface, 'ingest', file_path)} (or SnapshotEvidence / "
+                            "--evidence-snapshot)."
                         ),
                     )
                 rel_posix = resolved.relative_to(base_dir).as_posix()
@@ -1398,6 +1427,7 @@ class Sources:
             workspace=self._cx._workspace_root,
             path=None if path is None else Path(path),
             force=force,
+            surface="sdk",
         )
 
     def plan(self, path: str | Path | None = None) -> SourcePlan:
@@ -1408,6 +1438,7 @@ class Sources:
             self._cx._instance_id,
             workspace=self._cx._workspace_root,
             path=None if path is None else Path(path),
+            surface="sdk",
         )
 
     def apply(

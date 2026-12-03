@@ -248,7 +248,7 @@ def test_chunked_cas_upload_works_without_upload_root_and_sources_endpoint(
             large = b"%PDF-1.7\n\x00" + (b"ABCD1234" * 160_000)
             assert len(large) > 2 * UPLOAD_PART_SIZE
             large_res = transport.upload_cas_bytes(
-                instance_id, large, filename="/tmp/secret-dir/Audit Report #1.pdf"
+                instance_id, large, filename="/var/spool/Audit Report #1.pdf"
             )
             assert large_res.digest == _sha256(large)
             assert large_res.byte_length == len(large)
@@ -301,7 +301,7 @@ def test_atomic_snapshot_write_reuse_workspace_autoreg_and_erasure(tmp_path: Pat
     # 1. One-step atomic snapshot registration + UTF-8 anchor citation in ONE generation
     ruling_bytes = b"# Ruling\n\nPolicy X applies to release 0.7.\n\n## Detail\n\nMust verify.\n"
     stored_ruling = instance.body_store().store(ruling_bytes)
-    snap_id = default_snapshot_source_id("/tmp/private/ruling.md", body_digest=stored_ruling.digest)
+    snap_id = default_snapshot_source_id("/var/spool/ruling.md", body_digest=stored_ruling.digest)
     obs = select_snapshot_observation(
         ruling_bytes, source_id=snap_id, anchor="Policy X applies to release 0.7."
     )

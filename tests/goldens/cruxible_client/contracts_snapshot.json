@@ -5117,6 +5117,7 @@
                 "procedure_runtime_policy": "#/$defs/ProcedureRuntimePolicyInput",
                 "query_definition": "#/$defs/QueryDefinitionInput",
                 "runbook": "#/$defs/RunbookInput",
+                "source": "#/$defs/SourceInput",
                 "subject": "#/$defs/SubjectInput",
                 "subject_kind": "#/$defs/SubjectKindInput",
                 "subject_succession": "#/$defs/SubjectSuccessionInput",
@@ -5157,6 +5158,9 @@
               },
               {
                 "$ref": "#/$defs/RunbookInput"
+              },
+              {
+                "$ref": "#/$defs/SourceInput"
               },
               {
                 "$ref": "#/$defs/SubjectKindInput"
@@ -6069,6 +6073,7 @@
                       "procedure_runtime_policy": "#/$defs/ProcedureRuntimePolicyInput",
                       "query_definition": "#/$defs/QueryDefinitionInput",
                       "runbook": "#/$defs/RunbookInput",
+                      "source": "#/$defs/SourceInput",
                       "subject": "#/$defs/SubjectInput",
                       "subject_kind": "#/$defs/SubjectKindInput",
                       "subject_succession": "#/$defs/SubjectSuccessionInput",
@@ -6115,6 +6120,9 @@
                     },
                     {
                       "$ref": "#/$defs/RunbookInput"
+                    },
+                    {
+                      "$ref": "#/$defs/SourceInput"
                     },
                     {
                       "$ref": "#/$defs/SubjectKindInput"
@@ -13776,6 +13784,39 @@
             "title": "RefusalType",
             "type": "object"
           },
+          "RemoteSourceSpec": {
+            "additionalProperties": false,
+            "description": "Remote provider/connector URI observed by local or hosted Providers/Lines.",
+            "properties": {
+              "provider": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Provider"
+              },
+              "source_class": {
+                "const": "remote",
+                "default": "remote",
+                "title": "Source Class",
+                "type": "string"
+              },
+              "uri": {
+                "title": "Uri",
+                "type": "string"
+              }
+            },
+            "required": [
+              "uri"
+            ],
+            "title": "RemoteSourceSpec",
+            "type": "object"
+          },
           "RepeatCall": {
             "additionalProperties": false,
             "description": "One bounded repeat attempt's slotted call.",
@@ -14371,6 +14412,145 @@
               "fields"
             ],
             "title": "ShapeSpec",
+            "type": "object"
+          },
+          "SnapshotSourceSpec": {
+            "additionalProperties": false,
+            "description": "Detached point-in-time artifact stored in universal CAS.",
+            "properties": {
+              "body_digest": {
+                "title": "Body Digest",
+                "type": "string"
+              },
+              "byte_length": {
+                "maximum": 1073741824,
+                "minimum": 1,
+                "title": "Byte Length",
+                "type": "integer"
+              },
+              "label": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Label"
+              },
+              "source_class": {
+                "const": "snapshot",
+                "default": "snapshot",
+                "title": "Source Class",
+                "type": "string"
+              }
+            },
+            "required": [
+              "body_digest",
+              "byte_length"
+            ],
+            "title": "SnapshotSourceSpec",
+            "type": "object"
+          },
+          "SourceInput": {
+            "additionalProperties": false,
+            "description": "One governed evidence source (`sources/<source_id>.json`): workspace, remote, or snapshot.",
+            "properties": {
+              "document_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Document Id"
+              },
+              "kind": {
+                "const": "source",
+                "title": "Kind",
+                "type": "string"
+              },
+              "media_type": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Media Type"
+              },
+              "predecessor_digest": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Predecessor Digest"
+              },
+              "replace": {
+                "default": false,
+                "title": "Replace",
+                "type": "boolean"
+              },
+              "retire": {
+                "default": false,
+                "title": "Retire",
+                "type": "boolean"
+              },
+              "source_id": {
+                "description": "Logical source identifier, e.g. 'doc-readme.md'.",
+                "title": "Source Id",
+                "type": "string"
+              },
+              "spec": {
+                "anyOf": [
+                  {
+                    "discriminator": {
+                      "mapping": {
+                        "remote": "#/$defs/RemoteSourceSpec",
+                        "snapshot": "#/$defs/SnapshotSourceSpec",
+                        "workspace": "#/$defs/WorkspaceSourceSpec"
+                      },
+                      "propertyName": "source_class"
+                    },
+                    "oneOf": [
+                      {
+                        "$ref": "#/$defs/WorkspaceSourceSpec"
+                      },
+                      {
+                        "$ref": "#/$defs/RemoteSourceSpec"
+                      },
+                      {
+                        "$ref": "#/$defs/SnapshotSourceSpec"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Discriminated source spec (workspace, remote, snapshot); omit when retiring.",
+                "title": "Spec"
+              }
+            },
+            "required": [
+              "kind",
+              "source_id"
+            ],
+            "title": "SourceInput",
             "type": "object"
           },
           "StringType": {
@@ -15139,6 +15319,32 @@
             ],
             "title": "WorkingSelectionInput",
             "type": "object"
+          },
+          "WorkspaceSourceSpec": {
+            "additionalProperties": false,
+            "description": "Portable workspace locator: a named root alias plus repo-relative POSIX path.",
+            "properties": {
+              "path": {
+                "title": "Path",
+                "type": "string"
+              },
+              "root": {
+                "default": "default",
+                "title": "Root",
+                "type": "string"
+              },
+              "source_class": {
+                "const": "workspace",
+                "default": "workspace",
+                "title": "Source Class",
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "title": "WorkspaceSourceSpec",
+            "type": "object"
           }
         },
         "additionalProperties": false,
@@ -15198,6 +15404,7 @@
                 "procedure_runtime_policy": "#/$defs/ProcedureRuntimePolicyInput",
                 "query_definition": "#/$defs/QueryDefinitionInput",
                 "runbook": "#/$defs/RunbookInput",
+                "source": "#/$defs/SourceInput",
                 "subject": "#/$defs/SubjectInput",
                 "subject_kind": "#/$defs/SubjectKindInput",
                 "subject_succession": "#/$defs/SubjectSuccessionInput",
@@ -15238,6 +15445,9 @@
               },
               {
                 "$ref": "#/$defs/RunbookInput"
+              },
+              {
+                "$ref": "#/$defs/SourceInput"
               },
               {
                 "$ref": "#/$defs/SubjectKindInput"
@@ -44635,6 +44845,13 @@
               },
               "triggers": {
                 "$ref": "#/$defs/NextHealth"
+              },
+              "unobserved_roots": {
+                "items": {
+                  "type": "string"
+                },
+                "title": "Unobserved Roots",
+                "type": "array"
               }
             },
             "required": [
@@ -44961,6 +45178,19 @@
           "required": true,
           "schema": {
             "$ref": "#/$defs/NextHealth"
+          }
+        },
+        "unobserved_roots": {
+          "has_default": false,
+          "has_default_factory": true,
+          "json_name": "unobserved_roots",
+          "required": false,
+          "schema": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Unobserved Roots",
+            "type": "array"
           }
         }
       },
@@ -45392,6 +45622,13 @@
           },
           "triggers": {
             "$ref": "#/$defs/NextHealth"
+          },
+          "unobserved_roots": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Unobserved Roots",
+            "type": "array"
           }
         },
         "required": [
@@ -81977,6 +82214,7 @@
                         "procedure-mandate": "#/$defs/ReviewMandateDefinition",
                         "provider": "#/$defs/ReviewProviderDefinition",
                         "runbook": "#/$defs/ReviewRunbookDefinition",
+                        "source": "#/$defs/ReviewSourceDefinition",
                         "trigger": "#/$defs/ReviewTriggerDefinition"
                       },
                       "propertyName": "kind"
@@ -81990,6 +82228,9 @@
                       },
                       {
                         "$ref": "#/$defs/ReviewRunbookDefinition"
+                      },
+                      {
+                        "$ref": "#/$defs/ReviewSourceDefinition"
                       },
                       {
                         "$ref": "#/$defs/ReviewTriggerDefinition"
@@ -82611,6 +82852,70 @@
               "steps"
             ],
             "title": "ReviewRunbookDefinition",
+            "type": "object"
+          },
+          "ReviewSourceDefinition": {
+            "additionalProperties": false,
+            "description": "A governed SourceRegistration as it would stand.",
+            "properties": {
+              "document_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Document Id"
+              },
+              "kind": {
+                "const": "source",
+                "default": "source",
+                "title": "Kind",
+                "type": "string"
+              },
+              "locator": {
+                "title": "Locator",
+                "type": "string"
+              },
+              "media_type": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Media Type"
+              },
+              "observation": {
+                "enum": [
+                  "live",
+                  "static"
+                ],
+                "title": "Observation",
+                "type": "string"
+              },
+              "source_class": {
+                "enum": [
+                  "workspace",
+                  "remote",
+                  "snapshot"
+                ],
+                "title": "Source Class",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source_class",
+              "observation",
+              "locator"
+            ],
+            "title": "ReviewSourceDefinition",
             "type": "object"
           },
           "ReviewSummaryCounts": {

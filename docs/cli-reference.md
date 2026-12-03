@@ -5796,10 +5796,6 @@ trusted and could load another principal's settings. See the
 ## files
 
 ~~~text
-cruxible files add [NAME] PATH [--document-id ID --document-kind KIND --title TEXT
-  --scope SCOPE... [--media-type TYPE] [--required-tier TIER] [--public-uri URI]]
-  [--replace] [--root DIR] [--json]
-cruxible files remove NAME [--root DIR] [--json]
 cruxible files check [--catalog FILE] [--local-catalog FILE] [--root DIR]
   [--root-alias NAME=PATH]... [--json]
 cruxible files compile --output FILE [--catalog FILE] [--local-catalog FILE]
@@ -5809,36 +5805,10 @@ cruxible files propose --file NAME --name NAME [--bundle FILE]
   [--dry-run|--commit] [--at OID] [--json]
 ~~~
 
-The file catalog (`.cruxible/files.yaml` or `files.yaml`, plus an optional
-`.cruxible/files.local.yaml` overlay) names workspace files. A file can hold
-evidence, projection blocks or a whole Document. Every command discovers it the same way; `--catalog` names
-another. An entry needs only `name` and `locator` to be cited as evidence
-(`set --evidence-file`, `cx.file`), covered (`coverage resolve`) and watched by
-`next`. A write that cites a workspace file the catalog does not name
-catalogues it once the write is admitted (see [write](#set-add-retire-rebind-and-write)).
-Adding `document_id`, `document_kind`, `title`, `media_type` and
-`governance_scope` (all five together) makes it a Document that compiles and
-can be proposed. A Document entry's `links` (`{relation, target_identity}`,
-for example `guides` a ClaimType) are carried by every revision it compiles
-to; `cruxible link FILE --guides ClaimType:NAME` records them.
-
-`files add [NAME] PATH` writes that entry so nobody hand-writes the YAML: PATH
-(relative to the current directory) must be a file inside the workspace, and
-becomes the entry's workspace-relative `locator`. NAME is the stable handle
-the catalog maps to the file's current path; left out, it is derived from the
-path (`doc-` and the path), the handle a write citing the file would give it.
-A NAME that is not a valid catalog name refuses `name_invalid`, naming the
-allowed characters and the derived name as an example. `--document-id`,
-`--document-kind`, `--title` and `--scope` (repeatable) declare the Document;
-`--media-type` defaults from the file suffix (`.md` is `text/markdown`). The
-whole catalog is validated before the file is rewritten, so an existing NAME
-refuses `cruxible.files.catalog_edit_refused` (`entry_exists`) unless
-`--replace`, and a partial Document, a duplicate Document target or a
-malformed value refuses (`entry_invalid`) with the catalog model's reason;
-nothing is written on a refusal. The file is rewritten canonically (entries
-sorted, defaults omitted, comments not kept); it is created on the first
-`add`. `files remove NAME` drops one entry (the file goes with the last).
-Both edit only the catalog file: commit it with Git.
+`files` compiles, checks, and proposes governed `Document` files declared in
+`.cruxible/files.yaml` (or `files.yaml`, plus an optional `.cruxible/files.local.yaml`
+overlay). Source registration, snapshot ingestion, and `.cruxible/files.yaml`
+sync (`export`, `plan`, `apply`) live under [`source`](#source).
 
 Old `sources.yaml` and `sources.local.yaml` filenames refuse with
 `cruxible.files.catalog_rename_required`. Rename them to `files.yaml` and
@@ -5859,6 +5829,51 @@ envelope and facts.
 
 Use --json on operation commands for machine-readable output. Run any command
 with --help for its exact options.
+
+## source
+
+~~~text
+cruxible source ingest PATH [--id SOURCE_ID] [--label NAME] [--media-type TYPE]
+  [--replace] [--because TEXT] [--dry-run] [--accept MODE] [--json]
+cruxible source add [SOURCE_ID] [PATH] [--root NAME] [--uri URL --provider NAME]
+  [--media-type TYPE] [--document-id ID] [--replace] [--because TEXT]
+  [--workspace-root DIR] [--dry-run] [--accept MODE] [--json]
+cruxible source remove SOURCE_ID [--because TEXT] [--dry-run] [--accept MODE] [--json]
+cruxible source list [--class workspace|remote|snapshot] [--root NAME] [--path PATH]
+  [--include-retired] [--limit N] [--cursor TOKEN] [--at OID] [--json]
+cruxible source show SOURCE_ID [--detail summary|history|proof] [--at OID] [--json]
+cruxible source export [FILE] [--workspace-root DIR] [--force] [--json]
+cruxible source plan [FILE] [--workspace-root DIR] [--json]
+cruxible source apply [FILE] [--workspace-root DIR] [--because TEXT]
+  [--dry-run] [--accept MODE] [--json]
+~~~
+
+Manage governed `SourceRegistration` artifacts (`sources/<source_id>.json`) in
+the accepted ledger. Sources come in three classes: `workspace` (repo-relative
+paths under a logical `root`, default `"default"`), `remote` (external URIs
+backed by a Provider), and `snapshot` (immutable CAS-backed external files up
+to 16 MiB, UTF-8 or binary).
+
+`source ingest PATH` uploads a local file into the universal CAS and registers
+a `snapshot` source (deriving a content-addressed `source_id` unless `--id`
+names a reusable slot; `--replace` advances an existing slot and triggers
+incremental `citation_drifted` checks only on citing Claims). `source add`
+registers a `workspace` or `remote` source; `source remove` retires a source
+without removing historical proofs. `source list` and `source show` read the
+governed source registry from the daemon.
+
+`source export`, `source plan`, and `source apply` maintain `.cruxible/files.yaml`
+(`format: cruxible-sources-v1`) as an optional Git-tracked declarative view of
+governed sources, analogous to `vocabulary export|plan|apply`. `source apply`
+also imports legacy `catalog_kind: portable` `.cruxible/files.yaml` files in
+one governed change set. Machine-local root aliases live in gitignored
+`.cruxible/files.local.yaml` (`root_aliases: {name: /abs/path}`).
+
+Citing an external file in one step uses `--evidence-snapshot PATH[#ANCHOR|:LINES]`
+on `set`, `add`, or `rebind` (UTF-8 supports anchors, line ranges, `--snapshot-section`,
+and whole-file; binary snapshots support whole-file only). `--evidence-file`
+stays strictly workspace-scoped and never silently promotes external paths to
+snapshots.
 
 ## compiler
 

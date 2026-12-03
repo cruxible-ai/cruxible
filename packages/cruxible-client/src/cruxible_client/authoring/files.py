@@ -633,7 +633,9 @@ class WorkspaceCatalog:
 
 
 def catalog_step(
-    surface: Literal["cli", "mcp", "sdk"], verb: Literal["add", "remove"], *operands: str
+    surface: Literal["cli", "mcp", "sdk"],
+    verb: Literal["add", "remove", "ingest", "export", "plan", "apply"],
+    *operands: str,
 ) -> str:
     """A source-registry edit as the caller's own client runs it: a refusal's repair.
 
@@ -643,8 +645,10 @@ def catalog_step(
     """
 
     if surface == "sdk":
-        return f"cx.sources.{verb}({', '.join(json.dumps(item) for item in operands)})"
-    line = f"cruxible source {verb} {shlex.join(operands)}"
+        args = ", ".join(json.dumps(item) for item in operands)
+        return f"cx.sources.{verb}({args})"
+    joined = shlex.join(operands)
+    line = f"cruxible source {verb}" + (f" {joined}" if joined else "")
     if surface == "mcp":
         return f"{line}  (on the CLI; MCP has no tool that edits the source registry)"
     return line

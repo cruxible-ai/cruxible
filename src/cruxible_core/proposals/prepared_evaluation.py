@@ -129,6 +129,15 @@ class _ObservedBodies:
     def read(self, digest: str, *, access: BodyAccessContext) -> bytes:
         return cast(bytes, self._call("read", digest, access))
 
+    def virtual_byte_length(self, digest: str) -> int | None:
+        fn = getattr(self.source, "virtual_byte_length", None)
+        if not callable(fn):
+            return None
+        value = fn(digest)
+        if value is not None:
+            self.scope.ineligible = True
+        return cast(int | None, value)
+
     def _call(self, method: str, digest: str, access: BodyAccessContext | None) -> Any:
         encoded = None if access is None else canonical_bytes(access.model_dump(mode="json"))
         try:
