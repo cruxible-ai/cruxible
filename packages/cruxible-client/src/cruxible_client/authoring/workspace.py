@@ -2099,6 +2099,7 @@ def observe_next_workspace_with_coverage(
                 instance_id,
                 source_class="workspace",
                 include_retired=False,
+                need_coordinate=False,
             )
         except Exception:  # noqa: BLE001 - fake/offline coverage clients fall back gracefully
             governed = {}

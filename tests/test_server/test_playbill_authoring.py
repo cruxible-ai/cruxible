@@ -329,6 +329,7 @@ def test_http_authoring_openapi_exposes_frozen_union_and_rejects_removed_brief_i
             "line",
             "trigger",
             "runbook",
+            "source",
             "contract",
             "capability",
         }

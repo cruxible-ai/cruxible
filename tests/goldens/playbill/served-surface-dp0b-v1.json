@@ -3,7 +3,7 @@
   "succession": {
     "ratified_by": "maintainer",
     "register_entry": "2026-12-02:governed-source-registry-and-snapshots",
-    "surface_digest": "sha256:5b907c1a9e54d551e70409960c65a60fe2a234794d3909f90f8055cf81671fc8"
+    "surface_digest": "sha256:08f6d9666841ec31c3e80bdd2c283efa93251d2006f0e64f80f4b0e1d9d37bdb"
   },
   "surface": {
     "cli_leaves": [
@@ -2422,7 +2422,7 @@
           "whoami"
         ],
         "delegate": "cruxible_core.mcp.handlers.handle_playbill_claim_attest",
-        "input_schema_digest": "sha256:b598b9f6a50eafddc7872ddca717e4144febddba1282a13975ca9632680d71da",
+        "input_schema_digest": "sha256:9f84fe7db4fd1ba63b30e352cde9b8c19db59f3c38f6a90fd6844fb0df026289",
         "name": "cruxible_claim_attest",
         "output_schema_digest": "sha256:ccc87e67574b1793bfc91a3c5b4b2fe3b4fc42bdaa0fd819f20ce5dec74ef3b8",
         "permission": "GOVERNED_WRITE"

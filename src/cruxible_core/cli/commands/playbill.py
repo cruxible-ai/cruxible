@@ -6549,13 +6549,13 @@ def authoring_example_command(
     Input kind family: claim | procedure |
     subject | subject_kind | subject_succession | query_definition |
     approval_policy | procedure_runtime_policy | procedure_mandate |
-    line | trigger | runbook | contract | capability | change_set (tagless).
+    line | trigger | runbook | source | contract | capability | change_set (tagless).
 
     \b
     Change-set member kind family: claim | claim_type | claim_type_succession |
     claim_retirement | subject | subject_kind | subject_succession |
-    query_definition | procedure_mandate | line | trigger | runbook | contract |
-    capability | procedure.
+    query_definition | procedure_mandate | line | trigger | runbook | source |
+    contract | capability | procedure.
     claim_type, claim_type_succession and
     claim_retirement are member kinds only -- none is a top-level input.
     approval_policy and procedure_runtime_policy are the reverse: the member
@@ -6714,17 +6714,40 @@ def bind_authoring_selection(
     if not isinstance(parsed_input, ClaimInput):
         raise click.ClickException("authoring bind accepts only a claim input")
 
-    def _bind_and_compile(client: Any, instance_id: str) -> Any:
-        payload = bind_catalogued_selection_input(
+    from cruxible_client.authoring.bind import (
+        AuthoringBindAmbiguityError,
+        AuthoringBindAnchorNotFoundError,
+        AuthoringBindError,
+    )
+
+    local_resolved = None
+    try:
+        local_resolved = bind_catalogued_selection_input(
             parsed_input,
             workspace=workspace,
             path=Path(source_path).expanduser().resolve(),
             anchor=anchor,
             window_lines=window_lines,
             occurrence=occurrence,
-            client=client,
-            instance_id=instance_id,
         )
+    except (AuthoringBindAnchorNotFoundError, AuthoringBindAmbiguityError):
+        raise
+    except AuthoringBindError:
+        local_resolved = None
+
+    def _bind_and_compile(client: Any, instance_id: str) -> Any:
+        payload = local_resolved
+        if payload is None:
+            payload = bind_catalogued_selection_input(
+                parsed_input,
+                workspace=workspace,
+                path=Path(source_path).expanduser().resolve(),
+                anchor=anchor,
+                window_lines=window_lines,
+                occurrence=occurrence,
+                client=client,
+                instance_id=instance_id,
+            )
         return client.compile_authoring(
             instance_id,
             payload=payload.model_dump(mode="json"),
@@ -7996,41 +8019,30 @@ def _workspace_write(
     """Send a write through the workspace seam: cited files/snapshots are observed here."""
 
     from cruxible_client.contracts.errors import WriteRefusalError
-    from cruxible_core.cli.commands._common import _echo_refusal
+    from cruxible_core.cli.commands._common import _echo_refusal, _get_client
 
     submitted = False
 
-    def _run_with_client(client: Any, instance_id: str) -> WriteOutcome:
-        def submit(observed: WriteRequest) -> WriteOutcome:
-            nonlocal submitted
-            submitted = True
-            if send is not None:
-                return send(observed)
-            return cast(WriteOutcome, client.write(instance_id, request=observed))
+    def _lazy_client() -> tuple[Any, str]:
+        return _get_client(), _require_instance_id()
 
-        return write_workspace(
-            request,
-            workspace=Path(workspace_root),
-            submit=submit,
-            client=client,
-            instance_id=instance_id,
+    def _submit(observed: WriteRequest) -> WriteOutcome:
+        nonlocal submitted
+        submitted = True
+        if send is not None:
+            return send(observed)
+        return _server_call(
+            lambda client, instance_id: client.write(instance_id, request=observed),
+            command_name=command_name,
         )
 
     try:
-        if send is not None:
-
-            def _submit_direct(observed: WriteRequest) -> WriteOutcome:
-                nonlocal submitted
-                submitted = True
-                return send(observed)
-
-            outcome = write_workspace(
-                request,
-                workspace=Path(workspace_root),
-                submit=_submit_direct,
-            )
-        else:
-            outcome = _server_call(_run_with_client, command_name=command_name)
+        outcome = write_workspace(
+            request,
+            workspace=Path(workspace_root),
+            submit=_submit,
+            client_factory=None if send is not None else _lazy_client,
+        )
     except WriteRefusalError as exc:
         # A write refused while observing files never reached the daemon.
         if submitted or output_json:

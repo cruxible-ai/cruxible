@@ -459,7 +459,7 @@ def test_write_applies_a_file_of_changes_and_prints_its_schema(
     schema = _run("write", "--schema")
     assert schema.exit_code == 0, schema.output
     printed = json.loads(schema.stdout)
-    assert set(printed["properties"]) == {"because", "subject", "changes", "docs"}
+    assert set(printed["properties"]) == {"because", "subject", "changes", "docs", "sources"}
 
     changes = tmp_path / "changes.yaml"
     changes.write_text(
@@ -691,7 +691,9 @@ entries:
     )
     assert catalogued.exit_code == 0, catalogued.output
     assert "catalogued todo.txt (as doc-todo.txt)" in catalogued.output
-    assert "doc-todo.txt" in (workspace / ".cruxible" / "files.yaml").read_text()
+    # Governed writes register the source in the ledger without mutating .cruxible/files.yaml.
+    assert any(item.source_id == "doc-todo.txt" for item in served.requests[-1].sources)
+    assert "doc-todo.txt" not in (workspace / ".cruxible" / "files.yaml").read_text()
     both = _run(
         "set",
         WI1,

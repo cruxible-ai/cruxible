@@ -4567,7 +4567,6 @@ def _workspace_items(
         domains.append("workspace_sources")
         source_obs = observation.source_observations or ()
         observed = {source.source_id: source for source in source_obs}
-        missing_binding_ids = {binding.source_id for binding in observation.missing_bindings}
         inventory = commitments()
         items.extend(_citation_unavailable_item(item) for item in inventory.unavailable)
         defective_scan_notes = {
@@ -4631,15 +4630,6 @@ def _workspace_items(
                         )
                         continue
             elif reg is None:
-                if commitment.source_id in missing_binding_ids:
-                    items.append(
-                        _citation_drift_item(
-                            commitment,
-                            coordinate=coordinate,
-                            drift_state="gone",
-                        )
-                    )
-                    continue
                 if observation.observed_roots is not None and not observation.observed_roots:
                     unobserved_roots.add("default")
                     continue

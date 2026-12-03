@@ -3597,6 +3597,7 @@ class Cruxible:
 
         Accepts ``PATH``, ``PATH#ANCHOR``, ``PATH:START-END``, or an already-ingested
         ``source_id`` (optionally with ``#ANCHOR`` / ``:START-END`` or ``section=``).
+        Next: pass it as ``evidence=`` to ``cx.set(...)``, ``cx.add(...)``, or ``cx.rebind(...)``.
         Pass the returned object as ``evidence=`` to ``cx.set(...)``, ``cx.add(...)``,
         or ``cx.changes(...)``.
         """
@@ -5813,6 +5814,36 @@ class Cruxible:
     def _source_card(self, ref: SourceRef) -> KnowledgeCard:
         """A registered Source (from the governed ledger) or legacy catalog file."""
 
+        from cruxible_client.contracts.workspace_layout import workspace_path
+
+        entry = None
+        is_legacy_catalog = False
+        if self._workspace is not None:
+            for candidate in (
+                workspace_path(self._workspace, "files.yaml"),
+                self._workspace / "files.yaml",
+            ):
+                if candidate.is_file():
+                    try:
+                        entry = self._files.entry_for_file(ref.address)
+                        raw_text = candidate.read_text(encoding="utf-8", errors="replace")
+                        is_legacy_catalog = "cruxible-sources-v1" not in raw_text
+                    except Exception:  # noqa: BLE001
+                        entry = None
+                    break
+        if entry is not None and entry.document_id is not None:
+            result = self._get(f"Document:{entry.document_id}", "summary", None, ref.coordinate)
+            return KnowledgeCard(
+                RefKind.SOURCE,
+                ref.address,
+                _get_coordinate(result),
+                result.card if result.card is not None else result.proof,
+                result,
+            )
+        if entry is not None and is_legacy_catalog:
+            return KnowledgeCard(
+                RefKind.SOURCE, ref.address, ref.coordinate, entry.model_dump(mode="json")
+            )
         try:
             result = self._get(f"Source:{ref.address}", "summary", None, ref.coordinate)
             return KnowledgeCard(
@@ -5822,21 +5853,12 @@ class Cruxible:
                 result.card if result.card is not None else result.proof,
                 result,
             )
-        except Exception:  # noqa: BLE001 - fall back to legacy files.yaml entry when absent from ledger
-            pass
-        entry = self._files.entry_for_file(ref.address)
-        if entry.document_id is not None:
-            result = self._get(f"Document:{entry.document_id}", "summary", None, ref.coordinate)
-            return KnowledgeCard(
-                RefKind.SOURCE,
-                ref.address,
-                _get_coordinate(result),
-                result.card if result.card is not None else result.proof,
-                result,
-            )
-        return KnowledgeCard(
-            RefKind.SOURCE, ref.address, ref.coordinate, entry.model_dump(mode="json")
-        )
+        except Exception:  # noqa: BLE001 - fall back to local files.yaml entry when absent
+            if entry is not None:
+                return KnowledgeCard(
+                    RefKind.SOURCE, ref.address, ref.coordinate, entry.model_dump(mode="json")
+                )
+            raise
 
     def orient(
         self,

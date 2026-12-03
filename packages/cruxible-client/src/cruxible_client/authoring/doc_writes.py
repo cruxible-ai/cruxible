@@ -322,6 +322,7 @@ def _observe_snapshot_evidence(
     workspace: Path,
     client: Any,
     instance_id: str | None,
+    client_factory: Callable[[], tuple[Any, str | None]] | None = None,
     dry_run: bool = False,
     surface: Literal["cli", "mcp", "sdk"] = "cli",
 ) -> tuple[SnapshotEvidence, WriteSourceRegistration | None]:
@@ -394,6 +395,8 @@ def _observe_snapshot_evidence(
     if dry_run:
         digest = "sha256:" + hashlib.sha256(content).hexdigest()
     else:
+        if (client is None or instance_id is None) and client_factory is not None:
+            client, instance_id = client_factory()
         if client is None or instance_id is None or not hasattr(client, "upload_cas_bytes"):
             from cruxible_client.authoring.files import catalog_step
 
@@ -445,6 +448,7 @@ def write_workspace(
     submit: Callable[[WriteRequest], WriteOutcome],
     client: Any = None,
     instance_id: str | None = None,
+    client_factory: Callable[[], tuple[Any, str | None]] | None = None,
 ) -> WriteOutcome:
     """Observe Q, submit without paths, then write Q only after admission.
 
@@ -461,6 +465,15 @@ def write_workspace(
         for c in request.changes
     ):
         return submit(request)
+    resolved_client: list[tuple[Any, str | None]] = [(client, instance_id)]
+
+    def _get_client() -> tuple[Any, str | None]:
+        cur_client, cur_id = resolved_client[0]
+        if (cur_client is None or cur_id is None) and client_factory is not None:
+            cur_client, cur_id = client_factory()
+            resolved_client[0] = (cur_client, cur_id)
+        return cur_client, cur_id
+
     root = workspace.expanduser().resolve()
     if not root.is_dir():
         return _write_workspace(
@@ -470,6 +483,7 @@ def write_workspace(
             held=None,
             client=client,
             instance_id=instance_id,
+            client_factory=_get_client if client_factory is not None else None,
         )
     with HeldRoot(root) as held:
         outcome = _write_workspace(
@@ -479,8 +493,10 @@ def write_workspace(
             held=held,
             client=client,
             instance_id=instance_id,
+            client_factory=_get_client if client_factory is not None else None,
         )
-    return _with_file_paths(outcome, root, client=client, instance_id=instance_id)
+    cur_client, cur_id = resolved_client[0]
+    return _with_file_paths(outcome, root, client=cur_client, instance_id=cur_id)
 
 
 def _with_file_paths(
@@ -501,7 +517,11 @@ def _with_file_paths(
     if client is not None and instance_id is not None and hasattr(client, "list_sources"):
         try:
             _coord, governed = read_governed_sources(
-                client, instance_id, source_class="workspace", include_retired=False
+                client,
+                instance_id,
+                source_class="workspace",
+                include_retired=False,
+                need_coordinate=False,
             )
         except Exception:  # noqa: BLE001 - best-effort display paths
             governed = {}
@@ -519,6 +539,7 @@ def _write_workspace(
     held: HeldRoot | None,
     client: Any = None,
     instance_id: str | None = None,
+    client_factory: Callable[[], tuple[Any, str | None]] | None = None,
 ) -> WriteOutcome:
     files: dict[Path, _File] = {}
     records: list[tuple[str, _File, DocEditObservation]] = []
@@ -536,23 +557,37 @@ def _write_workspace(
 
     governed_ws: dict[str, SourceRegistration] = {}
     governed_by_path: dict[Path, SourceRegistration] = {}
+    governed_loaded = False
     local_aliases: Mapping[str, Path] = (
         load_local_root_aliases(workspace) if workspace.is_dir() else {"default": workspace}
     )
-    if client is not None and instance_id is not None and hasattr(client, "list_sources"):
-        try:
-            _coord, governed_ws = read_governed_sources(
-                client, instance_id, source_class="workspace", include_retired=False
-            )
-        except Exception:  # noqa: BLE001 - fall back when client does not expose list_sources
-            governed_ws = {}
-        for reg in governed_ws.values():
-            if isinstance(reg.spec, WorkspaceSourceSpec):
-                resolved_p = resolve_workspace_source_path(
-                    workspace, root=reg.spec.root, path=reg.spec.path, aliases=local_aliases
+
+    def _ensure_governed() -> None:
+        nonlocal governed_loaded, client, instance_id
+        if governed_loaded:
+            return
+        governed_loaded = True
+        if (client is None or instance_id is None) and client_factory is not None:
+            client, instance_id = client_factory()
+        if client is not None and instance_id is not None and hasattr(client, "list_sources"):
+            try:
+                _coord, loaded = read_governed_sources(
+                    client,
+                    instance_id,
+                    source_class="workspace",
+                    include_retired=False,
+                    need_coordinate=False,
                 )
-                if resolved_p is not None:
-                    governed_by_path[resolved_p] = reg
+            except Exception:  # noqa: BLE001 - fall back when client does not expose list_sources
+                loaded = {}
+            governed_ws.update(loaded)
+            for reg in governed_ws.values():
+                if isinstance(reg.spec, WorkspaceSourceSpec):
+                    resolved_p = resolve_workspace_source_path(
+                        workspace, root=reg.spec.root, path=reg.spec.path, aliases=local_aliases
+                    )
+                    if resolved_p is not None:
+                        governed_by_path[resolved_p] = reg
 
     def load(
         file: str, *, name: str | None = None, editing: bool = False, citing: bool = False
@@ -560,7 +595,17 @@ def _write_workspace(
         ws_root = "default"
         rel_path = ""
         gov_reg: SourceRegistration | None = None
-        if file in governed_ws and isinstance(governed_ws[file].spec, WorkspaceSourceSpec):
+        # Paths with separators or leading dots cannot be governed source_ids:
+        # validate protected/escape rules locally BEFORE ever contacting the daemon.
+        prechecked_path: Path | None = None
+        if "/" in file or "\\" in file or file.startswith("."):
+            prechecked_path = _path(workspace, catalogued_path(workspace, file))
+        _ensure_governed()
+        if (
+            prechecked_path is None
+            and file in governed_ws
+            and isinstance(governed_ws[file].spec, WorkspaceSourceSpec)
+        ):
             gov_reg = governed_ws[file]
             assert isinstance(gov_reg.spec, WorkspaceSourceSpec)
             ws_root = gov_reg.spec.root
@@ -577,7 +622,11 @@ def _write_workspace(
             path = resolved_gov
         else:
             # A path or a catalog name, as every citation names a file.
-            path = _path(workspace, catalogued_path(workspace, file))
+            path = (
+                prechecked_path
+                if prechecked_path is not None
+                else _path(workspace, catalogued_path(workspace, file))
+            )
             rel_path = path.relative_to(workspace).as_posix()
             gov_reg = governed_by_path.get(path)
         if path in files:
@@ -724,6 +773,7 @@ def _write_workspace(
                     workspace=workspace,
                     client=client,
                     instance_id=instance_id,
+                    client_factory=client_factory,
                     dry_run=request.dry_run,
                     surface=request.surface,
                 )

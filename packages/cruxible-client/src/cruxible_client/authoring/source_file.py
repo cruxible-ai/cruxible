@@ -286,12 +286,13 @@ def read_governed_sources(
     source_class: SourceClass | None = None,
     include_retired: bool = False,
     at: str | None = None,
+    need_coordinate: bool = True,
 ) -> tuple[AcceptedCoordinate, dict[str, SourceRegistration]]:
     """Page all governed SourceRegistrations from the daemon at one consistent coordinate."""
 
     coordinate: AcceptedCoordinate | None = None
     pinned_at = at
-    if hasattr(client, "head"):
+    if need_coordinate and hasattr(client, "head"):
         head = client.head(instance_id, at=at)
         coordinate = AcceptedCoordinate.model_validate(head.coordinate.model_dump(mode="json"))
         pinned_at = coordinate.git_oid
@@ -409,7 +410,11 @@ def resolve_workspace_sources(
     if client is not None and instance_id is not None and hasattr(client, "list_sources"):
         try:
             _coord, governed = read_governed_sources(
-                client, instance_id, source_class="workspace", include_retired=False
+                client,
+                instance_id,
+                source_class="workspace",
+                include_retired=False,
+                need_coordinate=False,
             )
         except Exception:  # noqa: BLE001 - fall back to local metadata when daemon unreachable
             governed = {}

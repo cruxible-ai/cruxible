@@ -93,7 +93,6 @@ from cruxible_client.contracts.write import (
     CreateChange,
     CreatedSubject,
     CreateKey,
-    Evidence,
     ExpectedValue,
     FileEvidence,
     NoneValue,
@@ -1069,7 +1068,7 @@ def register_tools(
             Field(description="Your own words; cited as a self-source Capture."),
         ] = None,
         evidence: Annotated[
-            Evidence | None,
+            _EvidenceUnion | None,
             Field(
                 description=(
                     "One write evidence option: self, section (own_words), file "
