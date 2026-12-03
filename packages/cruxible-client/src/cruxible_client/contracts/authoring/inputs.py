@@ -51,6 +51,7 @@ from cruxible_client.contracts.authoring.models import (
     RunbookAuthoringPayload,
     RunbookStepAuthoring,
     SelfSourceBody,
+    SourceAuthoringPayload,
     SubjectAuthoringPayload,
     SubjectCreationAuthoringPayload,
     SubjectKindAuthoringPayload,
@@ -102,6 +103,7 @@ from cruxible_client.contracts.shapes import (
     parse_contract_ref,
     parse_field_spelling,
 )
+from cruxible_client.contracts.sources import SourceSpec
 from cruxible_client.contracts.subject_kinds import SubjectKeyPart, SubjectKeyReference
 from cruxible_client.contracts.subjects import SubjectShell
 from cruxible_client.contracts.triggers import InternalActionName
@@ -574,6 +576,22 @@ class RunbookInput(_StrictInputModel):
     retire: bool = False
 
 
+class SourceInput(_StrictInputModel):
+    """One governed evidence source (`sources/<source_id>.json`): workspace, remote, or snapshot."""
+
+    kind: Literal["source"]
+    source_id: str = Field(description="Logical source identifier, e.g. 'doc-readme.md'.")
+    spec: SourceSpec | None = Field(
+        default=None,
+        description="Discriminated source spec (workspace, remote, snapshot); omit when retiring.",
+    )
+    media_type: str | None = None
+    document_id: str | None = None
+    replace: bool = False
+    retire: bool = False
+    predecessor_digest: str | None = None
+
+
 class SubjectKindInput(_StrictInputModel):
     """How core names Subjects of one kind: by key ClaimTypes, or by minted ids.
 
@@ -693,6 +711,7 @@ AuthoringChangeSetMemberInput: TypeAlias = Annotated[
     | LineInput
     | TriggerInput
     | RunbookInput
+    | SourceInput
     | SubjectKindInput
     | ContractInput
     | CapabilityInput
@@ -729,6 +748,7 @@ AuthoringInput: TypeAlias = Annotated[
     | LineInput
     | TriggerInput
     | RunbookInput
+    | SourceInput
     | SubjectKindInput
     | ContractInput
     | CapabilityInput
@@ -1004,6 +1024,18 @@ def _runbook_payload(value: RunbookInput) -> RunbookAuthoringPayload:
     )
 
 
+def _source_payload(value: SourceInput) -> SourceAuthoringPayload:
+    return SourceAuthoringPayload(
+        source_id=value.source_id,
+        spec=value.spec,
+        media_type=value.media_type,
+        document_id=value.document_id,
+        replace=value.replace,
+        retire=value.retire,
+        predecessor_digest=value.predecessor_digest,
+    )
+
+
 def _subject_creation_payload(value: SubjectInput) -> SubjectCreationAuthoringPayload:
     """The key as given; lowering resolves short names and orders it by the kind's keys."""
 
@@ -1164,6 +1196,8 @@ def _change_set_member(member: AuthoringChangeSetMemberInput) -> AuthoringChange
         return _trigger_payload(member)
     if isinstance(member, RunbookInput):
         return _runbook_payload(member)
+    if isinstance(member, SourceInput):
+        return _source_payload(member)
     if isinstance(member, SubjectKindInput):
         return _subject_kind_payload(member)
     if isinstance(member, ContractInput):
@@ -1229,6 +1263,8 @@ def _lower_authoring_input(value: AuthoringInput) -> AuthoringPayload:
         return _trigger_payload(value)
     if isinstance(value, RunbookInput):
         return _runbook_payload(value)
+    if isinstance(value, SourceInput):
+        return _source_payload(value)
     if isinstance(value, SubjectKindInput):
         return _subject_kind_payload(value)
     if isinstance(value, ContractInput):
@@ -1298,6 +1334,7 @@ __all__ = [
     "LineInput",
     "TriggerInput",
     "RunbookInput",
+    "SourceInput",
     "LiteralObjectInput",
     "ProcedureInput",
     "lowered_procedure_payload",

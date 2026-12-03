@@ -32,6 +32,7 @@ from cruxible_client.contracts.authoring.snapshot_digest import (
 from cruxible_client.contracts.authoring_landing import AuthoringAccept
 from cruxible_client.contracts.candidates import validate_candidate_timestamp
 from cruxible_client.contracts.canonical import (
+    ArtifactDigest,
     CanonicalValue,
     Sha256Value,
     canonical_bytes,
@@ -105,6 +106,7 @@ from cruxible_client.contracts.shapes import (
     contract_identity,
     contract_path,
 )
+from cruxible_client.contracts.sources import SourceSpec
 from cruxible_client.contracts.subject_kinds import (
     SubjectKeyPart,
     SubjectKeyRule,
@@ -651,6 +653,101 @@ class WorkingSelectionObservation(_StrictAuthoringModel):
         )
 
 
+class SnapshotSelectionSelector(_StrictAuthoringModel):
+    """How a citation addresses a CAS-backed snapshot: whole artifact or UTF-8 span."""
+
+    mode: Literal["whole", "span"]
+    anchor: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    section: SectionSelector | None = Field(default=None, exclude_if=lambda value: value is None)
+    start_byte: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
+    end_byte: int | None = Field(default=None, ge=1, exclude_if=lambda value: value is None)
+    observed_occurrence_count: int | None = Field(
+        default=None, ge=1, exclude_if=lambda value: value is None
+    )
+    selected_occurrence: int | None = Field(
+        default=None, ge=1, exclude_if=lambda value: value is None
+    )
+
+    @field_validator("anchor")
+    @classmethod
+    def _anchor(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        indented = value.lstrip(" \t")
+        if not value.strip() or value.rstrip() != value or indented.lstrip() != indented:
+            raise ValueError(
+                "snapshot selection anchor must be nonblank, with no trailing whitespace "
+                "and no leading line break"
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _mode_shape(self) -> "SnapshotSelectionSelector":
+        if self.mode == "whole":
+            if any(
+                item is not None
+                for item in (
+                    self.anchor,
+                    self.section,
+                    self.start_byte,
+                    self.end_byte,
+                    self.observed_occurrence_count,
+                    self.selected_occurrence,
+                )
+            ):
+                raise ValueError("whole snapshot selector cannot carry span or anchor fields")
+            return self
+        if self.start_byte is None or self.end_byte is None or self.end_byte <= self.start_byte:
+            raise ValueError("span snapshot selector requires start_byte < end_byte")
+        if self.anchor is None and self.section is None:
+            raise ValueError("span snapshot selector requires anchor or section")
+        if (
+            self.selected_occurrence is not None
+            and self.observed_occurrence_count is not None
+            and self.selected_occurrence > self.observed_occurrence_count
+        ):
+            raise ValueError("selected occurrence exceeds observed occurrence count")
+        return self
+
+
+class SnapshotSelectionObservation(_StrictAuthoringModel):
+    """Citation against a CAS-backed governed snapshot; carries digests, never raw body bytes."""
+
+    tag: Literal["cruxible-snapshot-selection-observation-v1"] = (
+        "cruxible-snapshot-selection-observation-v1"
+    )
+    source_id: str
+    source_content_digest: str
+    source_byte_length: int = Field(ge=1, le=64 * 1024 * 1024)
+    selected_bytes_digest: str
+    selector: SnapshotSelectionSelector
+
+    @field_validator("source_id")
+    @classmethod
+    def _source_id(cls, value: str) -> str:
+        if not _CANONICAL_NAME_RE.fullmatch(value):
+            raise ValueError("snapshot source_id must be stable, locator-free, and canonical")
+        return value
+
+    @field_validator("source_content_digest", "selected_bytes_digest")
+    @classmethod
+    def _digests(cls, value: str) -> str:
+        return _sha256(value, label="snapshot digest")
+
+    @model_validator(mode="after")
+    def _bounds(self) -> "SnapshotSelectionObservation":
+        if self.selector.mode == "whole":
+            if self.selected_bytes_digest != self.source_content_digest:
+                raise ValueError(
+                    "whole snapshot observation must commit the snapshot body digest directly"
+                )
+        else:
+            assert self.selector.end_byte is not None
+            if self.selector.end_byte > self.source_byte_length:
+                raise ValueError("snapshot span exceeds source_byte_length")
+        return self
+
+
 class SelfSourceBody(_StrictAuthoringModel):
     tag: Literal["playbill-self-source-body-v1"] = "playbill-self-source-body-v1"
     content_base64: str
@@ -681,7 +778,10 @@ class ExistingCaptureCitationSource(_StrictAuthoringModel):
 
 
 ClaimAuthoringSource = Annotated[
-    WorkingSelectionObservation | SelfSourceBody | ExistingCaptureCitationSource,
+    WorkingSelectionObservation
+    | SnapshotSelectionObservation
+    | SelfSourceBody
+    | ExistingCaptureCitationSource,
     Field(discriminator="tag"),
 ]
 
@@ -811,7 +911,9 @@ class ClaimAuthoringPayload(_StrictAuthoringModel):
     def _source_role(self) -> "ClaimAuthoringPayload":
         if isinstance(
             self.source,
-            WorkingSelectionObservation | ExistingCaptureCitationSource,
+            WorkingSelectionObservation
+            | SnapshotSelectionObservation
+            | ExistingCaptureCitationSource,
         ):
             if self.citation_role is None:
                 raise ValueError("Flow A and existing Captures require an explicit citation_role")
@@ -949,7 +1051,12 @@ class SubjectCreationAuthoringPayload(_StrictAuthoringModel):
             problem = key_value_problem(self.key_value)
             if problem is not None:
                 raise ValueError(problem)
-        cited = isinstance(self.source, ExistingCaptureCitationSource | WorkingSelectionObservation)
+        cited = isinstance(
+            self.source,
+            ExistingCaptureCitationSource
+            | WorkingSelectionObservation
+            | SnapshotSelectionObservation,
+        )
         if cited != (self.citation_role is not None):
             raise ValueError(
                 "exactly an existing Capture or a working selection states its citation_role"
@@ -1289,6 +1396,46 @@ class RunbookAuthoringPayload(_StrictAuthoringModel):
     def _steps(self) -> "RunbookAuthoringPayload":
         if not self.retire and not self.steps:
             raise ValueError("a Runbook lists at least one step")
+        return self
+
+
+class SourceAuthoringPayload(_StrictAuthoringModel):
+    """One governed SourceRegistration decision (`sources/<source_id>.json`)."""
+
+    tag: Literal["cruxible-source-authoring-payload-v1"] = "cruxible-source-authoring-payload-v1"
+    source_id: str
+    spec: SourceSpec | None = Field(default=None, exclude_if=lambda value: value is None)
+    media_type: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    document_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    replace: bool = Field(default=False, exclude_if=lambda value: not value)
+    retire: bool = Field(default=False, exclude_if=lambda value: not value)
+    predecessor_digest: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @field_validator("source_id")
+    @classmethod
+    def _source_id(cls, value: str) -> str:
+        from cruxible_client.contracts.sources import source_path
+
+        source_path(value)
+        return value
+
+    @field_validator("predecessor_digest")
+    @classmethod
+    def _predecessor_digest(cls, value: str | None) -> str | None:
+        if value is not None:
+            ArtifactDigest.from_tagged(value)
+        return value
+
+    @model_validator(mode="after")
+    def _shape(self) -> "SourceAuthoringPayload":
+        if self.retire:
+            if self.spec is not None or self.media_type is not None or self.document_id is not None:
+                raise ValueError("retiring a Source carries no spec, media_type, or document_id")
+            return self
+        if self.spec is None:
+            raise ValueError("registering a Source requires spec (workspace, remote, or snapshot)")
+        if self.document_id is not None and self.spec.source_class != "workspace":
+            raise ValueError("only workspace sources may point to a compiled document_id")
         return self
 
 
@@ -1752,6 +1899,7 @@ AuthoringChangeSetMember: TypeAlias = Annotated[
     | LineAuthoringPayload
     | TriggerAuthoringPayload
     | RunbookAuthoringPayload
+    | SourceAuthoringPayload
     | SubjectKindAuthoringPayload
     | ContractAuthoringPayload
     | CapabilityAuthoringPayload
@@ -1827,6 +1975,8 @@ def authoring_member_identity(payload: AuthoringChangeSetMember) -> str:
         return f"Trigger:{payload.name}"
     if isinstance(payload, RunbookAuthoringPayload):
         return f"Runbook:{payload.name}"
+    if isinstance(payload, SourceAuthoringPayload):
+        return f"Source:{payload.source_id}"
     if isinstance(payload, SubjectKindAuthoringPayload):
         return f"SubjectKind:{payload.name}"
     if isinstance(payload, ContractAuthoringPayload):
@@ -1919,6 +2069,7 @@ AuthoringPayload = Annotated[
     | LineAuthoringPayload
     | TriggerAuthoringPayload
     | RunbookAuthoringPayload
+    | SourceAuthoringPayload
     | SubjectKindAuthoringPayload
     | ContractAuthoringPayload
     | CapabilityAuthoringPayload
@@ -2870,6 +3021,7 @@ __all__ = [
     "ProcedureMandateAuthoringPayload",
     "TriggerAuthoringPayload",
     "RunbookAuthoringPayload",
+    "SourceAuthoringPayload",
     "RunbookStepAuthoring",
     "CaptureLandingByNameSchedule",
     "CaptureEventByNameWindow",
@@ -2887,6 +3039,8 @@ __all__ = [
     "RepairAlternative",
     "ExistingCaptureCitationSource",
     "SelfSourceBody",
+    "SnapshotSelectionObservation",
+    "SnapshotSelectionSelector",
     "WorkingAnchorWindow",
     "SectionSelector",
     "WorkingDigestCoordinate",

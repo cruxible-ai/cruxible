@@ -65,6 +65,8 @@ from cruxible_client.contracts.authoring.models import (
     NoteAuthoringPayload,
     PreflightResult,
     SelfSourceBody,
+    SnapshotSelectionObservation,
+    SourceAuthoringPayload,
     SubjectAuthoringPayload,
     SubjectCreationAuthoringPayload,
     WorkingSelectionObservation,
@@ -85,9 +87,12 @@ from cruxible_client.contracts.captures import (
     DIRECT_SELF_ASSERTED_CONTRACT_ID,
     FOREIGN_SOURCE_CONTRACT_PREFIX,
     FOREIGN_SOURCE_COORDINATE_TYPE,
+    SNAPSHOT_SOURCE_CONTRACT_PREFIX,
+    SNAPSHOT_SOURCE_COORDINATE_TYPE,
     classify_capture_reuse,
     foreign_source_capture_contract,
     observed_content,
+    snapshot_source_capture_contract,
 )
 from cruxible_client.contracts.claim_handles import (
     CLAIM_FULL_RE,
@@ -143,7 +148,17 @@ from cruxible_client.contracts.shapes import (
     claim_value_kind,
     subject_value_kinds,
 )
+from cruxible_client.contracts.snapshot_selectors import (
+    SnapshotSelectionError,
+    select_snapshot_observation,
+)
 from cruxible_client.contracts.source_references import ExternalSourceReference
+from cruxible_client.contracts.sources import (
+    SnapshotSourceSpec,
+    SourceFormatError,
+    parse_source,
+    source_path,
+)
 from cruxible_client.contracts.subject_kinds import (
     SubjectEnd,
     SubjectKeyPart,
@@ -190,11 +205,13 @@ from cruxible_client.contracts.write import (
     SelfEvidence,
     SetChange,
     SlotRef,
+    SnapshotEvidence,
     VerdictNotSupportedWarning,
     WriteOutcome,
     WriteProposalRef,
     WriteRefusal,
     WriteRequest,
+    WriteSourceRegistration,
     WriteStatus,
     WriteWarning,
     based_on_created_slot,
@@ -730,6 +747,8 @@ class _Plan:
     retire_notes: list[str] = field(default_factory=list)
     # What planning chose for the writer and says so: see WriteWarning.
     notes: list[WriteWarning] = field(default_factory=list)
+    #: Governed SourceRegistrations authored atomically with this write.
+    source_members: list[SourceAuthoringPayload] = field(default_factory=list)
 
 
 class _Planner:
@@ -778,6 +797,7 @@ class _Planner:
         # The paths of live Subjects a create change landed on, by label.
         self._landed_paths: set[str] = set()
         self._head_tree: SnapshotTree | None = None
+        self._pending_sources: dict[str, WriteSourceRegistration] = {}
 
     # -- accepted state ----------------------------------------------------------
 
@@ -2394,6 +2414,12 @@ class _Planner:
                 **backing,
                 "source": SelfSourceBody(content_base64=base64.b64encode(body).decode("ascii")),
             }
+        if isinstance(evidence, SnapshotEvidence):
+            return {
+                **backing,
+                "source": self._observed_snapshot(evidence, index=index),
+                "citation_role": "evidence",
+            }
         observation = self._observed(evidence, index=index)
         if isinstance(evidence, SectionEvidence) and evidence.own_words:
             # Located own words, as a set's: one Capture sourced at the section.
@@ -2403,6 +2429,144 @@ class _Planner:
                 "located_at": observation,
             }
         return {**backing, "source": observation, "citation_role": "evidence"}
+
+    def _plan_sources(self) -> None:
+        """Lower ``request.sources`` into atomic SourceAuthoringPayload members."""
+
+        seen: dict[str, WriteSourceRegistration] = {}
+        for idx, reg in enumerate(self.request.sources):
+            prior = seen.get(reg.source_id)
+            if prior is not None:
+                if (
+                    prior.spec == reg.spec
+                    and prior.media_type == reg.media_type
+                    and prior.document_id == reg.document_id
+                ):
+                    continue
+                raise _refuse(
+                    "cruxible.source.conflict",
+                    f"Source {reg.source_id!r} is declared twice with conflicting definitions.",
+                    field_path=f"sources[{idx}]",
+                    repair="Keep one consistent definition per source_id in the same write.",
+                )
+            seen[reg.source_id] = reg
+            self._pending_sources[reg.source_id] = reg
+            path = source_path(reg.source_id)
+            raw = self.instance.blob_at(self.head.git_oid, path)
+            existing = None
+            if raw is not None:
+                try:
+                    existing = parse_source(raw, path=path)
+                except SourceFormatError:
+                    existing = None
+            if (
+                existing is not None
+                and existing.lifecycle.state == "live"
+                and existing.spec == reg.spec
+                and existing.media_type == reg.media_type
+                and existing.document_id == reg.document_id
+            ):
+                continue
+            self.plan.source_members.append(
+                SourceAuthoringPayload(
+                    source_id=reg.source_id,
+                    spec=reg.spec,
+                    media_type=reg.media_type,
+                    document_id=reg.document_id,
+                    replace=reg.replace,
+                )
+            )
+
+    def _observed_snapshot(
+        self, evidence: SnapshotEvidence, *, index: int
+    ) -> SnapshotSelectionObservation:
+        """Use client-supplied snapshot observation, or resolve an already-registered snapshot."""
+
+        if evidence.observation is not None:
+            if (
+                evidence.source_id is not None
+                and evidence.observation.source_id != evidence.source_id
+            ):
+                raise _refuse(
+                    "cruxible.write.snapshot_source_mismatch",
+                    f"snapshot evidence source_id {evidence.source_id!r} does not match "
+                    f"observation source_id {evidence.observation.source_id!r}",
+                    change=index,
+                    repair="Pass matching source_id and observation.",
+                    field_path=f"changes[{index}].evidence",
+                )
+            return evidence.observation
+        field_path = f"changes[{index}].evidence"
+        if evidence.snapshot is not None or evidence.source_id is None:
+            raise _refuse(
+                "cruxible.write.snapshot_evidence_unobserved",
+                f"snapshot evidence {evidence.snapshot or ''!r} was not uploaded on the "
+                "writer's side; the daemon never reads local files",
+                change=index,
+                repair=(
+                    "Pass it through CLI --evidence-snapshot, the SDK SnapshotEvidence, or "
+                    "ingest it first with `cruxible source ingest PATH --id NAME` and cite "
+                    "source_id."
+                ),
+                field_path=field_path,
+            )
+        sid = evidence.source_id
+        pending = self._pending_sources.get(sid)
+        spec: SnapshotSourceSpec | None = None
+        if pending is not None:
+            if isinstance(pending.spec, SnapshotSourceSpec):
+                spec = pending.spec
+        else:
+            raw = self.instance.blob_at(self.head.git_oid, source_path(sid))
+            if raw is not None:
+                try:
+                    parsed = parse_source(raw, path=source_path(sid))
+                except SourceFormatError:
+                    parsed = None
+                if (
+                    parsed is not None
+                    and parsed.lifecycle.state == "live"
+                    and isinstance(parsed.spec, SnapshotSourceSpec)
+                ):
+                    spec = parsed.spec
+        if spec is None:
+            raise _refuse(
+                "cruxible.write.snapshot_source_not_found",
+                f"Snapshot source {sid!r} is not registered as a live snapshot.",
+                change=index,
+                repair=f"Ingest it first with `cruxible source ingest PATH --id {sid}`.",
+                field_path=field_path,
+            )
+        store = self.instance.body_store()
+        if not store.verify(spec.body_digest):
+            raise _refuse(
+                "cruxible.write.snapshot_body_missing",
+                f"Snapshot {sid!r} body {spec.body_digest} is unavailable in CAS.",
+                change=index,
+                repair=(
+                    f"Re-ingest the snapshot with `cruxible source ingest PATH --id {sid} "
+                    "--replace`."
+                ),
+                field_path=field_path,
+            )
+        content = store.read(spec.body_digest, access=_VALUE_READ_ACCESS)
+        try:
+            return select_snapshot_observation(
+                content,
+                source_id=sid,
+                anchor=evidence.resolved_anchor,
+                lines=evidence.lines,
+                section=evidence.section,
+                whole=evidence.whole,
+            )
+        except SnapshotSelectionError as exc:
+            raise _refuse(
+                exc.code,
+                str(exc),
+                change=index,
+                repair=exc.repair_line,
+                field_path=field_path,
+            ) from exc
 
     def _observed(
         self, evidence: FileEvidence | SectionEvidence, *, index: int
@@ -2446,7 +2610,9 @@ class _Planner:
             return
         rules = info.claim_type.evidence_admission_policy.rules
         if any(rule.capture_contract_families for rule in rules) or any(
-            item.target.name.startswith(FOREIGN_SOURCE_CONTRACT_PREFIX)
+            item.target.name.startswith(
+                (FOREIGN_SOURCE_CONTRACT_PREFIX, SNAPSHOT_SOURCE_CONTRACT_PREFIX)
+            )
             for rule in rules
             for item in rule.capture_contracts
         ):
@@ -2484,6 +2650,9 @@ class _Planner:
         if isinstance(evidence, FileEvidence):
             self._refuse_file_quote_for_captured(info, field_name, index=index, path=path)
             return self._observed(evidence, index=index), "evidence"
+        if isinstance(evidence, SnapshotEvidence):
+            self._refuse_file_quote_for_captured(info, field_name, index=index, path=path)
+            return self._observed_snapshot(evidence, index=index), "evidence"
         if isinstance(evidence, SectionEvidence):
             observation = self._observed(evidence, index=index)
             if not evidence.own_words:
@@ -2514,7 +2683,9 @@ class _Planner:
             shown = tuple(
                 public_name(name)
                 for name in admitted
-                if not name.startswith(FOREIGN_SOURCE_CONTRACT_PREFIX)
+                if not name.startswith(
+                    (FOREIGN_SOURCE_CONTRACT_PREFIX, SNAPSHOT_SOURCE_CONTRACT_PREFIX)
+                )
             )
             raise _refuse(
                 "cruxible.write.evidence_required",
@@ -3094,6 +3265,8 @@ class _Planner:
             if isinstance(source, SelfSourceBody)
             else foreign_source_capture_contract(source.source_id).identity.name
             if isinstance(change.evidence, FileEvidence)
+            else snapshot_source_capture_contract(source.source_id).identity.name
+            if isinstance(change.evidence, SnapshotEvidence)
             else None
         )
         return _Planned(
@@ -3447,10 +3620,10 @@ class _Planner:
         except (CruxibleError, ValueError):
             return None
         source = envelope.source
-        if (
-            isinstance(source, ExternalSourceReference)
-            and source.coordinate_type == FOREIGN_SOURCE_COORDINATE_TYPE
-        ):
+        if isinstance(source, ExternalSourceReference) and source.coordinate_type in {
+            FOREIGN_SOURCE_COORDINATE_TYPE,
+            SNAPSHOT_SOURCE_COORDINATE_TYPE,
+        }:
             return source.source_identity
         return None
 
@@ -3567,6 +3740,7 @@ class _Planner:
         statement = claim.statement
         evidence = change.evidence
         fresh: str | None = None
+        resolved_snapshot: SnapshotSelectionObservation | None = None
         if isinstance(evidence, CaptureEvidence):
             fresh = (
                 evidence.capture
@@ -3575,6 +3749,8 @@ class _Planner:
                     evidence.capture, index=index, path=f"{prefix}.evidence.capture"
                 )
             )
+        elif isinstance(evidence, SnapshotEvidence):
+            resolved_snapshot = self._observed_snapshot(evidence, index=index)
         elif evidence.observation is None:
             raise _refuse(
                 "cruxible.write.file_evidence_unobserved",
@@ -3599,7 +3775,9 @@ class _Planner:
             )
         citations = claim.backing.citations
         file_source = (
-            None
+            resolved_snapshot.source_id
+            if resolved_snapshot is not None
+            else None
             if isinstance(evidence, CaptureEvidence) or evidence.observation is None
             else evidence.observation.source_id
         )
@@ -3751,7 +3929,8 @@ class _Planner:
             citation_role = None
         elif replaced.origin == "independent" and replaced.role == "evidence":
             assert not isinstance(evidence, CaptureEvidence)
-            source, citation_role = evidence.observation, "evidence"
+            source = resolved_snapshot if resolved_snapshot is not None else evidence.observation
+            citation_role = "evidence"
         else:
             raise _refuse(
                 "cruxible.write.rebind_needs_document_text",
@@ -4344,6 +4523,7 @@ class _Planner:
 
     @timed_phase("plan")
     def build(self) -> _Plan:
+        self._plan_sources()
         # Retirements first, so a set in the same write sees what it leaves;
         # then creations, so a change names a created Subject in any order --
         # a pair's ends before the pair (``_creates_in_key_order``). A Subject's
@@ -4486,9 +4666,12 @@ def _lower(
     """
 
     drafts: list[tuple[int | None, AuthoringChangeSetMember]] = [
+        (None, source_member) for source_member in plan.source_members
+    ]
+    drafts.extend(
         (plan.creation_changes.get(creation.member_identity), creation)
         for creation in plan.pending.values()
-    ]
+    )
     for item in plan.changes:
         if item.member is not None:
             drafts.append((item.index, item.member))
@@ -5501,7 +5684,11 @@ def _service_write(
         request = _with_default_subject(request)
         read_at = resolve_read_coordinate(instance, request.at) if request.at is not None else head
         plan = _Planner(instance, head=head, read_at=read_at, request=request).build()
-        if all(item.member is None for item in plan.changes) and not plan.pending:
+        if (
+            all(item.member is None for item in plan.changes)
+            and not plan.pending
+            and not plan.source_members
+        ):
             return _already_done(instance, head=head, plan=plan, request=request)
         # Minted before lowering: a pin on a key Claim this write's creation
         # states names that Claim's id, which derives from the operation.
@@ -5847,6 +6034,7 @@ def _restates_only(plan: _Plan, request: WriteRequest) -> bool:
     return (
         not request.docs
         and not plan.pending
+        and not plan.source_members
         and bool(plan.changes)
         and all(
             item.member is None or (item.unchanged_outcome is not None and item.capture is None)
@@ -6110,11 +6298,39 @@ def _dry_run(
 ) -> WriteOutcome:
     """Preview the write on its own path: preflight and evaluation, then stop (R12)."""
 
+    # Inline snapshot dry-runs intentionally skip CAS upload; carry their
+    # verified client-observed sizes into DryRunBodyStore so lowering checks
+    # every source and claim law in memory without touching CAS on disk.
+    inline_snapshot_digests = {
+        ev.observation.source_content_digest
+        for change_item in request.changes
+        for ev in (getattr(change_item, "evidence", None),)
+        if isinstance(ev, SnapshotEvidence) and ev.observation is not None
+    }
+    dry_run_snapshot_sizes = {
+        reg.spec.body_digest: reg.spec.byte_length
+        for reg in request.sources
+        if isinstance(reg.spec, SnapshotSourceSpec)
+        and reg.spec.body_digest in inline_snapshot_digests
+    }
+    for change_item in request.changes:
+        ev = getattr(change_item, "evidence", None)
+        if (
+            isinstance(ev, SnapshotEvidence)
+            and ev.observation is not None
+            and ev.observation.source_content_digest in dry_run_snapshot_sizes
+        ):
+            sel = ev.observation.selector
+            if sel.mode == "span" and sel.start_byte is not None and sel.end_byte is not None:
+                dry_run_snapshot_sizes[ev.observation.selected_bytes_digest] = (
+                    sel.end_byte - sel.start_byte
+                )
     intent, computed = coordinator.preview(
         actor=caller.actor,
         payload=lowered.payload,
         canonical_timestamp=timestamp,
         intent_id=operation,
+        dry_run_snapshot_sizes=dry_run_snapshot_sizes or None,
     )
     if computed.lowered is not None:
         _bind_pending(instance, plan, lowered, head=head, operation=intent.intent_id, preview=True)

@@ -59,6 +59,7 @@ from cruxible_client.contracts.provider_installation import (
     ProviderRetireResult,
 )
 from cruxible_client.contracts.runbooks import RunbookPreview, RunbookRunResult
+from cruxible_client.contracts.sources import SourceClass, SourceListResponse
 from cruxible_client.contracts.uploads import (
     CaptureUploadCompleteRequest,
     CaptureUploadCompleteResult,
@@ -333,6 +334,42 @@ def capture_upload_complete(
 ) -> CaptureUploadCompleteResult:
     return playbill_api.playbill_capture_upload_complete(
         resolve_server_instance_id(instance_id), upload_id, req
+    )
+
+
+@router.post(
+    "/{instance_id}/uploads/{upload_id}/complete-cas", response_model=contracts.CasObjectResult
+)
+def capture_upload_complete_cas(instance_id: str, upload_id: str) -> contracts.CasObjectResult:
+    return playbill_api.playbill_capture_upload_complete_cas(
+        resolve_server_instance_id(instance_id), upload_id
+    )
+
+
+@router.get("/{instance_id}/sources", response_model=SourceListResponse)
+def list_sources(
+    instance_id: str,
+    source_class: SourceClass | None = None,
+    include_retired: bool = False,
+    cited_only: bool = False,
+    source_id: str | None = None,
+    root: str | None = None,
+    path: str | None = None,
+    after: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 200,
+    at: str | None = None,
+) -> SourceListResponse:
+    return playbill_api.playbill_list_sources(
+        resolve_server_instance_id(instance_id),
+        source_class=source_class,
+        include_retired=include_retired,
+        cited_only=cited_only,
+        source_id=source_id,
+        root=root,
+        path=path,
+        after=after,
+        limit=limit,
+        at=at,
     )
 
 

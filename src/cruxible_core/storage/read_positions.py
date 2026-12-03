@@ -242,6 +242,10 @@ class PositionedBodies:
         present = body_present(self._store, digest)
         return bool(self._store.verify(digest)) if present is None else present
 
+    def virtual_byte_length(self, digest: str) -> int | None:
+        fn = getattr(self._store, "virtual_byte_length", None)
+        return fn(digest) if callable(fn) else None
+
     def read(self, digest: str, *, access: BodyAccessContext) -> bytes:
         return read_body(self._store, digest, access=access)
 

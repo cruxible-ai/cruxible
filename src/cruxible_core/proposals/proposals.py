@@ -111,6 +111,7 @@ from cruxible_client.contracts.documents import (
     parse_document,
 )
 from cruxible_client.contracts.errors import (
+    CasError,
     CruxibleError,
     DocumentFormatError,
     FormatError,
@@ -415,6 +416,7 @@ _LINE_PATH_RE = re.compile(r"^lines/[a-z][a-z0-9_.-]{0,255}\.json$")
 _TRIGGER_PATH_RE = re.compile(r"^triggers/[a-z][a-z0-9_.-]{0,255}\.json$")
 _NOTE_PATH_RE = NOTE_PATH_RE
 _RUNBOOK_PATH_RE = re.compile(r"^runbooks/[a-z][a-z0-9_.-]{0,255}\.json$")
+_SOURCE_PATH_RE = re.compile(r"^sources/[a-z][a-z0-9_.-]{0,255}\.json$")
 _SUBJECT_KIND_PATH_RE = re.compile(
     r"^subject-kinds/[a-z][a-z0-9_]{0,63}(?:\.[a-z][a-z0-9_]{0,63})*\.json$"
 )
@@ -436,6 +438,7 @@ _DEPENDENCY_CLOSED_PATTERNS: Final = (
     _TRIGGER_PATH_RE,
     _NOTE_PATH_RE,
     _RUNBOOK_PATH_RE,
+    _SOURCE_PATH_RE,
     _SUBJECT_KIND_PATH_RE,
     _QUERY_DEFINITION_PATH_RE,
     _EXHAUST_PROMOTION_PATH_RE,
@@ -2495,6 +2498,83 @@ def _runbook_member(context: _MemberContext) -> _MemberVerdict:
     )
 
 
+def _source_member(context: _MemberContext) -> _MemberVerdict:
+    """Judge one governed SourceRegistration: succession and snapshot CAS presence."""
+
+    from cruxible_client.contracts.sources import (
+        AcceptedSource,
+        SnapshotSourceSpec,
+        SourceFormatError,
+        evaluate_source_law,
+        parse_source,
+        source_digest,
+    )
+    from cruxible_core.compiler.compiler import admits_revision_76
+
+    if not admits_revision_76(context.current.compiler):
+        return _MemberVerdict(
+            diagnostics=(
+                _diagnostic(
+                    "cruxible.source.requires_compiler_upgrade",
+                    "Governed source registrations require compiler revision 76; "
+                    "run `cruxible compiler upgrade` first.",
+                    context.path,
+                ),
+            )
+        )
+    parsed = parse_source(context.content, path=context.path)
+    predecessor: AcceptedSource | None = None
+    if context.parent_content is not None:
+        try:
+            previous = parse_source(context.parent_content, path=context.path)
+        except SourceFormatError as exc:
+            raise ProposalIntegrityError("current accepted Source cannot be parsed") from exc
+        predecessor = AcceptedSource(
+            path=context.path,
+            source=previous,
+            artifact_digest=source_digest(previous).tagged,
+        )
+    snapshot_body_present: bool | None = None
+    snapshot_actual_byte_length: int | None = None
+    if parsed.lifecycle.state == "live" and isinstance(parsed.spec, SnapshotSourceSpec):
+        try:
+            snapshot_body_present = bool(context.bodies.verify(parsed.spec.body_digest))
+        except CasError:
+            snapshot_body_present = False
+        if snapshot_body_present:
+            byte_len_fn = getattr(context.bodies, "body_byte_length", None)
+            if callable(byte_len_fn):
+                snapshot_actual_byte_length = byte_len_fn(parsed.spec.body_digest)
+            else:
+                file_identity_fn = getattr(context.bodies, "file_identity", None)
+                if callable(file_identity_fn):
+                    ident = file_identity_fn(parsed.spec.body_digest)
+                    if ident is not None:
+                        snapshot_actual_byte_length = int(ident[2])
+    law = evaluate_source_law(
+        parsed,
+        path=context.path,
+        predecessor=predecessor,
+        snapshot_body_present=snapshot_body_present,
+        snapshot_actual_byte_length=snapshot_actual_byte_length,
+    )
+    if law.verdict == "refused":
+        return _MemberVerdict(diagnostics=tuple(law.diagnostics))
+    if law.artifact_digest is None or law.required_tier is None:
+        raise ProposalIntegrityError("accepted Source law result is incomplete")
+    return _accepted(
+        context,
+        _installed(context, "cruxible-source-v1"),
+        predecessor_artifact_digest=None if predecessor is None else predecessor.artifact_digest,
+        candidate_artifact_digest=law.artifact_digest,
+        required_tier=law.required_tier,
+        approval_scope=(),
+        activation_policy="snapshot",
+        result={"artifact_digest": law.artifact_digest, "verdict": "accepted"},
+        retired=parsed.lifecycle.state == "retired",
+    )
+
+
 def _note_member(context: _MemberContext) -> _MemberVerdict:
     """Judge one note: its succession, its live Subjects, and its section Capture.
 
@@ -3485,6 +3565,24 @@ def _layout_key_problems(context: _MemberContext, layout: Any) -> tuple[str, ...
 
 def _capture_contract_member(context: _MemberContext) -> _MemberVerdict:
     contract = parse_capture_contract(context.content, path=context.path)
+    if (
+        context.historical_law_coordinate is None
+        and not context.rechecking
+        and getattr(contract, "shape", None) == "snapshot_source"
+    ):
+        from cruxible_core.compiler.compiler import admits_revision_76
+
+        if not admits_revision_76(context.current.compiler):
+            return _MemberVerdict(
+                diagnostics=(
+                    _diagnostic(
+                        "cruxible.source.requires_compiler_upgrade",
+                        "Snapshot source CaptureContracts require compiler revision 76; "
+                        "run `cruxible compiler upgrade` first.",
+                        context.path,
+                    ),
+                )
+            )
     if (
         context.historical_law_coordinate is None
         and not context.rechecking
@@ -4534,6 +4632,14 @@ _MEMBER_KINDS: Final[tuple[_MemberKind, ...]] = (
         format_code="cruxible.runbook.format_invalid",
     ),
     _MemberKind(
+        name="source",
+        pattern=_SOURCE_PATH_RE,
+        removal_code="cruxible.source.removal_unsupported",
+        removal_message="Sources are retired by successor, never removed.",
+        evaluate=_source_member,
+        format_code="cruxible.source.format_invalid",
+    ),
+    _MemberKind(
         name="subject-kind",
         pattern=_SUBJECT_KIND_PATH_RE,
         removal_code="cruxible.subject_kind.removal_unsupported",
@@ -4636,6 +4742,7 @@ ROLE_DEMOTED_MEMBER_FAMILIES: Final[tuple[str, ...]] = (
     "trigger",
     "note",
     "runbook",
+    "source",
     "subject-kind",
     "contract",
     "capability",
@@ -5075,6 +5182,7 @@ def _evaluate_scoped_members(
                 "resolution-contract",
                 "trigger",
                 "runbook",
+                "source",
                 "capability",
             }:
                 raise

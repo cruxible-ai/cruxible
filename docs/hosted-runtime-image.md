@@ -277,7 +277,7 @@ root in `daemon/provider-runtime.json`:
 {"upload_root": "/var/lib/cruxible-uploads"}
 ```
 
-Optional limits sit beside it: `upload_max_bytes` (default 8 MiB per file),
+Optional limits sit beside it: `upload_max_bytes` (default 16 MiB per file),
 `upload_session_seconds` (default 3600) and `upload_max_open_sessions` (default
 8 per instance). Without `upload_root` the daemon refuses uploads
 (`cruxible.upload.not_configured`).

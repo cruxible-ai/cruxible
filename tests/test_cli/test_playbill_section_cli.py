@@ -38,7 +38,7 @@ NOTES = "# Notes\nPreamble of the notes.\n\n## Triage\nNot reachable.\n\n### Det
 def _catalogued(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     (tmp_path / "notes.md").write_text(NOTES, encoding="utf-8")
-    added = _run("files", "add", "doc-notes.md", "notes.md")
+    added = _run("source", "add", "doc-notes.md", "notes.md", "--workspace-root", str(tmp_path))
     assert added.exit_code == 0, added.output
 
 
@@ -88,7 +88,7 @@ def test_section_refuses_with_the_repair_for_each_miss(
     refused = _run("section", "other.md#Other")
     assert refused.exit_code == 1
     assert "cruxible.doc.file_not_catalogued" in refused.stderr
-    assert "doc-notes.md" in refused.stderr and "cruxible files add" in refused.stderr
+    assert "doc-notes.md" in refused.stderr and "cruxible source add" in refused.stderr
 
     (tmp_path / "notes.md").unlink()
     gone = _run("section", "doc-notes.md#Notes")

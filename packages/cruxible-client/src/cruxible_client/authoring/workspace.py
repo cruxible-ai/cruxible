@@ -86,8 +86,11 @@ _EXCLUDE_RULES = (
     b"/.cruxible/coverage.json\n",
     b"/.cruxible/identity.json\n",
     b"/.cruxible/world.pyi\n",
+    b"/.cruxible/files.local.yaml\n",
     b"/.cruxible/files.yaml.lock\n",
+    b"/.cruxible/floor-index.cache.json\n",
 )
+_FLOOR_INDEX_CACHE_PATH = ".cruxible/floor-index.cache.json"
 _FLOOR_DOMAIN = FLOOR_FORMAT
 # A workspace's floor_output profile names a format; live workspaces still hold
 # profiles written as v2 or v5, which refresh to the current floor unchanged.
@@ -1023,13 +1026,35 @@ def write_projection_index(workspace: str | Path) -> int | None:
         return None
     ledger_header, ledger_rows = ledger
     generations = _sources_generations(ledger_rows)
+    from cruxible_client.authoring.source_file import (
+        load_local_root_aliases,
+        resolve_workspace_source_path,
+    )
+
     try:
         sources: WorkspaceFiles | None = WorkspaceFiles(root)
     except (OSError, ValueError, CruxibleError):
         sources = None
     locators = _workspace_locators(root, sources)
+    local_aliases = load_local_root_aliases(root)
+
+    def _join_locator(source_name: str, ledger_locator: str) -> str:
+        if ledger_locator.startswith("workspace:"):
+            parts = ledger_locator.split(":", 2)
+            if len(parts) == 3:
+                root_name, rel_path = parts[1], parts[2]
+                if root_name == "default":
+                    return rel_path
+                resolved = resolve_workspace_source_path(
+                    root, root=root_name, path=rel_path, aliases=local_aliases
+                )
+                if resolved is not None:
+                    return str(resolved)
+                return ledger_locator
+        return locators.get(source_name) or locators.get(ledger_locator) or ledger_locator
+
     joined = [
-        [source, contracts_cell, locators.get(source) or locators.get(locator) or locator, *rest]
+        [source, contracts_cell, _join_locator(source, locator), *rest]
         for source, contracts_cell, locator, *rest in ledger_rows
     ]
     stamp = ledger_header.rsplit("  ", 1)[-1]
@@ -1043,7 +1068,84 @@ def write_projection_index(workspace: str | Path) -> int | None:
         SOURCES_INDEX_PATH,
         "".join(f"{line}\n" for line in (sources_header, *("\t".join(row) for row in joined))),
     )
+    cache_path = workspace_path(root, "floor-index.cache.json")
+    block_cache: dict[str, list[Any]] = {}
+    if cache_path.is_file():
+        try:
+            loaded_cache = json.loads(read_regular_file(cache_path).decode("utf-8"))
+            if isinstance(loaded_cache, dict):
+                block_cache = {
+                    str(k): v
+                    for k, v in loaded_cache.items()
+                    if isinstance(k, str) and isinstance(v, list) and len(v) == 3
+                }
+        except (OSError, ValueError):
+            block_cache = {}
+    cache_dirty = False
+    scanned_paths: set[str] = set()
+    blocks_by_path: dict[str, tuple[tuple[str, str], ...]] = {}
+
+    def _blocks_for(resolved_path: Path, relative_key: str) -> tuple[tuple[str, str], ...]:
+        nonlocal cache_dirty
+        existing = blocks_by_path.get(relative_key)
+        if existing is not None:
+            return existing
+        scanned_paths.add(relative_key)
+        try:
+            st = resolved_path.stat()
+        except OSError:
+            blocks_by_path[relative_key] = ()
+            return ()
+        entry = block_cache.get(relative_key)
+        if (
+            entry is not None
+            and entry[0] == st.st_mtime_ns
+            and entry[1] == st.st_size
+            and isinstance(entry[2], list)
+        ):
+            parsed = tuple(
+                (str(item[0]), str(item[1]))
+                for item in entry[2]
+                if isinstance(item, list) and len(item) == 2
+            )
+            blocks_by_path[relative_key] = parsed
+            return parsed
+        try:
+            content = read_projection_source(resolved_path)
+        except (OSError, ValueError, CruxibleError):
+            blocks_by_path[relative_key] = ()
+            return ()
+        found = tuple(_rendered_blocks(root, content))
+        block_cache[relative_key] = [
+            st.st_mtime_ns,
+            st.st_size,
+            [[ref, gen] for ref, gen in found],
+        ]
+        cache_dirty = True
+        blocks_by_path[relative_key] = found
+        return found
+
     rows: list[tuple[str, str, str, str]] = []
+    seen_evidence_sources: set[str] = set()
+    for source, _contracts_cell, locator, *_rest in ledger_rows:
+        if not locator.startswith("workspace:"):
+            continue
+        parts = locator.split(":", 2)
+        if len(parts) != 3 or parts[1] != "default":
+            continue
+        resolved = resolve_workspace_source_path(
+            root, root="default", path=parts[2], aliases=local_aliases
+        )
+        if resolved is None or not resolved.is_file() or not resolved.is_relative_to(root):
+            continue
+        relative = resolved.relative_to(root).as_posix()
+        if source in generations:
+            rows.append((relative, "evidence-source", source, generations[source]))
+            seen_evidence_sources.add(source)
+        rows.extend(
+            (relative, "rendered-block", ref, generation)
+            for ref, generation in _blocks_for(resolved, relative)
+        )
     for entry in () if sources is None else sources.file_entries:
         try:
             path = sources.path_for_file(entry.name) if sources is not None else None
@@ -1055,16 +1157,27 @@ def write_projection_index(workspace: str | Path) -> int | None:
         document = None if entry.document_id is None else f"Document:{entry.document_id}"
         if document is not None and document in generations:
             rows.append((relative, "document-body", document, generations[document]))
-        if entry.name in generations:
+        if entry.name in generations and entry.name not in seen_evidence_sources:
             rows.append((relative, "evidence-source", entry.name, generations[entry.name]))
-        try:
-            content = read_projection_source(path)
-        except (OSError, ValueError, CruxibleError):
-            continue
         rows.extend(
             (relative, "rendered-block", ref, generation)
-            for ref, generation in _rendered_blocks(root, content)
+            for ref, generation in _blocks_for(path, relative)
         )
+    stale_keys = [k for k in block_cache if k not in scanned_paths]
+    if stale_keys:
+        for k in stale_keys:
+            del block_cache[k]
+        cache_dirty = True
+    if cache_dirty and workspace_path(root).is_dir():
+        try:
+            _write_workspace_local(
+                output_root,
+                _FLOOR_INDEX_CACHE_PATH,
+                json.dumps(block_cache, sort_keys=True, separators=(",", ":")).encode("utf-8"),
+                only_if_changed=True,
+            )
+        except (OSError, WorkspaceError, FloorApplyError):
+            pass
     rows = sorted(set(rows), key=lambda row: tuple(cell.encode() for cell in row))
     header = (
         f"# projections INDEX  {len(rows)} bindings  columns: workspace path, role, "
@@ -1190,6 +1303,20 @@ def daemon_floor_delivery(
     return client.deliver_floor_now(instance_id)
 
 
+def write_projection_index_for_delta(
+    workspace: str | Path, *, delta: FloorDelta, applied: FloorApplyResult
+) -> int | None:
+    """Refresh `sources/INDEX` and `projections/INDEX` using the stat-keyed rendered-block cache.
+
+    Reconciles deleted or edited local files even on unchanged floor deltas while reading
+    file bytes only for files whose `(mtime_ns, size)` changed (0 reads on idle deltas,
+    1 read on a single-file locator change).
+    """
+
+    del delta, applied
+    return write_projection_index(workspace)
+
+
 def write_workspace_floor_delta(
     fetch_delta: FloorDeltaFetch,
     *,
@@ -1222,7 +1349,7 @@ def write_workspace_floor_delta(
     delivered = None if delivery is None else delivery()
     if delivered is None:
         delta, applied = sync_floor_directory(fetch_delta, destination)
-        write_projection_index(root)
+        write_projection_index_for_delta(root, delta=delta, applied=applied)
         assert applied.floor_digest is not None
         written = contracts.WorkspaceFloorWriteResult(
             status="unchanged" if applied.status == "unchanged" else "written",
@@ -1476,7 +1603,11 @@ def next_unobserved_reasons(domains: Sequence[str], workspace_root: Path) -> lis
     return reasons
 
 
-def observe_next_workspace(workspace: str | Path) -> dict[str, object]:
+def observe_next_workspace(
+    workspace: str | Path,
+    *,
+    skip_uncited_v1_sources: bool = False,
+) -> dict[str, object]:
     """Observe the configured floor and every resolvable installed catalog file.
 
     The daemon compares ``installed_coordinate`` with its resolved coordinate.  Therefore
@@ -1535,6 +1666,17 @@ def observe_next_workspace(workspace: str | Path) -> dict[str, object]:
     except (OSError, ValueError, CruxibleError):
         _observe_presentation_policy(observation, root, known_source_ids=())
         return observation
+    is_v1_sources_file = False
+    if skip_uncited_v1_sources and len(existing) == 1:
+        import yaml
+
+        try:
+            raw_cat = yaml.safe_load(read_regular_file(existing[0]))
+            is_v1_sources_file = (
+                isinstance(raw_cat, dict) and raw_cat.get("format") == "cruxible-sources-v1"
+            )
+        except (OSError, ValueError, yaml.YAMLError):
+            is_v1_sources_file = False
     _observe_presentation_policy(
         observation,
         root,
@@ -1543,6 +1685,11 @@ def observe_next_workspace(workspace: str | Path) -> dict[str, object]:
     source_observations: list[dict[str, str]] = []
     missing: list[dict[str, str | None]] = []
     for entry in sources.file_entries:
+        if is_v1_sources_file and entry.document_id is None:
+            # Governed `cruxible-sources-v1` views list all workspace sources; when a
+            # live daemon is queried via `cited_only=True`, skip uncited evidence-only
+            # entries so idle `next` reads zero uncited workspace files.
+            continue
         try:
             path = sources.path_for_file(entry.name)
         except (OSError, ValueError, CruxibleError):
@@ -2027,12 +2174,122 @@ def observe_next_workspace_with_coverage(
     that card against the exact bytes it previously sent to the sole scanner.
     """
 
-    base = dict(observation or observe_next_workspace(workspace))
+    from cruxible_client.authoring.source_file import (
+        load_local_root_aliases,
+        local_observed_roots,
+        read_governed_sources,
+        resolve_workspace_source_path,
+    )
+    from cruxible_client.contracts.sources import WorkspaceSourceSpec
+
+    skip_v1 = observation is None and hasattr(client, "list_sources")
+    base = dict(
+        observation
+        if observation is not None
+        else observe_next_workspace(workspace, skip_uncited_v1_sources=skip_v1)
+    )
+    unchecked = Path(workspace).expanduser().resolve()
+    valid_workspace = workspace_directory_conflict(unchecked) is None
+    root = _workspace_root(workspace) if valid_workspace else unchecked
+    local_aliases = load_local_root_aliases(root) if valid_workspace else {}
+    observed_roots = local_observed_roots(root) if valid_workspace else ()
+
+    # Read ONLY cited / Document-linked / Note-linked governed workspace sources so
+    # idle `next` reads never scale with uncited workspace registrations.
+    governed_workspace_paths: dict[str, tuple[Path, str | None]] = {}
+    has_governed_workspace = False
+    client_supports_sources = False
+    if valid_workspace and hasattr(client, "list_sources"):
+        client_supports_sources = True
+        try:
+            _coord, governed = read_governed_sources(
+                cast(Any, client),
+                instance_id,
+                source_class="workspace",
+                include_retired=False,
+                cited_only=True,
+                need_coordinate=False,
+            )
+        except Exception:  # noqa: BLE001 - fake/offline coverage clients fall back gracefully
+            governed = {}
+            client_supports_sources = False
+        if governed:
+            has_governed_workspace = True
+            for source_id, reg in sorted(governed.items(), key=lambda kv: kv[0].encode("utf-8")):
+                if not isinstance(reg.spec, WorkspaceSourceSpec):
+                    continue
+                if reg.spec.root not in local_aliases:
+                    continue
+                resolved_path = resolve_workspace_source_path(
+                    root, root=reg.spec.root, path=reg.spec.path, aliases=local_aliases
+                )
+                if resolved_path is not None and resolved_path.is_file():
+                    governed_workspace_paths[source_id] = (resolved_path, reg.document_id)
+                elif (
+                    resolved_path is not None
+                    and not resolved_path.exists()
+                    and not resolved_path.is_symlink()
+                ):
+                    existing_missing = base.get("missing_bindings")
+                    missing_list: list[dict[str, Any]] = (
+                        list(existing_missing) if isinstance(existing_missing, list) else []
+                    )
+                    if not any(item.get("source_id") == source_id for item in missing_list):
+                        missing_list.append(
+                            {
+                                "tag": "playbill-next-missing-binding-v1",
+                                "source_id": source_id,
+                                "document_id": reg.document_id,
+                                "locator": reg.spec.path,
+                            }
+                        )
+                        missing_list.sort(
+                            key=lambda item: str(item.get("source_id", "")).encode("utf-8")
+                        )
+                        base["missing_bindings"] = missing_list
+
+    entries_raw = base.get("source_observations")
+    entries_list: list[dict[str, object]] = (
+        [dict(item) for item in entries_raw if isinstance(item, Mapping)]
+        if isinstance(entries_raw, list)
+        else []
+    )
+    prefetched_content: dict[str, bytes] = {}
+    if has_governed_workspace:
+        seen_ids = {
+            str(item["source_id"])
+            for item in entries_list
+            if isinstance(item.get("source_id"), str)
+        }
+        for source_id, (resolved_path, doc_id) in governed_workspace_paths.items():
+            if source_id in seen_ids:
+                continue
+            try:
+                content = read_projection_source(resolved_path)
+            except (OSError, ValueError, CruxibleError):
+                continue
+            prefetched_content[source_id] = content
+            entries_list.append(
+                {
+                    "source_id": source_id,
+                    **({} if doc_id is None else {"document_id": doc_id}),
+                    "observed_source_digest": "sha256:" + hashlib.sha256(content).hexdigest(),
+                }
+            )
+            seen_ids.add(source_id)
+        entries_list.sort(key=lambda item: str(item.get("source_id", "")).encode("utf-8"))
+        base["source_observations"] = entries_list
+
+    if valid_workspace and (
+        has_governed_workspace or client_supports_sources or isinstance(entries_raw, list)
+    ):
+        base["observed_roots"] = list(observed_roots)
+
     entries = base.get("source_observations")
     if not isinstance(entries, list) or not entries:
         resolved_coordinate: contracts.AcceptedCoordinate | None = None
         try:
-            local_sources = WorkspaceFiles(_workspace_root(workspace))
+            local_sources = WorkspaceFiles(root)
         except (OSError, ValueError, CruxibleError):
             local_sources = None
         if local_sources is not None and local_sources.procedure_projection_entries:
@@ -2055,10 +2312,11 @@ def observe_next_workspace_with_coverage(
                 base["projection_coverage"] = projection
         return base, resolved_coordinate
 
-    root = _workspace_root(workspace)
     try:
-        sources = WorkspaceFiles(root)
+        sources: WorkspaceFiles | None = WorkspaceFiles(root)
     except (OSError, ValueError, CruxibleError):
+        sources = None
+    if sources is None and not governed_workspace_paths:
         base.pop("source_observations", None)
         return base, None
 
@@ -2070,7 +2328,15 @@ def observe_next_workspace_with_coverage(
             continue
         source_id = entry["source_id"]
         try:
-            content = read_projection_source(sources.path_for_file(source_id))
+            cached = prefetched_content.get(source_id)
+            if cached is not None:
+                content = cached
+            elif source_id in governed_workspace_paths:
+                content = read_projection_source(governed_workspace_paths[source_id][0])
+            elif sources is not None:
+                content = read_projection_source(sources.path_for_file(source_id))
+            else:
+                continue
         except (OSError, ValueError, CruxibleError):
             continue
         material[source_id] = content
@@ -2252,7 +2518,7 @@ def refresh_workspace_floor(
             return delta
 
         delta, applied = sync_floor_directory(fetch, destination)
-        write_projection_index(root)
+        write_projection_index_for_delta(root, delta=delta, applied=applied)
         return contracts.FloorRefreshResult(
             status="refreshed",
             path=relative_path,
@@ -2287,4 +2553,5 @@ __all__ = [
     "verified_floor_files",
     "write_workspace_config",
     "write_projection_index",
+    "write_projection_index_for_delta",
 ]

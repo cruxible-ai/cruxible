@@ -1878,6 +1878,9 @@ class NextStatus(BaseModel):
     held: int = Field(default=0, ge=0)
     #: Present only while the earlier-refusal index lags the accepted head.
     prior_refusal_coverage: PriorRefusalCoverage | None = None
+    #: Workspace roots cited by accepted state that this caller did not observe
+    #: (absent from ``workspace_observation.observed_roots``). Omitted when empty.
+    unobserved_roots: list[str] = Field(default_factory=list, exclude_if=lambda value: not value)
 
 
 class NextResult(BaseModel):

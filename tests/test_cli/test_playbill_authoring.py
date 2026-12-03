@@ -679,6 +679,7 @@ def test_cli_examples_are_model_generated_and_need_no_daemon() -> None:
         "line",
         "trigger",
         "runbook",
+        "source",
         "contract",
         "capability",
         "procedure",

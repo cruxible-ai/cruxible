@@ -223,6 +223,9 @@ no CaptureContract at all) is never admitted.
 CAPTURE_CONTRACT_FAMILY_SHAPES: Mapping[CaptureContractFamily, CaptureShape] = MappingProxyType(
     {"workspace_file": "foreign_span"}
 )
+_CAPTURE_CONTRACT_FAMILY_SHAPES: Mapping[CaptureContractFamily, frozenset[str]] = MappingProxyType(
+    {"workspace_file": frozenset({"foreign_span", "snapshot_source"})}
+)
 
 
 class CaptureContractAdmission(ArtifactRef):
@@ -319,9 +322,10 @@ class ClaimEvidenceAdmissionRule(_EvidenceRuleBase):
             return True
         if shape is None or not self.capture_contract_families:
             return False
-        return shape in {
-            CAPTURE_CONTRACT_FAMILY_SHAPES[family] for family in self.capture_contract_families
-        }
+        return any(
+            shape in _CAPTURE_CONTRACT_FAMILY_SHAPES[family]
+            for family in self.capture_contract_families
+        )
 
     def admits_source(
         self,
@@ -335,9 +339,10 @@ class ClaimEvidenceAdmissionRule(_EvidenceRuleBase):
             if sources is not None:
                 return not sources or logical_source in sources
         if shape is not None and self.capture_contract_families:
-            return shape in {
-                CAPTURE_CONTRACT_FAMILY_SHAPES[family] for family in self.capture_contract_families
-            }
+            return any(
+                shape in _CAPTURE_CONTRACT_FAMILY_SHAPES[family]
+                for family in self.capture_contract_families
+            )
         return False
 
 
@@ -546,7 +551,9 @@ class EvidenceAdmissionInput(_StrictPolicyModel):
     capture_contract_identity: str | None = None
     #: The contract's own declared shape (never derived from its name): the
     #: only signal a ``capture_contract_families`` entry matches against.
-    capture_contract_shape: CaptureShape | Literal["coordinator_self_source"] | None = None
+    capture_contract_shape: (
+        CaptureShape | Literal["coordinator_self_source", "snapshot_source"] | None
+    ) = None
     evidence_kind: str | None = None
     logical_source: str | None = None
     reducer_digest: str | None = None

@@ -96,7 +96,7 @@ def refs(world, credential_world, prediction_world, run_world):  # type: ignore[
 
 
 # Read over its own world below; a note over tests/test_cli/test_playbill_notes.py.
-_OWN_WORLD = frozenset({"subject_kind", "contract", "capability", "runbook", "note"})
+_OWN_WORLD = frozenset({"subject_kind", "contract", "capability", "runbook", "note", "source"})
 
 
 def test_every_get_kind_has_a_reference_in_the_matrix(refs) -> None:  # type: ignore[no-untyped-def]
@@ -193,6 +193,42 @@ def test_every_runbook_detail_answers_or_refuses_coded(  # type: ignore[no-untyp
         except (CoreError, ClientCoreError):
             continue
         assert (result.kind, result.detail) == ("runbook", detail)
+
+
+@pytest.mark.parametrize("historical", [False, True])
+def test_every_source_detail_answers_or_refuses_coded(  # type: ignore[no-untyped-def]
+    tmp_path, historical
+) -> None:
+    from tests.core_support._support import initialize_local
+    from tests.test_service.test_subject_kinds import accept
+
+    from cruxible_client.contracts.authoring.inputs import SourceInput, lower_authoring_input
+    from cruxible_client.contracts.sources import WorkspaceSourceSpec
+
+    instance, _owner = initialize_local(tmp_path)
+    accept(
+        instance,
+        lower_authoring_input(
+            SourceInput(
+                kind="source",
+                source_id="doc-guide.md",
+                spec=WorkspaceSourceSpec(root="default", path="docs/guide.md"),
+                media_type="text/markdown",
+            )
+        ),
+    )
+    history = instance.accepted_history()
+    at = history[-2].oid if historical else None
+    for detail in GET_DETAILS_BY_KIND["source"]:
+        try:
+            result = service_playbill_get(
+                instance,
+                request=GetRequest(ref="Source:doc-guide.md", detail=detail, at=at),
+                access=_ACCESS,
+            )
+        except (CoreError, ClientCoreError):
+            continue
+        assert (result.kind, result.detail) == ("source", detail)
 
 
 @pytest.mark.parametrize(

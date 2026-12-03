@@ -50,6 +50,14 @@ if TYPE_CHECKING:
         WholeValueUnavailable,
     )
     from cruxible_client.authoring.signing import ApprovalSigner, LocalEd25519ApprovalSigner
+    from cruxible_client.authoring.source_file import (
+        SourceApplyResult,
+        SourceExportResult,
+        SourceFileError,
+        SourceMutationResult,
+        SourcePlan,
+        Sources,
+    )
     from cruxible_client.authoring.workspace import (
         WorkspaceError,
         observe_next_workspace,
@@ -84,6 +92,14 @@ if TYPE_CHECKING:
         ShownObject,
         TruncatedText,
     )
+    from cruxible_client.contracts.sources import (
+        RemoteSourceSpec,
+        SnapshotSourceSpec,
+        SourceListItem,
+        SourceListResponse,
+        SourceRegistration,
+        WorkspaceSourceSpec,
+    )
     from cruxible_client.contracts.write import (
         CaptureEvidence,
         ContractEvidence,
@@ -93,6 +109,8 @@ if TYPE_CHECKING:
         SectionEvidence,
         SelfEvidence,
         SlotRef,
+        SnapshotEvidence,
+        WriteSourceRegistration,
     )
     from cruxible_client.transport.http import CruxibleClient
 
@@ -154,10 +172,24 @@ __all__ = [
     "Evidence",
     "FileEvidence",
     "NoneValue",
+    "RemoteSourceSpec",
     "SectionEvidence",
     "SelfEvidence",
     "SlotRef",
+    "SnapshotEvidence",
+    "SnapshotSourceSpec",
+    "SourceApplyResult",
+    "SourceExportResult",
+    "SourceFileError",
+    "SourceListItem",
+    "SourceListResponse",
+    "SourceMutationResult",
+    "SourcePlan",
     "SourceRef",
+    "SourceRegistration",
+    "Sources",
+    "WorkspaceSourceSpec",
+    "WriteSourceRegistration",
     "ReadNode",
     "SubjectRef",
     "TypedRef",
@@ -255,10 +287,34 @@ def __getattr__(name: str) -> Any:
         "SectionEvidence",
         "SelfEvidence",
         "SlotRef",
+        "SnapshotEvidence",
+        "WriteSourceRegistration",
     }:
         from cruxible_client.contracts import write
 
         return getattr(write, name)
+    if name in {
+        "RemoteSourceSpec",
+        "SnapshotSourceSpec",
+        "SourceListItem",
+        "SourceListResponse",
+        "SourceRegistration",
+        "WorkspaceSourceSpec",
+    }:
+        from cruxible_client.contracts import sources
+
+        return getattr(sources, name)
+    if name in {
+        "SourceApplyResult",
+        "SourceExportResult",
+        "SourceFileError",
+        "SourceMutationResult",
+        "SourcePlan",
+        "Sources",
+    }:
+        from cruxible_client.authoring import source_file
+
+        return getattr(source_file, name)
     if name in {
         "KindNamespace",
         "World",

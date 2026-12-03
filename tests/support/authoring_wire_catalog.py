@@ -21,7 +21,7 @@ from cruxible_client.contracts.primitives import canonical_json
 
 AUTHORING_WIRE_CATALOG_VERSION = 1
 AUTHORING_WIRE_CONTRACT_CATALOG_DIGEST = (
-    "sha256:525747d9659bff0a9a62fe9a6a4b1aeb882b3f2137b5265b6f8a9c6522491729"
+    "sha256:6d87e3f187695c798582f88413061a7ef26052d8105ec8bdcf8b15b00122588a"
 )
 
 AUTHORING_WIRE_MODEL_NAMES = (
@@ -94,6 +94,9 @@ AUTHORING_WIRE_MODEL_NAMES = (
     "RunbookStepAuthoring",
     "SectionSelector",
     "SelfSourceBody",
+    "SnapshotSelectionObservation",
+    "SnapshotSelectionSelector",
+    "SourceAuthoringPayload",
     "SubjectAuthoringPayload",
     "SubjectCreationAuthoringPayload",
     "SubjectKindAuthoringPayload",

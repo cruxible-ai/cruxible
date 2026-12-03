@@ -598,14 +598,20 @@ class CruxibleClient:
         return self._parse_model(response, contracts.CasObjectResult)
 
     def open_capture_upload(
-        self, instance_id: str, *, byte_length: int, sha256: str, filename: str
+        self,
+        instance_id: str,
+        *,
+        byte_length: int,
+        sha256: str,
+        filename: str,
+        target: Literal["procedure", "cas"] = "procedure",
     ) -> _t.CaptureUploadSession:
         """Open an upload session for one file of exactly these bytes."""
 
         from cruxible_client.contracts.uploads import CaptureUploadOpenRequest, CaptureUploadSession
 
         request = CaptureUploadOpenRequest(
-            byte_length=byte_length, sha256=sha256, filename=filename
+            byte_length=byte_length, sha256=sha256, filename=filename, target=target
         )
         response = self._client.post(
             f"/api/v1/{instance_id}/uploads", json=request.model_dump(mode="json")
@@ -642,6 +648,77 @@ class CruxibleClient:
             json=request.model_dump(mode="json", exclude_none=True),
         )
         return self._parse_model(response, CaptureUploadCompleteResult)
+
+    def complete_capture_upload_cas(
+        self, instance_id: str, upload_id: str
+    ) -> contracts.CasObjectResult:
+        """Complete a CAS-targeted chunked upload and store its verified bytes in CAS."""
+
+        response = self._client.post(f"/api/v1/{instance_id}/uploads/{upload_id}/complete-cas")
+        return self._parse_model(response, contracts.CasObjectResult)
+
+    def upload_cas_bytes(
+        self, instance_id: str, content: bytes, *, filename: str = "snapshot.bin"
+    ) -> contracts.CasObjectResult:
+        """Store raw bytes in CAS: inline for <= 512 KiB, chunked /uploads for larger bodies."""
+
+        import hashlib
+
+        from cruxible_client.contracts.uploads import UPLOAD_PART_SIZE, sanitize_upload_filename
+
+        if len(content) <= UPLOAD_PART_SIZE:
+            return self.store_body(instance_id, content)
+        digest = "sha256:" + hashlib.sha256(content).hexdigest()
+        session = self.open_capture_upload(
+            instance_id,
+            byte_length=len(content),
+            sha256=digest,
+            filename=sanitize_upload_filename(filename),
+            target="cas",
+        )
+        for part in range(session.part_count):
+            start = part * session.part_size
+            end = min(len(content), start + session.part_size)
+            self.put_capture_upload_part(instance_id, session.upload_id, part, content[start:end])
+        return self.complete_capture_upload_cas(instance_id, session.upload_id)
+
+    def list_sources(
+        self,
+        instance_id: str,
+        *,
+        source_class: Literal["workspace", "remote", "snapshot"] | None = None,
+        include_retired: bool = False,
+        cited_only: bool = False,
+        source_id: str | None = None,
+        root: str | None = None,
+        path: str | None = None,
+        after: str | None = None,
+        limit: int = 200,
+        at: str | None = None,
+    ) -> Any:
+        """List governed SourceRegistrations (keyset-paged or O(1) id/locator seek)."""
+
+        from cruxible_client.contracts.sources import SourceListResponse
+
+        params: dict[str, Any] = {"limit": limit}
+        if source_class is not None:
+            params["source_class"] = source_class
+        if include_retired:
+            params["include_retired"] = "true"
+        if cited_only:
+            params["cited_only"] = "true"
+        if source_id is not None:
+            params["source_id"] = source_id
+        if root is not None:
+            params["root"] = root
+        if path is not None:
+            params["path"] = path
+        if after is not None:
+            params["after"] = after
+        if at is not None:
+            params["at"] = at
+        response = self._client.get(f"/api/v1/{instance_id}/sources", params=params)
+        return self._parse_model(response, SourceListResponse)
 
     def upload_capture(
         self,

@@ -34,6 +34,7 @@ from cruxible_client.contracts.authoring.models import (
     PreflightResult,
     RepairAlternative,
     ResolvedTriggerCaptureContract,
+    SnapshotSelectionObservation,
     TriggerAuthoringPayload,
     WorkingSelectionObservation,
     build_preflight_certificate,
@@ -803,6 +804,31 @@ def _claim_surface_diagnostics(
                             "select_occurrence",
                             "Select one 1-based occurrence of the working-source anchor.",
                             {"minimum": 1, "maximum": count},
+                        ),
+                    ),
+                )
+            )
+    elif isinstance(payload.source, SnapshotSelectionObservation):
+        snap_count = payload.source.selector.observed_occurrence_count
+        if (
+            snap_count is not None
+            and snap_count > 1
+            and payload.source.selector.selected_occurrence is None
+        ):
+            diagnostics.append(
+                _diagnostic(
+                    code="cruxible.authoring.working_selection_ambiguous",
+                    stage="source_binding",
+                    offending_element=f"{prefix}source.selector.selected_occurrence",
+                    message=(
+                        "The snapshot anchor occurred more than once and the "
+                        f"client did not select one of the {snap_count} occurrences."
+                    ),
+                    repairs=(
+                        _repair(
+                            "select_occurrence",
+                            "Select one 1-based occurrence of the snapshot anchor.",
+                            {"minimum": 1, "maximum": snap_count},
                         ),
                     ),
                 )

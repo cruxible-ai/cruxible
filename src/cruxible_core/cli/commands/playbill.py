@@ -46,11 +46,8 @@ from cruxible_client.authoring.examples import (
     document_example,
 )
 from cruxible_client.authoring.files import (
-    FileCatalogEdit,
-    catalog_file,
     compile_client_file_context,
     load_file_catalog,
-    remove_catalog_entry,
     root_aliases,
 )
 from cruxible_client.authoring.folder_identity import write_folder_identity
@@ -76,7 +73,6 @@ from cruxible_client.authoring.workspace import (
 )
 from cruxible_client.authoring.world_stub import render_world_stub_for, write_world_stub
 from cruxible_client.authoring.write_evidence import (
-    observe_changes,
     rebind_evidence,
 )
 from cruxible_client.compatibility import require_authoring_compatibility
@@ -191,9 +187,11 @@ from cruxible_client.contracts.write import (
     RetireRequest,
     SetChange,
     SetRequest,
+    SnapshotEvidence,
     SubjectRef,
     WriteOutcome,
     WriteRequest,
+    WriteSourceRegistration,
     as_write_request,
     capture_handle,
 )
@@ -601,12 +599,20 @@ def _compile_remote_context(
     repository_root: Path,
     aliases: dict[str, Path],
 ) -> FileCompilationBundle:
+    from cruxible_client.authoring.source_file import load_local_root_aliases
+
+    merged_aliases = {
+        name: path
+        for name, path in load_local_root_aliases(repository_root).items()
+        if name != "default"
+    }
+    merged_aliases.update(aliases)
     return compile_client_file_context(
         client,
         instance_id,
         catalog=catalog,
         repository_root=repository_root,
-        aliases=aliases,
+        aliases=merged_aliases,
     )
 
 
@@ -5087,138 +5093,6 @@ def check_files(
         click.echo("No catalogued Documents to check.")
 
 
-def _catalog_edit_root(repository_root: str | None) -> Path:
-    if repository_root is not None:
-        return Path(repository_root).expanduser().resolve()
-    resolution = _local_workspace_root(required="cruxible files add/remove")
-    _emit_git_workspace_note(resolution)
-    assert resolution.workspace_root is not None
-    return resolution.workspace_root
-
-
-def _echo_catalog_edit(result: FileCatalogEdit, *, output_json: bool) -> None:
-    if output_json:
-        _emit_json(result.model_dump(mode="json"))
-        return
-    if result.status == "removed":
-        suffix = (
-            " (it was the last entry; the catalog file is gone)" if result.catalog_removed else ""
-        )
-        click.echo(f"Removed file {result.name} from {result.catalog_path}{suffix}")
-        return
-    assert result.entry is not None
-    # A file with no Document is still a citable source and a projection target.
-    shape = (
-        f"Document {result.entry.document_id}"
-        if result.entry.is_document
-        else "no Document: cite it, or project blocks into it"
-    )
-    click.echo(
-        f"{result.status.capitalize()} file {result.name} -> {result.entry.locator} "
-        f"({shape}) in {result.catalog_path}"
-    )
-
-
-@files_group.command("add")
-@click.argument(
-    "path", nargs=-1, required=True, metavar="[NAME] PATH", type=click.Path(dir_okay=False)
-)
-@click.option("--document-id", default=None, help="The Document this file compiles to.")
-@click.option("--document-kind", default=None, help="The Document's kind (with --document-id).")
-@click.option("--title", default=None, help="The Document's title (with --document-id).")
-@click.option(
-    "--media-type",
-    default=None,
-    help="The Document's media type (default: from the file suffix, e.g. text/markdown).",
-)
-@click.option(
-    "--scope",
-    "governance_scope",
-    multiple=True,
-    help="A governance scope the Document is in (repeatable; with --document-id).",
-)
-@click.option(
-    "--required-tier",
-    type=click.Choice(["governed_write", "graph_write", "admin"]),
-    default=None,
-    help="The tier activating the Document needs (default graph_write).",
-)
-@click.option("--public-uri", default=None, help="A public URI for the Document.")
-@click.option("--replace", is_flag=True, help="Update NAME's entry when it is already catalogued.")
-@click.option(
-    "--root",
-    "repository_root",
-    default=None,
-    help="Workspace root the catalog belongs to (default: this workspace folder).",
-)
-@json_option
-@handle_errors
-def add_file(
-    path: tuple[str, ...],
-    document_id: str | None,
-    document_kind: str | None,
-    title: str | None,
-    media_type: str | None,
-    governance_scope: tuple[str, ...],
-    required_tier: str | None,
-    public_uri: str | None,
-    replace: bool,
-    repository_root: str | None,
-    output_json: bool,
-) -> None:
-    """Catalogue PATH under NAME in the workspace's .cruxible/files.yaml.
-
-    NAME is the stable source name evidence is cited under (`--evidence-file
-    PATH#ANCHOR` resolves through it); left out, it is doc-<path>, the name a
-    write citing the file gives it. With --document-id, --document-kind,
-    --title and --scope the entry also declares the Document it compiles to
-    (files compile, files propose); without them the file is still a source
-    to cite and a page to project blocks into, just not a Document. The
-    whole catalog is validated before the file is rewritten: an existing NAME
-    refuses unless --replace, and a partial Document or a duplicate Document
-    target refuses. Writes only the catalog file (commit it with Git, if you use Git).
-    """
-
-    # NAME is optional and comes first: one argument is PATH, two are NAME PATH.
-    if len(path) > 2:
-        raise click.UsageError("files add takes PATH, or NAME PATH")
-    result = catalog_file(
-        _catalog_edit_root(repository_root),
-        name=path[0] if len(path) == 2 else None,
-        path=Path(path[-1]),
-        document_id=document_id,
-        document_kind=document_kind,
-        title=title,
-        media_type=media_type,
-        governance_scope=governance_scope,
-        required_tier=cast(Any, required_tier),
-        public_uri=public_uri,
-        replace=replace,
-    )
-    _echo_catalog_edit(result, output_json=output_json)
-
-
-@files_group.command("remove")
-@click.argument("name")
-@click.option(
-    "--root",
-    "repository_root",
-    default=None,
-    help="Workspace root the catalog belongs to (default: this workspace folder).",
-)
-@json_option
-@handle_errors
-def remove_file(name: str, repository_root: str | None, output_json: bool) -> None:
-    """Remove NAME's entry from the workspace's .cruxible/files.yaml.
-
-    Evidence already cited under NAME keeps its retained passage; new
-    citations of the file stop resolving. Writes only the catalog file.
-    """
-
-    result = remove_catalog_entry(_catalog_edit_root(repository_root), name=name)
-    _echo_catalog_edit(result, output_json=output_json)
-
-
 @files_group.command("propose")
 @click.option(
     "--bundle",
@@ -6680,13 +6554,13 @@ def authoring_example_command(
     Input kind family: claim | procedure |
     subject | subject_kind | subject_succession | query_definition |
     approval_policy | procedure_runtime_policy | procedure_mandate |
-    line | trigger | runbook | contract | capability | change_set (tagless).
+    line | trigger | runbook | source | contract | capability | change_set (tagless).
 
     \b
     Change-set member kind family: claim | claim_type | claim_type_succession |
     claim_retirement | subject | subject_kind | subject_succession |
-    query_definition | procedure_mandate | line | trigger | runbook | contract |
-    capability | procedure.
+    query_definition | procedure_mandate | line | trigger | runbook | source |
+    contract | capability | procedure.
     claim_type, claim_type_succession and
     claim_retirement are member kinds only -- none is a top-level input.
     approval_policy and procedure_runtime_policy are the reverse: the member
@@ -6844,20 +6718,49 @@ def bind_authoring_selection(
     parsed_input = _read_authoring_input(payload_file)
     if not isinstance(parsed_input, ClaimInput):
         raise click.ClickException("authoring bind accepts only a claim input")
-    payload = bind_catalogued_selection_input(
-        parsed_input,
-        workspace=workspace,
-        path=Path(source_path).expanduser().resolve(),
-        anchor=anchor,
-        window_lines=window_lines,
-        occurrence=occurrence,
+
+    from cruxible_client.authoring.bind import (
+        AuthoringBindAmbiguityError,
+        AuthoringBindAnchorNotFoundError,
+        AuthoringBindError,
     )
-    result = _server_call(
-        lambda client, instance_id: client.compile_authoring(
+
+    local_resolved = None
+    try:
+        local_resolved = bind_catalogued_selection_input(
+            parsed_input,
+            workspace=workspace,
+            path=Path(source_path).expanduser().resolve(),
+            anchor=anchor,
+            window_lines=window_lines,
+            occurrence=occurrence,
+        )
+    except (AuthoringBindAnchorNotFoundError, AuthoringBindAmbiguityError):
+        raise
+    except AuthoringBindError:
+        local_resolved = None
+
+    def _bind_and_compile(client: Any, instance_id: str) -> Any:
+        payload = local_resolved
+        if payload is None:
+            payload = bind_catalogued_selection_input(
+                parsed_input,
+                workspace=workspace,
+                path=Path(source_path).expanduser().resolve(),
+                anchor=anchor,
+                window_lines=window_lines,
+                occurrence=occurrence,
+                client=client,
+                instance_id=instance_id,
+            )
+        return client.compile_authoring(
             instance_id,
             payload=payload.model_dump(mode="json"),
             intent_id=None,
-        ),
+        )
+
+    result = _server_call(
+        _bind_and_compile,
         command_name="cruxible authoring bind",
     )
     _emit_json(result.model_dump(mode="json"))
@@ -7142,6 +7045,7 @@ class _WriteFileV1(BaseModel):
     )
     changes: list[Change] = Field(default_factory=list, max_length=500)
     docs: list[DocOp] = Field(default_factory=list, max_length=500)
+    sources: list[WriteSourceRegistration] = Field(default_factory=list, max_length=500)
 
 
 def _write_options(function: Callable[..., Any]) -> Callable[..., Any]:
@@ -7237,11 +7141,23 @@ def _evidence_option_value(
     capture: str | None,
     workspace_root: str,
     contract: str | None = None,
+    *,
+    evidence_snapshot: str | None = None,
+    snapshot_id: str | None = None,
+    snapshot_section: str | None = None,
+    snapshot_replace: bool = False,
 ) -> dict[str, Any] | None:
+    if evidence_snapshot is None and (
+        snapshot_id is not None or snapshot_section is not None or snapshot_replace
+    ):
+        raise click.UsageError(
+            "--snapshot-id, --snapshot-section, and --snapshot-replace require --evidence-snapshot"
+        )
     given = [
         flag
         for flag, value in (
             ("--evidence-file", evidence_file),
+            ("--evidence-snapshot", evidence_snapshot),
             ("--capture", capture),
             ("--evidence-contract", contract),
         )
@@ -7253,6 +7169,25 @@ def _evidence_option_value(
         return {"kind": "capture", "capture": capture}
     if contract is not None:
         return {"kind": "contract", "contract": contract}
+    if evidence_snapshot is not None:
+        parsed_section = (
+            tuple(part.strip() for part in snapshot_section.split("/") if part.strip())
+            if snapshot_section is not None
+            else None
+        )
+        try:
+            snapped = SnapshotEvidence.parse(
+                evidence_snapshot,
+                source_id=snapshot_id,
+                section=parsed_section,
+                replace=snapshot_replace,
+            )
+        except ValidationError as exc:
+            raise click.UsageError(
+                f"--evidence-snapshot {evidence_snapshot!r}: PATH, PATH#ANCHOR, PATH:LINE, "
+                f"PATH:START-END, or SOURCE_ID ({exc.errors(include_url=False)[0]['msg']})"
+            ) from None
+        return snapped.model_dump(mode="json", exclude={"observation"})
     if evidence_file is None:
         return None
     # Read on this side by the workspace write (_workspace_write), as write does.
@@ -7361,8 +7296,31 @@ def _section_option_value(
     help=(
         "PATH#ANCHOR: cite text found once in a workspace file; or PATH:LINE / "
         "PATH:START-END: cite those lines, read here and checked to occur once. The "
-        "write catalogues the file if it is not yet."
+        "write registers the file in the ledger if it is not yet."
     ),
+)
+@click.option(
+    "--evidence-snapshot",
+    default=None,
+    help=(
+        "PATH[#ANCHOR|:LINE|:START-END] or SOURCE_ID[#ANCHOR|:LINES]: snapshot an "
+        "external/local file into CAS (or cite a registered snapshot) in one atomic write."
+    ),
+)
+@click.option(
+    "--snapshot-id",
+    default=None,
+    help="With --evidence-snapshot: explicit source_id for an updatable named snapshot slot.",
+)
+@click.option(
+    "--snapshot-section",
+    default=None,
+    help="With --evidence-snapshot: Markdown Heading/Path to cite inside a UTF-8 snapshot.",
+)
+@click.option(
+    "--snapshot-replace",
+    is_flag=True,
+    help="With --evidence-snapshot --snapshot-id: replace an existing named snapshot slot.",
 )
 @click.option(
     "--capture",
@@ -7402,7 +7360,7 @@ def _section_option_value(
     default=".",
     show_default=True,
     type=click.Path(file_okay=False),
-    help="Workspace whose file catalog --evidence-file and --section read.",
+    help="Workspace whose files --evidence-file and --section read.",
 )
 @_write_options
 @handle_errors
@@ -7413,6 +7371,10 @@ def set_value(
     none_: bool,
     because: str,
     evidence_file: str | None,
+    evidence_snapshot: str | None,
+    snapshot_id: str | None,
+    snapshot_section: str | None,
+    snapshot_replace: bool,
     capture: str | None,
     evidence_contract: str | None,
     section_ref: str | None,
@@ -7454,6 +7416,7 @@ def set_value(
         own_words,
         others=(
             ("--evidence-file", evidence_file),
+            ("--evidence-snapshot", evidence_snapshot),
             ("--capture", capture),
             ("--evidence-contract", evidence_contract),
         ),
@@ -7467,7 +7430,16 @@ def set_value(
             "value": {"none": None} if none_ else value,
             "because": because,
             "evidence": section_evidence
-            or _evidence_option_value(evidence_file, capture, workspace_root, evidence_contract),
+            or _evidence_option_value(
+                evidence_file,
+                capture,
+                workspace_root,
+                evidence_contract,
+                evidence_snapshot=evidence_snapshot,
+                snapshot_id=snapshot_id,
+                snapshot_section=snapshot_section,
+                snapshot_replace=snapshot_replace,
+            ),
             "role": role,
             "contend": contend,
             "expect": () if expect_absent else _expect_option_value(expect),
@@ -7478,7 +7450,7 @@ def set_value(
         },
         example='cruxible set dev.item/tidy-cli status done --because "Shipped."',
     )
-    if evidence_file is not None or section_evidence is not None:
+    if evidence_file is not None or evidence_snapshot is not None or section_evidence is not None:
         written = as_write_request(request)
         if docs:
             # The append the section evidence cites, in the same change set.
@@ -7490,10 +7462,7 @@ def set_value(
         _workspace_write(
             written,
             workspace_root=workspace_root,
-            send=lambda observed: _server_call(
-                lambda client, instance_id: client.write(instance_id, request=observed),
-                command_name="cruxible set",
-            ),
+            command_name="cruxible set",
             output_json=output_json,
         )
         return
@@ -7522,8 +7491,31 @@ def set_value(
     help=(
         "PATH#ANCHOR: cite text found once in a workspace file; or PATH:LINE / "
         "PATH:START-END: cite those lines, read here and checked to occur once. The "
-        "write catalogues the file if it is not yet."
+        "write registers the file in the ledger if it is not yet."
     ),
+)
+@click.option(
+    "--evidence-snapshot",
+    default=None,
+    help=(
+        "PATH[#ANCHOR|:LINE|:START-END] or SOURCE_ID[#ANCHOR|:LINES]: snapshot an "
+        "external/local file into CAS (or cite a registered snapshot) in one atomic write."
+    ),
+)
+@click.option(
+    "--snapshot-id",
+    default=None,
+    help="With --evidence-snapshot: explicit source_id for an updatable named snapshot slot.",
+)
+@click.option(
+    "--snapshot-section",
+    default=None,
+    help="With --evidence-snapshot: Markdown Heading/Path to cite inside a UTF-8 snapshot.",
+)
+@click.option(
+    "--snapshot-replace",
+    is_flag=True,
+    help="With --evidence-snapshot --snapshot-id: replace an existing named snapshot slot.",
 )
 @click.option(
     "--capture",
@@ -7561,7 +7553,7 @@ def set_value(
     default=".",
     show_default=True,
     type=click.Path(file_okay=False),
-    help="Workspace whose file catalog --evidence-file and --section read.",
+    help="Workspace whose files --evidence-file and --section read.",
 )
 @_write_options
 @handle_errors
@@ -7572,6 +7564,10 @@ def add_value(
     none_: bool,
     because: str,
     evidence_file: str | None,
+    evidence_snapshot: str | None,
+    snapshot_id: str | None,
+    snapshot_section: str | None,
+    snapshot_replace: bool,
     capture: str | None,
     evidence_contract: str | None,
     section_ref: str | None,
@@ -7602,6 +7598,7 @@ def add_value(
         own_words,
         others=(
             ("--evidence-file", evidence_file),
+            ("--evidence-snapshot", evidence_snapshot),
             ("--capture", capture),
             ("--evidence-contract", evidence_contract),
         ),
@@ -7619,7 +7616,14 @@ def add_value(
                     "value": {"none": value} if none_ else value,
                     "evidence": section_evidence
                     or _evidence_option_value(
-                        evidence_file, capture, workspace_root, evidence_contract
+                        evidence_file,
+                        capture,
+                        workspace_root,
+                        evidence_contract,
+                        evidence_snapshot=evidence_snapshot,
+                        snapshot_id=snapshot_id,
+                        snapshot_section=snapshot_section,
+                        snapshot_replace=snapshot_replace,
                     ),
                     "role": role,
                     "expect_absent": expect_absent,
@@ -7638,10 +7642,7 @@ def add_value(
     _workspace_write(
         request,
         workspace_root=workspace_root,
-        send=lambda observed: _server_call(
-            lambda client, instance_id: client.write(instance_id, request=observed),
-            command_name="cruxible add",
-        ),
+        command_name="cruxible add",
         output_json=output_json,
     )
 
@@ -7739,13 +7740,34 @@ def retire(
     "--file",
     "file_anchor",
     default=None,
-    help="FILE#ANCHOR: the text, found once in a catalogued file, the Claim rests on now.",
+    help="FILE#ANCHOR: the text, found once in a workspace file, the Claim rests on now.",
 )
 @click.option(
     "--section",
     "section_ref",
     default=None,
     help="FILE#Heading/Path: the section the Claim rests on now (FILE# for the preamble).",
+)
+@click.option(
+    "--snapshot",
+    "snapshot_ref",
+    default=None,
+    help="PATH[#ANCHOR|:LINES] or SOURCE_ID[#ANCHOR|:LINES]: snapshot evidence to rebind onto.",
+)
+@click.option(
+    "--snapshot-id",
+    default=None,
+    help="With --snapshot: explicit source_id for an updatable named snapshot slot.",
+)
+@click.option(
+    "--snapshot-section",
+    default=None,
+    help="With --snapshot: Markdown Heading/Path to cite inside a UTF-8 snapshot.",
+)
+@click.option(
+    "--snapshot-replace",
+    is_flag=True,
+    help="With --snapshot --snapshot-id: replace an existing named snapshot slot.",
 )
 @click.option(
     "--capture",
@@ -7764,7 +7786,7 @@ def retire(
     default=".",
     show_default=True,
     type=click.Path(file_okay=False),
-    help="Workspace whose file catalog FILE is read through.",
+    help="Workspace whose files FILE is read through.",
 )
 @_write_options
 @handle_errors
@@ -7774,6 +7796,10 @@ def rebind(
     because: str,
     file_anchor: str | None,
     section_ref: str | None,
+    snapshot_ref: str | None,
+    snapshot_id: str | None,
+    snapshot_section: str | None,
+    snapshot_replace: bool,
     capture_ref: str | None,
     citation: str | None,
     workspace_root: str,
@@ -7786,7 +7812,7 @@ def rebind(
 
     The statement stays as it is: the named citation is replaced by the new
     one, recorded as one revision of the same Claim (history shows it as
-    rebound). FILE is a catalogued file's path or its catalog name. --capture
+    rebound). FILE is a workspace file's path or source name. --capture
     replaces a Capture citation with a fresh Capture under the same contract,
     which is how a Claim whose Capture was erased moves onto a new
     observation. A value that changed is restated with set; a Claim that no
@@ -7803,15 +7829,25 @@ def rebind(
         raise click.UsageError(
             "--from-capture moves Claims onto a fresh Capture: pass --capture NEW and no --citation"
         )
+    if snapshot_ref is None and (
+        snapshot_id is not None or snapshot_section is not None or snapshot_replace
+    ):
+        raise click.UsageError(
+            "--snapshot-id, --snapshot-section, and --snapshot-replace require --snapshot"
+        )
     try:
         evidence = rebind_evidence(
             file=file_anchor,
             section=section_ref,
             capture=capture_ref,
+            snapshot=snapshot_ref,
+            snapshot_id=snapshot_id,
+            snapshot_section=snapshot_section,
+            snapshot_replace=snapshot_replace,
             workspace=Path(workspace_root),
         )
     except ValueError as exc:
-        raise click.UsageError(f"--file / --section / --capture: {exc}") from None
+        raise click.UsageError(f"--file / --section / --snapshot / --capture: {exc}") from None
     change: dict[str, object] = {"op": "rebind", "evidence": evidence}
     if from_capture is not None:
         change["from_capture"] = from_capture
@@ -7834,17 +7870,12 @@ def rebind(
             '--section docs/acme.md#Pricing --because "The price moved to its own section."'
         ),
     )
-    try:
-        observed = request.model_copy(
-            update={"changes": observe_changes(request.changes, workspace=Path(workspace_root))}
-        )
-    except (ValidationError, CoreError, ValueError) as exc:
-        raise click.UsageError(f"{file_anchor or section_ref or capture_ref}: {exc}") from None
-    outcome = _server_call(
-        lambda client, instance_id: client.write(instance_id, request=observed),
+    _workspace_write(
+        request,
+        workspace_root=workspace_root,
         command_name="cruxible rebind",
+        output_json=output_json,
     )
-    _finish_write(outcome, output_json=output_json)
 
 
 @playbill_group.command("write")
@@ -7946,6 +7977,7 @@ def write_changes(
         {
             "changes": changes,
             "docs": parsed.docs,
+            "sources": parsed.sources,
             "subject": parsed.subject,
             "because": rationale,
             "dry_run": dry_run,
@@ -7957,10 +7989,7 @@ def write_changes(
     _workspace_write(
         request,
         workspace_root=workspace_root,
-        send=lambda observed: _server_call(
-            lambda client, instance_id: client.write(instance_id, request=observed),
-            command_name="cruxible write",
-        ),
+        command_name="cruxible write",
         output_json=output_json,
     )
 
@@ -7969,23 +7998,37 @@ def _workspace_write(
     request: WriteRequest,
     *,
     workspace_root: str,
-    send: Callable[[WriteRequest], WriteOutcome],
+    command_name: str = "cruxible write",
+    send: Callable[[WriteRequest], WriteOutcome] | None = None,
     output_json: bool,
 ) -> None:
-    """Send a write through the workspace seam: cited files are read (and catalogued) here."""
+    """Send a write through the workspace seam: cited files/snapshots are observed here."""
 
     from cruxible_client.contracts.errors import WriteRefusalError
-    from cruxible_core.cli.commands._common import _echo_refusal
+    from cruxible_core.cli.commands._common import _echo_refusal, _get_client
 
     submitted = False
 
-    def submit(observed: WriteRequest) -> WriteOutcome:
+    def _lazy_client() -> tuple[Any, str]:
+        return _get_client(), _require_instance_id()
+
+    def _submit(observed: WriteRequest) -> WriteOutcome:
         nonlocal submitted
         submitted = True
-        return send(observed)
+        if send is not None:
+            return send(observed)
+        return _server_call(
+            lambda client, instance_id: client.write(instance_id, request=observed),
+            command_name=command_name,
+        )
 
     try:
-        outcome = write_workspace(request, workspace=Path(workspace_root), submit=submit)
+        outcome = write_workspace(
+            request,
+            workspace=Path(workspace_root),
+            submit=_submit,
+            client_factory=None if send is not None else _lazy_client,
+        )
     except WriteRefusalError as exc:
         # A write refused while observing files never reached the daemon.
         if submitted or output_json:
@@ -8081,14 +8124,10 @@ def note(
         ),
     )
 
-    def submit(observed: WriteRequest) -> WriteOutcome:
-        return _server_call(
-            lambda client, instance_id: client.write(instance_id, request=observed),
-            command_name="cruxible note",
-        )
-
-    _finish_write(
-        write_workspace(request, workspace=Path(workspace_root), submit=submit),
+    _workspace_write(
+        request,
+        workspace_root=workspace_root,
+        command_name="cruxible note",
         output_json=output_json,
     )
 
@@ -8199,10 +8238,7 @@ def link(
         _workspace_write(
             request,
             workspace_root=workspace_root,
-            send=lambda observed: _server_call(
-                lambda client, instance_id: client.write(instance_id, request=observed),
-                command_name="cruxible link",
-            ),
+            command_name="cruxible link",
             output_json=output_json,
         )
         return
@@ -8313,35 +8349,42 @@ def backlinks(
     if (ref is None) == (section_ref is None):
         raise click.UsageError("pass REF, or --section FILE#Heading/Path")
     workspace = Path(workspace_root)
-    fields: dict[str, Any] = {"ref": ref}
+    section_parts: tuple[str, tuple[str, ...]] | None = None
     if section_ref is not None:
         path, mark, rest = section_ref.partition("#")
         heading = tuple(item for item in rest.split("/") if item)
         if not path or not mark or not heading:
             raise click.UsageError("--section takes FILE#Heading/Path")
-        fields = {"file": section_source(workspace, path), "section": heading}
-    try:
-        request = BacklinksRequest(
-            **fields,
-            limit=limit,
-            cursor=cursor,
-            at=at_oid,
-            surface="cli",
-            full_ids=full_ids_requested(),
-        )
-    except ValidationError as exc:
-        raise click.UsageError(str(exc)) from None
-    result = observe_drift(
-        _server_call(
-            lambda client, instance_id: client.backlinks(instance_id, request=request),
-            command_name="cruxible backlinks",
-        ),
-        workspace,
-    )
+        section_parts = (path, heading)
+
+    def _run_backlinks(client: Any, instance_id: str) -> tuple[Any, Mapping[str, str]]:
+        fields: dict[str, Any] = {"ref": ref}
+        if section_parts is not None:
+            src_path, heading = section_parts
+            fields = {
+                "file": section_source(workspace, src_path, client=client, instance_id=instance_id),
+                "section": heading,
+            }
+        try:
+            req = BacklinksRequest(
+                **fields,
+                limit=limit,
+                cursor=cursor,
+                at=at_oid,
+                surface="cli",
+                full_ids=full_ids_requested(),
+            )
+        except ValidationError as exc:
+            raise click.UsageError(str(exc)) from None
+        raw = client.backlinks(instance_id, request=req)
+        observed = observe_drift(raw, workspace, client=client, instance_id=instance_id)
+        paths = _display_file_paths(workspace, client=client, instance_id=instance_id)
+        return observed, paths
+
+    result, file_paths = _server_call(_run_backlinks, command_name="cruxible backlinks")
     if output_json:
         _emit_json(result.model_dump(mode="json", exclude_none=True))
         return
-    file_paths = _display_file_paths(workspace)
     click.echo(
         f"backlinks of {file_ref_shown(result.target, file_paths)} "
         f"(generation {result.coordinate.generation}, "
@@ -8378,7 +8421,19 @@ def section_read(locator: str, workspace_root: str, output_json: bool) -> None:
     from cruxible_core.cli.commands._common import _echo_refusal
 
     try:
-        result = read_section(Path(workspace_root), locator)
+        try:
+            result = _server_call(
+                lambda client, instance_id: read_section(
+                    Path(workspace_root),
+                    locator,
+                    client=client,
+                    instance_id=instance_id,
+                ),
+                command_name="cruxible section",
+            )
+        except click.UsageError:
+            # Unconfigured / offline workspace with no target instance falls back locally.
+            result = read_section(Path(workspace_root), locator)
     except SectionReadError as exc:
         _echo_refusal(
             "not read",

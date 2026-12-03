@@ -421,6 +421,36 @@ class PlaybillInstanceManager:
             ),
         )
 
+    def body_upload_store(self, instance_id: str) -> CaptureUploadStore:
+        """CAS-only chunked upload sessions for snapshots and raw bodies.
+
+        Staged inside the instance's daemon-owned exhaust area so local and
+        cloud daemons accept chunked snapshot uploads without needing an
+        external ``upload_root``. Never passed to ``WorkspaceFileReader``.
+        """
+
+        managed_root, _trust_path, _attached = self._paths(instance_id)
+        config = self.provider_runtime_operator().config
+        staging = managed_root / "exhaust" / "body-uploads"
+        staging.parent.mkdir(parents=True, exist_ok=True)
+        return CaptureUploadStore(
+            staging,
+            instance_id,
+            UploadLimits(
+                max_bytes=config.upload_max_bytes,
+                session_seconds=config.upload_session_seconds,
+                max_open_sessions=config.upload_max_open_sessions,
+            ),
+        )
+
+    def upload_store_for_session(self, instance_id: str, upload_id: str) -> CaptureUploadStore:
+        """Locate the store (CAS-only or Procedure) that owns ``upload_id``."""
+
+        cas_store = self.body_upload_store(instance_id)
+        if cas_store.has_session(upload_id):
+            return cas_store
+        return self.upload_store(instance_id)
+
     def upload_file_reader(self, instance_id: str, staging_root: Path) -> WorkspaceFileReader:
         """The workspace reader for one upload's run: its staging root is the only root."""
 

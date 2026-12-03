@@ -332,6 +332,7 @@ class AuthoringIntentCoordinator:
         canonical_timestamp: str,
         reference_expectations: tuple[AuthoringExpectation, ...] | None = None,
         intent_id: str | None = None,
+        dry_run_snapshot_sizes: Mapping[str, int] | None = None,
     ) -> tuple[AuthoringIntent, ComputedPreflight]:
         """Preflight one payload exactly as submit would, and write nothing.
 
@@ -350,7 +351,7 @@ class AuthoringIntentCoordinator:
         # A preview refuses exactly the actor a create would.
         require_authoring_principal(self.instance, actor.actor_id)
         with (
-            dry_run_bodies(),
+            dry_run_bodies(virtual_sizes=dry_run_snapshot_sizes),
             read_request(self.instance),
             detached_history_reads(),
             self.instance.capture_verification_request(),

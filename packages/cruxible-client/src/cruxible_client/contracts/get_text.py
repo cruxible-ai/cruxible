@@ -56,6 +56,7 @@ _NAMED_FAMILIES = {
     "lines/": "Line",
     "triggers/": "Trigger",
     "runbooks/": "Runbook",
+    "sources/": "Source",
     "documents/": "Document",
     "notes/": "Note",
     "resolution-contracts/": "ResolutionContract",

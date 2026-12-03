@@ -313,21 +313,35 @@ def _local_workspace_root(
     )
 
 
-def _display_file_paths(workspace: Path | None = None) -> Mapping[str, str]:
-    """The workspace catalog's file names to paths, read once for one command's text.
+def _display_file_paths(
+    workspace: Path | None = None,
+    *,
+    client: Any = None,
+    instance_id: str | None = None,
+) -> Mapping[str, str]:
+    """Registered workspace source IDs to local display paths, read once for one command's text.
 
     Text names a cited file by its path; JSON keeps the stored name. ``workspace``
     is the command's own ``--workspace-root``; without one, the workspace around
-    the CWD. No workspace or catalog maps nothing, and text shows names.
+    the CWD. No workspace or registered sources maps nothing, and text shows names.
     """
 
     from cruxible_client.authoring.selectors import catalog_file_paths
+    from cruxible_client.authoring.source_file import resolve_workspace_sources
 
     if workspace is None:
         try:
             workspace = _local_workspace_root(fallback_to_start=False).workspace_root
         except click.UsageError:
             return {}
+    if workspace is None:
+        return {}
+    resolved = resolve_workspace_sources(workspace, client=client, instance_id=instance_id)
+    if resolved:
+        paths = {sid: shown for sid, (shown, _local) in resolved.items()}
+        for sid, shown in catalog_file_paths(workspace).items():
+            paths.setdefault(sid, shown)
+        return paths
     return catalog_file_paths(workspace)
 
 
@@ -483,16 +497,33 @@ def get_by_ref(
             raise click.UsageError("--output writes a Document body; pass --detail body")
         _write_body(request, Path(output_path), whole=byte_range is None)
         return
-    result = _server_call(
-        lambda client, instance_id: client.get(instance_id, request=request),
+
+    def _get_with_context(client: Any, instance_id: str) -> tuple[Any, Mapping[str, str] | None]:
+        res = client.get(instance_id, request=request)
+        if res.backlinks is not None or res.notes is not None or res.kind == "subject":
+            from cruxible_client.authoring.backlink_sections import observe_get_drift
+
+            # Section rows and note pointers checked against the workspace here,
+            # as `backlinks` does.
+            res = observe_get_drift(res, Path("."), client=client, instance_id=instance_id)
+        names_files = (
+            res.evidence is not None
+            or res.backlinks is not None
+            or getattr(res, "notes", None) is not None
+            or bool(getattr(res.card, "notes", ()))
+            or bool(getattr(res.card, "cited", ()))
+        )
+        file_paths = (
+            _display_file_paths(Path("."), client=client, instance_id=instance_id)
+            if names_files
+            else None
+        )
+        return res, file_paths
+
+    result, resolved_file_paths = _server_call(
+        _get_with_context,
         command_name="cruxible get",
     )
-    if result.backlinks is not None or result.notes is not None or result.kind == "subject":
-        from cruxible_client.authoring.backlink_sections import observe_get_drift
-
-        # Section rows and note pointers checked against the workspace here,
-        # as `backlinks` does.
-        result = observe_get_drift(result, Path("."))
     proof = result.proof
     claim_summary = result.kind == "claim" and result.detail == "proof" and not proof_full
     context = (
@@ -518,7 +549,11 @@ def get_by_ref(
         ):
             echo_human(line)
         return
-    _emit_get_text(result, evidence_erased=_stale_claim_evidence_erased(request, result))
+    _emit_get_text(
+        result,
+        evidence_erased=_stale_claim_evidence_erased(request, result),
+        file_paths=resolved_file_paths,
+    )
     if result.next_cursor is not None:
         narrowed = "" if field_name is None else f" --field {shlex.quote(field_name)}"
         click.echo(
@@ -632,7 +667,12 @@ def _stale_claim_evidence_erased(request: Any, result: Any) -> bool:
     return evidence is not None and any(item.erased is not None for item in evidence.captures)
 
 
-def _emit_get_text(result: Any, *, evidence_erased: bool = False) -> None:
+def _emit_get_text(
+    result: Any,
+    *,
+    evidence_erased: bool = False,
+    file_paths: Mapping[str, str] | None = None,
+) -> None:
     """Print one ``get`` answer through the shared renderer; ``--json`` carries it whole.
 
     ``evidence_erased`` marks a stale Claim's verdict as read from erased evidence.
@@ -648,10 +688,13 @@ def _emit_get_text(result: Any, *, evidence_erased: bool = False) -> None:
         or bool(getattr(result.card, "cited", ()))
     )
     structured_card_ids = result.card is not None and result.kind in {"subject", "claim"}
+    shown_paths = (
+        file_paths if file_paths is not None else (_display_file_paths() if names_files else None)
+    )
     text = render_get(
         result,
         evidence_erased=evidence_erased,
-        file_paths=_display_file_paths() if names_files else None,
+        file_paths=shown_paths,
         short_id=(
             (lambda value: short_handles(value, (value,)))
             if structured_card_ids and handles_shown()

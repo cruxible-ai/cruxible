@@ -681,8 +681,7 @@ def test_file_without_a_catalog_names_the_call_that_creates_it(
     with pytest.raises(SourceSelectionError) as caught:
         cx.file("notes.md")
     assert caught.value.code == "cruxible.sdk.source_selection_refused"
-    assert 'cx.files.add("notes.md")' in str(caught.value)
-    assert "files.yaml" in str(caught.value)
-    cx.files.add("notes.md")
-    assert (workspace / ".cruxible" / "files.yaml").is_file()
+    assert 'cx.sources.add("notes.md")' in str(caught.value)
+    cx.sources.add("notes.md")
+    assert not (workspace / ".cruxible" / "files.yaml").exists()
     assert cx.file("notes.md").anchor("Ships Friday").source_id == "doc-notes.md"

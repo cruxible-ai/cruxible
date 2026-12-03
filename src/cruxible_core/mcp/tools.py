@@ -18,6 +18,7 @@ from cruxible_client.authoring.links import GuidanceLinkOutcome
 from cruxible_client.contracts.attestations import ApprovalAttestation
 from cruxible_client.contracts.authoring.models import (
     BlockDetachResult,
+    SnapshotSelectionObservation,
     WorkingSelectionObservation,
 )
 from cruxible_client.contracts.authoring_landing import AuthoringAccept
@@ -93,7 +94,6 @@ from cruxible_client.contracts.write import (
     CreateChange,
     CreatedSubject,
     CreateKey,
-    Evidence,
     ExpectedValue,
     FileEvidence,
     NoneValue,
@@ -104,6 +104,7 @@ from cruxible_client.contracts.write import (
     SelfEvidence,
     SetChange,
     SlotRef,
+    SnapshotEvidence,
     SubjectRef,
     SubjectTarget,
     WriteAccept,
@@ -216,8 +217,29 @@ class McpFileEvidence(FileEvidence):
     observation: SkipJsonSchema[WorkingSelectionObservation | None] = None
 
 
+class McpSnapshotEvidence(SnapshotEvidence):
+    """Cite an external file or registered CAS snapshot Source."""
+
+    snapshot: str | None = Field(default=None, min_length=1, exclude_if=lambda value: value is None)
+    source_id: str | None = Field(
+        default=None, min_length=1, exclude_if=lambda value: value is None
+    )
+    lines: Annotated[
+        tuple[int, int] | None,
+        WithJsonSchema({"type": ["integer", "array"], "items": {"type": "integer"}}),
+    ] = Field(
+        default=None, exclude_if=lambda value: value is None, json_schema_extra=bare_json_schema
+    )
+    observation: SkipJsonSchema[SnapshotSelectionObservation | None] = None
+
+
 _EvidenceUnion = Annotated[
-    SelfEvidence | CaptureEvidence | McpFileEvidence | ContractEvidence | McpSectionEvidence,
+    SelfEvidence
+    | CaptureEvidence
+    | McpFileEvidence
+    | ContractEvidence
+    | McpSectionEvidence
+    | McpSnapshotEvidence,
     Field(discriminator="kind"),
 ]
 _EVIDENCE_DEFAULT = "Default: the write's `because` as self evidence."
@@ -299,7 +321,7 @@ class McpRebindChange(RebindChange):
     # Capture-wide re-bind (which needs one) is not offered here.
     from_capture: SkipJsonSchema[str | None] = None
     citation: str | None = Field(default=None, description="Its 12+ hex; default: one of FILE.")
-    evidence: McpFileEvidence | McpSectionEvidence
+    evidence: McpFileEvidence | McpSectionEvidence | McpSnapshotEvidence
 
 
 #: A Subject reference whose shape the field description already gives.
@@ -1074,7 +1096,7 @@ def register_tools(
             Field(description="Your own words; cited as a self-source Capture."),
         ] = None,
         evidence: Annotated[
-            Evidence | None,
+            _EvidenceUnion | None,
             Field(
                 description=(
                     "One write evidence option: self, section (own_words), file "

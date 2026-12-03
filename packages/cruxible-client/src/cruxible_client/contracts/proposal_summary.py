@@ -206,6 +206,17 @@ class ReviewRunbookDefinition(_SummaryModel):
     steps: tuple[str, ...]
 
 
+class ReviewSourceDefinition(_SummaryModel):
+    """A governed SourceRegistration as it would stand."""
+
+    kind: Literal["source"] = "source"
+    source_class: Literal["workspace", "remote", "snapshot"]
+    observation: Literal["live", "static"]
+    locator: str
+    media_type: str | None = Field(default=None, exclude_if=_omit_none)
+    document_id: str | None = Field(default=None, exclude_if=_omit_none)
+
+
 class ReviewTriggerDefinition(_SummaryModel):
     kind: Literal["trigger"] = "trigger"
     schedule: str
@@ -312,6 +323,7 @@ ReviewDefinitionDetail = Annotated[
     ReviewLineDefinition
     | ReviewMandateDefinition
     | ReviewRunbookDefinition
+    | ReviewSourceDefinition
     | ReviewTriggerDefinition
     | ReviewClaimTypeDefinition
     | ReviewDocumentDefinition

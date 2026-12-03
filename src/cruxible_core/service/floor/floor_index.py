@@ -66,6 +66,7 @@ from cruxible_client.contracts.floor_inventory import (
     floor_manifest_state,
 )
 from cruxible_client.contracts.notes import NOTE_PATH_RE, Note, parse_note
+from cruxible_client.contracts.sources import SourceRegistration, parse_source
 from cruxible_client.contracts.subjects import SubjectShell, parse_subject
 from cruxible_core.derived.memo import memo_get, memo_put
 from cruxible_core.derived.persistent import EMPTY_PCOUNTS, EMPTY_PSET, PCounts, PMap, PSet
@@ -113,6 +114,7 @@ from cruxible_core.service.floor.floor_ontology import (
 from cruxible_core.service.floor.floor_sources import (
     DOCUMENTS_PREFIX,
     SOURCES_LEDGER_PATH,
+    SOURCES_PREFIX,
     SourcesLedgerState,
     build_sources_ledger,
     update_sources_ledger,
@@ -132,9 +134,10 @@ _INPUT_PREFIXES = (
     CLAIM_TYPES_PREFIX,
     DOCUMENTS_PREFIX,
     CAPTURE_CONTRACTS_PREFIX,
+    SOURCES_PREFIX,
 )
-# What sources/LEDGER reads: every Claim's backing, the Documents and the contracts.
-_SOURCE_PREFIXES = (CLAIMS_PREFIX, DOCUMENTS_PREFIX, CAPTURE_CONTRACTS_PREFIX)
+# What sources/LEDGER reads: Claim backings, Documents, contracts, and SourceRegistrations.
+_SOURCE_PREFIXES = (CLAIMS_PREFIX, DOCUMENTS_PREFIX, CAPTURE_CONTRACTS_PREFIX, SOURCES_PREFIX)
 _INDEX_KEY = ("floor-index",)
 # Prior heads the index keeps, so a delta from a recently delivered base reads
 # that base from memory instead of patching the head back to it.
@@ -207,6 +210,8 @@ class FloorInputs:
     notes_about: PMap[str, PSet[str]] = field(default_factory=PMap)
     note_targets: PMap[str, _Revisions] = field(default_factory=PMap)
     noted_latest: PMap[str, PCounts] = field(default_factory=PMap)
+    # Governed SourceRegistrations (`sources/<id>.json`), by path.
+    registered_sources: PMap[str, SourceRegistration] = field(default_factory=PMap)
 
     @property
     def sources_changed(self) -> int:
@@ -352,6 +357,8 @@ def _parse(path: str, content: bytes) -> tuple[str, Any]:
         return "document", True
     if path.startswith(CAPTURE_CONTRACTS_PREFIX):
         return "contract", parse_capture_contract(content, path=path)
+    if path.startswith(SOURCES_PREFIX) and path.endswith(".json"):
+        return "source", parse_source(content, path=path)
     if NOTE_PATH_RE.fullmatch(path):
         return "note", parse_note(content, path=path)
     return "other", None
@@ -760,7 +767,7 @@ def build_floor_inputs(
         paths = (
             *(
                 row.path
-                for kind in ("subject", "claim", "note", *_DEFINITION_KINDS)
+                for kind in ("subject", "claim", "note", "source", *_DEFINITION_KINDS)
                 for row in projection.typed.envelopes(kind=kind)
             ),
             *(path for path in document_paths if is_tracked(path)),
@@ -769,7 +776,16 @@ def build_floor_inputs(
         raw = {path: projection.typed.member_bytes(path) for path in paths}
     held: dict[str, dict[str, Any]] = {
         name: {}
-        for name in ("subject", "claim", "note", "claim_type", "document", "contract", "other")
+        for name in (
+            "subject",
+            "claim",
+            "note",
+            "claim_type",
+            "document",
+            "contract",
+            "source",
+            "other",
+        )
     }
     for path in document_paths:
         held["document"][path] = True
@@ -874,6 +890,7 @@ def build_floor_inputs(
         notes_about=PMap((key, PSet(found)) for key, found in notes_about.items()),
         note_targets=PMap(note_targets),
         noted_latest=PMap((key, PCounts(found)) for key, found in noted_latest.items()),
+        registered_sources=PMap(held["source"]),
     )
 
 
@@ -920,6 +937,7 @@ def _patch_floor_inputs(
     claim_types = inputs.claim_types.evolver()
     documents_added: list[str] = []
     documents_removed: list[str] = []
+    registered_sources = inputs.registered_sources.evolver()
     contracts = inputs.capture_contracts.evolver()
     types = inputs.types.evolver()
     contracts_by_digest = inputs.contracts_by_digest.evolver()
@@ -991,6 +1009,11 @@ def _patch_floor_inputs(
                 claim_types.discard(path)
         elif path.startswith(DOCUMENTS_PREFIX):
             (documents_added if kind == "document" else documents_removed).append(path)
+        elif path.startswith(SOURCES_PREFIX):
+            if kind == "source":
+                registered_sources[path] = value
+            else:
+                registered_sources.discard(path)
         elif path.startswith(CAPTURE_CONTRACTS_PREFIX):
             old_digest = contract_digests.get(path)
             if old_digest is not None:
@@ -1148,6 +1171,7 @@ def _patch_floor_inputs(
             notes_about=notes_about.persistent(),
             note_targets=note_targets.persistent(),
             noted_latest=noted_latest.persistent(),
+            registered_sources=registered_sources.persistent(),
         ),
         touched,
     )
@@ -1654,6 +1678,7 @@ def render_floor(
                 latest=inputs.latest,
                 contracts=inputs.contracts_by_digest,
                 documents=inputs.documents,
+                registered_sources=inputs.registered_sources,
             )
         else:
             source_state = update_sources_ledger(
@@ -1665,6 +1690,8 @@ def render_floor(
                 documents=inputs.documents,
                 changed_claims=[path for path in changed if path.startswith(CLAIMS_PREFIX)],
                 changed_documents=[path for path in changed if path.startswith(DOCUMENTS_PREFIX)],
+                registered_sources=inputs.registered_sources,
+                changed_sources=[path for path in changed if path.startswith(SOURCES_PREFIX)],
                 # A contract change relabels only the Claims whose Captures
                 # were taken under its digest, before or after.
                 changed_contracts=[

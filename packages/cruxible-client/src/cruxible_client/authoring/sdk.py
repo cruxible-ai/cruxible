@@ -100,7 +100,7 @@ from cruxible_client.authoring.workspace import (
     workspace_vocabulary_at,
     workspace_vocabulary_freshness,
 )
-from cruxible_client.authoring.write_evidence import observe_changes, rebind_evidence
+from cruxible_client.authoring.write_evidence import rebind_evidence
 from cruxible_client.contracts.artifacts import (
     ArtifactIdentity,
     ArtifactLifecycle,
@@ -285,6 +285,7 @@ from cruxible_client.contracts.write import (
     SetChange,
     SetRequest,
     SlotRef,
+    SnapshotEvidence,
     WriteAccept,
     WriteOutcome,
     WriteRequest,
@@ -300,6 +301,7 @@ from cruxible_client.transport.http import CruxibleClient, configured_principal_
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from cruxible_client.authoring.files import WorkspaceCatalog
     from cruxible_client.authoring.links import GuidanceLinkOutcome
+    from cruxible_client.authoring.source_file import Sources
     from cruxible_client.authoring.vocabulary_file import Vocabulary
     from cruxible_client.authoring.world import World
 
@@ -495,6 +497,7 @@ _GET_REF_KINDS: Mapping[str, RefKind] = {
     "contract": RefKind.CONTRACT,
     "capability": RefKind.CAPABILITY,
     "runbook": RefKind.RUNBOOK,
+    "source": RefKind.SOURCE,
     "note": RefKind.NOTE,
 }
 
@@ -3193,6 +3196,19 @@ class Cruxible:
         return Vocabulary(self)
 
     @property
+    def sources(self) -> Sources:
+        """Governed source registry (``workspace``, ``remote``, ``snapshot``) and ``files.yaml``.
+
+        Next: ``cx.sources.ingest(path)`` for detached snapshots, ``cx.sources.add(path)``
+        for workspace/remote sources, ``cx.sources.list()``, or ``cx.sources.export()`` /
+        ``plan()`` / ``apply()``.
+        """
+
+        from cruxible_client.authoring.source_file import Sources
+
+        return Sources(self)
+
+    @property
     def block(self) -> ProjectionBlocks:
         """Client-only declaration stamps; prose remains wholly agent-owned.
 
@@ -3525,29 +3541,106 @@ class Cruxible:
         return WorkspaceCatalog(self._workspace_root)
 
     def file(self, path: str | Path) -> FileSelector:
-        """Select text from a catalogued workspace file, to cite as evidence.
+        """Select text from a registered workspace file, to cite as evidence.
 
-        Only catalogued files are selected (an uncatalogued path refuses). A write
-        citing a file as ``FileEvidence(file="PATH#ANCHOR")`` catalogues it itself.
+        Checks governed workspace sources in the ledger (and local `.cruxible/files.yaml`
+        when present). A write citing a workspace file as ``FileEvidence(file="PATH#ANCHOR")``
+        registers it in the ledger automatically.
         Next: ``cx.file(path).section("Heading", "Child")`` or ``.anchor("text found once")``;
-        pass the selection as ``supported_by=``. A workspace with no catalog
-        refuses naming the call that creates one (``cx.files.add(path)``).
+        pass the selection as ``supported_by=``.
         """
 
+        from cruxible_client._safe_files import read_regular_file
         from cruxible_client.authoring.files import catalog_step
+        from cruxible_client.authoring.source_file import resolve_workspace_sources
         from cruxible_client.contracts.workspace_layout import workspace_path
 
         root = self._workspace_root
-        if not any(
+        raw = str(path)
+        resolved = resolve_workspace_sources(
+            root, client=self._client, instance_id=self._instance_id
+        )
+        if raw in resolved:
+            _shown, local_p = resolved[raw]
+            return FileSelector(path=local_p, source_id=raw, content=read_regular_file(local_p))
+        candidate = Path(path).expanduser()
+        target = candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()
+        matches = [
+            (sid, local_p) for sid, (_shown, local_p) in resolved.items() if local_p == target
+        ]
+        if len(matches) == 1:
+            sid, local_p = matches[0]
+            return FileSelector(path=local_p, source_id=sid, content=read_regular_file(local_p))
+        if any(
             item.is_file() for item in (workspace_path(root, "files.yaml"), root / "files.yaml")
         ):
-            raise SourceSelectionError(
-                f"{path!s} cannot be selected: the workspace has no file catalog "
-                "(.cruxible/files.yaml), and a selection reads only catalogued files. "
-                f"Repair: {catalog_step('sdk', 'add', str(path))} creates the catalog with "
-                f"this file, then cx.file({str(path)!r}) selects from it"
+            return self._files.select(path)
+        raise SourceSelectionError(
+            f"{path!s} cannot be selected: it is not registered as a workspace source. "
+            f"Repair: {catalog_step('sdk', 'add', str(path))} registers this file, then "
+            f"cx.file({str(path)!r}) selects from it"
+        )
+
+    def snapshot(
+        self,
+        spec_or_path: str | Path,
+        *,
+        source_id: str | None = None,
+        anchor: str | None = None,
+        lines: tuple[int, int] | str | None = None,
+        section: str | tuple[str, ...] | None = None,
+        whole: bool = False,
+        replace: bool = False,
+        media_type: str | None = None,
+    ) -> SnapshotEvidence:
+        """Build a ``SnapshotEvidence`` citing a local/external file or registered snapshot slot.
+
+        Accepts ``PATH``, ``PATH#ANCHOR``, ``PATH:START-END``, or an already-ingested
+        ``source_id`` (optionally with ``#ANCHOR`` / ``:START-END`` or ``section=``).
+        Next: pass it as ``evidence=`` to ``cx.set(...)``, ``cx.add(...)``, or ``cx.rebind(...)``.
+        Pass the returned object as ``evidence=`` to ``cx.set(...)``, ``cx.add(...)``,
+        or ``cx.changes(...)``.
+        """
+
+        spec = str(spec_or_path)
+        section_tuple = (
+            tuple(part for part in section.split("/") if part)
+            if isinstance(section, str)
+            else section
+        )
+        parsed_lines: tuple[int, int] | None = None
+        if isinstance(lines, str):
+            start_s, dash, end_s = lines.partition("-")
+            if not start_s.isdigit():
+                raise ValueError(f"invalid line range {lines!r}; expected START or START-END")
+            start_i = int(start_s)
+            if dash:
+                if not end_s.isdigit():
+                    raise ValueError(f"invalid line range {lines!r}; expected START-END")
+                end_i = int(end_s)
+            else:
+                end_i = start_i
+            parsed_lines = (start_i, end_i)
+        elif lines is not None:
+            parsed_lines = lines
+        if anchor is not None or parsed_lines is not None or whole:
+            return SnapshotEvidence(
+                snapshot=spec,
+                source_id=source_id,
+                anchor=anchor,
+                lines=parsed_lines,
+                section=section_tuple,
+                whole=whole,
+                replace=replace,
+                media_type=media_type,
             )
-        return self._files.select(path)
+        return SnapshotEvidence.parse(
+            spec,
+            source_id=source_id,
+            section=section_tuple,
+            replace=replace,
+            media_type=media_type,
+        )
 
     def subject(
         self,
@@ -3898,6 +3991,8 @@ class Cruxible:
             request,
             workspace=self._workspace_root,
             submit=lambda observed: self._client.write(self._instance_id, request=observed),
+            client=self._client,
+            instance_id=self._instance_id,
         )
         return self._written(outcome)
 
@@ -4148,7 +4243,16 @@ class Cruxible:
             text = f"ClaimType:{ref.address}"
         request = BacklinksRequest(
             ref=text,
-            file=None if file is None else section_source(self._workspace_root, file),
+            file=(
+                None
+                if file is None
+                else section_source(
+                    self._workspace_root,
+                    file,
+                    client=self._client,
+                    instance_id=self._instance_id,
+                )
+            ),
             section=section,
             limit=limit,
             cursor=cursor,
@@ -4156,7 +4260,10 @@ class Cruxible:
             surface="sdk",
         )
         return observe_drift(
-            self._client.backlinks(self._instance_id, request=request), self._workspace_root
+            self._client.backlinks(self._instance_id, request=request),
+            self._workspace_root,
+            client=self._client,
+            instance_id=self._instance_id,
         )
 
     def set(
@@ -4236,9 +4343,9 @@ class Cruxible:
             surface="sdk",
             full_coordinate=True,
         )
-        if isinstance(request.evidence, FileEvidence | SectionEvidence):
-            # Through the workspace write, as add and write: it reads the cited
-            # file here and catalogues a workspace file the catalog did not name.
+        if isinstance(request.evidence, FileEvidence | SectionEvidence | SnapshotEvidence):
+            # Through the workspace write, as add and write: cited workspace files
+            # and snapshots are observed here and auto-registered into the ledger.
             return self._write(as_write_request(request))
         return self._written(self._client.set(self._instance_id, request=request))
 
@@ -4304,6 +4411,10 @@ class Cruxible:
         because: str,
         file: str | None = None,
         section: str | None = None,
+        snapshot: str | None = None,
+        snapshot_id: str | None = None,
+        snapshot_section: str | None = None,
+        snapshot_replace: bool = False,
         capture: str | CaptureRef | None = None,
         from_capture: str | CaptureRef | None = None,
         citation: str | None = None,
@@ -4311,13 +4422,13 @@ class Cruxible:
         accept: WriteAccept = "if_allowed",
         at: WriteAt | _Unset = _UNSET,
     ) -> WriteOutcome:
-        """Re-cite a Claim on the text it rests on now, or on a fresh Capture.
+        """Re-cite a Claim on the text it rests on now, a snapshot, or a fresh Capture.
 
-        Name the new text as ``file="FILE#ANCHOR"`` or ``section="FILE#Heading/Path"``
-        (FILE is a catalogued file's path or catalog name), or a fresh Capture as
-        ``capture=`` (a digest, ``CAP-`` handle or ``CaptureRef``) under the same
-        CaptureContract as the citation it replaces: how a Claim whose Capture
-        was erased moves onto a new observation. ``citation`` (12+ hex) picks
+        Name the new text as ``file="FILE#ANCHOR"``, ``section="FILE#Heading/Path"``,
+        ``snapshot="PATH[#ANCHOR|:LINES]"`` (or an already-ingested snapshot source_id),
+        or a fresh Capture as ``capture=`` (a digest, ``CAP-`` handle or ``CaptureRef``)
+        under the same CaptureContract as the citation it replaces: how a Claim whose
+        Capture was erased moves onto a new observation. ``citation`` (12+ hex) picks
         which citation is replaced when more than one matches. The statement is
         not restated: the Claim keeps its value and ID, and its history shows one
         ``rebound`` revision. A refusal raises ``WriteRefusalError``.
@@ -4340,23 +4451,23 @@ class Cruxible:
             evidence=rebind_evidence(
                 file=file,
                 section=section,
+                snapshot=snapshot,
+                snapshot_id=snapshot_id,
+                snapshot_section=snapshot_section,
+                snapshot_replace=snapshot_replace,
                 capture=capture.capture_digest if isinstance(capture, CaptureRef) else capture,
                 workspace=self._workspace_root,
             ),
         )
-        (observed,) = observe_changes((change,), workspace=self._workspace_root)
-        return self._written(
-            self._client.write(
-                self._instance_id,
-                request=WriteRequest(
-                    because=because,
-                    changes=(observed,),
-                    dry_run=dry_run,
-                    accept=write_accept(accept),
-                    at=self._write_at(at),
-                    surface="sdk",
-                    full_coordinate=True,
-                ),
+        return self._write(
+            WriteRequest(
+                because=because,
+                changes=(change,),
+                dry_run=dry_run,
+                accept=write_accept(accept),
+                at=self._write_at(at),
+                surface="sdk",
+                full_coordinate=True,
             )
         )
 
@@ -5389,13 +5500,24 @@ class Cruxible:
         )
 
     def _display_file_paths(self) -> Mapping[str, str]:
-        """The workspace catalog's file names to their paths, as text names cited files.
+        """Registered workspace source IDs to local paths, as text names cited files.
 
-        Empty without a workspace or a readable catalog: text then shows names.
+        Empty without a workspace or registered workspace sources: text then shows names.
         """
 
         from cruxible_client.authoring.selectors import catalog_file_paths
+        from cruxible_client.authoring.source_file import resolve_workspace_sources
 
+        if self._workspace is None:
+            return {}
+        resolved = resolve_workspace_sources(
+            self._workspace, client=self._client, instance_id=self._instance_id
+        )
+        if resolved:
+            paths = {sid: shown for sid, (shown, _local) in resolved.items()}
+            for sid, shown in catalog_file_paths(self._workspace).items():
+                paths.setdefault(sid, shown)
+            return paths
         return catalog_file_paths(self._workspace)
 
     def read_whole(self, preview: TruncatedText) -> object:
@@ -5675,6 +5797,8 @@ class Cruxible:
                 ),
                 # None (a connection without a workspace) leaves the daemon's answer.
                 self._workspace,
+                client=self._client,
+                instance_id=self._instance_id,
             )
         if result.notes is not None:
             # Every page of the notes, pinned by the cursor, each checked for drift.
@@ -5702,25 +5826,42 @@ class Cruxible:
                     }
                 ),
                 self._workspace,
+                client=self._client,
+                instance_id=self._instance_id,
             )
         elif isinstance(result.card, GetSubjectCard) and result.card.notes:
             from cruxible_client.authoring.backlink_sections import observe_get_drift
 
             # A card's note pointers say whether each section moved, as backlinks do.
-            result = observe_get_drift(result, self._workspace)
+            result = observe_get_drift(
+                result,
+                self._workspace,
+                client=self._client,
+                instance_id=self._instance_id,
+            )
         return result
 
     def _source_card(self, ref: SourceRef) -> KnowledgeCard:
-        """A catalog file: its Document's card, or the catalog entry when it has none.
+        """A registered Source (from the governed ledger) or legacy catalog file."""
 
-        The catalog name lives only in the workspace's file catalog, so the
-        name resolves there; an entry that declares a Document reads that
-        Document at the ref's coordinate, and an evidence-only entry answers
-        the entry itself.
-        """
+        from cruxible_client.contracts.workspace_layout import workspace_path
 
-        entry = self._files.entry_for_file(ref.address)
-        if entry.document_id is not None:
+        entry = None
+        is_legacy_catalog = False
+        if self._workspace is not None:
+            for candidate in (
+                workspace_path(self._workspace, "files.yaml"),
+                self._workspace / "files.yaml",
+            ):
+                if candidate.is_file():
+                    try:
+                        entry = self._files.entry_for_file(ref.address)
+                        raw_text = candidate.read_text(encoding="utf-8", errors="replace")
+                        is_legacy_catalog = "cruxible-sources-v1" not in raw_text
+                    except Exception:  # noqa: BLE001
+                        entry = None
+                    break
+        if entry is not None and entry.document_id is not None:
             result = self._get(f"Document:{entry.document_id}", "summary", None, ref.coordinate)
             return KnowledgeCard(
                 RefKind.SOURCE,
@@ -5729,9 +5870,25 @@ class Cruxible:
                 result.card if result.card is not None else result.proof,
                 result,
             )
-        return KnowledgeCard(
-            RefKind.SOURCE, ref.address, ref.coordinate, entry.model_dump(mode="json")
-        )
+        if entry is not None and is_legacy_catalog:
+            return KnowledgeCard(
+                RefKind.SOURCE, ref.address, ref.coordinate, entry.model_dump(mode="json")
+            )
+        try:
+            result = self._get(f"Source:{ref.address}", "summary", None, ref.coordinate)
+            return KnowledgeCard(
+                RefKind.SOURCE,
+                ref.address,
+                _get_coordinate(result),
+                result.card if result.card is not None else result.proof,
+                result,
+            )
+        except Exception:  # noqa: BLE001 - fall back to local files.yaml entry when absent
+            if entry is not None:
+                return KnowledgeCard(
+                    RefKind.SOURCE, ref.address, ref.coordinate, entry.model_dump(mode="json")
+                )
+            raise
 
     def orient(
         self,

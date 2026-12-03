@@ -26,6 +26,7 @@ from cruxible_core.compiler.projection_artifacts import registered_path_kind
         ("contracts/workspace.file.request/v1.json", "contract"),
         ("triggers/evidence-sweep.json", "trigger"),
         ("subject-kinds/project.work_item.json", "subject-kind"),
+        ("sources/doc-readme.md.json", "source"),
         ("compiler-upgrade.json", "compiler-upgrade"),
     ],
 )

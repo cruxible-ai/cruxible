@@ -1144,14 +1144,8 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
         attr="coverage_group",
     ),
     "files": _group(
-        "Catalogue workspace files and compile them into exact-byte bundles.",
+        "Compile catalogued workspace files into exact-byte Document proposals.",
         {
-            "add": _command(
-                "playbill", "add_file", "Catalogue one workspace file under a catalog name."
-            ),
-            "remove": _command(
-                "playbill", "remove_file", "Remove one file from the workspace catalog."
-            ),
             "compile": _command("playbill", "compile_files", "Compile a read-only frozen bundle."),
             "check": _command(
                 "playbill", "check_files", "Compare local bytes with accepted state."
@@ -1160,6 +1154,53 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
         },
         module="playbill",
         attr="files_group",
+    ),
+    "source": _group(
+        "Manage governed sources (workspace, remote, snapshot) and .cruxible/files.yaml view.",
+        {
+            "ingest": _command(
+                "source_commands",
+                "source_ingest",
+                "Upload a file to CAS and register a governed snapshot source.",
+            ),
+            "add": _command(
+                "source_commands",
+                "source_add",
+                "Register a governed workspace or remote source in the ledger.",
+            ),
+            "remove": _command(
+                "source_commands",
+                "source_remove",
+                "Retire a governed source from the ledger.",
+            ),
+            "list": _command(
+                "source_commands",
+                "source_list",
+                "List governed sources from accepted state.",
+            ),
+            "show": _command(
+                "source_commands",
+                "source_show",
+                "Show one governed source registration.",
+            ),
+            "export": _command(
+                "source_commands",
+                "source_export",
+                "Export governed sources to .cruxible/files.yaml.",
+            ),
+            "plan": _command(
+                "source_commands",
+                "source_plan",
+                "Show what applying .cruxible/files.yaml would change.",
+            ),
+            "apply": _command(
+                "source_commands",
+                "source_apply",
+                "Apply .cruxible/files.yaml changes as one governed change set.",
+            ),
+        },
+        module="source_commands",
+        attr="source_group",
     ),
     "principal": _group(
         "Govern owner, reviewer, and recovery public keys.",

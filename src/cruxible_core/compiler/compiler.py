@@ -56,18 +56,24 @@ COMPILER_REVISION_73_NAME = "retiring-query-traversal"
 COMPILER_REVISION_74 = _coordinate(74, "based-on-observation-carry")
 COMPILER_REVISION_74_NAME = "based-on-observation-carry"
 
-#: The coordinate this release writes at genesis. Revision 75 admits provider
-#: operation secret slot declarations (``cruxible-provider-v7``) and Line secret
-#: slot bindings (``cruxible-line-v9``).
-CURRENT_COMPILER = _coordinate(75, "provider-credentials")
+#: Revision 75, the coordinate admitting provider operation secret slots
+#: (``cruxible-provider-v7``) and Line secret bindings (``cruxible-line-v9``).
+COMPILER_REVISION_75 = _coordinate(75, "provider-credentials")
+COMPILER_REVISION_75_NAME = "provider-credentials"
+
+#: The coordinate this release writes at genesis. Revision 76 admits governed
+#: evidence source registrations (``sources/<source_id>.json``,
+#: ``cruxible-source-v1``) and static universal-CAS snapshot evidence.
+CURRENT_COMPILER = _coordinate(76, "source-registry")
 #: Display label only; the digest is the authority.
-CURRENT_COMPILER_REVISION = "provider-credentials"
+CURRENT_COMPILER_REVISION = "source-registry"
 
 #: Every coordinate this release serves, with its display label.
 INSTALLED_COMPILERS = MappingProxyType(
     {
         COMPILER_REVISION_73: COMPILER_REVISION_73_NAME,
         COMPILER_REVISION_74: COMPILER_REVISION_74_NAME,
+        COMPILER_REVISION_75: COMPILER_REVISION_75_NAME,
         CURRENT_COMPILER: CURRENT_COMPILER_REVISION,
     }
 )
@@ -109,18 +115,27 @@ def admits_revision_75(compiler: CompilerCoordinate) -> bool:
     return compiler not in {COMPILER_REVISION_73, COMPILER_REVISION_74}
 
 
+def admits_revision_76(compiler: CompilerCoordinate) -> bool:
+    """Whether laws new in revision 76 (governed source registry) judge under ``compiler``."""
+
+    return compiler not in {COMPILER_REVISION_73, COMPILER_REVISION_74, COMPILER_REVISION_75}
+
+
 __all__ = [
     "ARTIFACT_KINDS",
     "COMPILER_REVISION_73",
     "COMPILER_REVISION_73_NAME",
     "COMPILER_REVISION_74",
     "COMPILER_REVISION_74_NAME",
+    "COMPILER_REVISION_75",
+    "COMPILER_REVISION_75_NAME",
     "CURRENT_COMPILER",
     "CURRENT_COMPILER_REVISION",
     "INSTALLED_COMPILERS",
     "PROJECTION_REGISTRY",
     "admits_revision_74",
     "admits_revision_75",
+    "admits_revision_76",
     "compiler_revision_label",
     "current_compiler_coordinate",
     "require_installed_compiler",

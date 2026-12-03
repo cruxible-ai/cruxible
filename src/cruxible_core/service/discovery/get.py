@@ -292,6 +292,7 @@ _TYPED_PREFIXES: Mapping[str, GetRefKind] = {
     "ProcedureRuntimePolicy": "procedure_runtime_policy",
     "Provider": "provider",
     "Runbook": "runbook",
+    "Source": "source",
     "Note": "note",
 }
 # The projection's artifact kind for each reference kind, and back.
@@ -314,6 +315,7 @@ _PROJECTION_KIND: Mapping[GetRefKind, str] = {
     "contract": "contract",
     "capability": "capability",
     "runbook": "runbook",
+    "source": "source",
     "note": "note",
 }
 _REF_KIND = {value: key for key, value in _PROJECTION_KIND.items()}
@@ -336,6 +338,7 @@ _QUALIFIER: Mapping[GetRefKind, str] = {
     "contract": "Contract",
     "capability": "Capability",
     "runbook": "Runbook",
+    "source": "Source",
     "note": "Note",
 }
 _NAMED_KINDS: tuple[GetRefKind, ...] = (
@@ -349,6 +352,7 @@ _NAMED_KINDS: tuple[GetRefKind, ...] = (
     "resolution_contract",
     "mandate",
     "runbook",
+    "source",
 )
 _DISPLAY_PREFIX: Mapping[GetRefKind, str] = {
     "claim_type": "ClaimType",
@@ -371,6 +375,7 @@ _DISPLAY_PREFIX: Mapping[GetRefKind, str] = {
     "contract": "Contract",
     "capability": "Capability",
     "runbook": "Runbook",
+    "source": "Source",
     "note": "Note",
 }
 # The orient section that lists each operational kind, named by a refusal
@@ -378,6 +383,7 @@ _DISPLAY_PREFIX: Mapping[GetRefKind, str] = {
 _ORIENT_SECTION: Mapping[GetRefKind, str] = {
     "line": "lines",
     "runbook": "runbooks",
+    "source": "sources",
     "capture": "captures",
     "resolution_contract": "predictions",
     "mandate": "mandates",
@@ -1157,6 +1163,7 @@ def _resolve_typed(
         "approval_policy": "ApprovalPolicy",
         "procedure_runtime_policy": "ProcedureRuntimePolicy",
         "runbook": "Runbook",
+        "source": "Source",
         "note": "Note",
     }[kind]
     candidates = tuple(
@@ -4210,6 +4217,7 @@ def _proof(
         "contract",
         "capability",
         "runbook",
+        "source",
         "note",
     }:
         with instance.bind_accepted_projection(coordinate) as projection:
@@ -4475,6 +4483,10 @@ def service_playbill_get_with_path(
             from cruxible_core.service.discovery.runbook_reads import runbook_card
 
             card = runbook_card(instance, coordinate, resolved.identity, render=render)
+        elif resolved.kind == "source":
+            from cruxible_core.service.discovery.source_reads import source_card
+
+            card = source_card(instance, coordinate, resolved.identity, render=render)
         elif resolved.kind == "note":
             card = _note_card(instance, coordinate, resolved, surface=surface, access=access)
         elif resolved.kind == "capture":

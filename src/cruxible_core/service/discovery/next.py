@@ -43,6 +43,7 @@ from cruxible_client.contracts.captures import (
     COORDINATOR_SELF_SOURCE_CONTRACT_ID,
     DIRECT_SELF_ASSERTED_CONTRACT_ID,
     FOREIGN_SOURCE_COORDINATE_TYPE,
+    SNAPSHOT_SOURCE_COORDINATE_TYPE,
     CanonicalDuration,
     observed_content,
     parse_capture_envelope,
@@ -111,7 +112,14 @@ from cruxible_client.contracts.repair_spelling import (
     next_repair_command as _repair_command,
 )
 from cruxible_client.contracts.semantic import SemanticAddress
+from cruxible_client.contracts.snapshot_selectors import evaluate_snapshot_selector_drift
 from cruxible_client.contracts.source_references import ExternalSourceReference
+from cruxible_client.contracts.sources import (
+    RemoteSourceSpec,
+    SnapshotSourceSpec,
+    SourceRegistration,
+    WorkspaceSourceSpec,
+)
 from cruxible_client.contracts.temporal import ensure_utc, format_datetime, parse_datetime
 from cruxible_client.contracts.triggers import INTERNAL_ACTIONS
 from cruxible_client.contracts.validation_messages import validation_summary
@@ -157,6 +165,10 @@ from cruxible_core.service.discovery.query import (
     _AcceptedQueryFactsRead,
     build_accepted_query_facts,
     verify_retired_claim_adjudication,
+)
+from cruxible_core.service.discovery.source_reads import (
+    list_registered_sources,
+    sources_by_ids,
 )
 from cruxible_core.service.evidence.evidence import (
     ClaimVerdictReadContext,
@@ -403,6 +415,23 @@ class NextWorkspaceObservation(_StrictNextModel):
     vocabulary_file: NextVocabularyFileObservation | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    # Workspace roots locally attached and scanned by this caller (e.g. ("default",)).
+    # Absent for legacy callers that do not declare root coverage.
+    observed_roots: tuple[str, ...] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @field_validator("observed_roots")
+    @classmethod
+    def _observed_roots(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        if value is None:
+            return None
+        if value != tuple(sorted(set(value), key=lambda item: item.encode("utf-8"))):
+            raise ValueError("next observed_roots must be sorted and unique")
+        for root in value:
+            if not root or len(root) > 64:
+                raise ValueError("next observed_roots entries must be non-empty root names")
+        return value
 
     @field_validator("missing_bindings")
     @classmethod
@@ -764,6 +793,11 @@ class PlaybillNextStatusV1(_StrictNextModel):
     #: settled-item counts on Line rows cover retirements through that generation.
     prior_refusal_coverage: PriorRefusalCoverage | None = Field(
         default=None, exclude_if=lambda value: value is None
+    )
+    #: Workspace roots cited by accepted state that this caller did not observe
+    #: (absent from ``workspace_observation.observed_roots``). Omitted when empty.
+    unobserved_roots: tuple[str, ...] = Field(
+        default_factory=tuple, exclude_if=lambda value: not value
     )
 
     @model_validator(mode="after")
@@ -1884,6 +1918,14 @@ def _oracle_claim_rows(
             claims=claims,
             facts_reader=facts_reader,
         ),
+        *_snapshot_source_drift_items(
+            instance,
+            coordinate=coordinate,
+            evaluation_time=evaluation_time,
+            access_profile=access_profile,
+            claims=claims,
+            facts_reader=facts_reader,
+        ),
     )
 
 
@@ -2741,6 +2783,10 @@ class _CitationCommitment:
     # What the citing Claim is about: its Subject's artifact path and field.
     subject_path: str | None = None
     predicate: str | None = None
+    # Whether the cited source is a foreign workspace file or a CAS snapshot, plus
+    # the canonical snapshot selector JSON for incremental drift checks.
+    source_kind: Literal["foreign", "snapshot"] | None = None
+    selector_json: str | None = None
 
 
 @dataclass(frozen=True)
@@ -2777,7 +2823,7 @@ def _source_selection_span(envelope: object) -> tuple[int, int] | None:
     selector = source.selector
     if not isinstance(selector, Mapping):
         return None
-    window = selector.get("working_selection", selector)
+    window = selector.get("working_selection") or selector.get("snapshot_selection") or selector
     if not isinstance(window, Mapping):
         return None
     start, end = window.get("start_byte"), window.get("end_byte")
@@ -2934,7 +2980,9 @@ def claim_citation_commitments(
             else None
         )
         window = (
-            selector.get("working_selection", selector) if isinstance(selector, Mapping) else None
+            selector.get("working_selection") or selector.get("snapshot_selection") or selector
+            if isinstance(selector, Mapping)
+            else None
         )
         label = window.get("section") if isinstance(window, Mapping) else None
         if citation.capture_digest not in effective_captures and not isinstance(label, Mapping):
@@ -2942,9 +2990,12 @@ def claim_citation_commitments(
         heading_path = label.get("path") if isinstance(label, Mapping) else None
         source_id: str | None = None
         source_digest: str | None = None
+        source_kind: Literal["foreign", "snapshot"] | None = None
+        selector_json: str | None = None
         if (
             isinstance(envelope.source, ExternalSourceReference)
-            and envelope.source.coordinate_type == FOREIGN_SOURCE_COORDINATE_TYPE
+            and envelope.source.coordinate_type
+            in (FOREIGN_SOURCE_COORDINATE_TYPE, SNAPSHOT_SOURCE_COORDINATE_TYPE)
             and isinstance(envelope.source.coordinate, Mapping)
         ):
             observed_digest = envelope.source.coordinate.get("source_content_digest")
@@ -2956,6 +3007,17 @@ def claim_citation_commitments(
                 else:
                     source_id = envelope.source.source_identity
                     source_digest = observed_digest
+                    if envelope.source.coordinate_type == SNAPSHOT_SOURCE_COORDINATE_TYPE:
+                        source_kind = "snapshot"
+                        snap_sel = (
+                            selector.get("snapshot_selection")
+                            if isinstance(selector, Mapping)
+                            else None
+                        )
+                        if isinstance(snap_sel, Mapping):
+                            selector_json = canonical_json(snap_sel)
+                    else:
+                        source_kind = "foreign"
         selection_span = _source_selection_span(envelope)
         commitments.append(
             _CitationCommitment(
@@ -2970,6 +3032,8 @@ def claim_citation_commitments(
                 lineage_note=lineage_note,
                 subject_path=claim.statement.subject.artifact_path,
                 predicate=claim.statement.predicate,
+                source_kind=source_kind,
+                selector_json=selector_json,
                 section=(
                     tuple(str(item) for item in heading_path)
                     if isinstance(heading_path, list | tuple)
@@ -4133,6 +4197,223 @@ def _citation_drift_item(
     )
 
 
+def _refresh_drift_coordinate(
+    item: PlaybillNextItemV1, coordinate: AcceptedCoordinate
+) -> PlaybillNextItemV1:
+    """Stamp ``coordinate`` onto a stored snapshot ``citation_drifted`` row without re-deriving."""
+
+    coord_json = coordinate.model_dump(mode="json")
+    if isinstance(item.detail, Mapping) and item.detail.get("accepted_coordinate") == coord_json:
+        return item
+    detail = {
+        **(item.detail if isinstance(item.detail, Mapping) else {}),
+        "accepted_coordinate": coord_json,
+    }
+    repair = item.repair
+    if repair is not None and repair.alternatives:
+        new_alternatives = tuple(
+            alt.model_copy(
+                update={"arguments": {**alt.arguments, "expected_coordinate": coord_json}}
+            )
+            if alt.operation == "cruxible.claim.retire"
+            and isinstance(alt.arguments, Mapping)
+            and "expected_coordinate" in alt.arguments
+            else alt
+            for alt in repair.alternatives
+        )
+        repair = repair.model_copy(update={"alternatives": new_alternatives})
+    return _item(
+        severity=item.severity,
+        reason=item.reason,
+        subject_identity=item.subject_identity,
+        related_identities=item.related_identities,
+        detail=detail,
+        repair=repair,
+    )
+
+
+def snapshot_source_drift_rows(
+    instance: PlaybillInstance,
+    *,
+    coordinate: AcceptedCoordinate,
+    source_id: str,
+    registration: SourceRegistration,
+    commitments: Sequence[_CitationCommitment],
+) -> tuple[tuple[PlaybillNextItemV1, ...], tuple[str, ...]]:
+    """Evaluate drift for Claims citing one governed snapshot SourceRegistration.
+
+    Reads the current snapshot body ONCE from CAS only when at least one citing
+    Claim was bound to an earlier ``body_digest``. Returns ``(items, read_keys)``.
+    """
+
+    if registration.lifecycle.state != "live" or not isinstance(
+        registration.spec, SnapshotSourceSpec
+    ):
+        return (), ()
+    target_digest = registration.spec.body_digest
+    candidates = [
+        commitment
+        for commitment in sorted(
+            commitments,
+            key=lambda item: (
+                item.claim_identity.encode("utf-8"),
+                item.citation_id.encode("ascii"),
+            ),
+        )
+        if commitment.source_kind == "snapshot"
+        and commitment.source_id == source_id
+        and commitment.source_digest is not None
+        and commitment.source_digest != target_digest
+    ]
+    if not candidates:
+        return (), ()
+    read_keys_list: list[str] = [f"capture:{target_digest}"]
+    parsed_selectors: list[tuple[_CitationCommitment, Mapping[str, object]]] = []
+    whole_items: list[PlaybillNextItemV1] = []
+    span_candidates: list[tuple[_CitationCommitment, Mapping[str, object]]] = []
+    for commitment in candidates:
+        selector_obj: Mapping[str, object]
+        if commitment.selector_json is not None:
+            parsed = json.loads(commitment.selector_json)
+            selector_obj = parsed if isinstance(parsed, Mapping) else {"mode": "whole"}
+        else:
+            selector_obj = {"mode": "whole"}
+        parsed_selectors.append((commitment, selector_obj))
+        if selector_obj.get("mode") == "whole":
+            # Whole-file drift is known directly from the governed replacement digest
+            # even if the replacement CAS body is unavailable or erased.
+            whole_items.append(
+                _citation_drift_item(
+                    commitment,
+                    coordinate=coordinate,
+                    drift_state="changed",
+                )
+            )
+        else:
+            span_candidates.append((commitment, selector_obj))
+
+    if not span_candidates:
+        return tuple(whole_items), tuple(read_keys_list)
+
+    items: list[PlaybillNextItemV1] = list(whole_items)
+    try:
+        new_bytes = read_body(instance.body_store(), target_digest, access=_CITATION_READER)
+    except CruxibleError:
+        # Replacement bytes are unavailable, so span drift cannot be verified:
+        # surface an indeterminate unobserved finding instead of dropping it.
+        for commitment, _sel in span_candidates:
+            items.append(_citation_unobserved_item(commitment))
+        return tuple(items), tuple(read_keys_list)
+
+    from cruxible_core.evidence.capture_erasures import CaptureErasureStore
+
+    erasure_store: CaptureErasureStore | None = None
+    for commitment, selector_obj in span_candidates:
+        old_selected_bytes: bytes | None = None
+        needs_old_bytes = (
+            selector_obj.get("mode") == "span"
+            and selector_obj.get("selector_kind") == "anchor"
+            and not isinstance(selector_obj.get("anchor"), str)
+        )
+        if needs_old_bytes:
+            read_keys_list.append(f"capture:{commitment.commitment_digest}")
+            try:
+                old_selected_bytes = read_body(
+                    instance.body_store(),
+                    commitment.commitment_digest,
+                    access=_CITATION_READER,
+                )
+            except CruxibleError:
+                if erasure_store is None:
+                    erasure_store = CaptureErasureStore(instance)
+                if erasure_store.for_bodies((commitment.commitment_digest,)):
+                    # Intentionally erased under authorized erasure rule; do not emit drift.
+                    continue
+                items.append(_citation_unobserved_item(commitment))
+                continue
+        drift_state = evaluate_snapshot_selector_drift(
+            new_bytes,
+            selector=selector_obj,
+            committed_digest=commitment.commitment_digest,
+            old_selected_bytes=old_selected_bytes,
+        )
+        if drift_state == "intact":
+            continue
+        items.append(
+            _citation_drift_item(
+                commitment,
+                coordinate=coordinate,
+                drift_state=drift_state,
+            )
+        )
+    return tuple(items), tuple(dict.fromkeys(read_keys_list))
+
+
+def _snapshot_source_drift_items(
+    instance: PlaybillInstance,
+    *,
+    coordinate: AcceptedProjectionCoordinate,
+    evaluation_time: datetime,
+    access_profile: CoverageAccessProfile | None,
+    claims: tuple[ClaimArtifact, ...] | None = None,
+    facts_reader: _AcceptedQueryFactsRead | None = None,
+) -> tuple[PlaybillNextItemV1, ...]:
+    """Oracle fold for governed snapshot SourceRegistration drift (``rows.SNAPSHOT_SOURCE``)."""
+
+    if access_profile is not None and not access_profile.permits("instance"):
+        return ()
+    with instance.bind_accepted_projection(coordinate) as projection:
+        has_snapshot = (
+            projection.typed.connection.execute(
+                "SELECT 1 FROM sources WHERE source_class='snapshot' AND lifecycle='live' LIMIT 1"
+            ).fetchone()
+            is not None
+        )
+    if not has_snapshot:
+        return ()
+    live_snapshots: dict[str, SourceRegistration] = {}
+    after: str | None = None
+    while True:
+        page, next_cursor = list_registered_sources(
+            instance,
+            coordinate,
+            source_class="snapshot",
+            include_retired=False,
+            limit=500,
+            after=after,
+        )
+        for reg, _digest in page:
+            live_snapshots[reg.source_id] = reg
+        if next_cursor is None:
+            break
+        after = next_cursor
+    if not live_snapshots:
+        return ()
+    public_coordinate = AcceptedCoordinate.from_internal(coordinate)
+    inventory = _citation_commitments(
+        instance,
+        coordinate=public_coordinate,
+        evaluation_time=evaluation_time,
+        claims=claims,
+        facts_reader=facts_reader,
+    )
+    by_source: dict[str, list[_CitationCommitment]] = defaultdict(list)
+    for commitment in inventory.by_id.values():
+        if commitment.source_kind == "snapshot" and commitment.source_id in live_snapshots:
+            by_source[commitment.source_id].append(commitment)
+    items: list[PlaybillNextItemV1] = []
+    for source_id in sorted(by_source):
+        found, _reads = snapshot_source_drift_rows(
+            instance,
+            coordinate=public_coordinate,
+            source_id=source_id,
+            registration=live_snapshots[source_id],
+            commitments=by_source[source_id],
+        )
+        items.extend(found)
+    return tuple(items)
+
+
 def _citation_unavailable_item(item: _UnavailableCitation) -> PlaybillNextItemV1:
     """One citation whose cited Capture envelope cannot be read right now.
 
@@ -4228,18 +4509,19 @@ def _workspace_items(
     instance: PlaybillInstance,
     *,
     coordinate: AcceptedCoordinate,
+    internal_coordinate: AcceptedProjectionCoordinate | None = None,
     evaluation_time: datetime,
     access_profile: CoverageAccessProfile,
     observation: NextWorkspaceObservation | None,
     claims: tuple[ClaimArtifact, ...] | None = None,
     facts_reader: _AcceptedQueryFactsRead | None = None,
     served: ServedRows | None = None,
-) -> tuple[tuple[NextDomain, ...], tuple[PlaybillNextItemV1, ...]]:
+) -> tuple[tuple[NextDomain, ...], tuple[PlaybillNextItemV1, ...], tuple[str, ...]]:
     """Workspace rows. ``served`` carries the maintained citation commitments a
     stored-rows read took; without it the inventory is folded from every Claim."""
 
     if observation is None:
-        return (), ()
+        return (), (), ()
 
     def commitments() -> CitationInventory:
         if served is not None and served.citations is not None:
@@ -4266,6 +4548,7 @@ def _workspace_items(
 
     domains: list[NextDomain] = []
     items: list[PlaybillNextItemV1] = []
+    unobserved_roots: set[str] = set()
     if observation.floor_status is not None or observation.installed_coordinate is not None:
         domains.append("workspace_floor")
         status = observation.floor_status
@@ -4331,22 +4614,78 @@ def _workspace_items(
                     observed_window_digest=drift.observed_commitment_digest,
                 )
             )
-    elif observation.source_observations is not None and access_profile.permits("instance"):
+    elif (
+        observation.source_observations is not None or observation.observed_roots is not None
+    ) and access_profile.permits("instance"):
         domains.append("workspace_sources")
-        observed = {source.source_id: source for source in observation.source_observations}
+        source_obs = observation.source_observations or ()
+        observed = {source.source_id: source for source in source_obs}
         inventory = commitments()
         items.extend(_citation_unavailable_item(item) for item in inventory.unavailable)
         defective_scan_notes = {
             source.source_id: notes
-            for source in observation.source_observations
+            for source in source_obs
             for notes in (_source_scan_defect_notes(source),)
             if notes is not None
         }
+        cited_source_ids = tuple(
+            sorted(
+                {
+                    commitment.source_id
+                    for commitment in inventory.by_id.values()
+                    if commitment.source_id is not None
+                    and commitment.source_digest is not None
+                    and commitment.source_kind != "snapshot"
+                }
+            )
+        )
+        resolved_internal = (
+            internal_coordinate
+            if internal_coordinate is not None
+            else instance.resolve_accepted_coordinate(
+                git_oid=coordinate.git_oid,
+                semantic_root=coordinate.semantic_root,
+                generation_root=coordinate.generation_root,
+                compiler_digest=coordinate.compiler_digest,
+            )
+        )
+        registered_sources = (
+            sources_by_ids(instance, resolved_internal, cited_source_ids)
+            if cited_source_ids
+            else {}
+        )
         defective_commitments: dict[str, list[_CitationCommitment]] = defaultdict(list)
         for citation_id in sorted(inventory.by_id, key=lambda item: item.encode("ascii")):
             commitment = inventory.by_id[citation_id]
-            if commitment.source_id is None or commitment.source_digest is None:
+            if (
+                commitment.source_id is None
+                or commitment.source_digest is None
+                or commitment.source_kind == "snapshot"
+            ):
                 continue
+            reg = registered_sources.get(commitment.source_id)
+            if reg is not None and reg.lifecycle.state != "live":
+                reg = None
+            if reg is not None and isinstance(reg.spec, (SnapshotSourceSpec, RemoteSourceSpec)):
+                continue
+            if reg is not None and isinstance(reg.spec, WorkspaceSourceSpec):
+                if observation.observed_roots is not None:
+                    if reg.spec.root not in observation.observed_roots:
+                        unobserved_roots.add(reg.spec.root)
+                        continue
+                    if observed.get(commitment.source_id) is None:
+                        items.append(
+                            _citation_drift_item(
+                                commitment,
+                                coordinate=coordinate,
+                                drift_state="gone",
+                            )
+                        )
+                        continue
+            elif reg is None:
+                if observation.observed_roots is not None and not observation.observed_roots:
+                    unobserved_roots.add("default")
+                    continue
             item = _source_citation_item(
                 citation_id=citation_id,
                 commitment=commitment,
@@ -4382,7 +4721,11 @@ def _workspace_items(
         and "workspace_projections" not in domains
     ):
         domains.append("workspace_projections")
-    return tuple(domains), tuple(items)
+    return (
+        tuple(domains),
+        tuple(items),
+        tuple(sorted(unobserved_roots, key=lambda item: item.encode("utf-8"))),
+    )
 
 
 def _citation_request(observation: NextWorkspaceObservation | None) -> CitationRequest:
@@ -4393,7 +4736,7 @@ def _citation_request(observation: NextWorkspaceObservation | None) -> CitationR
         return None
     if observation.drift_observations is not None:
         return tuple(drift.citation_id for drift in observation.drift_observations)
-    if observation.source_observations is not None:
+    if observation.source_observations is not None or observation.observed_roots is not None:
         return "sources"
     return None
 
@@ -6754,6 +7097,7 @@ class _NextQueue:
     caller: _CallerView
     items: tuple[PlaybillNextItemV1, ...]
     held: int
+    unobserved_roots: tuple[str, ...] = ()
 
 
 def _next_queue(
@@ -6877,9 +7221,10 @@ def _queue_at(
             # resolved as a whole -- a missing ClaimType, an unreadable store --
             # each fold falls back to deriving what it needs and reporting on it.
             verdicts_by_identity.clear()
-    workspace_domains, workspace_items = _workspace_items(
+    workspace_domains, workspace_items, unobserved_roots = _workspace_items(
         instance,
         coordinate=public_coordinate,
+        internal_coordinate=coordinate,
         evaluation_time=request.evaluation_time,
         access_profile=request.access_profile,
         observation=request.workspace_observation,
@@ -7029,6 +7374,7 @@ def _queue_at(
         caller,
         items,
         held,
+        unobserved_roots,
     )
 
 
@@ -7465,6 +7811,7 @@ def service_playbill_next(
         blocking=terminal is not None,
         held=held,
         prior_refusal_coverage=instance.refusal_index().peek_coverage(instance),
+        unobserved_roots=queue.unobserved_roots,
         instance=(
             PlaybillNextHealthV1(state="active")
             if terminal is None

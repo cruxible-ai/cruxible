@@ -50,6 +50,7 @@ from cruxible_client.contracts.laws import (
     QUERY_DEFINITION_V4_ACCEPTANCE_LAW,
     RESOLUTION_CONTRACT_ACCEPTANCE_LAW,
     RUNBOOK_ACCEPTANCE_LAW,
+    SOURCE_ACCEPTANCE_LAW,
     SUBJECT_ACCEPTANCE_LAW,
     SUBJECT_KIND_ACCEPTANCE_LAW,
     InstalledAcceptanceLaw,
@@ -339,6 +340,13 @@ LAW_COORDINATES += (
         1,
         "sha256:23cf8b58b7839c24163779da10720092ae21d0ca4f51bcfe5efebc7b8c65f4c7",
     ),
+    (
+        SOURCE_ACCEPTANCE_LAW,
+        "cruxible.source.v1",
+        "cruxible-source-v1",
+        1,
+        "sha256:f0e121c184adf9ea02368e2d55332138244309ca6be80decf44c182ead44802d",
+    ),
 )
 
 
@@ -378,21 +386,26 @@ def test_playbill_acceptance_law_coordinates_are_exact() -> None:
 
 
 def test_playbill_compiler_coordinate_is_exact() -> None:
-    expected = "sha256:3f1f8582a81c3f5f4d89090a6f26086d2bdf2db7c1fd5bd0d6a96bc6c5b7d464"
+    expected = "sha256:1cd91e24eb7a5822da7bde9f3425e67ac03972722c2cf3c9543594eef2b9fcce"
     computed = "sha256:" + canonical_digest(
         "playbill-compiler-v1",
         {
             "implementation": "python-reference",
             "schema_version": 1,
             "projection_content": "claims-procedures-runtime-v1",
-            "semantic_revision": 75,
+            "semantic_revision": 76,
             "candidate_card_renderer_digest": CARD_RENDERER_DIGEST,
-            "revision_name": "provider-credentials",
+            "revision_name": "source-registry",
         },
     )
     assert computed == expected
     assert CURRENT_COMPILER.rule_digest == expected
     assert current_compiler_coordinate() == CURRENT_COMPILER
+
+    expected_75 = "sha256:3f1f8582a81c3f5f4d89090a6f26086d2bdf2db7c1fd5bd0d6a96bc6c5b7d464"
+    assert compiler_module.COMPILER_REVISION_75.rule_digest == expected_75
+    assert compiler_revision_label(compiler_module.COMPILER_REVISION_75) == "provider-credentials"
+    require_installed_compiler(compiler_module.COMPILER_REVISION_75)
 
     expected_74 = "sha256:5925eaa1f538489f6de2befc2bc44718d8d317eefa12a192d16af1f94c884dac"
     assert compiler_module.COMPILER_REVISION_74.rule_digest == expected_74
@@ -465,8 +478,8 @@ def test_the_release_installs_the_current_compiler_and_its_upgrade_source() -> N
     An earlier build's coordinate is refused, not replayed (no 0.3.2 porting).
     """
 
-    assert CURRENT_COMPILER_REVISION == "provider-credentials"
-    assert compiler_revision_label(CURRENT_COMPILER) == "provider-credentials"
+    assert CURRENT_COMPILER_REVISION == "source-registry"
+    assert compiler_revision_label(CURRENT_COMPILER) == "source-registry"
     for earlier_digest in (
         # Revision 72: before a retiring query's traversal skipped the kinds it walks.
         "sha256:f537406e1e88e7a0d5ebd1950156c03723dff0569fe29a1a7fa41585c8823680",
@@ -538,4 +551,9 @@ def test_the_release_installs_the_current_compiler_and_its_upgrade_source() -> N
         name
         for name, value in vars(compiler_module).items()
         if isinstance(value, CompilerCoordinate)
-    } == {"COMPILER_REVISION_73", "COMPILER_REVISION_74", "CURRENT_COMPILER"}
+    } == {
+        "COMPILER_REVISION_73",
+        "COMPILER_REVISION_74",
+        "COMPILER_REVISION_75",
+        "CURRENT_COMPILER",
+    }

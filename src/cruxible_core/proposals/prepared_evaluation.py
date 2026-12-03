@@ -64,7 +64,27 @@ class _BodyObservation:
     method: str
     digest: str
     access: bytes | None
-    result: bytes | bool
+    result: bytes | bool | int | None
+
+
+def _body_byte_length(bodies: Any, digest: str) -> int | None:
+    ident_fn = getattr(bodies, "file_identity", None)
+    if not callable(ident_fn):
+        return None
+    ident = ident_fn(digest)
+    return None if ident is None else int(ident[2])
+
+
+def _replay_body_observation(bodies: BodyVerifierProtocol, observation: _BodyObservation) -> Any:
+    if observation.method == "verify":
+        return bodies.verify(observation.digest)
+    if observation.method == "body_byte_length":
+        return _body_byte_length(bodies, observation.digest)
+    assert observation.access is not None
+    return cast(CaptureObjectStoreProtocol, bodies).read(
+        observation.digest,
+        access=BodyAccessContext.model_validate_json(observation.access),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,14 +149,28 @@ class _ObservedBodies:
     def read(self, digest: str, *, access: BodyAccessContext) -> bytes:
         return cast(bytes, self._call("read", digest, access))
 
+    def body_byte_length(self, digest: str) -> int | None:
+        return cast(int | None, self._call("body_byte_length", digest, None))
+
+    def virtual_byte_length(self, digest: str) -> int | None:
+        fn = getattr(self.source, "virtual_byte_length", None)
+        if not callable(fn):
+            return None
+        value = fn(digest)
+        if value is not None:
+            self.scope.ineligible = True
+        return cast(int | None, value)
+
     def _call(self, method: str, digest: str, access: BodyAccessContext | None) -> Any:
         encoded = None if access is None else canonical_bytes(access.model_dump(mode="json"))
         try:
-            value = (
-                self.source.verify(digest)
-                if access is None
-                else self.source.read(digest, access=access)
-            )
+            if method == "verify":
+                value: Any = self.source.verify(digest)
+            elif method == "body_byte_length":
+                value = _body_byte_length(self.source, digest)
+            else:
+                assert access is not None
+                value = self.source.read(digest, access=access)
         except BaseException:
             self.scope.ineligible = True
             raise
@@ -454,14 +488,7 @@ class PreparedEvaluationScope:
                 self.owner.count("invalidated")
                 return None
             for observation in self._observations.values():
-                actual = (
-                    bodies.verify(observation.digest)
-                    if observation.access is None
-                    else cast(CaptureObjectStoreProtocol, bodies).read(
-                        observation.digest,
-                        access=BodyAccessContext.model_validate_json(observation.access),
-                    )
-                )
+                actual = _replay_body_observation(bodies, observation)
                 if actual != observation.result:
                     self.owner.count("invalidated")
                     return None
@@ -625,14 +652,7 @@ def _replays(
         return False
     try:
         for observation in observations:
-            actual = (
-                bodies.verify(observation.digest)
-                if observation.access is None
-                else cast(CaptureObjectStoreProtocol, bodies).read(
-                    observation.digest,
-                    access=BodyAccessContext.model_validate_json(observation.access),
-                )
-            )
+            actual = _replay_body_observation(bodies, observation)
             if actual != observation.result:
                 return False
     except Exception:
