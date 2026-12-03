@@ -62,7 +62,9 @@ coverage, and it is never rendered.
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal
@@ -738,7 +740,6 @@ class CoverageMiddlewareV1:
     def _read_floor_manifest(self) -> FloorFreshnessManifestV2:
         import hashlib
 
-        from cruxible_client._safe_files import SafeFileReadError, read_regular_file
         from cruxible_client.contracts.floor import (
             FLOOR_CHECKSUMS_PATH,
             FloorChecksums,
@@ -750,8 +751,8 @@ class CoverageMiddlewareV1:
             raise CoverageError("floor output escapes the workspace root")
         path = floor_root / "manifest.json"
         try:
-            payload = json.loads(read_regular_file(path).decode("utf-8"))
-        except (OSError, SafeFileReadError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            payload = json.loads(_read_regular_file(path).decode("utf-8"))
+        except (OSError, _SafeFileReadError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise CoverageError("floor manifest is unavailable") from exc
         try:
             manifest = FloorFreshnessManifestV2.model_validate(payload)
@@ -760,8 +761,8 @@ class CoverageMiddlewareV1:
         if manifest.tag == "playbill-floor-manifest-v7":
             checksums_path = floor_root / FLOOR_CHECKSUMS_PATH
             try:
-                checksums_bytes = read_regular_file(checksums_path)
-            except (OSError, SafeFileReadError) as exc:
+                checksums_bytes = _read_regular_file(checksums_path)
+            except (OSError, _SafeFileReadError) as exc:
                 raise CoverageError("floor checksums are unavailable") from exc
             actual_digest = "sha256:" + hashlib.sha256(checksums_bytes).hexdigest()
             if actual_digest != manifest.checksums_digest:
@@ -839,6 +840,31 @@ def coverage_middleware(
         resolve=resolve,
         resolve_floor_generations=resolve_floor_generations,
     )
+
+
+_READ_REGULAR_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+
+
+class _SafeFileReadError(OSError):
+    """The opened floor file is not a regular file."""
+
+
+def _read_regular_file(path: Path) -> bytes:
+    """Read a workspace floor file from a non-symlink regular-file descriptor."""
+
+    handle = os.open(path, _READ_REGULAR_FLAGS)
+    try:
+        if not stat.S_ISREG(os.fstat(handle).st_mode):
+            raise _SafeFileReadError(f"{path} is not a regular file")
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(handle, 1 << 20)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(handle)
 
 
 __all__ = [

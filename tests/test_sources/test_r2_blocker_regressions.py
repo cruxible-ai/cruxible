@@ -445,11 +445,15 @@ def test_r2_b7_idle_next_with_exported_files_yaml_and_sqlite_cited_only_plan(
     # AND executes the exact same SQLite VM instruction count at 5 vs 50 uncited sources!
     sql = (
         "WITH relevant(identity) AS MATERIALIZED ("
-        "SELECT identity FROM sources WHERE document_id IS NOT NULL "
+        "SELECT identity FROM sources INDEXED BY sources_by_document "
+        "WHERE document_id IS NOT NULL "
         "UNION "
-        "SELECT 'Source:' || logical_source_id FROM captures WHERE logical_source_id IS NOT NULL "
+        "SELECT 'Source:' || logical_source_id FROM captures "
+        "INDEXED BY captures_by_logical_source "
+        "WHERE logical_source_id IS NOT NULL "
         "UNION "
-        "SELECT 'Source:' || source_id FROM notes WHERE lifecycle='live'"
+        "SELECT 'Source:' || source_id FROM notes INDEXED BY notes_by_source_id "
+        "WHERE lifecycle='live'"
         ") "
         "SELECT s.identity, s.artifact_digest FROM relevant r "
         "CROSS JOIN sources s ON s.identity = r.identity "

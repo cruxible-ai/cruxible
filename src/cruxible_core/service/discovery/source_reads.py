@@ -128,12 +128,15 @@ def list_registered_sources(
     if cited_only:
         sql = (
             "WITH relevant(identity) AS MATERIALIZED ("
-            "SELECT identity FROM sources WHERE document_id IS NOT NULL "
+            "SELECT identity FROM sources INDEXED BY sources_by_document "
+            "WHERE document_id IS NOT NULL "
             "UNION "
             "SELECT 'Source:' || logical_source_id FROM captures "
+            "INDEXED BY captures_by_logical_source "
             "WHERE logical_source_id IS NOT NULL "
             "UNION "
-            "SELECT 'Source:' || source_id FROM notes WHERE lifecycle='live'"
+            "SELECT 'Source:' || source_id FROM notes INDEXED BY notes_by_source_id "
+            "WHERE lifecycle='live'"
             ") "
             f"SELECT s.identity, s.artifact_digest FROM relevant r "
             f"CROSS JOIN sources s ON s.identity = r.identity {where} "
