@@ -2713,7 +2713,7 @@ def service_playbill_query(
             snapshot=snapshot,
             offset=start + len(page),
         )
-    return QueryResultRecord(
+    result = QueryResultRecord(
         kind=answer.kind,
         columns=answer.columns,
         rows=tuple(rows),
@@ -2730,6 +2730,11 @@ def service_playbill_query(
             replay=answer.replay,
         ),
     )
+    if not request.full_ids:
+        from cruxible_core.service.claims.shorten_payloads import shorten_query_result
+
+        result = shorten_query_result(result)
+    return result
 
 
 __all__ = [

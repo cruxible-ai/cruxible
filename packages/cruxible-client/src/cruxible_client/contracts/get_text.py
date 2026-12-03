@@ -874,10 +874,13 @@ def claim_view_lines(view: Any) -> list[str]:
     contenders, so it prints what it holds, in the card's first two lines' form.
     """
 
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
     subject = str(view.subject).removeprefix("subjects/").removesuffix(".json")
+    shown_claim = short_claim_id(str(view.claim))
     return [
-        f"{subject}  {view.predicate} = {get_value_text(view.value, claim=view.claim)}",
-        f"{view.claim}  verdict={view.verdict} lifecycle={view.lifecycle_state} "
+        f"{subject}  {view.predicate} = {get_value_text(view.value, claim=shown_claim)}",
+        f"{shown_claim}  verdict={view.verdict} lifecycle={view.lifecycle_state} "
         f"revision={view.revision}",
     ]
 
@@ -968,6 +971,7 @@ def claim_proof_summary(
     proof: Mapping[str, Any],
     *,
     based_on_context: Mapping[str, tuple[str | None, str | None]] | None = None,
+    short_ids: bool = True,
 ) -> dict[str, Any]:
     """A Claim's proof as a summary: its verdict, each cited Capture, and its based_on pins.
 
@@ -977,6 +981,8 @@ def claim_proof_summary(
     ``based_on`` lists each pinned Claim, with its Subject and field when
     ``based_on_context`` (Claim id to (Subject, field)) knows them.
     """
+
+    from cruxible_client.contracts.claim_handles import short_claim_id
 
     verdict = ""
     for fact in proof.get("facts", ()):
@@ -1001,8 +1007,10 @@ def claim_proof_summary(
         context = based_on_context or {}
         rows: list[dict[str, str]] = []
         for claim in pinned:
-            subject, field = context.get(claim, (None, None))
-            row = {"claim": claim}
+            short = short_claim_id(claim)
+            subject, field = context.get(claim) or context.get(short) or (None, None)
+            shown_claim = short if short_ids else claim
+            row = {"claim": shown_claim}
             if subject:
                 row["subject"] = subject
             if field:
@@ -1017,10 +1025,11 @@ def claim_proof_summary_lines(
     proof: Mapping[str, Any],
     *,
     based_on_context: Mapping[str, tuple[str | None, str | None]] | None = None,
+    short_ids: bool = True,
 ) -> list[str]:
     """The summary as the CLI prints it."""
 
-    summary = claim_proof_summary(proof, based_on_context=based_on_context)
+    summary = claim_proof_summary(proof, based_on_context=based_on_context, short_ids=short_ids)
     lines = [f"verdict: {summary['verdict'] or '-'}"]
     lines.extend(f"  {line}" for line in summary["captures"])
     if not summary["captures"]:

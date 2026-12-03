@@ -1358,6 +1358,7 @@ def playbill_orient(
     surface: OrientSurface = "cli",
     caller_tools: tuple[str, ...] | None = None,
     vocabulary_at: str | None = None,
+    full_ids: bool = False,
 ) -> OrientResult:
     """The orient map; the caller is whoever ``whoami`` resolves the transport to."""
 
@@ -1395,6 +1396,7 @@ def playbill_orient(
         ),
         consumers_running=get_playbill_manager().consumer_runner.running,
         vocabulary_at=vocabulary_at,
+        full_ids=full_ids,
     )
 
 
@@ -3212,15 +3214,18 @@ def _playbill_get(
 ) -> GetResult:
     """Shared get execution; only the internal batch may suppress Subject suggestions."""
 
+    from cruxible_client.contracts.claim_handles import CLAIM_FULL_RE
     from cruxible_client.contracts.claim_types import claim_type_path
     from cruxible_client.contracts.query.definitions import query_definition_path
+    from cruxible_core.service.claims.claim_refs import resolve_claim_ref
     from cruxible_core.service.discovery.get import service_playbill_get
 
     check_permission("cruxible_get", instance_id=instance_id)
     # Consumption is recorded at the full coordinate, which a summary answer
     # leaves out unless the caller asked for it.
+    instance = get_playbill_manager().get(instance_id)
     result = service_playbill_get(
-        get_playbill_manager().get(instance_id),
+        instance,
         request=request.model_copy(update={"full_coordinate": True}),
         # Document bodies are read at the read tier (C14); a restricted
         # CaptureKind's bytes are withheld per Capture without the key.
@@ -3232,9 +3237,30 @@ def _playbill_get(
     assert read_at is not None
     if not request.full_coordinate and request.detail != "proof":
         result = result.model_copy(update={"accepted_coordinate": None})
+    claim_consumed_path = ""
+    if result.kind == "claim":
+        bare = result.ref.removeprefix("Claim:")
+        if CLAIM_FULL_RE.fullmatch(bare):
+            claim_consumed_path = claim_path(bare)
+        elif instance is not None:
+            claim_consumed_path = (
+                resolve_claim_ref(
+                    instance,
+                    instance.coordinate_for_oid(read_at.git_oid),
+                    result.ref,
+                    require_live=False,
+                ).path
+                or ""
+            )
     consumed: dict[str, tuple[ConsumptionOperation, str]] = {
-        "claim": ("playbill.claim.get", claim_path(result.ref) if result.kind == "claim" else ""),
-        "subject": ("playbill.subject.get", f"subjects/{result.ref}.json"),
+        "claim": (
+            "playbill.claim.get",
+            claim_consumed_path,
+        ),
+        "subject": (
+            "playbill.subject.get",
+            f"subjects/{result.ref.split('#', 1)[0]}.json",
+        ),
         "claim_type": (
             "playbill.claim_type.get",
             claim_type_path(result.ref.removeprefix("ClaimType:"))
@@ -3250,12 +3276,13 @@ def _playbill_get(
     }
     if result.kind in consumed and request.detail != "history":
         operation, path = consumed[result.kind]
-        _record_consumed_paths(
-            instance_id,
-            operation=operation,
-            coordinate=AcceptedCoordinate.model_validate(read_at.model_dump()),
-            paths=(path,),
-        )
+        if path:
+            _record_consumed_paths(
+                instance_id,
+                operation=operation,
+                coordinate=AcceptedCoordinate.model_validate(read_at.model_dump()),
+                paths=(path,),
+            )
     return result
 
 

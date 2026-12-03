@@ -434,7 +434,10 @@ def review_change(
 ) -> ReviewChange:
     """One stored change row as a page shows it, with its citations and item reason."""
 
-    change = ChangeOutcome.model_validate(data["change"])
+    from cruxible_client.contracts.claim_handles import short_claim_id
+    from cruxible_core.service.claims.shorten_payloads import _shorten_change_outcome
+
+    change = _shorten_change_outcome(ChangeOutcome.model_validate(data["change"]))
     if withheld:
         change = change.model_copy(update={"after": None, "verdict": None})
     citations = list(data.get("citations", ()))
@@ -449,7 +452,10 @@ def review_change(
         rationale=rationale,
         citations=shown,
         citations_more=max(0, len(citations) - REVIEW_CITATIONS_MAX),
-        based_on=tuple(ReviewBasedOn.model_validate(item) for item in data.get("based_on", ())),
+        based_on=tuple(
+            ReviewBasedOn.model_validate({**item, "claim": short_claim_id(str(item["claim"]))})
+            for item in data.get("based_on", ())
+        ),
     )
 
 

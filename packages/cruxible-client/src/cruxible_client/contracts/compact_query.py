@@ -345,6 +345,7 @@ class QueryRequest(BaseModel):
     evaluation_time: datetime | None = Field(
         default=None, description="ISO-8601 instant; the default is now."
     )
+    full_ids: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @field_validator("status")
     @classmethod

@@ -334,6 +334,7 @@ class NextRequest(_StrictPlaybillRequest):
     # MCP session advertises. The daemon supplies the caller's tier itself.
     caller_surface: Literal["cli", "mcp", "sdk"] | None = None
     caller_tools: tuple[str, ...] | None = None
+    full_ids: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class BlockObserveRequest(_StrictPlaybillRequest):

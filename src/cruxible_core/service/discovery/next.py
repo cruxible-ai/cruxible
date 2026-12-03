@@ -478,6 +478,7 @@ class NextRequest(_StrictNextModel):
         default=None, exclude_if=lambda value: value is None
     )
     at_attestation_head_digest: str | None = None
+    full_ids: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @field_validator("evaluation_time")
     @classmethod
@@ -7155,6 +7156,201 @@ def _stamp_since(
     return tuple(stamped)
 
 
+def _collect_claim_ids_from_value(value: Any, out: set[str]) -> None:
+    from cruxible_client.contracts.claim_handles import CLAIM_FULL_RE
+
+    if isinstance(value, str):
+        bare = value.removeprefix("Claim:")
+        if CLAIM_FULL_RE.fullmatch(bare):
+            out.add(bare)
+        return
+    if isinstance(value, Mapping):
+        for item in value.values():
+            _collect_claim_ids_from_value(item, out)
+    elif isinstance(value, list | tuple):
+        for item in value:
+            _collect_claim_ids_from_value(item, out)
+
+
+def _collect_next_claim_ids(items: Sequence[PlaybillNextItemV1]) -> set[str]:
+    found: set[str] = set()
+
+    def scan_repair(repair: PlaybillNextRepairV1 | None) -> None:
+        if repair is None:
+            return
+        _collect_claim_ids_from_value(repair.target, found)
+        _collect_claim_ids_from_value(repair.arguments, found)
+        for alt in repair.alternatives:
+            scan_repair(alt)
+
+    def scan_row(row: PlaybillNextItemV1 | PlaybillNextFindingV1) -> None:
+        _collect_claim_ids_from_value(row.subject_identity, found)
+        _collect_claim_ids_from_value(row.related_identities, found)
+        _collect_claim_ids_from_value(row.detail, found)
+        scan_repair(row.repair)
+
+    for item in items:
+        scan_row(item)
+        for finding in item.findings:
+            scan_row(finding)
+    return found
+
+
+def _humanize_next_items(
+    instance: PlaybillInstance,
+    coordinate: AcceptedProjectionCoordinate,
+    items: tuple[PlaybillNextItemV1, ...],
+    *,
+    surface: Literal["cli", "mcp", "sdk"] | None,
+) -> tuple[PlaybillNextItemV1, ...]:
+    """Replace 32-hex Claim IDs in ``next`` items with ``kind/id#field`` and 12-hex handles.
+
+    Single-live-Claim slots surface as ``kind/id#field`` (both as
+    ``subject_identity`` and as the runnable target in ``repair.command``),
+    while multi-claim or qualified slots surface as 12-hex ``CLM-<12 hex>``
+    handles so every emitted command runs without ambiguity. Cost: O(rows).
+    """
+
+    from cruxible_client.contracts.claim_handles import (
+        CLAIM_FULL_RE,
+        short_claim_handles_in_text,
+        short_claim_id,
+        shorten_claim_ids_in_data,
+    )
+    from cruxible_core.service.claims.claim_refs import ClaimDisplayRef, claim_display_refs
+
+    claim_ids = _collect_next_claim_ids(items)
+    if not claim_ids:
+        return items
+    refs: dict[str, ClaimDisplayRef] = claim_display_refs(instance, coordinate, claim_ids)
+
+    def preferred(raw: str) -> str:
+        info = refs.get(raw)
+        return info.preferred_ref if info is not None else short_claim_id(raw)
+
+    def handle(raw: str) -> str:
+        info = refs.get(raw)
+        return info.handle if info is not None else short_claim_id(raw).removeprefix("Claim:")
+
+    def rewrite_repair(repair: PlaybillNextRepairV1) -> PlaybillNextRepairV1:
+        new_target = preferred(repair.target)
+        new_args: dict[str, Any] = {}
+        raw_args = repair.arguments if isinstance(repair.arguments, Mapping) else {}
+        for key, val in raw_args.items():
+            if key in {"claim_id", "ref"} and isinstance(val, str):
+                new_args[key] = preferred(val)
+            elif key == "claim_ids" and isinstance(val, list):
+                new_args[key] = [handle(item) if isinstance(item, str) else item for item in val]
+            elif key == "claim" and isinstance(val, list):
+                new_args[key] = [preferred(item) if isinstance(item, str) else item for item in val]
+            elif key == "changes" and isinstance(val, list):
+                rewritten_changes: list[Any] = []
+                for change in val:
+                    if isinstance(change, Mapping) and isinstance(change.get("target"), str):
+                        target_val = change["target"]
+                        bare_target = target_val.removeprefix("Claim:")
+                        if CLAIM_FULL_RE.fullmatch(bare_target):
+                            rewritten_changes.append({**change, "target": handle(target_val)})
+                        else:
+                            rewritten_changes.append(dict(change))
+                    else:
+                        rewritten_changes.append(change)
+                new_args[key] = rewritten_changes
+            else:
+                new_args[key] = shorten_claim_ids_in_data(val)
+        new_command = (
+            None
+            if repair.command is None
+            else _repair_command(
+                repair.operation,
+                arguments=new_args,
+                surface=surface,
+                operands=repair.operands_to_add,
+            )
+            or short_claim_handles_in_text(repair.command)
+        )
+        new_alts = tuple(rewrite_repair(alt) for alt in repair.alternatives)
+        return repair.model_copy(
+            update={
+                "target": new_target,
+                "arguments": new_args,
+                "command": new_command,
+                "alternatives": new_alts,
+            }
+        )
+
+    def rewrite_detail(detail: Any, orig_subject: str, new_subject: str) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        items_iter = detail.items() if isinstance(detail, Mapping) else ()
+        for key, val in items_iter:
+            if key in {"accepted_claim_identity", "claim_identity", "claim_id"} and isinstance(
+                val, str
+            ):
+                out[key] = handle(val)
+            elif key == "stale_inputs" and isinstance(val, list):
+                new_inputs: list[Any] = []
+                for entry in val:
+                    if isinstance(entry, Mapping):
+                        updated = dict(entry)
+                        src = updated.get("source_claim_identity")
+                        if isinstance(src, str):
+                            updated["source_claim_identity"] = preferred(src)
+                        new_inputs.append(shorten_claim_ids_in_data(updated))
+                    else:
+                        new_inputs.append(entry)
+                out[key] = new_inputs
+            else:
+                out[key] = shorten_claim_ids_in_data(val)
+        subject_info = refs.get(orig_subject)
+        if subject_info is not None:
+            if subject_info.slot_ref is not None and subject_info.slot_ref != new_subject:
+                out.setdefault("field_ref", subject_info.slot_ref)
+            if subject_info.unambiguous_slot and not any(
+                k in out for k in ("claim", "claim_id", "claim_identity", "accepted_claim_identity")
+            ):
+                out["claim"] = subject_info.handle
+        return out
+
+    def rewrite_finding(finding: PlaybillNextFindingV1) -> PlaybillNextFindingV1:
+        new_subject = preferred(finding.subject_identity)
+        return finding.model_copy(
+            update={
+                "subject_identity": new_subject,
+                "related_identities": tuple(preferred(r) for r in finding.related_identities),
+                "detail": rewrite_detail(finding.detail, finding.subject_identity, new_subject),
+                "repair": None if finding.repair is None else rewrite_repair(finding.repair),
+            }
+        )
+
+    humanized: list[PlaybillNextItemV1] = []
+    for item in items:
+        new_subject = preferred(item.subject_identity)
+        new_related = tuple(preferred(r) for r in item.related_identities)
+        new_detail = rewrite_detail(item.detail, item.subject_identity, new_subject)
+        new_repair = None if item.repair is None else rewrite_repair(item.repair)
+        new_findings = tuple(rewrite_finding(f) for f in item.findings)
+        if (
+            new_subject == item.subject_identity
+            and new_related == item.related_identities
+            and new_detail == item.detail
+            and new_repair == item.repair
+            and new_findings == item.findings
+        ):
+            humanized.append(item)
+            continue
+        updated = item.model_copy(
+            update={
+                "subject_identity": new_subject,
+                "related_identities": new_related,
+                "detail": new_detail,
+                "repair": new_repair,
+                "findings": new_findings,
+            }
+        )
+        humanized.append(updated.model_copy(update={"item_id": playbill_next_item_id(updated)}))
+    return tuple(sorted(humanized, key=_item_sort_key))
+
+
 @dataclass(frozen=True)
 class PlaybillNextSummary:
     """A bounded view of the same grouped queue, without health, paging or digest work.
@@ -7206,7 +7402,10 @@ def summarize_playbill_next(
     )
     setup = sum(item.severity == "setup" for item in queue.items)
     problems = queue.items[: len(queue.items) - setup]
-    return PlaybillNextSummary(problems[:3], len(problems), setup)
+    top = problems[:3]
+    if not request.full_ids:
+        top = _humanize_next_items(instance, queue.coordinate, top, surface=request.caller_surface)
+    return PlaybillNextSummary(top, len(problems), setup)
 
 
 def service_playbill_next(
@@ -7258,6 +7457,8 @@ def service_playbill_next(
     observed, unobserved = queue.observed, queue.unobserved
     consumer_healths, caller = queue.consumer_healths, queue.caller
     items = _stamp_since(instance, queue.items, coordinate=public_coordinate)
+    if not request.full_ids:
+        items = _humanize_next_items(instance, coordinate, items, surface=request.caller_surface)
     held = queue.held
     terminal = instance.descriptor.decommissioned
     status = PlaybillNextStatusV1(
@@ -7411,6 +7612,7 @@ def _queue_scope(
             "caller_authoring_refusal": (
                 None if caller_authoring_refusal is None else caller_authoring_refusal.code
             ),
+            "full_ids": request.full_ids,
         },
     ).tagged
 

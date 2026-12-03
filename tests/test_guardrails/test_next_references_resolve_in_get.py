@@ -199,4 +199,4 @@ def test_prediction_and_capture_references_resolve(
     refs = _assert_every_reference_resolves(instance, result)
     assert f"Capture:{capture_digest}" in refs
     assert any(ref.startswith("ResolutionContract:") for ref in refs)
-    assert any(ref.startswith("Claim:CLM-") for ref in refs)
+    assert any("#" in ref or ref.startswith("CLM-") for ref in refs)

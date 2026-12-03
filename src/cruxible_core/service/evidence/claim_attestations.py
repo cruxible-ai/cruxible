@@ -182,7 +182,14 @@ def service_prepare_claim_attestation_evidence(
     require_authoring_principal(instance, actor_id)
     head = instance.accepted_coordinate()
     public = AcceptedCoordinate.from_internal(head)
-    claim_id = request.claim_id.removeprefix("Claim:")
+    from cruxible_client.contracts.claim_handles import CLAIM_FULL_RE
+    from cruxible_core.service.claims.claim_refs import resolve_claim_ref
+
+    raw_claim = request.claim_id.removeprefix("Claim:")
+    if CLAIM_FULL_RE.fullmatch(raw_claim):
+        claim_id = raw_claim
+    else:
+        claim_id = resolve_claim_ref(instance, head, request.claim_id, require_live=False).claim_id
     path = claim_path(claim_id)
     content = instance.blob_at(head.git_oid, path)
     if content is None:

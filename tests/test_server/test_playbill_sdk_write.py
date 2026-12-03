@@ -326,19 +326,23 @@ def test_cx_add_adds_one_value_beside_the_others_like_set(pb: Cruxible) -> None:
 
 
 def _based_on_pins(instance_id: str, claim: str | None) -> dict[str, str]:
+    from cruxible_client.contracts.claim_handles import short_claim_id
     from cruxible_client.contracts.claims import (
         BASED_ON_CLAIM_PIN_ROLE,
         claim_path,
         parse_claim,
     )
+    from cruxible_core.service.claims.claim_refs import resolve_claim_ref
 
     assert claim is not None
     instance = get_playbill_manager().get(instance_id)
-    path = claim_path(claim.removeprefix("Claim:"))
-    content = instance.blob_at(instance.accepted_coordinate().git_oid, path)
+    coord = instance.accepted_coordinate()
+    full = resolve_claim_ref(instance, coord, claim, require_live=False).claim_id
+    path = claim_path(full)
+    content = instance.blob_at(coord.git_oid, path)
     assert content is not None
     return {
-        pin.target.name: pin.artifact_digest
+        short_claim_id(pin.target.name): pin.artifact_digest
         for pin in parse_claim(content, path=path).pins
         if pin.role == BASED_ON_CLAIM_PIN_ROLE
     }
@@ -346,11 +350,14 @@ def _based_on_pins(instance_id: str, claim: str | None) -> dict[str, str]:
 
 def _digest(instance_id: str, claim: str | None) -> str:
     from cruxible_client.contracts.claims import claim_artifact_digest, claim_path, parse_claim
+    from cruxible_core.service.claims.claim_refs import resolve_claim_ref
 
     assert claim is not None
     instance = get_playbill_manager().get(instance_id)
-    path = claim_path(claim.removeprefix("Claim:"))
-    content = instance.blob_at(instance.accepted_coordinate().git_oid, path)
+    coord = instance.accepted_coordinate()
+    full = resolve_claim_ref(instance, coord, claim, require_live=False).claim_id
+    path = claim_path(full)
+    content = instance.blob_at(coord.git_oid, path)
     assert content is not None
     return claim_artifact_digest(parse_claim(content, path=path)).tagged
 
@@ -521,6 +528,8 @@ def test_a_draft_pin_on_its_key_names_the_key_claim_its_creation_writes(
                 (f"subjects/{KIND}/wi-9.json", f"{KIND}.slug"),
             )
         ]
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
     assert _based_on_pins(instance_id, _field_claim(outcome, "title")) == {
-        key_claim: _digest(instance_id, key_claim)
+        short_claim_id(key_claim): _digest(instance_id, key_claim)
     }

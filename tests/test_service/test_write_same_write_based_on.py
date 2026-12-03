@@ -70,25 +70,38 @@ def _claim_of(outcome: WriteOutcome, field: str) -> str:
 
 
 def _artifact(instance: PlaybillInstance, claim_id: str) -> Any:
-    path = claim_path(claim_id)
+    from cruxible_client.contracts.claim_handles import CLAIM_FULL_RE
+    from cruxible_core.service.claims.claim_refs import resolve_claim_ref
+
     head = instance.accepted_coordinate()
+    bare = claim_id.removeprefix("Claim:")
+    full = (
+        bare
+        if CLAIM_FULL_RE.fullmatch(bare)
+        else resolve_claim_ref(instance, head, claim_id, require_live=False).claim_id
+    )
+    path = claim_path(full)
     content = instance.blob_at(head.git_oid, path)
     assert content is not None, claim_id
     return parse_claim(content, path=path)
 
 
 def _pins(instance: PlaybillInstance, claim_id: str) -> dict[str, str]:
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
     return {
-        pin.target.name: pin.artifact_digest
+        short_claim_id(pin.target.name): pin.artifact_digest
         for pin in _artifact(instance, claim_id).pins
         if pin.role == BASED_ON_CLAIM_PIN_ROLE
     }
 
 
 def _assert_pins_sibling(instance: PlaybillInstance, judged: str, sibling: str) -> None:
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
     # The exact minted id, at the exact version this change set wrote.
     assert _pins(instance, judged) == {
-        sibling: claim_artifact_digest(_artifact(instance, sibling)).tagged
+        short_claim_id(sibling): claim_artifact_digest(_artifact(instance, sibling)).tagged
     }
 
 
@@ -365,10 +378,12 @@ def test_a_new_subjects_key_claim_pins_under_the_id_its_creation_gives(
         _set(WI2, "title", "Follows wi-9", based_on=[pin]),
     )
     assert outcome.status == "accepted", outcome.model_dump(mode="json")
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
     (key_claim,) = _live_claims(instance, f"{KIND}/wi-9", f"{KIND}.slug")
     _assert_pins_sibling(instance, _claim_of(outcome, "title"), key_claim)
     (shown,) = [item for item in outcome.changes if item.field == "title"]
-    assert shown.based_on == (key_claim,)
+    assert shown.based_on == (short_claim_id(key_claim),)
 
 
 def test_a_key_claim_pin_previews_and_survives_a_proposal(instance: PlaybillInstance) -> None:
@@ -538,7 +553,9 @@ def test_a_succession_re_authors_a_claim_resting_on_a_sibling_re_authored_one(
     from tests.core_support._write_support import OWNER
     from tests.support.claim_types import claim_type_changes
 
-    seeded = _write(instance, _set(WI1, "status", "ready"), _set(WI2, "status", "blocked"))
+    seeded = _write(
+        instance, _set(WI1, "status", "ready"), _set(WI2, "status", "blocked"), full_ids=True
+    )
     assert seeded.status == "accepted", seeded
     (first,) = [item.claim for item in seeded.changes if item.subject == WI1]
     (second,) = [item.claim for item in seeded.changes if item.subject == WI2]
@@ -762,7 +779,9 @@ def test_a_succession_re_authored_claim_pins_a_revised_ordinary_sibling(
     from tests.core_support._write_support import OWNER
     from tests.support.claim_types import claim_type_changes
 
-    seeded = _write(instance, _set(WI1, "status", "ready"), _set(WI1, "title", "Original"))
+    seeded = _write(
+        instance, _set(WI1, "status", "ready"), _set(WI1, "title", "Original"), full_ids=True
+    )
     assert seeded.status == "accepted", seeded
     (status_claim,) = [item.claim for item in seeded.changes if item.field == "status"]
     (title_claim,) = [item.claim for item in seeded.changes if item.field == "title"]
@@ -857,7 +876,9 @@ def test_a_cycle_between_a_re_authored_claim_and_an_ordinary_sibling_refuses(
     from tests.core_support._write_support import OWNER
     from tests.support.claim_types import claim_type_changes
 
-    seeded = _write(instance, _set(WI1, "status", "ready"), _set(WI1, "title", "Original"))
+    seeded = _write(
+        instance, _set(WI1, "status", "ready"), _set(WI1, "title", "Original"), full_ids=True
+    )
     assert seeded.status == "accepted", seeded
     (status_claim,) = [item.claim for item in seeded.changes if item.field == "status"]
     (title_claim,) = [item.claim for item in seeded.changes if item.field == "title"]

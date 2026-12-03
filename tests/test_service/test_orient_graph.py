@@ -110,10 +110,12 @@ def test_pages_return_every_node_then_every_edge_once(instance: PlaybillInstance
         (f"{KIND}/a", GOVERNS, f"{KIND}/c"),
         (f"{KIND}/d", GOVERNS, f"{KIND}/b"),
     }
-    # By target, then Claim; each edge's claim is the stored live Claim's id.
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
+    # By target, then Claim; each edge's claim is the stored live Claim's 12-hex handle.
     assert [edge.target for edge in edges] == sorted(edge.target for edge in edges)
     assert {(edge.claim, edge.source, edge.predicate, edge.target) for edge in edges} == {
-        (claim, _ref(source), predicate, _ref(target))
+        (short_claim_id(claim), _ref(source), predicate, _ref(target))
         for claim, source, predicate, target in _live_claims(instance)
     }
     assert all(page.graph.totals.subjects == len(subjects) for page in pages)

@@ -108,11 +108,13 @@ def test_a_conflict_is_held_only_once_every_contender_was_examined(tmp_path: Pat
             timestamp="2026-08-24T17:00:03.000000Z",
         ),
     )
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
     (conflict,) = _rows(_next(instance), "claim_conflicted")
     first, second = (
         claim
         for claim in _all_claims(instance)
-        if claim.identity.qualified in conflict.related_identities
+        if short_claim_id(claim.identity.name) in conflict.related_identities
     )
 
     _attest(instance, owner, first, tmp_path, at=EVALUATION_TIME - timedelta(minutes=2))
@@ -139,7 +141,7 @@ def _all_claims(instance):  # type: ignore[no-untyped-def]
 def test_an_uncovered_hold_lapses_after_the_default_or_its_own_validity(tmp_path: Path) -> None:
     instance, owner, *_rest = _foreign_world(tmp_path, bind=False)
     claim = _current_claim(instance)
-    subject = claim.identity.qualified
+    subject = "project.work_item/wi-42#status"
     assert _rows(_next(instance), "claim_uncovered", subject)
 
     _attest(instance, owner, claim, tmp_path, at=EVALUATION_TIME)
@@ -167,7 +169,7 @@ def test_a_stale_evidence_hold_covers_only_expiries_it_could_have_seen(tmp_path:
     instance, owner = _freshness_world(tmp_path)
     at_expiry = datetime(2026, 8, 16, 20, 0, 10, tzinfo=UTC)
     claim = _current_claim(instance)
-    subject = claim.identity.qualified
+    subject = "project.work_item/wi-42#status"
     (row,) = _rows(_next(instance, at=at_expiry), "claim_stale_evidence", subject)
     expired_at = datetime.fromisoformat(row.detail["last_expired_at"].replace("Z", "+00:00"))
 
@@ -239,7 +241,7 @@ def _capture(instance, claim_id: str, selected: bytes) -> str:  # type: ignore[n
 def test_a_hold_read_before_a_later_change_of_mind_still_holds_then(tmp_path: Path) -> None:
     instance, owner, *_rest = _foreign_world(tmp_path, bind=False)
     claim = _current_claim(instance)
-    subject = claim.identity.qualified
+    subject = "project.work_item/wi-42#status"
     unsure_at = EVALUATION_TIME - timedelta(minutes=10)
     _attest(instance, owner, claim, tmp_path, at=unsure_at)
     _attest(instance, owner, claim, tmp_path, stance="support", at=unsure_at + timedelta(minutes=1))
@@ -256,7 +258,7 @@ def test_a_later_statement_never_changes_which_one_held_at_an_earlier_time(
 ) -> None:
     instance, owner, *_rest = _foreign_world(tmp_path, bind=False)
     claim = _current_claim(instance)
-    subject = claim.identity.qualified
+    subject = "project.work_item/wi-42#status"
     base = EVALUATION_TIME - timedelta(hours=1)
     # Appended in this order, asserted out of it: the later append is the
     # principal's latest word, as the folded door reads it.

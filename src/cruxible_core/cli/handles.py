@@ -39,7 +39,7 @@ _FULL_IDS_META = "cruxible.full_ids"
 # candidate pin, quoted JSON payloads, quoted evidence lines, evidence values
 # and rationales, and cited/note section pointers (whose headings follow '#').
 _KEEP = re.compile(
-    r"(?:--(?:candidate-digest|capture-digest|cursor|since-result-digest|claim"
+    r"(?:--(?:candidate-digest|capture-digest|cursor|since-result-digest"
     r"|attestation-claim-id)[ =]|Candidate: )\S+"
     r"|'[{\[](?:[^']|'\"'\"')*'"
     r"|^  \| [^\n]*"
@@ -107,6 +107,13 @@ def handles_shown() -> bool:
     return bool(
         ctx is not None and ctx.meta.get(_HANDLES_META) and not ctx.meta.get(_FULL_IDS_META)
     )
+
+
+def full_ids_requested() -> bool:
+    """Whether the running command was passed ``--full-ids``."""
+
+    ctx = click.get_current_context(silent=True)
+    return bool(ctx is not None and ctx.meta.get(_FULL_IDS_META))
 
 
 def human_text(text: str, digests: Iterable[str | None] = ()) -> str:

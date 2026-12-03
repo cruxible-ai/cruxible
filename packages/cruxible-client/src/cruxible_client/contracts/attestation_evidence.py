@@ -35,7 +35,7 @@ class ClaimAttestationEvidenceRequest(_StrictAttestationEvidenceModel):
     tag: Literal["cruxible-claim-attestation-evidence-request-v1"] = (
         "cruxible-claim-attestation-evidence-request-v1"
     )
-    claim_id: str = Field(min_length=1, max_length=128)
+    claim_id: str = Field(min_length=1, max_length=512)
     because: Annotated[str, NotPlaceholder] | None = Field(
         default=None, description="Your own words: cited as a self-source Capture."
     )

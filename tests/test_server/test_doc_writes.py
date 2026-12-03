@@ -388,12 +388,14 @@ def test_define_and_add_carry_evidence_like_set(playbill_http, tmp_path):
 
     # Located own words: one Capture per Claim, and the section's backlinks list
     # the key Claim beside the added value (a create passes the location too).
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
     claims = set()
     for field in ("slug", "title", "governs"):
         (view,) = item[field]
         (own,) = cx.get(view.claim_id, detail="evidence").value.captures
         assert (own.origin, own.source) == ("self_source", "doc-notes.md"), (field, own)
-        claims.add(view.claim_id.removeprefix("Claim:"))
+        claims.add(short_claim_id(view.claim_id.removeprefix("Claim:")))
     linked = {link.source for link in cx.backlinks(file="notes.md", section=("wi-f33",)).links}
     assert linked == claims, linked
 

@@ -15,6 +15,7 @@ from cruxible_client.contracts.canonical import (
     pretty_canonical_bytes,
     typed_digest,
 )
+from cruxible_client.contracts.claim_handles import CLAIM_ANY_ID_RE, parse_claim_slot_ref
 from cruxible_client.contracts.claims import (
     ClaimArtifact,
     claim_artifact_digest,
@@ -65,29 +66,31 @@ class ClaimVersionReference(_ContractModel):
             raise FormatError("resolution hypothesis does not reproduce its exact Claim")
 
 
-_CLAIM_ID_INPUT_RE = re.compile(r"^(?:Claim:)?CLM-[0-9a-f]{32}$")
-
-
 def _claim_id_input(value: str) -> str:
-    if not _CLAIM_ID_INPUT_RE.fullmatch(value):
-        raise ValueError(
-            "a Claim ID is CLM- plus 32 lowercase hex digits, optionally Claim:-prefixed"
-        )
-    return value.removeprefix("Claim:")
+    if CLAIM_ANY_ID_RE.fullmatch(value):
+        return value.removeprefix("Claim:")
+    slot = parse_claim_slot_ref(value)
+    if slot is not None:
+        return f"{slot[0]}#{slot[1]}"
+    raise ValueError(
+        "a Claim reference is kind/id#field or CLM-<12+ hex> (optionally Claim:-prefixed)"
+    )
 
 
-#: A Claim ID (``CLM-…`` or ``Claim:CLM-…``), normalized to the bare ID.
+#: A Claim reference (``kind/id#field`` or ``CLM-…`` / ``Claim:CLM-…``).
 ClaimIdInput: TypeAlias = Annotated[str, AfterValidator(_claim_id_input)]
 
-#: Where a request needs one exact Claim version: a Claim ID, which the daemon
-#: resolves to its version at the accepted head (statement digest and accepting
-#: coordinate included), or -- the advanced form -- the exact reference itself.
+#: Where a request needs one exact Claim version: a Claim reference (``kind/id#field``
+#: or ``CLM-…``), which the daemon resolves to its version at the accepted head
+#: (statement digest and accepting coordinate included), or -- the advanced form --
+#: the exact reference itself.
 ClaimVersionInput: TypeAlias = Annotated[
     ClaimIdInput | ClaimVersionReference,
     Field(
         description=(
-            "A Claim ID (CLM-... or Claim:CLM-...); the daemon resolves its accepted version. "
-            "An exact ClaimVersionReference object is accepted as the advanced form."
+            "A Claim reference (kind/id#field or CLM-<12+ hex>); the daemon resolves its "
+            "accepted version. An exact ClaimVersionReference object is accepted as the "
+            "advanced form."
         )
     ),
 ]
