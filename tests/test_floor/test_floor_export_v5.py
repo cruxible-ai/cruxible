@@ -25,7 +25,11 @@ def test_floor_v5_rebuild_scopes_and_warm_reuse(tmp_path: Path, monkeypatch) -> 
     assert b"\nstatus: ready  # CLM-" in files["current/project.work_item/wi-42.yaml"]
     # No source content and no provenance mirror: the ledger clone is the audit path.
     assert not any(path.startswith(("provenance/", "documents/")) for path in files)
-    changes = [json.loads(body) for path, body in files.items() if path.startswith("changes/")]
+    changes = [
+        json.loads(body)
+        for path, body in files.items()
+        if path.startswith("changes/") and path.endswith(".json")
+    ]
     # One change file per accepted generation after genesis.
     assert len(changes) == len(instance.accepted_history()) - 1
     assert all(change["actor"] == "owner" for change in changes)
@@ -76,7 +80,11 @@ def test_floor_changes_reverify_no_change_set_record(tmp_path: Path, monkeypatch
     monkeypatch.setattr(instance, "tree_at", no_history)
     monkeypatch.setattr(instance, "immutable_tree_at", no_history)
     assert service_export_playbill_floor(instance) == expected
-    changes = [json.loads(body) for path, body in expected.items() if path.startswith("changes/")]
+    changes = [
+        json.loads(body)
+        for path, body in expected.items()
+        if path.startswith("changes/") and path.endswith(".json")
+    ]
     assert changes and all(change["changed"] for change in changes)
 
 
@@ -108,7 +116,7 @@ def test_change_rationale_is_the_one_get_shows(tmp_path: Path, monkeypatch) -> N
     (change,) = (
         json.loads(body)
         for path, body in files.items()
-        if path.startswith("changes/") and b"checked" in body
+        if path.startswith("changes/") and path.endswith(".json") and b"checked" in body
     )
     assert change["rationale"] == ["The writer checked it."]
     (written_change,) = written.changes

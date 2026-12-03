@@ -75,10 +75,13 @@ from cruxible_core.indexes.projection import AcceptedCoordinate, AcceptedProject
 from cruxible_core.runtime.instance import PlaybillInstance
 from cruxible_core.service.discovery.field_names import short_field_name
 from cruxible_core.service.floor.floor_content import (
+    CHANGES_INDEX_PATH,
+    FLOOR_CHANGES_INDEX_LIMIT,
     FLOOR_README,
     change_path,
     change_rationales,
-    render_changes,
+    render_change_artifacts,
+    render_changes_index,
 )
 from cruxible_core.service.floor.floor_current import (
     IncomingEdge,
@@ -252,6 +255,8 @@ class FloorRender:
     sources: tuple[int, bytes] | None = None
     # Each shown change's rationale, read once when it entered the floor.
     rationales: PMap[int, tuple[str, ...]] = field(default_factory=PMap)
+    # Bounded recent generations rendered as one TSV line each for ``changes/INDEX``.
+    change_index_rows: PMap[int, str] = field(default_factory=PMap)
     # Each file's (content digest, byte length), taken once when it was rendered.
     digests: PMap[str, tuple[str, int]] = field(default_factory=PMap)
     # Kind -> its Subjects; live sequence -> how many live Claims and live
@@ -1643,28 +1648,74 @@ def render_floor(
         for sequence in moved_sequences
         if sequence in held_before and sequence not in live_sequences
     }
+    recent_start = max(1, inputs.generation - FLOOR_CHANGES_INDEX_LIMIT + 1)
+    recent_seqs = tuple(range(recent_start, inputs.generation + 1))
+    recent_set = set(recent_seqs)
+    kept_index_rows: PMap[int, str] = PMap() if previous is None else previous.change_index_rows
+    prev_recent_set = set(kept_index_rows)
+    index_entered = [sequence for sequence in recent_seqs if sequence not in kept_index_rows]
+    index_left = [sequence for sequence in kept_index_rows if sequence not in recent_set]
+    rationale_candidates = moved_sequences | (recent_set ^ prev_recent_set)
+    rationale_entered = {
+        sequence
+        for sequence in rationale_candidates
+        if (sequence in live_sequences or sequence in recent_set)
+        and not (sequence in held_before or sequence in prev_recent_set)
+    }
+    rationale_left = {
+        sequence
+        for sequence in rationale_candidates
+        if (sequence in held_before or sequence in prev_recent_set)
+        and not (sequence in live_sequences or sequence in recent_set)
+    }
     kept_rationales: PMap[int, tuple[str, ...]] = (
         PMap() if previous is None else previous.rationales
     )
     rationales = kept_rationales.evolver()
     changes = (PMap() if previous is None else previous.changes).evolver()
-    for sequence in left:
+    for sequence in rationale_left:
         rationales.discard(sequence)
+    for sequence in left:
         if sequence in changes:
             changes.discard(sequence)
             files.drop(change_path(sequence))
-    rerender: dict[int, tuple[str, ...]] = {}
-    fetched = change_rationales(
-        instance, [history.generation(sequence) for sequence in sorted(entered)]
+    if rationale_entered:
+        fetched = change_rationales(
+            instance, [history.generation(sequence) for sequence in sorted(rationale_entered)]
+        )
+        for sequence, rationale in fetched.items():
+            rationales[sequence] = rationale
+    rerender: dict[int, tuple[str, ...]] = {
+        sequence: rationales[sequence]
+        for sequence in sorted(entered)
+        if sequence not in changes or kept_rationales.get(sequence) != rationales[sequence]
+    }
+    index_rationales: dict[int, tuple[str, ...]] = {
+        sequence: rationales[sequence] for sequence in index_entered
+    }
+    rendered_files, rendered_rows = render_change_artifacts(
+        instance,
+        history,
+        json_rationales=rerender,
+        index_rationales=index_rationales,
+        claims=inputs.claims,
+        notes=inputs.notes,
     )
-    for sequence, rationale in fetched.items():
-        rationales[sequence] = rationale
-        if sequence in changes and kept_rationales.get(sequence) == rationale:
-            continue
-        rerender[sequence] = rationale
-    for sequence, content in render_changes(instance, history, rerender).items():
+    for sequence, content in rendered_files.items():
         changes[sequence] = content
         files.fresh(change_path(sequence), content, sequence)
+    change_index_rows = kept_index_rows.evolver()
+    for sequence in index_left:
+        change_index_rows.discard(sequence)
+    for sequence, row in rendered_rows.items():
+        change_index_rows[sequence] = row
+    change_index_rows_now = change_index_rows.persistent()
+    if previous is None or index_entered or index_left or inputs.generation != previous.generation:
+        files.fresh(
+            CHANGES_INDEX_PATH,
+            render_changes_index(change_index_rows_now, changed_at=inputs.generation),
+            inputs.generation,
+        )
     if previous is None:
         files.fresh(README_PATH, _README_BYTES, 0)
     sources_changed = inputs.sources_changed
@@ -1730,6 +1781,7 @@ def render_floor(
         files_now,
         sources,
         rationales=rationales.persistent(),
+        change_index_rows=change_index_rows_now,
         digests=digests_now,
         kinds=kinds_now,
         live_sequences=live_sequences,

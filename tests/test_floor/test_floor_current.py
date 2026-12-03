@@ -40,7 +40,7 @@ BODY_READER = BodyAccessContext(principal_id="owner", can_read_body=True)
 
 def _write(instance: PlaybillInstance, *changes: dict[str, Any], **options: Any) -> WriteOutcome:
     request = WriteRequest.model_validate(
-        {"because": "The writer checked it.", "changes": list(changes), **options}
+        {"because": "The writer checked it.", "changes": list(changes), "full_ids": True, **options}
     )
     outcome = service_playbill_write(instance, request=request, caller=caller())
     assert outcome.status == "accepted", outcome

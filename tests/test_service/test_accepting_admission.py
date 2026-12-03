@@ -145,7 +145,11 @@ def test_later_same_candidate_admission_cannot_change_history_or_floor(tmp_path:
         assert ChangeReasons(reopened).rationale(
             history.generation(generation.sequence), "unused"
         ) == ("First accepting reason.")
-    changes = [json.loads(body) for path, body in floor.items() if path.startswith("changes/")]
+    changes = [
+        json.loads(body)
+        for path, body in floor.items()
+        if path.startswith("changes/") and path.endswith(".json")
+    ]
     assert changes[-1]["rationale"] == ["First accepting reason."]
 
 
