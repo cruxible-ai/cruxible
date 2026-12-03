@@ -3056,6 +3056,12 @@ def build_snapshot_selection_capture(
     ``cruxible capture erase`` can destroy both together.
     """
 
+    from cruxible_client.contracts.snapshot_selectors import (
+        SnapshotSelectionError,
+        retained_snapshot_selector,
+        verify_snapshot_selector_against_bytes,
+    )
+
     contract: CaptureContractAny = snapshot_source_capture_contract(source_id)
     if accepted_contract is not None:
         if accepted_contract.identity != contract.identity:
@@ -3104,47 +3110,31 @@ def build_snapshot_selection_capture(
             raise CaptureFormatError("snapshot source byte length differs from CAS body")
         if len(source_bytes) > contract.selection_budget.max_bytes:
             raise CaptureFormatError("snapshot source exceeds its accepted byte budget")
-
+        try:
+            selected = verify_snapshot_selector_against_bytes(
+                source_bytes,
+                selector=selector,
+                selected_bytes_digest=selected_bytes_digest,
+            )
+        except SnapshotSelectionError as exc:
+            raise CaptureFormatError(f"{exc.code}: {exc}") from exc
         mode = selector.get("mode")
         if mode == "whole":
-            if source_content_digest != selected_bytes_digest:
-                raise CaptureFormatError("whole snapshot selection digest differs from source body")
             committed_digest = source_content_digest
             committed_length = len(source_bytes)
-        elif mode == "span":
-            start = selector.get("start_byte")
-            end = selector.get("end_byte")
-            if (
-                not isinstance(start, int)
-                or not isinstance(end, int)
-                or isinstance(start, bool)
-                or isinstance(end, bool)
-                or start < 0
-                or end <= start
-                or end > len(source_bytes)
-            ):
-                raise CaptureFormatError(
-                    "snapshot span window is out of bounds for the snapshot body"
-                )
-            selected = source_bytes[start:end]
-            actual_digest = CasDigest(hashlib.sha256(selected).hexdigest()).tagged
-            if actual_digest != selected_bytes_digest:
-                raise CaptureFormatError(
-                    "snapshot span bytes digest does not reproduce from CAS body"
-                )
+        else:
             stored = store.store(selected)
-            if stored.digest != actual_digest:
+            if stored.digest != selected_bytes_digest:
                 raise CasError("snapshot span CAS digest did not reproduce")
             committed_digest = stored.digest
             committed_length = len(selected)
-        else:
-            raise CaptureFormatError(f"unsupported snapshot selection mode: {mode!r}")
 
     coordinate = {
         "source_byte_length": source_byte_length,
         "source_content_digest": source_content_digest,
     }
-    selector_payload = {"claim_id": claim_id, "snapshot_selection": dict(selector)}
+    safe_selector = retained_snapshot_selector(selector, selected_bytes_digest=committed_digest)
+    selector_payload = {"claim_id": claim_id, "snapshot_selection": safe_selector}
     binding_digest = _direct_binding_digest(
         actor_id=actor_id,
         accepted_coordinate=accepted_coordinate,
@@ -3160,7 +3150,7 @@ def build_snapshot_selection_capture(
             "observed_at": _canonical_datetime(observed_at),
             "rationale": rationale,
             "selected_bytes_digest": committed_digest,
-            "selector": dict(selector),
+            "selector": safe_selector,
             "source_id": source_id,
         },
     ).tagged

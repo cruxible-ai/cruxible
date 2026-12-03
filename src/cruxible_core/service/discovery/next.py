@@ -4266,12 +4266,10 @@ def snapshot_source_drift_rows(
     ]
     if not candidates:
         return (), ()
-    read_keys = (f"capture:{target_digest}",)
-    try:
-        new_bytes = read_body(instance.body_store(), target_digest, access=_CITATION_READER)
-    except CruxibleError:
-        return (), read_keys
-    items: list[PlaybillNextItemV1] = []
+    read_keys_list: list[str] = [f"capture:{target_digest}"]
+    parsed_selectors: list[tuple[_CitationCommitment, Mapping[str, object]]] = []
+    whole_items: list[PlaybillNextItemV1] = []
+    span_candidates: list[tuple[_CitationCommitment, Mapping[str, object]]] = []
     for commitment in candidates:
         selector_obj: Mapping[str, object]
         if commitment.selector_json is not None:
@@ -4279,10 +4277,64 @@ def snapshot_source_drift_rows(
             selector_obj = parsed if isinstance(parsed, Mapping) else {"mode": "whole"}
         else:
             selector_obj = {"mode": "whole"}
+        parsed_selectors.append((commitment, selector_obj))
+        if selector_obj.get("mode") == "whole":
+            # Whole-file drift is known directly from the governed replacement digest
+            # even if the replacement CAS body is unavailable or erased.
+            whole_items.append(
+                _citation_drift_item(
+                    commitment,
+                    coordinate=coordinate,
+                    drift_state="changed",
+                )
+            )
+        else:
+            span_candidates.append((commitment, selector_obj))
+
+    if not span_candidates:
+        return tuple(whole_items), tuple(read_keys_list)
+
+    items: list[PlaybillNextItemV1] = list(whole_items)
+    try:
+        new_bytes = read_body(instance.body_store(), target_digest, access=_CITATION_READER)
+    except CruxibleError:
+        # Replacement bytes are unavailable, so span drift cannot be verified:
+        # surface an indeterminate unobserved finding instead of dropping it.
+        for commitment, _sel in span_candidates:
+            items.append(_citation_unobserved_item(commitment))
+        return tuple(items), tuple(read_keys_list)
+
+    from cruxible_core.evidence.capture_erasures import CaptureErasureStore
+
+    erasure_store: CaptureErasureStore | None = None
+    for commitment, selector_obj in span_candidates:
+        old_selected_bytes: bytes | None = None
+        needs_old_bytes = (
+            selector_obj.get("mode") == "span"
+            and selector_obj.get("selector_kind") == "anchor"
+            and not isinstance(selector_obj.get("anchor"), str)
+        )
+        if needs_old_bytes:
+            read_keys_list.append(f"capture:{commitment.commitment_digest}")
+            try:
+                old_selected_bytes = read_body(
+                    instance.body_store(),
+                    commitment.commitment_digest,
+                    access=_CITATION_READER,
+                )
+            except CruxibleError:
+                if erasure_store is None:
+                    erasure_store = CaptureErasureStore(instance)
+                if erasure_store.for_bodies((commitment.commitment_digest,)):
+                    # Intentionally erased under authorized erasure rule; do not emit drift.
+                    continue
+                items.append(_citation_unobserved_item(commitment))
+                continue
         drift_state = evaluate_snapshot_selector_drift(
             new_bytes,
             selector=selector_obj,
             committed_digest=commitment.commitment_digest,
+            old_selected_bytes=old_selected_bytes,
         )
         if drift_state == "intact":
             continue
@@ -4293,7 +4345,7 @@ def snapshot_source_drift_rows(
                 drift_state=drift_state,
             )
         )
-    return tuple(items), read_keys
+    return tuple(items), tuple(dict.fromkeys(read_keys_list))
 
 
 def _snapshot_source_drift_items(

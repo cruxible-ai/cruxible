@@ -24,7 +24,7 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import PurePath, PurePosixPath
 from typing import Annotated, ClassVar, Final, Literal, TypeAlias
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
@@ -57,19 +57,55 @@ _ROOT_NAME_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,127}$")
 _MEDIA_TYPE_RE = re.compile(r"^[a-z][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}$")
 _RELATIVE_COMPONENT_RE = re.compile(r"^[^/\\\x00]+$")
 SOURCE_PATH_RE = re.compile(r"^sources/[a-z][a-z0-9_.-]{0,255}\.json$")
-_FORBIDDEN_WORKSPACE_TOP = frozenset({".git", ".cruxible"})
-_SECRET_QUERY_KEYS = frozenset(
+_FORBIDDEN_WORKSPACE_DIRS: Final = frozenset({".git", ".cruxible"})
+_WINDOWS_DRIVE_RE: Final = re.compile(r"^[A-Za-z]:")
+_AZURE_SAS_PAIR_KEYS: Final = frozenset({"se", "sp", "sr", "ss", "st"})
+_SECRET_QUERY_KEYS: Final = frozenset(
     {
+        "access_key",
+        "access_token",
         "api_key",
+        "api_secret",
+        "apikey",
+        "auth",
+        "auth_token",
         "authorization",
+        "awsaccesskeyid",
         "bearer",
+        "client_secret",
         "connection_string",
+        "cookie",
         "credential",
         "credentials",
+        "googleaccessid",
+        "id_token",
+        "jwt",
+        "key",
+        "oauth_signature",
+        "oauth_token",
+        "pass",
+        "passwd",
         "password",
         "private_key",
+        "private_token",
+        "pwd",
+        "refresh_token",
+        "sas",
         "secret",
+        "secret_key",
+        "session",
+        "session_id",
+        "sessionid",
+        "sig",
+        "signature",
         "token",
+        "token_secret",
+        "x_amz_credential",
+        "x_amz_security_token",
+        "x_amz_signature",
+        "x_api_key",
+        "x_goog_credential",
+        "x_goog_signature",
     }
 )
 
@@ -99,7 +135,7 @@ def _secret_param_name(name: str) -> bool:
 
 
 def validate_workspace_relative_path(value: str) -> str:
-    """Validate one portable repo-relative POSIX path with no control/protected prefixes."""
+    """Validate one portable repo-relative POSIX path with no control/protected components."""
 
     _nfc(value, label="workspace path")
     parts = value.split("/")
@@ -109,15 +145,31 @@ def validate_workspace_relative_path(value: str) -> str:
         or value.startswith("/")
         or value.endswith("/")
         or "\\" in value
+        or _WINDOWS_DRIVE_RE.match(value) is not None
         or any(part in {"", ".", ".."} for part in parts)
         or not all(_RELATIVE_COMPONENT_RE.fullmatch(part) for part in parts)
         or any(part != part.strip() for part in parts)
         or any(ord(ch) < 32 or ord(ch) == 127 or ch == "\ufeff" for ch in value)
     ):
         raise ValueError("workspace path must be a normalized repo-relative POSIX path")
-    if parts[0] in _FORBIDDEN_WORKSPACE_TOP:
-        raise ValueError(f"workspace path may not target protected directory {parts[0]!r}")
+    for part in parts:
+        if part.casefold() in _FORBIDDEN_WORKSPACE_DIRS:
+            raise ValueError(f"workspace path may not target protected directory {part!r}")
     return value
+
+
+def _check_credential_params(raw: str, *, location: str) -> None:
+    if not raw:
+        return
+    params = parse_qsl(raw, keep_blank_values=True)
+    seen_keys: set[str] = set()
+    for name, _val in params:
+        lowered = name.casefold().replace("-", "_")
+        seen_keys.add(lowered)
+        if _secret_param_name(name):
+            raise ValueError(f"remote URI must not carry credential {location} ({name!r})")
+    if "sv" in seen_keys and (seen_keys & _AZURE_SAS_PAIR_KEYS):
+        raise ValueError(f"remote URI must not carry signed SAS {location}")
 
 
 def validate_remote_uri(value: str) -> str:
@@ -128,7 +180,6 @@ def validate_remote_uri(value: str) -> str:
         raise ValueError("remote URI must be nonempty printable NFC text (at most 2048 chars)")
     try:
         parts = urlsplit(value)
-        params = parse_qsl(parts.query, keep_blank_values=True)
     except ValueError as exc:
         raise ValueError("remote URI does not parse") from exc
     scheme = parts.scheme.lower()
@@ -138,9 +189,18 @@ def validate_remote_uri(value: str) -> str:
         raise ValueError("HTTP(S) remote URI requires a host authority")
     if "@" in parts.netloc or parts.username is not None or parts.password is not None:
         raise ValueError("remote URI must not contain embedded credentials")
-    for name, _val in params:
-        if _secret_param_name(name):
-            raise ValueError(f"remote URI must not carry credential query parameters ({name!r})")
+    _check_credential_params(parts.query, location="query parameters")
+    if parts.fragment:
+        decoded_fragment = unquote(parts.fragment)
+        frag_lower = decoded_fragment.casefold()
+        if "bearer " in frag_lower or "basic " in frag_lower or "ghp_" in frag_lower:
+            raise ValueError("remote URI fragment must not carry credentials")
+        if "=" in parts.fragment or "=" in decoded_fragment:
+            _check_credential_params(parts.fragment.lstrip("?&"), location="fragment parameters")
+            if decoded_fragment != parts.fragment:
+                _check_credential_params(
+                    decoded_fragment.lstrip("?&"), location="fragment parameters"
+                )
     return value
 
 

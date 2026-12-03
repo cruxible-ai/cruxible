@@ -674,6 +674,8 @@ WHEN OLD.lifecycle='live' BEGIN
  DELETE FROM runbook_live_count WHERE singleton=1 AND amount=1;
  UPDATE runbook_live_count SET amount=amount-1 WHERE singleton=1 AND amount>1;
 END""",
+            "CREATE INDEX documents_by_body_digest ON documents(body_digest,identity)",
+            "CREATE INDEX notes_by_source_id ON notes(source_id,identity) WHERE lifecycle='live'",
             "CREATE INDEX sources_by_class ON sources(source_class,lifecycle,identity)",
             "CREATE INDEX sources_by_workspace_locator ON sources(workspace_root,workspace_path,identity) WHERE source_class='workspace' AND lifecycle='live'",
             "CREATE INDEX sources_by_document ON sources(document_id,identity) WHERE document_id IS NOT NULL",

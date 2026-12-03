@@ -2466,6 +2466,18 @@ class _Planner:
         """Use client-supplied snapshot observation, or resolve an already-registered snapshot."""
 
         if evidence.observation is not None:
+            if (
+                evidence.source_id is not None
+                and evidence.observation.source_id != evidence.source_id
+            ):
+                raise _refuse(
+                    "cruxible.write.snapshot_source_mismatch",
+                    f"snapshot evidence source_id {evidence.source_id!r} does not match "
+                    f"observation source_id {evidence.observation.source_id!r}",
+                    change=index,
+                    repair="Pass matching source_id and observation.",
+                    field_path=f"changes[{index}].evidence",
+                )
             return evidence.observation
         field_path = f"changes[{index}].evidence"
         if evidence.snapshot is not None or evidence.source_id is None:

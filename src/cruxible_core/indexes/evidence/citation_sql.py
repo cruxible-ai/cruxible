@@ -61,6 +61,8 @@ CREATE TABLE source_references (
 ) STRICT;
 CREATE INDEX source_spans_by_version ON source_references
  (source_version_key,start_byte,end_byte,source_ref_key) WHERE source_version_key IS NOT NULL;
+CREATE INDEX source_references_by_cas_digest ON source_references
+ (cas_content_digest,source_ref_key) WHERE cas_content_digest IS NOT NULL;
 CREATE TABLE captures (
  capture_digest TEXT PRIMARY KEY, contract_digest TEXT NOT NULL,
  evidence_commitment_digest TEXT NOT NULL, commitment_byte_length_decimal TEXT,

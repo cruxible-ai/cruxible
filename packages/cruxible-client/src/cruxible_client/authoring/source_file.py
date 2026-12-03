@@ -256,6 +256,73 @@ def local_observed_roots(workspace: Path) -> tuple[str, ...]:
     return tuple(sorted(set(present), key=lambda item: item.encode("utf-8")))
 
 
+_FORBIDDEN_RESOLVED_COMPONENTS = frozenset({".git", ".cruxible"})
+
+
+def read_bounded_snapshot_file(path: Path, *, max_bytes: int = SNAPSHOT_SOURCE_MAX_BYTES) -> bytes:
+    """Read a regular local file up to ``max_bytes`` without loading unbounded files into RAM.
+
+    Raises ``SourceFileError`` for missing/non-regular/empty/oversized files.
+    """
+
+    import stat as stat_mod
+
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise SourceFileError(
+            "cruxible.snapshot.file_missing",
+            f"Cannot open {path}: {exc.strerror or exc}.",
+            repair_line="Pass the path to an existing regular file.",
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat_mod.S_ISREG(st.st_mode):
+            raise SourceFileError(
+                "cruxible.snapshot.file_missing",
+                f"{path} is not a regular file.",
+                repair_line="Pass the path to an existing regular file.",
+            )
+        if st.st_size == 0:
+            raise SourceFileError(
+                "cruxible.snapshot.empty",
+                f"{path} is empty; snapshots must hold at least one byte.",
+                repair_line="Snapshot a nonempty file.",
+            )
+        if st.st_size > max_bytes:
+            raise SourceFileError(
+                "cruxible.snapshot.too_large",
+                f"{path} holds {st.st_size} bytes, exceeding the {max_bytes}-byte limit.",
+                repair_line=f"Keep snapshots at or under {max_bytes} bytes.",
+            )
+        chunks: list[bytes] = []
+        total = 0
+        limit = max_bytes + 1
+        while total < limit:
+            chunk = os.read(fd, min(65536, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    finally:
+        os.close(fd)
+    content = b"".join(chunks)
+    if not content:
+        raise SourceFileError(
+            "cruxible.snapshot.empty",
+            f"{path} is empty; snapshots must hold at least one byte.",
+            repair_line="Snapshot a nonempty file.",
+        )
+    if len(content) > max_bytes:
+        raise SourceFileError(
+            "cruxible.snapshot.too_large",
+            f"{path} exceeds the {max_bytes}-byte limit.",
+            repair_line=f"Keep snapshots at or under {max_bytes} bytes.",
+        )
+    return content
+
+
 def resolve_workspace_source_path(
     workspace: Path,
     *,
@@ -265,13 +332,22 @@ def resolve_workspace_source_path(
 ) -> Path | None:
     """Resolve a governed workspace Source's `(root, path)` on this machine, or None if unmapped."""
 
+    from cruxible_client.contracts.sources import validate_workspace_relative_path
+
+    try:
+        validated = validate_workspace_relative_path(path)
+    except ValueError:
+        return None
     resolved_aliases = dict(aliases) if aliases is not None else load_local_root_aliases(workspace)
     base = resolved_aliases.get(root)
     if base is None:
         return None
     base_resolved = base.expanduser().resolve()
-    candidate = (base_resolved / PurePosixPath(path)).resolve()
+    candidate = (base_resolved / PurePosixPath(validated)).resolve()
     if not candidate.is_relative_to(base_resolved):
+        return None
+    rel_resolved = candidate.relative_to(base_resolved)
+    if any(part.casefold() in _FORBIDDEN_RESOLVED_COMPONENTS for part in rel_resolved.parts):
         return None
     return candidate
 
@@ -1001,26 +1077,7 @@ def source_ingest_for(
     """Upload a local file (UTF-8 or binary, up to 16 MiB) to CAS as a snapshot Source."""
 
     resolved = file_path.expanduser().resolve()
-    if not resolved.is_file():
-        raise SourceFileError(
-            "cruxible.snapshot.file_missing",
-            f"No regular file at {file_path}.",
-            repair_line="Pass the path to an existing file to ingest.",
-        )
-    content = read_regular_file(resolved)
-    if not content:
-        raise SourceFileError(
-            "cruxible.snapshot.empty",
-            f"{file_path} is empty; snapshots must hold at least one byte.",
-            repair_line="Ingest a nonempty file.",
-        )
-    if len(content) > SNAPSHOT_SOURCE_MAX_BYTES:
-        raise SourceFileError(
-            "cruxible.snapshot.too_large",
-            f"{file_path} holds {len(content)} bytes, exceeding the "
-            f"{SNAPSHOT_SOURCE_MAX_BYTES}-byte limit.",
-            repair_line=f"Keep snapshots at or under {SNAPSHOT_SOURCE_MAX_BYTES} bytes.",
-        )
+    content = read_bounded_snapshot_file(resolved, max_bytes=SNAPSHOT_SOURCE_MAX_BYTES)
     digest = "sha256:" + hashlib.sha256(content).hexdigest()
     display_label = label or resolved.name
     chosen_id = source_id or default_snapshot_source_id(display_label, body_digest=digest)

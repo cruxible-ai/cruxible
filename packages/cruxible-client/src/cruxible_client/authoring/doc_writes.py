@@ -378,23 +378,28 @@ def _observe_snapshot_evidence(
                     "or cite an already-ingested snapshot source_id."
                 ),
             )
-    content = read_regular_file(resolved)
-    if not content:
-        raise WriteRefusalError(
-            "cruxible.snapshot.empty",
-            f"{raw_path!r} is empty; snapshots must hold at least one byte.",
-            repair_line="Snapshot a nonempty file.",
+    from cruxible_client.authoring.source_file import SourceFileError, read_bounded_snapshot_file
+
+    try:
+        content = read_bounded_snapshot_file(resolved, max_bytes=SNAPSHOT_SOURCE_MAX_BYTES)
+    except SourceFileError as exc:
+        raise WriteRefusalError(exc.error_code, str(exc), repair_line=exc.repair_line) from exc
+    digest = "sha256:" + hashlib.sha256(content).hexdigest()
+    source_id = evidence.source_id or default_snapshot_source_id(resolved.name, body_digest=digest)
+    # Validate the selector locally BEFORE uploading bytes to CAS so a refused
+    # selector (e.g. binary anchor or missing heading) leaves zero orphaned CAS data.
+    try:
+        obs = select_snapshot_observation(
+            content,
+            source_id=source_id,
+            anchor=anchor,
+            lines=evidence.lines,
+            section=evidence.section,
+            whole=evidence.whole,
         )
-    if len(content) > SNAPSHOT_SOURCE_MAX_BYTES:
-        raise WriteRefusalError(
-            "cruxible.snapshot.too_large",
-            f"{raw_path!r} holds {len(content)} bytes, exceeding the "
-            f"{SNAPSHOT_SOURCE_MAX_BYTES}-byte limit.",
-            repair_line=f"Keep snapshots at or under {SNAPSHOT_SOURCE_MAX_BYTES} bytes.",
-        )
-    if dry_run:
-        digest = "sha256:" + hashlib.sha256(content).hexdigest()
-    else:
+    except SnapshotSelectionError as exc:
+        raise WriteRefusalError(exc.code, str(exc), repair_line=exc.repair_line) from exc
+    if not dry_run:
         if (client is None or instance_id is None) and client_factory is not None:
             client, instance_id = client_factory()
         if client is None or instance_id is None or not hasattr(client, "upload_cas_bytes"):
@@ -409,19 +414,11 @@ def _observe_snapshot_evidence(
                 ),
             )
         stored = client.upload_cas_bytes(instance_id, content, filename=resolved.name)
-        digest = stored.digest
-    source_id = evidence.source_id or default_snapshot_source_id(resolved.name, body_digest=digest)
-    try:
-        obs = select_snapshot_observation(
-            content,
-            source_id=source_id,
-            anchor=anchor,
-            lines=evidence.lines,
-            section=evidence.section,
-            whole=evidence.whole,
-        )
-    except SnapshotSelectionError as exc:
-        raise WriteRefusalError(exc.code, str(exc), repair_line=exc.repair_line) from exc
+        if stored.digest != digest:
+            raise WriteRefusalError(
+                "cruxible.snapshot.digest_mismatch",
+                "Uploaded CAS digest did not match local snapshot bytes.",
+            )
     updated = SnapshotEvidence(
         source_id=source_id,
         observation=obs,

@@ -1020,11 +1020,23 @@ def playbill_kit_remove(instance_id: str, request: KitRemoveRequest) -> KitChang
 def playbill_store_body(instance_id: str, *, content_base64: str) -> contracts.CasObjectResult:
     check_permission("cruxible_body_store", instance_id=instance_id)
     _require_writer(instance_id)
+    manager = get_playbill_manager()
+    max_bytes = manager.provider_runtime_operator().config.upload_max_bytes
+    # Reject grossly oversized base64 strings before allocating the decoded bytes.
+    if len(content_base64) > ((max_bytes + 2) // 3) * 4 + 4:
+        raise DataValidationError(
+            f"Cruxible body exceeds the configured {max_bytes}-byte upload limit"
+        )
     try:
         content = base64.b64decode(content_base64, validate=True)
     except ValueError as exc:
         raise DataValidationError("Cruxible body is not canonical base64") from exc
-    result = service_store_playbill_body(get_playbill_manager().get(instance_id), content=content)
+    if len(content) > max_bytes:
+        raise DataValidationError(
+            f"Cruxible body holds {len(content)} bytes, exceeding the configured "
+            f"{max_bytes}-byte upload limit"
+        )
+    result = service_store_playbill_body(manager.get(instance_id), content=content)
     return contracts.CasObjectResult.model_validate(result.model_dump(mode="json"))
 
 

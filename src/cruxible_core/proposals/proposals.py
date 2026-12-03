@@ -3564,6 +3564,24 @@ def _capture_contract_member(context: _MemberContext) -> _MemberVerdict:
     if (
         context.historical_law_coordinate is None
         and not context.rechecking
+        and getattr(contract, "shape", None) == "snapshot_source"
+    ):
+        from cruxible_core.compiler.compiler import admits_revision_76
+
+        if not admits_revision_76(context.current.compiler):
+            return _MemberVerdict(
+                diagnostics=(
+                    _diagnostic(
+                        "cruxible.source.requires_compiler_upgrade",
+                        "Snapshot source CaptureContracts require compiler revision 76; "
+                        "run `cruxible compiler upgrade` first.",
+                        context.path,
+                    ),
+                )
+            )
+    if (
+        context.historical_law_coordinate is None
+        and not context.rechecking
         and contract.artifact_format != "cruxible-capture-contract-v4"
     ):
         raise FormatError("new CaptureContracts require cruxible-capture-contract-v4")
