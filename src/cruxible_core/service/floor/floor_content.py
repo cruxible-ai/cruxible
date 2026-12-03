@@ -236,6 +236,12 @@ def _clean_cell(text: str, *, limit: int | None = None) -> str:
     return line
 
 
+def _clean_ref_cell(text: str) -> str:
+    """Escape only TSV line/column delimiters so locator spacing stays exact."""
+
+    return text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("\t", " ")
+
+
 def _change_index_definition_ref(path: str) -> str:
     if (
         path.startswith("procedures/")
@@ -294,7 +300,7 @@ def change_index_refs(
     )
     if not refs:
         return "-"
-    cleaned = [_clean_cell(ref) for ref in refs]
+    cleaned = [_clean_ref_cell(ref) for ref in refs]
     if len(cleaned) <= max_refs:
         return ", ".join(cleaned)
     return ", ".join(cleaned[:max_refs]) + f" (+{len(cleaned) - max_refs} more)"

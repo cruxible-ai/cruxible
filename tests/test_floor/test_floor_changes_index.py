@@ -216,3 +216,26 @@ def test_changes_index_incremental_cost_and_forward_backward_determinism(
         assert any(item.path == CHANGES_INDEX_PATH for item in delta.files)
         assert apply_floor_delta(delta_dir, delta).status == "applied"
         assert _tree(delta_dir) == expected_tree, base
+
+
+def test_changes_index_preserves_internal_spaces_in_note_locators() -> None:
+    from types import SimpleNamespace
+
+    from cruxible_core.service.floor.floor_content import change_index_refs
+
+    n1 = SimpleNamespace(source_id="docs", section=("A  B", "Sub\tTitle"))
+    n2 = SimpleNamespace(source_id="docs", section=("A B", "Sub Title"))
+    rendered = change_index_refs(
+        (
+            "notes/NOTE-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json",
+            "notes/NOTE-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.json",
+        ),
+        claims={},
+        notes={
+            "notes/NOTE-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json": n1,  # type: ignore[dict-item]
+            "notes/NOTE-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.json": n2,  # type: ignore[dict-item]
+        },
+    )
+    assert "docs#A  B/Sub Title" in rendered
+    assert "docs#A B/Sub Title" in rendered
+    assert "\t" not in rendered

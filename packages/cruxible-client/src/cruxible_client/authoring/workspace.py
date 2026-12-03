@@ -36,6 +36,7 @@ from cruxible_client.authoring.floor_apply import (
     _write_file,
     apply_floor_delta,
     read_floor_manifest,
+    read_floor_manifest_header,
 )
 from cruxible_client.authoring.projection_manifests import load_projection_manifests
 from cruxible_client.authoring.selectors import WorkspaceFiles
@@ -63,8 +64,11 @@ from cruxible_client.contracts.floor import (
     FLOOR_LOCAL_PATHS,
     FLOOR_MANIFEST_PATH,
     FloorApplyResult,
+    FloorChecksums,
     FloorDelta,
+    FloorManifest,
 )
+from cruxible_client.contracts.floor_inventory import floor_manifest_state_of
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.workspace_layout import (
     FLOOR_PATH,
@@ -78,6 +82,8 @@ from cruxible_client.contracts.workspace_layout import WorkspaceError as Workspa
 from cruxible_client.contracts.workspace_layout import (
     ensure_workspace_directory as ensure_workspace_directory,
 )
+
+_FLOOR_MANIFEST_V7_TAG = "playbill-floor-manifest-v7"
 
 _CONFIG_PATH = PurePosixPath(".cruxible/coverage.json")
 #: Machine-local files kept out of Git: the client binding, the folder's identity
@@ -664,11 +670,24 @@ def verified_floor_files(export: contracts.FloorExport) -> dict[str, bytes]:
     if len(inventory) != file_count:
         raise WorkspaceError("floor export manifest file_count differs from checksums inventory")
 
+    try:
+        typed_checksums = FloorChecksums.model_validate(checksums)
+        if "renderer" in decoded_manifest:
+            typed_manifest = FloorManifest.model_validate(decoded_manifest)
+            floor_manifest_state_of(typed_manifest, typed_checksums)
+    except ValueError as exc:
+        raise WorkspaceError(f"floor export manifest or checksums are invalid: {exc}") from exc
+
     expected_paths = {FLOOR_MANIFEST_PATH, FLOOR_CHECKSUMS_PATH}
+    seen_inventory_paths: set[str] = set()
     for raw_item in inventory:
         if not isinstance(raw_item, Mapping):
             raise WorkspaceError("floor checksums inventory entry is not an object")
-        expected_paths.add(_safe_export_path(raw_item.get("path")))
+        entry_path = _safe_export_path(raw_item.get("path"))
+        if entry_path in seen_inventory_paths:
+            raise WorkspaceError(f"floor checksums inventory duplicates path: {entry_path}")
+        seen_inventory_paths.add(entry_path)
+        expected_paths.add(entry_path)
     if set(decoded) != expected_paths:
         raise WorkspaceError("floor export files differ from the checksums inventory")
 
@@ -1263,22 +1282,32 @@ def holds_floor_of_another_format(directory: Path, current_format: str) -> bool:
 
 
 def sync_floor_directory(
-    fetch_delta: FloorDeltaFetch, floor_dir: Path
+    fetch_delta: FloorDeltaFetch,
+    floor_dir: Path,
+    *,
+    allow_full_fallback: bool = True,
 ) -> tuple[FloorDelta, FloorApplyResult]:
     """Bring ``floor_dir`` to the daemon's answer through the one shared apply.
 
     Sends the generation and renderer of the floor the directory holds, so the
     answer is a delta; a directory that turns out not to hold that base gets
-    the whole floor on a second ask.
+    the whole floor on a second ask unless ``allow_full_fallback`` is false
+    (used when recovering an interrupted commit candidate without ``force``).
     """
 
     local = read_floor_manifest(floor_dir)
+    if local is None:
+        local = read_floor_manifest_header(floor_dir)
     delta = fetch_delta(
         None if local is None else local.generation,
         None if local is None else local.renderer,
     )
     result = apply_floor_delta(floor_dir, delta)
     if result.status == "base_mismatch":
+        if not allow_full_fallback:
+            raise WorkspaceError(
+                f"refusing to write the floor into a non-empty directory: {floor_dir}"
+            )
         delta = fetch_delta(None, None)
         result = apply_floor_delta(floor_dir, delta)
     if result.status == "base_mismatch":  # pragma: no cover - a full floor names no base
@@ -1370,19 +1399,34 @@ def write_workspace_floor_delta(
 
     root = _workspace_root(workspace)
     destination = _relative_destination(root, FLOOR_PATH)
+    non_empty = destination.is_dir() and any(destination.iterdir())
+    verified_floor = read_floor_manifest(destination) is not None if non_empty else False
+    other_format = (
+        holds_floor_of_another_format(destination, FLOOR_FORMAT)
+        if non_empty and not verified_floor
+        else False
+    )
+    interrupted_candidate = (
+        read_floor_manifest_header(destination) is not None
+        if non_empty and not verified_floor and not other_format
+        else False
+    )
     if (
         not force
-        and destination.is_dir()
-        and any(destination.iterdir())
-        and read_floor_manifest(destination) is None
-        and not holds_floor_of_another_format(destination, FLOOR_FORMAT)
+        and non_empty
+        and not verified_floor
+        and not other_format
+        and not interrupted_candidate
     ):
         raise WorkspaceError(
             f"refusing to write the floor into a non-empty directory: {destination}"
         )
+    allow_full_fallback = force or not non_empty or verified_floor or other_format
     delivered = None if delivery is None else delivery()
     if delivered is None:
-        delta, applied = sync_floor_directory(fetch_delta, destination)
+        delta, applied = sync_floor_directory(
+            fetch_delta, destination, allow_full_fallback=allow_full_fallback
+        )
         write_projection_index_for_delta(root, delta=delta, applied=applied)
         assert applied.floor_digest is not None
         written = contracts.WorkspaceFloorWriteResult(
@@ -1451,6 +1495,25 @@ def write_workspace_floor(
     return export, written
 
 
+def _verify_v7_checksums_binding(floor_dir: Path, manifest: Mapping[str, Any]) -> None:
+    """Verify a v7 floor manifest's ``checksums.json`` exists, parses, and matches its digest."""
+
+    checksums_digest = manifest.get("checksums_digest")
+    if not isinstance(checksums_digest, str):
+        raise ValueError("floor manifest checksums_digest is missing")
+    checksums_bytes = read_regular_file(floor_dir / FLOOR_CHECKSUMS_PATH)
+    actual = "sha256:" + hashlib.sha256(checksums_bytes).hexdigest()
+    if actual != checksums_digest:
+        raise ValueError("floor checksums digest differs from manifest")
+    checksums = FloorChecksums.model_validate(json.loads(checksums_bytes))
+    if checksums.floor_digest != manifest.get("floor_digest"):
+        raise ValueError("floor checksums root digest differs from manifest")
+    file_count = manifest.get("file_count")
+    if isinstance(file_count, int) and not isinstance(file_count, bool):
+        if len(checksums.files) != file_count:
+            raise ValueError("floor checksums file_count differs from manifest")
+
+
 def inspect_workspace_floor(
     workspace: str | Path,
     *,
@@ -1478,6 +1541,10 @@ def inspect_workspace_floor(
         )
     try:
         manifest = json.loads(read_regular_file(manifest_path).decode("utf-8"))
+        if isinstance(manifest, Mapping) and (
+            manifest.get("tag") == _FLOOR_MANIFEST_V7_TAG or manifest.get("format") == FLOOR_FORMAT
+        ):
+            _verify_v7_checksums_binding(destination, manifest)
         installed = contracts.AcceptedCoordinate.model_validate(manifest["coordinate"])
     except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
         return contracts.WorkspaceFloorStatus(
@@ -1519,6 +1586,10 @@ def workspace_floor_freshness(
     floor = root / FLOOR_PATH
     try:
         manifest = json.loads(read_regular_file(floor / "manifest.json").decode("utf-8"))
+        if isinstance(manifest, Mapping) and (
+            manifest.get("tag") == _FLOOR_MANIFEST_V7_TAG or manifest.get("format") == FLOOR_FORMAT
+        ):
+            _verify_v7_checksums_binding(floor, manifest)
         at = manifest["coordinate"]["git_oid"]
         if not isinstance(at, str):
             return orientation

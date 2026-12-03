@@ -559,6 +559,30 @@ def _interrupted_head_state(
     return head
 
 
+def read_floor_manifest_header(floor_dir: Path) -> FloorManifest | None:
+    """The directory's v7 manifest header when both ``manifest.json`` and ``checksums.json`` parse.
+
+    Used to recognize a prior apply that crashed between writing ``checksums.json``
+    and ``manifest.json``, so sync can fetch the delta for the old base header and
+    let :func:`apply_floor_delta` prove and finish the interrupted commit.
+    """
+
+    try:
+        root = os.open(floor_dir, _DIRECTORY)
+    except OSError:
+        return None
+    try:
+        manifest_bytes = _read_at(root, FLOOR_MANIFEST_PATH)
+        checksums_bytes = _read_at(root, FLOOR_CHECKSUMS_PATH)
+        manifest = FloorManifest.model_validate(json.loads(manifest_bytes))
+        FloorChecksums.model_validate(json.loads(checksums_bytes))
+    except (OSError, FloorApplyError, ValueError):
+        return None
+    finally:
+        os.close(root)
+    return manifest
+
+
 def read_floor_manifest(floor_dir: Path) -> FloorManifest | None:
     """The directory's v7 manifest (bound to its ``checksums.json``), or None when invalid."""
 
@@ -789,5 +813,6 @@ __all__ = [
     "FloorApplyError",
     "apply_floor_delta",
     "read_floor_manifest",
+    "read_floor_manifest_header",
     "write_workspace_file",
 ]

@@ -474,3 +474,230 @@ def test_verified_floor_files_refuses_tampered_or_missing_checksums() -> None:
     )
     with pytest.raises(WorkspaceError, match="checksums digest differs"):
         verified_floor_files(tampered_checksums)
+
+    # Duplicate checksum rows with matching file_count and digests must be rejected.
+    from cruxible_client.contracts.canonical import Sha256Value
+
+    cards_bytes = b'{"fresh":true}\n'
+    cards_digest = "sha256:" + hashlib.sha256(cards_bytes).hexdigest()
+    dup_entry = {
+        "path": "cards/fresh.json",
+        "byte_length": len(cards_bytes),
+        "content_digest": cards_digest,
+    }
+    dup_inventory = [dup_entry, dup_entry]
+    dup_floor_digest = typed_digest(
+        Sha256Value, "playbill-floor-export-v7", {"files": dup_inventory}
+    ).tagged
+    dup_checksums_bytes = json.dumps(
+        {
+            "tag": "playbill-floor-checksums-v1",
+            "format": "playbill-floor-export-v7",
+            "floor_digest": dup_floor_digest,
+            "files": dup_inventory,
+        },
+        sort_keys=True,
+    ).encode("utf-8")
+    dup_checksums_digest = "sha256:" + hashlib.sha256(dup_checksums_bytes).hexdigest()
+    orig_manifest = json.loads(
+        base64.b64decode(
+            next(item.content_base64 for item in export.files if item.path == "manifest.json")
+        )
+    )
+    dup_manifest = {
+        **orig_manifest,
+        "file_count": 2,
+        "checksums_digest": dup_checksums_digest,
+        "floor_digest": dup_floor_digest,
+    }
+    dup_manifest_bytes = json.dumps(dup_manifest, sort_keys=True).encode("utf-8")
+    dup_export = export.model_copy(
+        update={
+            "floor_digest": dup_floor_digest,
+            "manifest": dup_manifest,
+            "files": [
+                contracts.FloorFile(
+                    path="cards/fresh.json",
+                    content_base64=base64.b64encode(cards_bytes).decode(),
+                ),
+                contracts.FloorFile(
+                    path="checksums.json",
+                    content_base64=base64.b64encode(dup_checksums_bytes).decode(),
+                ),
+                contracts.FloorFile(
+                    path="manifest.json",
+                    content_base64=base64.b64encode(dup_manifest_bytes).decode(),
+                ),
+            ],
+        }
+    )
+    with pytest.raises(WorkspaceError, match="invalid|duplicate"):
+        verified_floor_files(dup_export)
+
+
+def test_inspect_workspace_floor_rejects_deleted_or_corrupted_checksums(tmp_path: Path) -> None:
+    workspace = _workspace(tmp_path)
+    materialize_floor(workspace, export=_export())
+    assert inspect_workspace_floor(workspace, current_coordinate=_coordinate()).status == "current"
+
+    checksums = workspace / ".cruxible/floor/checksums.json"
+    original = checksums.read_bytes()
+    checksums.write_bytes(b'{"broken":true}\n')
+    corrupted = inspect_workspace_floor(workspace, current_coordinate=_coordinate())
+    assert corrupted.status == "invalid"
+
+    checksums.unlink()
+    missing = inspect_workspace_floor(workspace, current_coordinate=_coordinate())
+    assert missing.status == "invalid"
+
+    checksums.write_bytes(original)
+    assert inspect_workspace_floor(workspace, current_coordinate=_coordinate()).status == "current"
+
+
+def test_write_workspace_floor_delta_recovers_interrupted_v7_commit_without_force(
+    tmp_path: Path,
+) -> None:
+    from cruxible_client.authoring.workspace import write_workspace_floor_delta
+    from cruxible_client.contracts.floor import (
+        FloorEntry,
+        seal_floor_delta,
+    )
+    from cruxible_client.contracts.floor_inventory import (
+        FloorInventory,
+        floor_manifest_state,
+    )
+
+    workspace = _workspace(tmp_path)
+    renderer = "sha256:" + "a" * 64
+    notes_digest = "sha256:" + "b" * 64
+    c0 = _coordinate("0")
+    c1 = _coordinate("1")
+    f0 = b'{"v":0}\n'
+    f1 = b'{"v":1}\n'
+    inv0 = FloorInventory.from_entries(
+        (
+            FloorEntry(
+                path="cards/a.json",
+                byte_length=len(f0),
+                content_digest="sha256:" + hashlib.sha256(f0).hexdigest(),
+                changed_at=0,
+            ),
+        )
+    )
+    inv1 = FloorInventory.from_entries(
+        (
+            FloorEntry(
+                path="cards/a.json",
+                byte_length=len(f1),
+                content_digest="sha256:" + hashlib.sha256(f1).hexdigest(),
+                changed_at=1,
+            ),
+        )
+    )
+    s0 = floor_manifest_state(
+        inv0, renderer=renderer, coordinate=c0, generation=0, notes_digest=notes_digest
+    )
+    s1 = floor_manifest_state(
+        inv1, renderer=renderer, coordinate=c1, generation=1, notes_digest=notes_digest
+    )
+    full0 = seal_floor_delta(
+        {
+            "kind": "full",
+            "renderer": renderer,
+            "head": {
+                "generation": 0,
+                "git_oid": c0.git_oid,
+                "semantic_root": c0.semantic_root,
+                "generation_root": c0.generation_root,
+                "compiler_digest": c0.compiler_digest,
+                "notes_digest": notes_digest,
+            },
+            "head_manifest_digest": s0.digest,
+            "files": [
+                {
+                    "path": "cards/a.json",
+                    "sha256": "sha256:" + hashlib.sha256(f0).hexdigest(),
+                    "content_b64": base64.b64encode(f0).decode(),
+                    "changed_at": 0,
+                }
+            ],
+        }
+    )
+    delta01 = seal_floor_delta(
+        {
+            "kind": "delta",
+            "renderer": renderer,
+            "base_generation": 0,
+            "base_manifest_digest": s0.digest,
+            "head": {
+                "generation": 1,
+                "git_oid": c1.git_oid,
+                "semantic_root": c1.semantic_root,
+                "generation_root": c1.generation_root,
+                "compiler_digest": c1.compiler_digest,
+                "notes_digest": notes_digest,
+            },
+            "head_manifest_digest": s1.digest,
+            "files": [
+                {
+                    "path": "cards/a.json",
+                    "sha256": "sha256:" + hashlib.sha256(f1).hexdigest(),
+                    "content_b64": base64.b64encode(f1).decode(),
+                    "changed_at": 1,
+                }
+            ],
+        }
+    )
+    floor_dir = workspace / ".cruxible/floor"
+    write_workspace_floor_delta(
+        lambda base_gen, base_ren: full0,
+        instance_id="inst_floor",
+        workspace=workspace,
+        force=False,
+    )
+    # Simulate a crash after writing updated files + checksums.json, before writing manifest.json.
+    (floor_dir / "cards/a.json").write_bytes(f1)
+    (floor_dir / "checksums.json").write_bytes(s1.checksums_content)
+
+    seen_bases: list[tuple[int | None, str | None]] = []
+
+    def fetch(base_gen: int | None, base_ren: str | None):
+        seen_bases.append((base_gen, base_ren))
+        assert base_gen == 0 and base_ren == renderer
+        return delta01
+
+    _delta, written = write_workspace_floor_delta(
+        fetch, instance_id="inst_floor", workspace=workspace, force=False
+    )
+    assert seen_bases == [(0, renderer)]
+    assert written.status == "written"
+    assert (floor_dir / "manifest.json").read_bytes() == s1.content
+    assert inspect_workspace_floor(workspace, current_coordinate=c1).status == "current"
+
+    # A tampered checksums.json that does NOT match head must still refuse without --force.
+    f_other = b'{"tampered":true}\n'
+    s_other = floor_manifest_state(
+        FloorInventory.from_entries(
+            (
+                FloorEntry(
+                    path="cards/a.json",
+                    byte_length=len(f_other),
+                    content_digest="sha256:" + hashlib.sha256(f_other).hexdigest(),
+                    changed_at=1,
+                ),
+            )
+        ),
+        renderer=renderer,
+        coordinate=c1,
+        generation=1,
+        notes_digest=notes_digest,
+    )
+    (floor_dir / "manifest.json").write_bytes(s0.content)
+    (floor_dir / "checksums.json").write_bytes(s_other.checksums_content)
+    with pytest.raises(WorkspaceError, match="non-empty directory"):
+        write_workspace_floor_delta(
+            lambda base_gen, base_ren: delta01 if base_gen == 0 else full0,
+            instance_id="inst_floor",
+            workspace=workspace,
+            force=False,
+        )

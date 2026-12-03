@@ -624,3 +624,52 @@ def test_floor_freshness_manifest_validates_v7_and_rejects_mixed_shapes() -> Non
         FloorFreshnessManifestV2.model_validate(
             {k: v for k, v in valid_v7.items() if k != "checksums_digest"}
         )
+
+
+def test_middleware_rejects_deleted_or_corrupted_v7_checksums(workspace: Path) -> None:
+    import hashlib
+
+    from cruxible_client.contracts.canonical import Sha256Value, typed_digest
+    from cruxible_core.coverage.contracts import CoverageError
+
+    floor_dir = workspace / ".cruxible/floor"
+    floor_dir.mkdir(parents=True)
+    floor_digest = typed_digest(Sha256Value, "playbill-floor-export-v7", {"files": []}).tagged
+    checksums_bytes = json.dumps(
+        {
+            "tag": "playbill-floor-checksums-v1",
+            "format": "playbill-floor-export-v7",
+            "floor_digest": floor_digest,
+            "files": [],
+        },
+        sort_keys=True,
+    ).encode("utf-8")
+    checksums_digest = "sha256:" + hashlib.sha256(checksums_bytes).hexdigest()
+    manifest = {
+        "tag": "playbill-floor-manifest-v7",
+        "format": "playbill-floor-export-v7",
+        "renderer": "sha256:" + "1" * 64,
+        "coordinate": coordinate().model_dump(mode="json"),
+        "generation": 4,
+        "notes_digest": "sha256:" + "2" * 64,
+        "file_count": 0,
+        "checksums_digest": checksums_digest,
+        "floor_digest": floor_digest,
+    }
+    (floor_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (floor_dir / "checksums.json").write_bytes(checksums_bytes)
+
+    mw = coverage_middleware(
+        root=workspace,
+        config=_config(),
+        resolve=lambda _: CoverageResultV3(coordinate=coordinate()),
+    )
+    assert mw._read_floor_manifest().floor_digest == floor_digest
+
+    (floor_dir / "checksums.json").write_bytes(b'{"tampered":true}\n')
+    with pytest.raises(CoverageError, match="checksums"):
+        mw._read_floor_manifest()
+
+    (floor_dir / "checksums.json").unlink()
+    with pytest.raises(CoverageError, match="checksums"):
+        mw._read_floor_manifest()

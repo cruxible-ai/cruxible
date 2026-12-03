@@ -736,19 +736,45 @@ class CoverageMiddlewareV1:
         return parts[: len(floor_parts)] == floor_parts
 
     def _read_floor_manifest(self) -> FloorFreshnessManifestV2:
+        import hashlib
+
+        from cruxible_client._safe_files import SafeFileReadError, read_regular_file
+        from cruxible_client.contracts.floor import (
+            FLOOR_CHECKSUMS_PATH,
+            FloorChecksums,
+        )
+
         root = self._root.resolve()
         floor_root = (self._root / FLOOR_PATH).resolve()
         if not floor_root.is_relative_to(root):
             raise CoverageError("floor output escapes the workspace root")
         path = floor_root / "manifest.json"
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            payload = json.loads(read_regular_file(path).decode("utf-8"))
+        except (OSError, SafeFileReadError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise CoverageError("floor manifest is unavailable") from exc
         try:
-            return FloorFreshnessManifestV2.model_validate(payload)
+            manifest = FloorFreshnessManifestV2.model_validate(payload)
         except ValueError as exc:
             raise CoverageError("floor manifest is invalid") from exc
+        if manifest.tag == "playbill-floor-manifest-v7":
+            checksums_path = floor_root / FLOOR_CHECKSUMS_PATH
+            try:
+                checksums_bytes = read_regular_file(checksums_path)
+            except (OSError, SafeFileReadError) as exc:
+                raise CoverageError("floor checksums are unavailable") from exc
+            actual_digest = "sha256:" + hashlib.sha256(checksums_bytes).hexdigest()
+            if actual_digest != manifest.checksums_digest:
+                raise CoverageError("floor checksums digest differs from manifest")
+            try:
+                checksums = FloorChecksums.model_validate(json.loads(checksums_bytes))
+            except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+                raise CoverageError("floor checksums are invalid") from exc
+            if checksums.floor_digest != manifest.floor_digest or (
+                manifest.file_count is not None and len(checksums.files) != manifest.file_count
+            ):
+                raise CoverageError("floor checksums do not match manifest")
+        return manifest
 
     # -- event -> observations ----------------------------------------------
 
