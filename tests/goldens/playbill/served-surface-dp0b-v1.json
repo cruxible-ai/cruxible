@@ -2,8 +2,8 @@
   "format": "playbill-served-surface-v1",
   "succession": {
     "ratified_by": "maintainer",
-    "register_entry": "2026-12-02:governed-source-registry-and-snapshots",
-    "surface_digest": "sha256:4fa5dc62e33eb4664a66ea12981f45d7638e2d27b167b49204895e64ffb6b460"
+    "register_entry": "2026-12-02:x070-mk3-backlinks-and-cli",
+    "surface_digest": "sha256:1db16406469a5ed732ba734fe32e0e3c09060232bca6156e6eb36d3bd5b3397b"
   },
   "surface": {
     "cli_leaves": [
@@ -1159,7 +1159,7 @@
         "method": "POST",
         "path": "/api/v1/{instance_id}/backlinks",
         "request_model": "cruxible_client.contracts.backlinks.BacklinksRequest",
-        "request_schema_digest": "sha256:4bcaf46ed646f67e49e17ed76cec36f692b07990f074a686a92b05e33d4a33d2",
+        "request_schema_digest": "sha256:3493fbff3cd4788a2048d06ae2d018795a814081104e081c2f132d1240ba49b1",
         "response_model": "cruxible_client.contracts.backlinks.BacklinksResult",
         "response_schema_digest": "sha256:08b0cf0dfab76abf4a9659ffd96171288759c6ca7bc64f04d5fae58528e8d79c"
       },
@@ -2303,7 +2303,7 @@
           "backlinks"
         ],
         "delegate": "cruxible_core.mcp.handlers.handle_playbill_backlinks",
-        "input_schema_digest": "sha256:fa65be7104e9ba4bade58102f4c70425734d30d204d8070cbc1da71806b406e8",
+        "input_schema_digest": "sha256:436afe1e95f16a01d8d3152e0de7bc2b099b11155fbd081fb585f27e7d77b78d",
         "name": "cruxible_backlinks",
         "output_schema_digest": "sha256:4f72a58abe863ae113ba351109e5017385ce6d9b14013d28337733f329051749",
         "permission": "READ_ONLY"
