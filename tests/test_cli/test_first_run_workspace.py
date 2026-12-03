@@ -140,7 +140,7 @@ def test_cli_commands_that_need_a_workspace_name_why_home_is_refused(
     monkeypatch.chdir(home)
     for command in (
         ["--server-socket", str(home.parent / "d.sock"), "workspace", "attach"],
-        ["source", "add", "x", "notes.md"],
+        ["source", "add", "--id", "x", "notes.md"],
     ):
         result = CliRunner().invoke(cli, command)
         assert result.exit_code == 2, result.output
@@ -295,7 +295,7 @@ def test_first_run_from_an_empty_folder_needs_no_git_and_no_flags(
     assert (folder / ".cruxible" / "floor" / "manifest.json").is_file(), exported.output
     source_file = folder / "claim-status.md"
     source_file.write_text("status: ready\n", encoding="utf-8")
-    _run("source", "add", CLAIM_SOURCE_ID, "claim-status.md")
+    _run("source", "add", "--id", CLAIM_SOURCE_ID, "claim-status.md")
     listed = _json("source", "list")
     assert CLAIM_SOURCE_ID in {item["source"]["identity"]["name"] for item in listed["items"]}
     assert not (folder / ".cruxible" / "files.yaml").exists()

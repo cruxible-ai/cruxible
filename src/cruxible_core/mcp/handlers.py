@@ -1660,7 +1660,15 @@ def handle_playbill_backlinks(
                 file=(
                     None
                     if file is None
-                    else section_source(workspace, file, client=client, instance_id=instance_id)
+                    else section_source(
+                        workspace,
+                        file,
+                        client=client,
+                        instance_id=instance_id,
+                        at=at,
+                        cursor=cursor,
+                        allow_multiple=(section is None),
+                    )
                 ),
                 section=None if section is None else tuple(section),
                 limit=limit,

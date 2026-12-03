@@ -333,6 +333,41 @@ def _emit_git_workspace_note(resolution: _LocalWorkspaceResult) -> None:
     )
 
 
+def _display_file_paths_for_ids(
+    workspace: Path | None,
+    source_ids: Sequence[str],
+    *,
+    client: Any = None,
+    instance_id: str | None = None,
+    at: Any = None,
+) -> Mapping[str, str]:
+    """Map only the ``source_ids`` present on one read page to workspace display paths."""
+
+    from cruxible_client.authoring.selectors import catalog_file_paths
+    from cruxible_client.authoring.source_file import resolve_workspace_sources_for_ids
+
+    if not source_ids:
+        return {}
+    if workspace is None:
+        try:
+            workspace = _local_workspace_root(fallback_to_start=False).workspace_root
+        except click.UsageError:
+            return {}
+    if workspace is None:
+        return {}
+    resolved = resolve_workspace_sources_for_ids(
+        workspace, source_ids, client=client, instance_id=instance_id, at=at
+    )
+    if resolved:
+        paths = {sid: shown for sid, (shown, _local) in resolved.items()}
+        for sid, shown in catalog_file_paths(workspace).items():
+            if sid in source_ids:
+                paths.setdefault(sid, shown)
+        return paths
+    legacy = catalog_file_paths(workspace)
+    return {sid: legacy[sid] for sid in source_ids if sid in legacy}
+
+
 def _display_file_paths(
     workspace: Path | None = None,
     *,
@@ -1554,12 +1589,27 @@ def backlinks(
         fields: dict[str, Any] = {"ref": ref}
         if file_ref is not None:
             fields = {
-                "file": section_source(workspace, file_ref, client=client, instance_id=instance_id),
+                "file": section_source(
+                    workspace,
+                    file_ref,
+                    client=client,
+                    instance_id=instance_id,
+                    at=at_oid,
+                    cursor=cursor,
+                    allow_multiple=True,
+                ),
             }
         elif section_parts is not None:
             src_path, heading = section_parts
             fields = {
-                "file": section_source(workspace, src_path, client=client, instance_id=instance_id),
+                "file": section_source(
+                    workspace,
+                    src_path,
+                    client=client,
+                    instance_id=instance_id,
+                    at=at_oid,
+                    cursor=cursor,
+                ),
                 "section": heading,
             }
         try:
@@ -1575,7 +1625,18 @@ def backlinks(
             raise click.UsageError(str(exc)) from None
         raw = client.backlinks(instance_id, request=req)
         observed = observe_drift(raw, workspace, client=client, instance_id=instance_id)
-        paths = _display_file_paths(workspace, client=client, instance_id=instance_id)
+        page_source_ids: set[str] = {link.file for link in observed.links if link.file}
+        if file_ref is not None or section_parts is not None:
+            target_head = observed.target.partition("#")[0]
+            if target_head:
+                page_source_ids.add(target_head)
+        paths = _display_file_paths_for_ids(
+            workspace,
+            sorted(page_source_ids),
+            client=client,
+            instance_id=instance_id,
+            at=observed.coordinate.git_oid,
+        )
         return observed, paths
 
     result, file_paths = _server_call(_run_backlinks, command_name="cruxible backlinks")

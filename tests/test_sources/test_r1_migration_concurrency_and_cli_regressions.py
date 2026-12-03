@@ -337,6 +337,7 @@ def test_r1_f16_cli_source_documented_options_match_click_surface(
             *prefix,
             "source",
             "add",
+            "--id",
             "src-c",
             "c.md",
             "--workspace-root",

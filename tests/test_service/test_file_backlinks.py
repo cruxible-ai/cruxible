@@ -36,11 +36,7 @@ from cruxible_client.contracts.write import (
     WriteRequest,
 )
 from cruxible_core.service.authoring.write_verbs import service_playbill_write
-from cruxible_core.service.discovery.backlinks import (
-    _FILE_CITATIONS_ORDER,
-    _FILE_CITATIONS_SELECT,
-    service_playbill_backlinks,
-)
+from cruxible_core.service.discovery.backlinks import service_playbill_backlinks
 from cruxible_core.service.list_pages import ListCursorMismatch
 from cruxible_core.storage.cas import BodyAccessContext
 from tests.core_support._identity_support import accept_tree
@@ -220,37 +216,33 @@ def test_file_backlinks_query_plans_have_no_table_scans_or_temp_btrees(tmp_path:
                 "SELECT identity FROM sources INDEXED BY sources_by_workspace_locator "
                 "WHERE source_class='workspace' AND lifecycle='live' "
                 "AND workspace_root='default' AND workspace_path=? "
-                "ORDER BY identity LIMIT 1",
+                "ORDER BY identity",
                 ("docs/spec.md",),
             ),
             (
                 "first_page",
-                f"{_FILE_CITATIONS_SELECT}"
-                "WHERE c.logical_source_id = ? AND +k.lifecycle = 'live' "
-                f"{_FILE_CITATIONS_ORDER}",
-                ("spec",),
+                "SELECT logical_source_id, capture_digest, claim_identity, role, "
+                "subject_path, commitment_digest "
+                "FROM live_file_citations "
+                "WHERE logical_source_id = ? "
+                "ORDER BY capture_digest, claim_identity LIMIT ?",
+                ("spec", 11),
             ),
             (
-                "resume_same_capture",
-                f"{_FILE_CITATIONS_SELECT}"
-                "WHERE c.logical_source_id = ? AND c.capture_digest = ? "
-                "AND u.owner_key > ? AND +k.lifecycle = 'live' "
-                f"{_FILE_CITATIONS_ORDER}",
-                ("spec", "sha256:" + "0" * 64, "Claim:CLM-" + "0" * 32),
-            ),
-            (
-                "resume_next_capture",
-                f"{_FILE_CITATIONS_SELECT}"
-                "WHERE c.logical_source_id = ? AND c.capture_digest > ? "
-                "AND +k.lifecycle = 'live' "
-                f"{_FILE_CITATIONS_ORDER}",
-                ("spec", "sha256:" + "0" * 64),
+                "resume_page",
+                "SELECT logical_source_id, capture_digest, claim_identity, role, "
+                "subject_path, commitment_digest "
+                "FROM live_file_citations "
+                "WHERE logical_source_id = ? "
+                "AND (capture_digest, claim_identity) > (?, ?) "
+                "ORDER BY capture_digest, claim_identity LIMIT ?",
+                ("spec", "sha256:" + "0" * 64, "Claim:CLM-" + "0" * 32, 11),
             ),
             (
                 "enrich_sections",
-                "SELECT source_identity, capture_digest, section, cited_digest "
+                "SELECT source_identity, capture_digest, source_id, section, cited_digest "
                 "FROM backlinks INDEXED BY backlinks_by_source "
-                "WHERE source_identity IN (?, ?) AND relation='cites' AND source_id=?",
+                "WHERE source_identity IN (?, ?) AND relation='cites' AND source_id IN (?)",
                 ("Claim:CLM-1", "Claim:CLM-2", "spec"),
             ),
         ]
@@ -351,3 +343,197 @@ def test_file_backlinks_page_cost_is_o_limit_across_two_instance_sizes(tmp_path:
     # 10x more citations on the target file AND 10x more unrelated sources: VM steps stay flat.
     assert steps_p1[60] <= steps_p1[6] * 1.25 + 50, steps_p1
     assert steps_p2[60] <= steps_p2[6] * 1.25 + 50, steps_p2
+
+
+def test_file_backlinks_retired_citations_cost_is_o1(tmp_path: Path) -> None:
+    """Finding #9: 0 live matches with 10 vs 120 retired citations keeps SQLite VM steps flat."""
+
+    from cruxible_client.contracts.write import RetireChange
+
+    steps_by_retired: dict[int, int] = {}
+    for count in (10, 120):
+        root = tmp_path / f"ret-{count}"
+        root.mkdir()
+        instance, _owner = seed_write_surface(root)
+        seed_changes = tuple(
+            SetChange(
+                subject=f"{KIND}/wi-{idx:03d}",
+                field="status",
+                value="ready",
+                evidence=SectionEvidence(
+                    file=SOURCE,
+                    section=(f"Sec{idx:03d}",),
+                    observation=observed(
+                        f"# Sec{idx:03d}\nBody {idx}.\n".encode(), (f"Sec{idx:03d}",)
+                    ),
+                ),
+            )
+            for idx in range(count)
+        )
+        written = service_playbill_write(
+            instance,
+            request=WriteRequest(because=f"Seed {count} claims", changes=seed_changes),
+            caller=caller(),
+        )
+        assert written.status == "accepted", written
+
+        retire_changes = tuple(
+            RetireChange(target=item.claim) for item in written.changes if item.claim is not None
+        )
+        assert len(retire_changes) == count
+        retired = service_playbill_write(
+            instance,
+            request=WriteRequest(because="Retire all claims", changes=retire_changes),
+            caller=caller(),
+        )
+        assert retired.status == "accepted", retired
+
+        req = BacklinksRequest(file=SOURCE, limit=10)
+        warm, _ = _counted_vm_steps(instance, req)
+        assert warm.links == ()
+        page, steps_by_retired[count] = _counted_vm_steps(instance, req)
+        assert page.links == ()
+
+    assert steps_by_retired[120] <= steps_by_retired[10] * 1.25 + 50, steps_by_retired
+
+
+def test_file_backlinks_multiple_live_sources_sharing_path(tmp_path: Path) -> None:
+    """Finding #7: multiple live registrations at one workspace path page across all of them."""
+
+    from cruxible_client.contracts.sources import WorkspaceSourceSpec
+    from cruxible_client.contracts.write import WriteSourceRegistration
+
+    root = tmp_path / "shared"
+    root.mkdir()
+    instance, _owner = seed_write_surface(root)
+    reg = service_playbill_write(
+        instance,
+        request=WriteRequest(
+            because="Register two live sources at docs/shared.md",
+            sources=(
+                WriteSourceRegistration(
+                    source_id="src-alpha",
+                    spec=WorkspaceSourceSpec(root="default", path="docs/shared.md"),
+                ),
+                WriteSourceRegistration(
+                    source_id="src-beta",
+                    spec=WorkspaceSourceSpec(root="default", path="docs/shared.md"),
+                ),
+            ),
+        ),
+        caller=caller(),
+    )
+    assert reg.status == "accepted", reg
+
+    written = service_playbill_write(
+        instance,
+        request=WriteRequest(
+            because="Cite both live registrations of shared.md",
+            changes=(
+                SetChange(
+                    subject=f"{KIND}/wi-1",
+                    field="status",
+                    value="ready",
+                    evidence=SectionEvidence(
+                        file="src-alpha",
+                        section=("Alpha",),
+                        observation=observed(b"# Alpha\nBody A.\n", ("Alpha",)).model_copy(
+                            update={"source_id": "src-alpha"}
+                        ),
+                    ),
+                ),
+                SetChange(
+                    subject=f"{KIND}/wi-2",
+                    field="status",
+                    value="ready",
+                    evidence=SectionEvidence(
+                        file="src-beta",
+                        section=("Beta",),
+                        observation=observed(b"# Beta\nBody B.\n", ("Beta",)).model_copy(
+                            update={"source_id": "src-beta"}
+                        ),
+                    ),
+                ),
+            ),
+        ),
+        caller=caller(),
+    )
+    assert written.status == "accepted", written
+
+    p1 = service_playbill_backlinks(
+        instance, request=BacklinksRequest(file="docs/shared.md", limit=1), access=_KEY
+    )
+    assert len(p1.links) == 1 and p1.truncated and p1.next_cursor is not None
+    p2 = service_playbill_backlinks(
+        instance,
+        request=BacklinksRequest(file="docs/shared.md", limit=1, cursor=p1.next_cursor),
+        access=_KEY,
+    )
+    assert len(p2.links) == 1 and not p2.truncated
+    assert {p1.links[0].file, p2.links[0].file} == {"src-alpha", "src-beta"}
+
+
+def test_section_source_uses_keyed_lookups_and_honors_cursor_and_at(tmp_path: Path) -> None:
+    """Findings #6 & #8: section_source uses keyed list_sources (zero full scans) and cursor/at."""
+
+    import base64
+    import json
+    from types import SimpleNamespace
+
+    from cruxible_client.authoring.backlink_sections import observe_drift, section_source
+    from cruxible_client.contracts.backlinks import BacklinksResult
+
+    ws = tmp_path / "ws"
+    (ws / "docs").mkdir(parents=True)
+    (ws / "docs" / "a.md").write_text("# A\nbody\n", encoding="utf-8")
+
+    calls: list[dict[str, object]] = []
+
+    class _KeyedClient:
+        def list_sources(self, instance_id: str, **kwargs: object) -> object:
+            calls.append(dict(kwargs))
+            # Must NEVER page the entire registry without a key filter!
+            assert kwargs.get("source_id") is not None or kwargs.get("path") is not None, kwargs
+            if kwargs.get("path") == "docs/a.md":
+                sid = "src-old" if kwargs.get("at") == "a" * 40 else "src-new"
+                return SimpleNamespace(
+                    items=[SimpleNamespace(source=SimpleNamespace(source_id=sid))]
+                )
+            return SimpleNamespace(items=[])
+
+    client = _KeyedClient()
+    assert (
+        section_source(ws, "docs/a.md", client=client, instance_id="inst", allow_multiple=True)
+        == "src-new"
+    )
+    assert (
+        section_source(
+            ws, "docs/a.md", client=client, instance_id="inst", at="a" * 40, allow_multiple=True
+        )
+        == "src-old"
+    )
+
+    cursor = (
+        base64.urlsafe_b64encode(json.dumps({"coordinate": {"git_oid": "a" * 40}}).encode())
+        .decode()
+        .rstrip("=")
+    )
+    assert (
+        section_source(
+            ws, "docs/a.md", client=client, instance_id="inst", cursor=cursor, allow_multiple=True
+        )
+        == "src-old"
+    )
+
+    from cruxible_client.contracts.get_reads import GetCoordinate
+
+    # Empty backlinks page makes zero daemon list_sources calls in observe_drift.
+    calls.clear()
+    empty = BacklinksResult(
+        coordinate=GetCoordinate(git_oid="b" * 12, generation=1),
+        target="src-new",
+        links=(),
+        truncated=False,
+    )
+    observe_drift(empty, ws, client=client, instance_id="inst")
+    assert calls == []

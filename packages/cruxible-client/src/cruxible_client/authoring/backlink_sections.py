@@ -17,12 +17,17 @@ on the page.
 
 from __future__ import annotations
 
+import base64
+import json
 from pathlib import Path
 from typing import Any, TypeVar
 
 from cruxible_client._safe_files import read_regular_file
 from cruxible_client.authoring.selectors import workspace_files
-from cruxible_client.authoring.source_file import resolve_workspace_sources
+from cruxible_client.authoring.source_file import (
+    resolve_workspace_source_ref,
+    resolve_workspace_sources_for_ids,
+)
 from cruxible_client.contracts.backlinks import Backlink, BacklinksResult
 from cruxible_client.contracts.doc_sections import (
     DocSectionError,
@@ -33,36 +38,45 @@ from cruxible_client.contracts.doc_sections import (
 from cruxible_client.contracts.get_reads import GetNoteLink, GetResult
 
 
+def _cursor_at_oid(cursor: str | None) -> str | None:
+    """Best-effort extraction of the pinned git_oid carried inside a list cursor."""
+
+    if not cursor:
+        return None
+    try:
+        padded = cursor + "=" * (-len(cursor) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
+        coord = payload.get("coordinate") if isinstance(payload, dict) else None
+        git_oid = coord.get("git_oid") if isinstance(coord, dict) else None
+        return git_oid if isinstance(git_oid, str) and git_oid else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def section_source(
     workspace: Path | None,
     file: str,
     *,
     client: Any = None,
     instance_id: str | None = None,
+    at: Any = None,
+    cursor: str | None = None,
+    allow_multiple: bool = False,
 ) -> str:
-    """The registered source_id of ``file``: itself when registered by name, else by its path."""
+    """The registered source_id of ``file`` via O(1) keyed lookups at ``at`` / cursor."""
 
     if workspace is None:
         return file
     root = workspace.expanduser().resolve()
-    resolved = resolve_workspace_sources(root, client=client, instance_id=instance_id)
-    if file in resolved:
-        return file
-    path = Path(file).expanduser()
-    target = path.resolve() if path.is_absolute() else (root / path).resolve()
-    matches = [sid for sid, (_shown, local_p) in resolved.items() if local_p == target]
-    if len(matches) == 1:
-        return matches[0]
-    try:
-        catalog = workspace_files(root)
-    except ValueError:
-        return file
-    if file in {entry.name for entry in catalog.file_entries}:
-        return file
-    legacy_matches = catalog.entries_for_path(
-        path if path.is_absolute() else catalog.workspace / path
+    effective_at = at if at is not None else _cursor_at_oid(cursor)
+    return resolve_workspace_source_ref(
+        root,
+        file,
+        client=client,
+        instance_id=instance_id,
+        at=effective_at,
+        allow_multiple=allow_multiple,
     )
-    return legacy_matches[0].name if len(legacy_matches) == 1 else file
 
 
 def observe_drift(
@@ -122,10 +136,19 @@ def _observed(
 ) -> tuple[_Link, ...] | None:
     """The rows with each section row's drift now; None when none can be checked here."""
 
-    if workspace is None or not any(link.file for link in links):
+    page_files = sorted(
+        {
+            link.file
+            for link in links
+            if link.file is not None and link.section is not None and link.cited_digest is not None
+        }
+    )
+    if workspace is None or not page_files:
         return None
     root = workspace.expanduser().resolve()
-    resolved = resolve_workspace_sources(root, client=client, instance_id=instance_id)
+    resolved = resolve_workspace_sources_for_ids(
+        root, page_files, client=client, instance_id=instance_id
+    )
     catalog = None
     if not resolved:
         try:

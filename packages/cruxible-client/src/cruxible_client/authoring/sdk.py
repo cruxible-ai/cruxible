@@ -4242,6 +4242,7 @@ class Cruxible:
             text = ref.address
         else:
             text = f"ClaimType:{ref.address}"
+        at_coord = None if self._coordinate is None else _api_coordinate(self.coordinate)
         request = BacklinksRequest(
             ref=text,
             file=(
@@ -4252,12 +4253,15 @@ class Cruxible:
                     file,
                     client=self._client,
                     instance_id=self._instance_id,
+                    at=at_coord,
+                    cursor=cursor,
+                    allow_multiple=(section is None),
                 )
             ),
             section=section,
             limit=limit,
             cursor=cursor,
-            at=None if self._coordinate is None else _api_coordinate(self.coordinate),
+            at=at_coord,
             surface="sdk",
         )
         return observe_drift(

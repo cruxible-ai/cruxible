@@ -5837,7 +5837,7 @@ with --help for its exact options.
 ~~~text
 cruxible source ingest PATH [--id SOURCE_ID] [--label NAME] [--media-type TYPE]
   [--replace] [--because TEXT] [--dry-run] [--no-accept] [--json]
-cruxible source add [SOURCE_ID] [PATH] [--root NAME] [--uri URL --provider NAME]
+cruxible source add [--id SOURCE_ID] [PATH ...] [--root NAME] [--uri URL --provider NAME]
   [--media-type TYPE] [--document-id ID] [--replace] [--because TEXT]
   [--workspace-root DIR] [--dry-run] [--no-accept] [--json]
 cruxible source remove SOURCE_ID [--because TEXT] [--dry-run] [--no-accept] [--json]

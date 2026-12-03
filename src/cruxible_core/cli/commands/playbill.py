@@ -754,7 +754,13 @@ def _ensure(*names: str) -> None:
             g[name] = getattr(importlib.import_module(mod_name), attr)
 
 
-class _LazyChoice(click.Choice[str]):
+if TYPE_CHECKING:
+    _ChoiceBase = click.Choice[str]
+else:
+    _ChoiceBase = click.Choice
+
+
+class _LazyChoice(_ChoiceBase):
     """Click Choice whose choices load only when the command parses or renders help."""
 
     def __init__(self, loader: Callable[[], Sequence[str]]) -> None:

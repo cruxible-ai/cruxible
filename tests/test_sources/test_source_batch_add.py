@@ -79,25 +79,40 @@ def test_source_add_multipath_atomic_idempotent_and_backward_compatible(
     assert single_payload["status"] == "landed"
     assert single_payload["source_id"] == "custom-spec"
 
-    # 2. Legacy 2-arg `ID PATH` when `args[0]` is NOT an existing file.
-    res_legacy = runner.invoke(
+    # 2. Missing first path in a 2-path call stays a batch (never registers arg 2 under ID arg 1).
+    res_missing = runner.invoke(
         cli,
-        [*prefix, "source", "add", "legacy-alias", "docs/spec.md", "--json"],
+        [*prefix, "source", "add", "missing.md", "docs/spec.md", "--json"],
     )
-    assert res_legacy.exit_code == 0, res_legacy.output
-    legacy_payload = json.loads(res_legacy.stdout)
-    assert legacy_payload["status"] == "landed"
-    assert legacy_payload["source_id"] == "legacy-alias"
+    assert res_missing.exit_code == 0, res_missing.output
+    missing_payload = json.loads(res_missing.stdout)
+    assert missing_payload["status"] == "landed"
+    assert missing_payload["source_ids"] == [
+        default_workspace_source_id("missing.md"),
+        default_workspace_source_id("docs/spec.md"),
+    ]
+    listed_after_missing = cx.sources.list().items
+    assert "missing.md" not in {item.source.source_id for item in listed_after_missing}
 
-    # 2b. Legacy 2-arg `ID PATH` when `args[0]` is an existing DIRECTORY (not a regular file).
-    res_dir_id = runner.invoke(
+    # 2b. Single path with explicit `--id` and `--document-id` works cleanly.
+    res_with_doc = runner.invoke(
         cli,
-        [*prefix, "source", "add", "docs", "docs/spec.md", "--json"],
+        [
+            *prefix,
+            "source",
+            "add",
+            "--id",
+            "explicit-alias",
+            "docs/spec.md",
+            "--document-id",
+            "doc-explicit",
+            "--json",
+        ],
     )
-    assert res_dir_id.exit_code == 0, res_dir_id.output
-    dir_payload = json.loads(res_dir_id.stdout)
-    assert dir_payload["status"] == "landed"
-    assert dir_payload["source_id"] == "docs"
+    assert res_with_doc.exit_code == 0, res_with_doc.output
+    doc_payload = json.loads(res_with_doc.stdout)
+    assert doc_payload["status"] == "landed"
+    assert doc_payload["source_id"] == "explicit-alias"
 
     # 3. Two existing workspace files -> auto-derived IDs in ONE atomic generation!
     id_a = default_workspace_source_id("docs/a.md")
@@ -179,8 +194,8 @@ def test_source_add_multipath_atomic_idempotent_and_backward_compatible(
     live = {item.source.source_id: item.source for item in cx.sources.list().items}
     assert {
         "custom-spec",
-        "legacy-alias",
-        "docs",
+        "explicit-alias",
+        default_workspace_source_id("missing.md"),
         id_a,
         id_b,
         id_c,

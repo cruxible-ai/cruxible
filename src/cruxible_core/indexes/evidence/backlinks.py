@@ -57,6 +57,16 @@ CREATE INDEX backlinks_by_claim_subject ON backlinks
  (claim_subject,source_identity,link_key) WHERE claim_subject IS NOT NULL;
 CREATE INDEX backlinks_by_section ON backlinks
  (source_id,section,observed_at_us) WHERE source_id IS NOT NULL;
+CREATE TABLE live_file_citations (
+ logical_source_id TEXT NOT NULL,
+ capture_digest TEXT NOT NULL,
+ claim_identity TEXT NOT NULL,
+ role TEXT NOT NULL,
+ subject_path TEXT NOT NULL,
+ commitment_digest TEXT NOT NULL,
+ PRIMARY KEY(logical_source_id, capture_digest, claim_identity)
+) STRICT;
+CREATE INDEX live_file_citations_by_claim ON live_file_citations(claim_identity);
 """
 
 
@@ -101,6 +111,15 @@ def refresh_backlinks(
         | {row.identity for row in incoming}
     )
     execute_in(connection, "DELETE FROM backlinks WHERE source_identity IN ({})", owners)
+    claim_owners = sorted(
+        {identity for _path, identity, kind in replaced if kind == "claim"}
+        | {row.identity for row in incoming if row.kind == "claim"}
+    )
+    execute_in(
+        connection,
+        "DELETE FROM live_file_citations WHERE claim_identity IN ({})",
+        claim_owners,
+    )
     rows: list[tuple[object, ...]] = []
     for row in incoming:
         if row.kind == "document":
@@ -138,7 +157,51 @@ def refresh_backlinks(
     claims = [row.identity for row in incoming if row.kind == "claim"]
     if bodies is not None and claims:
         rows.extend(_claim_section_rows(connection, claims, bodies))
+        insert_rows(
+            connection, "live_file_citations", _claim_file_citation_rows(connection, claims)
+        )
     insert_rows(connection, "backlinks", rows)
+
+
+def _claim_file_citation_rows(
+    connection: sqlite3.Connection, claims: list[str]
+) -> list[tuple[object, ...]]:
+    """Each live Claim's citations keyed by logical source, collapsed to one row per Capture."""
+
+    cited = select_in(
+        connection,
+        "SELECT c.logical_source_id, u.capture_digest, u.owner_key, u.role, "
+        "k.subject_path, c.evidence_commitment_digest "
+        "FROM citation_uses u JOIN claims k ON k.identity = u.owner_key "
+        "JOIN captures c ON c.capture_digest = u.capture_digest "
+        "WHERE u.owner_kind = 'Claim' AND k.lifecycle = 'live' "
+        "AND c.logical_source_id IS NOT NULL "
+        "AND u.owner_key IN ({}) "
+        "ORDER BY c.logical_source_id, u.capture_digest, u.owner_key, u.use_key",
+        claims,
+    )
+    deduped: dict[tuple[str, str, str], tuple[str, str, str, str, str, str]] = {}
+    for (
+        logical_source_id,
+        capture_digest,
+        owner_key,
+        role,
+        subject_path,
+        commitment_digest,
+    ) in cited:
+        key = (str(logical_source_id), str(capture_digest), str(owner_key))
+        role_text = str(role)
+        existing = deduped.get(key)
+        if existing is None or (role_text == "evidence" and existing[3] != "evidence"):
+            deduped[key] = (
+                key[0],
+                key[1],
+                key[2],
+                role_text,
+                str(subject_path),
+                str(commitment_digest),
+            )
+    return list(deduped.values())
 
 
 def _claim_section_rows(

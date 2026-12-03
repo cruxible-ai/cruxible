@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any, Literal
@@ -584,6 +584,182 @@ def resolve_workspace_sources_with_known(
         if sid not in ledger_known:
             result.setdefault(sid, item)
     return result, frozenset(ledger_known)
+
+
+def _at_oid_text(at: Any) -> str | None:
+    if at is None:
+        return None
+    if isinstance(at, str):
+        return at
+    git_oid = getattr(at, "git_oid", None)
+    return str(git_oid) if isinstance(git_oid, str) and git_oid else None
+
+
+def resolve_workspace_sources_for_ids(
+    workspace: Path,
+    source_ids: Iterable[str],
+    *,
+    client: Any = None,
+    instance_id: str | None = None,
+    at: Any = None,
+) -> dict[str, tuple[str, Path]]:
+    """Resolve ``source_id -> (display_path, local_path)`` only for ``source_ids``.
+
+    O(len(source_ids)) keyed ``list_sources(source_id=...)`` lookups; never
+    pages the full governed source registry. Retired or replaced governed IDs
+    never fall back to stale local ``files.yaml`` entries.
+    """
+
+    ids = sorted({sid for sid in source_ids if sid})
+    if not ids:
+        return {}
+    root = workspace.expanduser().resolve()
+    aliases = load_local_root_aliases(root)
+    result: dict[str, tuple[str, Path]] = {}
+    ledger_known: set[str] = set()
+    at_arg = _at_oid_text(at)
+    if client is not None and instance_id is not None and hasattr(client, "list_sources"):
+        for sid in ids:
+            try:
+                kwargs: dict[str, Any] = {
+                    "source_id": sid,
+                    "include_retired": True,
+                    "limit": 1,
+                }
+                if at_arg is not None:
+                    kwargs["at"] = at_arg
+                page = client.list_sources(instance_id, **kwargs)
+            except Exception:  # noqa: BLE001 - fall back to local metadata when daemon unreachable
+                continue
+            if not page.items:
+                continue
+            ledger_known.add(sid)
+            reg = SourceRegistration.model_validate(page.items[0].source.model_dump(mode="json"))
+            if reg.lifecycle.state != "live" or not isinstance(reg.spec, WorkspaceSourceSpec):
+                continue
+            local_p = resolve_workspace_source_path(
+                root, root=reg.spec.root, path=reg.spec.path, aliases=aliases
+            )
+            if local_p is not None:
+                display = (
+                    local_p.relative_to(root).as_posix()
+                    if local_p.is_relative_to(root)
+                    else str(local_p)
+                )
+                result[sid] = (display, local_p)
+    missing = [sid for sid in ids if sid not in ledger_known]
+    if missing:
+        local_map = load_local_workspace_sources(root)
+        for sid in missing:
+            if sid in local_map:
+                result[sid] = local_map[sid]
+    return result
+
+
+def resolve_workspace_source_ref(
+    workspace: Path,
+    file: str,
+    *,
+    client: Any = None,
+    instance_id: str | None = None,
+    at: Any = None,
+    allow_multiple: bool = False,
+) -> str:
+    """Resolve ``file`` (source_id or path) via O(1) keyed lookups at ``at``.
+
+    - Exact governed ``source_id`` match returns ``file`` unchanged.
+    - Path matching a single live governed registration returns its ``source_id``.
+    - Path matching multiple live governed registrations returns the normalized
+      default-root POSIX path when ``allow_multiple`` is true (so the daemon
+      pages across every matching registration), or ``file`` otherwise.
+    - Never pages the full governed source registry.
+    """
+
+    root = workspace.expanduser().resolve()
+    aliases = load_local_root_aliases(root)
+    at_arg = _at_oid_text(at)
+    has_daemon = client is not None and instance_id is not None and hasattr(client, "list_sources")
+
+    if has_daemon:
+        if "/" not in file and "\\" not in file and not file.startswith("."):
+            try:
+                kwargs: dict[str, Any] = {
+                    "source_id": file,
+                    "include_retired": True,
+                    "limit": 1,
+                }
+                if at_arg is not None:
+                    kwargs["at"] = at_arg
+                page = client.list_sources(instance_id, **kwargs)
+                if page.items:
+                    return file
+            except Exception:  # noqa: BLE001
+                pass
+
+        raw_p = Path(file).expanduser()
+        target = raw_p.resolve() if raw_p.is_absolute() else (root / raw_p).resolve()
+        alias_order = [
+            ("default", aliases["default"]),
+            *(
+                (k, aliases[k])
+                for k in sorted(aliases, key=lambda item: item.encode("utf-8"))
+                if k != "default"
+            ),
+        ]
+        for alias_name, alias_dir in alias_order:
+            if not target.is_relative_to(alias_dir):
+                continue
+            rel_posix = target.relative_to(alias_dir).as_posix()
+            try:
+                loc_kwargs: dict[str, Any] = {
+                    "source_class": "workspace",
+                    "root": alias_name,
+                    "path": rel_posix,
+                    "include_retired": False,
+                    "limit": 2,
+                }
+                if at_arg is not None:
+                    loc_kwargs["at"] = at_arg
+                page = client.list_sources(instance_id, **loc_kwargs)
+            except Exception:  # noqa: BLE001
+                continue
+            if len(page.items) == 1:
+                return str(page.items[0].source.source_id)
+            if len(page.items) > 1:
+                if allow_multiple and alias_name == "default":
+                    return rel_posix
+                return file
+        if target.is_relative_to(root):
+            default_rel = target.relative_to(root).as_posix()
+        else:
+            default_rel = None
+    else:
+        default_rel = None
+
+    local_map = load_local_workspace_sources(root)
+    if file in local_map:
+        return file
+    raw_p = Path(file).expanduser()
+    target = raw_p.resolve() if raw_p.is_absolute() else (root / raw_p).resolve()
+    local_matches = [sid for sid, (_shown, local_p) in local_map.items() if local_p == target]
+    if len(local_matches) == 1:
+        return local_matches[0]
+    from cruxible_client.authoring.selectors import workspace_files
+
+    try:
+        catalog = workspace_files(root)
+    except ValueError:
+        return default_rel if (allow_multiple and default_rel is not None) else file
+    if file in {entry.name for entry in catalog.file_entries}:
+        return file
+    legacy_matches = catalog.entries_for_path(
+        raw_p if raw_p.is_absolute() else catalog.workspace / raw_p
+    )
+    if len(legacy_matches) == 1:
+        return legacy_matches[0].name
+    if allow_multiple and default_rel is not None:
+        return default_rel
+    return file
 
 
 def resolve_workspace_sources(
@@ -2334,7 +2510,9 @@ __all__ = [
     "local_observed_roots",
     "read_governed_sources",
     "resolve_workspace_source_path",
+    "resolve_workspace_source_ref",
     "resolve_workspace_sources",
+    "resolve_workspace_sources_for_ids",
     "resolve_workspace_sources_with_known",
     "source_add_for",
     "source_add_many_for",

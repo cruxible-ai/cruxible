@@ -144,7 +144,7 @@ def test_an_mcp_server_in_an_initialized_folder_acts_as_its_owner(
     (folder / "claim-status.md").write_text("status: ready\n", encoding="utf-8")
     _forget_cli_context(world)
     assert _json("whoami")["actor_id"] == "owner"
-    _cli("source", "add", CLAIM_SOURCE_ID, "claim-status.md")
+    _cli("source", "add", "--id", CLAIM_SOURCE_ID, "claim-status.md")
     subject = _json(
         "authoring",
         "submit",

@@ -47,17 +47,6 @@ def _workspace_dir(
     return Path.cwd().resolve()
 
 
-def _exists_under_root(raw_path: str, base_dir: Path | None) -> bool:
-    if base_dir is None:
-        return False
-    raw_p = Path(raw_path).expanduser()
-    try:
-        resolved = raw_p.resolve() if raw_p.is_absolute() else (base_dir / raw_p).resolve()
-    except OSError:
-        return False
-    return resolved.is_relative_to(base_dir) and resolved.is_file()
-
-
 def _finish_mutation(
     result: SourceMutationResult | SourceBatchMutationResult, *, output_json: bool
 ) -> None:
@@ -204,7 +193,6 @@ def source_add(
     """Register one or more governed workspace Sources, or one remote Source, in the ledger.
 
     Workspace (single): `cruxible source add [--id ID] PATH [--root NAME] [--document-id ID]`
-    Workspace (legacy): `cruxible source add ID PATH [--root NAME] [--document-id ID]`
     Workspace (batch):  `cruxible source add PATH PATH [PATH ...] [--root NAME]`
     Remote:             `cruxible source add [--id] ID --uri URL --provider PROVIDER`
     """
@@ -238,14 +226,11 @@ def source_add(
             chosen_id = None
             file_path = args[0]
             batch_paths = None
-        elif len(args) == 2:
-            chosen_id = None
-            file_path = None
-            batch_paths = None
         else:
             if document_id is not None:
                 raise click.UsageError(
-                    "--document-id is only supported when registering a single source path"
+                    "--document-id is only supported when registering a single source path "
+                    "(pass --id ID PATH to set an explicit source_id)"
                 )
             chosen_id = None
             file_path = None
@@ -257,23 +242,9 @@ def source_add(
         required=not is_remote,
     )
     from cruxible_client.authoring.source_file import (
-        load_local_root_aliases,
         source_add_for,
         source_add_many_for,
     )
-
-    if not is_remote and source_id is None and len(args) == 2:
-        aliases = load_local_root_aliases(ws)
-        base_dir = aliases.get(source_root)
-        if _exists_under_root(args[0], base_dir) and _exists_under_root(args[1], base_dir):
-            if document_id is not None:
-                raise click.UsageError(
-                    "--document-id is only supported when registering a single source path"
-                )
-            batch_paths = args
-        else:
-            chosen_id = args[0]
-            file_path = args[1]
 
     if batch_paths is not None:
         batch_result = _server_call(

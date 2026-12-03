@@ -112,6 +112,7 @@ def test_backlinks_text_names_a_cited_file_by_its_current_path(
     moved = _run(
         "source",
         "add",
+        "--id",
         "doc-notes.md",
         "triage/notes.md",
         "--replace",

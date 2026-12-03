@@ -80,13 +80,15 @@ def _read_coordinate(
     return coordinate
 
 
-def _cursor_key(request: BacklinksRequest, selection: dict[str, Any]) -> tuple[str, ...]:
+def _cursor_key(
+    request: BacklinksRequest, selection: dict[str, Any], *, key_len: int = 3
+) -> tuple[str, ...]:
     """Decode and validate the keyset continuation tuple for ``selection``."""
 
     if request.cursor is None:
         return ()
     continuation = decode_list_cursor(request.cursor, list_name=_LIST, selection=selection)
-    if continuation.snapshot != _KEYSET or len(continuation.last_key) != 3:
+    if continuation.snapshot != _KEYSET or len(continuation.last_key) != key_len:
         raise ListCursorMismatch(
             f"{ListCursorMismatch.error_code}: the cursor does not continue this listing; "
             "read backlinks again without a cursor"
@@ -568,11 +570,15 @@ def service_definition_guidance(
         )
 
 
-def _resolve_file_source_id(connection: sqlite3.Connection, file: str) -> str:
-    """Resolve ``file`` as a governed source_id, else default-root workspace locator.
+def _resolve_file_source_ids(
+    connection: sqlite3.Connection, file: str
+) -> tuple[str, tuple[str, ...]]:
+    """Resolve ``file`` to ``(target_label, source_ids)`` at the bound coordinate.
 
-    Falls back to the candidate name unchanged so legacy / unregistered logical
-    source identifiers (e.g. ``repo.notes``) still resolve against ``captures``.
+    Matches an exact governed ``source_id`` first; otherwise resolves every live
+    default-root workspace registration at that normalized path so multiple
+    registrations sharing one file never silently drop citations. Falls back to
+    the candidate name unchanged for legacy / unregistered logical source IDs.
     """
 
     raw = file.strip()
@@ -582,65 +588,23 @@ def _resolve_file_source_id(connection: sqlite3.Connection, file: str) -> str:
         (f"Source:{candidate}",),
     ).fetchone()
     if found is not None:
-        return str(found[0]).removeprefix("Source:")
+        sid = str(found[0]).removeprefix("Source:")
+        return sid, (sid,)
     if raw and not raw.startswith("/"):
         normalized = PurePosixPath(raw).as_posix()
         if normalized and normalized != "." and not normalized.startswith(".."):
-            by_locator = connection.execute(
+            rows = connection.execute(
                 "SELECT identity FROM sources INDEXED BY sources_by_workspace_locator "
                 "WHERE source_class='workspace' AND lifecycle='live' "
                 "AND workspace_root='default' AND workspace_path=? "
-                "ORDER BY identity LIMIT 1",
+                "ORDER BY identity",
                 (normalized,),
-            ).fetchone()
-            if by_locator is not None:
-                return str(by_locator[0]).removeprefix("Source:")
-    return candidate
-
-
-def _drain_file_citations(
-    cursor: sqlite3.Cursor,
-    collected: list[tuple[str, str, str, str, str]],
-    limit: int,
-) -> bool:
-    """Collect up to ``limit`` distinct ``(capture_digest, claim_identity)`` pairs.
-
-    Rows arrive in index order ``(capture_digest, owner_key, use_key)``, so
-    multiple roles citing the same Capture on one Claim are adjacent and
-    collapse in O(1) space without buffering the source's citation set.
-    """
-
-    try:
-        for capture_digest, owner_key, role, subject_path, commitment_digest in cursor:
-            cap = str(capture_digest)
-            claim = str(owner_key)
-            role_text = str(role)
-            if collected and collected[-1][0] == cap and collected[-1][1] == claim:
-                if role_text == "evidence" and collected[-1][2] != "evidence":
-                    collected[-1] = (
-                        cap,
-                        claim,
-                        role_text,
-                        str(subject_path),
-                        str(commitment_digest),
-                    )
-                continue
-            if len(collected) == limit:
-                return True
-            collected.append((cap, claim, role_text, str(subject_path), str(commitment_digest)))
-        return False
-    finally:
-        cursor.close()
-
-
-_FILE_CITATIONS_SELECT = (
-    "SELECT c.capture_digest, u.owner_key, u.role, k.subject_path, c.evidence_commitment_digest "
-    "FROM captures c INDEXED BY captures_by_logical_source "
-    "CROSS JOIN citation_uses u INDEXED BY citations_by_capture "
-    "  ON u.capture_digest = c.capture_digest AND u.owner_kind = 'Claim' "
-    "CROSS JOIN claims k ON k.identity = u.owner_key "
-)
-_FILE_CITATIONS_ORDER = "ORDER BY c.capture_digest, c.rowid, u.owner_key, u.use_key"
+            ).fetchall()
+            if rows:
+                sids = tuple(str(row[0]).removeprefix("Source:") for row in rows)
+                target = sids[0] if len(sids) == 1 else normalized
+                return target, sids
+    return candidate, (candidate,)
 
 
 def service_file_backlinks(
@@ -652,86 +616,110 @@ def service_file_backlinks(
 ) -> BacklinksResult:
     """Live Claims citing one governed source or file across all citation kinds.
 
-    Keyset-paginated in ``(capture_digest, claim_identity)`` order via
-    ``captures_by_logical_source`` -> ``citations_by_capture`` -> ``claims`` PK
-    lookup (live claims only), with zero full-table scans and zero temp B-trees.
-    Section citations are enriched from ``backlinks`` on the page's Claims alone,
-    so a Claim citing a section appears once with its section path and drift.
+    Keyset-paginated in ``(logical_source_id, capture_digest, claim_identity)``
+    order over the maintained ``live_file_citations`` index (live Claims only,
+    zero retired-claim scanning, zero full-table scans, zero temp B-trees).
+    When multiple live registrations share one workspace path, all matching
+    source IDs are paged in deterministic order. Section citations are enriched
+    from ``backlinks`` on the page's Claims alone.
     """
 
     coordinate = _read_coordinate(instance, request)
     limit = request.limit
     with instance.bind_accepted_projection(coordinate) as projection:
         connection = projection.typed.connection
-        source_id = _resolve_file_source_id(connection, file)
-        selection = {"file": source_id}
-        after = _cursor_key(request, selection)
+        target_label, source_ids = _resolve_file_source_ids(connection, file)
+        selection = {"file": target_label}
+        after = _cursor_key(request, selection, key_len=4)
         if after and after[0] != "cites":
             raise ListCursorMismatch(
                 f"{ListCursorMismatch.error_code}: the cursor does not continue this listing; "
                 "read backlinks again without a cursor"
             )
 
-        collected: list[tuple[str, str, str, str, str]] = []
+        collected: list[tuple[str, str, str, str, str, str]] = []
         truncated = False
-        if after:
-            after_capture, after_claim = after[1], after[2]
-            truncated = _drain_file_citations(
-                connection.execute(
-                    f"{_FILE_CITATIONS_SELECT}"
-                    "WHERE c.logical_source_id = ? "
-                    "AND c.capture_digest = ? "
-                    "AND u.owner_key > ? "
-                    "AND +k.lifecycle = 'live' "
-                    f"{_FILE_CITATIONS_ORDER}",
-                    (source_id, after_capture, after_claim),
-                ),
-                collected,
-                limit,
-            )
-            if not truncated:
-                truncated = _drain_file_citations(
-                    connection.execute(
-                        f"{_FILE_CITATIONS_SELECT}"
-                        "WHERE c.logical_source_id = ? "
-                        "AND c.capture_digest > ? "
-                        "AND +k.lifecycle = 'live' "
-                        f"{_FILE_CITATIONS_ORDER}",
-                        (source_id, after_capture),
-                    ),
-                    collected,
-                    limit,
-                )
-        else:
-            truncated = _drain_file_citations(
-                connection.execute(
-                    f"{_FILE_CITATIONS_SELECT}"
-                    "WHERE c.logical_source_id = ? "
-                    "AND +k.lifecycle = 'live' "
-                    f"{_FILE_CITATIONS_ORDER}",
-                    (source_id,),
-                ),
-                collected,
-                limit,
-            )
+        after_source = after[1] if after else None
+        after_capture = after[2] if after else ""
+        after_claim = after[3] if after else ""
 
-        sections_by_key: dict[tuple[str, str], tuple[str, str]] = {}
+        for sid in source_ids:
+            if after_source is not None and sid < after_source:
+                continue
+            need = (limit + 1) - len(collected)
+            if need <= 0:
+                truncated = True
+                break
+            if after_source is not None and sid == after_source:
+                fetched = connection.execute(
+                    "SELECT logical_source_id, capture_digest, claim_identity, role, "
+                    "subject_path, commitment_digest "
+                    "FROM live_file_citations "
+                    "WHERE logical_source_id = ? "
+                    "AND (capture_digest, claim_identity) > (?, ?) "
+                    "ORDER BY capture_digest, claim_identity LIMIT ?",
+                    (sid, after_capture, after_claim, need),
+                ).fetchall()
+            else:
+                fetched = connection.execute(
+                    "SELECT logical_source_id, capture_digest, claim_identity, role, "
+                    "subject_path, commitment_digest "
+                    "FROM live_file_citations "
+                    "WHERE logical_source_id = ? "
+                    "ORDER BY capture_digest, claim_identity LIMIT ?",
+                    (sid, need),
+                ).fetchall()
+            for row in fetched:
+                if len(collected) == limit:
+                    truncated = True
+                    break
+                collected.append(
+                    (
+                        str(row[0]),
+                        str(row[1]),
+                        str(row[2]),
+                        str(row[3]),
+                        str(row[4]),
+                        str(row[5]),
+                    )
+                )
+            if truncated:
+                break
+
+        sections_by_key: dict[tuple[str, str, str], tuple[str, str]] = {}
         if collected:
-            claim_ids = sorted({item[1] for item in collected})
-            placeholders = ",".join("?" * len(claim_ids))
-            for src_id, cap_dig, sec_json, sec_dig in connection.execute(
-                "SELECT source_identity, capture_digest, section, cited_digest "
+            claim_ids = sorted({item[2] for item in collected})
+            page_sources = sorted({item[0] for item in collected})
+            claim_placeholders = ",".join("?" * len(claim_ids))
+            src_placeholders = ",".join("?" * len(page_sources))
+            for src_id, cap_dig, cited_src, sec_json, sec_dig in connection.execute(
+                "SELECT source_identity, capture_digest, source_id, section, cited_digest "
                 "FROM backlinks INDEXED BY backlinks_by_source "
-                f"WHERE source_identity IN ({placeholders}) "
-                "AND relation='cites' AND source_id=?",
-                (*claim_ids, source_id),
+                f"WHERE source_identity IN ({claim_placeholders}) "
+                f"AND relation='cites' AND source_id IN ({src_placeholders})",
+                (*claim_ids, *page_sources),
             ):
-                if cap_dig is not None and sec_json is not None and sec_dig is not None:
-                    sections_by_key[(str(src_id), str(cap_dig))] = (str(sec_json), str(sec_dig))
+                if (
+                    cap_dig is not None
+                    and cited_src is not None
+                    and sec_json is not None
+                    and sec_dig is not None
+                ):
+                    sections_by_key[(str(src_id), str(cap_dig), str(cited_src))] = (
+                        str(sec_json),
+                        str(sec_dig),
+                    )
 
         rows = []
-        for capture_digest, claim_identity, role, subject_path, commitment_digest in collected:
-            sec_entry = sections_by_key.get((claim_identity, capture_digest))
+        for (
+            row_source_id,
+            capture_digest,
+            claim_identity,
+            role,
+            subject_path,
+            commitment_digest,
+        ) in collected:
+            sec_entry = sections_by_key.get((claim_identity, capture_digest, row_source_id))
             section_json = None if sec_entry is None else sec_entry[0]
             cited_digest = commitment_digest if sec_entry is None else sec_entry[1]
             claim_subject = "Subject:" + subject_path.removeprefix("subjects/").removesuffix(
@@ -743,7 +731,7 @@ def service_file_backlinks(
                     "Claim",
                     claim_identity,
                     capture_digest,
-                    source_id,
+                    row_source_id,
                     section_json,
                     cited_digest,
                     role,
@@ -753,12 +741,14 @@ def service_file_backlinks(
             )
 
         last_key = (
-            ("cites", collected[-1][0], collected[-1][1]) if truncated and collected else None
+            ("cites", collected[-1][0], collected[-1][1], collected[-1][2])
+            if truncated and collected
+            else None
         )
         return _page(
             instance,
             coordinate,
-            target=source_id,
+            target=target_label,
             selection=selection,
             rows=rows,
             limit=limit,
