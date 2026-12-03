@@ -31,6 +31,10 @@ from cruxible_client.authoring.world_stub import (
     write_world_stub,
 )
 from cruxible_client.contracts.floor import (
+    FLOOR_CHECKSUMS_PATH,
+    FLOOR_FORMAT,
+    FLOOR_MANIFEST_PATH,
+    FloorChecksums,
     FloorHead,
     FloorManifest,
     floor_manifest_digest,
@@ -229,7 +233,8 @@ def _included_floor(
     files = service_export_playbill_floor(
         instance, at=AcceptedCoordinate.from_internal(head), include=include
     )
-    manifest = FloorManifest.model_validate_json(files["manifest.json"])
+    manifest = FloorManifest.model_validate_json(files[FLOOR_MANIFEST_PATH])
+    checksums = FloorChecksums.model_validate_json(files[FLOOR_CHECKSUMS_PATH])
     delta = seal_floor_delta(
         {
             "kind": "full",
@@ -247,12 +252,12 @@ def _included_floor(
                     "sha256": row.content_digest,
                     "changed_at": row.changed_at,
                 }
-                for row in manifest.files
+                for row in checksums.files
             ],
         }
     )
     export = contracts.FloorExport(
-        tag="playbill-floor-export-v6",
+        tag=FLOOR_FORMAT,
         coordinate=contracts.AcceptedCoordinate.model_validate(
             AcceptedCoordinate.from_internal(head).model_dump(mode="json")
         ),
@@ -367,7 +372,7 @@ def _refresh_floor_admitted(
                 coordinate=contracts.AcceptedCoordinate.model_validate(
                     delta.head.coordinate().model_dump(mode="json")
                 ),
-                file_count=applied.file_count + 1,
+                file_count=applied.file_count + 2,
             )
             written = contracts.FloorDeliveryResult(delta=delta, written=receipt, export=export)
         outcome = contracts.FloorConsumerOutcome(

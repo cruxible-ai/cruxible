@@ -29504,7 +29504,7 @@
           },
           "FloorExport": {
             "additionalProperties": false,
-            "description": "The deterministic greppable floor as base64 bytes keyed by floor path.\n\n``manifest`` is the decoded root ``manifest.json``: it binds every file to\nthe accepted coordinate it was projected from. The service is\nfilesystem-free, so materializing the directory is the client's act.",
+            "description": "The deterministic greppable floor as base64 bytes keyed by floor path.\n\n``manifest`` is the decoded compact root ``manifest.json``: it binds\n``checksums.json`` (every file's digest and ``changed_at``) and the\naccepted coordinate it was projected from. The service is filesystem-free,\nso materializing the directory is the client's act.",
             "properties": {
               "coordinate": {
                 "$ref": "#/$defs/AcceptedCoordinate"
@@ -29522,8 +29522,8 @@
                 "type": "object"
               },
               "tag": {
-                "const": "playbill-floor-export-v6",
-                "default": "playbill-floor-export-v6",
+                "const": "playbill-floor-export-v7",
+                "default": "playbill-floor-export-v7",
                 "title": "Tag",
                 "type": "string"
               }
@@ -30086,15 +30086,15 @@
           }
         },
         "tag": {
-          "default": "playbill-floor-export-v6",
+          "default": "playbill-floor-export-v7",
           "default_json_serializable": true,
           "has_default": true,
           "has_default_factory": false,
           "json_name": "tag",
           "required": false,
           "schema": {
-            "const": "playbill-floor-export-v6",
-            "default": "playbill-floor-export-v6",
+            "const": "playbill-floor-export-v7",
+            "default": "playbill-floor-export-v7",
             "title": "Tag",
             "type": "string"
           }
@@ -30159,7 +30159,7 @@
           }
         },
         "additionalProperties": false,
-        "description": "The deterministic greppable floor as base64 bytes keyed by floor path.\n\n``manifest`` is the decoded root ``manifest.json``: it binds every file to\nthe accepted coordinate it was projected from. The service is\nfilesystem-free, so materializing the directory is the client's act.",
+        "description": "The deterministic greppable floor as base64 bytes keyed by floor path.\n\n``manifest`` is the decoded compact root ``manifest.json``: it binds\n``checksums.json`` (every file's digest and ``changed_at``) and the\naccepted coordinate it was projected from. The service is filesystem-free,\nso materializing the directory is the client's act.",
         "properties": {
           "coordinate": {
             "$ref": "#/$defs/AcceptedCoordinate"
@@ -30177,8 +30177,8 @@
             "type": "object"
           },
           "tag": {
-            "const": "playbill-floor-export-v6",
-            "default": "playbill-floor-export-v6",
+            "const": "playbill-floor-export-v7",
+            "default": "playbill-floor-export-v7",
             "title": "Tag",
             "type": "string"
           }

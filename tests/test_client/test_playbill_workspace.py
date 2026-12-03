@@ -47,18 +47,28 @@ def _export(*, content: bytes = b'{"fresh":true}\n') -> contracts.FloorExport:
             "path": "cards/fresh.json",
             "content_digest": "sha256:" + hashlib.sha256(content).hexdigest(),
             "byte_length": len(content),
+            "changed_at": 1,
         }
     ]
-    manifest = {
-        "tag": "playbill-floor-manifest-v6",
-        "format": "playbill-floor-export-v6",
-        "coordinate": _coordinate().model_dump(mode="json"),
+    floor_digest = typed_digest(
+        Sha256Value,
+        "playbill-floor-export-v7",
+        {"files": inventory},
+    ).tagged
+    checksums = {
+        "tag": "playbill-floor-checksums-v1",
+        "format": "playbill-floor-export-v7",
         "files": inventory,
-        "floor_digest": typed_digest(
-            Sha256Value,
-            "playbill-floor-export-v6",
-            {"files": inventory},
-        ).tagged,
+        "floor_digest": floor_digest,
+    }
+    checksums_bytes = json.dumps(checksums).encode()
+    manifest = {
+        "tag": "playbill-floor-manifest-v7",
+        "format": "playbill-floor-export-v7",
+        "coordinate": _coordinate().model_dump(mode="json"),
+        "file_count": len(inventory),
+        "checksums_digest": "sha256:" + hashlib.sha256(checksums_bytes).hexdigest(),
+        "floor_digest": floor_digest,
     }
     return contracts.FloorExport(
         coordinate=_coordinate(),
@@ -67,6 +77,10 @@ def _export(*, content: bytes = b'{"fresh":true}\n') -> contracts.FloorExport:
             contracts.FloorFile(
                 path="manifest.json",
                 content_base64=base64.b64encode(json.dumps(manifest).encode()).decode(),
+            ),
+            contracts.FloorFile(
+                path="checksums.json",
+                content_base64=base64.b64encode(checksums_bytes).decode(),
             ),
             contracts.FloorFile(
                 path="cards/fresh.json",
@@ -134,7 +148,7 @@ def test_workspace_config_writer_refuses_differences_and_never_carries_secrets(
     payload = json.loads(written.read_text(encoding="utf-8"))
     assert payload == {
         "floor_output": {
-            "format": "playbill-floor-export-v6",
+            "format": "playbill-floor-export-v7",
             "tag": "playbill-floor-output-v1",
         },
         "instance_id": "inst_two",
@@ -209,7 +223,8 @@ def test_an_existing_exclusion_gains_the_catalog_lock_on_the_next_config_write(
 
 
 @pytest.mark.parametrize(
-    "existing_floor", [None, "playbill-floor-export-v2", "playbill-floor-export-v5"]
+    "existing_floor",
+    [None, "playbill-floor-export-v2", "playbill-floor-export-v5", "playbill-floor-export-v6"],
 )
 def test_floor_output_writer_upgrades_the_config_and_keeps_its_root(
     tmp_path: Path, existing_floor: str | None
@@ -245,7 +260,7 @@ def test_floor_output_writer_upgrades_the_config_and_keeps_its_root(
     assert payload["root"] == "docs"
     assert payload["floor_output"] == {
         "tag": "playbill-floor-output-v1",
-        "format": "playbill-floor-export-v6",
+        "format": "playbill-floor-export-v7",
     }
 
 
@@ -361,7 +376,8 @@ def test_materialization_refuses_export_file_escape_forms(
         update={
             "files": [
                 export.files[0],
-                export.files[1].model_copy(update={"path": exported_path}),
+                export.files[1],
+                export.files[2].model_copy(update={"path": exported_path}),
             ]
         }
     )
@@ -401,7 +417,12 @@ def test_floor_refresh_reuses_verified_files_and_repairs_local_edits(tmp_path: P
 
 @pytest.mark.parametrize(
     "held_format",
-    ["playbill-floor-export-v2", "playbill-floor-export-v5", "playbill-floor-export-v6"],
+    [
+        "playbill-floor-export-v2",
+        "playbill-floor-export-v5",
+        "playbill-floor-export-v6",
+        "playbill-floor-export-v7",
+    ],
 )
 def test_a_held_floor_profile_from_any_shipped_format_still_reads(
     tmp_path: Path, held_format: str
@@ -422,3 +443,32 @@ def test_a_held_floor_profile_from_any_shipped_format_still_reads(
         encoding="utf-8",
     )
     assert configured_floor_output(workspace) is not None
+
+
+def test_verified_floor_files_refuses_tampered_or_missing_checksums() -> None:
+    from cruxible_client.authoring.workspace import verified_floor_files
+
+    export = _export()
+    verified = verified_floor_files(export)
+    assert set(verified) == {"manifest.json", "checksums.json", "cards/fresh.json"}
+
+    without_checksums = export.model_copy(
+        update={"files": [item for item in export.files if item.path != "checksums.json"]}
+    )
+    with pytest.raises(WorkspaceError, match="checksums.json"):
+        verified_floor_files(without_checksums)
+
+    tampered_checksums = export.model_copy(
+        update={
+            "files": [
+                item.model_copy(
+                    update={"content_base64": base64.b64encode(b'{"tampered":true}\n').decode()}
+                )
+                if item.path == "checksums.json"
+                else item
+                for item in export.files
+            ]
+        }
+    )
+    with pytest.raises(WorkspaceError, match="checksums digest differs"):
+        verified_floor_files(tampered_checksums)

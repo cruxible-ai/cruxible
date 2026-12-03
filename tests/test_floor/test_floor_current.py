@@ -121,9 +121,13 @@ def test_the_header_is_one_line_naming_ref_kind_and_when_it_changed(
 ) -> None:
     instance: PlaybillInstance = world["instance"]
     head = instance.accepted_coordinate().git_oid
-    manifest = json.loads(world["files"]["manifest.json"])
+    manifest_bytes = world["files"]["manifest.json"]
+    assert len(manifest_bytes) < 1024
+    manifest = json.loads(manifest_bytes)
+    checksums = json.loads(world["files"]["checksums.json"])
     assert manifest["coordinate"]["git_oid"] == head
-    rows = {row["path"]: row for row in manifest["files"]}
+    assert "files" not in manifest
+    rows = {row["path"]: row for row in checksums["files"]}
     # wi-1 was written by the first write and wi-2 by the last: each file names
     # its own last change, not the export's head.
     wi1 = rows[f"current/{KIND}/wi-1.yaml"]["changed_at"]
@@ -441,15 +445,16 @@ def test_the_default_floor_leaves_the_discovery_cards_out(world: dict[str, Any])
         path.startswith(("subjects/", "claim-types/", "procedures/")) for path in default
     )
     assert "coverage-manifest.json" not in default
-    assert json.loads(world["files"]["manifest.json"])["format"] == "playbill-floor-export-v6"
+    assert json.loads(world["files"]["manifest.json"])["format"] == "playbill-floor-export-v7"
 
     full = service_export_playbill_floor(instance, include=("discovery",))
     assert f"subjects/{KIND}/wi-1.profile.json" in full
     assert f"claim-types/{KIND}/status.card.json" in full
     assert "coverage-manifest.json" in full
     # The grep-first layer is the same bytes either way.
-    assert {path: full[path] for path in default if path != "manifest.json"} == {
-        path: content for path, content in world["files"].items() if path != "manifest.json"
+    metadata = {"manifest.json", "checksums.json"}
+    assert {path: full[path] for path in default if path not in metadata} == {
+        path: content for path, content in world["files"].items() if path not in metadata
     }
     with pytest.raises(ValueError, match="unsupported floor export part"):
         service_export_playbill_floor(instance, include=("everything",))  # type: ignore[arg-type]
@@ -488,7 +493,7 @@ def test_the_refresh_profile_records_opt_in_parts_and_rewrites_old_formats(
     written = json.loads(config.read_text(encoding="utf-8"))
     assert written["floor_output"] == {
         "tag": "playbill-floor-output-v1",
-        "format": "playbill-floor-export-v6",
+        "format": "playbill-floor-export-v7",
         "include": ["discovery"],
     }
     assert written["server_socket"] == "daemon.sock"
@@ -552,7 +557,7 @@ def test_the_shared_write_records_a_profile_only_where_it_can_name_a_daemon(
     export, written = write_workspace_floor(
         lambda: _export_envelope(files), instance_id="inst_floor", workspace=bare
     )
-    assert written.file_count == len(files) and export.manifest["format"].endswith("-v6")
+    assert written.file_count == len(files) and export.manifest["format"].endswith("-v7")
     assert not (bare / ".cruxible/coverage.json").exists()
 
     named = tmp_path / "named"

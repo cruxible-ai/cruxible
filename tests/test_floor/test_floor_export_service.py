@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from cruxible_client.contracts.artifacts import ArtifactNameRef
-from cruxible_client.contracts.floor import FloorManifest
+from cruxible_client.contracts.floor import FloorChecksums, FloorManifest
 from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
 from cruxible_core.proposals.proposals import AuthenticatedActor
 from cruxible_core.service.authoring.documents import (
@@ -18,6 +18,7 @@ from cruxible_core.service.authoring.documents import (
     service_submit_playbill_approval,
 )
 from cruxible_core.service.floor.floor import (
+    CHECKSUMS_PATH,
     COVERAGE_MANIFEST_PATH,
     MANIFEST_PATH,
     PlaybillFloorCoverageManifestV2,
@@ -73,6 +74,10 @@ def _manifest(floor: dict[str, bytes]) -> FloorManifest:
     return FloorManifest.model_validate(json.loads(floor[MANIFEST_PATH]))
 
 
+def _checksums(floor: dict[str, bytes]) -> FloorChecksums:
+    return FloorChecksums.model_validate(json.loads(floor[CHECKSUMS_PATH]))
+
+
 def _instance_with_procedure(tmp_path: Path):
     instance, owner = _instance_with_query(tmp_path)
     actor = AuthenticatedActor(actor_id="owner")
@@ -125,15 +130,22 @@ def test_manifest_binds_every_file_to_the_accepted_coordinate(tmp_path: Path) ->
     floor = service_export_playbill_floor(instance)
 
     manifest = _manifest(floor)
+    checksums = _checksums(floor)
+    assert len(floor[MANIFEST_PATH]) < 1024
     assert manifest.coordinate == accepted
-    assert manifest.format == "playbill-floor-export-v6"
-    listed = {item.path for item in manifest.files}
-    assert listed == set(floor) - {MANIFEST_PATH}
-    assert all(item.content_digest.startswith("sha256:") for item in manifest.files)
-    assert all(item.byte_length == len(floor[item.path]) for item in manifest.files)
+    assert manifest.format == "playbill-floor-export-v7"
+    assert manifest.file_count == len(checksums.files)
+    assert manifest.floor_digest == checksums.floor_digest
+    assert (
+        manifest.checksums_digest == "sha256:" + hashlib.sha256(floor[CHECKSUMS_PATH]).hexdigest()
+    )
+    listed = {item.path for item in checksums.files}
+    assert listed == set(floor) - {MANIFEST_PATH, CHECKSUMS_PATH}
+    assert all(item.content_digest.startswith("sha256:") for item in checksums.files)
+    assert all(item.byte_length == len(floor[item.path]) for item in checksums.files)
     assert all(
         item.content_digest == "sha256:" + hashlib.sha256(floor[item.path]).hexdigest()
-        for item in manifest.files
+        for item in checksums.files
     )
 
 
@@ -148,9 +160,9 @@ def test_floor_json_render_is_pretty_and_stable() -> None:
 def test_manifest_file_inventory_is_byte_sorted(tmp_path: Path) -> None:
     instance, _owner = _instance_with_query(tmp_path)
 
-    manifest = _manifest(service_export_playbill_floor(instance))
+    checksums = _checksums(service_export_playbill_floor(instance))
 
-    paths = tuple(item.path for item in manifest.files)
+    paths = tuple(item.path for item in checksums.files)
     assert paths == tuple(sorted(paths, key=lambda item: item.encode("utf-8")))
 
 
@@ -221,7 +233,7 @@ def test_floor_carries_its_coverage_boundary_and_enumerates_it(tmp_path: Path) -
     floor = service_export_playbill_floor(instance)
 
     assert COVERAGE_MANIFEST_PATH in floor
-    assert COVERAGE_MANIFEST_PATH in {item.path for item in _manifest(floor).files}
+    assert COVERAGE_MANIFEST_PATH in {item.path for item in _checksums(floor).files}
     boundary = PlaybillFloorCoverageManifestV2.model_validate(
         json.loads(floor[COVERAGE_MANIFEST_PATH])
     )
@@ -275,7 +287,7 @@ def test_procedure_floor_card_keeps_runnability_governance_and_track_record_sepa
     assert card.accepted_coordinate == AcceptedCoordinate.from_internal(
         instance.accepted_coordinate()
     )
-    assert PROCEDURE_CARD_PATH in {item.path for item in _manifest(floor).files}
+    assert PROCEDURE_CARD_PATH in {item.path for item in _checksums(floor).files}
 
     def no_inventory(*args, **kwargs):
         raise AssertionError("Procedure cards reconstructed unrelated accepted state")

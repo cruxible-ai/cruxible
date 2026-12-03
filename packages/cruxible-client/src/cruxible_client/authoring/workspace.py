@@ -58,6 +58,7 @@ from cruxible_client.contracts.declared_blocks import (
 from cruxible_client.contracts.errors import CruxibleError
 from cruxible_client.contracts.file_catalog import refuse_legacy_file_catalogs
 from cruxible_client.contracts.floor import (
+    FLOOR_CHECKSUMS_PATH,
     FLOOR_FORMAT,
     FLOOR_LOCAL_PATHS,
     FLOOR_MANIFEST_PATH,
@@ -93,8 +94,13 @@ _EXCLUDE_RULES = (
 _FLOOR_INDEX_CACHE_PATH = ".cruxible/floor-index.cache.json"
 _FLOOR_DOMAIN = FLOOR_FORMAT
 # A workspace's floor_output profile names a format; live workspaces still hold
-# profiles written as v2 or v5, which refresh to the current floor unchanged.
-_FLOOR_PROFILE_FORMATS = {"playbill-floor-export-v2", "playbill-floor-export-v5", _FLOOR_DOMAIN}
+# profiles written as v2, v5 or v6, which refresh to the current floor unchanged.
+_FLOOR_PROFILE_FORMATS = {
+    "playbill-floor-export-v2",
+    "playbill-floor-export-v5",
+    "playbill-floor-export-v6",
+    _FLOOR_DOMAIN,
+}
 _WORKSPACE_CONFIG_TAG = "playbill-coverage-workspace-config-v2"
 _FLOOR_OUTPUT = {
     "tag": "playbill-floor-output-v1",
@@ -601,7 +607,7 @@ def _safe_export_path(value: object) -> str:
 
 
 def verified_floor_files(export: contracts.FloorExport) -> dict[str, bytes]:
-    """Verify the export envelope, manifest, inventory, and bytes."""
+    """Verify the export envelope, compact manifest, checksums inventory, and bytes."""
 
     if export.tag != _FLOOR_DOMAIN:
         raise WorkspaceError(f"floor refresh requires floor export {_FLOOR_DOMAIN}")
@@ -613,9 +619,12 @@ def verified_floor_files(export: contracts.FloorExport) -> dict[str, bytes]:
     coordinate = manifest.get("coordinate")
     if coordinate != export.coordinate.model_dump(mode="json"):
         raise WorkspaceError("floor export envelope and manifest coordinates differ")
-    inventory = manifest.get("files")
-    if not isinstance(inventory, list):
-        raise WorkspaceError("floor export manifest inventory is not a list")
+    file_count = manifest.get("file_count")
+    if not isinstance(file_count, int) or isinstance(file_count, bool) or file_count < 0:
+        raise WorkspaceError("floor export manifest file_count is invalid")
+    checksums_digest = manifest.get("checksums_digest")
+    if not isinstance(checksums_digest, str):
+        raise WorkspaceError("floor export manifest checksums_digest is invalid")
 
     decoded: dict[str, bytes] = {}
     for exported_file in export.files:
@@ -627,19 +636,41 @@ def verified_floor_files(export: contracts.FloorExport) -> dict[str, bytes]:
         except (ValueError, TypeError) as exc:
             raise WorkspaceError("floor export contains invalid base64 bytes") from exc
 
-    expected_paths = {"manifest.json"}
-    for raw_item in inventory:
-        if not isinstance(raw_item, Mapping):
-            raise WorkspaceError("floor manifest inventory entry is not an object")
-        expected_paths.add(_safe_export_path(raw_item.get("path")))
-    if set(decoded) != expected_paths:
-        raise WorkspaceError("floor export files differ from the manifest inventory")
+    if FLOOR_MANIFEST_PATH not in decoded or FLOOR_CHECKSUMS_PATH not in decoded:
+        raise WorkspaceError("floor export must include manifest.json and checksums.json")
     try:
-        decoded_manifest = json.loads(decoded["manifest.json"])
+        decoded_manifest = json.loads(decoded[FLOOR_MANIFEST_PATH])
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise WorkspaceError("floor export manifest bytes are invalid") from exc
     if decoded_manifest != manifest:
         raise WorkspaceError("floor export manifest bytes differ from the envelope")
+
+    actual_checksums_digest = "sha256:" + hashlib.sha256(decoded[FLOOR_CHECKSUMS_PATH]).hexdigest()
+    if actual_checksums_digest != checksums_digest:
+        raise WorkspaceError("floor export checksums digest differs from manifest")
+    try:
+        checksums = json.loads(decoded[FLOOR_CHECKSUMS_PATH])
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise WorkspaceError("floor export checksums bytes are invalid") from exc
+    if (
+        not isinstance(checksums, Mapping)
+        or checksums.get("tag") != "playbill-floor-checksums-v1"
+        or checksums.get("format") != export.tag
+    ):
+        raise WorkspaceError("floor export checksums has an unsupported tag or format")
+    inventory = checksums.get("files")
+    if not isinstance(inventory, list):
+        raise WorkspaceError("floor export checksums inventory is not a list")
+    if len(inventory) != file_count:
+        raise WorkspaceError("floor export manifest file_count differs from checksums inventory")
+
+    expected_paths = {FLOOR_MANIFEST_PATH, FLOOR_CHECKSUMS_PATH}
+    for raw_item in inventory:
+        if not isinstance(raw_item, Mapping):
+            raise WorkspaceError("floor checksums inventory entry is not an object")
+        expected_paths.add(_safe_export_path(raw_item.get("path")))
+    if set(decoded) != expected_paths:
+        raise WorkspaceError("floor export files differ from the checksums inventory")
 
     for raw_item in inventory:
         assert isinstance(raw_item, Mapping)
@@ -655,7 +686,10 @@ def verified_floor_files(export: contracts.FloorExport) -> dict[str, bytes]:
         if digest != content_digest:
             raise WorkspaceError(f"floor export content digest differs for {path}")
     expected_floor_digest = _typed_digest(export.tag, {"files": inventory})
-    if manifest.get("floor_digest") != expected_floor_digest:
+    if (
+        checksums.get("floor_digest") != expected_floor_digest
+        or manifest.get("floor_digest") != expected_floor_digest
+    ):
         raise WorkspaceError("floor export root digest differs from its inventory")
     return decoded
 
@@ -1217,7 +1251,7 @@ def holds_floor_of_another_format(directory: Path, current_format: str) -> bool:
     """
 
     try:
-        raw = json.loads(read_regular_file(directory / FLOOR_MANIFEST_PATH, max_bytes=1 << 20))
+        raw = json.loads(read_regular_file(directory / FLOOR_MANIFEST_PATH, max_bytes=16 << 20))
     except (OSError, ValueError):
         return False
     form = raw.get("format") if isinstance(raw, dict) else None
@@ -1359,7 +1393,7 @@ def write_workspace_floor_delta(
             coordinate=contracts.AcceptedCoordinate.model_validate(
                 delta.head.coordinate().model_dump(mode="json")
             ),
-            file_count=applied.file_count + 1,
+            file_count=applied.file_count + 2,
         )
     else:
         delta, written = delivered.delta, delivered.written

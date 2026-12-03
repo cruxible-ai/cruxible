@@ -47,8 +47,13 @@ from cruxible_client.contracts.claims import (
 )
 from cruxible_client.contracts.errors import ProjectionIntegrityError, ProposalIntegrityError
 from cruxible_client.contracts.floor import (
+    FLOOR_CHECKSUMS_PATH,
+    FLOOR_MANIFEST_PATH,
+    FloorChecksums,
     FloorManifest,
+    build_floor_checksums,
     build_floor_manifest,
+    render_floor_checksums,
     render_floor_manifest,
 )
 from cruxible_client.contracts.primitives import pretty_json
@@ -103,7 +108,8 @@ from cruxible_core.service.floor.floor_index import floor_render_at
 from cruxible_core.service.floor.renderer import floor_renderer
 from cruxible_core.storage.cas import BodyAccessContext
 
-MANIFEST_PATH = "manifest.json"
+MANIFEST_PATH = FLOOR_MANIFEST_PATH
+CHECKSUMS_PATH = FLOOR_CHECKSUMS_PATH
 COVERAGE_MANIFEST_PATH = "coverage-manifest.json"
 DEFAULT_FLOOR_PRINCIPAL = "playbill-floor"
 SUBJECT_PATH_PREFIX = "subjects/"
@@ -511,9 +517,10 @@ def service_export_playbill_floor(
 
     render = floor_render_at(instance, coordinate)
     if "discovery" not in parts:
-        # The index's own manifest, carried from the render before.
+        # The index's own manifest and checksums, carried from the render before.
         return {
             MANIFEST_PATH: render.manifest_content(),
+            CHECKSUMS_PATH: render.checksums_content(),
             **{path: render.files[path][0] for path in render.inventory},
         }
     files = dict(render.files)
@@ -530,22 +537,26 @@ def service_export_playbill_floor(
     ).items():
         files[path] = (content, render.generation)
         inventory[path] = (_content_digest(content), len(content), render.generation)
+    checksums = build_floor_checksums(inventory, generation=render.generation)
     manifest = build_floor_manifest(
         renderer=render.renderer,
         coordinate=render.inputs.coordinate,
         generation=render.generation,
         notes_digest=render.notes_digest,
-        files=inventory,
+        files=checksums,
     )
     return {
         MANIFEST_PATH: render_floor_manifest(manifest),
-        **{item.path: files[item.path][0] for item in manifest.files},
+        CHECKSUMS_PATH: render_floor_checksums(checksums),
+        **{item.path: files[item.path][0] for item in checksums.files},
     }
 
 
 __all__ = [
+    "CHECKSUMS_PATH",
     "COVERAGE_MANIFEST_PATH",
     "MANIFEST_PATH",
+    "FloorChecksums",
     "PlaybillFloorCoverageManifestV2",
     "FloorManifest",
     "PlaybillProcedureCapabilitiesV1",

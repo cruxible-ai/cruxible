@@ -1,16 +1,22 @@
-"""Build verifiable floor v5 exports for client-side tests that stub the daemon."""
+"""Build verifiable floor v7 exports for client-side tests that stub the daemon."""
 
 from __future__ import annotations
 
 import base64
+import json
 from collections.abc import Mapping
 
 from cruxible_client import contracts
 from cruxible_client.contracts.floor import (
+    FLOOR_CHECKSUMS_PATH,
+    FLOOR_FORMAT,
+    FLOOR_MANIFEST_PATH,
     FloorDelta,
+    build_floor_checksums,
     build_floor_manifest,
     content_digest,
     floor_manifest_digest,
+    render_floor_checksums,
     render_floor_manifest,
     seal_floor_delta,
 )
@@ -27,14 +33,10 @@ def floor_v5_export(
     changed_at: Mapping[str, int] | None = None,
     notes_digest: str = TEST_NOTES,
 ) -> contracts.FloorExport:
-    """A full v5 floor export of ``files`` at ``coordinate``, as the daemon serves it."""
+    """A full v7 floor export of ``files`` at ``coordinate``, as the daemon serves it."""
 
-    manifest = build_floor_manifest(
-        renderer=TEST_RENDERER,
-        coordinate=coordinate,
-        generation=generation,
-        notes_digest=notes_digest,
-        files={
+    checksums = build_floor_checksums(
+        {
             path: (
                 content_digest(content),
                 len(content),
@@ -42,15 +44,28 @@ def floor_v5_export(
             )
             for path, content in files.items()
         },
+        generation=generation,
     )
-    rendered = render_floor_manifest(manifest)
+    manifest = build_floor_manifest(
+        renderer=TEST_RENDERER,
+        coordinate=coordinate,
+        generation=generation,
+        notes_digest=notes_digest,
+        files=checksums,
+    )
+    rendered_manifest = render_floor_manifest(manifest)
+    rendered_checksums = render_floor_checksums(checksums)
     return contracts.FloorExport(
-        tag="playbill-floor-export-v6",
+        tag=FLOOR_FORMAT,
         coordinate=coordinate,
         manifest=manifest.model_dump(mode="json"),
         files=[
             contracts.FloorFile(path=path, content_base64=base64.b64encode(content).decode("ascii"))
-            for path, content in {"manifest.json": rendered, **files}.items()
+            for path, content in {
+                FLOOR_MANIFEST_PATH: rendered_manifest,
+                FLOOR_CHECKSUMS_PATH: rendered_checksums,
+                **files,
+            }.items()
         ],
     )
 
@@ -138,11 +153,13 @@ def delta_from_export(export: contracts.FloorExport, *, corrupt: str | None = No
     """
 
     manifest = export.manifest
-    changed = {item["path"]: item["changed_at"] for item in manifest["files"]}
+    by_path = {item.path: base64.b64decode(item.content_base64) for item in export.files}
+    checksums = json.loads(by_path[FLOOR_CHECKSUMS_PATH])
+    changed = {item["path"]: item["changed_at"] for item in checksums["files"]}
     files = {
-        item.path: (base64.b64decode(item.content_base64), changed[item.path])
-        for item in export.files
-        if item.path != "manifest.json"
+        path: (content, changed[path])
+        for path, content in by_path.items()
+        if path not in {FLOOR_MANIFEST_PATH, FLOOR_CHECKSUMS_PATH}
     }
     delta = floor_v5_delta(
         files,

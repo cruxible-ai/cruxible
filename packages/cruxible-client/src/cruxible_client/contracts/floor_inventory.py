@@ -46,15 +46,19 @@ from pydantic import BaseModel
 
 from cruxible_client.contracts.canonical import canonical_bytes
 from cruxible_client.contracts.floor import (
+    FLOOR_CHECKSUMS_PATH,
     FLOOR_FORMAT,
     FLOOR_LOCAL_PATHS,
     FLOOR_MANIFEST_PATH,
+    FloorChecksums,
     FloorEntry,
     FloorManifest,
     check_floor_paths,
     content_digest,
+    floor_checksums_digest,
     floor_inventory_digest,
     floor_path_key,
+    render_floor_checksums,
     render_floor_manifest,
 )
 from cruxible_client.contracts.persistent import PersistentMap
@@ -65,11 +69,13 @@ from cruxible_client.contracts.projection import AcceptedCoordinate
 # into its neighbour below a quarter of it.
 _BLOCK = 128
 _LABEL = "a floor manifest"
-_RESERVED = frozenset(floor_path_key(path) for path in (FLOOR_MANIFEST_PATH, *FLOOR_LOCAL_PATHS))
+_RESERVED = frozenset(
+    floor_path_key(path) for path in (FLOOR_MANIFEST_PATH, FLOOR_CHECKSUMS_PATH, *FLOOR_LOCAL_PATHS)
+)
 # The directories the reserved paths live under: no floor file may be one.
 _RESERVED_DIRECTORIES = frozenset(
     floor_path_key("/".join(parts[:end]))
-    for path in (FLOOR_MANIFEST_PATH, *FLOOR_LOCAL_PATHS)
+    for path in (FLOOR_MANIFEST_PATH, FLOOR_CHECKSUMS_PATH, *FLOOR_LOCAL_PATHS)
     for parts in (path.split("/"),)
     for end in range(1, len(parts))
 )
@@ -78,6 +84,8 @@ _DIGEST_HEAD = b'{"files":['
 _DIGEST_TAIL = b'],"tag":' + json.dumps(FLOOR_FORMAT).encode("utf-8") + b"}"
 _FILES_MARKER = b'"files": []'
 _EMPTY_FLOOR_DIGEST = floor_inventory_digest(())
+_EMPTY_CHECKSUMS = FloorChecksums(files=(), floor_digest=_EMPTY_FLOOR_DIGEST)
+_EMPTY_CHECKSUMS_DIGEST = floor_checksums_digest(_EMPTY_CHECKSUMS)
 
 
 def _directory_keys(path: str) -> Iterator[str]:
@@ -379,31 +387,59 @@ class FloorInventory:
 
 @dataclass(frozen=True, eq=False)
 class FloorManifestState:
-    """One floor: its inventory and header, and each form of its manifest, computed once."""
+    """One floor: its inventory, checksums, and compact manifest, each computed once."""
 
-    # The manifest's header: every field but ``files`` (empty here), with the
-    # inventory's ``floor_digest``.
+    # Template header carrying renderer, coordinate, generation, notes_digest,
+    # file_count and floor_digest; ``manifest`` fills in ``checksums_digest``.
     header: FloorManifest
     inventory: FloorInventory
 
     @cached_property
-    def manifest(self) -> FloorManifest:
-        """The ``FloorManifest`` (its entries shared with the inventory, never rebuilt)."""
+    def checksums(self) -> FloorChecksums:
+        """The ``FloorChecksums`` (its entries shared with the inventory, never rebuilt)."""
 
-        return self.header.model_copy(update={"files": self.inventory.entries()})
+        return _EMPTY_CHECKSUMS.model_copy(
+            update={
+                "files": self.inventory.entries(),
+                "floor_digest": self.inventory.floor_digest,
+            }
+        )
+
+    @cached_property
+    def checksums_content(self) -> bytes:
+        """``render_floor_checksums(self.checksums)``, from the rows kept per block."""
+
+        template = render_floor_checksums(
+            _EMPTY_CHECKSUMS.model_copy(update={"floor_digest": self.inventory.floor_digest})
+        )
+        if not len(self.inventory):
+            return template
+        if template.count(_FILES_MARKER) != 1:  # pragma: no cover - the format names files once
+            raise ValueError("a floor checksums document names its files once")
+        return template.replace(
+            _FILES_MARKER, b'"files": [\n' + self.inventory.manifest_rows() + b"\n  ]"
+        )
+
+    @cached_property
+    def checksums_digest(self) -> str:
+        """``floor_checksums_digest(self.checksums)``: the digest of ``checksums.json``."""
+
+        return content_digest(self.checksums_content)
+
+    @cached_property
+    def manifest(self) -> FloorManifest:
+        """The compact ``FloorManifest`` header (< 1 KB), binding ``checksums.json``."""
+
+        digest = self.checksums_digest
+        if self.header.checksums_digest == digest:
+            return self.header
+        return self.header.model_copy(update={"checksums_digest": digest})
 
     @cached_property
     def content(self) -> bytes:
-        """``render_floor_manifest(self.manifest)``, from the rows kept per block."""
+        """``render_floor_manifest(self.manifest)``: compact ``manifest.json`` bytes."""
 
-        header = render_floor_manifest(self.header)
-        if not len(self.inventory):
-            return header
-        if header.count(_FILES_MARKER) != 1:  # pragma: no cover - the format names files once
-            raise ValueError("a floor manifest header names its files once")
-        return header.replace(
-            _FILES_MARKER, b'"files": [\n' + self.inventory.manifest_rows() + b"\n  ]"
-        )
+        return render_floor_manifest(self.manifest)
 
     @cached_property
     def digest(self) -> str:
@@ -441,22 +477,31 @@ def floor_manifest_state(
         coordinate=AcceptedCoordinate.model_validate(coordinate.model_dump(mode="json")),
         generation=generation,
         notes_digest=notes_digest,
-        files=(),
-        floor_digest=_EMPTY_FLOOR_DIGEST,
+        file_count=len(inventory),
+        checksums_digest=_EMPTY_CHECKSUMS_DIGEST,
+        floor_digest=inventory.floor_digest,
     )
     if inventory.latest > generation:
         raise ValueError("a floor file cannot change after the floor's generation")
-    return FloorManifestState(
-        header.model_copy(update={"floor_digest": inventory.floor_digest}), inventory
-    )
+    return FloorManifestState(header, inventory)
 
 
-def floor_manifest_state_of(manifest: FloorManifest) -> FloorManifestState:
-    """The state of a validated manifest, adopting its entries as they are."""
+def floor_manifest_state_of(
+    manifest: FloorManifest, checksums: FloorChecksums
+) -> FloorManifestState:
+    """The state of a validated manifest + checksums pair, adopting its entries as they are."""
 
-    state = FloorManifestState(
-        manifest.model_copy(update={"files": ()}), FloorInventory.from_entries(manifest.files)
-    )
+    if len(checksums.files) != manifest.file_count:
+        raise ValueError("floor manifest file_count differs from checksums.json")
+    if checksums.floor_digest != manifest.floor_digest:
+        raise ValueError("floor manifest floor_digest differs from checksums.json")
+    if any(item.changed_at > manifest.generation for item in checksums.files):
+        raise ValueError("a floor file cannot change after the floor's generation")
+    inventory = FloorInventory.from_entries(checksums.files)
+    state = FloorManifestState(manifest, inventory)
+    state.__dict__["checksums"] = checksums
+    if state.checksums_digest != manifest.checksums_digest:
+        raise ValueError("floor manifest checksums_digest differs from checksums.json")
     state.__dict__["manifest"] = manifest
     return state
 
@@ -469,7 +514,7 @@ _KNOWN_LOCK = threading.Lock()
 
 
 def _remember(digest: str, state: FloorManifestState) -> None:
-    # Only a floor whose rendered manifest reads back as itself: a non-NFC path
+    # Only a floor whose rendered checksums read back as themselves: a non-NFC path
     # renders NFC, and its bytes then parse to another inventory.
     if not state.inventory.canonical:
         return
@@ -480,11 +525,14 @@ def _remember(digest: str, state: FloorManifestState) -> None:
             _KNOWN.popitem(last=False)
 
 
-def known_floor_manifest(content: bytes) -> FloorManifestState | None:
-    """The floor whose ``manifest.json`` is exactly ``content``, if one was named lately.
+def known_floor_manifest(
+    content: bytes, checksums: bytes | None = None
+) -> FloorManifestState | None:
+    """The floor whose ``manifest.json`` is ``content`` (and ``checksums.json`` is ``checksums``).
 
-    Those bytes parse to that floor's manifest (it is their rendering, and
-    every path is NFC), so the floor stands for them already validated.
+    Those bytes parse to that floor's manifest and checksums (it is their
+    rendering, and every path is NFC), so the floor stands for them already
+    validated.
     """
 
     digest = content_digest(content)
@@ -493,6 +541,8 @@ def known_floor_manifest(content: bytes) -> FloorManifestState | None:
         if found is not None:
             _KNOWN.move_to_end(digest)
     if found is None or found.content != content:
+        return None
+    if checksums is not None and found.checksums_content != checksums:
         return None
     return found
 

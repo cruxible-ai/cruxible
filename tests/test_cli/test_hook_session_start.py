@@ -156,7 +156,7 @@ def test_session_start_is_silent_without_an_answering_daemon(tmp_path: Path) -> 
                 "instance_id": "inst_0123456789abcdef",
                 "server_socket": str(tmp_path / "gone.sock"),
                 "floor_output": {
-                    "format": "playbill-floor-export-v6",
+                    "format": "playbill-floor-export-v7",
                     "tag": "playbill-floor-output-v1",
                 },
             }

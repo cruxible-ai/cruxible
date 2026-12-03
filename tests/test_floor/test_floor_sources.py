@@ -57,7 +57,7 @@ def test_the_ledger_lists_evidence_sources_but_not_self_sources(tmp_path: Any) -
     assert reports[3] == "2"
     head = str(instance.accepted_history()[-1].sequence)
     assert by_source["design-note"] == ["design-note", "-", "Document:design-note", "0", head]
-    manifest_rows = {row["path"]: row for row in json.loads(files["manifest.json"])["files"]}
+    manifest_rows = {row["path"]: row for row in json.loads(files["checksums.json"])["files"]}
     assert int(header.rsplit(" ", 1)[-1]) == manifest_rows["sources/LEDGER"]["changed_at"]
     # The ledger carries no digests and no evidence bytes.
     assert b"sha256:" not in files["sources/LEDGER"]
@@ -172,11 +172,11 @@ def test_a_floor_whose_manifest_lists_sources_index_is_replaced_whole(tmp_path: 
     )
     floor = tmp_path / ".cruxible" / "floor"
     assert apply_floor_delta(floor, old).status == "applied"
-    # Rewrite it as the old renderer left it: sources/INDEX in the manifest.
+    # Rewrite it as the old renderer left it: sources/INDEX in the checksums inventory.
     (floor / "sources/OLDNAME").rename(floor / "sources/INDEX")
-    manifest = (floor / "manifest.json").read_text(encoding="utf-8")
-    (floor / "manifest.json").write_text(
-        manifest.replace("sources/OLDNAME", "sources/INDEX"), encoding="utf-8"
+    checksums = (floor / "checksums.json").read_text(encoding="utf-8")
+    (floor / "checksums.json").write_text(
+        checksums.replace("sources/OLDNAME", "sources/INDEX"), encoding="utf-8"
     )
     assert read_floor_manifest(floor) is None
 

@@ -597,3 +597,30 @@ def test_a_degraded_delivery_carries_no_cards_at_all(workspace: Path) -> None:
     assert "exact" not in delivery.appended_coverage_text
     assert "drifted" not in delivery.appended_coverage_text
     assert "candidate" not in delivery.appended_coverage_text
+
+
+def test_floor_freshness_manifest_validates_v7_and_rejects_mixed_shapes() -> None:
+    from cruxible_core.coverage.middleware import FloorFreshnessManifestV2
+
+    valid_v7 = {
+        "tag": "playbill-floor-manifest-v7",
+        "format": "playbill-floor-export-v7",
+        "renderer": "sha256:" + "1" * 64,
+        "coordinate": coordinate().model_dump(mode="json"),
+        "generation": 4,
+        "notes_digest": "sha256:" + "2" * 64,
+        "file_count": 12,
+        "checksums_digest": "sha256:" + "3" * 64,
+        "floor_digest": "sha256:" + "4" * 64,
+    }
+    parsed = FloorFreshnessManifestV2.model_validate(valid_v7)
+    assert parsed.format == "playbill-floor-export-v7"
+    assert parsed.file_count == 12
+    assert parsed.files is None
+
+    with pytest.raises(ValueError, match="fields differ"):
+        FloorFreshnessManifestV2.model_validate({**valid_v7, "files": []})
+    with pytest.raises(ValueError, match="fields differ"):
+        FloorFreshnessManifestV2.model_validate(
+            {k: v for k, v in valid_v7.items() if k != "checksums_digest"}
+        )

@@ -56,6 +56,7 @@ from cruxible_client.contracts.claim_types import ClaimType, claim_type_path, pa
 from cruxible_client.contracts.claims import ClaimArtifact, SubjectClaimObject, parse_claim
 from cruxible_client.contracts.errors import CruxibleError, ProjectionIntegrityError
 from cruxible_client.contracts.floor import (
+    FloorChecksums,
     FloorManifest,
     content_digest,
     floor_notes_digest,
@@ -312,7 +313,7 @@ class FloorRender:
         )
 
     def manifest(self) -> FloorManifest:
-        """The floor's manifest; its entries are the inventory's, never rebuilt."""
+        """The floor's compact manifest header (< 1 KB)."""
 
         return self._manifest.manifest
 
@@ -320,6 +321,16 @@ class FloorRender:
         """The floor's exact ``manifest.json`` bytes."""
 
         return self._manifest.content
+
+    def checksums(self) -> FloorChecksums:
+        """The floor's checksums inventory; its entries are the inventory's, never rebuilt."""
+
+        return self._manifest.checksums
+
+    def checksums_content(self) -> bytes:
+        """The floor's exact ``checksums.json`` bytes."""
+
+        return self._manifest.checksums_content
 
     @cached_property
     def manifest_digest(self) -> str:

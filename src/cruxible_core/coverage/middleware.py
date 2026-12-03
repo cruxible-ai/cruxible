@@ -262,7 +262,10 @@ class FloorOutputV1(_StrictMiddlewareModel):
 
     tag: Literal["playbill-floor-output-v1"] = "playbill-floor-output-v1"
     format: Literal[
-        "playbill-floor-export-v2", "playbill-floor-export-v5", "playbill-floor-export-v6"
+        "playbill-floor-export-v2",
+        "playbill-floor-export-v5",
+        "playbill-floor-export-v6",
+        "playbill-floor-export-v7",
     ] = "playbill-floor-export-v2"
     # Opt-in parts a refresh exports; "discovery" adds the discovery cards.
     include: tuple[Literal["discovery"], ...] = ()
@@ -356,20 +359,29 @@ class FloorManifestFileV1(_StrictMiddlewareModel):
 
 
 class FloorFreshnessManifestV2(_StrictMiddlewareModel):
-    """The exact v2 manifest shape needed by the presentation-only freshness check."""
+    """The manifest shape needed by the presentation-only freshness check (v2, v5, v6, v7)."""
 
     tag: Literal[
-        "playbill-floor-manifest-v2", "playbill-floor-manifest-v5", "playbill-floor-manifest-v6"
+        "playbill-floor-manifest-v2",
+        "playbill-floor-manifest-v5",
+        "playbill-floor-manifest-v6",
+        "playbill-floor-manifest-v7",
     ] = "playbill-floor-manifest-v2"
     format: Literal[
-        "playbill-floor-export-v2", "playbill-floor-export-v5", "playbill-floor-export-v6"
+        "playbill-floor-export-v2",
+        "playbill-floor-export-v5",
+        "playbill-floor-export-v6",
+        "playbill-floor-export-v7",
     ] = "playbill-floor-export-v2"
-    # v5 names its rendering rule, the coordinate's generation and its notes.
+    # v5+ names its rendering rule, the coordinate's generation and its notes.
     renderer: str | None = None
     coordinate: AcceptedCoordinate
     generation: int | None = Field(default=None, ge=0)
     notes_digest: str | None = None
-    files: tuple[FloorManifestFileV1, ...]
+    # v7 splits per-file entries into checksums.json, binding them by count and digest.
+    file_count: int | None = Field(default=None, ge=0)
+    checksums_digest: str | None = None
+    files: tuple[FloorManifestFileV1, ...] | None = None
     floor_digest: str
 
     @field_validator("floor_digest")
@@ -379,15 +391,35 @@ class FloorFreshnessManifestV2(_StrictMiddlewareModel):
             raise ValueError("floor digest must be tagged SHA-256")
         return value
 
+    @field_validator("checksums_digest")
+    @classmethod
+    def _checksums_digest(cls, value: str | None) -> str | None:
+        if value is not None and _SHA256_RE.fullmatch(value) is None:
+            raise ValueError("floor checksums digest must be tagged SHA-256")
+        return value
+
     @model_validator(mode="after")
     def _inventory_is_canonical(self) -> "FloorFreshnessManifestV2":
+        if self.tag != self.format.replace("export", "manifest"):
+            raise ValueError("floor manifest tag differs from its format")
+        if self.format == "playbill-floor-export-v7":
+            if (
+                self.renderer is None
+                or self.generation is None
+                or self.notes_digest is None
+                or self.file_count is None
+                or self.checksums_digest is None
+                or self.files is not None
+            ):
+                raise ValueError("floor manifest fields differ from its format")
+            return self
+        if self.files is None or self.file_count is not None or self.checksums_digest is not None:
+            raise ValueError("floor manifest fields differ from its format")
         paths = [item.path for item in self.files]
         if paths != sorted(paths, key=lambda item: item.encode("utf-8")):
             raise ValueError("floor manifest inventory must be byte-sorted")
         if len(paths) != len(set(paths)) or "manifest.json" in paths:
             raise ValueError("floor manifest inventory paths must be unique and exclude itself")
-        if self.tag != self.format.replace("export", "manifest"):
-            raise ValueError("floor manifest tag differs from its format")
         expected_digest = typed_digest(
             Sha256Value,
             self.format,

@@ -261,6 +261,6 @@ def test_an_mcp_write_with_discovery_records_the_floor_output_part(
     config = json.loads((workspace / ".cruxible/coverage.json").read_text(encoding="utf-8"))
     assert config["floor_output"] == {
         "tag": "playbill-floor-output-v1",
-        "format": "playbill-floor-export-v6",
+        "format": "playbill-floor-export-v7",
         "include": ["discovery"],
     }

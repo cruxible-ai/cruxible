@@ -5180,11 +5180,13 @@ audit path.
 | `ontology/queries/INDEX` | One line per live QueryDefinition: name, parameters (`name:type`, `?` optional), result shape and cardinality, description, owner. |
 | `ontology/lines/INDEX` | One line per live Line: Procedure, `max_authority`, the trigger input and event it accepts, the live Triggers aimed at it, and the live Mandates on its Procedure (grant, validity window, `suspended`). Enablement is operational: `orient --section lines`. |
 | `ontology/kits/INDEX` | One line per installed kit, from its receipt: version, owned prefixes, the generation it was installed and last changed, live owned definitions, kept divergences, definitions edited locally (`(retired)`, `(missing)` marked), owned definitions retired, bundled providers. Whether a newer release exists is not accepted state: `cruxible kit status`. |
+| `changes/INDEX` | Newest-first bounded index of the last 25 accepted generations, one tab-separated line each: generation, timestamp, actor, human-readable touched refs (`kind/id#field` and definition refs, bounded to 5 plus `(+k more)`), and rationale. |
 | `changes/<seq>.json` | The accepted change that introduced a current Claim revision or a current live definition revision: time, actor, the rationale of the admission that accepted it (the one `get` shows), and the refs it changed. |
 | `sources/INDEX` | Written by the client from `sources/LEDGER` and its own file catalog, outside the daemon manifest: one tab-separated line per evidence source (self-source Captures excluded; a Document is a source, cited or not, on the line of its name): source, CaptureContract(s), where it lives (the workspace path the catalog binds it to, `(missing)` when that file is gone; otherwise the ledger locator), citing-Claim count, the generation it last changed. |
 | `sources/LEDGER` | The same lines from accepted state alone, which holds no workspace paths: the locator is the Document of the source's name (`Document:<id>`); otherwise every distinct `coordinate/selector` type pair its Captures were taken at, sorted and comma-separated (a foreign source has none); or `-`. |
 | `projections/INDEX` | Written by the client from its own workspace bindings, outside the daemon manifest: one line per workspace file bound to accepted state (Document body, evidence source, rendered block), its role, bound ref and the generation that ref last changed. A bound file that does not exist is a `workspace_binding_missing` row in `next`, not a line here. |
-| `manifest.json` | The coordinate, its generation, the renderer, and every file's digest and `changed_at`, bound into the floor digest. |
+| `manifest.json` | Compact root header (< 1 KB): the coordinate, its generation, the renderer, `file_count`, `notes_digest`, `checksums_digest`, and `floor_digest`. |
+| `checksums.json` | The byte-sorted per-file SHA-256 inventory and each file's `changed_at` generation, bound by `checksums_digest` and `floor_digest` in `manifest.json`. |
 | `subjects/`, `claim-types/`, `procedures/`, `coverage-manifest.json` | Only with `--with-discovery`: the discovery cards other tools read (they carry digests and addresses) and the export's coverage boundary. They need the whole accepted facts read, so they cost most of an export. |
 | `README.md` | This loop, for an agent that lands in the floor cold. |
 
@@ -5310,16 +5312,16 @@ observation no longer reports the floor as `missing` after a successful export:
   "tag": "playbill-coverage-workspace-config-v2",
   "floor_output": {
     "tag": "playbill-floor-output-v1",
-    "format": "playbill-floor-export-v6",
+    "format": "playbill-floor-export-v7",
     "include": ["discovery"]
   }
 }
 ~~~
 
 `include` is present only for a floor exported `--with-discovery`. A profile
-recorded at an older floor format (v2 or v5) is still read and refreshes to the
-current format; any other format or tag is refused until `floor export --force`
-rewrites it. `manifest.json` inventories and digests the
+recorded at an older floor format (v2, v5 or v6) is still read and refreshes to
+the current format; any other format or tag is refused until `floor export
+--force` rewrites it. `manifest.json` and `checksums.json` bind and digest the
 exact rendered bytes, so repeated exports at one accepted coordinate remain
 byte-identical.
 

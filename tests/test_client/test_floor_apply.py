@@ -124,6 +124,8 @@ def test_paths_outside_the_floor_are_refused(tmp_path: Path) -> None:
         floor_v5_delta({"../escape": (b"x\n", 1)}, coordinate=COORDINATE, generation=1)
     with pytest.raises(ValueError):
         floor_v5_delta({"manifest.json": (b"{}\n", 1)}, coordinate=COORDINATE, generation=1)
+    with pytest.raises(ValueError):
+        floor_v5_delta({"checksums.json": (b"{}\n", 1)}, coordinate=COORDINATE, generation=1)
     directory = _base_dir(tmp_path)
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -140,7 +142,7 @@ def test_paths_outside_the_floor_are_refused(tmp_path: Path) -> None:
     assert _tree(directory) == _expected(tmp_path)
 
 
-@pytest.mark.parametrize("crash_after", range(1, 5))
+@pytest.mark.parametrize("crash_after", range(1, 6))
 def test_a_crash_after_any_single_write_resumes_to_the_head(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crash_after: int
 ) -> None:
@@ -279,6 +281,7 @@ def test_a_parent_swapped_for_a_symlink_mid_apply_is_never_written_through(
         ("current/k/é.yaml", "current/k/é.yaml"),
         ("current/k", "current/k/a.yaml"),
         ("MANIFEST.JSON",),
+        ("CHECKSUMS.JSON",),
         (".gitignore",),
         (".GITIGNORE",),
         (".gitIgnore",),
@@ -296,6 +299,8 @@ def test_paths_one_filesystem_cannot_hold_apart_are_refused(paths: tuple[str, ..
     [
         "manifest.json",
         "Manifest.Json",
+        "checksums.json",
+        "Checksums.Json",
         "projections/INDEX",
         ".gitignore",
         ".GITIGNORE",
@@ -317,7 +322,9 @@ def test_a_reserved_tombstone_is_refused_before_any_mutation(
     assert _tree(directory) == _expected(tmp_path)
 
 
-@pytest.mark.parametrize("damage", ["edit", "remove", "stray"])
+@pytest.mark.parametrize(
+    "damage", ["edit", "remove", "stray", "edit_checksums", "remove_checksums"]
+)
 def test_a_delta_refuses_an_installed_floor_that_differs_from_its_manifest(
     tmp_path: Path, damage: str
 ) -> None:
@@ -327,6 +334,10 @@ def test_a_delta_refuses_an_installed_floor_that_differs_from_its_manifest(
         untouched.write_bytes(b"hand edit\n")
     elif damage == "remove":
         untouched.unlink()
+    elif damage == "edit_checksums":
+        (directory / "checksums.json").write_bytes(b'{"tampered":true}\n')
+    elif damage == "remove_checksums":
+        (directory / "checksums.json").unlink()
     else:
         (directory / "current/k/stray.yaml").write_bytes(b"not the floor's\n")
     before = _tree(directory)
@@ -376,6 +387,8 @@ def test_an_empty_delta_at_the_head_refuses_a_damaged_floor(tmp_path: Path) -> N
         ".GITIGNORE/child",
         "manifest.json/child",
         "Manifest.JSON/child",
+        "checksums.json/child",
+        "Checksums.JSON/child",
         "projections/INDEX/child",
         "projections/index/x",
     ],
@@ -502,6 +515,7 @@ def test_a_directory_aliasing_a_floor_file_refuses_a_delta_and_is_repaired(
         ("current/k/a.yaml", "current/k/A.YAML"),
         ("current/k", "current/K"),
         ("manifest.json", "MANIFEST.JSON"),
+        ("checksums.json", "CHECKSUMS.JSON"),
     ],
 )
 def test_a_floor_entry_under_another_spelling_is_never_taken_for_it(
@@ -556,7 +570,7 @@ def test_fifo_manifest_read_returns_promptly_without_a_valid_manifest(tmp_path):
     assert call_with_fifo_timeout(fifo, lambda: read_floor_manifest(directory)) is None
 
 
-@pytest.mark.parametrize("relative", ["manifest.json", "current/k/a.yaml"])
+@pytest.mark.parametrize("relative", ["manifest.json", "checksums.json", "current/k/a.yaml"])
 def test_floor_verification_refuses_a_fifo_swapped_after_stat(tmp_path, monkeypatch, relative):
     from tests.support.fifos import call_with_fifo_timeout
 
@@ -600,7 +614,7 @@ def test_a_delta_reads_only_its_own_files_once_the_floor_is_verified(
     # Files older than the floor's last verification are proven by their stat.
     monkeypatch.setattr(floor_apply, "_RECENT_NS", -(10**12))
     assert apply_floor_delta(directory, _delta()).status == "applied"
-    assert sorted(reads) == ["b.yaml", "manifest.json"]
+    assert sorted(reads) == ["b.yaml", "checksums.json", "manifest.json"]
     # A size change is caught by the stat alone; a full floor repairs it.
     (directory / "current/k/a.yaml").write_bytes(b"shorter\n")
     reads.clear()

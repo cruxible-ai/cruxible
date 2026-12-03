@@ -114,7 +114,7 @@ def test_a_slow_floor_export_does_not_block_a_concurrent_cheap_request(
             compiler_digest=_DIGEST,
         )
         return contracts.FloorExport(
-            tag="playbill-floor-export-v6", coordinate=coordinate, manifest={}, files=[]
+            tag="playbill-floor-export-v7", coordinate=coordinate, manifest={}, files=[]
         )
 
     monkeypatch.setattr(playbill_routes, "resolve_server_instance_id", lambda value: value)
@@ -200,7 +200,7 @@ def test_queued_exports_hold_no_worker_thread_while_they_wait(
             if instance_id == "inst_b":
                 other_instance_entered.set()
             return contracts.FloorExport(
-                tag="playbill-floor-export-v6",
+                tag="playbill-floor-export-v7",
                 coordinate=contracts.AcceptedCoordinate(
                     git_oid="0" * 40,
                     semantic_root=_DIGEST,
@@ -290,7 +290,7 @@ def test_a_delta_waits_behind_an_export_of_its_instance_only(
         with order_lock:
             order.append(f"export {instance_id} out")
         return contracts.FloorExport(
-            tag="playbill-floor-export-v6", coordinate=_COORDINATE, manifest={}, files=[]
+            tag="playbill-floor-export-v7", coordinate=_COORDINATE, manifest={}, files=[]
         )
 
     def delta(instance_id: str, **_: object) -> FloorDelta:
@@ -454,7 +454,7 @@ def test_a_route_cancelled_mid_render_keeps_its_instance_until_the_render_ends(
         release.wait(_FAILURE_BOUND_SECONDS)
         leave("export")
         return contracts.FloorExport(
-            tag="playbill-floor-export-v6", coordinate=_COORDINATE, manifest={}, files=[]
+            tag="playbill-floor-export-v7", coordinate=_COORDINATE, manifest={}, files=[]
         )
 
     def delta(instance_id: str, **_: object) -> FloorDelta:
@@ -584,7 +584,7 @@ def test_attachment_and_delivery_requests_wait_without_worker_tokens(monkeypatch
         playbill_api,
         "playbill_export_floor",
         lambda *a, **kw: contracts.FloorExport(
-            tag="playbill-floor-export-v6", coordinate=_COORDINATE, manifest={}, files=[]
+            tag="playbill-floor-export-v7", coordinate=_COORDINATE, manifest={}, files=[]
         ),
     )
     app = FastAPI()

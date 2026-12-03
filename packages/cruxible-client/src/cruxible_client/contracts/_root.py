@@ -2252,14 +2252,15 @@ FloorExportPart = Literal["discovery"]
 class FloorExport(BaseModel):
     """The deterministic greppable floor as base64 bytes keyed by floor path.
 
-    ``manifest`` is the decoded root ``manifest.json``: it binds every file to
-    the accepted coordinate it was projected from. The service is
-    filesystem-free, so materializing the directory is the client's act.
+    ``manifest`` is the decoded compact root ``manifest.json``: it binds
+    ``checksums.json`` (every file's digest and ``changed_at``) and the
+    accepted coordinate it was projected from. The service is filesystem-free,
+    so materializing the directory is the client's act.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    tag: Literal["playbill-floor-export-v6"] = "playbill-floor-export-v6"
+    tag: Literal["playbill-floor-export-v7"] = "playbill-floor-export-v7"
     coordinate: AcceptedCoordinate
     manifest: dict[str, Any]
     files: list[FloorFile]

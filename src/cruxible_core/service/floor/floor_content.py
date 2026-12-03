@@ -127,10 +127,11 @@ show (`notes_digest`).
   only ledger-derived locators (a Document ref, else every external
   `coordinate/selector` type pair, comma-separated, or `-`); the client joins
   workspace paths into `sources/INDEX`.
-- `manifest.json` names the accepted coordinate and its generation, and binds
-  every file by digest, and by the generation it last changed, into the floor
-  digest. A refresh fetches only the files changed since the floor's own
-  generation.
+- `manifest.json` is the compact root header (< 1 KB): it names the accepted
+  coordinate, its generation, the renderer, `file_count`, `notes_digest`,
+  `checksums_digest` and `floor_digest`. `checksums.json` holds the per-file
+  SHA-256 inventory and each file's `changed_at` generation. A refresh fetches
+  only the files changed since the floor's own generation.
 - Only with `floor export --with-discovery`: `subjects/`, `claim-types/` and
   `procedures/`, the discovery cards other tools read (they carry digests and
   addresses), and `coverage-manifest.json`, the export's coverage boundary.

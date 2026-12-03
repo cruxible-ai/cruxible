@@ -18,10 +18,13 @@ from cruxible_client.authoring.floor_apply import apply_floor_delta
 from cruxible_client.authoring.workspace import sync_floor_directory
 from cruxible_client.contracts import floor_inventory
 from cruxible_client.contracts.floor import (
+    FloorChecksums,
     FloorManifest,
+    build_floor_checksums,
     build_floor_manifest,
     content_digest,
     floor_manifest_digest,
+    render_floor_checksums,
     render_floor_manifest,
 )
 from cruxible_core.runtime.instance import PlaybillInstance
@@ -38,28 +41,34 @@ WI3 = f"{KIND}/wi-3"
 BULK = 300
 
 
-def _rebuilt(render: FloorRender) -> FloorManifest:
-    """The manifest as it was built before: every entry anew, from the files' own bytes."""
+def _rebuilt(render: FloorRender) -> tuple[FloorManifest, FloorChecksums]:
+    """The manifest + checksums rebuilt whole: every entry anew, from the files' own bytes."""
 
-    return build_floor_manifest(
+    checksums = build_floor_checksums(
+        {
+            path: (content_digest(content), len(content), changed)
+            for path, (content, changed) in render.files.items()
+        },
+        generation=render.generation,
+    )
+    manifest = build_floor_manifest(
         renderer=render.renderer,
         coordinate=render.inputs.coordinate,
         generation=render.generation,
         notes_digest=render.notes_digest,
-        files={
-            path: (content_digest(content), len(content), changed)
-            for path, (content, changed) in render.files.items()
-        },
+        files=checksums,
     )
+    return manifest, checksums
 
 
 def _written_out(render: FloorRender) -> dict[str, bytes]:
-    """The floor written file by file from the rebuilt manifest."""
+    """The floor written file by file from the rebuilt manifest and checksums."""
 
-    manifest = _rebuilt(render)
+    manifest, checksums = _rebuilt(render)
     return {
         "manifest.json": render_floor_manifest(manifest),
-        **{item.path: render.files[item.path][0] for item in manifest.files},
+        "checksums.json": render_floor_checksums(checksums),
+        **{item.path: render.files[item.path][0] for item in checksums.files},
     }
 
 
@@ -120,17 +129,22 @@ def test_carried_manifests_digests_and_floors_equal_a_whole_rebuild(tmp_path: Pa
     assert any(delta.tombstones for delta in deltas)
     assert len(carried[-1][0].files) > 2 * 128
     for render, on_disk in carried:
-        rebuilt = _rebuilt(render)
+        rebuilt, rebuilt_checksums = _rebuilt(render)
         assert render.manifest() == rebuilt, render.generation
+        assert render.checksums() == rebuilt_checksums, render.generation
         assert render.manifest().floor_digest == rebuilt.floor_digest
         assert render.manifest_content() == render_floor_manifest(rebuilt)
+        assert len(render.manifest_content()) < 1024
+        assert render.checksums_content() == render_floor_checksums(rebuilt_checksums)
         assert render.manifest_digest == floor_manifest_digest(rebuilt)
         assert on_disk == _written_out(render), render.generation
-        # A cold index at the same generation builds the same manifest whole.
+        # A cold index at the same generation builds the same manifest and checksums whole.
         cold = _cold(instance, render.generation)
         assert cold.inventory_seed is None
         assert cold.manifest() == rebuilt
+        assert cold.checksums() == rebuilt_checksums
         assert cold.manifest_content() == render.manifest_content()
+        assert cold.checksums_content() == render.checksums_content()
         assert cold.manifest_digest == render.manifest_digest
         assert _written_out(cold) == on_disk
     head = carried[-1][0]
@@ -158,3 +172,32 @@ def test_a_floor_read_back_cold_reaches_the_same_head(tmp_path: Path) -> None:
     floor_inventory._KNOWN.clear()
     assert _deliver(instance, head, directory).kind == "delta"
     assert _tree(directory) == _written_out(head)
+
+
+def test_large_floor_manifest_stays_under_1kb_while_checksums_carries_inventory(
+    tmp_path: Path,
+) -> None:
+    """At N = 400 Subjects, manifest.json stays < 1 KB while checksums.json verifies all files."""
+
+    (tmp_path / "instance").mkdir()
+    instance, _owner = seed_write_surface(tmp_path / "instance")
+    _write(
+        instance, *(_set(f"{KIND}/item-{index:04d}", "title", f"T{index}") for index in range(400))
+    )
+    exported = service_export_playbill_floor(instance)
+    manifest_bytes = exported["manifest.json"]
+    checksums_bytes = exported["checksums.json"]
+    assert len(manifest_bytes) < 1024, len(manifest_bytes)
+    manifest = FloorManifest.model_validate_json(manifest_bytes)
+    checksums = FloorChecksums.model_validate_json(checksums_bytes)
+    assert manifest.file_count == len(checksums.files) >= 400
+    assert manifest.checksums_digest == content_digest(checksums_bytes)
+    assert manifest.floor_digest == checksums.floor_digest
+    assert len(checksums_bytes) > 50_000
+    # Discovery exports keep manifest.json < 1 KB too while indexing every card in checksums.json.
+    with_discovery = service_export_playbill_floor(instance, include=("discovery",))
+    assert len(with_discovery["manifest.json"]) < 1024
+    disc_manifest = FloorManifest.model_validate_json(with_discovery["manifest.json"])
+    disc_checksums = FloorChecksums.model_validate_json(with_discovery["checksums.json"])
+    assert disc_manifest.file_count == len(disc_checksums.files) > manifest.file_count
+    assert disc_manifest.checksums_digest == content_digest(with_discovery["checksums.json"])

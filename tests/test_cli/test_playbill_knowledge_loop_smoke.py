@@ -34,7 +34,11 @@ from cruxible_client.contracts.captures import (
     COORDINATOR_SELF_SOURCE_CONTRACT_ID,
 )
 from cruxible_client.contracts.errors import BootstrapError
-from cruxible_client.contracts.floor import FLOOR_LOCAL_PATHS, FLOOR_MANIFEST_PATH
+from cruxible_client.contracts.floor import (
+    FLOOR_CHECKSUMS_PATH,
+    FLOOR_LOCAL_PATHS,
+    FLOOR_MANIFEST_PATH,
+)
 from cruxible_client.contracts.policies import (
     ClaimEvidenceAdmissionPolicy,
     ClaimEvidenceAdmissionRule,
@@ -736,14 +740,16 @@ def test_cli_drives_the_whole_knowledge_loop_on_a_served_instance(
     assert manifest["coordinate"] == coordinate
     assert manifest["floor_digest"].startswith("sha256:")
 
-    # The floor's self-ignore and the client's joins of its own workspace
-    # bindings (projections/INDEX, sources/INDEX) sit outside the
-    # daemon-verified manifest.
+    # The floor's metadata files, self-ignore, and the client's joins of its own
+    # workspace bindings (projections/INDEX, sources/INDEX) sit outside the
+    # daemon-verified checksums inventory.
+    checksums = json.loads((floor / FLOOR_CHECKSUMS_PATH).read_text(encoding="utf-8"))
     written = {str(path.relative_to(floor)) for path in floor.rglob("*") if path.is_file()} - {
         FLOOR_MANIFEST_PATH,
+        FLOOR_CHECKSUMS_PATH,
         *FLOOR_LOCAL_PATHS,
     }
-    assert written == {item["path"] for item in manifest["files"]}
+    assert written == {item["path"] for item in checksums["files"]}
     # The grep-first floor: values, their provenance, no discovery cards.
     assert f"current/{SUBJECT_KIND}/wi-42.yaml" in written
     assert "status: ready  # CLM-" in (floor / f"current/{SUBJECT_KIND}/wi-42.yaml").read_text()
