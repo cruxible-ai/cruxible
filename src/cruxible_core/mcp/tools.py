@@ -476,7 +476,7 @@ InstanceId = Annotated[
 
 
 ReadAt = Annotated[
-    str | int | SkipJsonSchema[None],
+    str | int | None,
     Field(
         description=(
             "Accepted generation to read: git oid (12+ hex prefix) or generation number "
@@ -1630,7 +1630,7 @@ def register_tools(
             ),
         ] = "was-rescinded",
         expect: Annotated[
-            ExpectedValue | None,
+            ExpectedValue | SkipJsonSchema[None],
             Field(
                 description=("Compare-and-set: the live value(s), [] for none; else slot_changed.")
             ),
@@ -1641,7 +1641,7 @@ def register_tools(
             Field(description="if_allowed: accept when policy lets you; never: propose."),
         ] = "if_allowed",
         at: Annotated[
-            str | None,
+            str | SkipJsonSchema[None],
             Field(description="The coordinate you read at."),
         ] = None,
     ) -> WriteOutcome:
