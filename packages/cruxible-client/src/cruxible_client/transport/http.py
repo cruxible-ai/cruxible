@@ -688,13 +688,15 @@ class CruxibleClient:
         *,
         source_class: Literal["workspace", "remote", "snapshot"] | None = None,
         include_retired: bool = False,
+        cited_only: bool = False,
+        source_id: str | None = None,
         root: str | None = None,
         path: str | None = None,
         after: str | None = None,
         limit: int = 200,
         at: str | None = None,
     ) -> Any:
-        """List governed SourceRegistrations (keyset-paged or single workspace locator)."""
+        """List governed SourceRegistrations (keyset-paged or O(1) id/locator seek)."""
 
         from cruxible_client.contracts.sources import SourceListResponse
 
@@ -703,6 +705,10 @@ class CruxibleClient:
             params["source_class"] = source_class
         if include_retired:
             params["include_retired"] = "true"
+        if cited_only:
+            params["cited_only"] = "true"
+        if source_id is not None:
+            params["source_id"] = source_id
         if root is not None:
             params["root"] = root
         if path is not None:

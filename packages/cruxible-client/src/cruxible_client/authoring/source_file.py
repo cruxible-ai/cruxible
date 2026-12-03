@@ -398,6 +398,7 @@ def read_governed_sources(
     *,
     source_class: SourceClass | None = None,
     include_retired: bool = False,
+    cited_only: bool = False,
     at: str | None = None,
     need_coordinate: bool = True,
 ) -> tuple[AcceptedCoordinate, dict[str, SourceRegistration]]:
@@ -412,14 +413,16 @@ def read_governed_sources(
     sources: dict[str, SourceRegistration] = {}
     after: str | None = None
     while True:
-        page = client.list_sources(
-            instance_id,
-            source_class=source_class,
-            include_retired=include_retired,
-            after=after,
-            limit=200,
-            at=pinned_at,
-        )
+        list_kwargs: dict[str, Any] = {
+            "source_class": source_class,
+            "include_retired": include_retired,
+            "after": after,
+            "limit": 200,
+            "at": pinned_at,
+        }
+        if cited_only:
+            list_kwargs["cited_only"] = True
+        page = client.list_sources(instance_id, **list_kwargs)
         if pinned_at is None:
             pinned_at = page.git_oid
         if coordinate is None:

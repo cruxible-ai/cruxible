@@ -73,6 +73,8 @@ class _ServiceClient:
         *,
         source_class: Any = None,
         include_retired: bool = False,
+        cited_only: bool = False,
+        source_id: str | None = None,
         root: str | None = None,
         path: str | None = None,
         after: str | None = None,
@@ -82,12 +84,27 @@ class _ServiceClient:
         from cruxible_client.contracts.sources import SourceListItem, SourceListResponse
         from cruxible_core.service.discovery.source_reads import (
             list_registered_sources,
+            source_by_id,
             workspace_source_by_locator,
         )
         from cruxible_core.service.read_refusals import resolve_read_coordinate
 
         assert instance_id == "inst_write"
         coordinate = resolve_read_coordinate(self.instance, at=at)
+        if source_id is not None:
+            found = source_by_id(
+                self.instance,
+                coordinate,
+                source_id=source_id,
+                source_class=source_class,
+                include_retired=include_retired,
+            )
+            items = (
+                (SourceListItem(source=found[0], artifact_digest=found[1]),)
+                if found is not None
+                else ()
+            )
+            return SourceListResponse(git_oid=coordinate.git_oid, items=items)
         if path is not None:
             found = workspace_source_by_locator(
                 self.instance, coordinate, root=root or "default", path=path
@@ -103,6 +120,7 @@ class _ServiceClient:
             coordinate,
             source_class=source_class,
             include_retired=include_retired,
+            cited_only=cited_only,
             after=after,
             limit=limit,
         )

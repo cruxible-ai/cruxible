@@ -2542,11 +2542,15 @@ def _source_member(context: _MemberContext) -> _MemberVerdict:
         except CasError:
             snapshot_body_present = False
         if snapshot_body_present:
-            file_identity_fn = getattr(context.bodies, "file_identity", None)
-            if callable(file_identity_fn):
-                ident = file_identity_fn(parsed.spec.body_digest)
-                if ident is not None:
-                    snapshot_actual_byte_length = int(ident[2])
+            byte_len_fn = getattr(context.bodies, "body_byte_length", None)
+            if callable(byte_len_fn):
+                snapshot_actual_byte_length = byte_len_fn(parsed.spec.body_digest)
+            else:
+                file_identity_fn = getattr(context.bodies, "file_identity", None)
+                if callable(file_identity_fn):
+                    ident = file_identity_fn(parsed.spec.body_digest)
+                    if ident is not None:
+                        snapshot_actual_byte_length = int(ident[2])
     law = evaluate_source_law(
         parsed,
         path=context.path,

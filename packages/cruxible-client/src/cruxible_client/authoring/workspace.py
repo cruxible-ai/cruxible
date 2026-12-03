@@ -1237,6 +1237,48 @@ def daemon_floor_delivery(
     return client.deliver_floor_now(instance_id)
 
 
+def _projection_index_is_current(root: Path, floor: Path) -> bool:
+    """Whether `sources/INDEX` and `projections/INDEX` already match current local inputs."""
+
+    sources_idx = floor / "sources" / "INDEX"
+    proj_idx = floor / "projections" / "INDEX"
+    gitignore = floor / ".gitignore"
+    if not (sources_idx.is_file() and proj_idx.is_file() and gitignore.is_file()):
+        return False
+    try:
+        index_mtime = min(sources_idx.stat().st_mtime_ns, proj_idx.stat().st_mtime_ns)
+        for dep in (
+            floor / "sources" / "LEDGER",
+            workspace_path(root, "files.yaml"),
+            root / "files.yaml",
+            workspace_path(root, "files.local.yaml"),
+        ):
+            if dep.is_file() and dep.stat().st_mtime_ns > index_mtime:
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def write_projection_index_for_delta(
+    workspace: str | Path, *, delta: FloorDelta, applied: FloorApplyResult
+) -> int | None:
+    """Skip rebuilding `sources/INDEX` and `projections/INDEX` when an incremental delta is idle."""
+
+    root = _workspace_root(workspace)
+    floor = _relative_destination(root, FLOOR_PATH)
+    ledger_touched = (
+        delta.kind == "full"
+        or any(item.path == "sources/LEDGER" for item in delta.files)
+        or "sources/LEDGER" in delta.tombstones
+    )
+    if (applied.status == "unchanged" or not ledger_touched) and _projection_index_is_current(
+        root, floor
+    ):
+        return None
+    return write_projection_index(workspace)
+
+
 def write_workspace_floor_delta(
     fetch_delta: FloorDeltaFetch,
     *,
@@ -1269,7 +1311,7 @@ def write_workspace_floor_delta(
     delivered = None if delivery is None else delivery()
     if delivered is None:
         delta, applied = sync_floor_directory(fetch_delta, destination)
-        write_projection_index(root)
+        write_projection_index_for_delta(root, delta=delta, applied=applied)
         assert applied.floor_digest is not None
         written = contracts.WorkspaceFloorWriteResult(
             status="unchanged" if applied.status == "unchanged" else "written",
@@ -2089,20 +2131,25 @@ def observe_next_workspace_with_coverage(
     local_aliases = load_local_root_aliases(root) if valid_workspace else {}
     observed_roots = local_observed_roots(root) if valid_workspace else ()
 
-    # Read governed workspace sources from the ledger when the client supports it.
+    # Read ONLY cited / Document-linked / Note-linked governed workspace sources so
+    # idle `next` reads never scale with uncited workspace registrations.
     governed_workspace_paths: dict[str, tuple[Path, str | None]] = {}
     has_governed_workspace = False
+    client_supports_sources = False
     if valid_workspace and hasattr(client, "list_sources"):
+        client_supports_sources = True
         try:
             _coord, governed = read_governed_sources(
                 cast(Any, client),
                 instance_id,
                 source_class="workspace",
                 include_retired=False,
+                cited_only=True,
                 need_coordinate=False,
             )
         except Exception:  # noqa: BLE001 - fake/offline coverage clients fall back gracefully
             governed = {}
+            client_supports_sources = False
         if governed:
             has_governed_workspace = True
             for source_id, reg in sorted(governed.items(), key=lambda kv: kv[0].encode("utf-8")):
@@ -2122,6 +2169,7 @@ def observe_next_workspace_with_coverage(
         if isinstance(entries_raw, list)
         else []
     )
+    prefetched_content: dict[str, bytes] = {}
     if has_governed_workspace:
         seen_ids = {
             str(item["source_id"])
@@ -2135,6 +2183,7 @@ def observe_next_workspace_with_coverage(
                 content = read_projection_source(resolved_path)
             except (OSError, ValueError, CruxibleError):
                 continue
+            prefetched_content[source_id] = content
             entries_list.append(
                 {
                     "source_id": source_id,
@@ -2146,7 +2195,9 @@ def observe_next_workspace_with_coverage(
         entries_list.sort(key=lambda item: str(item.get("source_id", "")).encode("utf-8"))
         base["source_observations"] = entries_list
 
-    if valid_workspace and (has_governed_workspace or isinstance(entries_raw, list)):
+    if valid_workspace and (
+        has_governed_workspace or client_supports_sources or isinstance(entries_raw, list)
+    ):
         base["observed_roots"] = list(observed_roots)
 
     entries = base.get("source_observations")
@@ -2192,13 +2243,15 @@ def observe_next_workspace_with_coverage(
             continue
         source_id = entry["source_id"]
         try:
-            if source_id in governed_workspace_paths:
-                file_path = governed_workspace_paths[source_id][0]
+            cached = prefetched_content.get(source_id)
+            if cached is not None:
+                content = cached
+            elif source_id in governed_workspace_paths:
+                content = read_projection_source(governed_workspace_paths[source_id][0])
             elif sources is not None:
-                file_path = sources.path_for_file(source_id)
+                content = read_projection_source(sources.path_for_file(source_id))
             else:
                 continue
-            content = read_projection_source(file_path)
         except (OSError, ValueError, CruxibleError):
             continue
         material[source_id] = content
@@ -2380,7 +2433,7 @@ def refresh_workspace_floor(
             return delta
 
         delta, applied = sync_floor_directory(fetch, destination)
-        write_projection_index(root)
+        write_projection_index_for_delta(root, delta=delta, applied=applied)
         return contracts.FloorRefreshResult(
             status="refreshed",
             path=relative_path,
@@ -2415,4 +2468,5 @@ __all__ = [
     "verified_floor_files",
     "write_workspace_config",
     "write_projection_index",
+    "write_projection_index_for_delta",
 ]

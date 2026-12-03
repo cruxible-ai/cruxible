@@ -1110,17 +1110,20 @@ def playbill_list_sources(
     *,
     source_class: SourceClass | None = None,
     include_retired: bool = False,
+    cited_only: bool = False,
+    source_id: str | None = None,
     root: str | None = None,
     path: str | None = None,
     after: str | None = None,
     limit: int = 200,
     at: str | None = None,
 ) -> SourceListResponse:
-    """List governed SourceRegistrations (O(page) keyset or O(1) workspace locator seek)."""
+    """List governed SourceRegistrations (O(page) keyset or O(1) id/locator seek)."""
 
     from cruxible_client.contracts.sources import SourceListItem, SourceListResponse
     from cruxible_core.service.discovery.source_reads import (
         list_registered_sources,
+        source_by_id,
         workspace_source_by_locator,
     )
     from cruxible_core.service.read_refusals import resolve_read_coordinate
@@ -1128,6 +1131,20 @@ def playbill_list_sources(
     check_permission("cruxible_get", instance_id=instance_id)
     instance = get_playbill_manager().get(instance_id)
     coordinate = resolve_read_coordinate(instance, at=at)
+    if source_id is not None:
+        found = source_by_id(
+            instance,
+            coordinate,
+            source_id=source_id,
+            source_class=source_class,
+            include_retired=include_retired,
+        )
+        items = (
+            (SourceListItem(source=found[0], artifact_digest=found[1]),)
+            if found is not None
+            else ()
+        )
+        return SourceListResponse(git_oid=coordinate.git_oid, items=items, next_cursor=None)
     if path is not None:
         found = workspace_source_by_locator(instance, coordinate, root=root or "default", path=path)
         items = (
@@ -1141,6 +1158,7 @@ def playbill_list_sources(
         coordinate,
         source_class=source_class,
         include_retired=include_retired,
+        cited_only=cited_only,
         limit=max(1, min(limit, 500)),
         after=after,
     )

@@ -3,7 +3,7 @@
   "succession": {
     "ratified_by": "maintainer",
     "register_entry": "2026-12-02:governed-source-registry-and-snapshots",
-    "surface_digest": "sha256:08f6d9666841ec31c3e80bdd2c283efa93251d2006f0e64f80f4b0e1d9d37bdb"
+    "surface_digest": "sha256:6d922fb52af5490ca62dd2fefe79a36adea6f88d00d7cf3f5a230e2b4a2dd1fa"
   },
   "surface": {
     "cli_leaves": [
@@ -2422,7 +2422,7 @@
           "whoami"
         ],
         "delegate": "cruxible_core.mcp.handlers.handle_playbill_claim_attest",
-        "input_schema_digest": "sha256:9f84fe7db4fd1ba63b30e352cde9b8c19db59f3c38f6a90fd6844fb0df026289",
+        "input_schema_digest": "sha256:725bebf3dd3d7b9f093b2fc1b5f9c1548766d5f8ebf505a712ce4d579f6a5ed5",
         "name": "cruxible_claim_attest",
         "output_schema_digest": "sha256:ccc87e67574b1793bfc91a3c5b4b2fe3b4fc42bdaa0fd819f20ce5dec74ef3b8",
         "permission": "GOVERNED_WRITE"
@@ -3029,7 +3029,7 @@
           "write"
         ],
         "delegate": "cruxible_core.mcp.handlers.handle_playbill_set",
-        "input_schema_digest": "sha256:a47c9e6165691c1cb16a183e345e75a64a622cb8afcc2c365d70597925dbe455",
+        "input_schema_digest": "sha256:d992e872742912618a4e3bc62215d50fc85c2a57013be05e50211f9c86a302a0",
         "name": "cruxible_set",
         "output_schema_digest": "sha256:970b9887255a8b05ce92fb746e6fd8b6175aa50487b79c4e735cfdac17ac3fad",
         "permission": "GOVERNED_WRITE"
@@ -3096,7 +3096,7 @@
           "write"
         ],
         "delegate": "cruxible_core.mcp.handlers.handle_playbill_write",
-        "input_schema_digest": "sha256:af910262c1f7963ace2c55cf04ef160972e7c8f8582a41b76716a7105dfa8e04",
+        "input_schema_digest": "sha256:78f3f068ed003a3835b604836180594ef1e1e9cf1af8ca98274ac3aa06b7554e",
         "name": "cruxible_write",
         "output_schema_digest": "sha256:970b9887255a8b05ce92fb746e6fd8b6175aa50487b79c4e735cfdac17ac3fad",
         "permission": "GOVERNED_WRITE"

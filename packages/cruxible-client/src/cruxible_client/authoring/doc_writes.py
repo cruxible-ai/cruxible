@@ -552,39 +552,72 @@ def _write_workspace(
         except (OSError, ValueError, SourceSelectionError):
             catalog = None
 
-    governed_ws: dict[str, SourceRegistration] = {}
-    governed_by_path: dict[Path, SourceRegistration] = {}
-    governed_loaded = False
+    governed_by_id: dict[str, SourceRegistration | None] = {}
+    governed_by_locator: dict[tuple[str, str], SourceRegistration | None] = {}
+    client_initialized = False
     local_aliases: Mapping[str, Path] = (
         load_local_root_aliases(workspace) if workspace.is_dir() else {"default": workspace}
     )
 
-    def _ensure_governed() -> None:
-        nonlocal governed_loaded, client, instance_id
-        if governed_loaded:
-            return
-        governed_loaded = True
-        if (client is None or instance_id is None) and client_factory is not None:
-            client, instance_id = client_factory()
-        if client is not None and instance_id is not None and hasattr(client, "list_sources"):
+    def _ensure_client() -> tuple[Any, str | None]:
+        nonlocal client_initialized, client, instance_id
+        if not client_initialized:
+            client_initialized = True
+            if (client is None or instance_id is None) and client_factory is not None:
+                client, instance_id = client_factory()
+        return client, instance_id
+
+    def _lookup_source_by_id(candidate_id: str) -> SourceRegistration | None:
+        if candidate_id in governed_by_id:
+            return governed_by_id[candidate_id]
+        c, iid = _ensure_client()
+        found: SourceRegistration | None = None
+        if c is not None and iid is not None and hasattr(c, "list_sources"):
             try:
-                _coord, loaded = read_governed_sources(
-                    client,
-                    instance_id,
+                page = c.list_sources(
+                    iid,
                     source_class="workspace",
+                    source_id=candidate_id,
                     include_retired=False,
-                    need_coordinate=False,
+                    limit=1,
                 )
             except Exception:  # noqa: BLE001 - fall back when client does not expose list_sources
-                loaded = {}
-            governed_ws.update(loaded)
-            for reg in governed_ws.values():
+                page = None
+            if page is not None and page.items:
+                reg = SourceRegistration.model_validate(
+                    page.items[0].source.model_dump(mode="json")
+                )
+                if reg.source_id == candidate_id and isinstance(reg.spec, WorkspaceSourceSpec):
+                    found = reg
+        governed_by_id[candidate_id] = found
+        return found
+
+    def _lookup_source_by_locator(root_name: str, rel_posix: str) -> SourceRegistration | None:
+        key = (root_name, rel_posix)
+        if key in governed_by_locator:
+            return governed_by_locator[key]
+        c, iid = _ensure_client()
+        found: SourceRegistration | None = None
+        if c is not None and iid is not None and hasattr(c, "list_sources"):
+            try:
+                page = c.list_sources(
+                    iid,
+                    source_class="workspace",
+                    root=root_name,
+                    path=rel_posix,
+                    include_retired=False,
+                    limit=1,
+                )
+            except Exception:  # noqa: BLE001 - fall back when client does not expose list_sources
+                page = None
+            if page is not None and page.items:
+                reg = SourceRegistration.model_validate(
+                    page.items[0].source.model_dump(mode="json")
+                )
                 if isinstance(reg.spec, WorkspaceSourceSpec):
-                    resolved_p = resolve_workspace_source_path(
-                        workspace, root=reg.spec.root, path=reg.spec.path, aliases=local_aliases
-                    )
-                    if resolved_p is not None:
-                        governed_by_path[resolved_p] = reg
+                    found = reg
+        governed_by_locator[key] = found
+        return found
 
     def load(
         file: str, *, name: str | None = None, editing: bool = False, citing: bool = False
@@ -597,14 +630,9 @@ def _write_workspace(
         prechecked_path: Path | None = None
         if "/" in file or "\\" in file or file.startswith("."):
             prechecked_path = _path(workspace, catalogued_path(workspace, file))
-        _ensure_governed()
-        if (
-            prechecked_path is None
-            and file in governed_ws
-            and isinstance(governed_ws[file].spec, WorkspaceSourceSpec)
-        ):
-            gov_reg = governed_ws[file]
-            assert isinstance(gov_reg.spec, WorkspaceSourceSpec)
+        if prechecked_path is None:
+            gov_reg = _lookup_source_by_id(file)
+        if gov_reg is not None and isinstance(gov_reg.spec, WorkspaceSourceSpec):
             ws_root = gov_reg.spec.root
             rel_path = gov_reg.spec.path
             resolved_gov = resolve_workspace_source_path(
@@ -625,7 +653,7 @@ def _write_workspace(
                 else _path(workspace, catalogued_path(workspace, file))
             )
             rel_path = path.relative_to(workspace).as_posix()
-            gov_reg = governed_by_path.get(path)
+            gov_reg = _lookup_source_by_locator("default", rel_path)
         if path in files:
             return files[path]
         matches = () if catalog is None else catalog.entries_for_path(path)
@@ -655,7 +683,7 @@ def _write_workspace(
                 )
             )
             needs_ledger_reg = True
-            if source_id in governed_ws:
+            if _lookup_source_by_id(source_id) is not None:
                 raise DocSectionError(
                     "catalog_name_exists",
                     f"Another file is already registered as {source_id}.",

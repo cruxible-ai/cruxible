@@ -58,12 +58,42 @@ def source_card(
     )
 
 
+def source_by_id(
+    instance: PlaybillInstance,
+    coordinate: AcceptedProjectionCoordinate,
+    *,
+    source_id: str,
+    source_class: SourceClass | None = None,
+    include_retired: bool = False,
+) -> tuple[SourceRegistration, str] | None:
+    """O(1) primary-key lookup of one governed SourceRegistration by ``source_id``."""
+
+    identity = source_id if source_id.startswith("Source:") else f"Source:{source_id}"
+    with instance.bind_accepted_projection(coordinate) as projection:
+        row = projection.typed.connection.execute(
+            "SELECT identity, artifact_digest, source_class, lifecycle FROM sources "
+            "WHERE identity=? LIMIT 1",
+            (identity,),
+        ).fetchone()
+        if row is None:
+            return None
+        if source_class is not None and str(row[2]) != source_class:
+            return None
+        if not include_retired and str(row[3]) != "live":
+            return None
+        source = projection.typed.source(str(row[0]))
+    if not isinstance(source, SourceRegistration):
+        return None
+    return source, str(row[1])
+
+
 def list_registered_sources(
     instance: PlaybillInstance,
     coordinate: AcceptedProjectionCoordinate,
     *,
     source_class: SourceClass | None = None,
     include_retired: bool = False,
+    cited_only: bool = False,
     limit: int = 200,
     after: str | None = None,
 ) -> tuple[tuple[tuple[SourceRegistration, str], ...], str | None]:
@@ -71,20 +101,41 @@ def list_registered_sources(
 
     Returns ``(((source, artifact_digest), ...), next_cursor)`` in deterministic
     ``identity`` order, O(page size) via the ``sources`` / ``sources_by_class`` index.
+    When ``cited_only=True``, collects only sources cited by accepted Captures,
+    linked to live Notes, or bound to governed Documents via indexed UNIONs so
+    uncited workspace sources are never scanned.
     """
 
     clauses: list[str] = []
     params: list[Any] = []
     if source_class is not None:
-        clauses.append("source_class=?")
+        clauses.append("s.source_class=?")
         params.append(source_class)
     if not include_retired:
-        clauses.append("lifecycle='live'")
+        clauses.append("s.lifecycle='live'")
     if after is not None:
-        clauses.append("identity>?")
+        clauses.append("s.identity>?")
         params.append(after)
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    sql = f"SELECT identity, artifact_digest FROM sources {where} ORDER BY identity LIMIT ?"
+    if cited_only:
+        sql = (
+            "WITH relevant(identity) AS ("
+            "SELECT identity FROM sources WHERE document_id IS NOT NULL "
+            "UNION "
+            "SELECT 'Source:' || logical_source_id FROM captures "
+            "WHERE logical_source_id IS NOT NULL "
+            "UNION "
+            "SELECT 'Source:' || source_id FROM notes WHERE lifecycle='live'"
+            ") "
+            f"SELECT s.identity, s.artifact_digest FROM relevant r "
+            f"JOIN sources s ON s.identity = r.identity {where} "
+            "ORDER BY s.identity LIMIT ?"
+        )
+    else:
+        sql = (
+            f"SELECT s.identity, s.artifact_digest FROM sources s {where} ORDER BY s.identity "
+            "LIMIT ?"
+        )
     params.append(limit + 1)
     with instance.bind_accepted_projection(coordinate) as projection:
         rows = list(projection.typed.connection.execute(sql, params))
@@ -151,6 +202,7 @@ def sources_by_ids(
 
 __all__ = [
     "list_registered_sources",
+    "source_by_id",
     "source_card",
     "sources_by_ids",
     "workspace_source_by_locator",
