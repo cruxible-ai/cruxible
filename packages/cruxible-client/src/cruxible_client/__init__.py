@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     from cruxible_client.authoring.signing import ApprovalSigner, LocalEd25519ApprovalSigner
     from cruxible_client.authoring.source_file import (
         SourceApplyResult,
+        SourceBatchMutationResult,
         SourceExportResult,
         SourceFileError,
         SourceMutationResult,
@@ -179,6 +180,7 @@ __all__ = [
     "SnapshotEvidence",
     "SnapshotSourceSpec",
     "SourceApplyResult",
+    "SourceBatchMutationResult",
     "SourceExportResult",
     "SourceFileError",
     "SourceListItem",
@@ -306,6 +308,7 @@ def __getattr__(name: str) -> Any:
         return getattr(sources, name)
     if name in {
         "SourceApplyResult",
+        "SourceBatchMutationResult",
         "SourceExportResult",
         "SourceFileError",
         "SourceMutationResult",

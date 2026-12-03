@@ -27,7 +27,11 @@ from cruxible_core.cli.commands.read_commands import (
 from cruxible_core.cli.main import handle_errors
 
 if TYPE_CHECKING:
-    from cruxible_client.authoring.source_file import SourceApplyResult, SourceMutationResult
+    from cruxible_client.authoring.source_file import (
+        SourceApplyResult,
+        SourceBatchMutationResult,
+        SourceMutationResult,
+    )
     from cruxible_client.contracts.sources import SourceClass, SourceListResponse
 
 
@@ -43,7 +47,20 @@ def _workspace_dir(
     return Path.cwd().resolve()
 
 
-def _finish_mutation(result: SourceMutationResult, *, output_json: bool) -> None:
+def _exists_under_root(raw_path: str, base_dir: Path | None) -> bool:
+    if base_dir is None:
+        return False
+    raw_p = Path(raw_path).expanduser()
+    try:
+        resolved = raw_p.resolve() if raw_p.is_absolute() else (base_dir / raw_p).resolve()
+    except OSError:
+        return False
+    return resolved.is_relative_to(base_dir) and resolved.is_file()
+
+
+def _finish_mutation(
+    result: SourceMutationResult | SourceBatchMutationResult, *, output_json: bool
+) -> None:
     if output_json:
         _emit_json(result.model_dump(mode="json"))
     else:
@@ -132,7 +149,13 @@ def source_ingest(
 
 
 @source_group.command("add")
-@click.argument("args", nargs=-1, required=True, metavar="[ID] PATH | ID")
+@click.argument("args", nargs=-1, required=False, metavar="PATH [PATH ...] | [ID] PATH | ID")
+@click.option(
+    "--id",
+    "source_id",
+    default=None,
+    help="Explicit source_id for a single workspace or remote source.",
+)
 @click.option(
     "--root",
     "source_root",
@@ -149,7 +172,7 @@ def source_ingest(
 @click.option(
     "--document-id",
     default=None,
-    help="Optional governed Document ID linked to a workspace source.",
+    help="Optional governed Document ID linked to a single workspace source.",
 )
 @click.option("--replace", is_flag=True, help="Update an existing source of the same class.")
 @click.option("--because", default=None, help="Why this source is being registered.")
@@ -165,6 +188,7 @@ def source_ingest(
 @handle_errors
 def source_add(
     args: tuple[str, ...],
+    source_id: str | None,
     source_root: str,
     uri: str | None,
     provider: str | None,
@@ -177,30 +201,100 @@ def source_add(
     no_accept: bool,
     output_json: bool,
 ) -> None:
-    """Register a governed workspace or remote Source in the ledger.
+    """Register one or more governed workspace Sources, or one remote Source, in the ledger.
 
-    Workspace: `cruxible source add [ID] PATH [--root NAME] [--document-id ID]`
-    Remote:    `cruxible source add ID --uri URL --provider PROVIDER`
+    Workspace (single): `cruxible source add [--id ID] PATH [--root NAME] [--document-id ID]`
+    Workspace (legacy): `cruxible source add ID PATH [--root NAME] [--document-id ID]`
+    Workspace (batch):  `cruxible source add PATH PATH [PATH ...] [--root NAME]`
+    Remote:             `cruxible source add [--id] ID --uri URL --provider PROVIDER`
     """
 
     is_remote = uri is not None or provider is not None
     if is_remote:
-        if len(args) != 1:
-            raise click.UsageError("Remote sources take exactly one positional argument: ID")
-        chosen_id: str | None = args[0]
+        if source_id is not None:
+            if args:
+                raise click.UsageError(
+                    "Remote sources take either --id ID or positional ID, not both"
+                )
+            chosen_id: str | None = source_id
+        else:
+            if len(args) != 1:
+                raise click.UsageError("Remote sources take exactly one ID (positional or --id)")
+            chosen_id = args[0]
         file_path: str | None = None
+        batch_paths: tuple[str, ...] | None = None
     else:
-        if len(args) > 2:
-            raise click.UsageError("Workspace sources take PATH or ID PATH")
-        chosen_id = args[0] if len(args) == 2 else None
-        file_path = args[-1]
+        if not args:
+            raise click.UsageError("Workspace sources require at least one PATH")
+        if source_id is not None:
+            if len(args) != 1:
+                raise click.UsageError(
+                    "--id applies to a single PATH; omit --id to register multiple paths"
+                )
+            chosen_id = source_id
+            file_path = args[0]
+            batch_paths = None
+        elif len(args) == 1:
+            chosen_id = None
+            file_path = args[0]
+            batch_paths = None
+        elif len(args) == 2:
+            chosen_id = None
+            file_path = None
+            batch_paths = None
+        else:
+            if document_id is not None:
+                raise click.UsageError(
+                    "--document-id is only supported when registering a single source path"
+                )
+            chosen_id = None
+            file_path = None
+            batch_paths = args
 
     ws = _workspace_dir(
         workspace_root,
         command_name="cruxible source add",
         required=not is_remote,
     )
-    from cruxible_client.authoring.source_file import source_add_for
+    from cruxible_client.authoring.source_file import (
+        load_local_root_aliases,
+        source_add_for,
+        source_add_many_for,
+    )
+
+    if not is_remote and source_id is None and len(args) == 2:
+        aliases = load_local_root_aliases(ws)
+        base_dir = aliases.get(source_root)
+        if _exists_under_root(args[0], base_dir) and _exists_under_root(args[1], base_dir):
+            if document_id is not None:
+                raise click.UsageError(
+                    "--document-id is only supported when registering a single source path"
+                )
+            batch_paths = args
+        else:
+            chosen_id = args[0]
+            file_path = args[1]
+
+    if batch_paths is not None:
+        batch_result = _server_call(
+            lambda client, instance_id: source_add_many_for(
+                client,
+                instance_id,
+                workspace=ws,
+                file_paths=batch_paths,
+                root=source_root,
+                media_type=media_type,
+                document_id=document_id,
+                replace=replace,
+                because=because,
+                dry_run=dry_run,
+                accept="never" if no_accept else "if_allowed",
+                surface="cli",
+            ),
+            command_name="cruxible source add",
+        )
+        _finish_mutation(batch_result, output_json=output_json)
+        return
 
     result = _server_call(
         lambda client, instance_id: source_add_for(
