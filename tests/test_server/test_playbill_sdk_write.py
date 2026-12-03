@@ -254,19 +254,26 @@ def test_world_writes_keep_references_valid_after_their_own_write(
 
 
 def test_the_world_stub_types_set_with_enum_literals(pb: Cruxible) -> None:
+    import cruxible_client
+
     stub = pb.world().stub()
     ast.parse(stub)
-    assert "def set(" in stub and "def add(" in stub and "def retire(" in stub
-    assert "evidence: Evidence | AuthoredSection | None" in stub
-    add = stub[stub.index("def add(") :]
-    assert "expect_absent: bool = ...," in add[: add.index(") -> WriteOutcome")]
-    assert "status: Literal['blocked', 'done', 'ready'] = ...," in stub
+    bases_pyi = (
+        Path(cruxible_client.__file__).resolve().parent / "authoring" / "world_stub_bases.pyi"
+    ).read_text(encoding="utf-8")
+    assert "def set(" in stub and "def add(" in stub and "def retire(" in bases_pyi
+    assert "Ev as _Ev," in stub
+    assert "Ev: TypeAlias = Evidence | AuthoredSection | None" in bases_pyi
+    assert "evidence: _Ev" in stub
+    assert "expect_absent: bool" in bases_pyi
+    assert "Literal['blocked', 'done', 'ready']" in stub
+    assert "status: _L_project__work_item__status" in stub
     # A many-valued field takes one value or a sequence of them.
-    assert (
-        "governs: str | SubjectRef | WorldNewSubject | "
-        "Sequence[str | SubjectRef | WorldNewSubject] = ...,"
-    ) in stub
-    assert "ruling: str = ...," in stub
+    assert "SubjVal as _SubjVal," in stub and "SubjMany as _SubjMany," in stub
+    assert "SubjVal: TypeAlias = str | SubjectRef | WorldNewSubject" in bases_pyi
+    assert "SubjMany: TypeAlias = SubjVal | Sequence[SubjVal]" in bases_pyi
+    assert "governs: _SubjMany" in stub
+    assert "ruling: str" in stub
 
 
 def test_incoming_reads_the_edges_pointing_at_a_subject_over_http_and_the_sdk(

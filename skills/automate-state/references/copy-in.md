@@ -8,9 +8,17 @@ of these holds:
 - a cross-source join needs the value;
 - the source forgets.
 
-Otherwise a governed Document points to the source and judgments cite an
-observed result (query plus result as file/section evidence). A useful external
-record does not by itself justify a new Subject or mirrored table.
+Otherwise a governed Document points to the source. Cite a file passage or
+section for a specific positive observation, configuration value, or ruling.
+The citation follows those exact bytes. A useful external record does not
+by itself justify a new Subject or mirrored table.
+
+For a negative Claim, such as “no matches in `src/`,” retain a complete scan
+as a Capture with the scope, query or tool, and `matches: []`. That is verified
+absence in the declared scope. An unrun, failed, or incomplete scan leaves the
+answer `unknown`. Rerun the same scope and report new matches by citing the new
+Capture in a contradicting attestation so `cruxible next` surfaces the Claim.
+External changes beyond cited passages and scanned scopes can go unnoticed.
 
 ClaimType descriptions explain what state exists and what a Claim means.
 Governed guidance can link those meanings through Documents with `guides`;

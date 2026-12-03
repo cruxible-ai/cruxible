@@ -72,6 +72,16 @@ _SUBJECT_CLAIMS_INDEXED_SQL = (
     "LIMIT ?"
 )
 
+#: Claims on one Subject/predicate slot in exact ``claims_by_subject_predicate`` index order.
+_SUBJECT_FIELD_CLAIMS_INDEXED_SQL = (
+    "SELECT identity, artifact_digest, predecessor_digest, revision, lifecycle, subject_path, "
+    "predicate, qualifier, role "
+    "FROM claims INDEXED BY claims_by_subject_predicate "
+    "WHERE subject_path = ? AND predicate = ? "
+    "ORDER BY subject_selector_scheme, subject_selector_value, identity "
+    "LIMIT ?"
+)
+
 #: Claims on one Subject/predicate slot in exact ``claims_by_subject_predicate`` order (bounded).
 _SLOT_LIVE_CLAIMS_SQL = (
     "SELECT identity, lifecycle, qualifier FROM claims INDEXED BY claims_by_subject_predicate "
@@ -811,18 +821,17 @@ def compute_blast_radius(
     )
 
 
-def compute_subject_blast_radius(
+def _walk_bounded_subject_query(
     connection: sqlite3.Connection,
-    subject_path: str,
+    sql: str,
+    params: tuple[Any, ...],
     *,
-    max_nodes: int = BLAST_RADIUS_DEFAULT_MAX_NODES,
-    max_depth: int = BLAST_RADIUS_DEFAULT_MAX_DEPTH,
-    max_roots: int = BLAST_RADIUS_DEFAULT_MAX_ROOTS,
-    max_inspected: int | None = None,
-    prior_digests: PriorDigestsLookup | None = None,
+    max_nodes: int,
+    max_depth: int,
+    max_roots: int,
+    max_inspected: int | None,
+    prior_digests: PriorDigestsLookup | None,
 ) -> BlastRadius:
-    """Aggregate bounded transitive dependents across live Claims on ``subject_path``."""
-
     max_nodes = max(1, max_nodes)
     max_depth = max(1, max_depth)
     max_roots = max(1, max_roots)
@@ -836,9 +845,7 @@ def compute_subject_blast_radius(
     loaded_roots: list[tuple[_ClaimRow, BlastRadiusTrigger]] = []
     roots_truncated = False
     scanned = 0
-    with contextlib.closing(
-        connection.execute(_SUBJECT_CLAIMS_INDEXED_SQL, (subject_path, row_limit))
-    ) as cursor:
+    with contextlib.closing(connection.execute(sql, (*params, row_limit))) as cursor:
         for row in cursor:
             scanned += 1
             if str(row[4]) != "live":
@@ -863,6 +870,55 @@ def compute_subject_blast_radius(
     )
     assert result is not None
     return result
+
+
+def compute_subject_blast_radius(
+    connection: sqlite3.Connection,
+    subject_path: str,
+    *,
+    max_nodes: int = BLAST_RADIUS_DEFAULT_MAX_NODES,
+    max_depth: int = BLAST_RADIUS_DEFAULT_MAX_DEPTH,
+    max_roots: int = BLAST_RADIUS_DEFAULT_MAX_ROOTS,
+    max_inspected: int | None = None,
+    prior_digests: PriorDigestsLookup | None = None,
+) -> BlastRadius:
+    """Aggregate bounded transitive dependents across live Claims on ``subject_path``."""
+
+    return _walk_bounded_subject_query(
+        connection,
+        _SUBJECT_CLAIMS_INDEXED_SQL,
+        (subject_path,),
+        max_nodes=max_nodes,
+        max_depth=max_depth,
+        max_roots=max_roots,
+        max_inspected=max_inspected,
+        prior_digests=prior_digests,
+    )
+
+
+def compute_subject_field_blast_radius(
+    connection: sqlite3.Connection,
+    subject_path: str,
+    predicate: str,
+    *,
+    max_nodes: int = BLAST_RADIUS_DEFAULT_MAX_NODES,
+    max_depth: int = BLAST_RADIUS_DEFAULT_MAX_DEPTH,
+    max_roots: int = BLAST_RADIUS_DEFAULT_MAX_ROOTS,
+    max_inspected: int | None = None,
+    prior_digests: PriorDigestsLookup | None = None,
+) -> BlastRadius:
+    """Aggregate bounded transitive dependents across live Claims on one Subject/field slot."""
+
+    return _walk_bounded_subject_query(
+        connection,
+        _SUBJECT_FIELD_CLAIMS_INDEXED_SQL,
+        (subject_path, predicate),
+        max_nodes=max_nodes,
+        max_depth=max_depth,
+        max_roots=max_roots,
+        max_inspected=max_inspected,
+        prior_digests=prior_digests,
+    )
 
 
 def _based_on_pins_signature(artifact: Mapping[str, Any] | None) -> tuple[tuple[str, str], ...]:
@@ -1255,6 +1311,7 @@ __all__ = [
     "claim_statement_and_pins_unchanged",
     "compute_blast_radius",
     "compute_subject_blast_radius",
+    "compute_subject_field_blast_radius",
     "has_live_dependents",
     "history_prior_digests_lookup",
     "live_slot_incumbents",

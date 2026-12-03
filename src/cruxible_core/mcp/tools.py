@@ -1370,7 +1370,7 @@ def register_tools(
             str,
             Field(
                 description=(
-                    "Any reference: CLM-… (or prefix), kind/id, "
+                    "Any reference: CLM-… (or prefix), kind/id[#field], "
                     "a predicate, ClaimType:/Document:/Procedure:/query:/"
                     "CaptureContract:<name>, Contract:/Capability:<name>[@N], "
                     "an artifact path, a proposal id or prefix, or an operational reference: "

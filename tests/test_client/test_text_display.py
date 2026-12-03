@@ -1048,3 +1048,210 @@ def test_a_printed_proposal_page_names_its_next_page_on_each_client() -> None:
     assert printed[:-1] == proposal_list_lines(page)
     assert printed[-1] == "Truncated. Next: cx.proposals(status='open', cursor='NEXT-PAGE')"
     assert repr(page) == "1 proposal (open 1); more: next_cursor"
+
+
+def test_large_accepted_write_outcome_renders_compact_change_lines() -> None:
+    """Large accepted bulk writes omit per-change value prose in ``str()``."""
+
+    from cruxible_client.contracts.write import ChangeOutcome
+
+    before_prose = "Before rationale prose " + ("x" * 230)
+    after_prose = "After rationale prose " + ("y" * 230)
+    changes: list[ChangeOutcome] = [
+        ChangeOutcome(op="create", subject="sec.finding/fnd-new", resolved="created"),
+        ChangeOutcome(
+            op="add",
+            subject="sec.finding/fnd-000",
+            field="tags",
+            after=after_prose,
+            claim=f"CLM-{800:032x}",
+            verdict="supported",
+        ),
+        ChangeOutcome(
+            op="retire",
+            subject="sec.finding/fnd-000",
+            field="old_note",
+            before=before_prose,
+            claim=f"CLM-{801:032x}",
+        ),
+        ChangeOutcome(
+            op="rebind",
+            subject="sec.finding/fnd-000",
+            field="rationale",
+            after=after_prose,
+            claim=f"CLM-{802:032x}",
+            verdict="supported",
+        ),
+        ChangeOutcome(
+            op="set",
+            subject="sec.finding/fnd-000",
+            field="summary",
+            before=after_prose,
+            after=after_prose,
+            claim=f"CLM-{803:032x}",
+            verdict="supported",
+        ),
+    ]
+    for index in range(80):
+        verdict = "uncovered" if index == 1 else "supported"
+        already_live = index == 2
+        retired = (f"CLM-{(index + 500):032x}",) if index == 3 else ()
+        contenders = (f"CLM-{(index + 900):032x}",) if index == 4 else ()
+        changes.append(
+            ChangeOutcome(
+                op="set",
+                subject=f"sec.finding/fnd-{index:03d}",
+                field="rationale",
+                before=before_prose,
+                after=after_prose,
+                claim=f"CLM-{index:032x}",
+                verdict=verdict,
+                already_live=already_live,
+                retired=retired,
+                contenders_created=contenders,
+                capture="CAP-0123456789ab",
+                role="normative",
+                based_on=(f"CLM-{(index + 1000):032x}",),
+            )
+        )
+    outcome = WriteOutcome.model_validate(
+        {
+            "status": "accepted",
+            "changes": [item.model_dump(mode="json") for item in changes],
+            "catalogued": [{"file": "notes.md", "name": "doc-notes.md", "written": True}],
+            "docs": [
+                {
+                    "file": "notes.md",
+                    "section": ["Decision"],
+                    "after_digest": "sha256:" + "a" * 64,
+                    "written": True,
+                }
+            ],
+            "hint": "Reviewed in bulk.",
+            "blast_radius": {
+                "roots": [
+                    {
+                        "claim": f"CLM-{0:032x}",
+                        "subject": "sec.finding/fnd-000",
+                        "field": "rationale",
+                        "predicate": "sec.finding.rationale",
+                        "trigger": "revised",
+                    }
+                ],
+                "dependents": [
+                    {
+                        "claim": "CLM-" + "f" * 32,
+                        "subject": "sec.report/r-1",
+                        "field": "summary",
+                        "predicate": "sec.report.summary",
+                        "role": "normative",
+                        "depth": 1,
+                        "via": f"CLM-{0:032x}",
+                        "root": f"CLM-{0:032x}",
+                        "edge_kind": "based_on",
+                    }
+                ],
+                "direct_count": 1,
+                "transitive_count": 0,
+                "affected_subjects": ["sec.report/r-1"],
+                "affected_subject_count": 1,
+                "max_depth_reached": 1,
+                "truncated": False,
+            },
+            "warnings": [
+                {
+                    "code": "cruxible.write.verdict_not_supported",
+                    "change": 1,
+                    "claim": f"CLM-{1:032x}",
+                    "verdict": "uncovered",
+                    "message": "Evidence not admitted.",
+                }
+            ],
+            "coordinate": {"git_oid": _OID[:12], "generation": 42},
+            "next": 'cx.get("sec.finding/fnd-000")',
+        }
+    )
+
+    rendered = str(outcome)
+    assert len(rendered.encode("utf-8")) <= 8192
+    assert before_prose not in rendered
+    assert after_prose not in rendered
+    assert "verdict supported" not in rendered
+    assert "evidence CAP-0123456789ab" not in rendered
+    assert "role normative" not in rendered
+    assert "based on CLM-" not in rendered
+
+    lines = rendered.splitlines()
+    assert lines[0] == f"accepted (generation 42, {_OID[:12]})"
+    assert "Reviewed in bulk." in lines
+    assert "  catalogued notes.md (as doc-notes.md)" in lines
+    assert f"  doc notes.md ['Decision']: written (sha256:{'a' * 64})" in lines
+    assert "  create sec.finding/fnd-new: created" in lines
+    assert f"  add sec.finding/fnd-000 tags [CLM-{800:032x}]" in lines
+    assert f"  retire sec.finding/fnd-000 old_note [CLM-{801:032x}]" in lines
+    assert f"  rebind sec.finding/fnd-000 rationale [CLM-{802:032x}]" in lines
+    assert f"  reobserve sec.finding/fnd-000 summary [CLM-{803:032x}]" in lines
+    assert f"  set sec.finding/fnd-000 rationale [CLM-{0:032x}]" in lines
+    assert f"  set sec.finding/fnd-001 rationale [CLM-{1:032x}; verdict uncovered]" in lines
+    assert f"  set sec.finding/fnd-002 rationale [CLM-{2:032x}; already live]" in lines
+    assert (
+        f"  set sec.finding/fnd-003 rationale [CLM-{3:032x}; also retires CLM-{503:032x}]" in lines
+    )
+    assert (
+        f"  set sec.finding/fnd-004 rationale [CLM-{4:032x}; contends with CLM-{904:032x}]" in lines
+    )
+    assert "warning cruxible.write.verdict_not_supported: Evidence not admitted." in lines
+    assert any("blast radius:" in line for line in lines)
+    assert lines[-1] == 'next: cx.get("sec.finding/fnd-000")'
+    assert rendered == "\n".join(text for text, _err in write_outcome_lines(outcome))
+
+
+def test_small_accepted_and_non_accepted_writes_keep_before_after_prose() -> None:
+    """Small accepted writes (<= 10 changes) and non-accepted writes keep full values."""
+
+    from cruxible_client.contracts.write import ChangeOutcome
+
+    before_prose = "Prior detailed rationale text."
+    after_prose = "Updated detailed rationale text."
+    small_changes = tuple(
+        ChangeOutcome(
+            op="set",
+            subject=f"sec.finding/fnd-{index:02d}",
+            field="rationale",
+            before=before_prose,
+            after=after_prose,
+            claim=f"CLM-{index:032x}",
+            verdict="supported",
+        )
+        for index in range(10)
+    )
+    small_accepted = WriteOutcome(
+        status="accepted",
+        changes=small_changes,
+        coordinate={"git_oid": _OID[:12], "generation": 5},
+    )
+    small_text = str(small_accepted)
+    assert f"{before_prose} -> {after_prose}" in small_text
+    assert "verdict supported" in small_text
+
+    large_changes = tuple(
+        ChangeOutcome(
+            op="set",
+            subject=f"sec.finding/fnd-{index:02d}",
+            field="rationale",
+            before=before_prose,
+            after=after_prose,
+            claim=f"CLM-{index:032x}",
+            verdict="supported",
+        )
+        for index in range(12)
+    )
+    for status in ("would_accept", "would_await_approval", "awaiting_approval", "refused"):
+        non_accepted = WriteOutcome(
+            status=status,  # type: ignore[arg-type]
+            changes=large_changes,
+            coordinate={"git_oid": _OID[:12], "generation": 5},
+        )
+        non_accepted_text = str(non_accepted)
+        assert f"{before_prose} -> {after_prose}" in non_accepted_text
+        assert "verdict supported" in non_accepted_text

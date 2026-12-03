@@ -2,8 +2,13 @@
   "format": "playbill-served-surface-v1",
   "succession": {
     "ratified_by": "maintainer",
+<<<<<<< HEAD
     "register_entry": "2026-12-01:x070-provider-credentials",
     "surface_digest": "sha256:81a294a098203410df5041ae68a28ffeca50ef76cab0d1594470fdee35f38dc8"
+=======
+    "register_entry": "2026-12-01:x070-mcp-compact-and-get-field",
+    "surface_digest": "sha256:c2f517f0ee07a81aa58fe09d3fde54cd693e840b8f42c0733e09de0e1f9de62c"
+>>>>>>> dev/0.7.0-batch1
   },
   "surface": {
     "cli_leaves": [
@@ -2487,7 +2492,7 @@
           "get"
         ],
         "delegate": "cruxible_core.mcp.handlers.handle_playbill_get",
-        "input_schema_digest": "sha256:f50c9176ba267e381155a1ea86e2a306a47879870b9f22cfcca4045ee1176dcf",
+        "input_schema_digest": "sha256:90be67198ccb7b0376451bb0d3f3ea91903a9a3f3b12236e6c46589148e45a15",
         "name": "cruxible_get",
         "output_schema_digest": "sha256:1dca5667715ee1aef8a2ccfd39175f7b05c42d3e6e5b1d74ff454e4fb7a660d5",
         "permission": "READ_ONLY"

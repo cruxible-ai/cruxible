@@ -19,16 +19,26 @@ reference is `packages/cruxible-client/README.md`; agent skills are in
 
 ## Commands
 
+Prefer targeted local `pytest` runs (`uv run pytest tests/test_<area> -v`) during
+development, and let CI run the full suite. Avoid running full-repo
+`pytest -n auto` sweeps locally where possible, and never stack concurrent
+`-n auto` runs across multiple threads or worktrees (it stresses the machine).
+If a wider local run is explicitly needed, bound workers (for example `-n 2`
+or `-n 4`) instead of `-n auto`.
+
 ```bash
 # Install dependencies (both workspace packages, all extras)
 uv sync --all-packages --all-extras
 
-# Run the full suite in parallel (pytest-xdist; CI and scripts/ci_parity.sh run it this way).
+# Run targeted tests locally (preferred)
+uv run pytest tests/test_claims -v
+
+# Run a bounded wider selection if explicitly needed
+uv run pytest -n 2 --dist loadfile tests/test_claims tests/test_server
+
+# Full suite (CI and scripts/ci_parity.sh run it this way; avoid locally where possible)
 # --dist loadfile keeps each file on one worker, so module-scoped fixtures build once.
 uv run pytest -n auto --dist loadfile
-
-# Run a selection serially
-uv run pytest tests/test_claims -v
 
 # Provider-runtime tests need a cruxible-providers checkout, as in CI; without
 # CRUXIBLE_PROVIDERS_CHECKOUT they skip (see CONTRIBUTING.md)

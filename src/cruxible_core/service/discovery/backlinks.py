@@ -735,6 +735,8 @@ def backlinks_of_resolved(
 ) -> BacklinksResult:
     """One backlinks page of a resolved Subject, ClaimType or Procedure reference."""
 
+    if getattr(resolved, "slot_predicate", None) is not None:
+        raise _not_backlinkable(str(request.ref), "subject field")
     if resolved.kind == "subject":
         return service_subject_backlinks(
             instance,

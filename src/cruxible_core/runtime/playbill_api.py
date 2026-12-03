@@ -47,7 +47,6 @@ from cruxible_client.contracts.claim_reads import (
     ClaimReadBatchRequest,
     ClaimReadBatchResult,
 )
-from cruxible_client.contracts.claims import claim_path
 from cruxible_client.contracts.codes import normalize_code
 from cruxible_client.contracts.declared_blocks import ProjectionBlockStampAny
 from cruxible_client.contracts.documents import DocumentShell
@@ -3212,14 +3211,12 @@ def _playbill_get(
 ) -> GetResult:
     """Shared get execution; only the internal batch may suppress Subject suggestions."""
 
-    from cruxible_client.contracts.claim_types import claim_type_path
-    from cruxible_client.contracts.query.definitions import query_definition_path
-    from cruxible_core.service.discovery.get import service_playbill_get
+    from cruxible_core.service.discovery.get import service_playbill_get_with_path
 
     check_permission("cruxible_get", instance_id=instance_id)
     # Consumption is recorded at the full coordinate, which a summary answer
     # leaves out unless the caller asked for it.
-    result = service_playbill_get(
+    result, consumed_path = service_playbill_get_with_path(
         get_playbill_manager().get(instance_id),
         request=request.model_copy(update={"full_coordinate": True}),
         # Document bodies are read at the read tier (C14); a restricted
@@ -3232,29 +3229,18 @@ def _playbill_get(
     assert read_at is not None
     if not request.full_coordinate and request.detail != "proof":
         result = result.model_copy(update={"accepted_coordinate": None})
-    consumed: dict[str, tuple[ConsumptionOperation, str]] = {
-        "claim": ("playbill.claim.get", claim_path(result.ref) if result.kind == "claim" else ""),
-        "subject": ("playbill.subject.get", f"subjects/{result.ref}.json"),
-        "claim_type": (
-            "playbill.claim_type.get",
-            claim_type_path(result.ref.removeprefix("ClaimType:"))
-            if result.kind == "claim_type"
-            else "",
-        ),
-        "query": (
-            "playbill.query_definition.get",
-            query_definition_path(result.ref.removeprefix("query:"))
-            if result.kind == "query"
-            else "",
-        ),
+    consumed_ops: dict[str, ConsumptionOperation] = {
+        "claim": "playbill.claim.get",
+        "subject": "playbill.subject.get",
+        "claim_type": "playbill.claim_type.get",
+        "query": "playbill.query_definition.get",
     }
-    if result.kind in consumed and request.detail != "history":
-        operation, path = consumed[result.kind]
+    if result.kind in consumed_ops and consumed_path and request.detail != "history":
         _record_consumed_paths(
             instance_id,
-            operation=operation,
+            operation=consumed_ops[result.kind],
             coordinate=AcceptedCoordinate.model_validate(read_at.model_dump()),
-            paths=(path,),
+            paths=(consumed_path,),
         )
     return result
 

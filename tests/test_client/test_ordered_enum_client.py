@@ -65,8 +65,9 @@ def test_the_stub_types_rank_filters_only_for_an_ordered_enum(tmp_path: Path) ->
     plain, _ = _playbill(tmp_path / "b", ordered=False)
     ranked_stub = ordered.world().stub()
     plain_stub = plain.world().stub()
+    assert "_L_sec__vuln__severity: TypeAlias = Literal['low', 'high']" in ranked_stub
     for operator in ("lt", "lte", "gt", "gte"):
-        assert f"severity__{operator}: Literal['low', 'high'] | None = ...," in ranked_stub
+        assert f"severity__{operator}: _L_sec__vuln__severity | None" in ranked_stub
         assert f"severity__{operator}:" not in plain_stub
     assert "# ordered=true (members in ascending rank)" in ranked_stub
     assert "ordered=true" not in plain_stub

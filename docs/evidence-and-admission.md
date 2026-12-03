@@ -90,6 +90,180 @@ document a provider derived (a list of OSV matches, an SBOM's components) is
 JSON in its CaptureKind's layout, and holds only the fields that layout
 declares.
 
+## Scope-backed scans for negative Claims
+
+Use `FileEvidence` or `SectionEvidence` to ground a positive observation, a
+configuration value, or a documented ruling in exact bytes. `cruxible next`
+can reopen those Claims when the cited passage changes. Adding a new caller in
+an uncited file leaves the passage intact.
+
+For a Claim such as “no occurrences of `legacy_helper(` anywhere in `src/`,”
+retain the result of a complete scan as a Capture. A successful scan with
+`matches: []` establishes **verified absence within its declared scope**.
+A scan that never ran, failed, truncated results, or skipped required inputs
+leaves the answer **unknown** for that scan. `cruxible next` sees observed
+passage changes and recorded scan discrepancies. External changes outside
+those passages and scanned scopes are invisible to this workflow.
+
+### Starter CaptureContract
+
+Have your scanner or CI job write `scan-report.json` only for a completed
+scan. This example records one row per matching line. Record the repository
+revision or input snapshot when the report will be used across builds, and
+include any include/exclude rules and scanner configuration that affect
+coverage, including for a whole-repository scan. For a literal search such as
+`rg -F 'legacy_helper(' src/`, account for the tool's ignore rules and
+distinguish no matches from execution errors. For a regex scan, retain the
+pattern and flags.
+A literal match checks spelling. Claims about all callers or all unvalidated
+redirects need a check that can identify those behaviors in the declared scope.
+For SARIF or reachability tools, record the rules, analyzed entry points and
+build or runtime configurations. An empty SARIF result says there were no
+findings under the recorded analysis. It supports “unreachable” only when
+the analysis actually covers the paths the Claim is about.
+
+~~~json
+{
+  "scope": "src/",
+  "query": "legacy_helper(",
+  "tool": "literal line search",
+  "complete": true,
+  "match_count": 0,
+  "matches": []
+}
+~~~
+
+Save the row Contract as `scan-match.json` and submit it with
+`cruxible authoring submit scan-match.json`:
+
+~~~json
+{
+  "kind": "change_set",
+  "rationale": "Type the rows of a completed scope scan.",
+  "members": [
+    {
+      "kind": "contract",
+      "name": "audit.scan-match",
+      "version": 1,
+      "fields": {"path": "string", "line": "int{min: 1}"}
+    }
+  ]
+}
+~~~
+
+Save this as `scope-scan.json` and submit it with `cruxible capture-contract
+propose --input scope-scan.json`:
+
+~~~json
+{
+  "name": "audit.scope-scan",
+  "shape": "http_response",
+  "max_bytes": 1048576,
+  "decoding": {
+    "format": "json",
+    "limits": {"decoded_bytes": 1048576, "depth": 8, "records": 10000}
+  },
+  "layout": {
+    "header": {
+      "scope": {"at": "/scope", "presence": "required"},
+      "query": {"at": "/query", "presence": "required"},
+      "tool": {"at": "/tool", "presence": "required"},
+      "complete": {"at": "/complete", "type": "bool", "presence": "required"}
+    },
+    "records": {
+      "matches": {
+        "at": "/matches/*",
+        "row": "audit.scan-match@1",
+        "count_at": "/match_count",
+        "fields": {"path": {"at": "/path"}, "line": {"at": "/line"}}
+      }
+    }
+  }
+}
+~~~
+
+Here `http_response` is the Capture shape used by the built-in `workspace.file`
+reader for the report. The following Procedure captures the complete report
+as one artifact. Save it as `record-scan.json` and submit it with `cruxible
+authoring submit record-scan.json`:
+
+~~~json
+{
+  "kind": "procedure",
+  "spec": {
+    "procedure": "audit.record-scan",
+    "description": "Retain a completed scan report from the workspace.",
+    "slots": {"read": {"capability": "workspace.file@1"}},
+    "steps": [
+      {
+        "call": "scan",
+        "slot": "read",
+        "captures": {"capture": "audit.scope-scan"},
+        "input": {
+          "logical_source": "audit.src.legacy-helper",
+          "relative_path": "scan-report.json"
+        }
+      }
+    ]
+  }
+}
+~~~
+
+From an attached local workspace, run `printf '{}\n' | cruxible procedure run
+audit.record-scan -`. Read the returned `CAP-…` with `cruxible capture read`
+before citing it. A Capture records what the producer reported. The layout
+types a Procedure's `extract` and can detect a count mismatch at extraction.
+The producer and reviewer still have to verify scope and completeness before
+asserting absence. Use a stable logical source for the same scope, query and
+analysis configuration on each rerun.
+
+Declare an `audit.check` Subject kind keyed by the string `audit.check.slug`.
+Start from `cruxible authoring example subject-kind` and replace
+`project.work_item` with `audit.check`. This ClaimType stores the first matching
+path or an explicit `none` for a complete scan with zero matches. Submit it
+with `cruxible claim-type propose --input first-match.json`:
+
+~~~json
+{
+  "predicate": "audit.check.first_match",
+  "description": "The first file matched by this scoped check, when one exists.",
+  "cardinality": "one",
+  "value": "string{max_len: 256}",
+  "default_role": "observation",
+  "evidence_requirement": "captured",
+  "evidence": ["audit.scope-scan"],
+  "inverse": {
+    "key": {"kind": "slot"},
+    "evidence_rules": ["evidence"],
+    "description": "A complete run of this check found zero matches in its declared scope."
+  }
+}
+~~~
+
+Set `EMPTY_CAPTURE` to the verified empty report's Capture handle:
+
+~~~bash
+cruxible set audit.check/legacy-helper-in-src first_match --none --capture "$EMPTY_CAPTURE" \
+  --because 'The complete src/ scan returned zero matches.'
+~~~
+
+Rerun the scan at the boundary you care about, for example on each revision in
+CI. Give a live absence Claim an `inverse.stale_after` when a missed rerun
+should make its evidence expire. When a later Capture contains a match,
+record the discrepancy against the live Claim. Set `MATCH_CAPTURE` to the new
+Capture handle and `ABSENCE_CLAIM` to the Claim ID printed by `set`. The
+attestation connects the report to the Claim for review in `cruxible next`:
+
+~~~bash
+cruxible claim attest "$ABSENCE_CLAIM" --contradict --capture "$MATCH_CAPTURE"
+cruxible next
+~~~
+
+`claim_contradicting_evidence_available` names the Claim for review. Review
+the scope, then revise the Claim to cite the new evidence or retire it. An
+unrelated single-line citation stays quiet even if the match is in a brand-new
+file.
+
 ## How a field admits evidence
 
 ### Rules are per role

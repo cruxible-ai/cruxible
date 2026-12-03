@@ -579,6 +579,16 @@ propose`, or the SDK's `field(..., evidence=[...])`); `captured` then means a
 Capture under one of them
 ([Evidence and admission](evidence-and-admission.md#writing-a-fields-rules)).
 
+Choose evidence whose coverage matches the Claim. `FileEvidence` and
+`SectionEvidence` track the exact bytes of a call site, configuration value,
+or documented ruling. For “nowhere in `src/`” or a negative reachability
+judgment, cite a [scope-backed Capture](evidence-and-admission.md#scope-backed-scans-for-negative-claims)
+that records the scope, query or analyzer, and the matches. A complete scan
+with `matches: []` supports verified absence. An unrun or incomplete scan
+leaves the answer `unknown`. On a rerun, a match in a new file can surface in
+`cruxible next` through an attestation citing the new Capture. External
+changes outside cited passages and scanned scopes can go unnoticed.
+
 For a change that needs a judgment per Claim, the SDK states it directly.
 `ChangeSetDraft.succeed_claim_type(successor, dependents=[...])` changes a
 field together with what happens to every Claim written under it, so "I need

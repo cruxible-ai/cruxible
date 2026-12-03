@@ -545,42 +545,37 @@ def test_define_reads_each_kind_s_identity_rule_and_the_stub_types_it(
     stub = world.stub()
     ast.parse(stub)
     assert (
-        "    def define(\n"
-        "        self,\n"
-        "        name: str | int | bool,\n"
-        "        *,\n"
-        "        expect_new: bool = ...,\n"
-        "        evidence: Evidence | AuthoredSection | None = ...,\n"
-        "        role: WriteRole | None = ...,\n"
-        "    ) -> _N_sec__package: ...\n"
+        "    def define("
+        "self, name: str | int | bool, *, expect_new: bool = ..., "
+        "evidence: _Ev = ..., role: WriteRole | None = ..."
+        ") -> _N_sec__package: ...\n"
     ) in stub
     assert (
-        "        *,\n"
-        "        repo: str | int | bool,\n"
-        "        number: str | int | bool,\n"
-        "        create_new: bool = ...,\n"
-        "        expect_new: bool = ...,\n"
+        "    def define("
+        "self, *, repo: str | int | bool, number: str | int | bool, "
+        "create_new: bool = ..., expect_new: bool = ..., "
+        "evidence: _Ev = ..., role: WriteRole | None = ..., "
+        "**f: Unpack[_One_dev__batch]"
+        ") -> _N_dev__batch: ...\n"
     ) in stub
-    assert "class _N_sec__vulnerability(WorldNewSubject):" in stub
+    bases_pyi = (
+        Path(cruxible_client.__file__).resolve().parent / "authoring" / "world_stub_bases.pyi"
+    ).read_text(encoding="utf-8")
+    assert "from cruxible_client.authoring.world_stub_bases import (" in stub
+    assert "    NewBase as _New,\n" in stub
+    assert "class NewBase(WorldNewSubject):" in bases_pyi
+    assert "class _N_sec__vulnerability(_New):" in stub
     # edit() starts an empty edit, or sets the single-value fields it is given.
     assert (
-        "    def edit(\n"
-        "        self,\n"
-        "        /,\n"
-        "        *,\n"
-        "        evidence: Evidence | AuthoredSection | None = ...,\n"
-        "        role: WriteRole | None = ...,\n"
-        "        contend: bool = ...,\n"
-    ) in stub
-    assert "    ) -> _E_sec__vulnerability: ...\n" in stub
-    # based_on= is typed on every write member, drafts and edits included.
-    based_on = (
-        "        based_on: str | ClaimRef | ClaimView | WorldDraftPin"
-        " | Sequence[str | ClaimRef | ClaimView | WorldDraftPin] | None = ...,\n"
+        "    def edit(self, /, **f: Unpack[_E1_sec__vulnerability]) -> _E_sec__vulnerability: ...\n"
+        in stub
     )
-    assert stub.count(based_on) >= 6
-    assert "    ClaimRef,\n" in stub
-    assert "    *items: WorldWritable," in stub
+    # based_on= is typed via BasedOn on NewOpts in world_stub_bases (inherited by write dicts).
+    assert "BasedOn: TypeAlias = (" in bases_pyi
+    assert "WorldDraftPin" in bases_pyi
+    assert "    based_on: BasedOn\n" in bases_pyi
+    assert "    ClaimRef,\n" in bases_pyi
+    assert "        *items: WorldWritable," in bases_pyi
 
 
 def test_a_kind_no_subject_kind_declares_has_no_define(tmp_path: Path) -> None:
@@ -1284,11 +1279,18 @@ def test_the_stub_types_the_vocabulary_alone_and_is_byte_identical_across_coordi
 
     assert first.startswith(f"# {STUB_HEADER_TAG}:")
     assert stub_vocabulary_digest(first) is not None
-    assert "#   rows = world.<kind>.where(...).select(...).run().rows" in first
+    assert "#   with Cruxible.connect() as cx:" in first
+    assert "#       rows = w.<kind>.where(...).select(...).run().rows" in first
     assert "a" * 40 not in first
-    # The emitted classes inherit no runtime class carrying `__getattr__`, which
-    # is what makes an undeclared name a type error rather than `Any`.
-    assert "class _W_sec__vuln__severity(ClaimTypeRef):" in first
+    # The emitted classes inherit closed bases from world_stub_bases (no
+    # `__getattr__`), which makes an undeclared name a type error rather than `Any`.
+    bases_pyi = (
+        Path(cruxible_client.__file__).resolve().parent / "authoring" / "world_stub_bases.pyi"
+    ).read_text(encoding="utf-8")
+    assert "__getattr__" not in bases_pyi
+    assert "class ClaimTypeBase(ClaimTypeRef):" in bases_pyi
+    assert "    ClaimTypeBase as _ClaimType," in first
+    assert "class _W_sec__vuln__severity(_ClaimType):" in first
     assert "    high: LiteralValue" in first
     assert "    low: LiteralValue" in first
     # Subjects are typed by kind, never one attribute each: the stub reads no
@@ -1296,10 +1298,13 @@ def test_the_stub_types_the_vocabulary_alone_and_is_byte_identical_across_coordi
     assert "cryptography" not in first
     assert "    def __getitem__(self, subject_id: str) -> _S_sec__package: ..." in first
     assert "    def __iter__(self) -> Iterator[_S_sec__package]: ..." in first
-    assert "    def __contains__(self, subject_id: object) -> bool: ..." in first
+    assert "    def __contains__(self, subject_id: object) -> bool: ..." in bases_pyi
     assert client.subject_queries == []
-    assert "class _W_sec__vulnerability:" in first
-    assert "class _S_sec__vulnerability(SubjectRef):" in first
+    assert "class _W_sec__vulnerability(_Kind, _F_sec__vulnerability):" in first
+    assert "class SubjectBase(SubjectRef):" in bases_pyi
+    assert "    SubjectBase as _Subject," in first
+    assert "class _S_sec__vulnerability(_Subject):" in first
+    assert "class World(_World):" in first
     assert "    severity: tuple[ClaimView, ...]" in first
     assert "WorldClaimType):" not in first
     assert "KindNamespace):" not in first
@@ -1365,7 +1370,11 @@ def test_a_v7_predicate_carries_its_meaning_into_the_world_and_the_stub(
         "    'low' \u2014 Patch \\\"soon\\\".\n"
         '    """\n'
     ) in stub
-    assert '    evidence_requirement: Literal["none", "self", "captured"]' in stub
+    bases_pyi = (
+        Path(cruxible_client.__file__).resolve().parent / "authoring" / "world_stub_bases.pyi"
+    ).read_text(encoding="utf-8")
+    assert '    evidence_requirement: Literal["none", "self", "captured"]' in bases_pyi
+    assert "    ClaimTypeBase as _ClaimType," in stub
 
 
 def test_a_type_checker_reads_the_generated_stub_as_exact_types(
@@ -1923,7 +1932,7 @@ def test_a_segment_spelling_the_separator_does_not_claim_another_names_class(
     module = ast.parse(rendered)
     declared = [node.name for node in module.body if isinstance(node, ast.ClassDef)]
     assert len(declared) == len(set(declared)), declared
-    assert "class _W_sec__package:" in rendered
+    assert "class _W_sec__package(" in rendered
     assert "class _W_sec__package_" in rendered
 
 
@@ -2048,7 +2057,11 @@ def test_world_section_and_note_sit_beside_write_and_send_one_change_set(
 
     stub = world.stub()
     ast.parse(stub)
-    world_body = stub.split("\nclass World:\n", 1)[1]
+    assert "class World(_World):" in stub
+    bases_pyi = (
+        Path(cruxible_client.__file__).resolve().parent / "authoring" / "world_stub_bases.pyi"
+    ).read_text(encoding="utf-8")
+    world_body = bases_pyi.split("\nclass WorldBase:\n", 1)[1]
     assert "    def section(\n        self,\n        file: str,\n" in world_body
     assert "    ) -> AuthoredSection: ...\n" in world_body
     assert "    def note(\n        self,\n        file: str,\n" in world_body
@@ -2115,7 +2128,7 @@ def test_define_and_add_take_a_list_on_a_many_valued_field_and_the_stub_types_it
 
     stub = world.stub()
     ast.parse(stub)
-    assert "        skills: str | Sequence[str] = ...,\n" in stub
+    assert "skills: str | Sequence[str]" in stub
 
 
 def test_define_accepts_world_subject_and_new_subject_drafts_for_subject_key_parts(
@@ -2388,3 +2401,379 @@ def test_a_key_part_draft_pinning_its_composite_draft_creates_each_draft_once(
     assert pkg_set.based_on == (f"{exp_label}#sec.exposure.verdict",)
     (exp_set,) = [s for s in sets if s.field == "sec.exposure.verdict"]
     assert exp_set.subject == CreatedSubject(created=exp_label)
+
+
+def test_three_kind_stub_stays_compact_carries_quickstart_and_preserves_type_checking(
+    tmp_path: Path,
+) -> None:
+    """A realistic 3-kind stub stays <= 19 KB, leads with a quickstart, and keeps full fidelity."""
+
+    import json
+    import shutil
+
+    from cruxible_client.authoring.world import vocabulary_world
+    from cruxible_client.authoring.world_stub import render_world_stub
+    from cruxible_client.contracts.orient import OrientSubjectKind
+
+    def _ct(
+        predicate: str,
+        value_type: ClaimValueType,
+        kind: str,
+        *,
+        cardinality: str = "one",
+        description: str = "",
+    ) -> dict[str, Any]:
+        return claim_type_changes(
+            value_type=value_type,
+            artifact_format="cruxible-claim-type-v11",
+            identity={"kind": "ClaimType", "name": predicate},
+            predicate=predicate,
+            allowed_subject_kinds=(kind,),
+            cardinality=cardinality,
+            permitted_roles=("normative",),
+            referent_sensitivity="identity",
+            lifecycle={"state": "live"},
+            description=description or None,
+        )
+
+    envelopes = [
+        _ct(
+            "arch.premise.slug",
+            {"type": "string", "min_len": 1, "max_len": 128},
+            "arch.premise",
+            description="Premise slug",
+        ),
+        _ct(
+            "arch.premise.statement",
+            {"type": "string", "min_len": 1, "max_len": 256},
+            "arch.premise",
+            description="Premise statement",
+        ),
+        _ct(
+            "arch.premise.status",
+            {"type": "string", "enum": ["holds", "falsified", "uncertain", "retired"]},
+            "arch.premise",
+            description="Truth status of the premise",
+        ),
+        _ct(
+            "arch.premise.confidence",
+            {"kind": "enum", "members": ["low", "medium", "high"], "ordered": True},
+            "arch.premise",
+            description="Confidence level",
+        ),
+        _ct(
+            "arch.premise.domain",
+            {"type": "string", "enum": ["storage", "runtime", "api", "cli", "sdk", "security"]},
+            "arch.premise",
+            description="Technical domain",
+        ),
+        _ct(
+            "arch.premise.tags",
+            {"type": "string", "min_len": 1, "max_len": 64},
+            "arch.premise",
+            cardinality="many",
+            description="Freeform tags",
+        ),
+        _ct(
+            "arch.decision.slug",
+            {"type": "string", "min_len": 1, "max_len": 128},
+            "arch.decision",
+            description="Decision slug",
+        ),
+        _ct(
+            "arch.decision.title",
+            {"type": "string", "min_len": 1, "max_len": 256},
+            "arch.decision",
+            description="Decision title",
+        ),
+        _ct(
+            "arch.decision.status",
+            {
+                "type": "string",
+                "enum": ["proposed", "accepted", "superseded", "rejected", "deprecated"],
+            },
+            "arch.decision",
+            description="Lifecycle status",
+        ),
+        _ct(
+            "arch.decision.rationale",
+            {"type": "string", "min_len": 1, "max_len": 256},
+            "arch.decision",
+            description="Short rationale",
+        ),
+        _ct(
+            "arch.decision.depends_on",
+            ("arch.premise",),
+            "arch.decision",
+            cardinality="many",
+            description="Premises this decision depends on",
+        ),
+        _ct(
+            "arch.decision.supersedes",
+            ("arch.decision",),
+            "arch.decision",
+            cardinality="many",
+            description="Earlier decisions superseded",
+        ),
+        _ct(
+            "arch.scope_check.slug",
+            {"type": "string", "min_len": 1, "max_len": 128},
+            "arch.scope_check",
+            description="Scope check slug",
+        ),
+        _ct(
+            "arch.scope_check.verdict",
+            {"type": "string", "enum": ["absent", "present", "partial", "inconclusive"]},
+            "arch.scope_check",
+            description="Search verdict",
+        ),
+        _ct(
+            "arch.scope_check.scope",
+            {"type": "string", "min_len": 1, "max_len": 256},
+            "arch.scope_check",
+            description="Scope inspected",
+        ),
+        _ct(
+            "arch.scope_check.query_pattern",
+            {"type": "string", "min_len": 1, "max_len": 256},
+            "arch.scope_check",
+            description="Pattern searched",
+        ),
+        _ct(
+            "arch.scope_check.related_premise",
+            ("arch.premise",),
+            "arch.scope_check",
+            cardinality="many",
+            description="Related premises",
+        ),
+        _ct(
+            "semantic.alias",
+            {"type": "string", "min_len": 1, "max_len": 256},
+            "semantic.subject",
+            cardinality="many",
+            description="Subject alias",
+        ),
+        _ct(
+            "semantic.distinct_from",
+            ("semantic.subject",),
+            "semantic.subject",
+            cardinality="many",
+            description="Distinct subject",
+        ),
+    ]
+    kinds = (
+        OrientSubjectKind(
+            kind="arch.premise", rule="keys", keys=("arch.premise.slug",), uniqueness="unique"
+        ),
+        OrientSubjectKind(
+            kind="arch.decision", rule="keys", keys=("arch.decision.slug",), uniqueness="unique"
+        ),
+        OrientSubjectKind(
+            kind="arch.scope_check",
+            rule="keys",
+            keys=("arch.scope_check.slug",),
+            uniqueness="unique",
+        ),
+    )
+
+    world = vocabulary_world(
+        coordinate=_COORDINATE, claim_type_envelopes=envelopes, subject_kinds=kinds
+    )
+    stub = render_world_stub(world)
+    ast.parse(stub)
+    compile(stub, "world.pyi", "exec")
+
+    # Quickstart header stays concise and copy-paste-ready.
+    header_lines = stub.split("\nfrom ", 1)[0].splitlines()
+    header = "\n".join(header_lines)
+    assert len(header_lines) <= 20
+    assert "\u2014" not in header
+    assert stub_vocabulary_digest(stub) is not None
+    for snippet in (
+        'w = cast("World", cx.world())',
+        "w.<kind>.where(...).select(...).run().rows",
+        'a = w.<kind>.define(slug="...").set(',
+        "FileEvidence(",
+        'based_on=["kind/id#field"]',
+        ".add(",
+        'w.write(a, b, because="...")',
+        'cx.get("kind/id", detail="dependents")',
+    ):
+        assert snippet in header, f"missing quickstart snippet: {snippet!r}"
+
+    # Size ceiling for a realistic 3-kind stub (was ~23.3 KB before preamble extraction).
+    stub_bytes = len(stub.encode("utf-8"))
+    assert stub_bytes <= 19_000, f"3-kind stub too large: {stub_bytes} bytes"
+    assert "from cruxible_client.authoring.world_stub_bases import (" in stub
+    assert "class _ClaimType(" not in stub
+    assert "class _Subject(" not in stub
+    assert "class _BaseWhere(" not in stub
+
+    project = tmp_path / "three-kind-project"
+    project.mkdir()
+    (project / "world.pyi").write_text(stub, encoding="utf-8")
+    (project / "good.py").write_text(
+        "from __future__ import annotations\n"
+        "from typing import TYPE_CHECKING, cast\n"
+        "from cruxible_client import Cruxible, FileEvidence\n"
+        "if TYPE_CHECKING:\n"
+        "    from world import World\n"
+        "\n"
+        "def ok(cx: Cruxible) -> None:\n"
+        '    w = cast("World", cx.world())\n'
+        '    w.arch.premise.where(status="holds", confidence__gte="medium",'
+        ' domain__in=["runtime", "sdk"]).select("slug", "status").limit(10).run().rows\n'
+        '    a = w.arch.premise.define(slug="p1").set(\n'
+        '        statement="s", status="holds", confidence="high", domain="runtime",\n'
+        '        evidence=FileEvidence(file="README.md#line"),\n'
+        '    ).add(tags=["t1"])\n'
+        '    b = w.arch.decision.define(slug="d1").set(\n'
+        '        title="t", status="accepted", rationale="r", based_on=[a.pin("status")],\n'
+        "    ).add(depends_on=a)\n"
+        '    e = w.arch.premise["p1"].edit(status="falsified").retire("tags")\n'
+        '    w.arch.premise["p1"].set(status="holds", because="upd")\n'
+        '    w.arch.premise["p1"].add(tags=["t2"], because="upd")\n'
+        '    w.write(a, b, e, because="atomic batch")\n'
+        '    cx.get("arch.premise/p1", detail="dependents")\n',
+        encoding="utf-8",
+    )
+    (project / "bad.py").write_text(
+        "from __future__ import annotations\n"
+        "from typing import TYPE_CHECKING, cast\n"
+        "from cruxible_client import Cruxible\n"
+        "if TYPE_CHECKING:\n"
+        "    from world import World\n"
+        "\n"
+        "def bad(cx: Cruxible) -> None:\n"
+        '    w = cast("World", cx.world())\n'
+        "    w.arch.nonexistent\n"
+        '    w.arch.premise.define(slug="p1").set(status="invalid_enum")\n'
+        '    w.arch.premise.define(slug="p1").set(unknown_field="x")\n'
+        '    w.arch.premise.where(status__lt="holds")\n'
+        '    w.arch.premise.where(bogus="x")\n'
+        '    w.arch.premise.select("nonexistent")\n'
+        '    w.arch.premise.define(slug="p1").pin("bogus")\n'
+        '    w.arch.premise.define(slug="p1", based_on="not_allowed")\n',
+        encoding="utf-8",
+    )
+
+    assert _mypy(project, "good.py") == ""
+    mypy_bad = _mypy(project, "bad.py")
+    for line in range(9, 17):
+        assert f"bad.py:{line}: error:" in mypy_bad, mypy_bad
+
+    pyright = shutil.which("pyright")
+    if pyright is not None:
+        client_root = str(Path(cruxible_client.__file__).resolve().parents[1])
+        (project / "pyrightconfig.json").write_text(
+            json.dumps({"extraPaths": [str(project), client_root]}),
+            encoding="utf-8",
+        )
+        good_run = subprocess.run(
+            [pyright, "--outputjson", str(project / "good.py")],
+            cwd=project,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        good_payload = json.loads(good_run.stdout)
+        good_errors = [
+            d for d in good_payload["generalDiagnostics"] if d.get("severity") == "error"
+        ]
+        assert good_errors == [], good_errors
+
+        bad_run = subprocess.run(
+            [pyright, "--outputjson", str(project / "bad.py")],
+            cwd=project,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        bad_payload = json.loads(bad_run.stdout)
+        bad_error_lines = {
+            d["range"]["start"]["line"] + 1
+            for d in bad_payload["generalDiagnostics"]
+            if d.get("severity") == "error"
+        }
+        assert bad_error_lines == set(range(9, 17)), bad_payload["generalDiagnostics"]
+
+
+def test_stub_handles_fields_colliding_with_write_option_names(tmp_path: Path) -> None:
+    """Field leaves named like write options stay typed where free and never break Unpack."""
+
+    from cruxible_client.authoring.world import vocabulary_world
+    from cruxible_client.authoring.world_stub import render_world_stub
+    from cruxible_client.contracts.orient import OrientSubjectKind
+
+    envelopes = [
+        claim_type_changes(
+            value_type={"type": "string", "min_len": 1, "max_len": 64},
+            artifact_format="cruxible-claim-type-v11",
+            identity={"kind": "ClaimType", "name": f"ops.entry.{leaf}"},
+            predicate=f"ops.entry.{leaf}",
+            allowed_subject_kinds=("ops.entry",),
+            cardinality="one",
+            permitted_roles=("normative",),
+            referent_sensitivity="identity",
+            lifecycle={"state": "live"},
+        )
+        for leaf in ("slug", "based_on", "because", "contend", "role")
+    ]
+    kinds = (
+        OrientSubjectKind(
+            kind="ops.entry", rule="keys", keys=("ops.entry.slug",), uniqueness="unique"
+        ),
+    )
+    stub = render_world_stub(
+        vocabulary_world(
+            coordinate=_COORDINATE, claim_type_envelopes=envelopes, subject_kinds=kinds
+        )
+    )
+    ast.parse(stub)
+    compile(stub, "world.pyi", "exec")
+
+    project = tmp_path / "colliding-options-project"
+    project.mkdir()
+    (project / "world.pyi").write_text(stub, encoding="utf-8")
+    (project / "uses.py").write_text(
+        "from __future__ import annotations\n"
+        "from world import World\n"
+        "def ok(w: World) -> None:\n"
+        '    w.ops.entry.define(slug="e1", based_on="ref", because="txt", contend="yes")\n'
+        '    w.ops.entry["e1"].edit(because="txt")\n'
+        '    w.ops.entry["e1"].set(because="rationale")\n',
+        encoding="utf-8",
+    )
+    assert _mypy(project, "uses.py") == ""
+
+
+def test_world_stub_bases_runtime_exports_match_stub() -> None:
+    """Every symbol imported by generated world.pyi is importable at runtime."""
+
+    import ast
+
+    from cruxible_client.authoring import world_stub_bases
+
+    pyi_path = Path(world_stub_bases.__file__).with_suffix(".pyi")
+    pyi_ast = ast.parse(pyi_path.read_text(encoding="utf-8"))
+    pyi_all: list[str] = []
+    for node in pyi_ast.body:
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "__all__"
+            and isinstance(node.value, ast.List)
+        ):
+            pyi_all = [
+                elt.value
+                for elt in node.value.elts
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+            ]
+    assert pyi_all, "expected __all__ in world_stub_bases.pyi"
+    assert sorted(world_stub_bases.__all__) == sorted(pyi_all)
+    for name in pyi_all:
+        assert hasattr(world_stub_bases, name), f"missing runtime export: {name}"
+    assert {"evidence", "role", "based_on", "contend"} <= set(
+        world_stub_bases.EditSetOpts.__annotations__
+    )

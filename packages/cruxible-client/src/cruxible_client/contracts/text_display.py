@@ -459,18 +459,64 @@ def awaiting_text(approval: ApprovalNeeded) -> str:
     return f"independent approval; approvers: {', '.join(approval.eligible_approvers)}"
 
 
-def change_outcome_line(
+#: Accepted writes with more changes than this omit per-change value prose in text display.
+_LARGE_ACCEPTED_WRITE_CHANGES = 10
+
+
+def _compact_change_outcome_line(
     change: ChangeOutcome,
     *,
     extra: Sequence[str] = (),
     file_paths: Mapping[str, str] | None = None,
 ) -> str:
+    """Concise change line for large accepted bulk writes, omitting verbose value prose."""
+
+    target = " ".join(part for part in (change.subject, change.field or change.predicate) if part)
+    if change.op == "create":
+        line = f"create {change.subject or '(id assigned on submit)'}: {change.resolved}"
+    elif change.op == "retire" and change.field is None:
+        line = f"retire Subject {change.subject}"
+    elif change.op == "about":
+        file = "-" if change.file is None else file_shown(change.file, file_paths)
+        where = f"{file}#{'/'.join(change.section or ())}"
+        about = ", ".join(change.about or ()) or "(unlinked: retired)"
+        line = f"note {where} about {about} [{change.note}]"
+    elif change.op in ("retire", "add", "rebind"):
+        line = f"{change.op} {target}"
+    elif change.before is not None and change.before == change.after and not change.already_live:
+        line = f"reobserve {target}"
+    else:
+        line = f"set {target}"
+    details = [item for item in (change.claim,) if item]
+    if change.already_live:
+        details.append("already live")
+    if change.verdict is not None and change.verdict != "supported":
+        details.append(f"verdict {change.verdict}")
+    if change.retired:
+        details.append(f"also retires {', '.join(change.retired)}")
+    if change.contenders_created:
+        details.append(f"contends with {', '.join(change.contenders_created)}")
+    details.extend(extra)
+    return line + (f" [{'; '.join(details)}]" if details else "")
+
+
+def change_outcome_line(
+    change: ChangeOutcome,
+    *,
+    extra: Sequence[str] = (),
+    file_paths: Mapping[str, str] | None = None,
+    compact: bool = False,
+) -> str:
     """One change as a write outcome (and a proposal review) prints it, unindented.
 
     ``extra`` are further bracketed details, after the outcome's own. A note's
     file reads as its workspace path when ``file_paths`` maps it (``file_shown``).
+    When ``compact`` is True (large accepted bulk writes), ``before``/``after``
+    value prose and default metadata are omitted.
     """
 
+    if compact:
+        return _compact_change_outcome_line(change, extra=extra, file_paths=file_paths)
     target = " ".join(part for part in (change.subject, change.field) if part)
     if change.op == "create":
         line = f"create {change.subject or '(id assigned on submit)'}: {change.resolved}"
@@ -545,8 +591,11 @@ def write_outcome_lines(
     for item in outcome.catalogued:
         done = "catalogued" if item.written else "would catalogue"
         out(f"  {done} {item.file} (as {item.name})")
+    compact_changes = (
+        outcome.status == "accepted" and len(outcome.changes) > _LARGE_ACCEPTED_WRITE_CHANGES
+    )
     for change in outcome.changes:
-        out(f"  {change_outcome_line(change, file_paths=file_paths)}")
+        out(f"  {change_outcome_line(change, file_paths=file_paths, compact=compact_changes)}")
     for subject in outcome.subjects_added:
         out(f"  + subject {subject}")
     if outcome.blast_radius is not None:

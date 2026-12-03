@@ -1385,3 +1385,188 @@ def test_a_kind_id_ending_in_json_reads_as_its_subject_and_a_long_list_names_one
     assert isinstance(card, GetSubjectCard)
     assert f"cruxible get {inventory} --json" in card.next
     assert not any("--detail evidence" in step for step in card.next)
+
+
+def test_subject_field_ref_across_details_and_refusals(tmp_path: Path) -> None:
+    """``kind/id#field`` works across summary, why, evidence, proof, history, and dependents."""
+
+    from cruxible_client.contracts.backlinks import BacklinksRequest
+    from cruxible_client.contracts.get_reads import GetSubjectHistory
+    from cruxible_core.service.discovery.backlinks import service_playbill_backlinks
+    from tests.core_support._write_support import KIND, seed_write_surface
+
+    instance, _ = seed_write_surface(tmp_path)
+    p1 = f"{KIND}/p1"
+    dep_status_sub = f"{KIND}/dep-status"
+    dep_title_sub = f"{KIND}/dep-title"
+    g1 = f"{KIND}/g1"
+    g2 = f"{KIND}/g2"
+
+    first = _written(
+        instance,
+        {"op": "set", "subject": p1, "field": "status", "value": "blocked"},
+        {"op": "set", "subject": p1, "field": "title", "value": "Initial title"},
+        {"op": "set", "subject": g1, "field": "status", "value": "ready"},
+        {"op": "set", "subject": g2, "field": "status", "value": "ready"},
+        because="Seed premise and targets.",
+    )
+    assert first.coordinate is not None
+    coord_after_seed = first.coordinate.git_oid
+
+    second = _written(
+        instance,
+        {"op": "set", "subject": p1, "field": "status", "value": "ready"},
+        {
+            "op": "set",
+            "subject": dep_status_sub,
+            "field": "status",
+            "value": "ready",
+            "based_on": [f"{p1}#status"],
+        },
+        {
+            "op": "set",
+            "subject": dep_title_sub,
+            "field": "status",
+            "value": "ready",
+            "based_on": [f"{p1}#title"],
+        },
+        {"op": "add", "subject": p1, "field": "governs", "value": g1},
+        {"op": "add", "subject": p1, "field": "governs", "value": g2},
+        because="Revise status, wire field-specific dependents, and add governs.",
+    )
+    status_dep_claim = next(
+        c.claim for c in second.changes if c.subject == dep_status_sub and c.claim
+    )
+    title_dep_claim = next(
+        c.claim for c in second.changes if c.subject == dep_title_sub and c.claim
+    )
+    status_claim = next(c.claim for c in second.changes if c.subject == p1 and c.field == "status")
+    assert status_dep_claim and title_dep_claim and status_claim
+
+    # Summary: short field, full predicate, @kind/id#field, and Subject:kind/id#field all work.
+    for variant in (
+        f"{p1}#status",
+        f"{p1}#{KIND}.status",
+        f"@{p1}#status",
+        f"Subject:{p1}#status",
+    ):
+        summary = _get(instance, variant)
+        assert summary.kind == "subject"
+        assert summary.ref == f"{p1}#status"
+        assert isinstance(summary.card, GetSubjectCard)
+        assert len(summary.card.claims) == 1
+        assert summary.card.claims[0].predicate == "status"
+        assert summary.card.claims[0].value == "ready"
+        assert summary.card.claims[0].claim == status_claim
+
+    # Summary on an unset field (0 live Claims) succeeds with empty claims list.
+    empty_summary = _get(instance, f"{dep_status_sub}#title")
+    assert empty_summary.kind == "subject"
+    assert empty_summary.ref == f"{dep_status_sub}#title"
+    assert isinstance(empty_summary.card, GetSubjectCard)
+    assert empty_summary.card.claims == ()
+
+    # Summary on a multi-value field returns all live values for that field.
+    multi_summary = _get(instance, f"{p1}#governs")
+    assert isinstance(multi_summary.card, GetSubjectCard)
+    assert len(multi_summary.card.claims) == 1
+    assert set(multi_summary.card.claims[0].value) == {g1, g2}  # type: ignore[arg-type]
+
+    # Dependents: strictly isolated per field, plus empty field and historical --at.
+    status_deps = _get(instance, f"{p1}#status", detail="dependents")
+    assert status_deps.kind == "subject" and status_deps.ref == f"{p1}#status"
+    assert status_deps.dependents is not None
+    assert [d.claim for d in status_deps.dependents.dependents] == [status_dep_claim]
+
+    title_deps = _get(instance, f"{p1}#title", detail="dependents")
+    assert title_deps.dependents is not None
+    assert [d.claim for d in title_deps.dependents.dependents] == [title_dep_claim]
+
+    empty_deps = _get(instance, f"{dep_status_sub}#title", detail="dependents")
+    assert empty_deps.dependents is not None
+    assert empty_deps.dependents.dependents == ()
+
+    hist_deps = _get(instance, f"{p1}#status", detail="dependents", at=coord_after_seed)
+    assert hist_deps.dependents is not None
+    assert hist_deps.dependents.dependents == ()
+
+    # History: narrowed to the named field with no shell revisions.
+    hist = _get(instance, f"{p1}#status", detail="history")
+    assert hist.kind == "subject" and hist.ref == f"{p1}#status"
+    assert isinstance(hist.history, GetSubjectHistory)
+    assert hist.history.revisions == ()
+    assert [e.field for e in hist.history.events] == ["status", "status"]
+    assert [e.value for e in hist.history.events] == ["ready", "blocked"]
+
+    # Matching explicit field= is accepted; conflicting field= refuses.
+    same_field_hist = _get(instance, f"{p1}#status", detail="history", field="status")
+    assert isinstance(same_field_hist.history, GetSubjectHistory)
+    assert len(same_field_hist.history.events) == 2
+    conflict = _refusal(instance, f"{p1}#status", detail="history", field="title")
+    assert conflict.error_code == "cruxible.get.field_unsupported"
+
+    # Why / evidence / proof: delegate to the slot's single live Claim.
+    why = _get(instance, f"{p1}#status", detail="why")
+    assert why.kind == "claim" and why.ref == f"{p1}#status" and why.why is not None
+    assert why.why["claim"]["envelope"]["identity"] == f"Claim:{status_claim}"
+
+    ev = _get(instance, f"{p1}#status", detail="evidence")
+    assert ev.kind == "claim" and ev.ref == f"{p1}#status" and ev.evidence is not None
+    assert ev.evidence.value == "ready"
+
+    proof = _get(instance, f"{p1}#status", detail="proof")
+    assert proof.kind == "claim" and proof.ref == f"{p1}#status" and proof.proof is not None
+    assert proof.proof["envelope"]["identity"] == f"Claim:{status_claim}"
+
+    # Why / evidence / proof on 0 live Claims -> ref_not_found naming history.
+    for detail_name in ("why", "evidence", "proof"):
+        empty_refusal = _refusal(instance, f"{dep_status_sub}#title", detail=detail_name)
+        assert empty_refusal.error_code == "cruxible.get.ref_not_found"
+        assert "history" in (empty_refusal.repair_line or "")
+
+    # Why / evidence / proof on 2+ live Claims -> ref_ambiguous naming the CLM- candidates.
+    for detail_name in ("why", "evidence", "proof"):
+        ambig = _refusal(instance, f"{p1}#governs", detail=detail_name)
+        assert ambig.error_code == "cruxible.get.ref_ambiguous"
+        assert len(ambig.candidates) == 2
+        assert all(c.startswith("CLM-") for c in ambig.candidates)
+
+    # Unsupported details on kind/id#field refuse with cruxible.get.detail_unsupported.
+    for bad_detail in ("incoming", "pairs", "backlinks", "notes", "body", "runs"):
+        bad = _refusal(instance, f"{p1}#status", detail=bad_detail)
+        assert bad.error_code == "cruxible.get.detail_unsupported"
+        assert set(bad.context["allowed"]) == {
+            "summary",
+            "evidence",
+            "why",
+            "history",
+            "dependents",
+            "proof",
+        }
+
+    with pytest.raises(ReadRefusalError) as backlinks_err:
+        service_playbill_backlinks(
+            instance,
+            request=BacklinksRequest(ref=f"{p1}#status"),
+            access=_ACCESS,
+        )
+    assert backlinks_err.value.error_code == "cruxible.backlinks.target_unsupported"
+
+    # Unknown field refuses with cruxible.get.unknown_field and nearest candidates.
+    unknown = _refusal(instance, f"{p1}#statuz")
+    assert unknown.error_code == "cruxible.get.unknown_field"
+    assert "status" in unknown.candidates
+
+    # Invalid #field syntax refuses with cruxible.get.ref_malformed.
+    for malformed in (
+        f"{p1}#",
+        "#status",
+        f"{p1}#a#b",
+        f"{p1}#Status",
+        f"{p1}#a..b",
+        "CLM-01234567#status",
+        "Document:design#heading",
+        "bare#status",
+    ):
+        refused = _refusal(instance, malformed)
+        assert refused.error_code == "cruxible.get.ref_malformed", malformed

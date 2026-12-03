@@ -1,0 +1,150 @@
+"""The starter scan recipe through a local daemon and the public CLI."""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+from tests.test_cli.test_hook_session_start import _cruxible, live  # noqa: F401
+
+GUIDE = Path(__file__).resolve().parents[2] / "docs/evidence-and-admission.md"
+SUBJECT = "audit.check/legacy-helper-in-src"
+
+
+def _recipe() -> list[dict[str, Any]]:
+    section = GUIDE.read_text(encoding="utf-8").split(
+        "## Scope-backed scans for negative Claims\n"
+    )[1]
+    section = section.split("\n## ", 1)[0]
+    return [
+        json.loads(block) for block in re.findall(r"^~~~json\n(.*?)\n~~~$", section, re.M | re.S)
+    ]
+
+
+def test_a_complete_scan_reopens_only_the_negative_claim(live: dict[str, Any]) -> None:  # noqa: F811
+    workspace: Path = live["workspace"]
+
+    def cli(*args: str) -> str:
+        result = _cruxible(live, *args, cwd=workspace)
+        assert result.returncode == 0, f"cruxible {' '.join(args)}\n{result.stdout}{result.stderr}"
+        return result.stdout
+
+    def save(name: str, value: object) -> str:
+        (workspace / name).write_text(json.dumps(value), encoding="utf-8")
+        return name
+
+    def next_items() -> list[dict[str, Any]]:
+        return json.loads(cli("next", "--json"))["items"]
+
+    cli("init")
+    report, row, capture_contract, procedure, first_match = _recipe()
+    kind = json.loads(
+        cli("authoring", "example", "subject-kind").replace("project.work_item", "audit.check")
+    )
+    cli("authoring", "submit", save("audit-kind.json", kind))
+    cli("authoring", "submit", save("scan-match.json", row))
+    cli("capture-contract", "propose", "--input", save("scope-scan.json", capture_contract))
+    cli("authoring", "submit", save("record-scan.json", procedure))
+    proposed = cli("claim-type", "propose", "--input", save("first-match.json", first_match))
+    assert "landed: accepted" in proposed, proposed
+    cli(
+        "claim-type",
+        "propose",
+        "--input",
+        save(
+            "ceiling.json",
+            {"predicate": "audit.check.pool_ceiling", "cardinality": "one", "value": "int"},
+        ),
+    )
+
+    src = workspace / "src"
+    src.mkdir()
+    (src / "pool.py").write_text("MAX_POOL = 20\n", encoding="utf-8")
+    passage = json.loads(
+        cli(
+            "set",
+            SUBJECT,
+            "pool_ceiling",
+            "20",
+            "--evidence-file",
+            "src/pool.py#MAX_POOL = 20",
+            "--because",
+            "Configuration sets the pool ceiling.",
+            "--json",
+        )
+    )
+    assert passage["status"] == "accepted", passage
+    passage_id = passage["changes"][-1]["claim"]
+    before = json.loads(cli("get", SUBJECT, "--json"))["card"]
+    assert not any(cell["predicate"] == "first_match" for cell in before["claims"])
+
+    def scan() -> tuple[str, list[dict[str, Any]]]:
+        matches = [
+            {"path": path.relative_to(workspace).as_posix(), "line": line}
+            for path in sorted((workspace / report["scope"]).rglob("*"))
+            if path.is_file()
+            for line, text in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+            if report["query"] in text
+        ]
+        observed = {**report, "matches": matches, "match_count": len(matches)}
+        save("scan-report.json", observed)
+        run = json.loads(
+            cli("procedure", "run", "audit.record-scan", save("input.json", {}), "--json")
+        )
+        assert run["status"] == "succeeded", run
+        capture = run["source_observations"][0]["capture_digest"]
+        retained = json.loads(cli("capture", "read", capture))
+        assert retained["status"] == "verified", retained
+        body = retained["material"]["body_access"]["body_base64"]
+        assert json.loads(base64.b64decode(body)) == observed
+        return capture, matches
+
+    empty, matches = scan()
+    assert matches == []
+    result = json.loads(
+        cli(
+            "set",
+            SUBJECT,
+            "first_match",
+            "--none",
+            "--capture",
+            empty,
+            "--because",
+            "The complete src/ scan returned zero matches.",
+            "--json",
+        )
+    )
+    assert result["status"] == "accepted", result
+    negative = result["changes"][-1]
+    assert negative["verdict"] == "supported", negative
+    absence_id = negative["claim"]
+    accepted = json.loads(cli("get", SUBJECT, "--json"))["card"]
+    (field,) = [cell for cell in accepted["claims"] if cell["predicate"] == "first_match"]
+    assert field["value"] == []
+    assert field["nones"] == [{"claim": absence_id, "verdict": "supported"}]
+    assert not any(item["subject_identity"] == f"Claim:{absence_id}" for item in next_items())
+
+    (src / "new_caller.py").write_text("legacy_helper()\n", encoding="utf-8")
+    assert not {f"Claim:{passage_id}", f"Claim:{absence_id}"} & {
+        item["subject_identity"] for item in next_items()
+    }
+
+    changed, matches = scan()
+    assert matches == [{"path": "src/new_caller.py", "line": 1}]
+    assert changed != empty
+    cli("claim", "attest", absence_id, "--contradict", "--capture", changed)
+    items = next_items()
+    (finding,) = [item for item in items if item["subject_identity"] == f"Claim:{absence_id}"]
+    assert finding["reason"] == "claim_contradicting_evidence_available", finding
+    assert finding["detail"]["attestation_basis"] == "new_capture", finding
+    assert finding["detail"]["capture_digest"] == changed, finding
+    assert not any(item["subject_identity"] == f"Claim:{passage_id}" for item in items)
+
+    (src / "pool.py").write_text("MAX_POOL = 30\n", encoding="utf-8")
+    assert any(
+        (item["subject_identity"], item["reason"]) == (f"Claim:{passage_id}", "citation_drifted")
+        for item in next_items()
+    )
