@@ -210,6 +210,7 @@ def _request(
     return NextRequest(
         at=coordinate,
         evaluation_time=evaluation_time,
+        full_ids=True,
         access_profile=CoverageAccessProfile(
             profile_id="projection-test",
             permitted_access_classes=permitted,  # type: ignore[arg-type]

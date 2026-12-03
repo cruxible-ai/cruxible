@@ -289,6 +289,7 @@ def test_get_does_not_serve_a_stale_verdict_after_a_ruling_is_rewritten_in_place
                 "changes": [
                     {"op": "set", "subject": f"{KIND}/wi-1", "field": "ruling", "value": "Ruled."}
                 ],
+                "full_ids": True,
             }
         ),
         caller=caller(),

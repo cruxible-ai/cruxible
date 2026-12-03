@@ -46,7 +46,12 @@ _WORKER = textwrap.dedent(
     )
     request = WriteRequest(because="stress", changes=changes, docs=docs)
 
+    submitted_sources = []
+
     def submit(observed):
+        submitted_sources.extend(
+            [item.source_id, item.spec.path] for item in observed.sources
+        )
         return WriteOutcome(
             status="accepted", coordinate=GetCoordinate(git_oid="a" * 12, generation=1)
         )
@@ -56,6 +61,7 @@ _WORKER = textwrap.dedent(
     outcome = write_workspace(request, workspace=workspace, submit=submit)
     print(json.dumps({
         "catalogued": [[item.name, item.written] for item in outcome.catalogued],
+        "registered": submitted_sources,
         "docs": [
             [doc.written, None if doc.refusal is None else doc.refusal.code]
             for doc in outcome.docs
@@ -102,14 +108,21 @@ def test_parallel_processes_lose_no_entries_and_raise_no_spurious_conflicts(
         assert report["docs"] == [[True, None], [True, None]], report
         assert all(written for _, written in report["catalogued"]), report
 
-    # Zero lost entries: every cited file and every notes file is catalogued once.
-    entries = yaml.safe_load((workspace / ".cruxible" / "files.yaml").read_text())["entries"]
-    locators = [item["locator"] for item in entries]
+    # Writes register workspace sources in the ledger payload without mutating
+    # `.cruxible/files.yaml`; deterministic source_ids agree across all writers.
+    assert not (workspace / ".cruxible" / "files.yaml").exists()
+    by_locator: dict[str, set[str]] = {}
+    by_name: dict[str, set[str]] = {}
+    for report in reports:
+        for source_id, locator in report["registered"]:
+            by_locator.setdefault(locator, set()).add(source_id)
+            by_name.setdefault(source_id, set()).add(locator)
     notes = [f"notes/own-{index}.md" for index in range(_WRITERS)] + [
         f"notes/pair-{index}.md" for index in range(_WRITERS // 2)
     ]
-    assert sorted(locators) == sorted([*relatives, *notes])
-    assert len({item["name"] for item in entries}) == len(entries)
+    assert sorted(by_locator) == sorted([*relatives, *notes])
+    assert all(len(ids) == 1 for ids in by_locator.values()), by_locator
+    assert all(len(paths) == 1 for paths in by_name.values()), by_name
 
     # Both writers' sections are in each shared notes file.
     for pair in range(_WRITERS // 2):

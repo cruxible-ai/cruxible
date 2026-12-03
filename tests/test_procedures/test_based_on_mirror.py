@@ -98,7 +98,8 @@ def test_mirror_retirement_leaves_a_based_on_judgment_live_and_stale(tmp_path: P
     after = parse_claim(tree[judgment_path], path=judgment_path)
     assert after.lifecycle.state == "live"
     found = service_playbill_next(
-        instance, request=NextRequest(evaluation_time=AT, access_profile=_access())
+        instance,
+        request=NextRequest(evaluation_time=AT, full_ids=True, access_profile=_access()),
     )
     rows = [row for row in found.items if row.reason == "claim_dependency_stale"]
     assert [row.subject_identity for row in rows] == [judgment.identity.qualified]

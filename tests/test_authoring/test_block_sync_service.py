@@ -208,6 +208,7 @@ def _next(instance: PlaybillInstance, observation: object):  # type: ignore[no-u
         request=NextRequest(
             at=AcceptedCoordinate.from_internal(instance.accepted_coordinate()),
             evaluation_time=EVALUATION_TIME,
+            full_ids=True,
             access_profile=ACCESS_PROFILE,
             workspace_observation=NextWorkspaceObservation.model_validate(observation),
         ),
