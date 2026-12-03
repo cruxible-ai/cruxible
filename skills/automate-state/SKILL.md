@@ -5,7 +5,7 @@ description: Author or adapt requested Cruxible Procedures, Lines, Triggers, Man
 
 # Automate state
 
-> Primary path: `cruxible` CLI, typed Python SDK (`cruxible python`, `cruxible stub` -> `.cruxible/world.pyi`), and Workspace Floor (`.cruxible/floor/`); MCP is optional for MCP-only clients (compact read payloads). Install with `uv tool install cruxible` or `pip install cruxible`.
+> Primary path: `cruxible` CLI, typed Python SDK (`cruxible python`, `cruxible stub --out .cruxible/world.pyi`), and Workspace Floor (`.cruxible/floor/`); MCP is optional for MCP-only clients (compact read payloads). Install with `uv tool install cruxible` or `pip install cruxible`.
 
 Procedures and Lines keep accepted state aligned with reality. Normative Claims
 hold hypotheses, baselines, criteria, and verdicts; Procedures gather
@@ -28,7 +28,7 @@ authority.
 Read `cruxible orient`, `.cruxible/floor/changes/INDEX` (recent accepted
 generations newest-first), and the relevant definitions before adding
 automation. Register governed sources feeding automation with
-`cruxible source add PATH [PATH ...]` (or `--id ID PATH`, or `--uri URL
+`cruxible source add PATH [PATH ...]` (or `--id ID PATH`, or `--id ID --uri URL
 --provider NAME` for remote sources) and `cruxible source ingest PATH` for
 CAS-backed immutable snapshots up to 16 MiB. A kit's Procedures and its
 automation template's Lines are a starting point to adapt, replace or extend.

@@ -10,7 +10,7 @@ of these holds:
 
 Otherwise a governed Document points to the source, or the governed source
 registry tracks it directly (`cruxible source add PATH [PATH ...]` for
-workspace files, `--id ID PATH` for an explicit source ID, `--uri URL
+workspace files, `--id ID PATH` for an explicit source ID, `--id ID --uri URL
 --provider NAME` for remote sources, and `cruxible source ingest PATH` for
 CAS-backed immutable snapshots up to 16 MiB, with `--replace` advancing a named
 slot and triggering incremental `citation_drifted`). Cite a file passage,

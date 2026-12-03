@@ -20,9 +20,10 @@ Pick the surface by what the agent can run:
      (`cruxible orient`, `cruxible next`, `cruxible query`, `cruxible get`,
      `cruxible backlinks`, `cruxible source`, `cruxible proposal review`,
      `cruxible proposal approve`).
-   - **Typed Python SDK** as the primary authoring surface: `cruxible stub`
-     writes `.cruxible/world.pyi` (also kept current by `init` and floor
-     delivery) so the instance's kinds, fields and enum members are checked in
+   - **Typed Python SDK** as the primary authoring surface: `cruxible init`
+     and floor delivery keep `.cruxible/world.pyi` current (or run
+     `cruxible stub --out .cruxible/world.pyi`; bare `cruxible stub` prints to
+     stdout) so the instance's kinds, fields and enum members are checked in
      the editor or pyright, not at the daemon; `Cruxible.connect()` and
      `cx.world()` accept Python values (`define()`, `AuthoredSection`,
      `based_on`) instead of raw JSON shapes. `cruxible python script.py` (or
@@ -185,9 +186,9 @@ change what is advertised; the credential's tier still gates every call.
 human-readable `kind/id#field` refs and 12-hex `CLM-` short handles). After
 `cruxible init` or `cruxible context use`, commands need no flags.
 
-**Python.** `cruxible-client` is the typed SDK (`cruxible stub` writes
-`.cruxible/world.pyi`, or `cruxible python --check script.py` checks against
-it):
+**Python.** `cruxible-client` is the typed SDK (`cruxible stub --out
+.cruxible/world.pyi` writes the workspace stub for editors, and `cruxible python
+--check script.py` checks against the runner's cached per-instance stub):
 
 ~~~python
 from cruxible_client import Cruxible
@@ -392,12 +393,13 @@ Cheapest first ([Asking questions](asking-questions.md)):
   `kind/id`, a 12-hex `CLM-` handle, a definition such as
   `ClaimType:catalog.part.fits`, a proposal ID), with `--detail
   evidence|why|history|dependents|proof` going deeper. `cruxible get
-  kind/id#field --detail dependents` returns every downstream dependent Claim
-  (`based_on` / `derived_from`) without manual graph crawling.
+  kind/id#field --detail dependents` returns bounded downstream dependent
+  Claims (`based_on` / `derived_from`, default up to 50 nodes and 10 levels,
+  flagging truncation if cut) without manual graph crawling.
 - **Human-readable Claim refs and 12-hex handles**: `kind/id#field` refs work
   across `get`, `next`, `query`, `backlinks`, and floor cards/INDEX. Default
   CLI, SDK, and MCP output prints 12-hex `CLM-` short handles; pass
-  `--full-ids` (SDK `full_ids=True`) when full 32-hex IDs are needed.
+  `--full-ids` on the CLI when full 32-hex IDs are needed.
 - **File and section reverse citations (`backlinks`)**:
   - `cruxible backlinks --file PATH` (or source ID) lists every live Claim
     citing that file across whole-file, line-span, anchor, snapshot, and
@@ -429,7 +431,7 @@ in the SDK).
   than managed primarily through `.cruxible/files.yaml`:
   - `cruxible source add PATH [PATH ...]` registers one or more workspace files
     atomically with auto-derived IDs; pass `--id ID PATH` for an explicit
-    source ID, or `--uri URL --provider NAME` for a remote source.
+    source ID, or `--id ID --uri URL --provider NAME` for a remote source.
   - `cruxible source ingest PATH` uploads an external local file (UTF-8 or
     binary, up to 16 MiB) into CAS as an immutable snapshot (`--replace`
     advances a named slot and triggers incremental `citation_drifted`); inline

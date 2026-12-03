@@ -5,7 +5,7 @@ description: Assess a project that has no Cruxible instance or vocabulary yet, r
 
 # Survey a project
 
-> Primary path: `cruxible` CLI, typed Python SDK (`cruxible python`, `cruxible stub` -> `.cruxible/world.pyi`), and Workspace Floor (`.cruxible/floor/`); MCP is optional for MCP-only clients (compact read payloads). Install with `uv tool install cruxible` or `pip install cruxible`.
+> Primary path: `cruxible` CLI, typed Python SDK (`cruxible python`, `cruxible stub --out .cruxible/world.pyi`), and Workspace Floor (`.cruxible/floor/`); MCP is optional for MCP-only clients (compact read payloads). Install with `uv tool install cruxible` or `pip install cruxible`.
 
 A survey answers two questions before anything is written:
 
@@ -103,7 +103,7 @@ from typing import TYPE_CHECKING, cast
 from cruxible_client import Cruxible, FileEvidence, SectionEvidence
 
 if TYPE_CHECKING:
-    from world import World  # .cruxible/world.pyi, as `cruxible python --check` provides it
+    from world import World  # cached stub provided by `cruxible python --check`
 
 with Cruxible.connect() as cx:
     w = cast("World", cx.world())
@@ -119,13 +119,14 @@ with Cruxible.connect() as cx:
     print(w.write(db, pool, because="Seed: first cited decisions", dry_run=True))
 ~~~
 
-Check it first with `cruxible python --check seed.py` (refresh
-`.cruxible/world.pyi` anytime with `cruxible stub`; the cast is what lets the
-checker catch a kind, field or enum value the vocabulary does not have), run it
-with `dry_run=True`, then again without, or use `cruxible write FILE` when
-working shell-only. Register workspace files proactively with
-`cruxible source add PATH [PATH ...]` (or `--id ID PATH` for an explicit source
-ID, `--uri URL --provider NAME` for remote sources) and upload external local
+Check it first with `cruxible python --check seed.py` (refresh editor stub
+`.cruxible/world.pyi` anytime with `cruxible stub --out .cruxible/world.pyi`;
+the cast is what lets the checker catch a kind, field or enum value the
+vocabulary does not have), run it with `dry_run=True`, then again without, or
+use `cruxible write FILE` when working shell-only. Register workspace files
+proactively with `cruxible source add PATH [PATH ...]` (or `--id ID PATH` for
+an explicit source ID, `--id ID --uri URL --provider NAME` for remote sources)
+and upload external local
 files as immutable CAS-backed snapshots (up to 16 MiB) with
 `cruxible source ingest PATH` (`--replace` advances a named slot and triggers
 incremental `citation_drifted`); `.cruxible/files.yaml` is only an optional

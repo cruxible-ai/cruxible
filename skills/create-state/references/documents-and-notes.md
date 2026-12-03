@@ -22,8 +22,7 @@ governed source registry in the accepted ledger:
 
 ~~~text
 $ cruxible source add --id fitment docs/fitment.md
-accepted (generation 2, 4de2da8e1fc9)
-  source fitment (workspace: docs/fitment.md)
+Accepted Source:fitment
 ~~~
 
 The source ID is a stable handle mapped to the file's workspace path, so
@@ -428,14 +427,12 @@ the two kinds, and a mismatched argument refuses with which is which:
 
   ~~~text
   $ cruxible source add docs/fitment-review.md
-  accepted (generation 14, 2d6011f047c5)
-    source doc-docs-fitment-review.md (workspace: docs/fitment-review.md)
+  Accepted Source:doc-docs-fitment-review.md-33671a52e1f3
   $ cruxible link docs/fitment-review.md --guides ClaimType:catalog.part.fits
-  doc-docs-fitment-review.md: guides ClaimType:catalog.part.fits (admitted)
-  Declared Document doc-docs-fitment-review.md on its catalog entry
+  doc-docs-fitment-review.md-33671a52e1f3: guides ClaimType:catalog.part.fits (admitted)
+  Declared Document doc-docs-fitment-review.md-33671a52e1f3 on its catalog entry
   Proposal: sha256:e973524e…
   landed: accepted at 263de78e00c3
-  Recorded in files.yaml; files propose keeps these links
   ~~~
 
   Without registering the file first, the link refuses and names the repair:

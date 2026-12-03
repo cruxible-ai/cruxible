@@ -5,7 +5,7 @@ description: Diagnose requested questions about Cruxible state, evidence, propos
 
 # Review state
 
-> Primary path: `cruxible` CLI, typed Python SDK (`cruxible python`, `cruxible stub` -> `.cruxible/world.pyi`), and Workspace Floor (`.cruxible/floor/`); MCP is optional for MCP-only clients (compact read payloads). Install with `uv tool install cruxible` or `pip install cruxible`.
+> Primary path: `cruxible` CLI, typed Python SDK (`cruxible python`, `cruxible stub --out .cruxible/world.pyi`), and Workspace Floor (`.cruxible/floor/`); MCP is optional for MCP-only clients (compact read payloads). Install with `uv tool install cruxible` or `pip install cruxible`.
 
 An instance describes its own vocabulary through `cruxible orient` (the
 index), ClaimType descriptions (`cruxible get ClaimType:NAME`), named queries,
