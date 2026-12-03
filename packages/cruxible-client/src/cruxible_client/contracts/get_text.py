@@ -274,13 +274,14 @@ def provider_operation_line(row: dict[str, Any]) -> str:
 
 
 def backlink_line(link: Any, *, file_paths: Mapping[str, str] | None = None) -> str:
-    """One backlink row; a cited section names its file by workspace path (``file_shown``)."""
+    """One backlink row; a cited file or section prints its workspace path (``file_shown``)."""
 
-    where = (
-        ""
-        if link.file is None
-        else f" {file_shown(link.file, file_paths)}#{'/'.join(link.section or ())}"
-    )
+    if link.file is None:
+        where = ""
+    elif link.section:
+        where = f" {file_shown(link.file, file_paths)}#{'/'.join(link.section)}"
+    else:
+        where = f" {file_shown(link.file, file_paths)}"
     extra = [
         item
         for item in (

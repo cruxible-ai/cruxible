@@ -236,8 +236,9 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
     "cruxible_backlinks": (
         "Use to find what points into one thing: ref a Subject (kind/id) for the notes "
         "about it and the workspace sections its Claims cite; a ClaimType or Procedure for "
-        "the Documents that guide it; file and section for the Claims resting on that "
-        "section. Section rows say drift: changed_since_cited, unchanged or unknown."
+        "the Documents that guide it; file alone for all live Claims citing that file or "
+        "governed source; file and section for the Claims resting on that section. "
+        "Section rows say drift: changed_since_cited, unchanged or unknown."
     ),
     "cruxible_get": (
         "Use when you have a reference to one thing (any form ref lists, or Trigger:/"

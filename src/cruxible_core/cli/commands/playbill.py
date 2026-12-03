@@ -8307,6 +8307,15 @@ def link(
 @playbill_group.command("backlinks")
 @click.argument("ref", required=False)
 @click.option(
+    "--file",
+    "file_ref",
+    default=None,
+    help=(
+        "PATH or source_id: live Claims citing that file or governed source "
+        "(whole-file, line-span, anchor, snapshot, or section; instead of REF)."
+    ),
+)
+@click.option(
     "--section",
     "section_ref",
     default=None,
@@ -8327,6 +8336,7 @@ def link(
 @handle_errors
 def backlinks(
     ref: str | None,
+    file_ref: str | None,
     section_ref: str | None,
     limit: int,
     cursor: str | None,
@@ -8334,20 +8344,24 @@ def backlinks(
     workspace_root: str,
     output_json: bool,
 ) -> None:
-    """What points into REF: notes and cited sections of a Subject, guidance of a ClaimType.
+    """What points into REF, --file PATH, or --section FILE#Heading/Path.
 
     REF is a Subject (kind/id) -- the notes about it, Documents linked about
     it, and the workspace sections its live Claims cite -- or a ClaimType or
-    Procedure: the Documents that guide it. --section FILE#Heading/Path lists
-    the live Claims resting on that section. Each section row says whether it
-    changed since it was cited, against the file in the workspace now.
+    Procedure: the Documents that guide it. --file PATH (or source_id) lists
+    every live Claim citing that workspace file or governed source across
+    whole-file, line-span, anchor, snapshot, and section citations. --section
+    FILE#Heading/Path lists the live Claims resting on that section. Each
+    section row says whether it changed since it was cited, against the file
+    in the workspace now.
     """
 
     from cruxible_client.authoring.backlink_sections import observe_drift, section_source
     from cruxible_client.contracts.backlinks import BacklinksRequest
 
-    if (ref is None) == (section_ref is None):
-        raise click.UsageError("pass REF, or --section FILE#Heading/Path")
+    targets = sum(item is not None for item in (ref, file_ref, section_ref))
+    if targets != 1:
+        raise click.UsageError("pass REF, --file PATH, or --section FILE#Heading/Path")
     workspace = Path(workspace_root)
     section_parts: tuple[str, tuple[str, ...]] | None = None
     if section_ref is not None:
@@ -8359,7 +8373,11 @@ def backlinks(
 
     def _run_backlinks(client: Any, instance_id: str) -> tuple[Any, Mapping[str, str]]:
         fields: dict[str, Any] = {"ref": ref}
-        if section_parts is not None:
+        if file_ref is not None:
+            fields = {
+                "file": section_source(workspace, file_ref, client=client, instance_id=instance_id),
+            }
+        elif section_parts is not None:
             src_path, heading = section_parts
             fields = {
                 "file": section_source(workspace, src_path, client=client, instance_id=instance_id),

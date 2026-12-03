@@ -4226,9 +4226,10 @@ class Cruxible:
 
         ``ref`` a Subject: the notes about it, Documents linked about it, and the
         workspace sections its live Claims cite. ``ref`` a ClaimType or
-        Procedure: the Documents that guide it. ``file`` and ``section``: the
-        live Claims resting on that section. Section rows carry ``drift``
-        against the workspace file as it is now.
+        Procedure: the Documents that guide it. ``file`` alone: the live Claims
+        citing that file or governed source across all citation kinds. ``file``
+        and ``section``: the live Claims resting on that section. Section rows
+        carry ``drift`` against the workspace file as it is now.
         Next: ``cx.get(link.source)``; ``next_cursor`` continues a cut page.
         """
 
