@@ -13,7 +13,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, TypeVar, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -1615,6 +1615,7 @@ def playbill_submit_approval(
     attestation: ApprovalAttestation,
     hold: bool = False,
     reviewed_candidate_digest: str | None = None,
+    workspace_observation: dict[str, Any] | None = None,
 ) -> contracts.ProposalApprovalResult:
     """Submit one approval; it activates the candidate when it completes it.
 
@@ -1635,6 +1636,7 @@ def playbill_submit_approval(
             "cruxible_compiler_upgrade", instance_id=instance_id
         ),
         reviewed_candidate_digest=reviewed_candidate_digest,
+        workspace_observation=workspace_observation,
     )
     return (
         contracts.ProposalRecompiled.model_validate(result.model_dump(mode="json"))
@@ -1648,6 +1650,8 @@ def playbill_submit_approval(
 def playbill_activate(
     instance_id: str,
     proposal_id: str,
+    *,
+    workspace_observation: dict[str, Any] | None = None,
 ) -> contracts.ProposalActivationResult:
     check_permission("cruxible_proposal_activate", instance_id=instance_id)
     activated_by = _governed_actor_id(instance_id)
@@ -1655,6 +1659,7 @@ def playbill_activate(
         get_playbill_manager().get(instance_id),
         proposal_id=proposal_id,
         activated_by=activated_by,
+        workspace_observation=workspace_observation,
     )
     return (
         contracts.ProposalRecompiled.model_validate(result.model_dump(mode="json"))

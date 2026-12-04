@@ -146,17 +146,21 @@ def repin(
     instance_id = _require_instance_id()
 
     def _run_repin(client: CruxibleClient) -> RepinOutcome:
-        from cruxible_client.authoring.workspace import observe_next_workspace_with_coverage
-        from cruxible_core.cli.commands.read_commands import _local_workspace_root
+        outcome = client.repin(instance_id, request=request)
+        if outcome.refused and outcome.required_workspace_sources:
+            from cruxible_client.authoring.workspace import observe_next_workspace_with_coverage
+            from cruxible_core.cli.commands.read_commands import _local_workspace_root
 
-        ws = _local_workspace_root().workspace_root or Path.cwd().resolve()
-        observed, _scanned = observe_next_workspace_with_coverage(
-            client,
-            instance_id,
-            ws,
-        )
-        effective = request.model_copy(update={"workspace_observation": observed})
-        return client.repin(instance_id, request=effective)
+            ws = _local_workspace_root().workspace_root or Path.cwd().resolve()
+            observed, _scanned = observe_next_workspace_with_coverage(
+                client,
+                instance_id,
+                ws,
+                only_source_ids=frozenset(outcome.required_workspace_sources),
+            )
+            effective = request.model_copy(update={"workspace_observation": observed})
+            outcome = client.repin(instance_id, request=effective)
+        return outcome
 
     outcome = _dispatch_cli(
         _run_repin,

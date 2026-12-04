@@ -1204,6 +1204,7 @@ class CruxibleClient:
         attestation: Mapping[str, Any],
         hold: bool = False,
         reviewed_candidate_digest: str | None = None,
+        workspace_observation: Mapping[str, Any] | None = None,
     ) -> contracts.ProposalApprovalResult:
         """Submit one approval; the daemon activates a candidate it completes.
 
@@ -1214,13 +1215,16 @@ class CruxibleClient:
         and whether its members are identical. Without it the successor comes
         back as a ``ProposalRecompiled``, which records no approval.
         """
+        payload: dict[str, Any] = {
+            "attestation": dict(attestation),
+            "hold": hold,
+            **_reviewed(reviewed_candidate_digest),
+        }
+        if workspace_observation is not None:
+            payload["workspace_observation"] = dict(workspace_observation)
         response = self._client.post(
             f"/api/v1/{instance_id}/proposals/{proposal_id}/approvals",
-            json={
-                "attestation": dict(attestation),
-                "hold": hold,
-                **_reviewed(reviewed_candidate_digest),
-            },
+            json=payload,
         )
         _refuse_unbindable(response, proposal_id, reviewed_candidate_digest)
         if response.is_success and response.json().get("tag") == "cruxible-proposal-recompiled-v1":
@@ -1238,6 +1242,7 @@ class CruxibleClient:
         signer: Callable[[dict[str, Any]], Mapping[str, Any]],
         include_body: bool = False,
         hold: bool = False,
+        workspace_observation: Mapping[str, Any] | None = None,
     ) -> contracts.ProposalApprovalResult:
         challenge = self.prepare_approval(
             instance_id,
@@ -1250,12 +1255,23 @@ class CruxibleClient:
             proposal_id,
             attestation=signer(dict(challenge.statement)),
             hold=hold,
+            workspace_observation=workspace_observation,
         )
 
     def activate_proposal(
-        self, instance_id: str, proposal_id: str
+        self,
+        instance_id: str,
+        proposal_id: str,
+        *,
+        workspace_observation: Mapping[str, Any] | None = None,
     ) -> contracts.ProposalActivationResult:
-        response = self._client.post(f"/api/v1/{instance_id}/proposals/{proposal_id}/activate")
+        kwargs: dict[str, Any] = {}
+        if workspace_observation is not None:
+            kwargs["json"] = {"workspace_observation": dict(workspace_observation)}
+        response = self._client.post(
+            f"/api/v1/{instance_id}/proposals/{proposal_id}/activate",
+            **kwargs,
+        )
         if response.is_success and response.json().get("tag") == "cruxible-proposal-recompiled-v1":
             return self._parse_model(response, contracts.ProposalRecompiled)
         return self._parse_model(response, contracts.ActivationReceipt)

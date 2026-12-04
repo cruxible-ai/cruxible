@@ -601,3 +601,279 @@ def test_finding5_upstream_workspace_citation_drift_blocks_repin(
     assert refused.value.outcome.refusal is not None
     assert refused.value.outcome.blocked[0].reason == "retired_or_unverified"
     assert refused.value.outcome.blocked[0].edges[0].reason == "upstream_workspace_citation_drifted"
+
+
+def test_finding5_pending_workspace_repin_refuses_settlement_after_file_drift_or_delete(
+    playbill_http: tuple[Any, str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Residual #5: pending workspace-backed repin refuses settlement after file edit or delete."""
+
+    from cruxible_client.authoring.signing import LocalEd25519ApprovalSigner
+    from cruxible_client.contracts.attestations import ApprovalStatement
+    from cruxible_client.contracts.errors import ProposalStale
+    from cruxible_core.service.evidence.evidence import BodyAccessContext
+    from cruxible_core.service.proposals.review import service_prepare_playbill_approval
+
+    http, instance_id, reviewer_key_path = playbill_http
+    cx, instance, workspace = _context(playbill_http, tmp_path)
+    _define_workspace_backed_field(instance, "ws_note")
+    cx.refresh()
+
+    policy_file = workspace / "docs" / "settle_policy.md"
+    policy_file.parent.mkdir(parents=True, exist_ok=True)
+    original_bytes = b"# Settlement Policy\nRule: stay anchored.\nFooter.\n"
+    policy_file.write_bytes(original_bytes)
+
+    w_up = cx.set(f"{KIND}/wi-1", "status", "ready", because="Seed upstream.")
+    up_id = _full_claim_id(instance, w_up.changes[0].claim or "")
+    w_down = cx.set(
+        f"{KIND}/wi-2",
+        "ws_note",
+        "anchored-at-settle",
+        evidence=FileEvidence.from_lines("docs/settle_policy.md", 1, 2),
+        based_on=[up_id],
+        because="Seed workspace-backed downstream.",
+    )
+    down_id = _full_claim_id(instance, w_down.changes[0].claim or "")
+    _revise_meaning_preserving(instance, up_id, note="meaning-preserving-v2")
+    cx.refresh()
+
+    reviewer_record = next(
+        p for p in instance.trust_root.principals if p.principal_id == "reviewer"
+    )
+    reviewer_signer = LocalEd25519ApprovalSigner.open(
+        signer_id="reviewer",
+        private_key_path=reviewer_key_path,
+        expected_public_key=reviewer_record.public_key,
+        forbidden_roots=(workspace, instance.root),
+    )
+
+    transport = CruxibleClient(base_url="http://cruxible")
+    transport._client = http  # type: ignore[assignment]
+    cx_reviewer = cx
+
+    # Plan two pending workspace-backed repin proposals (accept="never") while file is clean.
+    pending_approve = cx.repin(
+        targets=[down_id],
+        accept="never",
+        because="Repin for approval drift check.",
+    )
+    assert pending_approve.status == "awaiting_approval" and pending_approve.proposal is not None
+    pid_approve = pending_approve.proposal.proposal_id
+
+    pending_activate = cx.repin(
+        targets=[down_id],
+        accept="never",
+        because="Repin for activation drift check.",
+    )
+    assert pending_activate.status == "awaiting_approval" and pending_activate.proposal is not None
+    pid_activate = pending_activate.proposal.proposal_id
+
+    # Hold approval on pending_activate while file is still clean.
+    rev_activate = cx_reviewer.proposal(pid_activate).review()
+    held = cx_reviewer.proposal(pid_activate).approve(
+        signer=reviewer_signer, reviewed=rev_activate, hold=True
+    )
+    assert getattr(held, "not_activated", None) == "held"
+
+    head_before = instance.accepted_coordinate().git_oid
+
+    # 1. Raw HTTP approval and activation WITHOUT workspace_observation must fail closed
+    # and report required_workspace_sources.
+    challenge = service_prepare_playbill_approval(
+        instance,
+        proposal_id=pid_approve,
+        signer_id="reviewer",
+        access=BodyAccessContext(principal_id="reviewer"),
+    )
+    raw_attestation = reviewer_signer.sign(ApprovalStatement.model_validate(challenge.statement))
+    with pytest.raises(ProposalStale) as raw_app_exc:
+        transport.submit_approval(
+            instance_id,
+            pid_approve,
+            attestation=raw_attestation.model_dump(mode="json"),
+        )
+    assert raw_app_exc.value.reason == "cruxible.repin.workspace_observation_required"
+    assert raw_app_exc.value.required_workspace_sources
+    assert instance.accepted_coordinate().git_oid == head_before
+
+    with pytest.raises(ProposalStale) as raw_act_exc:
+        transport.activate_proposal(instance_id, pid_activate)
+    assert raw_act_exc.value.reason == "cruxible.repin.workspace_observation_required"
+    assert raw_act_exc.value.required_workspace_sources
+    assert instance.accepted_coordinate().git_oid == head_before
+
+    # 2. Edit the cited workspace file AFTER planning and BEFORE approval / activation!
+    policy_file.write_bytes(b"# Settlement Policy\nRule: EDITED AFTER PLANNING.\nFooter.\n")
+
+    rev_approve = cx_reviewer.proposal(pid_approve).review()
+    with pytest.raises(ProposalStale) as sdk_app_drift:
+        cx_reviewer.proposal(pid_approve).approve(signer=reviewer_signer, reviewed=rev_approve)
+    assert sdk_app_drift.value.reason == "cruxible.repin.citation_drifted"
+    assert instance.accepted_coordinate().git_oid == head_before
+
+    with pytest.raises(ProposalStale) as sdk_act_drift:
+        cx_reviewer.activate(pid_activate)
+    assert sdk_act_drift.value.reason == "cruxible.repin.citation_drifted"
+    assert instance.accepted_coordinate().git_oid == head_before
+
+    # CLI proposal approve and proposal activate must ALSO refuse drifted workspace file.
+    monkeypatch.setattr("cruxible_core.cli.commands._common._get_client", lambda: transport)
+    monkeypatch.setenv("CRUXIBLE_CLI_CONTEXT_PATH", str(tmp_path / "cli-context.json"))
+    monkeypatch.setenv("CRUXIBLE_APPROVAL_KEY_DIR", str(reviewer_key_path.parent))
+    monkeypatch.chdir(workspace)
+    runner = CliRunner()
+    prefix = ["--server-url", "http://cruxible", "--instance-id", instance_id]
+
+    cli_act_drift = runner.invoke(cli, [*prefix, "proposal", "activate", pid_activate, "--json"])
+    assert cli_act_drift.exit_code != 0
+    assert instance.accepted_coordinate().git_oid == head_before
+
+    cli_app_drift = runner.invoke(
+        cli,
+        [*prefix, "proposal", "approve", pid_approve, "--signer-id", "reviewer", "--yes", "--json"],
+    )
+    assert cli_app_drift.exit_code != 0
+    assert instance.accepted_coordinate().git_oid == head_before
+
+    # 3. Delete the cited workspace file AFTER planning: both SDK approve and activate refuse.
+    policy_file.unlink()
+    with pytest.raises(ProposalStale) as sdk_app_del:
+        cx_reviewer.proposal(pid_approve).approve(signer=reviewer_signer, reviewed=rev_approve)
+    assert sdk_app_del.value.reason == "cruxible.repin.citation_drifted"
+    assert instance.accepted_coordinate().git_oid == head_before
+
+    with pytest.raises(ProposalStale) as sdk_act_del:
+        cx_reviewer.activate(pid_activate)
+    assert sdk_act_del.value.reason == "cruxible.repin.citation_drifted"
+    assert instance.accepted_coordinate().git_oid == head_before
+
+    # 4. Restore exact cited bytes: activation of the held proposal succeeds cleanly!
+    policy_file.write_bytes(original_bytes)
+    settled = cx_reviewer.activate(pid_activate)
+    assert getattr(settled, "status", None) == "accepted"
+    assert instance.accepted_coordinate().git_oid != head_before
+
+
+def test_finding6_targeted_repin_observes_only_affected_workspace_sources_across_two_sizes(
+    playbill_http: tuple[Any, str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Residual #6: targeted SDK repin reads O(affected) workspace sources at N=2 vs N=20."""
+
+    from cruxible_client.authoring import workspace as workspace_mod
+
+    cx, instance, workspace = _context(playbill_http, tmp_path)
+    _define_workspace_backed_field(instance, "ws_note")
+    cx.refresh()
+
+    # Seed one non-workspace pair and one workspace-backed pair.
+    target_file = workspace / "docs" / "target_only.md"
+    target_file.parent.mkdir(parents=True, exist_ok=True)
+    target_file.write_bytes(b"Target line one.\nTarget line two.\n")
+
+    w_up_plain = cx.set(f"{KIND}/wi-1", "status", "ready", because="Plain upstream.")
+    up_plain = _full_claim_id(instance, w_up_plain.changes[0].claim or "")
+    w_down_plain = cx.set(
+        f"{KIND}/wi-2",
+        "status",
+        "ready",
+        based_on=[up_plain],
+        because="Plain downstream.",
+    )
+    down_plain = _full_claim_id(instance, w_down_plain.changes[0].claim or "")
+
+    w_down_ws = cx.set(
+        f"{KIND}/wi-2",
+        "ws_note",
+        "target-ws",
+        evidence=FileEvidence.from_lines("docs/target_only.md", 1, 2),
+        based_on=[up_plain],
+        because="Workspace-backed downstream.",
+    )
+    down_ws = _full_claim_id(instance, w_down_ws.changes[0].claim or "")
+
+    # Helper to add unrelated workspace-cited Claims on distinct files.
+    def _add_unrelated_workspace_claims(start_idx: int, end_idx: int) -> None:
+        for idx in range(start_idx, end_idx):
+            rel = f"docs/unrelated_{idx}.md"
+            path = workspace / rel
+            path.write_bytes(f"Unrelated doc {idx} line 1.\nLine 2.\n".encode())
+            cx.set(
+                f"{KIND}/wi-1",
+                "ws_note",
+                f"unrelated-val-{idx}",
+                evidence=FileEvidence.from_lines(rel, 1, 2),
+                contend=(idx > 0),
+                because=f"Unrelated workspace claim {idx}.",
+            )
+
+    def _measure_targeted() -> dict[str, int]:
+        list_calls = 0
+        file_reads = 0
+        coverage_obs = 0
+        orig_list = cx._client.list_sources
+        orig_read = workspace_mod.read_projection_source
+        orig_cov = cx._client.resolve_coverage
+
+        def _count_list(*args: Any, **kwargs: Any) -> Any:
+            nonlocal list_calls
+            list_calls += 1
+            return orig_list(*args, **kwargs)
+
+        def _count_read(path: Path) -> bytes:
+            nonlocal file_reads
+            file_reads += 1
+            return orig_read(path)
+
+        def _count_cov(*args: Any, **kwargs: Any) -> Any:
+            nonlocal coverage_obs
+            obs = kwargs.get("observations")
+            if obs is not None:
+                coverage_obs += len(obs)
+            return orig_cov(*args, **kwargs)
+
+        monkeypatch.setattr(cx._client, "list_sources", _count_list)
+        monkeypatch.setattr(workspace_mod, "read_projection_source", _count_read)
+        monkeypatch.setattr(cx._client, "resolve_coverage", _count_cov)
+
+        # 1. Targeted non-workspace repin dry-run: zero workspace I/O.
+        plain_out = cx.repin(targets=[down_plain], because="Plain dry-run.", dry_run=True)
+        assert plain_out.status == "would_accept"
+        plain_list, plain_reads, plain_cov = list_calls, file_reads, coverage_obs
+
+        # 2. Targeted workspace-backed repin dry-run: strictly O(1) affected source.
+        list_calls = file_reads = coverage_obs = 0
+        ws_out = cx.repin(targets=[down_ws], because="Workspace dry-run.", dry_run=True)
+        assert ws_out.status == "would_accept"
+        monkeypatch.undo()
+        return {
+            "plain_list": plain_list,
+            "plain_reads": plain_reads,
+            "plain_cov": plain_cov,
+            "ws_list": list_calls,
+            "ws_reads": file_reads,
+            "ws_cov": coverage_obs,
+        }
+
+    # Size N=2 unrelated workspace-cited files.
+    _add_unrelated_workspace_claims(0, 2)
+    _revise_meaning_preserving(instance, up_plain, note="v2")
+    cx.refresh()
+    small = _measure_targeted()
+
+    # Grow to N=20 unrelated workspace-cited files (10x).
+    _add_unrelated_workspace_claims(2, 20)
+    cx.refresh()
+    large = _measure_targeted()
+
+    assert small == large
+    assert small["plain_list"] == 0
+    assert small["plain_reads"] == 0
+    assert small["plain_cov"] == 0
+    assert small["ws_list"] == 1
+    assert small["ws_reads"] == 1
+    assert small["ws_cov"] == 1

@@ -651,15 +651,45 @@ def handle_playbill_submit_approval(
     hold: bool = False,
     reviewed_candidate_digest: str | None = None,
 ) -> contracts.ProposalApprovalResult:
+    from cruxible_client.contracts.errors import ProposalStale
+
     public_attestation = ApprovalAttestation.model_validate(attestation)
+    attestation_payload = public_attestation.model_dump(mode="json")
+
+    def _submit(client: CruxibleClient) -> contracts.ProposalApprovalResult:
+        try:
+            return client.submit_approval(
+                instance_id,
+                proposal_id,
+                attestation=attestation_payload,
+                hold=hold,
+                reviewed_candidate_digest=reviewed_candidate_digest,
+            )
+        except ProposalStale as exc:
+            workspace = optional_mcp_workspace_root()
+            if (
+                workspace is None
+                or exc.reason != "cruxible.repin.workspace_observation_required"
+                or not exc.required_workspace_sources
+            ):
+                raise
+            observed, _scanned = observe_next_workspace_with_coverage(
+                client,
+                instance_id,
+                workspace,
+                only_source_ids=frozenset(exc.required_workspace_sources),
+            )
+            return client.submit_approval(
+                instance_id,
+                proposal_id,
+                attestation=attestation_payload,
+                hold=hold,
+                reviewed_candidate_digest=reviewed_candidate_digest,
+                workspace_observation=observed,
+            )
+
     return _daemon_call(
-        lambda client: client.submit_approval(
-            instance_id,
-            proposal_id,
-            attestation=public_attestation.model_dump(mode="json"),
-            hold=hold,
-            reviewed_candidate_digest=reviewed_candidate_digest,
-        ),
+        _submit,
         operation_name="cruxible_proposal_approve_submit",
     )
 
@@ -828,8 +858,33 @@ def handle_playbill_activate(
 ) -> contracts.ProposalActivationResult:
     """Activation is a daemon act; the daemon's trigger delivers the floor."""
 
+    from cruxible_client.contracts.errors import ProposalStale
+
+    def _activate(client: CruxibleClient) -> contracts.ProposalActivationResult:
+        try:
+            return client.activate_proposal(instance_id, proposal_id)
+        except ProposalStale as exc:
+            workspace = optional_mcp_workspace_root()
+            if (
+                workspace is None
+                or exc.reason != "cruxible.repin.workspace_observation_required"
+                or not exc.required_workspace_sources
+            ):
+                raise
+            observed, _scanned = observe_next_workspace_with_coverage(
+                client,
+                instance_id,
+                workspace,
+                only_source_ids=frozenset(exc.required_workspace_sources),
+            )
+            return client.activate_proposal(
+                instance_id,
+                proposal_id,
+                workspace_observation=observed,
+            )
+
     return _daemon_call(
-        lambda client: client.activate_proposal(instance_id, proposal_id),
+        _activate,
         operation_name="cruxible_proposal_activate",
     )
 

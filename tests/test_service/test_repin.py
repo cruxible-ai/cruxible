@@ -2063,29 +2063,60 @@ def test_finding6_repin_work_scales_with_affected_not_unrelated_population(
         bulk_warm = _repin(instance, all_stale=True, dry_run=True)
         assert bulk_warm.status == "would_accept"
         assert bulk_warm.summary.repinned == 1
+        bulk_warm_events = event_pair_reads
+        bulk_warm_atts = att_rows_returned
+
+        # 4. Contradicting new_capture door event on the TARGET Claim exercises _DoorFold
+        # and must read ONLY that Claim's law locations, never unrelated Claim-law history.
+        from cruxible_core.indexes.history.history_index import HistoryReader
+
+        signed_contradict = _sign_claim_attestation(
+            instance, owner_key, d_id, case_dir, stance="contradict"
+        )
+        service_append_claim_attestation(
+            instance,
+            request=ClaimAttestationAppendRequest(attestation=signed_contradict),
+            actor_id="owner",
+        )
+        law_locations_returned = 0
+        orig_law_locations = HistoryReader.claim_law_locations
+
+        def _counting_law_locations(self: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal law_locations_returned
+            rows = orig_law_locations(self, *args, **kwargs)
+            law_locations_returned += len(rows)
+            return rows
+
+        monkeypatch.setattr(HistoryReader, "claim_law_locations", _counting_law_locations)
+        event_pair_reads = 0
+        att_rows_returned = 0
+        contradicted = _repin(instance, targets=(d_id,), dry_run=True)
+        assert contradicted.refused
+        assert contradicted.refusal is not None
+        assert contradicted.refusal.code == "cruxible.repin.contradicting_evidence"
         return {
             "targeted_events": targeted_events,
             "targeted_atts": targeted_atts,
             "bulk_cold_events": bulk_cold_events,
             "bulk_cold_atts": bulk_cold_atts,
-            "bulk_warm_events": event_pair_reads,
-            "bulk_warm_atts": att_rows_returned,
+            "bulk_warm_events": bulk_warm_events,
+            "bulk_warm_atts": bulk_warm_atts,
+            "contradicted_events": event_pair_reads,
+            "contradicted_atts": att_rows_returned,
+            "contradicted_law_locations": law_locations_returned,
         }
 
     small = _measure("scale-small", 2)
     large = _measure("scale-large", 20)
-    assert (
-        small
-        == large
-        == {
-            "targeted_events": 0,
-            "targeted_atts": 0,
-            "bulk_cold_events": 0,
-            "bulk_cold_atts": 0,
-            "bulk_warm_events": 0,
-            "bulk_warm_atts": 0,
-        }
-    )
+    assert small == large
+    assert small["targeted_events"] == 0
+    assert small["targeted_atts"] == 0
+    assert small["bulk_cold_events"] == 0
+    assert small["bulk_cold_atts"] == 0
+    assert small["bulk_warm_events"] == 0
+    assert small["bulk_warm_atts"] == 0
+    assert small["contradicted_law_locations"] > 0
+    assert small["contradicted_law_locations"] == large["contradicted_law_locations"]
 
 
 def _make_cosign_helpers(

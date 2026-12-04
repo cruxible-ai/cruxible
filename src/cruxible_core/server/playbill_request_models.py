@@ -149,6 +149,13 @@ class ApprovalRequest(_StrictPlaybillRequest):
     #: The candidate digest the signer reviewed: the approval then settles that
     #: candidate or refuses, naming the proposal that took its place at the head.
     reviewed_candidate_digest: str | None = None
+    #: Scoped workspace observation verifying affected workspace citations on repin settlement.
+    workspace_observation: dict[str, Any] | None = None
+
+
+class ActivateProposalRequest(_StrictPlaybillRequest):
+    #: Scoped workspace observation verifying affected workspace citations on repin settlement.
+    workspace_observation: dict[str, Any] | None = None
 
 
 class ReviewRequest(_StrictPlaybillRequest):

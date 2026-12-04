@@ -231,6 +231,14 @@ class RepinOutcome(_StrictRepinModel):
     proposal: WriteProposalRef | None = Field(default=None, exclude_if=_omit_none)
     approval: ApprovalNeeded | None = Field(default=None, exclude_if=_omit_none)
     refusal: WriteRefusal | None = Field(default=None, exclude_if=_omit_none)
+    required_workspace_sources: tuple[str, ...] = Field(
+        default=(),
+        exclude_if=_omit_empty,
+        description=(
+            "Affected workspace source IDs requiring a client workspace_observation before "
+            "this repin can be evaluated and committed."
+        ),
+    )
     hint: str | None = Field(default=None, exclude_if=_omit_none)
     next: str | None = Field(default=None, exclude_if=_omit_none)
 

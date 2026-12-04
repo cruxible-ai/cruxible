@@ -79,6 +79,7 @@ from cruxible_core.runtime import playbill_api
 from cruxible_core.runtime.admission import FLOOR_ADMISSION
 from cruxible_core.server.config import resolve_server_settings
 from cruxible_core.server.playbill_request_models import (
+    ActivateProposalRequest,
     ApprovalChallengeRequest,
     ApprovalRequest,
     AuditRequest,
@@ -684,6 +685,7 @@ def submit_approval(
         attestation=req.attestation,
         hold=req.hold,
         reviewed_candidate_digest=req.reviewed_candidate_digest,
+        workspace_observation=req.workspace_observation,
     )
 
 
@@ -694,8 +696,13 @@ def submit_approval(
 def activate_proposal(
     instance_id: str,
     proposal_id: str,
+    req: Annotated[ActivateProposalRequest | None, Body()] = None,
 ) -> contracts.ProposalActivationResult:
-    return playbill_api.playbill_activate(resolve_server_instance_id(instance_id), proposal_id)
+    return playbill_api.playbill_activate(
+        resolve_server_instance_id(instance_id),
+        proposal_id,
+        workspace_observation=None if req is None else req.workspace_observation,
+    )
 
 
 @router.post("/{instance_id}/captures/read", response_model=CaptureRead)

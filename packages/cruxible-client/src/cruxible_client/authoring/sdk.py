@@ -3738,7 +3738,26 @@ class Cruxible:
         Next: ``cx.at(receipt.accepted_coordinate)`` to read exactly what was accepted.
         """
 
-        receipt = self._client.activate_proposal(self._instance_id, proposal_id)
+        try:
+            receipt = self._client.activate_proposal(self._instance_id, proposal_id)
+        except api.errors.ProposalStale as exc:
+            if (
+                exc.reason != "cruxible.repin.workspace_observation_required"
+                or not exc.required_workspace_sources
+            ):
+                raise
+            observed, _scanned = observe_next_workspace_with_coverage(
+                self._client,
+                self._instance_id,
+                self._workspace_root,
+                only_source_ids=frozenset(exc.required_workspace_sources),
+                resolve_coordinate=lambda: self._client.whoami(self._instance_id).coordinate,
+            )
+            receipt = self._client.activate_proposal(
+                self._instance_id,
+                proposal_id,
+                workspace_observation=observed,
+            )
         if isinstance(receipt, api.ActivationReceipt):
             self._observe_activation(receipt)
         return receipt
@@ -4804,12 +4823,6 @@ class Cruxible:
             normalized_targets = tuple(_repin_target(item) for item in targets)
 
         upstream_ref = None if from_upstream is None else _repin_target(from_upstream)
-        workspace_observation, _scanned = observe_next_workspace_with_coverage(
-            self._client,
-            self._instance_id,
-            self._workspace_root,
-            resolve_coordinate=lambda: self._client.whoami(self._instance_id).coordinate,
-        )
         request = RepinRequest(
             targets=normalized_targets,
             all_stale=all_stale,
@@ -4821,9 +4834,20 @@ class Cruxible:
             at=self._write_at(at),
             surface="sdk",
             full_coordinate=True,
-            workspace_observation=workspace_observation,
         )
         outcome = self._client.repin(self._instance_id, request=request)
+        if outcome.refused and outcome.required_workspace_sources:
+            workspace_observation, _scanned = observe_next_workspace_with_coverage(
+                self._client,
+                self._instance_id,
+                self._workspace_root,
+                only_source_ids=frozenset(outcome.required_workspace_sources),
+                resolve_coordinate=lambda: self._client.whoami(self._instance_id).coordinate,
+            )
+            outcome = self._client.repin(
+                self._instance_id,
+                request=request.model_copy(update={"workspace_observation": workspace_observation}),
+            )
         pinned = outcome.accepted_coordinate
         if outcome.status == "accepted" and pinned is not None:
             self._observe_read(_coordinate(pinned), expected=None)

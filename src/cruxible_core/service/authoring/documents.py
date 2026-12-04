@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 import structlog
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -389,6 +389,7 @@ def service_submit_playbill_approval(
     may_activate: bool = False,
     may_activate_compiler_upgrade: bool = False,
     reviewed_candidate_digest: str | None = None,
+    workspace_observation: dict[str, Any] | None = None,
 ) -> ApprovalReceipt | ActivationReceipt | ProposalRecompiled:
     """Verify and persist one public attestation; activate when it completes the candidate.
 
@@ -440,6 +441,7 @@ def service_submit_playbill_approval(
             proposal,
             approver=proposal.admission.actor_id != authenticated_submitter,
             triggered_by=authenticated_submitter,
+            workspace_observation=workspace_observation,
         )
         if recompiled is not None:
             if (
@@ -464,6 +466,7 @@ def service_submit_playbill_approval(
                     instance,
                     proposal_id=recompiled.proposal_id,
                     activated_by=authenticated_submitter,
+                    workspace_observation=workspace_observation,
                 )
             return recompiled
     if reviewed_candidate_digest not in (None, candidate.candidate_digest):
@@ -523,6 +526,7 @@ def service_submit_playbill_approval(
                 base=repin_base,
                 candidate_tree=repin_tree,
                 inherited_members=inherited_members,
+                workspace_observation=workspace_observation,
             )
     evidence = instance.proposal_evidence()
     # One lock, held from the store write through the note's own read-back. The
@@ -572,7 +576,10 @@ def service_submit_playbill_approval(
         # Activation advertises the workspace and requests the mirror itself.
         try:
             activation = service_activate_playbill_proposal(
-                instance, proposal_id=proposal_id, activated_by=authenticated_submitter
+                instance,
+                proposal_id=proposal_id,
+                activated_by=authenticated_submitter,
+                workspace_observation=workspace_observation,
             )
         except ProposalStale as exc:
             if exc.reason is not None and (
@@ -929,6 +936,7 @@ def service_activate_playbill_proposal(
     activated_by: str,
     mandate_digest: str | None = None,
     handoff: SettlementHandoff | None = None,
+    workspace_observation: dict[str, Any] | None = None,
 ) -> ActivationReceipt | ProposalRecompiled:
     """Activate once, recompiling once if a head race invalidated the candidate."""
     from cruxible_core.service.proposals.recompile import lowering_origin
@@ -941,6 +949,7 @@ def service_activate_playbill_proposal(
             activated_by=activated_by,
             mandate_digest=mandate_digest,
             handoff=handoff,
+            workspace_observation=workspace_observation,
             _before_activate=before_activate,
         )
     except (ProposalStale, SettlementIntegrityError) as exc:
@@ -967,6 +976,7 @@ def service_activate_playbill_proposal(
         proposal_id=proposal_id,
         activated_by=activated_by,
         mandate_digest=mandate_digest,
+        workspace_observation=workspace_observation,
         _before_activate=before_activate,
     )
 
@@ -978,6 +988,7 @@ def _activate_candidate(
     activated_by: str,
     mandate_digest: str | None = None,
     handoff: SettlementHandoff | None = None,
+    workspace_observation: dict[str, Any] | None = None,
     _recompiled: bool = False,
     _before_activate: Callable[
         [AcceptedProjectionCoordinate, CandidateRecord, Mapping[str, bytes]], None
@@ -1017,7 +1028,12 @@ def _activate_candidate(
             # Landing it at the head would withdraw it and readmit it: activation
             # changes nothing about a proposal that may not settle yet.
             _refuse_unmet_approval(instance, proposal, candidate)
-        recompiled = _recompile_for_review(instance, proposal, triggered_by=activated_by)
+        recompiled = _recompile_for_review(
+            instance,
+            proposal,
+            triggered_by=activated_by,
+            workspace_observation=workspace_observation,
+        )
         if recompiled is None:
             from cruxible_core.service.proposals.staleness import (
                 render_stale_paths,
@@ -1043,6 +1059,7 @@ def _activate_candidate(
             proposal_id=recompiled.proposal_id,
             activated_by=activated_by,
             mandate_digest=mandate_digest,
+            workspace_observation=workspace_observation,
             _recompiled=True,
             _before_activate=_before_activate,
         )
@@ -1127,6 +1144,7 @@ def _activate_candidate(
                     base=coord,
                     candidate_tree=candidate_tree,
                     inherited_members=inherited_members,
+                    workspace_observation=workspace_observation,
                 )
                 yield
 
@@ -1192,6 +1210,7 @@ def _recompile_for_review(
     *,
     approver: bool = False,
     triggered_by: str | None = None,
+    workspace_observation: dict[str, Any] | None = None,
 ) -> ProposalRecompiled | None:
     """Recompile a stale proposal an approval met; ``approver``: not its author.
 
@@ -1225,15 +1244,20 @@ def _recompile_for_review(
         if not approver:
             raise
         raise readmit_refused(instance, source, exc, approver=True) from exc
-    from cruxible_core.service.authoring.repin import inherited_backing_members_for_proposal
+    from cruxible_core.service.authoring.repin import (
+        active_repin_workspace_observation,
+        inherited_backing_members_for_proposal,
+        required_workspace_sources_for_inherited_members,
+    )
     from cruxible_core.service.proposals.proposals import holds_claim_type_closure
 
     try:
-        has_inherited_backing = bool(inherited_backing_members_for_proposal(instance, source))
+        inherited_members = inherited_backing_members_for_proposal(instance, source)
     except ProposalStale as exc:
         if not approver:
             raise
         raise readmit_refused(instance, source, exc, approver=True) from exc
+    has_inherited_backing = bool(inherited_members)
 
     if (origin is None or origin.admission.procedure_operation is None) and not (
         origin is not None and (holds_claim_type_closure(source) or has_inherited_backing)
@@ -1249,8 +1273,25 @@ def _recompile_for_review(
         landed = _land_exact_bytes_for_review(instance, source, triggered_by=triggered_by)
         if landed is not None:
             return landed
+    if has_inherited_backing and workspace_observation is None:
+        required_sources = required_workspace_sources_for_inherited_members(
+            instance,
+            base=instance.accepted_coordinate(),
+            inherited_members=inherited_members,
+        )
+        if required_sources:
+            raise ProposalStale(
+                source.admission.proposal_id,
+                reason="cruxible.repin.workspace_observation_required",
+                detail=(
+                    "Fresh workspace observation is required to verify affected workspace "
+                    "citations before recompiling or settling this repin proposal."
+                ),
+                required_workspace_sources=required_sources,
+            )
     try:
-        recompiled = recompile_proposal(instance, source, triggered_by=triggered_by)
+        with active_repin_workspace_observation(workspace_observation):
+            recompiled = recompile_proposal(instance, source, triggered_by=triggered_by)
     except ProposalStale as exc:
         if not approver:
             raise

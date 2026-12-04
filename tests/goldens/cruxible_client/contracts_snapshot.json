@@ -105955,6 +105955,23 @@
             "type": "array"
           }
         },
+        "required_workspace_sources": {
+          "default": [],
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "required_workspace_sources",
+          "required": false,
+          "schema": {
+            "default": [],
+            "description": "Affected workspace source IDs requiring a client workspace_observation before this repin can be evaluated and committed.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Required Workspace Sources",
+            "type": "array"
+          }
+        },
         "status": {
           "has_default": false,
           "has_default_factory": false,
@@ -106602,6 +106619,15 @@
               "$ref": "#/$defs/RepinClaimOutcome"
             },
             "title": "Repinned",
+            "type": "array"
+          },
+          "required_workspace_sources": {
+            "default": [],
+            "description": "Affected workspace source IDs requiring a client workspace_observation before this repin can be evaluated and committed.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Required Workspace Sources",
             "type": "array"
           },
           "status": {

@@ -4974,13 +4974,58 @@ def _approve_one(
             current_candidate_digest=statement.payload_digest,
         )
     attestation = signer.sign(statement)
+    attestation_payload = attestation.model_dump(mode="json")
+
+    def _submit_with_scoped_workspace(
+        client: CruxibleClient,
+        instance_id: str,
+        target_proposal_id: str,
+        payload: dict[str, Any],
+        *,
+        reviewed_digest: str | None = None,
+    ) -> contracts.ProposalApprovalResult:
+        from cruxible_client.contracts.errors import ProposalStale
+
+        try:
+            return client.submit_approval(
+                instance_id,
+                target_proposal_id,
+                attestation=payload,
+                hold=hold,
+                reviewed_candidate_digest=reviewed_digest,
+            )
+        except ProposalStale as exc:
+            if (
+                exc.reason != "cruxible.repin.workspace_observation_required"
+                or not exc.required_workspace_sources
+            ):
+                raise
+            from cruxible_client.authoring.workspace import observe_next_workspace_with_coverage
+            from cruxible_core.cli.commands.read_commands import _local_workspace_root
+
+            ws = _local_workspace_root().workspace_root or Path.cwd().resolve()
+            observed, _scanned = observe_next_workspace_with_coverage(
+                client,
+                instance_id,
+                ws,
+                only_source_ids=frozenset(exc.required_workspace_sources),
+            )
+            return client.submit_approval(
+                instance_id,
+                target_proposal_id,
+                attestation=payload,
+                hold=hold,
+                reviewed_candidate_digest=reviewed_digest,
+                workspace_observation=observed,
+            )
+
     result = _server_call(
-        lambda client, instance_id: client.submit_approval(
+        lambda client, instance_id: _submit_with_scoped_workspace(
+            client,
             instance_id,
             resolved_id,
-            attestation=attestation.model_dump(mode="json"),
-            hold=hold,
-            reviewed_candidate_digest=candidate_digest,
+            attestation_payload,
+            reviewed_digest=candidate_digest,
         ),
         command_name="cruxible proposal approve",
     )
@@ -5002,11 +5047,11 @@ def _approve_one(
         ) -> contracts.ProposalApprovalResult:
             challenge = client.prepare_approval(instance_id, landed, signer_id=resolved_signer)
             statement = ApprovalStatement.model_validate(challenge.statement)
-            return client.submit_approval(
+            return _submit_with_scoped_workspace(
+                client,
                 instance_id,
                 landed,
-                attestation=signer.sign(statement).model_dump(mode="json"),
-                hold=hold,
+                signer.sign(statement).model_dump(mode="json"),
             )
 
         result = _server_call(_approve_landed, command_name="cruxible proposal approve")
@@ -5537,11 +5582,38 @@ def activate_proposal(proposal_id: str, output_brief: bool, output_json: bool) -
     projection block the change left stale.
     """
 
+    def _activate_with_scoped_workspace(
+        client: CruxibleClient, instance_id: str
+    ) -> contracts.ProposalActivationResult:
+        from cruxible_client.contracts.errors import ProposalStale
+
+        resolved = client.resolve_proposal_selector(instance_id, proposal_id).proposal_id
+        try:
+            return client.activate_proposal(instance_id, resolved)
+        except ProposalStale as exc:
+            if (
+                exc.reason != "cruxible.repin.workspace_observation_required"
+                or not exc.required_workspace_sources
+            ):
+                raise
+            from cruxible_client.authoring.workspace import observe_next_workspace_with_coverage
+            from cruxible_core.cli.commands.read_commands import _local_workspace_root
+
+            ws = _local_workspace_root().workspace_root or Path.cwd().resolve()
+            observed, _scanned = observe_next_workspace_with_coverage(
+                client,
+                instance_id,
+                ws,
+                only_source_ids=frozenset(exc.required_workspace_sources),
+            )
+            return client.activate_proposal(
+                instance_id,
+                resolved,
+                workspace_observation=observed,
+            )
+
     result = _server_call(
-        lambda client, instance_id: client.activate_proposal(
-            instance_id,
-            client.resolve_proposal_selector(instance_id, proposal_id).proposal_id,
-        ),
+        _activate_with_scoped_workspace,
         command_name="cruxible proposal activate",
     )
     if output_brief:

@@ -24,7 +24,11 @@ from cruxible_client.contracts.candidates import (
     candidate_digest,
 )
 from cruxible_client.contracts.canonical import canonical_bytes
-from cruxible_client.contracts.errors import ReviewedCandidateChanged, SigningKeyError
+from cruxible_client.contracts.errors import (
+    ProposalStale,
+    ReviewedCandidateChanged,
+    SigningKeyError,
+)
 from cruxible_client.contracts.repair_spelling import render_repair
 from cruxible_client.contracts.types import PrincipalRecord
 
@@ -274,13 +278,38 @@ def approve_reviewed(
     except (ValueError, InvalidSignature, AttributeError) as exc:
         raise ApprovalReviewMismatch("Signer returned an invalid or substituted approval") from exc
     expected_digest = approval_digest(attestation).tagged
-    raw_receipt = cx._client.submit_approval(
-        cx._instance_id,
-        proposal_id,
-        attestation=attestation.model_dump(mode="json"),
-        hold=hold,
-        reviewed_candidate_digest=reviewed.candidate_digest,
-    )
+    attestation_payload = attestation.model_dump(mode="json")
+    try:
+        raw_receipt = cx._client.submit_approval(
+            cx._instance_id,
+            proposal_id,
+            attestation=attestation_payload,
+            hold=hold,
+            reviewed_candidate_digest=reviewed.candidate_digest,
+        )
+    except ProposalStale as exc:
+        if (
+            exc.reason != "cruxible.repin.workspace_observation_required"
+            or not exc.required_workspace_sources
+        ):
+            raise
+        from cruxible_client.authoring.workspace import observe_next_workspace_with_coverage
+
+        observed, _scanned = observe_next_workspace_with_coverage(
+            cx._client,
+            cx._instance_id,
+            cx._workspace_root,
+            only_source_ids=frozenset(exc.required_workspace_sources),
+            resolve_coordinate=lambda: cx._client.whoami(cx._instance_id).coordinate,
+        )
+        raw_receipt = cx._client.submit_approval(
+            cx._instance_id,
+            proposal_id,
+            attestation=attestation_payload,
+            hold=hold,
+            reviewed_candidate_digest=reviewed.candidate_digest,
+            workspace_observation=observed,
+        )
     if isinstance(raw_receipt, api.ProposalRecompiled):
         if raw_receipt.source_proposal_id != proposal_id:
             raise ApprovalReviewMismatch("Recompilation receipt names a different source")

@@ -14,6 +14,7 @@ from cruxible_client.contracts.errors import (
     ProposalNotFoundError,
     ProposalReviewOptionsInvalid,
     ProposalSelectorAmbiguousError,
+    ProposalStale,
     ReadRefusalError,
     SinceRequestInvalid,
 )
@@ -273,6 +274,22 @@ def response_to_error(status: int, body: ErrorResponse) -> CoreError:
         exc = ProposalSelectorAmbiguousError(
             str(context.get("selector", "unknown")),
             tuple(str(item) for item in context.get("candidates", [])),
+            message=body.message,
+        )
+    elif body.error_type == "ProposalStale":
+        raw_sources = context.get("required_workspace_sources")
+        required_sources = (
+            tuple(str(item) for item in raw_sources) if isinstance(raw_sources, list) else ()
+        )
+        exc = ProposalStale(
+            str(context.get("proposal_id", "unknown")),
+            reason=(
+                str(context["recompile_reason"])
+                if context.get("recompile_reason") is not None
+                else None
+            ),
+            detail=str(context["detail"]) if context.get("detail") is not None else None,
+            required_workspace_sources=required_sources,
             message=body.message,
         )
     elif body.error_type == "PermissionDeniedError":

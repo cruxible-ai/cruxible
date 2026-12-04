@@ -156,7 +156,7 @@ from cruxible_core.service.authoring.write_verbs import (
     _requires_approval,
 )
 from cruxible_core.service.change_preview import compact_coordinate, preview_guards
-from cruxible_core.service.claims.claims import _claim_law_evidence_by_artifact_index
+from cruxible_core.service.claims.claims import claim_law_evidence_by_artifact_for_path
 from cruxible_core.service.discovery.claim_status import ClaimStatus, claim_resolution_statuses
 from cruxible_core.service.discovery.field_names import resolve_field_in
 from cruxible_core.service.discovery.next import (
@@ -272,6 +272,38 @@ class _RepinPlan:
     strict_whole_subject_refusal: bool = False
 
 
+class _PerPathClaimLawMap(Mapping[tuple[str, str], Any]):
+    """Lazy per-path Claim law lookup backed by ``claim_law_evidence_by_artifact_for_path``.
+
+    Avoids scanning every accepted Claim law account across the instance when
+    ``_DoorFold`` evaluates a contradicting ``new_capture`` observation on one Claim.
+    """
+
+    def __init__(self, instance: PlaybillInstance, *, at: AcceptedProjectionCoordinate) -> None:
+        self._instance = instance
+        self._at = at
+        self._by_path: dict[str, dict[tuple[str, str], Any]] = {}
+
+    def _for_path(self, path: str) -> dict[tuple[str, str], Any]:
+        cached = self._by_path.get(path)
+        if cached is None:
+            cached = claim_law_evidence_by_artifact_for_path(self._instance, at=self._at, path=path)
+            self._by_path[path] = cached
+        return cached
+
+    def __getitem__(self, key: tuple[str, str]) -> Any:
+        return self._for_path(key[0])[key]
+
+    def get(self, key: tuple[str, str], default: Any = None) -> Any:
+        return self._for_path(key[0]).get(key, default)
+
+    def __iter__(self) -> Iterator[tuple[str, str]]:
+        return iter(())
+
+    def __len__(self) -> int:
+        return 0
+
+
 class _RepinPlanner:
     """Plan, classify, and verify one atomic based-on repin closure in O(affected)."""
 
@@ -283,7 +315,6 @@ class _RepinPlanner:
         read_at: AcceptedProjectionCoordinate,
         evaluation_time: datetime,
         request: RepinRequest,
-        check_workspace_citations: bool = True,
     ) -> None:
         self.instance = instance
         self.head = head
@@ -291,7 +322,6 @@ class _RepinPlanner:
         self.read_at = read_at
         self.evaluation_time = evaluation_time
         self.request = request
-        self.check_workspace_citations = check_workspace_citations
         self.read_context = ClaimVerdictReadContext(instance, head)
         self.head_tree = self.read_context.tree
         self.vocabulary: QueryVocabulary = load_query_vocabulary(instance, head)
@@ -310,10 +340,50 @@ class _RepinPlanner:
         self._workspace_observation_parsed: bool = False
         self._workspace_observation: NextWorkspaceObservation | None = None
         self._workspace_observation_invalid: bool = False
+        self._required_workspace_sources: set[str] = set()
+        self._unobserved_workspace_claims: set[str] = set()
         self._upstream_health: dict[str, tuple[bool, str | None]] = {}
         self._own_evidence_failure: dict[
             str, tuple[RepinBlockedReason, str, str | None] | None
         ] = {}
+
+    @property
+    def required_workspace_sources(self) -> tuple[str, ...]:
+        return tuple(
+            sorted(self._required_workspace_sources, key=lambda item: item.encode("utf-8"))
+        )
+
+    def collect_workspace_sources(self, claim: ClaimArtifact) -> None:
+        """Record any live workspace source IDs cited by ``claim`` for scoped client observation."""
+
+        try:
+            commitments, _unavailable = claim_citation_commitments(
+                self.instance,
+                claim=claim,
+                coordinate=self.head,
+                store=self.read_context.body_store(),
+                claim_types={},
+            )
+        except CruxibleError:
+            return
+        for commitment in commitments:
+            if (
+                commitment.source_id is None
+                or commitment.source_digest is None
+                or commitment.source_kind == "snapshot"
+            ):
+                continue
+            src_raw = self.head_tree.get(source_path(commitment.source_id))
+            if src_raw is not None:
+                try:
+                    parsed_reg = parse_source(src_raw, path=source_path(commitment.source_id))
+                except SourceFormatError:
+                    continue
+                if parsed_reg.lifecycle.state == "live" and isinstance(
+                    parsed_reg.spec, (SnapshotSourceSpec, RemoteSourceSpec)
+                ):
+                    continue
+            self._required_workspace_sources.add(commitment.source_id)
 
     # -- O(1) indexed readers and caches -------------------------------------------------
 
@@ -615,12 +685,11 @@ class _RepinPlanner:
             )
             if observations:
                 if self._door_fold is None:
+                    per_path_law = _PerPathClaimLawMap(self.instance, at=self.head)
                     self._door_fold = _DoorFold(
                         self.instance,
                         self.head,
-                        law_by_artifact=lambda: _claim_law_evidence_by_artifact_index(
-                            self.instance, at=self.head
-                        ),
+                        law_by_artifact=lambda: per_path_law,
                         claim_types={},
                     )
                 for env, event_digest, current_at_append in observations:
@@ -721,7 +790,7 @@ class _RepinPlanner:
                 reason = "snapshot_citation_drifted"
                 break
 
-        if reason is None and foreign_commitments and self.check_workspace_citations:
+        if reason is None and foreign_commitments:
             workspace_commitments: list[tuple[Any, Any]] = []
             for commitment in foreign_commitments:
                 src_raw = self.head_tree.get(source_path(commitment.source_id))
@@ -740,7 +809,13 @@ class _RepinPlanner:
 
             if reason is None and workspace_commitments:
                 obs, obs_invalid = self._parse_workspace_observation()
-                if obs_invalid or obs is None:
+                if obs_invalid:
+                    reason = "workspace_citation_unobserved"
+                elif obs is None:
+                    for commitment, _reg in workspace_commitments:
+                        if commitment.source_id is not None:
+                            self._required_workspace_sources.add(commitment.source_id)
+                    self._unobserved_workspace_claims.add(cid)
                     reason = "workspace_citation_unobserved"
                 elif obs.drift_observations is not None:
                     by_cit = {d.citation_id: d for d in obs.drift_observations}
@@ -2070,6 +2145,9 @@ class _RepinPlanner:
 _ACTIVE_REPIN_PLANNER: contextvars.ContextVar[_RepinPlanner | None] = contextvars.ContextVar(
     "cruxible_active_repin_planner", default=None
 )
+_REPIN_WORKSPACE_OBSERVATION: contextvars.ContextVar[dict[str, Any] | None] = (
+    contextvars.ContextVar("cruxible_repin_workspace_observation", default=None)
+)
 
 
 @contextmanager
@@ -2079,6 +2157,19 @@ def _active_repin_planner(planner: _RepinPlanner) -> Iterator[None]:
         yield
     finally:
         _ACTIVE_REPIN_PLANNER.reset(token)
+
+
+@contextmanager
+def active_repin_workspace_observation(
+    workspace_observation: dict[str, Any] | None,
+) -> Iterator[None]:
+    """Bind a caller-supplied workspace observation across repin recompilation lowering."""
+
+    token = _REPIN_WORKSPACE_OBSERVATION.set(workspace_observation)
+    try:
+        yield
+    finally:
+        _REPIN_WORKSPACE_OBSERVATION.reset(token)
 
 
 def validate_inherited_backing_lowering(
@@ -2129,6 +2220,7 @@ def validate_inherited_backing_lowering(
             request=RepinRequest(
                 all_stale=True,
                 because="Validate inherited-backing repin lowering.",
+                workspace_observation=_REPIN_WORKSPACE_OBSERVATION.get(),
             ),
         )
 
@@ -2299,6 +2391,47 @@ def inherited_backing_members_for_proposal(
     return ()
 
 
+def required_workspace_sources_for_inherited_members(
+    instance: PlaybillInstance,
+    *,
+    base: AcceptedProjectionCoordinate,
+    inherited_members: Sequence[ClaimAuthoringPayload],
+) -> tuple[str, ...]:
+    """Return every live workspace source ID cited by ``inherited_members`` or their upstreams."""
+
+    if not inherited_members:
+        return ()
+    planner = _RepinPlanner(
+        instance,
+        head=base,
+        read_at=base,
+        evaluation_time=utc_now(),
+        request=RepinRequest(
+            all_stale=True,
+            because="Collect affected workspace sources for repin settlement.",
+        ),
+    )
+    for member in inherited_members:
+        source = member.source
+        if not isinstance(source, InheritedBackingSource):
+            continue
+        if member.revises:
+            bare = _bare_claim_id(member.revises)
+            if CLAIM_FULL_RE.fullmatch(bare):
+                pred = planner._claim(bare)
+                if pred is not None:
+                    planner.collect_workspace_sources(pred)
+                    for pin in _based_on_of(pred):
+                        up = planner._claim(pin.target.name)
+                        if up is not None:
+                            planner.collect_workspace_sources(up)
+        for expected_pin in source.expected_upstream_pins:
+            up = planner._claim(expected_pin.claim_id)
+            if up is not None:
+                planner.collect_workspace_sources(up)
+    return planner.required_workspace_sources
+
+
 def validate_repin_settlement_eligibility(
     instance: PlaybillInstance,
     *,
@@ -2307,13 +2440,15 @@ def validate_repin_settlement_eligibility(
     candidate_tree: Mapping[str, bytes],
     inherited_members: Sequence[ClaimAuthoringPayload] | None = None,
     evaluation_time: datetime | None = None,
+    workspace_observation: dict[str, Any] | None = None,
 ) -> None:
-    """Re-verify operational evidence and freshness for ``InheritedBackingSource`` members.
+    """Re-verify operational evidence, freshness, and workspace citations for repin settlement.
 
     Runs on the same-head approval path and inside ``settle_and_activate`` under the
-    settlement guard so contradicting door attestations, consequence thresholds,
-    freshness expiry, or snapshot/replay drift arriving while approval is pending
-    invalidate the plan and require a fresh repin even when Git head has not moved.
+    attestation serialization lock so contradicting door attestations, consequence
+    thresholds, freshness expiry, or workspace/snapshot citation drift arriving while
+    approval is pending invalidate the plan and refuse settlement even when Git head
+    has not moved.
     """
 
     members = (
@@ -2334,9 +2469,22 @@ def validate_repin_settlement_eligibility(
         request=RepinRequest(
             all_stale=True,
             because="Revalidate inherited-backing repin eligibility before settlement.",
+            workspace_observation=workspace_observation,
         ),
-        check_workspace_citations=False,
     )
+    if workspace_observation is not None:
+        _obs, obs_invalid = planner._parse_workspace_observation()
+        if obs_invalid:
+            raise ProposalStale(
+                proposal_id,
+                reason="cruxible.repin.workspace_observation_invalid",
+                detail=(
+                    "The supplied workspace_observation payload is not a valid "
+                    "playbill-next-workspace-observation-v1 object."
+                ),
+            )
+    needs_workspace_observation = False
+    checked_pairs: list[tuple[ClaimArtifact, tuple[InheritedBackingPin, ...]]] = []
     with _active_repin_planner(planner):
         for member in members:
             source = member.source
@@ -2389,6 +2537,7 @@ def validate_repin_settlement_eligibility(
                     f"{short_claim_id(predecessor_id)}; replan repin.",
                 )
             successor = parse_claim(successor_raw, path=c_path)
+            checked_pairs.append((predecessor, source.expected_upstream_pins))
             refusal = validate_inherited_backing_lowering(
                 instance,
                 base=base,
@@ -2400,11 +2549,42 @@ def validate_repin_settlement_eligibility(
             )
             if refusal is not None:
                 code, _element, message, _repair_kind, _repair_description = refusal
+                unobserved_here = (
+                    workspace_observation is None
+                    and code
+                    in {"cruxible.repin.citation_drifted", "cruxible.repin.retired_or_unverified"}
+                    and (
+                        predecessor.identity.name in planner._unobserved_workspace_claims
+                        or any(
+                            pin.claim_id in planner._unobserved_workspace_claims
+                            for pin in source.expected_upstream_pins
+                        )
+                    )
+                )
+                if unobserved_here:
+                    needs_workspace_observation = True
+                    continue
                 raise ProposalStale(
                     proposal_id,
                     reason=code,
                     detail=f"{message} Replan repin against the current state.",
                 )
+    if needs_workspace_observation:
+        for predecessor, expected_pins in checked_pairs:
+            planner.collect_workspace_sources(predecessor)
+            for pin in expected_pins:
+                up = planner._claim(pin.claim_id)
+                if up is not None:
+                    planner.collect_workspace_sources(up)
+        raise ProposalStale(
+            proposal_id,
+            reason="cruxible.repin.workspace_observation_required",
+            detail=(
+                "Fresh workspace observation is required to verify affected workspace citations "
+                "before approving or activating this repin proposal."
+            ),
+            required_workspace_sources=planner.required_workspace_sources,
+        )
 
 
 # -- Lowering, expectations, summary, and shortening ------------------------------------
@@ -2789,6 +2969,7 @@ def _service_repin(
         refusal: WriteRefusal,
         *,
         blocked: tuple[RepinBlockedClaim, ...] = (),
+        required_workspace_sources: tuple[str, ...] = (),
     ) -> RepinOutcome:
         return RepinOutcome(
             status=refused_status,
@@ -2797,6 +2978,7 @@ def _service_repin(
             blocked=blocked,
             summary=_repin_summary((), blocked),
             refusal=refusal,
+            required_workspace_sources=required_workspace_sources,
         )
 
     try:
@@ -2813,6 +2995,48 @@ def _service_repin(
         return make_refusal(_refusal(error))
 
     blocked_items = tuple(plan.blocked.values())
+
+    # When the caller omitted workspace_observation and any inspected Claim or upstream
+    # cites a workspace file, collect every affected workspace source ID across the
+    # planned closure and refuse before any commit so clients observe only O(affected).
+    if request.workspace_observation is None and planner.required_workspace_sources:
+        for cid in (*plan.eligible, *plan.blocked):
+            loaded = planner._claim(cid)
+            if loaded is not None:
+                planner.collect_workspace_sources(loaded)
+                for pin in _based_on_of(loaded):
+                    up = planner._claim(pin.target.name)
+                    if up is not None:
+                        planner.collect_workspace_sources(up)
+        required_sources = planner.required_workspace_sources
+        first_blocked = next(
+            (item for item in blocked_items if item.reason == "citation_drifted"),
+            blocked_items[0] if blocked_items else None,
+        )
+        refusal_code = (
+            f"cruxible.repin.{first_blocked.reason}"
+            if first_blocked is not None
+            else "cruxible.repin.citation_drifted"
+        )
+        refusal_msg = (
+            first_blocked.message
+            if first_blocked is not None
+            else "Fresh workspace observation is required to verify affected workspace citations."
+        )
+        refusal_repair = (
+            first_blocked.repair
+            if first_blocked is not None
+            else "Supply a scoped workspace_observation covering the required workspace sources."
+        )
+        return make_refusal(
+            WriteRefusal(
+                code=refusal_code,
+                message=refusal_msg,
+                repair=refusal_repair,
+            ),
+            blocked=blocked_items,
+            required_workspace_sources=required_sources,
+        )
 
     # If any explicitly named Claim target was blocked, refuse the request atomically.
     blocked_explicit = [
@@ -3066,6 +3290,7 @@ def _service_repin(
                 proposal_id=proposal_id,
                 activated_by=caller.actor.actor_id,
                 handoff=handoff,
+                workspace_observation=request.workspace_observation,
             )
         except (SettlementIntegrityError, ProposalStale) as exc:
             detail = exc.detail if isinstance(exc, ProposalStale) and exc.detail else None

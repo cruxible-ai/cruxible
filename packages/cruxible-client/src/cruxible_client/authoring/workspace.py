@@ -17,7 +17,7 @@ import shutil
 import subprocess
 import tempfile
 import unicodedata
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, Protocol, cast
 from urllib.parse import urlsplit
@@ -1712,6 +1712,7 @@ def observe_next_workspace(
     workspace: str | Path,
     *,
     skip_uncited_v1_sources: bool = False,
+    only_source_ids: Collection[str] | None = None,
 ) -> dict[str, object]:
     """Observe the configured floor and every resolvable installed catalog file.
 
@@ -1787,10 +1788,13 @@ def observe_next_workspace(
         root,
         known_source_ids=tuple(entry.name for entry in sources.file_entries),
     )
+    only_set = None if only_source_ids is None else frozenset(only_source_ids)
     source_observations: list[dict[str, str]] = []
     missing: list[dict[str, str | None]] = []
     for entry in sources.file_entries:
-        if is_v1_sources_file and entry.document_id is None:
+        if only_set is not None and entry.name not in only_set:
+            continue
+        if is_v1_sources_file and entry.document_id is None and only_set is None:
             # Governed `cruxible-sources-v1` views list all workspace sources; when a
             # live daemon is queried via `cited_only=True`, skip uncited evidence-only
             # entries so idle `next` reads zero uncited workspace files.
@@ -2271,12 +2275,15 @@ def observe_next_workspace_with_coverage(
     coordinate: contracts.AcceptedCoordinate | Mapping[str, Any] | None = None,
     access_profile: Mapping[str, Any] | None = None,
     resolve_coordinate: Callable[[], contracts.AcceptedCoordinate] | None = None,
+    only_source_ids: Collection[str] | None = None,
 ) -> tuple[dict[str, object], contracts.AcceptedCoordinate | None]:
     """Enrich next with one existing, coordinate-bound coverage-scanner read.
 
     This adapter never searches source bytes. Every accepted occurrence comes
     from the existing server coverage card; the local slice check only verifies
     that card against the exact bytes it previously sent to the sole scanner.
+    When ``only_source_ids`` is given, only those exact source IDs are queried,
+    read from disk, and sent for coverage resolution.
     """
 
     from cruxible_client.authoring.source_file import (
@@ -2285,13 +2292,18 @@ def observe_next_workspace_with_coverage(
         read_governed_sources,
         resolve_workspace_source_path,
     )
-    from cruxible_client.contracts.sources import WorkspaceSourceSpec
+    from cruxible_client.contracts.sources import SourceRegistration, WorkspaceSourceSpec
 
-    skip_v1 = observation is None and hasattr(client, "list_sources")
+    only_set = None if only_source_ids is None else frozenset(only_source_ids)
+    skip_v1 = observation is None and hasattr(client, "list_sources") and only_set is None
     base = dict(
         observation
         if observation is not None
-        else observe_next_workspace(workspace, skip_uncited_v1_sources=skip_v1)
+        else observe_next_workspace(
+            workspace,
+            skip_uncited_v1_sources=skip_v1,
+            only_source_ids=only_set,
+        )
     )
     unchecked = Path(workspace).expanduser().resolve()
     valid_workspace = workspace_directory_conflict(unchecked) is None
@@ -2300,21 +2312,39 @@ def observe_next_workspace_with_coverage(
     observed_roots = local_observed_roots(root) if valid_workspace else ()
 
     # Read ONLY cited / Document-linked / Note-linked governed workspace sources so
-    # idle `next` reads never scale with uncited workspace registrations.
+    # idle `next` reads never scale with uncited workspace registrations, or ONLY the
+    # requested `only_source_ids` via keyed lookups for scoped repin/settlement checks.
     governed_workspace_paths: dict[str, tuple[Path, str | None]] = {}
     has_governed_workspace = False
     client_supports_sources = False
     if valid_workspace and hasattr(client, "list_sources"):
         client_supports_sources = True
+        governed: dict[str, SourceRegistration] = {}
         try:
-            _coord, governed = read_governed_sources(
-                cast(Any, client),
-                instance_id,
-                source_class="workspace",
-                include_retired=False,
-                cited_only=True,
-                need_coordinate=False,
-            )
+            if only_set is not None:
+                for sid in sorted(only_set, key=lambda item: item.encode("utf-8")):
+                    page = cast(Any, client).list_sources(
+                        instance_id,
+                        source_id=sid,
+                        include_retired=False,
+                        limit=1,
+                    )
+                    if not page.items:
+                        continue
+                    reg = SourceRegistration.model_validate(
+                        page.items[0].source.model_dump(mode="json")
+                    )
+                    if reg.lifecycle.state == "live" and isinstance(reg.spec, WorkspaceSourceSpec):
+                        governed[sid] = reg
+            else:
+                _coord, governed = read_governed_sources(
+                    cast(Any, client),
+                    instance_id,
+                    source_class="workspace",
+                    include_retired=False,
+                    cited_only=True,
+                    need_coordinate=False,
+                )
         except Exception:  # noqa: BLE001 - fake/offline coverage clients fall back gracefully
             governed = {}
             client_supports_sources = False
@@ -2355,7 +2385,15 @@ def observe_next_workspace_with_coverage(
 
     entries_raw = base.get("source_observations")
     entries_list: list[dict[str, object]] = (
-        [dict(item) for item in entries_raw if isinstance(item, Mapping)]
+        [
+            dict(item)
+            for item in entries_raw
+            if isinstance(item, Mapping)
+            and (
+                only_set is None
+                or (isinstance(item.get("source_id"), str) and item["source_id"] in only_set)
+            )
+        ]
         if isinstance(entries_raw, list)
         else []
     )
@@ -2392,6 +2430,8 @@ def observe_next_workspace_with_coverage(
 
     entries = base.get("source_observations")
     if not isinstance(entries, list) or not entries:
+        if only_set is not None:
+            return base, None
         resolved_coordinate: contracts.AcceptedCoordinate | None = None
         try:
             local_sources = WorkspaceFiles(root)
@@ -2549,7 +2589,7 @@ def observe_next_workspace_with_coverage(
         enriched[source_id] for source_id in sorted(enriched, key=lambda item: item.encode("utf-8"))
     ]
     resolved_coordinate = coverage.coordinate if coordinate_matches else None
-    if resolved_coordinate is not None:
+    if resolved_coordinate is not None and only_set is None:
         projection = observe_projection_coverage(
             workspace,
             coordinate=resolved_coordinate,
