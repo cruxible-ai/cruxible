@@ -501,6 +501,27 @@ def service_submit_playbill_approval(
     )
     link = proposal.admission.readmits
     readmits = None if link is None else link.source_proposal_id
+    from cruxible_core.service.authoring.repin import (
+        inherited_backing_members_for_proposal,
+        validate_repin_settlement_eligibility,
+    )
+
+    inherited_members = inherited_backing_members_for_proposal(instance, proposal)
+    if inherited_members:
+        eval_tree_oid = proposal.evaluation.evaluated_tree_oid
+        if eval_tree_oid is None:
+            raise ProposalIntegrityError("candidate evaluation is missing its exact tree")
+        repin_base = instance.coordinate_for_oid(proposal.evaluation.evaluated_base_oid)
+        repin_tree = instance.proposal_tree(
+            eval_tree_oid, base_oid=repin_base.git_oid, proposal_id=proposal_id
+        )
+        validate_repin_settlement_eligibility(
+            instance,
+            proposal=proposal,
+            base=repin_base,
+            candidate_tree=repin_tree,
+            inherited_members=inherited_members,
+        )
     evidence = instance.proposal_evidence()
     # One lock, held from the store write through the note's own read-back. The
     # note restates the WHOLE canonical list rather than appending one signer,
@@ -551,7 +572,12 @@ def service_submit_playbill_approval(
             activation = service_activate_playbill_proposal(
                 instance, proposal_id=proposal_id, activated_by=authenticated_submitter
             )
-        except ProposalStale:
+        except ProposalStale as exc:
+            if exc.reason is not None and (
+                exc.reason.startswith("cruxible.repin.")
+                or exc.reason.startswith("cruxible.authoring.repin_")
+            ):
+                raise
             reason = "stale"
         except PermissionDeniedError:
             # The up-front check above should have caught this; kept as the
@@ -1078,6 +1104,25 @@ def _activate_candidate(
     _reconcile_proposal_notes(instance, proposal=proposal, candidate=candidate)
     if _before_activate is not None:
         _before_activate(base, candidate, candidate_tree)
+    from cruxible_core.service.authoring.repin import (
+        inherited_backing_members_for_proposal,
+        validate_repin_settlement_eligibility,
+    )
+
+    inherited_members = inherited_backing_members_for_proposal(instance, proposal)
+    before_publish: Callable[[AcceptedProjectionCoordinate], None] | None = None
+    if inherited_members:
+
+        def _guard_repin_eligibility(coord: AcceptedProjectionCoordinate) -> None:
+            validate_repin_settlement_eligibility(
+                instance,
+                proposal=proposal,
+                base=coord,
+                candidate_tree=candidate_tree,
+                inherited_members=inherited_members,
+            )
+
+        before_publish = _guard_repin_eligibility
     activation = instance.settle_and_activate(
         base=base,
         candidate_tree=candidate_tree,
@@ -1092,6 +1137,7 @@ def _activate_candidate(
         accepting_admission=AcceptingAdmission.of(proposal.admission),
         mandate_digest=mandate_digest,
         admitted=None if submitted is None else submitted.evaluation,
+        before_publish=before_publish,
     )
     if activation.status not in {"accepted", "lost_cas"}:
         raise SettlementIntegrityError("activation returned an unsupported terminal status")
@@ -1169,17 +1215,24 @@ def _recompile_for_review(
         origin = lowering_origin(instance, source)
     except ProposalStale:
         origin = None
+    from cruxible_core.service.authoring.repin import inherited_backing_members_for_proposal
     from cruxible_core.service.proposals.proposals import holds_claim_type_closure
 
     if (origin is None or origin.admission.procedure_operation is None) and not (
-        origin is not None and holds_claim_type_closure(source)
+        origin is not None
+        and (
+            holds_claim_type_closure(source)
+            or bool(inherited_backing_members_for_proposal(instance, source))
+        )
     ):
         # Nothing it touches changed since its base: the same change set lands
         # at the head by its own bytes. A Line's or Procedure's proposal
         # re-decides at the head instead, as its recompilation always has, and
         # so does an authored change set holding a ClaimType among other
-        # members (its closure is rebuilt from its retained input), exactly as
-        # its author's readmit does.
+        # members (its closure is rebuilt from its retained input) or
+        # inherited-backing repin members (whose operational evidence and
+        # freshness must be re-verified at the head), exactly as its author's
+        # readmit does.
         landed = _land_exact_bytes_for_review(instance, source, triggered_by=triggered_by)
         if landed is not None:
             return landed

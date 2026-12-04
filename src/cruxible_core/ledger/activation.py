@@ -161,15 +161,21 @@ class ActivationPublisher:
         *,
         base: AcceptedProjectionCoordinate,
         crash_hook: ActivationCrashHook | None = None,
+        before_commit: Callable[[], None] | None = None,
         on_completed: Callable[[ActivationResult], None] | None = None,
     ) -> ActivationResult:
         """Publish and optionally hand off the outcome while still excluding writers.
 
-        The callback runs after all normal publication steps, including on a
-        lost CAS. A callback failure cannot undo a committed acceptance.
-        Callbacks must not reacquire the ledger activation lock.
+        ``before_commit`` runs under the ledger activation lock immediately
+        before any Git CAS write; raising aborts publication cleanly before
+        accepted state moves. ``on_completed`` runs after all normal
+        publication steps, including on a lost CAS. A callback failure cannot
+        undo a committed acceptance. Callbacks must not reacquire the ledger
+        activation lock.
         """
         with self.ledger.activation_lock():
+            if before_commit is not None:
+                before_commit()
             result = self._activate_locked(
                 bundle,
                 projection,

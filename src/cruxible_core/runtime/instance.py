@@ -3203,6 +3203,7 @@ class PlaybillInstance:
         mandate_digest: str | None = None,
         admitted: AdmittedEvaluation | None = None,
         accepting_admission: AcceptingAdmission | None = None,
+        before_publish: Callable[[AcceptedProjectionCoordinate], None] | None = None,
     ) -> ActivationResult:
         """Publish one owned preparation and install its verified successor state.
 
@@ -3212,6 +3213,8 @@ class PlaybillInstance:
         """
         with self._state_lock, self._ledger.generation_attempt():
             previous = self._recovered
+            if before_publish is not None and previous.coordinate == base:
+                before_publish(base)
             bundle = self.prepare_generation(
                 base=base,
                 candidate_tree=candidate_tree,
@@ -3302,7 +3305,15 @@ class PlaybillInstance:
 
             try:
                 projection = publisher.prebuild(bundle, base=base)
-                activated = publisher.activate(bundle, projection, base=base, on_completed=install)
+                activated = publisher.activate(
+                    bundle,
+                    projection,
+                    base=base,
+                    before_commit=(
+                        None if before_publish is None else lambda: before_publish(base)
+                    ),
+                    on_completed=install,
+                )
             except Exception:
                 # Main may have moved before a post-CAS publication failure.
                 # Repair from authority, never install a partially published

@@ -2014,3 +2014,427 @@ def test_finding6_repin_work_scales_with_affected_not_unrelated_population(
             "bulk_warm_atts": 0,
         }
     )
+
+
+def _make_cosign_helpers(
+    instance: Any, keys: dict[str, Any], tmp_path: Path
+) -> tuple[Any, Any, Any]:
+    reviewer_key = keys["reviewer"]
+    assert reviewer_key is not None
+    reviewer_signer = LocalEd25519ApprovalSigner.open(
+        signer_id="reviewer",
+        private_key_path=reviewer_key.private_key_path,
+        expected_public_key=reviewer_key.principal.public_key,
+        forbidden_roots=(tmp_path / "workspace", instance.root),
+    )
+
+    def _approve(proposal_id: str, *, activate: bool = True) -> Any:
+        challenge = service_prepare_playbill_approval(
+            instance,
+            proposal_id=proposal_id,
+            signer_id="reviewer",
+            access=BodyAccessContext(principal_id="reviewer"),
+        )
+        approval = reviewer_signer.sign(challenge.statement)
+        return service_submit_playbill_approval(
+            instance,
+            proposal_id=challenge.proposal_id,
+            attestation=approval,
+            authenticated_submitter="reviewer",
+            activate_when_complete=activate,
+            may_activate=True,
+        )
+
+    def _cosigned_write(*changes: dict[str, Any], because: str = "Cosigned write.") -> Any:
+        out = service_playbill_write(
+            instance,
+            request=WriteRequest(changes=tuple(changes), because=because, full_ids=True),  # type: ignore[arg-type]
+            caller=ADMIN_CALLER,
+        )
+        assert out.status == "awaiting_approval", out
+        assert out.proposal is not None
+        receipt = _approve(out.proposal.proposal_id, activate=True)
+        assert getattr(receipt, "activation", None) is not None, receipt
+        assert receipt.activation.status == "accepted", receipt
+        return out
+
+    def _cosigned_meaning_preserving_revise(claim_id: str, body: bytes) -> None:
+        old_claim = _read_claim(instance, claim_id)
+        coord = AuthoringIntentCoordinator.for_instance(instance)
+        view = coord.create(
+            actor=OWNER,
+            payload=ChangeSetAuthoringPayload(
+                members=(
+                    ClaimAuthoringPayload(
+                        statement=AuthoringClaimStatement(
+                            subject=old_claim.statement.subject,
+                            predicate=old_claim.statement.predicate,
+                            qualifier=old_claim.statement.qualifier,
+                            object=old_claim.statement.object,
+                            role=old_claim.statement.role,
+                        ),
+                        rationale="Meaning-preserving re-assertion.",
+                        source=SelfSourceBody(
+                            content_base64=base64.b64encode(body).decode("ascii")
+                        ),
+                        revises=claim_id,
+                    ),
+                ),
+                rationale="Meaning-preserving re-assertion.",
+            ),
+            canonical_timestamp=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        )
+        sub = coord.submit(view.intent.intent_id, actor=OWNER)
+        assert sub.status.proposal_id is not None
+        receipt = _approve(sub.status.proposal_id, activate=True)
+        assert getattr(receipt, "activation", None) is not None
+        assert receipt.activation.status == "accepted"
+
+    return _approve, _cosigned_write, _cosigned_meaning_preserving_revise
+
+
+def test_finding4_same_head_contradicting_door_attestation_blocks_approval_and_activation(
+    tmp_path: Path,
+) -> None:
+    """Finding #4: door contradiction on same head invalidates pending repin at settlement."""
+
+    from cruxible_core.service.authoring.documents import service_activate_playbill_proposal
+
+    # Case A: contradicting door attestation on the repinned Claim itself.
+    dir_a = tmp_path / "case_a"
+    dir_a.mkdir()
+    inst_a, keys_a = _repin_world(dir_a, cosign=True)
+    approve_a, write_a, revise_a = _make_cosign_helpers(inst_a, keys_a, dir_a)
+
+    up_sub = write_a(create("u", ITEM, "up")).changes[0].subject
+    down_sub = write_a(create("d", ITEM, "down")).changes[0].subject
+    assert up_sub is not None and down_sub is not None
+    up_id = (
+        write_a({"op": "set", "subject": up_sub, "field": "status", "value": "active"})
+        .changes[0]
+        .claim
+    )
+    assert up_id is not None
+    down_id = (
+        write_a(
+            {"op": "set", "subject": down_sub, "field": "note", "value": "dep", "based_on": [up_id]}
+        )
+        .changes[0]
+        .claim
+    )
+    assert down_id is not None
+
+    revise_a(up_id, b"Meaning-preserving upstream refresh v2.")
+
+    pending_1 = _repin(inst_a, targets=(down_id,))
+    assert pending_1.status == "awaiting_approval" and pending_1.proposal is not None
+    pending_2 = _repin(inst_a, targets=(down_id,))
+    assert pending_2.status == "awaiting_approval" and pending_2.proposal is not None
+
+    # Pre-approve pending_2 BEFORE the contradiction arrives (held for later activation).
+    held = approve_a(pending_2.proposal.proposal_id, activate=False)
+    assert held.not_activated == "held"
+    head_before = inst_a.accepted_coordinate().git_oid
+
+    # Now append a contradicting door attestation on down_id (Git head DOES NOT MOVE!).
+    signed_down = _sign_claim_attestation(
+        inst_a, keys_a["owner"], down_id, dir_a, stance="contradict"
+    )
+    service_append_claim_attestation(
+        inst_a,
+        request=ClaimAttestationAppendRequest(attestation=signed_down),
+        actor_id="owner",
+    )
+    assert inst_a.accepted_coordinate().git_oid == head_before
+
+    # Approving pending_1 on the same head must refuse immediately with ProposalStale.
+    with pytest.raises(ProposalStale) as approve_exc:
+        approve_a(pending_1.proposal.proposal_id, activate=True)
+    assert approve_exc.value.reason == "cruxible.repin.contradicting_evidence"
+    assert inst_a.accepted_coordinate().git_oid == head_before
+
+    # Activating the already-approved pending_2 on the same head must refuse under settlement guard.
+    with pytest.raises(ProposalStale) as activate_exc:
+        service_activate_playbill_proposal(
+            inst_a,
+            proposal_id=pending_2.proposal.proposal_id,
+            activated_by="reviewer",
+        )
+    assert activate_exc.value.reason == "cruxible.repin.contradicting_evidence"
+    assert inst_a.accepted_coordinate().git_oid == head_before
+
+    # Case B: contradicting door attestation on the UPSTREAM Claim on the same Git head.
+    dir_b = tmp_path / "case_b"
+    dir_b.mkdir()
+    inst_b, keys_b = _repin_world(dir_b, cosign=True)
+    approve_b, write_b, revise_b = _make_cosign_helpers(inst_b, keys_b, dir_b)
+
+    up_sub_b = write_b(create("ub", ITEM, "up")).changes[0].subject
+    down_sub_b = write_b(create("db", ITEM, "down")).changes[0].subject
+    assert up_sub_b is not None and down_sub_b is not None
+    up_id_b = (
+        write_b({"op": "set", "subject": up_sub_b, "field": "status", "value": "active"})
+        .changes[0]
+        .claim
+    )
+    assert up_id_b is not None
+    down_id_b = (
+        write_b(
+            {
+                "op": "set",
+                "subject": down_sub_b,
+                "field": "note",
+                "value": "dep",
+                "based_on": [up_id_b],
+            }
+        )
+        .changes[0]
+        .claim
+    )
+    assert down_id_b is not None
+
+    revise_b(up_id_b, b"Upstream refresh v2.")
+    pending_b = _repin(inst_b, targets=(down_id_b,))
+    assert pending_b.status == "awaiting_approval" and pending_b.proposal is not None
+
+    held_b = approve_b(pending_b.proposal.proposal_id, activate=False)
+    assert held_b.not_activated == "held"
+    head_before_b = inst_b.accepted_coordinate().git_oid
+
+    # Contradict upstream Claim via door attestation without moving Git head.
+    signed_up = _sign_claim_attestation(
+        inst_b, keys_b["owner"], up_id_b, dir_b, stance="contradict"
+    )
+    service_append_claim_attestation(
+        inst_b,
+        request=ClaimAttestationAppendRequest(attestation=signed_up),
+        actor_id="owner",
+    )
+    assert inst_b.accepted_coordinate().git_oid == head_before_b
+
+    with pytest.raises(ProposalStale) as activate_b_exc:
+        service_activate_playbill_proposal(
+            inst_b,
+            proposal_id=pending_b.proposal.proposal_id,
+            activated_by="reviewer",
+        )
+    assert activate_b_exc.value.reason == "cruxible.repin.retired_or_unverified"
+    assert inst_b.accepted_coordinate().git_oid == head_before_b
+
+
+def test_finding4_same_head_freshness_expiry_blocks_approval_and_activation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding #4: freshness deadline passing on same Git head invalidates pending repin."""
+
+    from cruxible_core.service.authoring import repin as repin_mod
+    from cruxible_core.service.authoring.documents import service_activate_playbill_proposal
+
+    # Case A: repinned Claim's own freshness deadline expires while pending on same head.
+    dir_a = tmp_path / "exp_own"
+    dir_a.mkdir()
+    inst_a, keys_a = _repin_world(dir_a, cosign=True)
+    approve_a, write_a, revise_a = _make_cosign_helpers(inst_a, keys_a, dir_a)
+
+    # Define a 60-second freshness ClaimType under cosign.
+    exp_note_ct = identity_claim_type(
+        "expiring_note",
+        value_type={"type": "string"},
+        canonical_form=None,
+        predicate=f"{ITEM}.expiring_note",
+        subject_kinds=(ITEM,),
+    ).model_copy(
+        update={
+            "evidence_freshness": ClaimEvidenceFreshness(
+                stale_after=ClaimFreshnessDuration(microseconds=60_000_000),
+            )
+        }
+    )
+    coord = AuthoringIntentCoordinator.for_instance(inst_a)
+    ct_view = coord.create(
+        actor=OWNER,
+        payload=lower_authoring_input(
+            ChangeSetInput(
+                kind="change_set",
+                rationale="Add 60s freshness ClaimType.",
+                members=(ClaimTypeInput(kind="claim_type", claim_type=exp_note_ct),),
+            )
+        ),
+        canonical_timestamp=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+    )
+    ct_sub = coord.submit(ct_view.intent.intent_id, actor=OWNER)
+    assert ct_sub.status.proposal_id is not None
+    assert approve_a(ct_sub.status.proposal_id, activate=True).activation.status == "accepted"
+
+    up_sub = write_a(create("u", ITEM, "up")).changes[0].subject
+    down_sub = write_a(create("d", ITEM, "down")).changes[0].subject
+    assert up_sub is not None and down_sub is not None
+    up_id = (
+        write_a({"op": "set", "subject": up_sub, "field": "status", "value": "active"})
+        .changes[0]
+        .claim
+    )
+    assert up_id is not None
+    down_id = (
+        write_a(
+            {
+                "op": "set",
+                "subject": down_sub,
+                "field": "expiring_note",
+                "value": "fresh-now",
+                "based_on": [up_id],
+            }
+        )
+        .changes[0]
+        .claim
+    )
+    assert down_id is not None
+
+    revise_a(up_id, b"Meaning-preserving upstream refresh v2.")
+
+    pending_1 = _repin(inst_a, targets=(down_id,))
+    assert pending_1.status == "awaiting_approval" and pending_1.proposal is not None
+    pending_2 = _repin(inst_a, targets=(down_id,))
+    assert pending_2.status == "awaiting_approval" and pending_2.proposal is not None
+    assert approve_a(pending_2.proposal.proposal_id, activate=False).not_activated == "held"
+    head_before = inst_a.accepted_coordinate().git_oid
+
+    # Advance repin clock past 60s stale_after WITHOUT moving Git head.
+    expired_time = datetime.now(UTC) + timedelta(seconds=120)
+    monkeypatch.setattr(repin_mod, "utc_now", lambda: expired_time)
+
+    with pytest.raises(ProposalStale) as approve_exc:
+        approve_a(pending_1.proposal.proposal_id, activate=True)
+    assert approve_exc.value.reason == "cruxible.repin.claim_evidence_stale"
+    assert inst_a.accepted_coordinate().git_oid == head_before
+
+    with pytest.raises(ProposalStale) as activate_exc:
+        service_activate_playbill_proposal(
+            inst_a,
+            proposal_id=pending_2.proposal.proposal_id,
+            activated_by="reviewer",
+        )
+    assert activate_exc.value.reason == "cruxible.repin.claim_evidence_stale"
+    assert inst_a.accepted_coordinate().git_oid == head_before
+
+    # Case B: UPSTREAM Claim's freshness deadline expires while pending on same head.
+    monkeypatch.undo()
+    dir_b = tmp_path / "exp_up"
+    dir_b.mkdir()
+    inst_b, keys_b = _repin_world(dir_b, cosign=True)
+    approve_b, write_b, revise_b = _make_cosign_helpers(inst_b, keys_b, dir_b)
+
+    exp_status_ct = identity_claim_type(
+        "expiring_status",
+        value_type={"type": "string"},
+        canonical_form=None,
+        predicate=f"{ITEM}.expiring_status",
+        subject_kinds=(ITEM,),
+    ).model_copy(
+        update={
+            "evidence_freshness": ClaimEvidenceFreshness(
+                stale_after=ClaimFreshnessDuration(microseconds=60_000_000),
+            )
+        }
+    )
+    coord_b = AuthoringIntentCoordinator.for_instance(inst_b)
+    ct_view_b = coord_b.create(
+        actor=OWNER,
+        payload=lower_authoring_input(
+            ChangeSetInput(
+                kind="change_set",
+                rationale="Add 60s freshness upstream ClaimType.",
+                members=(ClaimTypeInput(kind="claim_type", claim_type=exp_status_ct),),
+            )
+        ),
+        canonical_timestamp=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+    )
+    ct_sub_b = coord_b.submit(ct_view_b.intent.intent_id, actor=OWNER)
+    assert ct_sub_b.status.proposal_id is not None
+    assert approve_b(ct_sub_b.status.proposal_id, activate=True).activation.status == "accepted"
+
+    up_sub_b = write_b(create("ub", ITEM, "up")).changes[0].subject
+    down_sub_b = write_b(create("db", ITEM, "down")).changes[0].subject
+    assert up_sub_b is not None and down_sub_b is not None
+    up_id_b = (
+        write_b({"op": "set", "subject": up_sub_b, "field": "expiring_status", "value": "active"})
+        .changes[0]
+        .claim
+    )
+    assert up_id_b is not None
+    down_id_b = (
+        write_b(
+            {
+                "op": "set",
+                "subject": down_sub_b,
+                "field": "note",
+                "value": "dep",
+                "based_on": [up_id_b],
+            }
+        )
+        .changes[0]
+        .claim
+    )
+    assert down_id_b is not None
+
+    revise_b(up_id_b, b"Fresh upstream v2.")
+    pending_b = _repin(inst_b, targets=(down_id_b,))
+    assert pending_b.status == "awaiting_approval" and pending_b.proposal is not None
+    assert approve_b(pending_b.proposal.proposal_id, activate=False).not_activated == "held"
+    head_before_b = inst_b.accepted_coordinate().git_oid
+
+    monkeypatch.setattr(repin_mod, "utc_now", lambda: datetime.now(UTC) + timedelta(seconds=120))
+    with pytest.raises(ProposalStale) as activate_b_exc:
+        service_activate_playbill_proposal(
+            inst_b,
+            proposal_id=pending_b.proposal.proposal_id,
+            activated_by="reviewer",
+        )
+    assert activate_b_exc.value.reason == "cruxible.repin.retired_or_unverified"
+    assert inst_b.accepted_coordinate().git_oid == head_before_b
+
+
+def test_finding4_unrelated_moved_head_still_enforces_operational_evidence_recheck(
+    tmp_path: Path,
+) -> None:
+    """Finding #4: unrelated head move cannot land exact bytes past a door contradiction."""
+
+    inst, keys = _repin_world(tmp_path, cosign=True)
+    approve, write, revise = _make_cosign_helpers(inst, keys, tmp_path)
+
+    up_sub = write(create("u", ITEM, "up")).changes[0].subject
+    down_sub = write(create("d", ITEM, "down")).changes[0].subject
+    assert up_sub is not None and down_sub is not None
+    up_id = (
+        write({"op": "set", "subject": up_sub, "field": "status", "value": "active"})
+        .changes[0]
+        .claim
+    )
+    assert up_id is not None
+    down_id = (
+        write(
+            {"op": "set", "subject": down_sub, "field": "note", "value": "dep", "based_on": [up_id]}
+        )
+        .changes[0]
+        .claim
+    )
+    assert down_id is not None
+
+    revise(up_id, b"Meaning-preserving upstream refresh v2.")
+    pending = _repin(inst, targets=(down_id,))
+    assert pending.status == "awaiting_approval" and pending.proposal is not None
+
+    # Move Git head with an unrelated Subject and append a contradicting door attestation.
+    write(create("unrelated", ITEM, "unrelated"))
+    signed = _sign_claim_attestation(inst, keys["owner"], down_id, tmp_path, stance="contradict")
+    service_append_claim_attestation(
+        inst,
+        request=ClaimAttestationAppendRequest(attestation=signed),
+        actor_id="owner",
+    )
+    head_before = inst.accepted_coordinate().git_oid
+
+    with pytest.raises(ProposalStale):
+        approve(pending.proposal.proposal_id, activate=True)
+    assert inst.accepted_coordinate().git_oid == head_before

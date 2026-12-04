@@ -935,6 +935,10 @@ class _RepinPlanner:
             result = (False, f"upstream_currency_{evidence.current_verdict.currency}")
             self._upstream_health[uid] = result
             return result
+        if evidence.replay_unavailable:
+            result = (False, "upstream_evidence_unavailable")
+            self._upstream_health[uid] = result
+            return result
         if self._has_door_or_threshold_block(upstream):
             result = (False, "upstream_contradicted")
             self._upstream_health[uid] = result
@@ -2061,6 +2065,153 @@ def validate_inherited_backing_lowering(
     return None
 
 
+def inherited_backing_members_for_proposal(
+    instance: PlaybillInstance,
+    proposal: Any,
+) -> tuple[ClaimAuthoringPayload, ...]:
+    """Return every ``InheritedBackingSource`` member carried by ``proposal``'s origin intent."""
+
+    from cruxible_core.authoring.preflight import authoring_intent_id_for_proposal_ref
+    from cruxible_core.authoring.store import AuthoringIntentStoreError
+    from cruxible_core.service.proposals.recompile import lowering_origin
+
+    try:
+        origin = lowering_origin(instance, proposal)
+    except ProposalStale:
+        return ()
+    if origin is None or origin.admission.procedure_operation is not None:
+        return ()
+    intent_id = authoring_intent_id_for_proposal_ref(
+        origin.admission.target_ref, actor_id=origin.admission.actor_id
+    )
+    if intent_id is None:
+        return ()
+    try:
+        intent = AuthoringIntentCoordinator.for_instance(instance).store.get(
+            intent_id, actor_id=origin.admission.actor_id
+        )
+    except AuthoringIntentStoreError:
+        return ()
+    payload = intent.payload
+    if isinstance(payload, ClaimAuthoringPayload):
+        return (payload,) if isinstance(payload.source, InheritedBackingSource) else ()
+    if isinstance(payload, ChangeSetAuthoringPayload):
+        return tuple(
+            member
+            for member in payload.members
+            if isinstance(member, ClaimAuthoringPayload)
+            and isinstance(member.source, InheritedBackingSource)
+        )
+    return ()
+
+
+def validate_repin_settlement_eligibility(
+    instance: PlaybillInstance,
+    *,
+    proposal: Any,
+    base: AcceptedProjectionCoordinate,
+    candidate_tree: Mapping[str, bytes],
+    inherited_members: Sequence[ClaimAuthoringPayload] | None = None,
+    evaluation_time: datetime | None = None,
+) -> None:
+    """Re-verify operational evidence and freshness for ``InheritedBackingSource`` members.
+
+    Runs on the same-head approval path and inside ``settle_and_activate`` under the
+    settlement guard so contradicting door attestations, consequence thresholds,
+    freshness expiry, or snapshot/replay drift arriving while approval is pending
+    invalidate the plan and require a fresh repin even when Git head has not moved.
+    """
+
+    members = (
+        inherited_backing_members_for_proposal(instance, proposal)
+        if inherited_members is None
+        else tuple(inherited_members)
+    )
+    if not members:
+        return
+
+    proposal_id = str(proposal.admission.proposal_id)
+    now = evaluation_time if evaluation_time is not None else utc_now()
+    planner = _RepinPlanner(
+        instance,
+        head=base,
+        read_at=base,
+        evaluation_time=now,
+        request=RepinRequest(
+            all_stale=True,
+            because="Revalidate inherited-backing repin eligibility before settlement.",
+        ),
+    )
+    with _active_repin_planner(planner):
+        for member in members:
+            source = member.source
+            if not isinstance(source, InheritedBackingSource):
+                continue
+            if not member.revises:
+                raise ProposalStale(
+                    proposal_id,
+                    reason="cruxible.repin.inputs_moved",
+                    detail="Inherited-backing member is missing its predecessor Claim reference; "
+                    "replan repin against the current state.",
+                )
+            bare = _bare_claim_id(member.revises)
+            if CLAIM_FULL_RE.fullmatch(bare):
+                predecessor_id = bare
+            else:
+                try:
+                    predecessor_id = planner._resolve_claim_prefix(
+                        member.revises, field_path="revises", allow_retired=True
+                    )
+                except WriteRefusalError as exc:
+                    raise ProposalStale(
+                        proposal_id,
+                        reason="cruxible.repin.inputs_moved",
+                        detail=f"Unable to resolve repinned Claim {member.revises!r}: {exc}",
+                    ) from exc
+            c_path = claim_path(predecessor_id)
+            predecessor_raw = planner.head_tree.get(c_path)
+            if predecessor_raw is None:
+                raise ProposalStale(
+                    proposal_id,
+                    reason="cruxible.repin.inputs_moved",
+                    detail=f"Repinned Claim {short_claim_id(predecessor_id)} is no longer at "
+                    "the accepted base; replan repin.",
+                )
+            predecessor = parse_claim(predecessor_raw, path=c_path)
+            if claim_artifact_digest(predecessor).tagged != source.expected_predecessor_digest:
+                raise ProposalStale(
+                    proposal_id,
+                    reason="cruxible.repin.inputs_moved",
+                    detail=f"Repinned Claim {short_claim_id(predecessor_id)} moved since "
+                    "planning; replan repin.",
+                )
+            successor_raw = candidate_tree.get(c_path)
+            if successor_raw is None:
+                raise ProposalStale(
+                    proposal_id,
+                    reason="cruxible.repin.inputs_moved",
+                    detail=f"Candidate tree is missing repinned Claim "
+                    f"{short_claim_id(predecessor_id)}; replan repin.",
+                )
+            successor = parse_claim(successor_raw, path=c_path)
+            refusal = validate_inherited_backing_lowering(
+                instance,
+                base=base,
+                candidate_base_tree=candidate_tree,
+                predecessor=predecessor,
+                successor=successor,
+                expected_upstream_pins=source.expected_upstream_pins,
+                evaluation_time=now,
+            )
+            if refusal is not None:
+                code, _element, message, _repair_kind, _repair_description = refusal
+                raise ProposalStale(
+                    proposal_id,
+                    reason=code,
+                    detail=f"{message} Replan repin against the current state.",
+                )
+
+
 # -- Lowering, expectations, summary, and shortening ------------------------------------
 
 
@@ -2721,11 +2872,16 @@ def _service_repin(
                 activated_by=caller.actor.actor_id,
                 handoff=handoff,
             )
-        except (SettlementIntegrityError, ProposalStale):
+        except (SettlementIntegrityError, ProposalStale) as exc:
+            detail = exc.detail if isinstance(exc, ProposalStale) and exc.detail else None
             return make_refusal(
                 WriteRefusal(
                     code="cruxible.repin.inputs_moved",
-                    message="Repin inputs moved before activation; replan against the new head.",
+                    message=(
+                        f"Repin inputs or operational evidence changed before activation: {detail}"
+                        if detail
+                        else "Repin inputs moved before activation; replan against the new head."
+                    ),
                     repair="Run repin again against the current accepted head.",
                 ),
                 blocked=blocked_items,
@@ -2833,4 +2989,9 @@ def _service_repin(
     )
 
 
-__all__ = ["service_playbill_repin", "validate_inherited_backing_lowering"]
+__all__ = [
+    "inherited_backing_members_for_proposal",
+    "service_playbill_repin",
+    "validate_inherited_backing_lowering",
+    "validate_repin_settlement_eligibility",
+]
