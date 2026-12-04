@@ -629,7 +629,7 @@ script.py` type-checks it against the vocabulary (`from world import World`).
 
 `cx.change_set(rationale=...)` (alias of `cx.changes(rationale=...)`) collects
 definitions, automation, and Claims into one change set that lands whole or not
-at all. Chain `.field(...)`, `.subject_kind(...)`, `.contract(...)`,
+at all. Add fields with `.field(...)`, and chain `.subject_kind(...)`, `.contract(...)`,
 `.capability(...)`, `.capture_contract(...)`, `.procedure(...)`, `.line(...)`,
 `.procedure_mandate(...)`, and `.trigger(...)` using top-level `cruxible_client`
 exports (`ContractInput`, `CapabilityInput`, `CaptureContractInputRecord`,

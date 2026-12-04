@@ -1,0 +1,450 @@
+"""Clean installed-wheel acceptance test for bundled docs, skills, and 0.7.0 SDK surface.
+
+Builds both ``cruxible-client`` and ``cruxible`` from sdist via ``uv build``
+from a copied project tree containing a sentinel ``docs/dev/secret.md`` and
+``docs/assets/``, installs both wheels into a throwaway venv, and runs all
+checks from a fresh temporary working directory outside the repository checkout:
+
+1. Verifies the sdist and wheel carry exactly the 23 tracked user Markdown docs
+   and zero ``docs/dev/`` or ``docs/assets/`` files.
+2. Runs ``cruxible docs list|show|search|path`` completely offline with no
+   daemon and no initialized workspace.
+3. Runs ``cruxible skills install --dir <tmp>`` from the installed wheel.
+4. Imports the 0.7.0 Python automation SDK surface from the installed wheel and
+   exercises ``cx.change_set().contract(...).capability(...)`` plus atomic
+   ``w.write(draft, w.note(..., about=[draft]))`` through ``cruxible python``
+   against a scratch local daemon started from the installed wheel.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+
+from cruxible_core.agent_skills import CORE_SKILL_NAMES
+from cruxible_core.bundled_docs import BUNDLED_DOC_NAMES
+from tests.support.short_temporary_root import short_temporary_directory
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+pytestmark = pytest.mark.wheel
+
+_IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", "console_dist", ".mypy_cache")
+
+_SDK_SMOKE_SCRIPT = r"""
+from pathlib import Path
+import json
+import sys
+
+import cruxible_client
+import cruxible_core
+from cruxible_client import (
+    CapabilityInput,
+    CaptureContractInputRecord,
+    CaptureLayout,
+    ContractInput,
+    Cruxible,
+    ExtractField,
+    LayoutRecordSet,
+    LineInput,
+    ProcedureMandateInput,
+    ProcedureSequence,
+    TriggerInput,
+    WorldNote,
+    item_ref,
+)
+
+venv_prefix = Path(sys.prefix).resolve()
+client_file = Path(cruxible_client.__file__).resolve()
+core_file = Path(cruxible_core.__file__).resolve()
+assert client_file.is_relative_to(venv_prefix), client_file
+assert core_file.is_relative_to(venv_prefix), core_file
+for symbol in (
+    CapabilityInput,
+    CaptureContractInputRecord,
+    CaptureLayout,
+    ContractInput,
+    Cruxible,
+    ExtractField,
+    LayoutRecordSet,
+    LineInput,
+    ProcedureMandateInput,
+    ProcedureSequence,
+    TriggerInput,
+    WorldNote,
+    item_ref,
+):
+    assert symbol is not None
+
+with Cruxible.connect() as cx:
+    cs = cx.change_set(rationale="Seed wheel acceptance vocabulary and pure capability.")
+    cs.field(
+        "demo.item",
+        "slug",
+        "string{min_len: 1, max_len: 64}",
+        description="Stable item identifier.",
+        key=True,
+    )
+    cs.field(
+        "demo.item",
+        "status",
+        "enum[open, closed]",
+        description="Current item status.",
+    )
+    defs = (
+        cs.subject_kind(name="demo.item", description="Wheel smoke item.")
+        .contract(
+            "demo.summary-in",
+            version=1,
+            fields={"limit": "int{min: 1}"},
+            description="Input contract for pure derive.",
+        )
+        .contract(
+            "demo.summary-out",
+            version=1,
+            fields={"count": "int{min: 0}"},
+            description="Output contract for pure derive.",
+        )
+        .capability(
+            "demo.summarize",
+            version=1,
+            description="Summarize item records purely.",
+            effect="pure",
+            in_="demo.summary-in@1",
+            out="demo.summary-out@1",
+        )
+        .submit()
+    )
+    assert defs.outcome is not None and defs.outcome.status == "landed", defs
+    cx.refresh()
+
+    w = cx.world()
+    draft = w.demo.item.define(slug="item-1", status="open")
+    note = w.note(
+        "notes.md",
+        heading="Item 1 intake",
+        under=("Notes",),
+        text="Tracked during installed-wheel verification.",
+        about=[draft],
+    )
+    assert isinstance(note, WorldNote)
+    written = w.write(draft, note, because="Create item-1 and link its intake note.")
+    assert written.status == "accepted", written
+    cx.refresh()
+
+    backlinks = cx.backlinks(draft.address)
+    about_links = [link for link in backlinks.links if link.relation == "about"]
+    assert len(about_links) == 1, backlinks
+    cap_card = cx.get("Capability:demo.summarize@1")
+    contract_card = cx.get("Contract:demo.summary-in@1")
+    assert cap_card.value is not None
+    assert contract_card.value is not None
+
+    print(
+        json.dumps(
+            {
+                "client_file": str(client_file),
+                "core_file": str(core_file),
+                "subject": draft.address,
+                "note_count": len(about_links),
+                "capability_text": str(cap_card),
+                "contract_text": str(contract_card),
+            }
+        )
+    )
+"""
+
+
+@dataclass(frozen=True)
+class InstalledWheelEnv:
+    venv: Path
+    sdist: Path
+    wheel: Path
+    outside_cwd: Path
+
+    @property
+    def bin_dir(self) -> Path:
+        return self.venv / ("Scripts" if sys.platform == "win32" else "bin")
+
+    @property
+    def cruxible_bin(self) -> Path:
+        candidate = self.bin_dir / "cruxible"
+        if sys.platform == "win32" and not candidate.exists():
+            candidate = self.bin_dir / "cruxible.exe"
+        return candidate
+
+    @property
+    def python_bin(self) -> Path:
+        return self.bin_dir / "python"
+
+
+def _clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("CRUXIBLE_") and key != "PYTHONPATH"
+    }
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _run(
+    args: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str] | None = None,
+    timeout: int = 120,
+) -> subprocess.CompletedProcess[str]:
+    completed = subprocess.run(
+        args,
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise AssertionError(
+            f"command failed ({completed.returncode}): {' '.join(args)}\n"
+            f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}"
+        )
+    return completed
+
+
+@pytest.fixture(scope="module")
+def installed_wheel(tmp_path_factory: pytest.TempPathFactory) -> InstalledWheelEnv:
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("uv is not available; cannot build/install the wheel")
+
+    work = tmp_path_factory.mktemp("wheel-docs-gate")
+    project = work / "project"
+    project.mkdir()
+    for name in ("pyproject.toml", "README.md", "LICENSE", "NOTICE", ".gitignore"):
+        shutil.copy2(REPO_ROOT / name, project / name)
+    shutil.copytree(REPO_ROOT / "src", project / "src", ignore=_IGNORE)
+    shutil.copytree(REPO_ROOT / "skills", project / "skills", ignore=_IGNORE)
+    shutil.copytree(REPO_ROOT / "docs", project / "docs", ignore=_IGNORE)
+    # Plant an untracked docs/dev sentinel to prove exclusion from both sdist and wheel.
+    dev_dir = project / "docs" / "dev"
+    dev_dir.mkdir(exist_ok=True)
+    (dev_dir / "secret.md").write_text("# Private Dev Note\nNever ship this.\n", encoding="utf-8")
+    shutil.copytree(
+        REPO_ROOT / "packages" / "cruxible-client",
+        project / "packages" / "cruxible-client",
+        ignore=_IGNORE,
+    )
+
+    out = work / "dist"
+    out.mkdir()
+    # Build both packages through sdist -> wheel (no --wheel shortcut).
+    _run([uv, "build", "--package", "cruxible-client", "--out-dir", str(out)], cwd=project)
+    _run([uv, "build", "--package", "cruxible", "--out-dir", str(out)], cwd=project)
+
+    [sdist] = list(out.glob("cruxible-*.tar.gz"))
+    [wheel] = list(out.glob("cruxible-*.whl"))
+
+    venv = work / "venv"
+    _run([uv, "venv", str(venv)], cwd=work)
+
+    bin_dir = venv / ("Scripts" if sys.platform == "win32" else "bin")
+    install = subprocess.run(
+        [
+            uv,
+            "pip",
+            "install",
+            "--python",
+            str(bin_dir / "python"),
+            "--find-links",
+            str(out),
+            f"cruxible @ {wheel}",
+        ],
+        cwd=work,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if install.returncode != 0:
+        pytest.skip(
+            "could not install built wheels into throwaway venv\n"
+            f"stdout:\n{install.stdout}\nstderr:\n{install.stderr}"
+        )
+
+    outside_cwd = work / "outside"
+    outside_cwd.mkdir()
+    return InstalledWheelEnv(venv=venv, sdist=sdist, wheel=wheel, outside_cwd=outside_cwd)
+
+
+def test_built_sdist_and_wheel_carry_exact_23_user_docs_and_no_dev_or_assets(
+    installed_wheel: InstalledWheelEnv,
+) -> None:
+    with tarfile.open(installed_wheel.sdist) as archive:
+        sdist_names = [name.split("/", 1)[1] for name in archive.getnames() if "/" in name]
+    with zipfile.ZipFile(installed_wheel.wheel) as archive:
+        wheel_names = archive.namelist()
+
+    sdist_docs = sorted(name for name in sdist_names if name.startswith("docs/"))
+    wheel_docs = sorted(
+        name for name in wheel_names if name.startswith("cruxible_core/bundled_docs/")
+    )
+
+    assert sdist_docs == [f"docs/{name}" for name in BUNDLED_DOC_NAMES]
+    assert wheel_docs == [f"cruxible_core/bundled_docs/{name}" for name in BUNDLED_DOC_NAMES]
+    assert len(wheel_docs) == 23
+    assert not any("docs/dev" in name or "secret.md" in name for name in sdist_names)
+    assert not any("docs/assets" in name for name in sdist_names)
+    assert not any("dev/" in name or "secret.md" in name for name in wheel_names)
+    assert not any("docs/assets" in name for name in wheel_names)
+
+
+def test_installed_wheel_docs_cli_runs_offline_outside_checkout(
+    installed_wheel: InstalledWheelEnv,
+) -> None:
+    env = _clean_env(
+        {
+            "HOME": str(installed_wheel.outside_cwd),
+            "CRUXIBLE_SERVER_SOCKET": str(installed_wheel.outside_cwd / "no-daemon.sock"),
+        }
+    )
+    cli_bin = str(installed_wheel.cruxible_bin)
+    cwd = installed_wheel.outside_cwd
+    venv_root = installed_wheel.venv.resolve()
+
+    listed = _run([cli_bin, "docs", "list", "--json"], cwd=cwd, env=env)
+    list_payload = json.loads(listed.stdout)
+    assert list_payload["count"] == 23
+    assert [row["name"] for row in list_payload["docs"]] == list(BUNDLED_DOC_NAMES)
+    docs_root = Path(list_payload["root"]).resolve()
+    assert docs_root.is_relative_to(venv_root)
+    assert not docs_root.is_relative_to(REPO_ROOT.resolve())
+
+    outline = _run([cli_bin, "docs", "show", "cli-reference", "--sections"], cwd=cwd, env=env)
+    assert "[#docs]" in outline.stdout
+    assert "[#skills]" in outline.stdout
+    assert "[#proposal]" in outline.stdout
+
+    sliced = _run(
+        [
+            cli_bin,
+            "docs",
+            "show",
+            "lines-and-automation",
+            "--section",
+            "A pure provider in one file",
+        ],
+        cwd=cwd,
+        env=env,
+    )
+    assert sliced.stdout.startswith("## A pure provider in one file\n")
+    assert "never Capabilities" in sliced.stdout
+    assert "## Recovering missed work" not in sliced.stdout
+
+    searched = _run(
+        [cli_bin, "docs", "search", "based-on", "--limit", "5", "--json"],
+        cwd=cwd,
+        env=env,
+    )
+    search_payload = json.loads(searched.stdout)
+    assert 1 <= len(search_payload["hits"]) <= 5
+    assert all(len(hit["excerpt"]) <= 240 for hit in search_payload["hits"])
+
+    path_out = _run([cli_bin, "docs", "path"], cwd=cwd, env=env)
+    assert Path(path_out.stdout.strip()).resolve() == docs_root
+
+
+def test_installed_wheel_skills_install_runs_outside_checkout(
+    installed_wheel: InstalledWheelEnv,
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "installed-skills"
+    env = _clean_env({"HOME": str(installed_wheel.outside_cwd)})
+    result = _run(
+        [str(installed_wheel.cruxible_bin), "skills", "install", "--dir", str(target), "--json"],
+        cwd=installed_wheel.outside_cwd,
+        env=env,
+    )
+    payload = json.loads(result.stdout)
+    assert [row["name"] for row in payload["skills"]] == list(CORE_SKILL_NAMES)
+    assert {row["outcome"] for row in payload["skills"]} == {"installed"}
+    for name in CORE_SKILL_NAMES:
+        assert (target / name / "SKILL.md").is_file()
+    # Bulky per-skill doc copies are gone; shared refs remain.
+    assert (target / "create-state" / "references" / "concurrent-edits.md").is_file()
+    assert not (target / "adopt-kit" / "references" / "kits.md").exists()
+    assert not (target / "automate-state" / "references" / "lines-and-automation.md").exists()
+
+
+def test_installed_wheel_070_sdk_end_to_end_against_scratch_daemon(
+    installed_wheel: InstalledWheelEnv,
+) -> None:
+    scratch = short_temporary_directory("cxw")
+    state = scratch / "s"
+    workspace = scratch / "w"
+    keys = scratch / "k"
+    workspace.mkdir()
+    (workspace / "notes.md").write_text("# Notes\n", encoding="utf-8")
+
+    sock = state / "run" / "daemon.sock"
+    env = _clean_env(
+        {
+            "HOME": str(scratch),
+            "XDG_CONFIG_HOME": str(scratch / "cfg"),
+            "XDG_STATE_HOME": str(scratch / "xdg"),
+            "CRUXIBLE_STATE_ROOT": str(state),
+            "TMPDIR": str(scratch),
+        }
+    )
+    cli_bin = str(installed_wheel.cruxible_bin)
+
+    try:
+        init_res = _run(
+            [cli_bin, "init", "--principal-id", "owner", "--key-dir", str(keys), "--json"],
+            cwd=workspace,
+            env=env,
+        )
+        init_payload = json.loads(init_res.stdout)
+        assert init_payload["instance_id"].startswith("inst_")
+        assert sock.exists()
+
+        script = workspace / "smoke_070.py"
+        script.write_text(_SDK_SMOKE_SCRIPT, encoding="utf-8")
+        ran = _run([cli_bin, "python", str(script)], cwd=workspace, env=env)
+        outcome = json.loads(ran.stdout.strip().splitlines()[-1])
+        assert Path(outcome["client_file"]).is_relative_to(installed_wheel.venv.resolve())
+        assert Path(outcome["core_file"]).is_relative_to(installed_wheel.venv.resolve())
+        assert outcome["subject"] == "demo.item/item-1"
+        assert outcome["note_count"] == 1
+        assert "demo.summarize" in outcome["capability_text"]
+        assert "demo.summary-in" in outcome["contract_text"]
+    finally:
+        if sock.exists():
+            subprocess.run(
+                [
+                    cli_bin,
+                    "server",
+                    "stop",
+                    "--state-root",
+                    str(state),
+                    "--timeout",
+                    "15",
+                    "--json",
+                ],
+                cwd=workspace,
+                env={**env, "CRUXIBLE_SERVER_SOCKET": str(sock)},
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        shutil.rmtree(scratch, ignore_errors=True)
