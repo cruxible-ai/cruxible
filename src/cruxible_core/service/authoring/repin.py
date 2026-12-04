@@ -315,6 +315,8 @@ class _RepinPlanner:
         read_at: AcceptedProjectionCoordinate,
         evaluation_time: datetime,
         request: RepinRequest,
+        proposal_id: str | None = None,
+        allow_same_request_token: str | None = None,
     ) -> None:
         self.instance = instance
         self.head = head
@@ -322,6 +324,8 @@ class _RepinPlanner:
         self.read_at = read_at
         self.evaluation_time = evaluation_time
         self.request = request
+        self._proposal_id = proposal_id
+        self._allow_same_request_token = allow_same_request_token
         self.read_context = ClaimVerdictReadContext(instance, head)
         self.head_tree = self.read_context.tree
         self.vocabulary: QueryVocabulary = load_query_vocabulary(instance, head)
@@ -342,6 +346,7 @@ class _RepinPlanner:
         self._workspace_observation_invalid: bool = False
         self._required_workspace_sources: set[str] = set()
         self._unobserved_workspace_claims: set[str] = set()
+        self._stale_workspace_observation_reason: str | None = None
         self._upstream_health: dict[str, tuple[bool, str | None]] = {}
         self._own_evidence_failure: dict[
             str, tuple[RepinBlockedReason, str, str | None] | None
@@ -817,17 +822,6 @@ class _RepinPlanner:
                             self._required_workspace_sources.add(commitment.source_id)
                     self._unobserved_workspace_claims.add(cid)
                     reason = "workspace_citation_unobserved"
-                elif obs.drift_observations is not None:
-                    by_cit = {d.citation_id: d for d in obs.drift_observations}
-                    for commitment, _reg in workspace_commitments:
-                        drift = by_cit.get(commitment.citation_id)
-                        if (
-                            drift is None
-                            or drift.expected_commitment_digest != commitment.commitment_digest
-                            or drift.observed_commitment_digest != commitment.commitment_digest
-                        ):
-                            reason = "workspace_citation_drifted"
-                            break
                 elif obs.source_observations is not None or obs.observed_roots is not None:
                     observed_by_source = {
                         src.source_id: src for src in (obs.source_observations or ())
@@ -864,6 +858,45 @@ class _RepinPlanner:
                                 else "workspace_citation_drifted"
                             )
                             break
+                    if reason is None:
+                        required_by_source: dict[str, tuple[str, set[tuple[str, int]]]] = {}
+                        for commitment, _reg in workspace_commitments:
+                            if commitment.source_id is None:
+                                continue
+                            src_obs = observed_by_source.get(commitment.source_id)
+                            if src_obs is None:
+                                reason = "workspace_citation_unobserved"
+                                break
+                            pair_entry = required_by_source.get(commitment.source_id)
+                            if pair_entry is None:
+                                pair_entry = (src_obs.observed_source_digest, set())
+                                required_by_source[commitment.source_id] = pair_entry
+                            pair_entry[1].add(
+                                (commitment.commitment_digest, commitment.byte_length)
+                            )
+                        if reason is None and required_by_source:
+                            ok, stale_detail = self.instance.verify_coverage_observation_receipt(
+                                obs.observation_receipt,
+                                coordinate_oid=self.head.git_oid,
+                                required_commitments=required_by_source,
+                                proposal_id=self._proposal_id,
+                                allow_same_request_token=self._allow_same_request_token,
+                            )
+                            if not ok:
+                                if self._stale_workspace_observation_reason is None:
+                                    self._stale_workspace_observation_reason = (
+                                        stale_detail
+                                        or "workspace_observation does not carry a fresh "
+                                        "single-use server coverage receipt."
+                                    )
+                                reason = "workspace_observation_stale"
+                elif obs.drift_observations is not None:
+                    if self._stale_workspace_observation_reason is None:
+                        self._stale_workspace_observation_reason = (
+                            "Repin does not accept self-asserted drift_observations; supply a "
+                            "fresh coverage-backed workspace_observation."
+                        )
+                    reason = "workspace_observation_stale"
                 else:
                     reason = "workspace_citation_unobserved"
 
@@ -1547,7 +1580,18 @@ class _RepinPlanner:
                         f"Rebind {short_id} onto fresh evidence with rebind, or retire it.",
                     )
                 elif (drift_reason := self._citation_drift_reason(claim)) is not None:
-                    if drift_reason == "workspace_citation_unobserved":
+                    if drift_reason == "workspace_observation_stale":
+                        failure = (
+                            "citation_drifted",
+                            self._stale_workspace_observation_reason
+                            or (
+                                f"{short_id} cites a workspace file whose workspace_observation "
+                                "could not be verified as a fresh single-use coverage scan."
+                            ),
+                            "Run a fresh coverage observation for the required workspace sources "
+                            "and retry.",
+                        )
+                    elif drift_reason == "workspace_citation_unobserved":
                         failure = (
                             "citation_drifted",
                             f"{short_id} cites a workspace file whose current bytes could not be "
@@ -2145,9 +2189,18 @@ class _RepinPlanner:
 _ACTIVE_REPIN_PLANNER: contextvars.ContextVar[_RepinPlanner | None] = contextvars.ContextVar(
     "cruxible_active_repin_planner", default=None
 )
-_REPIN_WORKSPACE_OBSERVATION: contextvars.ContextVar[dict[str, Any] | None] = (
-    contextvars.ContextVar("cruxible_repin_workspace_observation", default=None)
-)
+_REPIN_WORKSPACE_OBSERVATION: contextvars.ContextVar[
+    tuple[dict[str, Any] | None, str | None, str | None]
+] = contextvars.ContextVar("cruxible_repin_workspace_observation", default=(None, None, None))
+
+
+def observation_receipt_from_payload(workspace_observation: Mapping[str, Any] | None) -> str | None:
+    """Extract the server-issued coverage observation receipt token from a payload, if present."""
+
+    if not isinstance(workspace_observation, Mapping):
+        return None
+    token = workspace_observation.get("observation_receipt")
+    return token if isinstance(token, str) and token else None
 
 
 @contextmanager
@@ -2162,10 +2215,15 @@ def _active_repin_planner(planner: _RepinPlanner) -> Iterator[None]:
 @contextmanager
 def active_repin_workspace_observation(
     workspace_observation: dict[str, Any] | None,
+    *,
+    proposal_id: str | None = None,
+    allow_same_request_token: str | None = None,
 ) -> Iterator[None]:
     """Bind a caller-supplied workspace observation across repin recompilation lowering."""
 
-    token = _REPIN_WORKSPACE_OBSERVATION.set(workspace_observation)
+    token = _REPIN_WORKSPACE_OBSERVATION.set(
+        (workspace_observation, proposal_id, allow_same_request_token)
+    )
     try:
         yield
     finally:
@@ -2212,6 +2270,7 @@ def validate_inherited_backing_lowering(
     if active is not None and active.instance is instance and active.head.git_oid == base.git_oid:
         planner = active
     else:
+        bound_obs, bound_proposal_id, bound_same_req = _REPIN_WORKSPACE_OBSERVATION.get()
         planner = _RepinPlanner(
             instance,
             head=base,
@@ -2220,8 +2279,10 @@ def validate_inherited_backing_lowering(
             request=RepinRequest(
                 all_stale=True,
                 because="Validate inherited-backing repin lowering.",
-                workspace_observation=_REPIN_WORKSPACE_OBSERVATION.get(),
+                workspace_observation=bound_obs,
             ),
+            proposal_id=bound_proposal_id,
+            allow_same_request_token=bound_same_req,
         )
 
     for expected_pin in expected_upstream_pins:
@@ -2238,6 +2299,15 @@ def validate_inherited_backing_lowering(
             propagated=propagated,
         )
         if edge.classification == "retired_or_unverified":
+            if planner._stale_workspace_observation_reason is not None:
+                return (
+                    "cruxible.repin.workspace_observation_stale",
+                    "workspace_observation",
+                    planner._stale_workspace_observation_reason,
+                    "observe_workspace",
+                    "Run a fresh coverage observation for the required workspace sources "
+                    "and retry.",
+                )
             return (
                 "cruxible.repin.retired_or_unverified",
                 "source.expected_upstream_pins",
@@ -2328,6 +2398,14 @@ def validate_inherited_backing_lowering(
 
     own_failure = planner._check_own_evidence(predecessor, successor=successor)
     if own_failure is not None:
+        if planner._stale_workspace_observation_reason is not None:
+            return (
+                "cruxible.repin.workspace_observation_stale",
+                "workspace_observation",
+                planner._stale_workspace_observation_reason,
+                "observe_workspace",
+                "Run a fresh coverage observation for the required workspace sources and retry.",
+            )
         own_reason, own_msg, own_repair = own_failure
         return (
             f"cruxible.repin.{own_reason}",
@@ -2441,6 +2519,7 @@ def validate_repin_settlement_eligibility(
     inherited_members: Sequence[ClaimAuthoringPayload] | None = None,
     evaluation_time: datetime | None = None,
     workspace_observation: dict[str, Any] | None = None,
+    allow_same_request_token: str | None = None,
 ) -> None:
     """Re-verify operational evidence, freshness, and workspace citations for repin settlement.
 
@@ -2471,6 +2550,8 @@ def validate_repin_settlement_eligibility(
             because="Revalidate inherited-backing repin eligibility before settlement.",
             workspace_observation=workspace_observation,
         ),
+        proposal_id=proposal_id,
+        allow_same_request_token=allow_same_request_token,
     )
     if workspace_observation is not None:
         _obs, obs_invalid = planner._parse_workspace_observation()
@@ -2549,6 +2630,12 @@ def validate_repin_settlement_eligibility(
             )
             if refusal is not None:
                 code, _element, message, _repair_kind, _repair_description = refusal
+                if code == "cruxible.repin.workspace_observation_stale":
+                    raise ProposalStale(
+                        proposal_id,
+                        reason=code,
+                        detail=message,
+                    )
                 unobserved_here = (
                     workspace_observation is None
                     and code
@@ -2940,15 +3027,19 @@ def service_playbill_repin(
 
     instance.require_writable()
     require_authoring_principal(instance, caller.actor.actor_id)
-    with (
-        preview_guards(request.dry_run),
-        read_request(instance) if request.dry_run else nullcontext(),
-        instance.capture_verification_request(),
-    ):
-        outcome = _service_repin(instance, request=request, caller=caller)
-        if request.full_coordinate and outcome.accepted_coordinate is None:
-            pinned = resolve_read_coordinate(instance, outcome.coordinate.git_oid)
-            outcome = outcome.model_copy(update={"accepted_coordinate": _full(pinned)})
+    obs_token = observation_receipt_from_payload(request.workspace_observation)
+    try:
+        with (
+            preview_guards(request.dry_run),
+            read_request(instance) if request.dry_run else nullcontext(),
+            instance.capture_verification_request(),
+        ):
+            outcome = _service_repin(instance, request=request, caller=caller, obs_token=obs_token)
+            if request.full_coordinate and outcome.accepted_coordinate is None:
+                pinned = resolve_read_coordinate(instance, outcome.coordinate.git_oid)
+                outcome = outcome.model_copy(update={"accepted_coordinate": _full(pinned)})
+    finally:
+        instance.consume_coverage_observation_receipt(obs_token)
     if not request.full_ids:
         outcome = _shorten_repin_outcome(outcome)
     return outcome
@@ -2959,6 +3050,7 @@ def _service_repin(
     *,
     request: RepinRequest,
     caller: WriteCaller,
+    obs_token: str | None = None,
 ) -> RepinOutcome:
     head = instance.accepted_coordinate()
     evaluation_time = utc_now()
@@ -2995,6 +3087,17 @@ def _service_repin(
         return make_refusal(_refusal(error))
 
     blocked_items = tuple(plan.blocked.values())
+
+    if planner._stale_workspace_observation_reason is not None:
+        return make_refusal(
+            WriteRefusal(
+                code="cruxible.repin.workspace_observation_stale",
+                message=planner._stale_workspace_observation_reason,
+                repair="Run a fresh coverage observation for the required workspace sources "
+                "and retry.",
+            ),
+            blocked=blocked_items,
+        )
 
     # When the caller omitted workspace_observation and any inspected Claim or upstream
     # cites a workspace file, collect every affected workspace source ID across the
@@ -3275,6 +3378,7 @@ def _service_repin(
 
     assert status.proposal_id is not None
     proposal_id = status.proposal_id
+    instance.mark_repin_proposal_epoch(proposal_id)
     evaluated_at = _evaluated_head(instance, intent, head)
     reason = _approval_reason(
         requires_approval=status.state == "awaiting_external_approval",
@@ -3291,14 +3395,24 @@ def _service_repin(
                 activated_by=caller.actor.actor_id,
                 handoff=handoff,
                 workspace_observation=request.workspace_observation,
+                _same_request_observation_receipt=obs_token,
             )
         except (SettlementIntegrityError, ProposalStale) as exc:
             detail = exc.detail if isinstance(exc, ProposalStale) and exc.detail else None
+            exc_reason = exc.reason if isinstance(exc, ProposalStale) else None
+            refusal_code = (
+                exc_reason
+                if exc_reason is not None and exc_reason.startswith("cruxible.repin.")
+                else "cruxible.repin.inputs_moved"
+            )
             return make_refusal(
                 WriteRefusal(
-                    code="cruxible.repin.inputs_moved",
+                    code=refusal_code,
                     message=(
-                        f"Repin inputs or operational evidence changed before activation: {detail}"
+                        detail
+                        if exc_reason == "cruxible.repin.workspace_observation_stale" and detail
+                        else f"Repin inputs or operational evidence changed before activation: "
+                        f"{detail}"
                         if detail
                         else "Repin inputs moved before activation; replan against the new head."
                     ),

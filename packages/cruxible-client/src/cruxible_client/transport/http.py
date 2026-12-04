@@ -1182,16 +1182,20 @@ class CruxibleClient:
         signer_id: str,
         include_body: bool = False,
         reviewed_candidate_digest: str | None = None,
+        workspace_observation: Mapping[str, Any] | None = None,
     ) -> contracts.ApprovalChallenge:
         """The statement to sign. ``reviewed_candidate_digest`` binds it to the
         candidate the signer reviewed: any other candidate is refused."""
+        payload: dict[str, Any] = {
+            "signer_id": signer_id,
+            "include_body": include_body,
+            **_reviewed(reviewed_candidate_digest),
+        }
+        if workspace_observation is not None:
+            payload["workspace_observation"] = dict(workspace_observation)
         response = self._client.post(
             f"/api/v1/{instance_id}/proposals/{proposal_id}/approval-challenge",
-            json={
-                "signer_id": signer_id,
-                "include_body": include_body,
-                **_reviewed(reviewed_candidate_digest),
-            },
+            json=payload,
         )
         _refuse_unbindable(response, proposal_id, reviewed_candidate_digest)
         return self._parse_model(response, contracts.ApprovalChallenge)

@@ -1578,6 +1578,7 @@ def playbill_prepare_approval(
     signer_id: str,
     include_body: bool = False,
     reviewed_candidate_digest: str | None = None,
+    workspace_observation: dict[str, Any] | None = None,
 ) -> contracts.ApprovalChallenge:
     check_permission("cruxible_proposal_review", instance_id=instance_id)
     result = service_prepare_playbill_approval(
@@ -1594,6 +1595,7 @@ def playbill_prepare_approval(
             else None
         ),
         reviewed_candidate_digest=reviewed_candidate_digest,
+        workspace_observation=workspace_observation,
     )
     from cruxible_core.service.proposals.review import withhold_review_values
 
@@ -3222,10 +3224,63 @@ def playbill_resolve_coverage(
         coordinate=result.at,
         paths=claim_paths,
     )
+    obs_digests: dict[str, str] = {}
+    for obs in observations:
+        if obs.source.plane == "external":
+            obs_digests[obs.source.identity] = obs.content_digest
+    verified_sources: dict[str, tuple[str, frozenset[tuple[str, int]]]] = {}
+    ambiguous_source_ids: set[str] = set()
+    for span in result.spans:
+        if span.request.source.plane != "external":
+            continue
+        source_id = span.request.source.identity
+        if source_id in ambiguous_source_ids:
+            continue
+        if source_id in verified_sources:
+            verified_sources.pop(source_id, None)
+            ambiguous_source_ids.add(source_id)
+            continue
+        source_digest = obs_digests.get(source_id)
+        if source_digest is None:
+            continue
+        if span.health != "complete" or span.omitted_card_count != 0:
+            continue
+        proved = {
+            (proof.commitment_digest, proof.byte_length)
+            for proof in span.commitment_scan_proofs
+            if proof.complete and proof.source == span.request.source
+        }
+        occurrences_by_key: dict[tuple[str, int], set[str]] = {}
+        for card in span.cards:
+            if (
+                card.match_state in {"exact", "candidate"}
+                and card.observed_source == span.request.source
+                and card.observed_commitment_digest is not None
+                and card.observed_commitment_digest == card.expected_commitment_digest
+                and card.line_overlay is not None
+                and card.occurrence_identity_digest is not None
+            ):
+                key = (
+                    card.observed_commitment_digest,
+                    card.line_overlay.end_byte - card.line_overlay.start_byte,
+                )
+                if key in proved:
+                    occurrences_by_key.setdefault(key, set()).add(card.occurrence_identity_digest)
+        unique_verified = frozenset(key for key, ids in occurrences_by_key.items() if len(ids) == 1)
+        verified_sources[source_id] = (source_digest, unique_verified)
+    observation_receipt = (
+        instance.record_coverage_observation(
+            coordinate_oid=result.at.git_oid,
+            verified_sources=verified_sources,
+        )
+        if verified_sources
+        else None
+    )
     return contracts.CoverageResult(
         coordinate=contracts.AcceptedCoordinate.model_validate(result.at.model_dump(mode="json")),
         result=result.model_dump(mode="json"),
         claims=coverage_claim_lines(instance, result),
+        observation_receipt=observation_receipt,
     )
 
 

@@ -14,6 +14,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import Context, ContextVar
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -359,6 +360,16 @@ def _record_source_binding(
     return "adapter", source
 
 
+@dataclass
+class _CoverageObservationReceipt:
+    """Single-use server record proving a coverage scan verified source commitments."""
+
+    coordinate_oid: str
+    epoch: int
+    verified_sources: dict[str, tuple[str, frozenset[tuple[str, int]]]]
+    consumed: bool = False
+
+
 class PlaybillInstance:
     """A verified opt-in Cruxible substrate rooted outside agent workspaces."""
 
@@ -475,6 +486,127 @@ class PlaybillInstance:
             AcceptedGenerationLocation, GenerationRecordFacts
         ] = OrderedDict()
         self._verified_record_source = _record_source_binding(self.blob_at, self)
+        # Single-use coverage observation receipts for workspace-backed repin
+        # planning and settlement, keyed by opaque server-minted token.
+        self._coverage_observation_epoch: int = 0
+        self._evicted_min_observation_epoch: int = 0
+        self._coverage_observations: OrderedDict[str, _CoverageObservationReceipt] = OrderedDict()
+        self._proposal_min_observation_epochs: OrderedDict[str, int] = OrderedDict()
+
+    def record_coverage_observation(
+        self,
+        *,
+        coordinate_oid: str,
+        verified_sources: Mapping[str, tuple[str, frozenset[tuple[str, int]]]],
+    ) -> str:
+        """Mint one single-use receipt binding a coverage scan to its coordinate and digests."""
+
+        with self._state_lock:
+            self._coverage_observation_epoch += 1
+            epoch = self._coverage_observation_epoch
+            token = secrets.token_hex(16)
+            self._coverage_observations[token] = _CoverageObservationReceipt(
+                coordinate_oid=coordinate_oid,
+                epoch=epoch,
+                verified_sources=dict(verified_sources),
+            )
+            while len(self._coverage_observations) > 512:
+                self._coverage_observations.popitem(last=False)
+            return token
+
+    def mark_repin_proposal_epoch(self, proposal_id: str) -> int:
+        """Advance the minimum observation epoch required to settle or land ``proposal_id``."""
+
+        with self._state_lock:
+            self._coverage_observation_epoch += 1
+            epoch = self._coverage_observation_epoch
+            self._proposal_min_observation_epochs[proposal_id] = epoch
+            self._proposal_min_observation_epochs.move_to_end(proposal_id)
+            while len(self._proposal_min_observation_epochs) > 1024:
+                _old_pid, old_epoch = self._proposal_min_observation_epochs.popitem(last=False)
+                if old_epoch > self._evicted_min_observation_epoch:
+                    self._evicted_min_observation_epoch = old_epoch
+            return epoch
+
+    def verify_coverage_observation_receipt(
+        self,
+        token: str | None,
+        *,
+        coordinate_oid: str,
+        required_commitments: Mapping[str, tuple[str, set[tuple[str, int]]]],
+        proposal_id: str | None = None,
+        allow_same_request_token: str | None = None,
+    ) -> tuple[bool, str | None]:
+        """Verify that ``token`` is an unconsumed fresh server receipt covering all sources."""
+
+        with self._state_lock:
+            if not token:
+                return (
+                    False,
+                    "workspace_observation is missing a server-issued coverage "
+                    "observation_receipt.",
+                )
+            entry = self._coverage_observations.get(token)
+            if entry is None:
+                return (
+                    False,
+                    "workspace_observation carries an unknown or expired observation_receipt; "
+                    "run a fresh coverage observation.",
+                )
+            if entry.consumed:
+                return (
+                    False,
+                    "workspace_observation observation_receipt has already been consumed; "
+                    "run a fresh coverage observation.",
+                )
+            if entry.coordinate_oid != coordinate_oid:
+                return (
+                    False,
+                    "workspace_observation observation_receipt was issued for a different "
+                    "accepted head; run a fresh coverage observation.",
+                )
+            if proposal_id is not None and token != allow_same_request_token:
+                min_epoch = self._proposal_min_observation_epochs.get(
+                    proposal_id, self._evicted_min_observation_epoch
+                )
+                if entry.epoch < min_epoch:
+                    return (
+                        False,
+                        "workspace_observation observation_receipt predates the current "
+                        "repin proposal state; run a fresh coverage observation.",
+                    )
+            for source_id, (expected_source_digest, needed_pairs) in required_commitments.items():
+                recorded = entry.verified_sources.get(source_id)
+                if recorded is None:
+                    return (
+                        False,
+                        f"workspace_observation observation_receipt did not verify workspace "
+                        f"source {source_id!r}.",
+                    )
+                recorded_digest, recorded_commitments = recorded
+                if recorded_digest != expected_source_digest:
+                    return (
+                        False,
+                        f"workspace_observation source digest for {source_id!r} disagrees "
+                        "with the server coverage receipt.",
+                    )
+                if not needed_pairs.issubset(recorded_commitments):
+                    return (
+                        False,
+                        f"workspace_observation commitment proofs for {source_id!r} disagree "
+                        "with the server coverage receipt.",
+                    )
+            return True, None
+
+    def consume_coverage_observation_receipt(self, token: str | None) -> None:
+        """Mark one coverage observation receipt consumed so it cannot be replayed."""
+
+        if not token:
+            return
+        with self._state_lock:
+            entry = self._coverage_observations.get(token)
+            if entry is not None:
+                entry.consumed = True
 
     @staticmethod
     def _accepted_query_facts(

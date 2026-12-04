@@ -29098,6 +29098,26 @@
             "$ref": "#/$defs/AcceptedCoordinate"
           }
         },
+        "observation_receipt": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "observation_receipt",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Observation Receipt"
+          }
+        },
         "result": {
           "has_default": false,
           "has_default_factory": false,
@@ -29330,6 +29350,18 @@
           },
           "coordinate": {
             "$ref": "#/$defs/AcceptedCoordinate"
+          },
+          "observation_receipt": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Observation Receipt"
           },
           "result": {
             "additionalProperties": true,

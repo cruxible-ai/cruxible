@@ -2235,6 +2235,9 @@ class CoverageResult(BaseModel):
     #: The Claims the answer's cards address, as text lines show them; outside
     #: the frozen ``result`` grammar, so its digests are unaffected.
     claims: tuple[ClaimLine, ...] = Field(default=(), exclude_if=lambda value: not value)
+    #: Server-issued single-use coverage receipt binding this scan to its
+    #: coordinate and verified source commitments; outside ``result``.
+    observation_receipt: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class FloorFile(BaseModel):

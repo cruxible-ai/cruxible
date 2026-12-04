@@ -661,6 +661,7 @@ def prepare_approval(
         signer_id=req.signer_id,
         include_body=req.include_body,
         reviewed_candidate_digest=req.reviewed_candidate_digest,
+        workspace_observation=req.workspace_observation,
     )
 
 

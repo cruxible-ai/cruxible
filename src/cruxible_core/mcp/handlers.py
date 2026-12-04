@@ -631,14 +631,42 @@ def handle_playbill_prepare_approval(
     include_body: bool,
     reviewed_candidate_digest: str | None = None,
 ) -> contracts.ApprovalChallenge:
+    from cruxible_client.contracts.errors import ProposalStale
+
+    def _prepare(client: CruxibleClient) -> contracts.ApprovalChallenge:
+        try:
+            return client.prepare_approval(
+                instance_id,
+                proposal_id,
+                signer_id=signer_id,
+                include_body=include_body,
+                reviewed_candidate_digest=reviewed_candidate_digest,
+            )
+        except ProposalStale as exc:
+            workspace = optional_mcp_workspace_root()
+            if (
+                workspace is None
+                or exc.reason != "cruxible.repin.workspace_observation_required"
+                or not exc.required_workspace_sources
+            ):
+                raise
+            observed, _scanned = observe_next_workspace_with_coverage(
+                client,
+                instance_id,
+                workspace,
+                only_source_ids=frozenset(exc.required_workspace_sources),
+            )
+            return client.prepare_approval(
+                instance_id,
+                proposal_id,
+                signer_id=signer_id,
+                include_body=include_body,
+                reviewed_candidate_digest=reviewed_candidate_digest,
+                workspace_observation=observed,
+            )
+
     return _daemon_call(
-        lambda client: client.prepare_approval(
-            instance_id,
-            proposal_id,
-            signer_id=signer_id,
-            include_body=include_body,
-            reviewed_candidate_digest=reviewed_candidate_digest,
-        ),
+        _prepare,
         operation_name="cruxible_proposal_approve_prepare",
     )
 

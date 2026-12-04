@@ -420,6 +420,9 @@ class NextWorkspaceObservation(_StrictNextModel):
     observed_roots: tuple[str, ...] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    # Single-use server-issued coverage observation receipt proving this observation
+    # came from a fresh coverage scan at the current accepted head.
+    observation_receipt: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @field_validator("observed_roots")
     @classmethod

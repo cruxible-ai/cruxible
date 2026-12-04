@@ -539,6 +539,7 @@ class ProposalStale(ProposalAdmissionError):
     """
 
     error_code = "cruxible.proposal.stale"
+    required_workspace_sources: tuple[str, ...] = ()
 
     def __init__(
         self,

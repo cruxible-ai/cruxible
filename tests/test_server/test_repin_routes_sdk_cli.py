@@ -729,13 +729,26 @@ def test_finding5_pending_workspace_repin_refuses_settlement_after_file_drift_or
 
     cli_act_drift = runner.invoke(cli, [*prefix, "proposal", "activate", pid_activate, "--json"])
     assert cli_act_drift.exit_code != 0
+    assert "citation_drifted" in cli_act_drift.output
     assert instance.accepted_coordinate().git_oid == head_before
 
     cli_app_drift = runner.invoke(
         cli,
-        [*prefix, "proposal", "approve", pid_approve, "--signer-id", "reviewer", "--yes", "--json"],
+        [
+            *prefix,
+            "proposal",
+            "approve",
+            pid_approve,
+            "--signer-id",
+            "reviewer",
+            "--key",
+            str(reviewer_key_path),
+            "--yes",
+            "--json",
+        ],
     )
     assert cli_app_drift.exit_code != 0
+    assert "citation_drifted" in cli_app_drift.output
     assert instance.accepted_coordinate().git_oid == head_before
 
     # 3. Delete the cited workspace file AFTER planning: both SDK approve and activate refuse.
@@ -796,7 +809,37 @@ def test_finding6_targeted_repin_observes_only_affected_workspace_sources_across
     )
     down_ws = _full_claim_id(instance, w_down_ws.changes[0].claim or "")
 
-    # Helper to add unrelated workspace-cited Claims on distinct files.
+    # Helper to add unrelated workspace-cited Claims on distinct files and populate
+    # .cruxible/files.yaml with all N entries to prove scoped observation never parses it.
+    def _write_populated_files_yaml(total_unrelated: int) -> None:
+        lines = [
+            "tag: playbill-source-catalog-v1",
+            "catalog_kind: portable",
+            "entries:",
+            "  - name: target.only",
+            "    locator: docs/target_only.md",
+            "    document_id: target-only",
+            "    document_kind: note",
+            "    title: Target Only",
+            "    media_type: text/markdown",
+            "    governance_scope: [Document:target-only]",
+        ]
+        for idx in range(total_unrelated):
+            lines.extend(
+                [
+                    f"  - name: unrelated.doc_{idx}",
+                    f"    locator: docs/unrelated_{idx}.md",
+                    f"    document_id: unrelated-{idx}",
+                    "    document_kind: note",
+                    f"    title: Unrelated {idx}",
+                    "    media_type: text/markdown",
+                    f"    governance_scope: [Document:unrelated-{idx}]",
+                ]
+            )
+        cat_path = workspace / ".cruxible" / "files.yaml"
+        cat_path.parent.mkdir(parents=True, exist_ok=True)
+        cat_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
     def _add_unrelated_workspace_claims(start_idx: int, end_idx: int) -> None:
         for idx in range(start_idx, end_idx):
             rel = f"docs/unrelated_{idx}.md"
@@ -810,14 +853,19 @@ def test_finding6_targeted_repin_observes_only_affected_workspace_sources_across
                 contend=(idx > 0),
                 because=f"Unrelated workspace claim {idx}.",
             )
+        _write_populated_files_yaml(end_idx)
 
     def _measure_targeted() -> dict[str, int]:
         list_calls = 0
         file_reads = 0
         coverage_obs = 0
+        catalog_inits = 0
+        policy_calls = 0
         orig_list = cx._client.list_sources
         orig_read = workspace_mod.read_projection_source
         orig_cov = cx._client.resolve_coverage
+        orig_ws_init = workspace_mod.WorkspaceFiles.__init__
+        orig_policy = workspace_mod._observe_presentation_policy
 
         def _count_list(*args: Any, **kwargs: Any) -> Any:
             nonlocal list_calls
@@ -836,17 +884,31 @@ def test_finding6_targeted_repin_observes_only_affected_workspace_sources_across
                 coverage_obs += len(obs)
             return orig_cov(*args, **kwargs)
 
+        def _count_ws_init(self: Any, *args: Any, **kwargs: Any) -> None:
+            nonlocal catalog_inits
+            catalog_inits += 1
+            orig_ws_init(self, *args, **kwargs)
+
+        def _count_policy(*args: Any, **kwargs: Any) -> Any:
+            nonlocal policy_calls
+            policy_calls += 1
+            return orig_policy(*args, **kwargs)
+
         monkeypatch.setattr(cx._client, "list_sources", _count_list)
         monkeypatch.setattr(workspace_mod, "read_projection_source", _count_read)
         monkeypatch.setattr(cx._client, "resolve_coverage", _count_cov)
+        monkeypatch.setattr(workspace_mod.WorkspaceFiles, "__init__", _count_ws_init)
+        monkeypatch.setattr(workspace_mod, "_observe_presentation_policy", _count_policy)
 
         # 1. Targeted non-workspace repin dry-run: zero workspace I/O.
         plain_out = cx.repin(targets=[down_plain], because="Plain dry-run.", dry_run=True)
         assert plain_out.status == "would_accept"
         plain_list, plain_reads, plain_cov = list_calls, file_reads, coverage_obs
+        plain_cat, plain_pol = catalog_inits, policy_calls
 
-        # 2. Targeted workspace-backed repin dry-run: strictly O(1) affected source.
-        list_calls = file_reads = coverage_obs = 0
+        # 2. Targeted workspace-backed repin dry-run: strictly O(1) affected source,
+        # zero WorkspaceFiles parses and zero presentation-policy scans on files.yaml.
+        list_calls = file_reads = coverage_obs = catalog_inits = policy_calls = 0
         ws_out = cx.repin(targets=[down_ws], because="Workspace dry-run.", dry_run=True)
         assert ws_out.status == "would_accept"
         monkeypatch.undo()
@@ -854,9 +916,13 @@ def test_finding6_targeted_repin_observes_only_affected_workspace_sources_across
             "plain_list": plain_list,
             "plain_reads": plain_reads,
             "plain_cov": plain_cov,
+            "plain_cat": plain_cat,
+            "plain_pol": plain_pol,
             "ws_list": list_calls,
             "ws_reads": file_reads,
             "ws_cov": coverage_obs,
+            "ws_cat": catalog_inits,
+            "ws_pol": policy_calls,
         }
 
     # Size N=2 unrelated workspace-cited files.
@@ -874,6 +940,349 @@ def test_finding6_targeted_repin_observes_only_affected_workspace_sources_across
     assert small["plain_list"] == 0
     assert small["plain_reads"] == 0
     assert small["plain_cov"] == 0
+    assert small["plain_cat"] == 0
+    assert small["plain_pol"] == 0
     assert small["ws_list"] == 1
     assert small["ws_reads"] == 1
     assert small["ws_cov"] == 1
+    assert small["ws_cat"] == 0
+    assert small["ws_pol"] == 0
+
+
+def test_finding5_repin_rejects_raw_drift_observations_and_replayed_or_forged_receipts(
+    playbill_http: tuple[Any, str, Path],
+    tmp_path: Path,
+) -> None:
+    """Residual #5 P1: reject raw drift_observations, replayed receipts, and forged proofs."""
+
+    import copy
+
+    from cruxible_client.authoring.signing import LocalEd25519ApprovalSigner
+    from cruxible_client.authoring.workspace import observe_next_workspace_with_coverage
+    from cruxible_client.contracts.attestations import ApprovalStatement
+    from cruxible_client.contracts.errors import ProposalStale
+    from cruxible_core.service.evidence.evidence import BodyAccessContext
+    from cruxible_core.service.proposals.review import service_prepare_playbill_approval
+
+    http, instance_id, reviewer_key_path = playbill_http
+    cx, instance, workspace = _context(playbill_http, tmp_path)
+    _define_workspace_backed_field(instance, "ws_note")
+    cx.refresh()
+
+    policy_file = workspace / "docs" / "freshness_policy.md"
+    policy_file.parent.mkdir(parents=True, exist_ok=True)
+    original_bytes = b"# Freshness Policy\nRule: verify fresh scan.\nFooter.\n"
+    policy_file.write_bytes(original_bytes)
+
+    w_up = cx.set(f"{KIND}/wi-1", "status", "ready", because="Seed upstream.")
+    up_id = _full_claim_id(instance, w_up.changes[0].claim or "")
+    w_down = cx.set(
+        f"{KIND}/wi-2",
+        "ws_note",
+        "fresh-anchored",
+        evidence=FileEvidence.from_lines("docs/freshness_policy.md", 1, 2),
+        based_on=[up_id],
+        because="Seed workspace-backed downstream.",
+    )
+    down_id = _full_claim_id(instance, w_down.changes[0].claim or "")
+    _revise_meaning_preserving(instance, up_id, note="meaning-preserving-v2")
+    cx.refresh()
+
+    transport = CruxibleClient(base_url="http://cruxible")
+    transport._client = http  # type: ignore[assignment]
+
+    from cruxible_client.contracts.repin import RepinRequest
+
+    # Discover the required workspace source ID via a dry-run refusal without observation.
+    missing_obs = transport.repin(
+        instance_id,
+        request=RepinRequest(
+            targets=(down_id,),
+            because="Discover required source.",
+            dry_run=True,
+        ),
+    )
+    assert missing_obs.status == "would_refuse"
+    assert missing_obs.required_workspace_sources
+    required_sources = frozenset(missing_obs.required_workspace_sources)
+
+    # 1. Self-asserted raw drift_observations without coverage scan are refused at planning.
+    raw_drift_obs = {
+        "tag": "playbill-next-workspace-observation-v1",
+        "floor_status": "not_configured",
+        "installed_coordinate": None,
+        "drift_observations": [
+            {
+                "citation_id": "sha256:" + "1" * 64,
+                "expected_commitment_digest": "sha256:" + "2" * 64,
+                "observed_commitment_digest": "sha256:" + "2" * 64,
+            }
+        ],
+    }
+    drift_refused = transport.repin(
+        instance_id,
+        request=RepinRequest(
+            targets=(down_id,),
+            because="Raw drift observation bypass attempt.",
+            workspace_observation=raw_drift_obs,
+            dry_run=True,
+        ),
+    )
+    assert drift_refused.status == "would_refuse"
+    assert drift_refused.refusal is not None
+    assert drift_refused.refusal.code == "cruxible.repin.workspace_observation_stale"
+
+    # 2. Pre-fetch TWO clean coverage observations BEFORE creating the repin proposal:
+    # plan_obs is used to plan; prefetched_pre_proposal_obs is never consumed at planning,
+    # yet must STILL be refused at settlement because its epoch predates proposal creation.
+    plan_obs, _ = observe_next_workspace_with_coverage(
+        transport, instance_id, workspace, only_source_ids=required_sources
+    )
+    prefetched_pre_proposal_obs, _ = observe_next_workspace_with_coverage(
+        transport, instance_id, workspace, only_source_ids=required_sources
+    )
+    assert plan_obs.get("observation_receipt")
+    assert prefetched_pre_proposal_obs.get("observation_receipt")
+
+    pending = transport.repin(
+        instance_id,
+        request=RepinRequest(
+            targets=(down_id,),
+            because="Plan pending workspace repin.",
+            accept="never",
+            workspace_observation=plan_obs,
+        ),
+    )
+    assert pending.status == "awaiting_approval" and pending.proposal is not None
+    pid = pending.proposal.proposal_id
+
+    reviewer_record = next(
+        p for p in instance.trust_root.principals if p.principal_id == "reviewer"
+    )
+    reviewer_signer = LocalEd25519ApprovalSigner.open(
+        signer_id="reviewer",
+        private_key_path=reviewer_key_path,
+        expected_public_key=reviewer_record.public_key,
+        forbidden_roots=(workspace, instance.root),
+    )
+    challenge = service_prepare_playbill_approval(
+        instance,
+        proposal_id=pid,
+        signer_id="reviewer",
+        access=BodyAccessContext(principal_id="reviewer"),
+    )
+    attestation_json = reviewer_signer.sign(
+        ApprovalStatement.model_validate(challenge.statement)
+    ).model_dump(mode="json")
+    head_before = instance.accepted_coordinate().git_oid
+
+    # 3. Edit the file AFTER planning, then try replaying plan_obs (consumed),
+    # prefetched_pre_proposal_obs (predates proposal creation), and raw_drift_obs.
+    policy_file.write_bytes(b"# Freshness Policy\nRule: EDITED AFTER PLANNING.\nFooter.\n")
+    for stale_payload in (plan_obs, prefetched_pre_proposal_obs, raw_drift_obs):
+        with pytest.raises(ProposalStale) as exc_info:
+            transport.submit_approval(
+                instance_id,
+                pid,
+                attestation=attestation_json,
+                workspace_observation=stale_payload,
+            )
+        assert exc_info.value.reason == "cruxible.repin.workspace_observation_stale"
+        assert instance.accepted_coordinate().git_oid == head_before
+
+    # 4. Restore file, mint TWO post-proposal observations (hold_obs and prefetched_pre_hold_obs),
+    # submit hold=True approval with hold_obs, then edit the file. Neither hold_obs (consumed)
+    # nor prefetched_pre_hold_obs (predates the held approval epoch bump) may settle activation.
+    policy_file.write_bytes(original_bytes)
+    hold_obs, _ = observe_next_workspace_with_coverage(
+        transport, instance_id, workspace, only_source_ids=required_sources
+    )
+    prefetched_pre_hold_obs, _ = observe_next_workspace_with_coverage(
+        transport, instance_id, workspace, only_source_ids=required_sources
+    )
+    held = transport.submit_approval(
+        instance_id,
+        pid,
+        attestation=attestation_json,
+        hold=True,
+        workspace_observation=hold_obs,
+    )
+    assert getattr(held, "not_activated", None) == "held"
+
+    policy_file.write_bytes(b"# Freshness Policy\nRule: EDITED AFTER HOLD.\nFooter.\n")
+    for stale_act_payload in (hold_obs, prefetched_pre_hold_obs, raw_drift_obs):
+        with pytest.raises(ProposalStale) as act_exc:
+            transport.activate_proposal(
+                instance_id,
+                pid,
+                workspace_observation=stale_act_payload,
+            )
+        assert act_exc.value.reason == "cruxible.repin.workspace_observation_stale"
+        assert instance.accepted_coordinate().git_oid == head_before
+
+    # 5. Fresh coverage scan on the EDITED file + tampered occurrences/proofs claiming an
+    # unchanged match while carrying the fresh receipt must ALSO be refused because the server
+    # checks verified commitments recorded by playbill_resolve_coverage itself.
+    edited_fresh_obs, _ = observe_next_workspace_with_coverage(
+        transport, instance_id, workspace, only_source_ids=required_sources
+    )
+    forged_obs = copy.deepcopy(hold_obs)
+    forged_obs["observation_receipt"] = edited_fresh_obs["observation_receipt"]
+    edited_sources = edited_fresh_obs["source_observations"]
+    forged_sources = forged_obs["source_observations"]
+    assert isinstance(edited_sources, list) and isinstance(forged_sources, list)
+    forged_sources[0]["observed_source_digest"] = edited_sources[0]["observed_source_digest"]
+    with pytest.raises(ProposalStale) as forged_exc:
+        transport.activate_proposal(
+            instance_id,
+            pid,
+            workspace_observation=forged_obs,
+        )
+    assert forged_exc.value.reason == "cruxible.repin.workspace_observation_stale"
+    assert instance.accepted_coordinate().git_oid == head_before
+
+    # 6. Restoring original bytes and scanning fresh settles cleanly.
+    policy_file.write_bytes(original_bytes)
+    fresh_final_obs, _ = observe_next_workspace_with_coverage(
+        transport, instance_id, workspace, only_source_ids=required_sources
+    )
+    activated = transport.activate_proposal(
+        instance_id,
+        pid,
+        workspace_observation=fresh_final_obs,
+    )
+    assert getattr(activated, "status", None) == "accepted"
+    assert instance.accepted_coordinate().git_oid != head_before
+
+
+def test_finding5_late_signer_prepare_approval_enforces_workspace_observation_and_lands_cleanly(
+    playbill_http: tuple[Any, str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Residual #5 P2: late-signer prepare_approval enforces workspace verification on landing."""
+
+    from cruxible_client.contracts.errors import ProposalStale
+    from cruxible_core.governance.keys import generate_client_principal_key
+    from cruxible_core.runtime import playbill_api
+    from tests.test_server.test_late_signer_landing import sign_and_submit
+
+    http, instance_id, _reviewer_key_path = playbill_http
+    cx, instance, workspace = _context(playbill_http, tmp_path)
+    _define_workspace_backed_field(instance, "ws_note")
+    cx.refresh()
+
+    policy_file = workspace / "docs" / "late_policy.md"
+    policy_file.parent.mkdir(parents=True, exist_ok=True)
+    original_bytes = b"# Late Signer Policy\nRule: verify on landing.\nFooter.\n"
+    policy_file.write_bytes(original_bytes)
+
+    w_up = cx.set(f"{KIND}/wi-1", "status", "ready", because="Seed upstream.")
+    up_id = _full_claim_id(instance, w_up.changes[0].claim or "")
+    w_down = cx.set(
+        f"{KIND}/wi-2",
+        "ws_note",
+        "late-anchored",
+        evidence=FileEvidence.from_lines("docs/late_policy.md", 1, 2),
+        based_on=[up_id],
+        because="Seed workspace-backed downstream.",
+    )
+    down_id = _full_claim_id(instance, w_down.changes[0].claim or "")
+    _revise_meaning_preserving(instance, up_id, note="meaning-preserving-v2")
+    cx.refresh()
+
+    # Plan a pending workspace-backed repin BEFORE principal `late` is registered.
+    pending = cx.repin(
+        targets=[down_id],
+        accept="never",
+        because="Repin before late signer exists.",
+    )
+    assert pending.status == "awaiting_approval" and pending.proposal is not None
+    pid_before_late = pending.proposal.proposal_id
+
+    # Register a brand-new active ordinary principal `late` AFTER pid_before_late's base!
+    owner_key_path = tmp_path / "owner-custody" / "operator.ed25519"
+    late = generate_client_principal_key(
+        tmp_path / "late-custody",
+        principal_id="late",
+        kind="ordinary",
+        forbidden_roots=(workspace, instance.root),
+    )
+    proposed_late = playbill_api.playbill_propose_principal_change(
+        instance_id,
+        principal=late.principal,
+        proposal_name="register-late",
+    )
+    late_pid = proposed_late.proposal["admission"]["proposal_id"]
+    reg_receipt = sign_and_submit(
+        http, instance_id, late_pid, signer="operator", key=owner_key_path
+    )
+    assert reg_receipt["activation"]["status"] == "accepted", reg_receipt  # type: ignore[index]
+    late_key_path = late.private_key_path
+    head_after_late = instance.accepted_coordinate().git_oid
+
+    transport = CruxibleClient(base_url="http://cruxible")
+    transport._client = http  # type: ignore[assignment]
+
+    # 1. Raw HTTP prepare_approval for `late` WITHOUT workspace_observation must fail
+    # closed with workspace_observation_required and name the affected workspace source.
+    with pytest.raises(ProposalStale) as prep_req:
+        transport.prepare_approval(
+            instance_id,
+            pid_before_late,
+            signer_id="late",
+        )
+    assert prep_req.value.reason == "cruxible.repin.workspace_observation_required"
+    assert prep_req.value.required_workspace_sources
+    assert instance.accepted_coordinate().git_oid == head_after_late
+
+    # 2. Edit the cited workspace file on disk: CLI `proposal approve` for `late` must
+    # refuse cleanly during prepare_approval and leave accepted head unchanged.
+    policy_file.write_bytes(b"# Late Signer Policy\nRule: DRIFTED BEFORE LANDING.\nFooter.\n")
+    monkeypatch.setattr("cruxible_core.cli.commands._common._get_client", lambda: transport)
+    monkeypatch.setenv("CRUXIBLE_CLI_CONTEXT_PATH", str(tmp_path / "cli-late-context.json"))
+    monkeypatch.setenv("CRUXIBLE_APPROVAL_KEY_DIR", str(late_key_path.parent))
+    monkeypatch.chdir(workspace)
+    runner = CliRunner()
+    prefix = ["--server-url", "http://cruxible", "--instance-id", instance_id]
+
+    cli_drifted = runner.invoke(
+        cli,
+        [
+            *prefix,
+            "proposal",
+            "approve",
+            pid_before_late,
+            "--signer-id",
+            "late",
+            "--key",
+            str(late_key_path),
+            "--yes",
+            "--json",
+        ],
+    )
+    assert cli_drifted.exit_code != 0
+    assert "citation_drifted" in cli_drifted.output
+    assert instance.accepted_coordinate().git_oid == head_after_late
+
+    # 3. Restore original bytes: CLI `proposal approve` for `late` lands the repin
+    # at head with fresh scoped workspace verification, signs the landed successor, and
+    # settles cleanly!
+    policy_file.write_bytes(original_bytes)
+    cli_ok = runner.invoke(
+        cli,
+        [
+            *prefix,
+            "proposal",
+            "approve",
+            pid_before_late,
+            "--signer-id",
+            "late",
+            "--key",
+            str(late_key_path),
+            "--yes",
+            "--json",
+        ],
+    )
+    assert cli_ok.exit_code == 0, cli_ok.output
+    assert instance.accepted_coordinate().git_oid != head_after_late

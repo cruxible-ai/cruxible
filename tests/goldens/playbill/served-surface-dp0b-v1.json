@@ -3,7 +3,7 @@
   "succession": {
     "ratified_by": "maintainer",
     "register_entry": "2026-12-04:dd-070-mk4-r2-ranks-1-to-6-and-repin-cut:wave1-review-fixes",
-    "surface_digest": "sha256:c689273255ba8d22e74079d3c7818522c5cc0ca95750109dfb3dbbddc7dbe672"
+    "surface_digest": "sha256:c53da0fc045a504a029765c2258705dae03a1100c589a0422ddfe56e01477201"
   },
   "surface": {
     "cli_leaves": [
@@ -1354,7 +1354,7 @@
         "request_model": "cruxible_core.server.playbill_request_models.ResolveCoverageRequest",
         "request_schema_digest": "sha256:a4df313f752b2b95e1f5de954e4820e61491bf5a1fd3c70f63aba1a690c92a41",
         "response_model": "cruxible_client.contracts.CoverageResult",
-        "response_schema_digest": "sha256:c3b4a54b03dda8c9cab1445f509ed0b9363f4aad465c0f2418d215bc241adeb0"
+        "response_schema_digest": "sha256:8cef20e0f8e8574145528f36a1d06a833667cf5488fa97bdfb09ad53f93333e5"
       },
       {
         "delegate": "cruxible_core.server.routes.playbill.propose_document",
@@ -1928,7 +1928,7 @@
         "method": "POST",
         "path": "/api/v1/{instance_id}/proposals/{proposal_id}/approval-challenge",
         "request_model": "cruxible_core.server.playbill_request_models.ApprovalChallengeRequest",
-        "request_schema_digest": "sha256:361797f36f0833019c29f7acbe3b42b4c24cca19c82ae1e07049e13de4193c10",
+        "request_schema_digest": "sha256:168913971c90d18b61c1248f6e140325638c740fc97b8ec9739e8e05b03034f9",
         "response_model": "cruxible_client.contracts.ApprovalChallenge",
         "response_schema_digest": "sha256:54a7b562a262f66b93bc7b3bd29d5ad0c8302bcb9046aee5f7d98a6dc308efa7"
       },
@@ -2490,7 +2490,7 @@
         "delegate": "cruxible_core.mcp.handlers.handle_playbill_coverage",
         "input_schema_digest": "sha256:192fa5f1dcf9382a7dee6a1d05df8f95467331998877ea8e3564e7866b399749",
         "name": "cruxible_coverage_resolve",
-        "output_schema_digest": "sha256:c021a71df5ed64d565f21cec11c9603295b18b4f2404714e230d3c5ae219df56",
+        "output_schema_digest": "sha256:6b6c2b5e5cd123645cfa6c0e253191cf7a67c2edf2f3a4776a4cc30d1411756c",
         "permission": "READ_ONLY"
       },
       {
@@ -2870,7 +2870,9 @@
       },
       {
         "client_operations": [
-          "prepare_approval"
+          "head",
+          "prepare_approval",
+          "resolve_coverage"
         ],
         "delegate": "cruxible_core.mcp.handlers.handle_playbill_prepare_approval",
         "input_schema_digest": "sha256:0156c077678e6837a73484b0f9995d9cb2f6764c7c4d10d8547a4a99216462bd",

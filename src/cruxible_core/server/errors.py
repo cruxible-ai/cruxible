@@ -331,8 +331,9 @@ def error_to_response(exc: CoreError) -> tuple[int, ErrorResponse]:
             context["recompile_reason"] = exc.reason
         if exc.detail is not None:
             context["detail"] = exc.detail
-        if exc.required_workspace_sources:
-            context["required_workspace_sources"] = list(exc.required_workspace_sources)
+        required_sources = getattr(exc, "required_workspace_sources", ())
+        if required_sources:
+            context["required_workspace_sources"] = list(required_sources)
     if isinstance(exc, ProposalReadmitNotStale):
         context["proposal_id"] = exc.proposal_id
         context["status"] = exc.status

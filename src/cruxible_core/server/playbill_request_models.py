@@ -189,6 +189,9 @@ class ApprovalChallengeRequest(_StrictPlaybillRequest):
     #: The candidate digest the signer reviewed: a challenge for any other
     #: candidate is refused, naming the proposal and candidate there is now.
     reviewed_candidate_digest: str | None = None
+    #: Scoped workspace observation when landing a workspace-cited repin
+    #: proposal at the head for a signer registered after its base.
+    workspace_observation: dict[str, Any] | None = None
 
 
 class FileBundleRequest(_StrictPlaybillRequest):

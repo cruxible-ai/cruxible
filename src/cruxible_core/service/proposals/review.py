@@ -720,6 +720,7 @@ def service_prepare_playbill_approval(
     access: BodyAccessContext,
     land: Callable[[], str] | None = None,
     reviewed_candidate_digest: str | None = None,
+    workspace_observation: dict[str, Any] | None = None,
 ) -> ApprovalChallenge:
     """Return the exact public statement a client signer may choose to approve.
 
@@ -768,7 +769,12 @@ def service_prepare_playbill_approval(
                 raise ApprovalSignerAfterBase(
                     review.proposal_id, signer_id=signer_id, author=author
                 )
-            landed = land_for_signer(instance, review.proposal_id, triggered_by=land())
+            landed = land_for_signer(
+                instance,
+                review.proposal_id,
+                triggered_by=land(),
+                workspace_observation=workspace_observation,
+            )
             assert landed.proposal_id is not None and landed.candidate_digest is not None
             if reviewed_candidate_digest is not None or not landed.members_identical:
                 # Landed, then refused: the reviewer's next review is of the

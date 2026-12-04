@@ -4903,6 +4903,49 @@ def _approve_one(
     # with --json too: the disclosure then goes to stderr, where the prompt goes.
     shows_summary = not (full or yes)
 
+    def _prepare_with_scoped_workspace(
+        client: CruxibleClient,
+        instance_id: str,
+        target_proposal_id: str,
+        *,
+        include_body: bool = False,
+        reviewed_digest: str | None = None,
+    ) -> contracts.ApprovalChallenge:
+        from cruxible_client.contracts.errors import ProposalStale
+
+        try:
+            return client.prepare_approval(
+                instance_id,
+                target_proposal_id,
+                signer_id=resolved_signer,
+                include_body=include_body,
+                reviewed_candidate_digest=reviewed_digest,
+            )
+        except ProposalStale as exc:
+            if (
+                exc.reason != "cruxible.repin.workspace_observation_required"
+                or not exc.required_workspace_sources
+            ):
+                raise
+            from cruxible_client.authoring.workspace import observe_next_workspace_with_coverage
+            from cruxible_core.cli.commands.read_commands import _local_workspace_root
+
+            ws = _local_workspace_root().workspace_root or Path.cwd().resolve()
+            observed, _scanned = observe_next_workspace_with_coverage(
+                client,
+                instance_id,
+                ws,
+                only_source_ids=frozenset(exc.required_workspace_sources),
+            )
+            return client.prepare_approval(
+                instance_id,
+                target_proposal_id,
+                signer_id=resolved_signer,
+                include_body=include_body,
+                reviewed_candidate_digest=reviewed_digest,
+                workspace_observation=observed,
+            )
+
     def _resolve_and_prepare(
         client: CruxibleClient, instance_id: str
     ) -> tuple[
@@ -4917,12 +4960,12 @@ def _approve_one(
         resolved_id = client.resolve_proposal_selector(instance_id, proposal_id).proposal_id
         # A signer registered after the proposal's base cannot sign its candidate;
         # the challenge then lands it at the head and names the landed proposal.
-        challenge = client.prepare_approval(
+        challenge = _prepare_with_scoped_workspace(
+            client,
             instance_id,
             resolved_id,
-            signer_id=resolved_signer,
             include_body=True,
-            reviewed_candidate_digest=candidate_digest,
+            reviewed_digest=candidate_digest,
         )
         summary = None
         if shows_summary:
@@ -5061,7 +5104,7 @@ def _approve_one(
         def _approve_landed(
             client: CruxibleClient, instance_id: str
         ) -> contracts.ProposalApprovalResult:
-            challenge = client.prepare_approval(instance_id, landed, signer_id=resolved_signer)
+            challenge = _prepare_with_scoped_workspace(client, instance_id, landed)
             statement = ApprovalStatement.model_validate(challenge.statement)
             return _submit_with_scoped_workspace(
                 client,

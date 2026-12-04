@@ -2295,16 +2295,29 @@ def observe_next_workspace_with_coverage(
     from cruxible_client.contracts.sources import SourceRegistration, WorkspaceSourceSpec
 
     only_set = None if only_source_ids is None else frozenset(only_source_ids)
-    skip_v1 = observation is None and hasattr(client, "list_sources") and only_set is None
-    base = dict(
-        observation
-        if observation is not None
-        else observe_next_workspace(
-            workspace,
-            skip_uncited_v1_sources=skip_v1,
-            only_source_ids=only_set,
+    if observation is not None:
+        base: dict[str, object] = dict(observation)
+    elif only_set is not None:
+        # Scoped workspace observation (repin planning and settlement): build the
+        # minimal valid observation envelope directly so governed workspace checks
+        # never parse files.yaml, instantiate WorkspaceFiles, or scan presentation
+        # policy over unrelated catalog entries.
+        base = {
+            "tag": "playbill-next-workspace-observation-v1",
+            "floor_status": "not_configured",
+            "installed_coordinate": None,
+            "drift_observations": None,
+            "presentation_policy": PresentationPolicy().model_dump(mode="json"),
+            "presentation_policy_notes": [],
+        }
+    else:
+        skip_v1 = hasattr(client, "list_sources")
+        base = dict(
+            observe_next_workspace(
+                workspace,
+                skip_uncited_v1_sources=skip_v1,
+            )
         )
-    )
     unchecked = Path(workspace).expanduser().resolve()
     valid_workspace = workspace_directory_conflict(unchecked) is None
     root = _workspace_root(workspace) if valid_workspace else unchecked
@@ -2315,6 +2328,7 @@ def observe_next_workspace_with_coverage(
     # idle `next` reads never scale with uncited workspace registrations, or ONLY the
     # requested `only_source_ids` via keyed lookups for scoped repin/settlement checks.
     governed_workspace_paths: dict[str, tuple[Path, str | None]] = {}
+    governed_resolved_ids: set[str] = set()
     has_governed_workspace = False
     client_supports_sources = False
     if valid_workspace and hasattr(client, "list_sources"):
@@ -2350,6 +2364,7 @@ def observe_next_workspace_with_coverage(
             client_supports_sources = False
         if governed:
             has_governed_workspace = True
+            governed_resolved_ids.update(governed)
             for source_id, reg in sorted(governed.items(), key=lambda kv: kv[0].encode("utf-8")):
                 if not isinstance(reg.spec, WorkspaceSourceSpec):
                     continue
@@ -2383,6 +2398,44 @@ def observe_next_workspace_with_coverage(
                         )
                         base["missing_bindings"] = missing_list
 
+    # For scoped queries with legacy local-only catalog entries not found via governed
+    # `list_sources`, lazily look up only those unresolved IDs without running
+    # presentation policy across unrelated catalog entries.
+    prefetched_content: dict[str, bytes] = {}
+    if observation is None and only_set is not None and valid_workspace:
+        unresolved_ids = only_set - governed_resolved_ids
+        if unresolved_ids:
+            try:
+                local_fallback = WorkspaceFiles(root)
+            except (OSError, ValueError, CruxibleError):
+                local_fallback = None
+            if local_fallback is not None:
+                fallback_entries: list[dict[str, object]] = []
+                for entry_obj in local_fallback.file_entries:
+                    if entry_obj.name not in unresolved_ids:
+                        continue
+                    try:
+                        resolved_local = local_fallback.path_for_file(entry_obj.name)
+                        content = read_projection_source(resolved_local)
+                    except (OSError, ValueError, CruxibleError):
+                        continue
+                    prefetched_content[entry_obj.name] = content
+                    fallback_entries.append(
+                        {
+                            "source_id": entry_obj.name,
+                            **(
+                                {}
+                                if entry_obj.document_id is None
+                                else {"document_id": entry_obj.document_id}
+                            ),
+                            "observed_source_digest": (
+                                "sha256:" + hashlib.sha256(content).hexdigest()
+                            ),
+                        }
+                    )
+                if fallback_entries:
+                    base["source_observations"] = fallback_entries
+
     entries_raw = base.get("source_observations")
     entries_list: list[dict[str, object]] = (
         [
@@ -2397,7 +2450,6 @@ def observe_next_workspace_with_coverage(
         if isinstance(entries_raw, list)
         else []
     )
-    prefetched_content: dict[str, bytes] = {}
     if has_governed_workspace:
         seen_ids = {
             str(item["source_id"])
@@ -2457,10 +2509,19 @@ def observe_next_workspace_with_coverage(
                 base["projection_coverage"] = projection
         return base, resolved_coordinate
 
-    try:
-        sources: WorkspaceFiles | None = WorkspaceFiles(root)
-    except (OSError, ValueError, CruxibleError):
-        sources = None
+    needs_local_sources = any(
+        isinstance(entry, Mapping)
+        and isinstance(entry.get("source_id"), str)
+        and entry["source_id"] not in prefetched_content
+        and entry["source_id"] not in governed_workspace_paths
+        for entry in entries
+    )
+    sources: WorkspaceFiles | None = None
+    if needs_local_sources:
+        try:
+            sources = WorkspaceFiles(root)
+        except (OSError, ValueError, CruxibleError):
+            sources = None
     if sources is None and not governed_workspace_paths:
         base.pop("source_observations", None)
         return base, None
@@ -2588,6 +2649,8 @@ def observe_next_workspace_with_coverage(
     base["source_observations"] = [
         enriched[source_id] for source_id in sorted(enriched, key=lambda item: item.encode("utf-8"))
     ]
+    if getattr(coverage, "observation_receipt", None) is not None:
+        base["observation_receipt"] = coverage.observation_receipt
     resolved_coordinate = coverage.coordinate if coordinate_matches else None
     if resolved_coordinate is not None and only_set is None:
         projection = observe_projection_coverage(
