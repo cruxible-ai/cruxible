@@ -2008,7 +2008,7 @@ def test_finding5_capacity_eviction_retains_active_reserved_observation_receipt(
             verified_sources=commitments,
         )
 
-    assert len(instance._coverage_observations) == 512
+    assert len(instance._coverage_observations) == 513
     assert reserved_token in instance._coverage_observations
     ok2, err2 = instance.verify_coverage_observation_receipt(
         reserved_token,
@@ -2035,8 +2035,10 @@ def test_finding5_capacity_eviction_retains_active_reserved_observation_receipt(
     assert reserved_token not in instance._coverage_observations
 
     # Even when 512 older receipts are ALL actively reserved simultaneously,
-    # issuing a 513th receipt must protect the newly minted token (never evict it
-    # on issuance) and trim capacity back down once reservations finish.
+    # issuing receipt 513 followed by receipt 514 (before 513 is reserved or any
+    # older reservation finishes) must keep BOTH 513 and 514 alive until reserved,
+    # and consuming reservations must reclaim consumed entries first and trim back <= 512.
+    instance._coverage_observations.clear()
     live_tokens: list[tuple[str, str]] = []
     for idx in range(512):
         tok = instance.record_coverage_observation(
@@ -2053,12 +2055,25 @@ def test_finding5_capacity_eviction_retains_active_reserved_observation_receipt(
         assert ok_i and err_i is None
         live_tokens.append((tok, req_id))
 
+    assert len(instance._coverage_observations) == 512
     token_513 = instance.record_coverage_observation(
         coordinate_oid=coord,
         verified_sources=commitments,
     )
+    token_514 = instance.record_coverage_observation(
+        coordinate_oid=coord,
+        verified_sources=commitments,
+    )
     assert token_513 in instance._coverage_observations
-    assert len(instance._coverage_observations) == 513
+    assert token_514 in instance._coverage_observations
+    assert len(instance._coverage_observations) == 514
+
+    # Completing older reservations before 513/514 are reserved must never evict them.
+    for tok, req_id in live_tokens[:2]:
+        instance.consume_coverage_observation_receipt(tok, request_id=req_id)
+    assert token_513 in instance._coverage_observations
+    assert token_514 in instance._coverage_observations
+
     ok_513, err_513 = instance.verify_coverage_observation_receipt(
         token_513,
         coordinate_oid=coord,
@@ -2066,9 +2081,17 @@ def test_finding5_capacity_eviction_retains_active_reserved_observation_receipt(
         request_id="req_513",
     )
     assert ok_513 and err_513 is None
+    ok_514, err_514 = instance.verify_coverage_observation_receipt(
+        token_514,
+        coordinate_oid=coord,
+        required_commitments=required,
+        request_id="req_514",
+    )
+    assert ok_514 and err_514 is None
 
-    # Consuming reservations trims back to <= 512 cleanly.
+    # Consuming all reservations trims capacity cleanly back to <= 512.
     instance.consume_coverage_observation_receipt(token_513, request_id="req_513")
-    for tok, req_id in live_tokens:
+    instance.consume_coverage_observation_receipt(token_514, request_id="req_514")
+    for tok, req_id in live_tokens[2:]:
         instance.consume_coverage_observation_receipt(tok, request_id=req_id)
     assert len(instance._coverage_observations) <= 512

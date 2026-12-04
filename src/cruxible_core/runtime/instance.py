@@ -506,26 +506,43 @@ class PlaybillInstance:
         with self._coverage_observation_lock:
             yield
 
-    def _trim_coverage_observations_locked(self, *, protect_token: str | None = None) -> None:
-        """Evict oldest unreserved or consumed receipts while retaining active reservations.
+    _MAX_UNRESERVED_COVERAGE_OBSERVATIONS = 512
 
-        ``protect_token`` protects a newly issued receipt from immediate eviction
-        when 512 older receipts are simultaneously reserved by in-flight requests;
-        capacity trims back once those reservations are consumed.
+    def _trim_coverage_observations_locked(self) -> None:
+        """Bound unreserved and consumed receipts to 512 without evicting active reservations.
+
+        Active in-flight reservations (``reserved_by is not None and not consumed``)
+        are pinned for their request's lifetime and do not shrink the 512-slot
+        unreserved receipt window, so high reservation concurrency cannot cause
+        newly minted receipts (513, 514, ...) to evict one another before callers
+        reserve them. Consumed entries are reclaimed before live unreserved entries.
         """
 
-        while len(self._coverage_observations) > 512:
+        if len(self._coverage_observations) <= self._MAX_UNRESERVED_COVERAGE_OBSERVATIONS:
+            return
+        non_reserved = sum(
+            1
+            for entry in self._coverage_observations.values()
+            if entry.consumed or entry.reserved_by is None
+        )
+        while non_reserved > self._MAX_UNRESERVED_COVERAGE_OBSERVATIONS:
             evict_key = next(
-                (
-                    key
-                    for key, entry in self._coverage_observations.items()
-                    if key != protect_token and (entry.consumed or entry.reserved_by is None)
-                ),
+                (key for key, entry in self._coverage_observations.items() if entry.consumed),
                 None,
             )
             if evict_key is None:
+                evict_key = next(
+                    (
+                        key
+                        for key, entry in self._coverage_observations.items()
+                        if entry.reserved_by is None
+                    ),
+                    None,
+                )
+            if evict_key is None:
                 break
             del self._coverage_observations[evict_key]
+            non_reserved -= 1
 
     def record_coverage_observation(
         self,
@@ -544,7 +561,7 @@ class PlaybillInstance:
                 epoch=epoch,
                 verified_sources=dict(verified_sources),
             )
-            self._trim_coverage_observations_locked(protect_token=token)
+            self._trim_coverage_observations_locked()
             return token
 
     def mark_repin_proposal_epoch(self, proposal_id: str) -> int:
