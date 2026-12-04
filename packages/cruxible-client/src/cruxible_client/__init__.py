@@ -140,6 +140,14 @@ if TYPE_CHECKING:
         TruncatedText,
     )
     from cruxible_client.contracts.refs import Ref, item_ref
+    from cruxible_client.contracts.repin import (
+        RepinBlockedClaim,
+        RepinClaimOutcome,
+        RepinEdgeReport,
+        RepinOutcome,
+        RepinRequest,
+        RepinSummary,
+    )
     from cruxible_client.contracts.sources import (
         RemoteSourceSpec,
         SnapshotSourceSpec,
@@ -220,6 +228,12 @@ __all__ = [
     "QueryRef",
     "QueryResult",
     "ReferentSensitivity",
+    "RepinBlockedClaim",
+    "RepinClaimOutcome",
+    "RepinEdgeReport",
+    "RepinOutcome",
+    "RepinRequest",
+    "RepinSummary",
     "CaptureEvidence",
     "ContractEvidence",
     "Evidence",
@@ -522,6 +536,17 @@ def __getattr__(name: str) -> Any:
         from cruxible_client.contracts import refs
 
         return getattr(refs, name)
+    if name in {
+        "RepinBlockedClaim",
+        "RepinClaimOutcome",
+        "RepinEdgeReport",
+        "RepinOutcome",
+        "RepinRequest",
+        "RepinSummary",
+    }:
+        from cruxible_client.contracts import repin
+
+        return getattr(repin, name)
     if name in {"CadenceSchedule", "CronSchedule", "GenerationAcceptedSchedule"}:
         from cruxible_client.contracts import triggers
 

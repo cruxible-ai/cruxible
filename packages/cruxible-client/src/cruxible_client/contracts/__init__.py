@@ -886,6 +886,33 @@ if TYPE_CHECKING:
     from cruxible_client.contracts.refusal_receipts import (
         PriorRefusalReceipt as PriorRefusalReceipt,
     )
+    from cruxible_client.contracts.repin import (
+        MAX_REPIN_CHANGES as MAX_REPIN_CHANGES,
+    )
+    from cruxible_client.contracts.repin import (
+        RepinBlockedClaim as RepinBlockedClaim,
+    )
+    from cruxible_client.contracts.repin import (
+        RepinBlockedReason as RepinBlockedReason,
+    )
+    from cruxible_client.contracts.repin import (
+        RepinClaimOutcome as RepinClaimOutcome,
+    )
+    from cruxible_client.contracts.repin import (
+        RepinEdgeClassification as RepinEdgeClassification,
+    )
+    from cruxible_client.contracts.repin import (
+        RepinEdgeReport as RepinEdgeReport,
+    )
+    from cruxible_client.contracts.repin import (
+        RepinOutcome as RepinOutcome,
+    )
+    from cruxible_client.contracts.repin import (
+        RepinRequest as RepinRequest,
+    )
+    from cruxible_client.contracts.repin import (
+        RepinSummary as RepinSummary,
+    )
     from cruxible_client.contracts.resolution_contracts import (
         ClaimVersionReference as ClaimVersionReference,
     )
@@ -1383,6 +1410,15 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "QueryReceipt": ("cruxible_client.contracts.compact_query", "QueryReceipt"),
     "QueryRequest": ("cruxible_client.contracts.compact_query", "QueryRequest"),
     "QueryResultRecord": ("cruxible_client.contracts.compact_query", "QueryResultRecord"),
+    "MAX_REPIN_CHANGES": ("cruxible_client.contracts.repin", "MAX_REPIN_CHANGES"),
+    "RepinBlockedClaim": ("cruxible_client.contracts.repin", "RepinBlockedClaim"),
+    "RepinBlockedReason": ("cruxible_client.contracts.repin", "RepinBlockedReason"),
+    "RepinClaimOutcome": ("cruxible_client.contracts.repin", "RepinClaimOutcome"),
+    "RepinEdgeClassification": ("cruxible_client.contracts.repin", "RepinEdgeClassification"),
+    "RepinEdgeReport": ("cruxible_client.contracts.repin", "RepinEdgeReport"),
+    "RepinOutcome": ("cruxible_client.contracts.repin", "RepinOutcome"),
+    "RepinRequest": ("cruxible_client.contracts.repin", "RepinRequest"),
+    "RepinSummary": ("cruxible_client.contracts.repin", "RepinSummary"),
     "ResolutionContract": ("cruxible_client.contracts.resolution_contracts", "ResolutionContract"),
     "ResolutionContractInput": ("cruxible_client.contracts.predictions", "ResolutionContractInput"),
     "ResolutionContractReference": (
@@ -1757,6 +1793,15 @@ __all__ = [
     "QueryReceipt",
     "QueryRequest",
     "QueryResultRecord",
+    "MAX_REPIN_CHANGES",
+    "RepinBlockedClaim",
+    "RepinBlockedReason",
+    "RepinClaimOutcome",
+    "RepinEdgeClassification",
+    "RepinEdgeReport",
+    "RepinOutcome",
+    "RepinRequest",
+    "RepinSummary",
     "ResolutionContract",
     "ResolutionContractInput",
     "ResolutionContractReference",

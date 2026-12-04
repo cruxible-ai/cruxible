@@ -777,11 +777,23 @@ class ExistingCaptureCitationSource(_StrictAuthoringModel):
         return _sha256(value, label="existing Capture digest")
 
 
+class InheritedBackingSource(_StrictAuthoringModel):
+    """Preserve a revised Claim's complete backing, citations, and non-based-on pins.
+
+    Used only for governed repin revisions that update ``based_on`` pins on an
+    existing live Claim without manufacturing a Capture, re-observation, or
+    citation re-bind.
+    """
+
+    tag: Literal["cruxible-inherited-backing-source-v1"] = "cruxible-inherited-backing-source-v1"
+
+
 ClaimAuthoringSource = Annotated[
     WorkingSelectionObservation
     | SnapshotSelectionObservation
     | SelfSourceBody
-    | ExistingCaptureCitationSource,
+    | ExistingCaptureCitationSource
+    | InheritedBackingSource,
     Field(discriminator="tag"),
 ]
 IndependentClaimAuthoringSource = Annotated[
@@ -916,7 +928,22 @@ class ClaimAuthoringPayload(_StrictAuthoringModel):
 
     @model_validator(mode="after")
     def _source_role(self) -> "ClaimAuthoringPayload":
-        if isinstance(
+        if isinstance(self.source, InheritedBackingSource):
+            if self.citation_role is not None:
+                raise ValueError("inherited backing carries no citation_role")
+            if self.revises is None:
+                raise ValueError("inherited backing requires revises naming the live Claim")
+            if self.based_on is None:
+                raise ValueError("inherited backing requires explicit based_on pins")
+            if self.located_at is not None:
+                raise ValueError("inherited backing cannot carry located_at")
+            if self.replaces_citations:
+                raise ValueError("inherited backing cannot replace citations")
+            if self.derivation is not None or self.procedure_evidence is not None:
+                raise ValueError("inherited backing cannot carry derivation provenance")
+            if not self.dependency_drafts.empty:
+                raise ValueError("inherited backing cannot bundle dependency drafts")
+        elif isinstance(
             self.source,
             WorkingSelectionObservation
             | SnapshotSelectionObservation
@@ -1063,6 +1090,8 @@ class SubjectCreationAuthoringPayload(_StrictAuthoringModel):
             problem = key_value_problem(self.key_value)
             if problem is not None:
                 raise ValueError(problem)
+        if isinstance(self.source, InheritedBackingSource):
+            raise ValueError("Subject creation cannot inherit backing from an existing Claim")
         cited = isinstance(
             self.source,
             ExistingCaptureCitationSource
@@ -3074,6 +3103,7 @@ __all__ = [
     "SubjectAuthoringPayload",
     "RepairAlternative",
     "ExistingCaptureCitationSource",
+    "InheritedBackingSource",
     "SelfSourceBody",
     "SnapshotSelectionObservation",
     "SnapshotSelectionSelector",

@@ -50,6 +50,7 @@ from cruxible_client.contracts.authoring.models import (
     ClaimTypeSuccessionMember,
     ContractAuthoringPayload,
     ExistingCaptureCitationSource,
+    InheritedBackingSource,
     LineAuthoringPayload,
     NoteAuthoringPayload,
     ProcedureAuthoringPayload,
@@ -1802,6 +1803,153 @@ def _based_on_pins(
     return tuple(pins)
 
 
+def _lower_inherited_backing_claim(
+    *,
+    payload: ClaimAuthoringPayload,
+    base: AcceptedProjectionCoordinate,
+    base_tree: Mapping[str, bytes],
+    candidate_base_tree: Mapping[str, bytes],
+    path: str,
+    predecessor: ClaimArtifact | None,
+    statement: ClaimStatement,
+    subject_digest_value: str,
+    object_referent: tuple[ArtifactIdentity, str] | None,
+    existing: Sequence[ClaimArtifact],
+    dependency_paths: set[str],
+) -> LoweredAuthoring:
+    """Lower a backing-preserving based-on repin revision of an existing live Claim.
+
+    Preserves the predecessor's complete statement, backing, citations,
+    source_mappings, referent_context, and every non-based-on pin verbatim,
+    updating only based-on pins and lifecycle.predecessor_digest. Never
+    manufactures a Capture, re-observation, or citation re-bind.
+    """
+
+    if predecessor is None or predecessor.lifecycle.state != "live":
+        _refuse(
+            "cruxible.authoring.claim_predecessor_not_found",
+            "revises",
+            "Inherited-backing repin requires an existing live Claim predecessor.",
+            repair_kind="replace_revises",
+            repair_description="Name a live Claim at the current accepted head.",
+        )
+    if dependency_paths:
+        _refuse(
+            "cruxible.authoring.repin_dependency_drafts_forbidden",
+            "dependency_drafts",
+            "A backing-preserving repin cannot bundle dependency drafts.",
+            repair_kind="omit_dependency_drafts",
+            repair_description="Remove dependency_drafts from the repin member.",
+        )
+    if predecessor.statement.role == "derivation" or predecessor.backing.procedure_evidence:
+        _refuse(
+            "cruxible.authoring.derivation_requires_execution",
+            "revises",
+            "Derived Claims must be produced by their Procedure; repin revises only based-on pins.",
+            repair_kind="run_procedure",
+            repair_description="Run the authorized Procedure to refresh this derivation.",
+        )
+    prev_stmt = predecessor.statement
+    if (
+        statement.subject != prev_stmt.subject
+        or statement.predicate != prev_stmt.predicate
+        or statement.qualifier != prev_stmt.qualifier
+        or statement.object != prev_stmt.object
+        or statement.role != prev_stmt.role
+        or statement.effective_from != prev_stmt.effective_from
+        or statement.effective_until != prev_stmt.effective_until
+        or statement.claim_type != prev_stmt.claim_type
+        or statement.claim_type_digest != prev_stmt.claim_type_digest
+    ):
+        _refuse(
+            "cruxible.authoring.repin_statement_changed",
+            "statement",
+            "A backing-preserving repin must preserve the Claim statement unchanged.",
+            repair_kind="replace_statement",
+            repair_description="Use set to change a Claim statement instead of repin.",
+        )
+    object_digest_value = None if object_referent is None else object_referent[1]
+    if (
+        predecessor.backing.referent_context.subject_content_digest != subject_digest_value
+        or predecessor.backing.referent_context.object_content_digest != object_digest_value
+    ):
+        _refuse(
+            "cruxible.authoring.repin_referent_drifted",
+            "statement.subject",
+            "The Claim referent shell changed since this Claim was backed; "
+            "repin refuses drifted referents.",
+            repair_kind="restate_claim",
+            repair_description="Review and restate the Claim with set against the current Subject.",
+        )
+    based_on = _based_on_pins(
+        payload,
+        base=base,
+        tree=candidate_base_tree,
+        claim_id=predecessor.identity.name,
+        predecessor=predecessor,
+    )
+    non_based_on_pins = tuple(
+        pin for pin in predecessor.pins if pin.role != BASED_ON_CLAIM_PIN_ROLE
+    )
+    claim = ClaimArtifact(
+        identity=predecessor.identity,
+        statement=predecessor.statement,
+        backing=predecessor.backing,
+        pins=_merge_pins(non_based_on_pins, based_on),
+        lifecycle=ArtifactLifecycle(
+            predecessor_digest=claim_artifact_digest(predecessor).tagged,
+        ),
+    )
+    claim_bytes = render_claim(claim)
+    final: ClaimArtifact = claim
+    try:
+        from cruxible_core.compiler.sealed_members import sealed_claim_member
+
+        final = sealed_claim_member(claim_bytes, path=path).claim
+    except ClaimFormatError:
+        pass
+    idempotent = _based_on_of(final) == _based_on_of(predecessor) and all(
+        item.disposition == "not_tested" for item in payload.existing_claim_dispositions
+    )
+    candidate_tree = fork_tree(candidate_base_tree)
+    if idempotent:
+        changed: tuple[tuple[str, bytes], ...] = ()
+    else:
+        candidate_tree[path] = claim_bytes
+        changed = ((path, claim_bytes),) if base_tree.get(path) != claim_bytes else ()
+    resolved_artifact_digest = (
+        claim_artifact_digest(predecessor).tagged
+        if idempotent
+        else claim_artifact_digest(final).tagged
+    )
+    first_citation = predecessor.backing.citations[0] if predecessor.backing.citations else None
+    resolved_authoring: dict[str, object] = {
+        "artifact_digest": resolved_artifact_digest,
+        "changed_members": _encoded_members(changed),
+        "existing_claim_dispositions": [
+            {
+                **item.model_dump(mode="json"),
+                "statement_digest": claim_statement_digest(
+                    next(c.statement for c in existing if c.identity.name == item.claim_id)
+                ).tagged,
+            }
+            for item in payload.existing_claim_dispositions
+        ],
+        "identity": predecessor.identity.model_dump(mode="json"),
+        "predecessor_digest": final.lifecycle.predecessor_digest,
+        "statement": predecessor.statement.model_dump(mode="json"),
+    }
+    if first_citation is not None:
+        resolved_authoring["capture_digest"] = first_citation.capture_digest
+        resolved_authoring["citation_id"] = first_citation.citation_id
+    return LoweredAuthoring(
+        proposed_tree=candidate_tree,
+        resolved_authoring=resolved_authoring,
+        changed_members=changed,
+        idempotent=idempotent,
+    )
+
+
 def _lower_claim(
     instance: PlaybillInstance,
     *,
@@ -2090,6 +2238,21 @@ def _lower_claim(
             repair_kind="omit_revises",
             repair_description="Omit revises to mint a new Claim lineage.",
             replacement=None,
+        )
+
+    if isinstance(payload.source, InheritedBackingSource):
+        return _lower_inherited_backing_claim(
+            payload=payload,
+            base=base,
+            base_tree=base_tree,
+            candidate_base_tree=candidate_base_tree,
+            path=path,
+            predecessor=predecessor,
+            statement=statement,
+            subject_digest_value=subject_digest_value,
+            object_referent=object_referent,
+            existing=existing,
+            dependency_paths=dependency_paths,
         )
 
     public_base = AcceptedCoordinate.from_internal(base)
