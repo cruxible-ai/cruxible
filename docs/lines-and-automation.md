@@ -949,15 +949,21 @@ rule](upgrading.md#provider-moves-and-observation-settle)). The output and the
 proposal's review say which applied: `retains observation settle on ...;
 retains Line enablement`, or `settle -> propose:` and the reason.
 
-In Python, author the Contracts, `pure` Capability, CaptureContract, Procedure,
-Line, Mandate, and Trigger in one atomic change set with
-`cx.change_set(rationale=...)` using top-level `cruxible_client` exports
-(`ContractInput`, `CapabilityInput`, `CaptureContractInputRecord`,
+In Python, use `cx.change_set(rationale=...)` with top-level `cruxible_client`
+exports (`ContractInput`, `CapabilityInput`, `CaptureContractInputRecord`,
 `ProcedureSequence`, `LineInput`, `ProcedureMandateInput`, `TriggerInput`,
-`item_ref`): chain `.contract(...)`, `.capability(...)`,
-`.capture_contract(...)`, `.procedure(...)`, `.line(...)`,
-`.procedure_mandate(...)`, and `.trigger(...)`, then package and install the
-provider file with `cruxible provider publish FILE`.
+`item_ref`) in first-install order:
+
+1. Publish and register the provider first with `cruxible provider publish FILE`
+   (either author its Contracts, `pure` Capability, CaptureContract, and
+   Procedure first via `cx.change_set(...)`, or pass the Contracts and
+   CaptureKinds in `--declares FILE` and accept the provider registration).
+2. Once the provider build is registered on the instance, submit the Line,
+   Mandate, and Trigger in `cx.change_set(rationale=...)` by chaining
+   `.line(...)`, `.procedure_mandate(...)`, and `.trigger(...)` (alongside any
+   remaining `.contract(...)`, `.capability(...)`, `.capture_contract(...)`,
+   and `.procedure(...)` members) so the Line's slot binds to the accepted
+   provider build.
 
 ## Recovering missed work
 

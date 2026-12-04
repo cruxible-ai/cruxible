@@ -365,6 +365,7 @@ class PlaybillInstanceManager:
             operational_allowed_roots=tuple(
                 Path(item) for item in operator.config.workspace_allowed_roots
             ),
+            operational_roots_bound=True,
             # The state root contains every daemon config, trust, custody, and
             # instance substrate. Explicit roots cover restored layouts too.
             managed_roots=(

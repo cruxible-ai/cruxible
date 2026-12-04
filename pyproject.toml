@@ -101,6 +101,9 @@ Repository = "https://github.com/cruxible-ai/cruxible"
 Issues = "https://github.com/cruxible-ai/cruxible/issues"
 Changelog = "https://github.com/cruxible-ai/cruxible/blob/main/CHANGELOG.md"
 
+[tool.hatch.build.hooks.custom]
+path = "hatch_build.py"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/cruxible_core"]
 # The built console (scripts/build_console.py) is Git-ignored, so hatch would

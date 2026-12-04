@@ -356,3 +356,32 @@ def test_audit_doc_and_skill_inaccuracies_stay_fixed() -> None:
         assert "claim attest" in body
         assert "rebind" in body
         assert "based-on" in body
+
+
+def test_bundled_docs_root_refuses_symlinked_packaged_and_checkout_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    import cruxible_core.bundled_docs as bundled_mod
+    from cruxible_core.bundled_docs import DocBundleError, bundled_docs_root
+
+    external = tmp_path / "external"
+    external.mkdir()
+    (external / "index.md").write_text("# External\n", encoding="utf-8")
+
+    # 1. Symlinked packaged bundled_docs/ root must fail closed without falling back.
+    pkg_dir = tmp_path / "pkg" / "src" / "cruxible_core"
+    pkg_dir.mkdir(parents=True)
+    fake_file = pkg_dir / "bundled_docs.py"
+    fake_file.write_text("", encoding="utf-8")
+    os.symlink(external, pkg_dir / "bundled_docs")
+    monkeypatch.setattr(bundled_mod, "__file__", str(fake_file))
+    with pytest.raises(DocBundleError, match="symbolic link"):
+        bundled_docs_root()
+
+    # 2. Symlinked checkout docs/ root must also fail closed.
+    (pkg_dir / "bundled_docs").unlink()
+    os.symlink(external, tmp_path / "pkg" / "docs")
+    with pytest.raises(DocBundleError, match="symbolic link"):
+        bundled_docs_root()

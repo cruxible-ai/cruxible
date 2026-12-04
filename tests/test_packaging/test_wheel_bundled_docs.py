@@ -222,16 +222,33 @@ def _run(
     return completed
 
 
+@dataclass(frozen=True)
+class BuiltArtifacts:
+    work: Path
+    out: Path
+    sdist: Path
+    wheel: Path
+
+
 @pytest.fixture(scope="module")
-def installed_wheel(tmp_path_factory: pytest.TempPathFactory) -> InstalledWheelEnv:
+def built_artifacts(tmp_path_factory: pytest.TempPathFactory) -> BuiltArtifacts:
     uv = shutil.which("uv")
     if uv is None:
-        pytest.skip("uv is not available; cannot build/install the wheel")
+        if os.environ.get("CRUXIBLE_RUN_WHEEL_TESTS") == "1":
+            raise AssertionError("uv is required when CRUXIBLE_RUN_WHEEL_TESTS=1")
+        pytest.skip("uv is not available; cannot build the wheel")
 
     work = tmp_path_factory.mktemp("wheel-docs-gate")
     project = work / "project"
     project.mkdir()
-    for name in ("pyproject.toml", "README.md", "LICENSE", "NOTICE", ".gitignore"):
+    for name in (
+        "pyproject.toml",
+        "hatch_build.py",
+        "README.md",
+        "LICENSE",
+        "NOTICE",
+        ".gitignore",
+    ):
         shutil.copy2(REPO_ROOT / name, project / name)
     shutil.copytree(REPO_ROOT / "src", project / "src", ignore=_IGNORE)
     shutil.copytree(REPO_ROOT / "skills", project / "skills", ignore=_IGNORE)
@@ -254,7 +271,15 @@ def installed_wheel(tmp_path_factory: pytest.TempPathFactory) -> InstalledWheelE
 
     [sdist] = list(out.glob("cruxible-*.tar.gz"))
     [wheel] = list(out.glob("cruxible-*.whl"))
+    return BuiltArtifacts(work=work, out=out, sdist=sdist, wheel=wheel)
 
+
+@pytest.fixture(scope="module")
+def installed_wheel(built_artifacts: BuiltArtifacts) -> InstalledWheelEnv:
+    uv = shutil.which("uv")
+    assert uv is not None
+
+    work = built_artifacts.work
     venv = work / "venv"
     _run([uv, "venv", str(venv)], cwd=work)
 
@@ -267,8 +292,8 @@ def installed_wheel(tmp_path_factory: pytest.TempPathFactory) -> InstalledWheelE
             "--python",
             str(bin_dir / "python"),
             "--find-links",
-            str(out),
-            f"cruxible @ {wheel}",
+            str(built_artifacts.out),
+            f"cruxible @ {built_artifacts.wheel}",
         ],
         cwd=work,
         capture_output=True,
@@ -276,22 +301,30 @@ def installed_wheel(tmp_path_factory: pytest.TempPathFactory) -> InstalledWheelE
         check=False,
     )
     if install.returncode != 0:
-        pytest.skip(
+        detail = (
             "could not install built wheels into throwaway venv\n"
             f"stdout:\n{install.stdout}\nstderr:\n{install.stderr}"
         )
+        if os.environ.get("CRUXIBLE_RUN_WHEEL_TESTS") == "1":
+            raise AssertionError(detail)
+        pytest.skip(detail)
 
     outside_cwd = work / "outside"
     outside_cwd.mkdir()
-    return InstalledWheelEnv(venv=venv, sdist=sdist, wheel=wheel, outside_cwd=outside_cwd)
+    return InstalledWheelEnv(
+        venv=venv,
+        sdist=built_artifacts.sdist,
+        wheel=built_artifacts.wheel,
+        outside_cwd=outside_cwd,
+    )
 
 
 def test_built_sdist_and_wheel_carry_exact_23_user_docs_and_no_dev_or_assets(
-    installed_wheel: InstalledWheelEnv,
+    built_artifacts: BuiltArtifacts,
 ) -> None:
-    with tarfile.open(installed_wheel.sdist) as archive:
+    with tarfile.open(built_artifacts.sdist) as archive:
         sdist_names = [name.split("/", 1)[1] for name in archive.getnames() if "/" in name]
-    with zipfile.ZipFile(installed_wheel.wheel) as archive:
+    with zipfile.ZipFile(built_artifacts.wheel) as archive:
         wheel_names = archive.namelist()
 
     sdist_docs = sorted(name for name in sdist_names if name.startswith("docs/"))
@@ -306,6 +339,77 @@ def test_built_sdist_and_wheel_carry_exact_23_user_docs_and_no_dev_or_assets(
     assert not any("docs/assets" in name for name in sdist_names)
     assert not any("dev/" in name or "secret.md" in name for name in wheel_names)
     assert not any("docs/assets" in name for name in wheel_names)
+
+
+def test_build_hook_refuses_symlinked_or_directory_doc_inputs(tmp_path: Path) -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("hatch_build", REPO_ROOT / "hatch_build.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    validate = module.validate_bundled_doc_inputs
+
+    # Clean tree passes.
+    clean = tmp_path / "clean"
+    clean.mkdir()
+    shutil.copy2(REPO_ROOT / "pyproject.toml", clean / "pyproject.toml")
+    (clean / "docs").mkdir()
+    for name in BUNDLED_DOC_NAMES:
+        (clean / "docs" / name).write_text("# doc\n", encoding="utf-8")
+    validate(clean)
+
+    # Symlinked doc file fails.
+    outside = tmp_path / "secret.md"
+    outside.write_text("# outside\n", encoding="utf-8")
+    target = clean / "docs" / "index.md"
+    target.unlink()
+    os.symlink(outside, target)
+    with pytest.raises(RuntimeError, match="symbolic link"):
+        validate(clean)
+
+    # Directory at an allowlisted doc name fails.
+    target.unlink()
+    target.mkdir()
+    with pytest.raises(RuntimeError, match="regular file"):
+        validate(clean)
+
+    # Symlinked docs/ directory fails.
+    shutil.rmtree(clean / "docs")
+    real_docs = tmp_path / "real-docs"
+    real_docs.mkdir()
+    os.symlink(real_docs, clean / "docs")
+    with pytest.raises(RuntimeError, match="real directory"):
+        validate(clean)
+
+    # Confirm real `uv build` invokes the hook and refuses a symlinked doc input.
+    uv = shutil.which("uv")
+    if uv is not None:
+        bad = tmp_path / "bad-build"
+        bad.mkdir()
+        for name in (
+            "pyproject.toml",
+            "hatch_build.py",
+            "README.md",
+            "LICENSE",
+            "NOTICE",
+            ".gitignore",
+        ):
+            shutil.copy2(REPO_ROOT / name, bad / name)
+        shutil.copytree(REPO_ROOT / "src", bad / "src", ignore=_IGNORE)
+        shutil.copytree(REPO_ROOT / "skills", bad / "skills", ignore=_IGNORE)
+        shutil.copytree(REPO_ROOT / "docs", bad / "docs", ignore=_IGNORE)
+        (bad / "docs" / "index.md").unlink()
+        os.symlink(outside, bad / "docs" / "index.md")
+        failed = subprocess.run(
+            [uv, "build", "--sdist", "--out-dir", str(tmp_path / "bad-out")],
+            cwd=bad,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert failed.returncode != 0
+        assert "symbolic link" in (failed.stdout + failed.stderr)
 
 
 def test_installed_wheel_docs_cli_runs_offline_outside_checkout(

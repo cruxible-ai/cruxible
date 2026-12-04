@@ -736,6 +736,19 @@ def test_workspace_reader_refuses_when_root_ancestor_is_swapped_for_symlink(
         )
     assert fresh_read.value.path_class == "symlink"
 
+    # An operator-configured root bound via operational_roots_bound=True must also refuse.
+    op_reader = WorkspaceFileReader(
+        instance_id="inst_test",
+        operating_profile="local",
+        attached_roots=(),
+        operational_allowed_roots=(bound_workspace,),
+        operational_roots_bound=True,
+    )
+    with pytest.raises(WorkspaceFileReadRefused) as op_expand:
+        op_reader.expand(_request("**/*.py"))
+    assert op_expand.value.path_class == "symlink"
+    assert op_reader.presence("secret.py") == ("refused", "symlink")
+
 
 def test_recursive_glob_refuses_unexpected_open_oserror_fail_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

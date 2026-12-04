@@ -193,6 +193,7 @@ class WorkspaceFileReader:
         attached_roots: Sequence[Path],
         attached_roots_bound: bool = False,
         operational_allowed_roots: Sequence[Path] = (),
+        operational_roots_bound: bool = False,
         managed_roots: Sequence[Path] = (),
         daemon_owned: bool = False,
     ) -> None:
@@ -207,7 +208,9 @@ class WorkspaceFileReader:
             sorted(
                 {
                     *self._attached,
-                    *self._canonical_roots(operational_allowed_roots),
+                    *self._canonical_roots(
+                        operational_allowed_roots, preserve_bound=operational_roots_bound
+                    ),
                 },
                 key=lambda item: str(item).encode("utf-8"),
             )

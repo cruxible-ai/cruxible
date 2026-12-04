@@ -198,14 +198,20 @@ def _parse_sections(lines: Sequence[str]) -> tuple[DocSection, ...]:
     return tuple(sections)
 
 
+def _real_directory(path: Path) -> bool:
+    if path.is_symlink():
+        raise DocBundleError(f"bundled docs root {path} is a symbolic link")
+    return path.is_dir()
+
+
 def bundled_docs_root() -> Path:
     """The packaged ``bundled_docs/`` folder, else a source checkout's ``docs/``."""
 
     packaged = Path(__file__).resolve().parent / BUNDLED_DOCS_DIRECTORY
-    if packaged.is_dir():
+    if _real_directory(packaged):
         return packaged
     checkout = Path(__file__).resolve().parents[2] / "docs"
-    if checkout.is_dir():
+    if _real_directory(checkout):
         return checkout
     raise DocBundleError(
         f"no bundled docs: neither {packaged} nor {checkout} exists (reinstall cruxible)"
