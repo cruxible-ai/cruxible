@@ -647,3 +647,102 @@ def test_a_directory_inode_reused_for_different_content_is_never_trusted(
     entries, by_name = WorkspaceFileReader._directory_entries(FAKE_FD, cache=cache)
     assert entries == ("real.json",)
     assert "ghost.json" not in by_name
+
+
+def test_workspace_reader_refuses_when_root_ancestor_is_swapped_for_symlink(
+    tmp_path: Path,
+) -> None:
+    """Swapping an ancestor directory of an authorized root to a symlink refuses fail-closed."""
+
+    from datetime import UTC, datetime
+
+    from cruxible_client.contracts.projection import AcceptedCoordinate
+
+    parent = tmp_path / "parent"
+    workspace = parent / "workspace"
+    workspace.mkdir(parents=True)
+    (workspace / "ok.py").write_text("# inside")
+
+    outside = tmp_path / "outside"
+    (outside / "workspace").mkdir(parents=True)
+    (outside / "workspace" / "secret.py").write_text("# escaped")
+
+    reader = _reader(workspace)
+    resolved_req = reader.resolve(_request("**/*.py").member("ok.py"))
+    assert reader.expand(_request("**/*.py")) == ("ok.py",)
+
+    # Swap the ancestor directory (`parent`) with a symlink pointing outside.
+    relocated = tmp_path / "parent_orig"
+    parent.rename(relocated)
+    os.symlink(outside, parent)
+
+    with pytest.raises(WorkspaceFileReadRefused) as expand_refused:
+        reader.expand(_request("**/*.py"))
+    assert expand_refused.value.path_class == "symlink"
+
+    assert reader.presence("secret.py") == ("refused", "symlink")
+
+    with pytest.raises(WorkspaceFileReadRefused) as read_refused:
+        reader.read(
+            resolved_req,
+            run_id="run-ancestor-symlink",
+            admission_binding_digest="sha256:" + "0" * 64,
+            occurrence_path="node",
+            policy_coordinate=AcceptedCoordinate(
+                git_oid="a" * 64,
+                semantic_root="sha256:" + "b" * 64,
+                generation_root="sha256:" + "c" * 64,
+                compiler_digest="sha256:" + "d" * 64,
+            ),
+            resolved_max_bytes=1024,
+            derived_request_digest="sha256:" + "0" * 64,
+            read_at=datetime(2026, 12, 3, tzinfo=UTC),
+        )
+    assert read_refused.value.path_class == "symlink"
+
+
+def test_recursive_glob_refuses_unexpected_open_oserror_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unexpected OSErrors (e.g. EIO) opening a traversed directory refuse instead of skipping."""
+
+    import errno
+
+    import cruxible_core.documents.workspace_file as module
+
+    workspace = tmp_path / "workspace"
+    (workspace / "pkg" / "broken").mkdir(parents=True)
+    (workspace / "pkg" / "ok.py").write_text("# ok")
+    (workspace / "pkg" / "broken" / "hidden.py").write_text("# hidden")
+
+    real_open = module.os.open
+
+    def flaky_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if path == "broken" and "dir_fd" in kwargs:
+            raise OSError(errno.EIO, "simulated i/o error")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(module.os, "open", flaky_open)
+    with pytest.raises(WorkspaceFileReadRefused) as refused:
+        _reader(workspace).expand(_request("pkg/**/*.py"))
+    assert refused.value.path_class == "unreadable"
+
+
+def test_non_recursive_literal_prefix_deeper_than_max_glob_depth_still_matches(
+    tmp_path: Path,
+) -> None:
+    """Explicit non-recursive literal prefixes deeper than MAX_GLOB_DEPTH are not regressed."""
+
+    from cruxible_core.documents.workspace_file import MAX_GLOB_DEPTH
+
+    workspace = tmp_path / "workspace"
+    cursor = workspace
+    dirs = [f"d{level:02d}" for level in range(MAX_GLOB_DEPTH + 2)]
+    for part in dirs:
+        cursor = cursor / part
+    cursor.mkdir(parents=True)
+    (cursor / "leaf.py").write_text("# deep literal")
+
+    pattern = "/".join(dirs) + "/*.py"
+    expected = "/".join(dirs) + "/leaf.py"
+    assert _reader(workspace).expand(_request(pattern)) == (expected,)

@@ -1139,3 +1139,116 @@ def test_execution_guard_separates_effect_mismatch_from_grade_mismatch(
     assert "must declare effect: pure" in state_observed.terminal.message
     assert "external_read" in state_observed.terminal.message
     assert calls == ["fetch"]
+
+
+def test_settlement_refuses_pending_bad_grade_line_while_recovery_replays_accepted_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Settlement enforces B6 grade validation on pending Lines; recovery replays accepted ones."""
+
+    import cruxible_client.contracts.procedures.line_specs as line_specs
+    from cruxible_core.proposals.settlement import SettlementIntegrityError
+    from cruxible_core.service.authoring.documents import service_activate_playbill_proposal
+
+    fetch_in, fetch_out, fetch_build = _fetch_contracts()
+    derive_in = _contract("test.derive.in", {"source": "capture<*>"})
+    derive_out = _contract("test.derive.out", {"summary": "capture<*>"})
+    derive_build = _make_build(
+        "derive-provider",
+        op_name="derive",
+        serves="test.derive",
+        in_contract=derive_in,
+        out_contract=derive_out,
+        effect="pure",
+    )
+    raw_cc = _capture_contract("test.raw-source", grade="observed")
+    bad_cc = _capture_contract("test.summary-observed", grade="observed")
+
+    instance = _seed_contracts_and_capabilities(
+        tmp_path,
+        contracts=(fetch_in, fetch_out, derive_in, derive_out),
+        capabilities=(
+            ("test.fetch", fetch_in, fetch_out, "external_read"),
+            ("test.derive", derive_in, derive_out, "pure"),
+        ),
+        capture_contracts=(raw_cc, bad_cc),
+        builds=(fetch_build, derive_build),
+    )
+    proc = _derive_procedure(
+        "test.settlement-derive-proc",
+        derive_cap="test.derive",
+        derive_captures={"summary": bad_cc.identity.name},
+    )
+    author_procedure(instance, proc)
+
+    # 1. Stage a pending Line proposal under the pre-B6 check (simulating an already-admitted
+    #    proposal awaiting settlement when B6 lands), then settle with B6 active: must refuse!
+    from cruxible_client.contracts.procedures.artifacts import (
+        parse_procedure,
+        procedure_artifact_digest,
+    )
+
+    tree = instance.tree_at(instance.accepted_coordinate().git_oid)
+    proc_path = "procedures/test.settlement-derive-proc.json"
+    accepted_proc = parse_procedure(tree[proc_path], path=proc_path)
+    pending_line = LineSpec.model_validate(
+        {
+            "identity": ArtifactIdentity(kind="Line", name="test.pending-bad-grade-line"),
+            "occurrence_epoch": 1,
+            "procedure": ArtifactPin(
+                role="procedure",
+                target=accepted_proc.identity,
+                artifact_digest=procedure_artifact_digest(accepted_proc).tagged,
+            ),
+            "parameters": {},
+            "bindings": {
+                "fetch": LineBinding(
+                    build=binding_pin(fetch_build.identity, provider_digest(fetch_build).tagged),
+                    operation="fetch",
+                ),
+                "derive": LineBinding(
+                    build=binding_pin(derive_build.identity, provider_digest(derive_build).tagged),
+                    operation="derive",
+                ),
+            },
+            "acquisition": {},
+            "findings": {},
+            "max_authority": "observe",
+            "budgets": caps_line_budgets(accepted_proc.definition.hard_caps),
+            "epsilon": {"$decimal": "0"},
+            "lifecycle": ArtifactLifecycle(state="live"),
+        }
+    )
+    pending_path = line_spec_path("test.pending-bad-grade-line")
+    owner = AuthenticatedActor(actor_id="owner")
+    with monkeypatch.context() as scoped:
+        scoped.setattr(line_specs, "line_derive_output_grade_problem", lambda *_a, **_kw: None)
+        admitted = instance.proposal_service().submit(
+            actor=owner,
+            request=ProposalAdmissionRequest(
+                target_ref="refs/proposals/owner/pending-bad-grade-line",
+                proposed_base_oid=instance.accepted_coordinate().git_oid,
+            ),
+            candidate_tree={**tree, pending_path: render_line_spec(pending_line)},
+            timestamp=TIMESTAMP,
+        )
+    assert admitted.candidate is not None
+
+    with pytest.raises(SettlementIntegrityError, match="no longer passes its accepted laws"):
+        service_activate_playbill_proposal(
+            instance,
+            proposal_id=admitted.admission.proposal_id,
+            activated_by="owner",
+        )
+
+    # 2. A historically accepted pre-B6 Line still recovers cleanly via replaying_accepted=True.
+    _accept_legacy_line(
+        monkeypatch,
+        instance,
+        name="test.accepted-legacy-bad-grade-line",
+        procedure="test.settlement-derive-proc",
+    )
+    expected_oid = instance.accepted_coordinate().git_oid
+    recovered = instance.refresh()
+    assert recovered.git_oid == expected_oid

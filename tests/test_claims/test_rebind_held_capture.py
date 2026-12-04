@@ -1130,3 +1130,183 @@ def test_whole_snapshot_replacement_marks_only_proven_drifted_citation(
     )
     assert rebound.status == "accepted", rebound.model_dump(mode="json")
     assert _claim_citations(instance, claim) == (cit_v2,)
+
+
+def test_rebind_new_located_own_words_across_files_preserves_rev76_replay_compatibility(
+    tmp_path: Path,
+) -> None:
+    """Adding a new located own-words replacement across files still passes rev-76 replay."""
+
+    world = LocatedWorld(tmp_path)
+    world.seed(v7_type())
+    tree1, path1 = world.author_located(located(b"status: ready a\n", source="repo.reports"))
+    world.accept(tree1, name="loc-a")
+    claim_id = parse_claim(tree1[path1], path=path1).identity.name
+    (cit_a,) = world.claim(claim_id).backing.citations  # type: ignore[union-attr]
+
+    # Re-binding by adding a brand-new located own-words citation in another file keeps
+    # the pre-existing revision-76 replacement rule (non-empty `added` is not tightened).
+    rebound_payload = world.payload(
+        located(b"status: ready b\n", source="repo.elsewhere"),
+        claim_ref=claim_id,
+    ).model_copy(update={"replaces_citations": (cit_a.citation_id,)})
+    tree2, _ = world.lower(rebound_payload)
+    world.accept(tree2, name="rebind-cross-file-new")
+    (cit_b,) = world.claim(claim_id).backing.citations  # type: ignore[union-attr]
+    assert cit_b.citation_id != cit_a.citation_id
+
+
+def test_rebind_to_second_occurrence_of_identical_text_does_not_reuse_first_occurrence(
+    instance: PlaybillInstance, tmp_path: Path
+) -> None:
+    """Rebinding to a second occurrence of identical bytes in a file creates its own citation."""
+
+    import base64
+
+    from cruxible_client.contracts.authoring.models import (
+        WorkingAnchorWindow,
+        WorkingDigestCoordinate,
+        WorkingSelectionObservation,
+    )
+
+    workspace = tmp_path / "ws"
+    report_evidence(workspace, "initial reading")
+    first = _write(
+        instance,
+        _set(WI1, "measured", 5, evidence=_file_ev(workspace, "reports.md#initial reading")),
+    )
+    claim_id = first.changes[0].claim
+    assert claim_id is not None
+    (cit_old,) = _claim_citations(instance, claim_id)
+
+    body = b"status: ready\n---\nstatus: ready\n"
+    (workspace / "reports.md").write_bytes(body)
+    whole_digest = "sha256:" + hashlib.sha256(body).hexdigest()
+    selected = b"status: ready\n"
+    selected_digest = "sha256:" + hashlib.sha256(selected).hexdigest()
+    selected_b64 = base64.b64encode(selected).decode("ascii")
+    coord = WorkingDigestCoordinate(
+        source_content_digest=whole_digest,
+        source_byte_length=len(body),
+    )
+
+    def _obs(start: int, occurrence: int) -> dict[str, Any]:
+        obs = WorkingSelectionObservation(
+            source_id="repo.reports",
+            coordinate=coord,
+            selected_content_base64=selected_b64,
+            selected_bytes_digest=selected_digest,
+            selector=WorkingAnchorWindow(
+                anchor="status: ready",
+                start_byte=start,
+                end_byte=start + len(selected),
+                observed_occurrence_count=2,
+                selected_occurrence=occurrence,
+            ),
+        )
+        return {
+            "kind": "file",
+            "file": "reports.md#status: ready",
+            "observation": obs.model_dump(mode="json"),
+        }
+
+    # Accumulate occurrence 1 alongside cit_old.
+    accum = _write(instance, _set(WI1, "measured", 5, evidence=_obs(0, 1)))
+    assert accum.status == "accepted", accum.model_dump(mode="json")
+    citations = _claim_citations(instance, claim_id)
+    assert len(citations) == 2
+    cit_occ1 = next(item for item in citations if item.citation_id != cit_old.citation_id)
+
+    # Rebind cit_old onto occurrence 2 (identical bytes, different byte range & occurrence):
+    # must NOT silently reuse occurrence 1!
+    rebound = _write(
+        instance,
+        {
+            "op": "rebind",
+            "target": claim_id,
+            "citation": cit_old.citation_id.partition(":")[2][:12],
+            "evidence": _obs(body.rindex(selected), 2),
+        },
+        because="Rebind older citation onto second occurrence.",
+    )
+    assert rebound.status == "accepted", rebound.model_dump(mode="json")
+    final_citations = _claim_citations(instance, claim_id)
+    assert len(final_citations) == 2
+    assert cit_old.citation_id not in {item.citation_id for item in final_citations}
+    assert cit_occ1.citation_id in {item.citation_id for item in final_citations}
+    cit_occ2 = next(item for item in final_citations if item.citation_id != cit_occ1.citation_id)
+    env_occ2 = parse_capture_envelope(
+        instance.body_store().read(cit_occ2.capture_digest, access=_ACCESS)
+    )
+    assert env_occ2.source.selector["working_selection"]["selected_occurrence"] == 2
+    assert env_occ2.source.selector["working_selection"]["start_byte"] == body.rindex(selected)
+
+
+def test_rebind_replaces_uses_authoritative_historical_lookup_without_scanning_capture_contracts(
+    instance: PlaybillInstance, tmp_path: Path
+) -> None:
+    """_rebind_replaces resolves contracts via O(1) authoritative lookup, never .values()."""
+
+    from collections.abc import Iterator, Mapping
+
+    from cruxible_client.contracts.claims import _rebind_replaces
+    from cruxible_client.contracts.projection import AcceptedCoordinate as PublicCoordinate
+    from cruxible_core.proposals.proposals import historical_capture_contract_resolver
+
+    class _ForbidValuesMapping(Mapping[str, Any]):
+        def __getitem__(self, key: str) -> Any:
+            raise AssertionError(f"unexpected direct lookup {key}")
+
+        def __iter__(self) -> Iterator[str]:
+            raise AssertionError("capture_contracts catalog scan is forbidden on indexed path")
+
+        def __len__(self) -> int:
+            raise AssertionError("capture_contracts len is forbidden on indexed path")
+
+    workspace = tmp_path / "ws"
+    first = _write(
+        instance, _set(WI1, "measured", 5, evidence=report_evidence(workspace, "reading one"))
+    )
+    claim_id = first.changes[0].claim
+    assert claim_id is not None
+    (cit_a,) = _claim_citations(instance, claim_id)
+    (workspace / "reports.md").write_text("# Reports\n\nreading two\n", encoding="utf-8")
+    _write(
+        instance,
+        _set(WI1, "measured", 5, evidence=_file_ev(workspace, "reports.md#reading two")),
+    )
+    prev = _claim(instance, claim_id)
+    cit_b = next(item for item in prev.backing.citations if item.citation_id != cit_a.citation_id)
+
+    coord = PublicCoordinate.from_internal(instance.accepted_coordinate())
+    resolver = historical_capture_contract_resolver(
+        instance.accepted_artifact_version,
+        coord,
+        indexed=True,
+    )
+    assert _rebind_replaces(
+        (cit_a,),
+        (cit_b,),
+        (cit_a, cit_b),
+        store=instance.body_store(),
+        capture_contracts=_ForbidValuesMapping(),
+        historical_capture_contract=resolver,
+        claim_id=claim_id,
+        allow_held=True,
+    )
+    # Even a missing/unknown contract digest must short-circuit without calling .values().
+    missing_resolver = historical_capture_contract_resolver(
+        lambda *_args, **_kwargs: None,
+        coord,
+        indexed=True,
+    )
+    assert not _rebind_replaces(
+        (cit_a,),
+        (cit_b,),
+        (cit_a, cit_b),
+        store=instance.body_store(),
+        capture_contracts=_ForbidValuesMapping(),
+        historical_capture_contract=missing_resolver,
+        claim_id=claim_id,
+        allow_held=True,
+    )

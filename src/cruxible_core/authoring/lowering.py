@@ -1277,24 +1277,6 @@ class _Rebound:
     contract_versions: frozenset[str]
 
 
-def _envelope_section_path(envelope: CaptureEnvelopeAny) -> tuple[str, ...] | None:
-    """The section heading path a working-selection Capture locates, or None."""
-
-    source = envelope.source
-    if not isinstance(source, ExternalSourceReference) or not isinstance(source.selector, Mapping):
-        return None
-    window = source.selector.get("working_selection", source.selector)
-    if not isinstance(window, Mapping):
-        return None
-    section = window.get("section")
-    if not isinstance(section, Mapping):
-        return None
-    path = section.get("path")
-    if isinstance(path, (list, tuple)) and all(isinstance(part, str) for part in path):
-        return tuple(path)
-    return None
-
-
 def _matching_kept_citation(
     instance: PlaybillInstance,
     *,
@@ -1308,9 +1290,10 @@ def _matching_kept_citation(
     Exact citation identity matches first (e.g. ``--capture`` naming a Capture
     the Claim already holds). For a fresh file, section, snapshot or located
     own-words observation built during lowering, reuses an equivalent surviving
-    citation of the same contract, observed content, role, origin, source and
-    selector so ``rebind A -> B`` on ``A + B`` lands cleanly as ``B`` without
-    duplicating ``B``.
+    citation of the same contract, observed content, role, origin, source,
+    coordinate and selector so ``rebind A -> B`` on ``A + B`` lands cleanly as
+    ``B`` without duplicating ``B`` or silently pointing at a different
+    occurrence of identical text.
     """
 
     if citation in kept:
@@ -1320,7 +1303,6 @@ def _matching_kept_citation(
     access = BodyAccessContext(principal_id="playbill-authoring", can_read_body=True)
     target_content = observed_content(capture_envelope_value).digest
     target_contract = capture_envelope_value.capture_contract_digest
-    target_section = _envelope_section_path(capture_envelope_value)
     for item in kept:
         if (item.role, item.origin) != (citation.role, citation.origin):
             continue
@@ -1337,17 +1319,21 @@ def _matching_kept_citation(
             if (
                 coordinator_location_valid(kept_env)
                 and isinstance(kept_env.source, ExternalSourceReference)
+                and isinstance(capture_envelope_value.source, ExternalSourceReference)
                 and kept_env.source.source_identity == payload.located_at.source_id
-                and _envelope_section_path(kept_env) == target_section
+                and kept_env.source.coordinate == capture_envelope_value.source.coordinate
+                and kept_env.source.selector == capture_envelope_value.source.selector
             ):
                 return item
             continue
         if isinstance(payload.source, WorkingSelectionObservation):
             if (
                 isinstance(kept_env.source, ExternalSourceReference)
+                and isinstance(capture_envelope_value.source, ExternalSourceReference)
                 and kept_env.source.coordinate_type == FOREIGN_SOURCE_COORDINATE_TYPE
                 and kept_env.source.source_identity == payload.source.source_id
-                and _envelope_section_path(kept_env) == target_section
+                and kept_env.source.coordinate == capture_envelope_value.source.coordinate
+                and kept_env.source.selector == capture_envelope_value.source.selector
             ):
                 return item
             continue

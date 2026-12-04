@@ -2330,7 +2330,7 @@ def _line_member(context: _MemberContext) -> _MemberVerdict:
         enum_members=tree_enum_resolver(context.candidate_tree),
         capture_contracts=(
             _candidate_capture_contract
-            if context.historical_law_coordinate is None and not context.rechecking
+            if not context.replaying_accepted and not context.rechecking
             else None
         ),
         child_definitions=children,
@@ -3897,6 +3897,7 @@ def _claim_member(context: _MemberContext) -> _MemberVerdict:
         historical_capture_contract=historical_capture_contract_resolver(
             context.historical_artifact_provider,
             context.accepted_coordinate(),
+            indexed=True,
             staged=context.staged_capture_contracts,
         ),
         claim_type_v7_semantics=True,

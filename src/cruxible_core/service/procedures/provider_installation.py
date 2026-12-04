@@ -730,12 +730,17 @@ def service_install_provider(
         with package_preparation_errors():
             source = _repository_fingerprint(operator, request.package)
     elif request.package:
+        index_urls = _index_urls(operator)
+        if request.offline:
+            local_index_urls = tuple(url for url in index_urls if url.startswith("file:"))
+            if local_index_urls:
+                index_urls = local_index_urls
         with package_preparation_errors():
             release = find_release(
-                _index_urls(operator),
+                index_urls,
                 request.package,
                 request.version,
-                _index_transport(_index_urls(operator), offline=request.offline),
+                _index_transport(index_urls, offline=request.offline),
             )
         if expected_build is not None:
             # The index's listing names the wheel's hash: refuse before fetching it.

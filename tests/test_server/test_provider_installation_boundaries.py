@@ -197,3 +197,70 @@ def test_offline_artifact_transport_blocks_network_and_allows_local_custody(
     assert "registry=https://pypi.org/simple" in detail
     assert "cruxible_provider_runtime-0.6.0-py3-none-any.whl" in detail
     assert "--dependency" in detail
+
+
+def test_offline_install_by_name_skips_remote_index_when_local_file_index_is_configured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Offline install-by-name skips remote URLs when a local file: index is configured."""
+
+    import types
+    from typing import Any
+
+    from cruxible_client.contracts.provider_installation import ProviderInstallRequest
+    from cruxible_core.service.procedures import provider_installation as service_mod
+
+    local_index = (tmp_path / "local-index").resolve()
+    local_index.mkdir()
+    remote_url = "https://pypi.example/simple"
+    local_url = local_index.as_uri()
+    seen: list[tuple[tuple[str, ...], bool]] = []
+
+    class _StopAfterIndexSelection(RuntimeError):
+        pass
+
+    def fake_find_release(
+        index_urls: tuple[str, ...],
+        package: str,
+        version: str | None,
+        transport: Any,
+    ) -> Any:
+        seen.append((tuple(index_urls), bool(transport.offline)))
+        raise _StopAfterIndexSelection("captured")
+
+    monkeypatch.setattr(service_mod, "find_release", fake_find_release)
+
+    fake_instance = types.SimpleNamespace(require_writable=lambda: None)
+    operator = types.SimpleNamespace(
+        config=types.SimpleNamespace(
+            provider_repository=None,
+            provider_index_urls=(remote_url, local_url),
+        )
+    )
+    with pytest.raises(_StopAfterIndexSelection):
+        service_mod.service_install_provider(
+            fake_instance,  # type: ignore[arg-type]
+            operator=operator,  # type: ignore[arg-type]
+            request=ProviderInstallRequest(package="demo-provider", offline=True),
+            actor_id="owner",
+            timestamp="2026-12-03T12:00:00Z",
+        )
+    assert seen == [((local_url,), True)]
+
+    # When only remote indexes are configured, offline install keeps them so transport refuses.
+    seen.clear()
+    remote_only_operator = types.SimpleNamespace(
+        config=types.SimpleNamespace(
+            provider_repository=None,
+            provider_index_urls=(remote_url,),
+        )
+    )
+    with pytest.raises(_StopAfterIndexSelection):
+        service_mod.service_install_provider(
+            fake_instance,  # type: ignore[arg-type]
+            operator=remote_only_operator,  # type: ignore[arg-type]
+            request=ProviderInstallRequest(package="demo-provider", offline=True),
+            actor_id="owner",
+            timestamp="2026-12-03T12:00:00Z",
+        )
+    assert seen == [((remote_url,), True)]

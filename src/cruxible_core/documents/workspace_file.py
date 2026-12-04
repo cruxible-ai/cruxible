@@ -318,6 +318,7 @@ class WorkspaceFileReader:
 
         root = self._resolve_root(request.workspace)
         parts = _normalize_glob_parts(request.glob)
+        has_doublestar = "**" in parts
         closures = _epsilon_table(parts)
         last = len(parts) - 1
         flags_directory = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
@@ -350,6 +351,10 @@ class WorkspaceFileReader:
 
         try:
             root_real = self._fd_path(root_fd)
+            if root_real != root:
+                raise WorkspaceFileReadRefused(
+                    "symlink", "authorized workspace root resolved outside its bound location"
+                )
             self._check_managed_root(root_real)
             self._deny_path(tuple(root_real.parts))
             queue: deque[tuple[tuple[str, ...], frozenset[int]]] = deque([((), closures[0])])
@@ -418,10 +423,16 @@ class WorkspaceFileReader:
                                 raise WorkspaceFileReadRefused(
                                     "unreadable", "a workspace glob directory cannot be listed"
                                 ) from exc
+                            except OSError as exc:
+                                if exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}:
+                                    continue
+                                raise WorkspaceFileReadRefused(
+                                    "unreadable", "a workspace glob directory cannot be listed"
+                                ) from exc
                             if stat.S_ISDIR(status.st_mode):
                                 targets = dir_literals.get(name)
                                 if targets:
-                                    if next_depth > MAX_GLOB_DEPTH:
+                                    if has_doublestar and next_depth > MAX_GLOB_DEPTH:
                                         raise WorkspaceFileReadRefused(
                                             "glob_scan_budget",
                                             f"the glob traverses deeper than {MAX_GLOB_DEPTH} "
@@ -443,6 +454,12 @@ class WorkspaceFileReader:
                     except (FileNotFoundError, NotADirectoryError):
                         continue
                     except PermissionError as exc:
+                        raise WorkspaceFileReadRefused(
+                            "unreadable", "a workspace glob directory cannot be listed"
+                        ) from exc
+                    except OSError as exc:
+                        if exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}:
+                            continue
                         raise WorkspaceFileReadRefused(
                             "unreadable", "a workspace glob directory cannot be listed"
                         ) from exc
@@ -493,10 +510,16 @@ class WorkspaceFileReader:
                                 raise WorkspaceFileReadRefused(
                                     "unreadable", "a workspace glob directory cannot be listed"
                                 ) from exc
+                            except OSError as exc:
+                                if exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}:
+                                    continue
+                                raise WorkspaceFileReadRefused(
+                                    "unreadable", "a workspace glob directory cannot be listed"
+                                ) from exc
 
                             if is_dir:
                                 if target_states:
-                                    if next_depth > MAX_GLOB_DEPTH:
+                                    if has_doublestar and next_depth > MAX_GLOB_DEPTH:
                                         raise WorkspaceFileReadRefused(
                                             "glob_scan_budget",
                                             f"the glob traverses deeper than {MAX_GLOB_DEPTH} "
@@ -549,11 +572,11 @@ class WorkspaceFileReader:
                         "unreadable", "a workspace glob directory cannot be listed"
                     ) from exc
                 except OSError as exc:
-                    if exc.errno in {errno.EACCES, errno.EPERM}:
-                        raise WorkspaceFileReadRefused(
-                            "unreadable", "a workspace glob directory cannot be listed"
-                        ) from exc
-                    return None
+                    if exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}:
+                        return None
+                    raise WorkspaceFileReadRefused(
+                        "unreadable", "a workspace glob directory cannot be listed"
+                    ) from exc
                 if current_fd != root_fd:
                     os.close(current_fd)
                 current_fd = next_fd
@@ -608,6 +631,9 @@ class WorkspaceFileReader:
         descriptors: list[int] = []
         try:
             descriptors.append(os.open(root, flags))
+            root_real = self._fd_path(descriptors[0])
+            if root_real != root:
+                return "refused", "symlink"
             for component in parts[:-1]:
                 status = os.stat(component, dir_fd=descriptors[-1], follow_symlinks=False)
                 if stat.S_ISLNK(status.st_mode):
@@ -624,6 +650,8 @@ class WorkspaceFileReader:
                 # with no byte read. Only a file or directory is opened (a
                 # device or FIFO is refused without touching it).
                 os.close(os.open(parts[-1], leaf_flags, dir_fd=descriptors[-1]))
+        except WorkspaceFileReadRefused as exc:
+            return "refused", exc.path_class
         except FileNotFoundError:
             return "absent", None
         except PermissionError:
@@ -951,6 +979,10 @@ class WorkspaceFileReader:
         try:
             descriptors.append(os.open(root, flags_directory))
             root_real = self._fd_path(descriptors[0])
+            if root_real != root:
+                raise WorkspaceFileReadRefused(
+                    "symlink", "authorized workspace root resolved outside its bound location"
+                )
             self._check_managed_root(root_real)
             for component in parts[:-1]:
                 actual, _ = self._actual_component(

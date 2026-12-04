@@ -2027,11 +2027,15 @@ def _citation_contract(
     named = _named_capture_contract(store, capture_digest)
     if named is None:
         return None
+    found = None if historical_capture_contract is None else historical_capture_contract(named)
+    if found is not None:
+        return found.contract.identity.qualified
+    if getattr(historical_capture_contract, "authoritative", False):
+        return None
     for candidate in capture_contracts.values():
         if capture_contract_digest(candidate.contract).tagged == named:
             return candidate.contract.identity.qualified
-    found = None if historical_capture_contract is None else historical_capture_contract(named)
-    return None if found is None else found.contract.identity.qualified
+    return None
 
 
 def _rebind_replaces(
@@ -2060,11 +2064,13 @@ def _rebind_replaces(
     With ``allow_held`` (compiler revision 76): when a re-bind adds no new
     citation (``A + B -> B`` because ``B`` was already held on the Claim), the
     surviving citations in ``current`` may satisfy replacing ``dropped`` under
-    the same strict role, origin, CaptureContract, and located-own-words rules.
-    When the revision adds new citation(s), only those added citations are
-    eligible replacements so an unrelated wrong-contract citation cannot slip
-    past an already-held sibling. A dropped located own-words citation requires
-    a located own-words replacement of the same source identity.
+    the same strict role, origin, and CaptureContract rules, and a dropped
+    located own-words citation additionally requires a surviving located
+    own-words citation of the same source identity so an unlocated or
+    other-file citation cannot strip a location. When the revision adds new
+    citation(s), only those added citations are eligible replacements under the
+    pre-existing rule so accepted revision-76 history replays unchanged and an
+    unrelated wrong-contract citation cannot slip past an already-held sibling.
 
     Reads the envelopes of the dropped and replacement citations only: the cost
     is this Claim's change, never its whole history.
@@ -2072,7 +2078,8 @@ def _rebind_replaces(
 
     inherited = {item.citation_id for item in previous}
     added = [item for item in current if item.citation_id not in inherited]
-    replacements = added if added or not allow_held else list(current)
+    used_held = allow_held and not added
+    replacements = list(current) if used_held else added
 
     def contract(item: ClaimCitation) -> str | None:
         return _citation_contract(
@@ -2128,7 +2135,7 @@ def _rebind_replaces(
         if (item.role, item.origin, identity) not in offered:
             return False
         if (
-            allow_held
+            used_held
             and (item.role, item.origin) == ("copy", "self_source")
             and identity == coordinator
         ):
