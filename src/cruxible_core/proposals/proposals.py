@@ -3867,6 +3867,7 @@ def _claim_member(context: _MemberContext) -> _MemberVerdict:
     # The one Claim law reads which behaviours apply off the Claim itself: an
     # attributed retirement, or a live Claim.
     retiring = claim.retirement is not None
+    from cruxible_core.compiler.compiler import admits_revision_76
     from cruxible_core.indexes.subject_identity import tree_key_rules
 
     law = evaluate_claim_law(
@@ -3929,8 +3930,10 @@ def _claim_member(context: _MemberContext) -> _MemberVerdict:
         # generation main already holds re-derives it without the proof.
         require_new_citation_proof=not context.replaying_accepted,
         # A live Claim: a same-statement revision may replace a citation with
-        # one of the text it rests on now.
+        # one of the text it rests on now (or, from revision 76, with a matching
+        # citation the Claim already holds).
         claim_rebind=not retiring,
+        claim_rebind_held=not retiring and admits_revision_76(context.current.compiler),
         # A live Claim: a `none` type's origin-only evidence needs no current
         # replay (adjudication rule v3).
         origin_replay_exempt=not retiring,

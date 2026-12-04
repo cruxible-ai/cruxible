@@ -2043,8 +2043,9 @@ def _rebind_replaces(
     capture_contracts: Mapping[str, AcceptedCaptureContract],
     historical_capture_contract: Callable[[str], AcceptedCaptureContract | None] | None,
     claim_id: str,
+    allow_held: bool = False,
 ) -> bool:
-    """Whether each dropped citation has a new one of its role, origin and contract.
+    """Whether each dropped citation has a matching replacement of its role, origin and contract.
 
     One collapse (Claim law v4 revision 3): own words once located by a second
     Capture -- a copy, independent, under the file's foreign-source contract,
@@ -2052,16 +2053,26 @@ def _rebind_replaces(
     Claim's unlocated own words over the same bytes (the pair's other half) --
     are replaced by the one located own-words Capture (a copy, self_source,
     under the coordinator contract) whose location names the same file. The
-    pair's own-words half is replaced by the same new citation under the
+    pair's own-words half is replaced by the same replacement citation under the
     ordinary rule. A copy with no such own-words half is no pair and keeps the
     ordinary rule.
 
-    Reads the envelopes of the dropped and the newly added citations only: the
-    cost is this Claim's change, never its whole history.
+    With ``allow_held`` (compiler revision 76): when a re-bind adds no new
+    citation (``A + B -> B`` because ``B`` was already held on the Claim), the
+    surviving citations in ``current`` may satisfy replacing ``dropped`` under
+    the same strict role, origin, CaptureContract, and located-own-words rules.
+    When the revision adds new citation(s), only those added citations are
+    eligible replacements so an unrelated wrong-contract citation cannot slip
+    past an already-held sibling. A dropped located own-words citation requires
+    a located own-words replacement of the same source identity.
+
+    Reads the envelopes of the dropped and replacement citations only: the cost
+    is this Claim's change, never its whole history.
     """
 
     inherited = {item.citation_id for item in previous}
     added = [item for item in current if item.citation_id not in inherited]
+    replacements = added if added or not allow_held else list(current)
 
     def contract(item: ClaimCitation) -> str | None:
         return _citation_contract(
@@ -2071,7 +2082,7 @@ def _rebind_replaces(
             historical_capture_contract=historical_capture_contract,
         )
 
-    offered = {(item.role, item.origin, contract(item)) for item in added}
+    offered = {(item.role, item.origin, contract(item)) for item in replacements}
     coordinator = f"CaptureContract:{COORDINATOR_SELF_SOURCE_CONTRACT_ID}"
     located_sources: set[str] | None = None
 
@@ -2079,7 +2090,7 @@ def _rebind_replaces(
         nonlocal located_sources
         if located_sources is None:
             located_sources = set()
-            for item in added:
+            for item in replacements:
                 if (item.role, item.origin) != ("copy", "self_source"):
                     continue
                 if contract(item) != coordinator:
@@ -2113,6 +2124,20 @@ def _rebind_replaces(
                     own_words_halves.add(envelope.commitment.digest)
         return own_words_halves
 
+    def matches_ordinary(item: ClaimCitation, identity: str) -> bool:
+        if (item.role, item.origin, identity) not in offered:
+            return False
+        if (
+            allow_held
+            and (item.role, item.origin) == ("copy", "self_source")
+            and identity == coordinator
+        ):
+            envelope = _stored_capture_envelope(store, item.capture_digest)
+            if envelope is not None and coordinator_location_valid(envelope):
+                assert isinstance(envelope.source, ExternalSourceReference)
+                return envelope.source.source_identity in offered_locations()
+        return True
+
     def collapses(item: ClaimCitation, identity: str) -> bool:
         if (item.role, item.origin) != ("copy", "independent"):
             return False
@@ -2141,7 +2166,7 @@ def _rebind_replaces(
 
     return all(
         (identity := contract(item)) is not None
-        and ((item.role, item.origin, identity) in offered or collapses(item, identity))
+        and (matches_ordinary(item, identity) or collapses(item, identity))
         for item in dropped
     )
 
@@ -2383,6 +2408,7 @@ def evaluate_claim_law(
     accepted_subject_version: Callable[[str, str], bool] | None = None,
     subject_creation_key: bool = False,
     claim_rebind: bool = False,
+    claim_rebind_held: bool = False,
     erasure_records: Callable[[tuple[str, ...]], Mapping[str, RecordedCaptureErasure]]
     | None = None,
     erasure_contract: Callable[[RecordedCaptureErasure], AcceptedCaptureContract | None]
@@ -2530,11 +2556,12 @@ def evaluate_claim_law(
                 capture_contracts=capture_contracts,
                 historical_capture_contract=historical_capture_contract,
                 claim_id=claim.identity.name,
+                allow_held=claim_rebind_held,
             ):
                 return _diagnostic(
                     "cruxible.claim.rebind_unmatched",
                     "A re-bind drops a citation only by replacing it: the same revision cites "
-                    "new text in the same role and origin under the same CaptureContract.",
+                    "matching text in the same role and origin under the same CaptureContract.",
                     path=path,
                 )
             rebinding = True

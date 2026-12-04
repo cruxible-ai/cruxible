@@ -2,8 +2,8 @@
   "format": "playbill-served-surface-v1",
   "succession": {
     "ratified_by": "maintainer",
-    "register_entry": "2026-12-03:core-070-offline-provider-publish-and-ci-060",
-    "surface_digest": "sha256:5a6ab940a2842e5709a83fe36b0d57c62e004ace0f5b615fcb073d9b49f6be19"
+    "register_entry": "2026-12-03:dd-070-mk4-hold-and-fix-cut:b2-citations-retained",
+    "surface_digest": "sha256:f573051ba087aba94150e1d77524fb2b96589c32d04044982700b16a296fccde"
   },
   "surface": {
     "cli_leaves": [
@@ -2050,7 +2050,7 @@
         "request_model": "cruxible_client.contracts.write.RetireRequest",
         "request_schema_digest": "sha256:de57dfdcfd7b145c170e6ba621433c3db515080f90d59d7e9817626bb20bbfcf",
         "response_model": "cruxible_client.contracts.write.WriteOutcome",
-        "response_schema_digest": "sha256:ff21dc3ecdccdf85c2cab1f434c00bf8bac26321195ce71a78eb44379bfd068f"
+        "response_schema_digest": "sha256:0dafba15fec106a9437a1a77b79f77a18160449c8c7e1b37eb52254ad3fb5878"
       },
       {
         "delegate": "cruxible_core.server.routes.playbill.preview_runbook",
@@ -2086,7 +2086,7 @@
         "request_model": "cruxible_client.contracts.write.SetRequest",
         "request_schema_digest": "sha256:ad794c4129ad57bf764306cd918708e17e86ce411078bfb77fec93e4275d193e",
         "response_model": "cruxible_client.contracts.write.WriteOutcome",
-        "response_schema_digest": "sha256:ff21dc3ecdccdf85c2cab1f434c00bf8bac26321195ce71a78eb44379bfd068f"
+        "response_schema_digest": "sha256:0dafba15fec106a9437a1a77b79f77a18160449c8c7e1b37eb52254ad3fb5878"
       },
       {
         "delegate": "cruxible_core.server.routes.playbill.since",
@@ -2194,7 +2194,7 @@
         "request_model": "cruxible_client.contracts.write.WriteRequest",
         "request_schema_digest": "sha256:3ca8f8bc53b2de2385fd85af669d967b7569b8feac0838c7b86efe77004f6532",
         "response_model": "cruxible_client.contracts.write.WriteOutcome",
-        "response_schema_digest": "sha256:ff21dc3ecdccdf85c2cab1f434c00bf8bac26321195ce71a78eb44379bfd068f"
+        "response_schema_digest": "sha256:0dafba15fec106a9437a1a77b79f77a18160449c8c7e1b37eb52254ad3fb5878"
       }
     ],
     "mcp_tools": [
@@ -2714,7 +2714,7 @@
         "delegate": "cruxible_core.mcp.handlers.handle_playbill_link",
         "input_schema_digest": "sha256:18e5ee6162c806e0b0e02fed76ec2671c702f4cee1eebca7c792e7028d5bb328",
         "name": "cruxible_link",
-        "output_schema_digest": "sha256:038be0c70fbb65563e7c81efc109d9f68c11277465fee55c8c5d2efe07ac999a",
+        "output_schema_digest": "sha256:bda278ee641ad1d33b362efea106e63cfb0ccaf046c61cead17af062472f0e46",
         "permission": "GOVERNED_WRITE"
       },
       {
@@ -2977,7 +2977,7 @@
         "delegate": "cruxible_core.mcp.handlers.handle_playbill_retire",
         "input_schema_digest": "sha256:0481d981e8e7ce9c712c2228157c62bb0e9dae0ee1cc9ee8e5ebdbf41292e7cd",
         "name": "cruxible_retire",
-        "output_schema_digest": "sha256:970b9887255a8b05ce92fb746e6fd8b6175aa50487b79c4e735cfdac17ac3fad",
+        "output_schema_digest": "sha256:edd714061c6c25c6332592a87b7fbda59875f525ea4a6334ac533b881a5ded59",
         "permission": "GOVERNED_WRITE"
       },
       {
@@ -3024,7 +3024,7 @@
         "delegate": "cruxible_core.mcp.handlers.handle_playbill_set",
         "input_schema_digest": "sha256:b405fa085d7ee5cfaa86eae50cde6d293744a942fc6ac4426eb2b37f0b70a61c",
         "name": "cruxible_set",
-        "output_schema_digest": "sha256:970b9887255a8b05ce92fb746e6fd8b6175aa50487b79c4e735cfdac17ac3fad",
+        "output_schema_digest": "sha256:edd714061c6c25c6332592a87b7fbda59875f525ea4a6334ac533b881a5ded59",
         "permission": "GOVERNED_WRITE"
       },
       {
@@ -3091,7 +3091,7 @@
         "delegate": "cruxible_core.mcp.handlers.handle_playbill_write",
         "input_schema_digest": "sha256:ecdb248fbea3fad5e5c578cea94ac08250fb76470846532197420756502e1736",
         "name": "cruxible_write",
-        "output_schema_digest": "sha256:970b9887255a8b05ce92fb746e6fd8b6175aa50487b79c4e735cfdac17ac3fad",
+        "output_schema_digest": "sha256:edd714061c6c25c6332592a87b7fbda59875f525ea4a6334ac533b881a5ded59",
         "permission": "GOVERNED_WRITE"
       }
     ]

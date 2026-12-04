@@ -43,6 +43,7 @@ from cruxible_client.contracts.orient import OrientResult
 from cruxible_client.contracts.read_values import ShownValue, TruncatedText
 from cruxible_client.contracts.write import (
     ChangeOutcome,
+    CitationsRetainedWarning,
     VerdictNotSupportedWarning,
     WriteOutcome,
     WriteRefusal,
@@ -295,6 +296,14 @@ def shorten_write_outcome(outcome: WriteOutcome) -> WriteOutcome:
             }
         )
         if isinstance(warning, VerdictNotSupportedWarning)
+        else warning.model_copy(
+            update={
+                "claim": short_claim_id(warning.claim),
+                "message": short_claim_handles_in_text(warning.message),
+                "repair": short_claim_handles_in_text(warning.repair),
+            }
+        )
+        if isinstance(warning, CitationsRetainedWarning)
         else warning
         for warning in outcome.warnings
     )

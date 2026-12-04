@@ -309,10 +309,15 @@ def test_write_tool_outputs_declare_each_warning_variant(
         defs = schema.get("$defs", {})
         verdict = defs["VerdictNotSupportedWarning"]
         newer = defs["NewerCaptureNotCitableWarning"]
+        retained = defs["CitationsRetainedWarning"]
         assert verdict["properties"]["code"]["const"] == "cruxible.write.verdict_not_supported"
         assert newer["properties"]["code"]["const"] == "cruxible.write.newer_capture_not_citable"
+        assert retained["properties"]["code"]["const"] == "cruxible.write.citations_retained"
         assert "verdict" in verdict["required"] and "capture" not in verdict["properties"]
         assert "capture" in newer["required"] and "verdict" not in newer["properties"]
+        assert (
+            "retained_citations" in retained["required"] and "verdict" not in retained["properties"]
+        )
 
 
 def test_docs_only_hint_in_mcp_structured_and_text_results(monkeypatch, tmp_path):

@@ -1514,14 +1514,42 @@ class NewerCaptureNotCitableWarning(_StrictWriteModel):
     repair: str | None = Field(default=None, exclude_if=_omit_none)
 
 
+class CitationsRetainedWarning(_StrictWriteModel):
+    """A same-value write added evidence while keeping earlier citations on the Claim.
+
+    Same-value restatements accumulate evidence instead of replacing earlier
+    citations. ``retained_citations`` lists the 12-hex IDs of the predecessor
+    citations still attached alongside the new evidence; ``repair`` names the
+    ``rebind`` call that replaces a retained citation instead of accumulating.
+    """
+
+    code: Annotated[Literal["cruxible.write.citations_retained"], CurrentCode] = (
+        "cruxible.write.citations_retained"
+    )
+    change: int
+    claim: str = Field(description="The Claim whose earlier citations were kept.")
+    retained_citations: tuple[Annotated[str, Field(pattern=CITATION_REF_PATTERN)], ...] = Field(
+        min_length=1,
+        description="12-hex IDs of predecessor citations retained alongside the new evidence.",
+    )
+    message: str
+    repair: str = Field(
+        min_length=1,
+        description="The rebind call to replace a retained citation instead of accumulating.",
+    )
+
+
 if TYPE_CHECKING:
-    WriteWarning: TypeAlias = VerdictNotSupportedWarning | NewerCaptureNotCitableWarning
+    WriteWarning: TypeAlias = (
+        VerdictNotSupportedWarning | NewerCaptureNotCitableWarning | CitationsRetainedWarning
+    )
 else:
     WriteWarning = code_told_union(
         "code",
         (
             (VerdictNotSupportedWarning, "cruxible.write.verdict_not_supported"),
             (NewerCaptureNotCitableWarning, "cruxible.write.newer_capture_not_citable"),
+            (CitationsRetainedWarning, "cruxible.write.citations_retained"),
         ),
     )
 """Something the write did that the writer did not ask for, said plainly."""
@@ -1686,6 +1714,7 @@ __all__ = [
     "CataloguedFile",
     "Change",
     "ChangeOutcome",
+    "CitationsRetainedWarning",
     "ContractEvidence",
     "CreateChange",
     "CreateKeyPart",

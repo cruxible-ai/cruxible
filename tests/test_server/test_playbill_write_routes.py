@@ -237,8 +237,10 @@ def test_the_openapi_outcome_declares_each_warning_variant(
     assert items["discriminator"]["propertyName"] == "code"
     verdict = schemas["VerdictNotSupportedWarning"]
     newer = schemas["NewerCaptureNotCitableWarning"]
+    retained = schemas["CitationsRetainedWarning"]
     assert "verdict" in verdict["required"] and "capture" not in verdict["properties"]
     assert "capture" in newer["required"] and "verdict" not in newer["properties"]
+    assert "retained_citations" in retained["required"] and "verdict" not in retained["properties"]
     assert "WriteWarning" not in schemas
 
 

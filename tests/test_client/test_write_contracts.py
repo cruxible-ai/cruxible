@@ -199,6 +199,7 @@ def test_capture_evidence_takes_a_handle_and_contract_evidence_a_name() -> None:
 
 def test_a_warning_is_one_flat_variant_per_code() -> None:
     from cruxible_client.contracts.write import (
+        CitationsRetainedWarning,
         NewerCaptureNotCitableWarning,
         VerdictNotSupportedWarning,
         WriteWarning,
@@ -223,6 +224,20 @@ def test_a_warning_is_one_flat_variant_per_code() -> None:
         }
     )
     assert isinstance(newer, NewerCaptureNotCitableWarning)
+    retained = adapter.validate_python(
+        {
+            "code": "cruxible.write.citations_retained",
+            "change": 0,
+            "claim": "CLM-0123456789ab",
+            "retained_citations": ["abcdef012345"],
+            "message": "m",
+            "repair": (
+                "cruxible rebind CLM-0123456789ab --citation abcdef012345 "
+                "--file 'a.md#b' --because '<TEXT>'"
+            ),
+        }
+    )
+    assert isinstance(retained, CitationsRetainedWarning)
     invalid = [
         # An R05 warning without the verdict it is about.
         {"code": "cruxible.write.verdict_not_supported", "change": 0, "message": "m"},
@@ -231,6 +246,25 @@ def test_a_warning_is_one_flat_variant_per_code() -> None:
             "code": "cruxible.write.newer_capture_not_citable",
             "change": 0,
             "verdict": "uncovered",
+            "message": "m",
+        },
+        # A citations-retained warning with no retained citations or no repair.
+        {
+            "code": "cruxible.write.citations_retained",
+            "change": 0,
+            "claim": "CLM-0123456789ab",
+            "retained_citations": [],
+            "message": "m",
+            "repair": (
+                "cruxible rebind CLM-0123456789ab --citation abcdef012345 "
+                "--capture '<CAP>' --because '<TEXT>'"
+            ),
+        },
+        {
+            "code": "cruxible.write.citations_retained",
+            "change": 0,
+            "claim": "CLM-0123456789ab",
+            "retained_citations": ["abcdef012345"],
             "message": "m",
         },
         # Each variant forbids the other's field.
@@ -270,12 +304,19 @@ def test_the_outcome_schema_discriminates_warnings_by_code() -> None:
     assert set(items["discriminator"]["mapping"]) == {
         "cruxible.write.verdict_not_supported",
         "cruxible.write.newer_capture_not_citable",
+        "cruxible.write.citations_retained",
     }
     verdict = defs["VerdictNotSupportedWarning"]
     newer = defs["NewerCaptureNotCitableWarning"]
+    retained = defs["CitationsRetainedWarning"]
     assert "verdict" in verdict["required"] and "capture" not in verdict["properties"]
     assert "capture" in newer["required"] and "verdict" not in newer["properties"]
-    assert verdict["additionalProperties"] is False and newer["additionalProperties"] is False
+    assert "retained_citations" in retained["required"] and "verdict" not in retained["properties"]
+    assert (
+        verdict["additionalProperties"] is False
+        and newer["additionalProperties"] is False
+        and retained["additionalProperties"] is False
+    )
 
 
 def test_an_at_sign_subject_is_the_same_subject_reference() -> None:
