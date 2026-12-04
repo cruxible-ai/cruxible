@@ -553,7 +553,10 @@ def _service_submit_playbill_approval_inner(
         repin_tree = instance.proposal_tree(
             eval_tree_oid, base_oid=repin_base.git_oid, proposal_id=proposal_id
         )
-        with instance.claim_attestation_evidence_store().serialization_lock():
+        # Match settle_and_activate's lock order: instance._state_lock first,
+        # then claim_attestation_evidence_store().serialization_lock(), so
+        # concurrent approval and activation on the same instance never deadlock.
+        with instance._state_lock, instance.claim_attestation_evidence_store().serialization_lock():
             validate_repin_settlement_eligibility(
                 instance,
                 proposal=proposal,

@@ -2681,27 +2681,48 @@ def test_finding4_attestation_append_is_serialized_with_repin_settlement_cas(
         finally:
             append_done.set()
 
+    # Capture lock_path before t_activate acquires instance._state_lock, since
+    # claim_attestation_evidence_store() acquires _state_lock on access.
+    store_lock_path_a = inst_a.claim_attestation_evidence_store().lock_path
+
     # Start append first so it completes all pre-lock verification and pauses at store.append.
     t_append = threading.Thread(target=_run_append)
     append_thread_ref.append(t_append)
     t_append.start()
-    assert append_ready_to_write.wait(timeout=10.0)
+    try:
+        assert append_ready_to_write.wait(timeout=10.0)
 
-    # Now start settlement and pause it inside commit_guard right before MAIN_CAS.
-    t_activate = threading.Thread(target=_run_activate)
-    t_activate.start()
-    assert entered_publish.wait(timeout=10.0)
+        # Now start settlement and pause it inside commit_guard right before MAIN_CAS.
+        t_activate = threading.Thread(target=_run_activate)
+        t_activate.start()
+        try:
+            assert entered_publish.wait(timeout=10.0)
 
-    # Release the pre-verified store.append and prove it reaches _hold_lock immediately
-    # and stays blocked on the attestation store serialization lock while MAIN_CAS is paused.
-    release_append_write.set()
-    assert append_entering_lock.wait(timeout=5.0)
-    assert not append_acquired_lock.wait(timeout=0.25)
-    assert not append_done.is_set()
+            # Release the pre-verified store.append and prove it reaches _hold_lock immediately
+            # and stays blocked on the attestation store serialization lock while MAIN_CAS is
+            # paused.
+            import fcntl
+            import os
 
-    release_publish.set()
-    t_activate.join(timeout=10.0)
-    t_append.join(timeout=10.0)
+            release_append_write.set()
+            assert append_entering_lock.wait(timeout=5.0)
+            # Deterministic nonblocking contention proof on the shared OS flock lock file:
+            # t_activate holds LOCK_EX across MAIN_CAS, so a nonblocking probe must fail
+            # immediately with BlockingIOError while t_append waits inside _hold_lock.
+            probe_fd = os.open(store_lock_path_a, os.O_RDWR)
+            try:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(probe_fd)
+            assert not append_acquired_lock.is_set()
+            assert not append_done.is_set()
+        finally:
+            release_publish.set()
+            t_activate.join(timeout=10.0)
+    finally:
+        release_append_write.set()
+        t_append.join(timeout=10.0)
     assert not t_activate.is_alive() and not t_append.is_alive()
     assert "error" not in activate_out, activate_out.get("error")
     assert "error" not in append_out, append_out.get("error")
@@ -2779,6 +2800,154 @@ def test_finding4_attestation_append_is_serialized_with_repin_settlement_cas(
     assert stale_b.value.reason == "cruxible.repin.contradicting_evidence"
     assert not cas_called
     assert inst_b.accepted_coordinate().git_oid == head_before_b
+
+
+def test_finding4_concurrent_approval_and_activation_never_deadlock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding #4 P1: approval and activation share one lock order (_state_lock -> attestation)."""
+
+    import threading
+
+    from cruxible_client.contracts.attestations import ApprovalStatement
+    from cruxible_core.runtime.instance import PlaybillInstance
+    from cruxible_core.service.authoring.documents import (
+        service_activate_playbill_proposal,
+        service_submit_playbill_approval,
+    )
+    from cruxible_core.service.evidence.evidence import BodyAccessContext
+    from cruxible_core.service.proposals.review import service_prepare_playbill_approval
+
+    inst, keys = _repin_world(tmp_path, cosign=True)
+    approve, write, revise = _make_cosign_helpers(inst, keys, tmp_path)
+
+    up1_sub = write(create("u1", ITEM, "up1")).changes[0].subject
+    down1_sub = write(create("d1", ITEM, "down1")).changes[0].subject
+    up2_sub = write(create("u2", ITEM, "up2")).changes[0].subject
+    down2_sub = write(create("d2", ITEM, "down2")).changes[0].subject
+    assert up1_sub and down1_sub and up2_sub and down2_sub
+
+    up1 = write({"op": "set", "subject": up1_sub, "field": "status", "value": "active"}).changes[0]
+    up2 = write({"op": "set", "subject": up2_sub, "field": "status", "value": "active"}).changes[0]
+    assert up1.claim and up2.claim
+    down1 = write(
+        {
+            "op": "set",
+            "subject": down1_sub,
+            "field": "note",
+            "value": "dep1",
+            "based_on": [up1.claim],
+        }
+    ).changes[0]
+    down2 = write(
+        {
+            "op": "set",
+            "subject": down2_sub,
+            "field": "note",
+            "value": "dep2",
+            "based_on": [up2.claim],
+        }
+    ).changes[0]
+    assert down1.claim and down2.claim
+
+    revise(up1.claim, b"Meaning-preserving refresh up1 v2.")
+    revise(up2.claim, b"Meaning-preserving refresh up2 v2.")
+    p1 = _repin(inst, targets=(down1.claim,))
+    p2 = _repin(inst, targets=(down2.claim,))
+    assert p1.proposal is not None and p2.proposal is not None
+    pid1 = p1.proposal.proposal_id
+    pid2 = p2.proposal.proposal_id
+
+    # Hold approval on p2 so it is ready to activate; pre-sign p1 for concurrent approval.
+    import fcntl
+    import os
+
+    from cruxible_client.authoring.signing import LocalEd25519ApprovalSigner
+
+    assert approve(pid2, activate=False).not_activated == "held"
+    challenge1 = service_prepare_playbill_approval(
+        inst,
+        proposal_id=pid1,
+        signer_id="reviewer",
+        access=BodyAccessContext(principal_id="reviewer"),
+    )
+    reviewer_signer = LocalEd25519ApprovalSigner.open(
+        signer_id="reviewer",
+        private_key_path=keys["reviewer"].private_key_path,
+        expected_public_key=keys["reviewer"].principal.public_key,
+        forbidden_roots=(inst.root,),
+    )
+    att1 = reviewer_signer.sign(ApprovalStatement.model_validate(challenge1.statement))
+
+    # Pause p2 inside settle_and_activate AFTER acquiring _state_lock (during prepare_generation)
+    # and BEFORE acquiring attestation serialization_lock inside commit_guard.
+    # Under the old inverted lock order, concurrent approval on p1 acquired serialization_lock
+    # first and deadlocked waiting for _state_lock while p2 waited for serialization_lock.
+    in_prepare_gen = threading.Event()
+    release_prepare_gen = threading.Event()
+    orig_prepare_gen = PlaybillInstance.prepare_generation
+
+    def _paused_prepare_gen(self: Any, *args: Any, **kwargs: Any) -> Any:
+        in_prepare_gen.set()
+        assert release_prepare_gen.wait(timeout=10.0)
+        return orig_prepare_gen(self, *args, **kwargs)
+
+    monkeypatch.setattr(PlaybillInstance, "prepare_generation", _paused_prepare_gen)
+
+    act_out: dict[str, Any] = {}
+    app_out: dict[str, Any] = {}
+
+    def _run_activate() -> None:
+        try:
+            act_out["result"] = service_activate_playbill_proposal(
+                inst, proposal_id=pid2, activated_by="reviewer"
+            )
+        except BaseException as exc:
+            act_out["error"] = exc
+
+    def _run_approve() -> None:
+        try:
+            app_out["result"] = service_submit_playbill_approval(
+                inst,
+                proposal_id=pid1,
+                attestation=att1,
+                authenticated_submitter="reviewer",
+                activate_when_complete=False,
+                may_activate=True,
+            )
+        except BaseException as exc:
+            app_out["error"] = exc
+
+    # Capture lock_path before t_act acquires instance._state_lock.
+    store_lock_path = inst.claim_attestation_evidence_store().lock_path
+
+    t_act = threading.Thread(target=_run_activate)
+    t_app = threading.Thread(target=_run_approve)
+    t_act.start()
+    try:
+        assert in_prepare_gen.wait(timeout=10.0)
+        t_app.start()
+        # Give t_app time to reach the _state_lock gate before releasing t_act.
+        t_app.join(timeout=0.15)
+        # Under unified lock order (_state_lock -> serialization_lock), t_app must NOT
+        # hold the attestation flock while t_act holds _state_lock!
+        probe_fd = os.open(store_lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(probe_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(probe_fd)
+    finally:
+        release_prepare_gen.set()
+        t_act.join(timeout=10.0)
+        if t_app.is_alive():
+            t_app.join(timeout=10.0)
+    assert not t_act.is_alive(), "activation deadlocked"
+    assert not t_app.is_alive(), "approval deadlocked"
+    assert "error" not in act_out, act_out.get("error")
+    assert getattr(act_out["result"], "status", None) == "accepted"
+    assert "error" not in app_out, app_out.get("error")
 
 
 def test_finding4_missing_origin_intent_fails_closed_on_approval_activation_and_moved_head(
