@@ -3009,7 +3009,12 @@ def test_finding4_concurrent_approval_and_activation_never_deadlock(
         # serialization_lock()), approval MUST already hold _state_lock (which
         # distinguishes unified order from the old inverted order where approval
         # released _state_lock inside the store getter before locking flock).
-        assert not tracked_state_lock.acquire(blocking=False)
+        assert t_app.ident is not None
+        assert tracked_state_lock.depth.get(t_app.ident, 0) >= 1
+        probe_acquired = tracked_state_lock.acquire(blocking=False)
+        if probe_acquired:
+            tracked_state_lock.release()
+        assert not probe_acquired
         # The attestation flock is not yet held while parked before serialization_lock.
         probe_fd = os.open(store_lock_path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
