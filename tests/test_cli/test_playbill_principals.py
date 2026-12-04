@@ -928,3 +928,96 @@ def test_principal_successor_validates_forbidden_root_before_creating_dir_or_loc
             command="cruxible principal rotate",
         )
     assert not forbidden_key_dir.exists()
+
+
+def test_principal_successor_forbids_external_state_root_and_fifo_before_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding #1 P1: rotate/recover forbid external state root and FIFO key paths pre-lock."""
+
+    import os
+
+    from cruxible_client.contracts.errors import SigningKeyError
+    from cruxible_client.contracts.types import PrincipalRecord
+    from cruxible_core.cli.commands import playbill
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    external_state_root = tmp_path / "daemon-state-root"
+    external_state_root.mkdir()
+    forbidden_state_key_dir = external_state_root / "keys"
+
+    class StubClient:
+        def server_info(self) -> Any:
+            return type("Info", (), {"api_version": "1", "server_version": "0.7.0"})()
+
+        def propose_principal_change(self, *args: object, **kwargs: object) -> Any:
+            raise AssertionError("must refuse before proposing")
+
+    monkeypatch.setenv("CRUXIBLE_STATE_ROOT", str(external_state_root))
+    monkeypatch.setattr(playbill, "_custody_workspace_root", lambda: workspace)
+    monkeypatch.setattr(
+        playbill,
+        "_server_call",
+        lambda fn, **kwargs: fn(StubClient(), "inst_rot"),
+    )
+    monkeypatch.setattr(
+        playbill,
+        "principal_records",
+        lambda _client, _iid: (
+            PrincipalRecord(
+                principal_id="reviewer",
+                public_key="a" * 64,
+                kind="ordinary",
+            ),
+        ),
+    )
+    monkeypatch.setattr(playbill, "require_authoring_compatibility", lambda _client: None)
+
+    for cmd in ("cruxible principal rotate", "cruxible principal recover"):
+        with pytest.raises(SigningKeyError, match="must remain outside workspaces"):
+            playbill._principal_successor(
+                target_id="reviewer",
+                key_dir=str(forbidden_state_key_dir),
+                proposal_name="successor-reviewer",
+                dry_run=None,
+                at=None,
+                output_json=False,
+                command=cmd,
+            )
+    assert not forbidden_state_key_dir.exists()
+
+    # Existing FIFO at either key filename must be rejected BEFORE any lock file is created.
+    for filename in ("reviewer.ed25519", "reviewer.ed25519.pub"):
+        fifo_dir = tmp_path / f"fifo-{filename}"
+        fifo_dir.mkdir(mode=0o700)
+        os.chmod(fifo_dir, 0o700)
+        os.mkfifo(fifo_dir / filename)
+        with pytest.raises(SigningKeyError, match="refusing to overwrite existing key material"):
+            playbill._principal_successor(
+                target_id="reviewer",
+                key_dir=str(fifo_dir),
+                proposal_name="rotate-reviewer",
+                dry_run=None,
+                at=None,
+                output_json=False,
+                command="cruxible principal rotate",
+            )
+        assert sorted(p.name for p in fifo_dir.iterdir()) == [filename]
+
+    # Non-absent validation (used by principal add / adopt) also rejects FIFOs pre-lock.
+    from cruxible_core.governance.keys import validate_client_principal_key_target
+
+    fifo_add_dir = tmp_path / "fifo-add"
+    fifo_add_dir.mkdir(mode=0o700)
+    os.chmod(fifo_add_dir, 0o700)
+    os.mkfifo(fifo_add_dir / "reviewer.ed25519")
+    with pytest.raises(SigningKeyError, match="not a regular file"):
+        validate_client_principal_key_target(
+            fifo_add_dir,
+            principal_id="reviewer",
+            kind="ordinary",
+            forbidden_roots=playbill._custody_forbidden_roots(),
+        )
+    assert sorted(p.name for p in fifo_add_dir.iterdir()) == ["reviewer.ed25519"]

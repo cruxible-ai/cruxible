@@ -992,7 +992,15 @@ def _json_receipt(result: Any) -> dict[str, Any]:
 
 
 def _forbidden_roots_for(workspace_root: Path | None) -> tuple[Path, ...]:
-    return () if workspace_root is None else (workspace_root,)
+    """Where client keys never live: the workspace and the local daemon state root."""
+    _ensure("CoreError")
+
+    roots: list[Path] = [] if workspace_root is None else [workspace_root]
+    try:
+        roots.append(get_server_state_root())
+    except CoreError:  # pragma: no cover - no resolvable local state root
+        pass
+    return tuple(root.expanduser().resolve() for root in roots)
 
 
 def _custody_forbidden_roots() -> tuple[Path, ...]:
@@ -2173,14 +2181,7 @@ def _refuse_reinit(
 
 def _init_custody_roots(workspace: Path | None) -> tuple[Path, ...]:
     """Where init never puts a key: the workspace and the local daemon state root."""
-    _ensure("CoreError")
-
-    roots = [] if workspace is None else [workspace]
-    try:
-        roots.append(get_server_state_root())
-    except CoreError:  # pragma: no cover - no resolvable local state root
-        pass
-    return tuple(root.expanduser().resolve() for root in roots)
+    return _forbidden_roots_for(workspace)
 
 
 def _within_real_name(candidate: Path, root: Path) -> bool:
@@ -7005,6 +7006,7 @@ def _principal_successor(
             principal_id=target_id,
             kind=target.kind,
             forbidden_roots=forbidden,
+            require_absent=True,
         )
         with _principal_add_custody_lock(successor_custody, target_id) as (_lock_path, dir_fd):
             material = generate_client_principal_key(

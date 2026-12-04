@@ -414,15 +414,12 @@ def preview_client_principal(
     """
 
     target = validate_client_principal_key_target(
-        key_directory, principal_id=principal_id, kind=kind, forbidden_roots=forbidden_roots
+        key_directory,
+        principal_id=principal_id,
+        kind=kind,
+        forbidden_roots=forbidden_roots,
+        require_absent=True,
     )
-    if (
-        target.private_key_path.exists()
-        or target.private_key_path.is_symlink()
-        or target.public_key_path.exists()
-        or target.public_key_path.is_symlink()
-    ):
-        raise SigningKeyError(f"refusing to overwrite existing key material for {principal_id}")
     return target.principal.model_copy(
         update={"public_key": _public_key_hex(Ed25519PrivateKey.generate())}
     )
@@ -434,6 +431,8 @@ def validate_client_principal_key_target(
     principal_id: str,
     kind: PrincipalKind,
     forbidden_roots: Sequence[Path],
+    require_absent: bool = False,
+    check_entries: bool = True,
 ) -> ClientPrincipalKeyTarget:
     """Validate one custody target without creating directories or key material."""
 
@@ -449,16 +448,30 @@ def validate_client_principal_key_target(
     )
     if expanded.is_symlink():
         raise SigningKeyError(f"key directory is not a real directory: {expanded}")
+    private_key_path = directory / f"{principal.principal_id}.ed25519"
+    public_key_path = directory / f"{principal.principal_id}.ed25519.pub"
     if directory.exists():
         if directory.is_symlink() or not directory.is_dir():
             raise SigningKeyError(f"key directory is not a real directory: {directory}")
         if stat.S_IMODE(directory.lstat().st_mode) & 0o077:
             raise SigningKeyError(_key_directory_mode_refusal(directory))
+        if check_entries:
+            for path in (private_key_path, public_key_path):
+                try:
+                    entry_stat = os.lstat(path)
+                except FileNotFoundError:
+                    continue
+                if require_absent:
+                    raise SigningKeyError(
+                        f"refusing to overwrite existing key material for {principal_id}"
+                    )
+                if not stat.S_ISREG(entry_stat.st_mode):
+                    raise SigningKeyError(f"key path is not a regular file: {path}")
     return ClientPrincipalKeyTarget(
         directory=directory,
         principal=principal,
-        private_key_path=directory / f"{principal.principal_id}.ed25519",
-        public_key_path=directory / f"{principal.principal_id}.ed25519.pub",
+        private_key_path=private_key_path,
+        public_key_path=public_key_path,
     )
 
 
@@ -477,6 +490,7 @@ def adopt_client_principal_key(
         principal_id=principal_id,
         kind=kind,
         forbidden_roots=forbidden_roots,
+        check_entries=False,
     )
     missing_msg = f"retry adoption requires a complete regular key pair for {principal_id}"
     if dir_fd is None:
