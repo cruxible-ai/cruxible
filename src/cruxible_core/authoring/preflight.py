@@ -71,6 +71,7 @@ from cruxible_client.contracts.query.definitions import (
     query_definition_digest,
     query_definition_path,
 )
+from cruxible_client.contracts.repairs import HandEditRepair, RepairOperation
 from cruxible_client.contracts.subjects import parse_subject, subject_digest, subject_path
 from cruxible_client.contracts.triggers import (
     parse_trigger,
@@ -80,10 +81,13 @@ from cruxible_client.contracts.triggers import (
 from cruxible_core.authoring.lowering import (
     AuthoringLoweringError,
     LoweredAuthoring,
+    LoweringRequestRefusedError,
+    bounded_repair,
     lower_authoring,
     lowered_authority,
 )
 from cruxible_core.authoring.prepared_lowering import reuse_lowering
+from cruxible_core.errors import ChangeRefusedError, RequestRefusedError
 from cruxible_core.indexes.projection import AcceptedCoordinate, AcceptedProjectionCoordinate
 from cruxible_core.indexes.subject_identity import RecordedCreation, SubjectAssignmentAuthority
 from cruxible_core.indexes.typed_state import LIVE_SLOT_CLAIMS_SQL
@@ -106,6 +110,46 @@ class ComputedPreflight:
     lowered: LoweredAuthoring | None
     evaluated_tree: Mapping[str, bytes]
     evaluation: CandidateEvaluation | None
+    lowering_request_refusal: RequestRefusedError | None = None
+
+
+def _lowering_refusal_from_request_error(raised: RequestRefusedError) -> AuthoringLoweringError:
+    """Turn a typed lowering RequestRefusedError (such as slot binding) into a preflight refusal."""
+
+    code = raised.error_code
+    if isinstance(raised, LoweringRequestRefusedError):
+        offending_element = raised.offending_element
+    elif isinstance(raised.repair, HandEditRepair):
+        offending_element = raised.repair.hand_edit.target
+    else:
+        offending_element = "payload"
+    prefix = f"{code}: "
+    raw = str(raised)
+    message = raw.removeprefix(prefix) if raw.startswith(prefix) else raw
+    if isinstance(raised.repair, HandEditRepair):
+        repairs = (bounded_repair("hand_edit", raised.repair.hand_edit.required_change, None),)
+    elif isinstance(raised.repair, RepairOperation):
+        repairs = (
+            bounded_repair(
+                raised.repair.operation,
+                f"Run `{raised.repair.operation}` and try again.",
+                dict(raised.repair.arguments) or None,
+            ),
+        )
+    else:
+        repairs = (
+            bounded_repair(
+                "revise_payload",
+                "Revise the element the message names and compile again.",
+                None,
+            ),
+        )
+    return AuthoringLoweringError(
+        code=code,
+        offending_element=offending_element,
+        message=message,
+        repairs=repairs,
+    )
 
 
 _log = structlog.get_logger("cruxible.authoring.preflight")
@@ -1005,6 +1049,7 @@ def compute_preflight(
     proposal_ref_oid = service.transport.read_proposal_ref(proposal_ref)
     lowered: LoweredAuthoring | None = None
     evaluation: CandidateEvaluation | None = None
+    lowering_request_refusal: RequestRefusedError | None = None
     evaluated_tree: Mapping[str, bytes] = current_tree
     resolved_payload: object
 
@@ -1228,6 +1273,34 @@ def compute_preflight(
                         for item in evaluation.diagnostics
                     )
                 resolved_payload = lowered.resolved_authoring
+        except RequestRefusedError as raised:
+            if isinstance(raised, ChangeRefusedError):
+                raise
+            lowering_request_refusal = raised
+            refusal = _lowering_refusal_from_request_error(raised)
+            diagnostics.append(
+                _diagnostic(
+                    code=refusal.code,
+                    stage="lowering",
+                    offending_element=refusal.offending_element,
+                    message=refusal.message,
+                    repairs=refusal.repairs,
+                )
+            )
+            blocked.append(
+                BlockedCheck(
+                    check="proposal_evaluation",
+                    blocked_by=(refusal.code,),
+                    reason="Artifact lowering must succeed before semantic laws can evaluate it.",
+                )
+            )
+            resolved_payload = {
+                "lowering_refusal": {
+                    "code": refusal.code,
+                    "offending_element": refusal.offending_element,
+                },
+                "semantic_identity": intent.semantic_identity,
+            }
         except ValueError as raised:
             if isinstance(raised, AuthoringLoweringError):
                 refusal = raised
@@ -1433,6 +1506,7 @@ def compute_preflight(
         lowered=lowered,
         evaluated_tree=evaluated_tree,
         evaluation=evaluation,
+        lowering_request_refusal=lowering_request_refusal,
     )
 
 

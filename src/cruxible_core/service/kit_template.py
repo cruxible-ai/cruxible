@@ -273,6 +273,8 @@ def check_kit_change_sets(
             result = computed.result
             if result.verdict == "passed":
                 continue
+            if computed.lowering_request_refusal is not None:
+                raise computed.lowering_request_refusal
             frontier = result.frontier
             if frontier.diagnostics:
                 first = frontier.diagnostics[0]

@@ -144,6 +144,20 @@ def _validate_program_stamp(program_stamp: AuthoringProgramStamp) -> None:
         )
 
 
+def _refusal_signature(result: PreflightResult) -> tuple[object, ...]:
+    """Compare two refused frontiers by their diagnostics and blocked checks."""
+
+    return (
+        tuple(
+            (item.code, item.stage, item.offending_element, item.message)
+            for item in result.frontier.diagnostics
+        ),
+        tuple(
+            (item.check, item.blocked_by, item.reason) for item in result.frontier.blocked_checks
+        ),
+    )
+
+
 def _rebase_operation_key(
     intent: AuthoringIntent,
     *,
@@ -464,14 +478,18 @@ class AuthoringIntentCoordinator:
             advanced = self._at_current_head(current)
             if advanced is not None:
                 # A refused intent whose base is behind the head is checked
-                # again at the head: when it passes there, its refusal was the
-                # stale base, and the intent advances (same payload, identity
-                # and timestamp; the next revision). A payload fault refuses at
-                # either base and the intent stays where it was.
+                # again at the head: when it passes there, or when the refusal
+                # changes (for example a missing provider was installed and now
+                # two match), the stale base was hiding the current outcome, so
+                # the intent advances (same payload, identity and timestamp;
+                # the next revision). An unchanged payload fault refuses the
+                # same way at either base and the intent stays where it was.
                 rechecked = compute_preflight(
                     self.instance, intent=advanced, actor=actor, prepared=prepared
                 )
-                if rechecked.result.verdict == "passed":
+                if rechecked.result.verdict == "passed" or _refusal_signature(
+                    rechecked.result
+                ) != _refusal_signature(computed.result):
                     current = self._advance_base(current, advanced, actor=actor)
                     computed = rechecked
         if computed.lowered is not None and computed.lowered.subject_creations:

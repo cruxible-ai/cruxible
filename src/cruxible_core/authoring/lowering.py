@@ -237,6 +237,7 @@ from cruxible_client.contracts.query.definitions import (
     query_enum_comparison_problem,
     render_query_definition,
 )
+from cruxible_client.contracts.repairs import HandEditRepair
 from cruxible_client.contracts.runbooks import runbook_path
 from cruxible_client.contracts.semantic import ContentSpan, SemanticAddress, SourceMapping
 from cruxible_client.contracts.shapes import (
@@ -326,6 +327,7 @@ from cruxible_core.compiler.compiler import (
     admits_revision_76,
 )
 from cruxible_core.derived.derived_state import CandidateTree, SnapshotTree, fork_tree
+from cruxible_core.errors import ChangeRefusedError, RequestRefusedError
 from cruxible_core.indexes.projection import AcceptedCoordinate, AcceptedProjectionCoordinate
 from cruxible_core.indexes.subject_aliases import (
     candidate_creation_collisions,
@@ -372,6 +374,36 @@ class AuthoringLoweringError(ValueError):
 
     def __str__(self) -> str:
         return self.message
+
+
+def _request_refused_message(error: RequestRefusedError) -> str:
+    prefix = f"{error.error_code}: "
+    text = str(error)
+    return text.removeprefix(prefix) if text.startswith(prefix) else text
+
+
+def _request_refused_target(error: RequestRefusedError) -> str:
+    if isinstance(error.repair, HandEditRepair):
+        return error.repair.hand_edit.target
+    return "payload"
+
+
+class LoweringRequestRefusedError(RequestRefusedError):
+    """A typed RequestRefusedError raised while lowering a member, preserving its path."""
+
+    def __init__(
+        self,
+        source: RequestRefusedError,
+        *,
+        offending_element: str,
+    ) -> None:
+        self.source = source
+        self.offending_element = offending_element
+        super().__init__(
+            source.error_code,
+            _request_refused_message(source),
+            repair=source.repair,
+        )
 
 
 @dataclass(frozen=True)
@@ -6368,6 +6400,22 @@ def _lower_change_set(
                             index=index,
                             sibling_member_by_claim_id=sibling_member_by_claim_id,
                         ) from error
+                    except RequestRefusedError as refused:
+                        if isinstance(refused, ChangeRefusedError):
+                            raise
+                        base_target = (
+                            refused.offending_element
+                            if isinstance(refused, LoweringRequestRefusedError)
+                            else _request_refused_target(refused)
+                        )
+                        raise LoweringRequestRefusedError(
+                            (
+                                refused.source
+                                if isinstance(refused, LoweringRequestRefusedError)
+                                else refused
+                            ),
+                            offending_element=f"members[{index}].{base_target.removeprefix('$.')}",
+                        ) from refused
                     if isinstance(member, ClaimTypeSuccessionMember):
                         _refuse_contended_succession_paths(
                             index=index,
@@ -7806,5 +7854,7 @@ def _lower_authoring(
 __all__ = [
     "AuthoringLoweringError",
     "LoweredAuthoring",
+    "LoweringRequestRefusedError",
+    "bounded_repair",
     "lower_authoring",
 ]
