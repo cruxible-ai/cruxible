@@ -287,3 +287,327 @@ def test_a_refused_one_shot_submit_lands_as_refused_naming_a_revised_payload(
         f"cruxible authoring submit '<PAYLOAD>' --intent-id {submitted.intent.intent_id}"
     )
     assert record.status.proposal_id is None
+
+
+def test_abbreviated_intent_id_prefix_resolves_across_preflight_replace_and_submit(
+    tmp_path: Path,
+) -> None:
+    """F3.1: exact ID, unique abbreviated prefix, ambiguous prefix, and missing prefix."""
+
+    import pytest
+
+    from cruxible_core.authoring.id_prefixes import AmbiguousIdPrefix
+    from cruxible_core.authoring.store import AuthoringIntentRefused
+    from cruxible_core.server.errors import error_to_response
+
+    instance, owner = initialize_local(tmp_path)
+    _seed_claim_surface(
+        instance,
+        owner,
+        contract=foreign_source_capture_contract("repo.work-items"),
+    )
+    coordinator = _coordinator(instance)
+    actor = AuthenticatedActor(actor_id="owner")
+
+    # 1. Exact full ID works.
+    exact_intent = coordinator.create(
+        actor=actor,
+        payload=_working_payload(occurrence_count=1),
+        canonical_timestamp=TIMESTAMP,
+        intent_id="AIT-" + "1" * 32,
+    ).intent
+    exact_submitted = coordinator.submit(exact_intent.intent_id, actor=actor)
+    assert exact_submitted.status.state == "ready_to_activate"
+    assert exact_submitted.intent.intent_id == exact_intent.intent_id
+
+    # 2. Unique 12-hex abbreviated prefix works for preflight, replace_payload, and submit.
+    refused_intent = coordinator.create(
+        actor=actor,
+        payload=_working_payload(occurrence_count=2),
+        canonical_timestamp=TIMESTAMP,
+        intent_id="AIT-" + "abcdef123456" + "0" * 20,
+    ).intent
+    short_prefix = refused_intent.intent_id[:16]  # AIT- + 12 hex
+    preflighted = coordinator.preflight(short_prefix, actor=actor)
+    assert preflighted.verdict == "refused"
+    assert preflighted.certificate.intent_id == refused_intent.intent_id
+
+    replaced = coordinator.replace_payload(
+        short_prefix,
+        actor=actor,
+        payload=_working_payload(occurrence_count=1),
+    )
+    assert replaced.intent.intent_id == refused_intent.intent_id
+
+    submitted = coordinator.submit(short_prefix, actor=actor)
+    assert submitted.status.state == "ready_to_activate"
+    assert submitted.intent.intent_id == refused_intent.intent_id
+    assert submitted.status.proposal_id is not None
+
+    # 3. Ambiguous prefix refuses clearly with all matching candidates.
+    base_ambig = _working_payload(occurrence_count=2)
+    first_ambig = coordinator.create(
+        actor=actor,
+        payload=base_ambig.model_copy(update={"rationale": "First ambiguous intent."}),
+        canonical_timestamp=TIMESTAMP,
+        intent_id="AIT-deadbeef1111" + "a" * 20,
+    ).intent
+    second_ambig = coordinator.create(
+        actor=actor,
+        payload=base_ambig.model_copy(update={"rationale": "Second ambiguous intent."}),
+        canonical_timestamp=TIMESTAMP,
+        intent_id="AIT-deadbeef1111" + "b" * 20,
+    ).intent
+    ambiguous_prefix = "AIT-deadbeef1111"
+    for call in (
+        lambda: coordinator.preflight(ambiguous_prefix, actor=actor),
+        lambda: coordinator.submit(ambiguous_prefix, actor=actor),
+        lambda: coordinator.replace_payload(
+            ambiguous_prefix,
+            actor=actor,
+            payload=_working_payload(occurrence_count=1),
+        ),
+    ):
+        with pytest.raises(AmbiguousIdPrefix) as raised:
+            call()
+        message = str(raised.value)
+        assert "cruxible.id.prefix_ambiguous" in message
+        assert first_ambig.intent_id in message
+        assert second_ambig.intent_id in message
+        status, body = error_to_response(raised.value)
+        assert status == 400
+        assert body.error_code == "cruxible.id.prefix_ambiguous"
+
+    # 4. Missing prefix refuses cleanly as intent_not_found.
+    missing_prefix = "AIT-999988887777"
+    with pytest.raises(AuthoringIntentRefused) as missing:
+        coordinator.submit(missing_prefix, actor=actor)
+    assert missing.value.error_code == "cruxible.authoring.intent_not_found"
+    assert error_to_response(missing.value)[0] == 404
+
+
+def test_cli_authoring_submit_resolves_abbreviated_intent_ids_and_refuses_ambiguous_or_missing(
+    tmp_path: Path,
+    monkeypatch: object,
+) -> None:
+    """F3.1 CLI roundtrip: emitted abbreviated repair command succeeds without 404."""
+
+    import json
+    import re
+
+    import pytest
+    from click.testing import CliRunner
+    from fastapi.testclient import TestClient
+
+    from cruxible_client import CruxibleClient
+    from cruxible_client.authoring.examples import authoring_example
+    from cruxible_core.cli.commands import _common
+    from cruxible_core.cli.main import cli
+    from cruxible_core.runtime.permissions import reset_permissions
+    from cruxible_core.runtime.playbill_manager import get_playbill_manager
+    from cruxible_core.server.app import create_app
+    from cruxible_core.server.credentials import reset_runtime_credential_store
+    from cruxible_core.server.registry import get_registry, reset_registry
+
+    assert isinstance(monkeypatch, pytest.MonkeyPatch)
+    instance_id = "inst_f31_cli"
+    url = "http://cruxible-daemon"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CRUXIBLE_STATE_ROOT", str(tmp_path / "server-state"))
+    monkeypatch.setenv("CRUXIBLE_CLI_CONTEXT_PATH", str(tmp_path / "context.json"))
+    for name in (
+        "CRUXIBLE_SERVER_AUTH",
+        "CRUXIBLE_SERVER_BEARER_TOKEN",
+        "CRUXIBLE_PRINCIPAL_ID",
+        "CRUXIBLE_PRINCIPAL_KEY",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    reset_permissions()
+    reset_registry()
+    reset_runtime_credential_store()
+    get_playbill_manager().clear()
+    try:
+        get_registry().create_governed_instance_with_id(instance_id)
+        app = create_app()
+
+        def get_client() -> CruxibleClient:
+            obj = _common._root_ctx_obj()
+            cached = obj.get("_test_client")
+            if isinstance(cached, CruxibleClient):
+                return cached
+            real = CruxibleClient(base_url=url, principal_id=obj.get("principal_id"))
+            headers = dict(real._client._client.headers)
+            real._client = TestClient(app, base_url=url, headers=headers)  # type: ignore[assignment]
+            obj["_test_client"] = real
+            return real
+
+        monkeypatch.setattr(_common, "_get_client", get_client)
+
+        def run(*args: str) -> object:
+            return CliRunner().invoke(
+                cli,
+                [
+                    "--server-url",
+                    url,
+                    "--instance-id",
+                    instance_id,
+                    "--principal-id",
+                    "owner",
+                    *args,
+                ],
+            )
+
+        owner_dir = tmp_path / "owner-keys"
+        made = run("init", "--key-dir", str(owner_dir), "--principal-id", "owner")
+        assert made.exit_code == 0, made.output
+
+        # Build a subject-kind payload, first broken (missing key ClaimType) so preflight refuses.
+        good_payload = authoring_example("subject-kind").model_dump(mode="json")
+        bad_payload = {
+            "kind": "change_set",
+            "members": [
+                {
+                    "kind": "subject_kind",
+                    "name": "project.work_item",
+                    "description": "Missing its key ClaimType.",
+                    "keys": ["project.work_item.slug"],
+                    "uniqueness": "unique",
+                }
+            ],
+        }
+        # Reuse SubjectKind-only membership so replace_payload accepts the revision.
+        fixed_minted_payload = {
+            "kind": "change_set",
+            "members": [
+                {
+                    "kind": "subject_kind",
+                    "name": "project.work_item",
+                    "description": "Fixed minted kind.",
+                    "minted": True,
+                }
+            ],
+        }
+        bad_file = tmp_path / "bad.json"
+        fixed_file = tmp_path / "fixed.json"
+        good_file = tmp_path / "good.json"
+        bad_file.write_text(json.dumps(bad_payload), encoding="utf-8")
+        fixed_file.write_text(json.dumps(fixed_minted_payload), encoding="utf-8")
+        good_file.write_text(json.dumps(good_payload), encoding="utf-8")
+
+        # Refused submit prints an abbreviated AIT-<12 hex> handle in the next command.
+        refused = run("authoring", "submit", str(bad_file))
+        assert refused.exit_code == 1, refused.output
+        match = re.search(r"--intent-id (AIT-[0-9a-f]{12})\b", refused.stdout)
+        assert match is not None, refused.output
+        short_id = match.group(1)
+
+        # Running the emitted repair command with the abbreviated prefix succeeds.
+        repaired = run("authoring", "submit", str(fixed_file), "--intent-id", short_id, "--json")
+        assert repaired.exit_code == 0, repaired.output
+        repaired_data = json.loads(repaired.stdout)
+        assert repaired_data["intent"]["intent_id"].startswith(short_id)
+        assert repaired_data["outcome"]["status"] == "landed"
+
+        # Compile a second payload and submit by abbreviated prefix without PAYLOAD.
+        second_payload = {
+            "kind": "change_set",
+            "members": [
+                {
+                    "kind": "subject_kind",
+                    "name": "alpha.item",
+                    "description": "Second kind.",
+                    "minted": True,
+                }
+            ],
+        }
+        second_file = tmp_path / "second.json"
+        second_file.write_text(json.dumps(second_payload), encoding="utf-8")
+        compiled = run("authoring", "compile", str(second_file))
+        assert compiled.exit_code == 0, compiled.output
+        full_second_id = json.loads(compiled.stdout)["certificate"]["intent_id"]
+        submitted_short = run("authoring", "submit", "--intent-id", full_second_id[:16], "--json")
+        assert submitted_short.exit_code == 0, submitted_short.output
+        assert json.loads(submitted_short.stdout)["intent"]["intent_id"] == full_second_id
+
+        # Compile a third payload and submit by exact full ID.
+        third_payload = {
+            "kind": "change_set",
+            "members": [
+                {
+                    "kind": "subject_kind",
+                    "name": "beta.item",
+                    "description": "Third kind.",
+                    "minted": True,
+                }
+            ],
+        }
+        third_file = tmp_path / "third.json"
+        third_file.write_text(json.dumps(third_payload), encoding="utf-8")
+        compiled_third = run("authoring", "compile", str(third_file))
+        assert compiled_third.exit_code == 0, compiled_third.output
+        full_third_id = json.loads(compiled_third.stdout)["certificate"]["intent_id"]
+        submitted_exact = run("authoring", "submit", "--intent-id", full_third_id, "--json")
+        assert submitted_exact.exit_code == 0, submitted_exact.output
+        assert json.loads(submitted_exact.stdout)["intent"]["intent_id"] == full_third_id
+
+        # Missing prefix fails cleanly.
+        missing = run("authoring", "submit", "--intent-id", "AIT-123456789abc")
+        assert missing.exit_code != 0
+        assert "intent_not_found" in missing.output
+
+        # Ambiguous prefix across two staged intents refuses with both candidates named.
+        instance = get_playbill_manager().get(instance_id)
+        coordinator = AuthoringIntentCoordinator.for_instance(instance)
+        actor = AuthenticatedActor(actor_id="owner")
+        from cruxible_client.contracts.authoring.inputs import ChangeSetInput, lower_authoring_input
+
+        ambig_a = coordinator.create(
+            actor=actor,
+            payload=lower_authoring_input(
+                ChangeSetInput.model_validate(
+                    {
+                        "kind": "change_set",
+                        "members": [
+                            {
+                                "kind": "subject_kind",
+                                "name": "gamma.item",
+                                "description": "Gamma.",
+                                "minted": True,
+                            }
+                        ],
+                    }
+                )
+            ),
+            canonical_timestamp=TIMESTAMP,
+            intent_id="AIT-cafebabe0000" + "1" * 20,
+        ).intent
+        ambig_b = coordinator.create(
+            actor=actor,
+            payload=lower_authoring_input(
+                ChangeSetInput.model_validate(
+                    {
+                        "kind": "change_set",
+                        "members": [
+                            {
+                                "kind": "subject_kind",
+                                "name": "delta.item",
+                                "description": "Delta.",
+                                "minted": True,
+                            }
+                        ],
+                    }
+                )
+            ),
+            canonical_timestamp=TIMESTAMP,
+            intent_id="AIT-cafebabe0000" + "2" * 20,
+        ).intent
+        ambiguous = run("authoring", "submit", "--intent-id", "AIT-cafebabe0000")
+        assert ambiguous.exit_code != 0
+        assert "cruxible.id.prefix_ambiguous" in ambiguous.output
+        assert ambig_a.intent_id in ambiguous.output
+        assert ambig_b.intent_id in ambiguous.output
+    finally:
+        get_playbill_manager().clear()
+        reset_runtime_credential_store()
+        reset_registry()
+        reset_permissions()

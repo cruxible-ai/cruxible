@@ -512,7 +512,7 @@ class AuthoringIntentCoordinator:
             )
 
         updated = self.store.transition(
-            intent_id,
+            current.intent_id,
             actor_id=actor.actor_id,
             operation_key=operation_key,
             transform=bind_preflight,
@@ -711,7 +711,7 @@ class AuthoringIntentCoordinator:
             compiler_digest=current.base_coordinate.compiler_digest,
         )
         return self.replace_payload(
-            intent_id,
+            current.intent_id,
             actor=actor,
             payload=payload,
             reference_expectations=self._existing_capture_reference_expectations(
@@ -929,6 +929,7 @@ class AuthoringIntentCoordinator:
             self.instance.prepared_evaluations.scope() as prepared,
         ):
             current = self._refreshed(self.store.get(intent_id, actor_id=actor.actor_id))
+            resolved_id = current.intent_id
             reduced = current.candidate_status
             if reduced.state == "accepted":
                 idempotent_existing = reduced.proposal_id is None
@@ -960,7 +961,7 @@ class AuthoringIntentCoordinator:
                     )
 
             computed, preflighted = self._compute_and_bind_preflight(
-                intent_id, actor=actor, prepared=prepared
+                resolved_id, actor=actor, prepared=prepared
             )
             if computed.result.verdict == "refused":
                 status = computed.status
@@ -985,7 +986,7 @@ class AuthoringIntentCoordinator:
                     "playbill-authoring-submit-existing-association-v1",
                     {
                         "certificate_digest": computed.result.certificate.certificate_digest,
-                        "intent_id": intent_id,
+                        "intent_id": resolved_id,
                     },
                 ).tagged
 
@@ -993,7 +994,7 @@ class AuthoringIntentCoordinator:
                     return intent.model_copy(update={"candidate_status": status})
 
                 accepted_intent = self.store.transition(
-                    intent_id,
+                    resolved_id,
                     actor_id=actor.actor_id,
                     operation_key=operation_key,
                     transform=accept_existing,
@@ -1127,7 +1128,7 @@ class AuthoringIntentCoordinator:
                 return intent.model_copy(update={"candidate_status": submitted_status})
 
             submitted = self.store.transition(
-                intent_id,
+                resolved_id,
                 actor_id=actor.actor_id,
                 operation_key=operation_key,
                 transform=bind_submit,
@@ -1156,6 +1157,7 @@ class AuthoringIntentCoordinator:
         program_stamp: AuthoringProgramStamp | None = None,
     ) -> AuthoringIntentView:
         self.instance.require_writable()
+        intent_id = self.store.resolve_intent_id(intent_id)
         if program_stamp is not None:
             _validate_program_stamp(program_stamp)
             if reference_expectations is None:
@@ -1412,10 +1414,10 @@ class AuthoringIntentCoordinator:
         key = typed_digest(
             Sha256Value,
             "playbill-authoring-closed-v1",
-            {"intent_id": intent_id, "proposal_id": proposal_id},
+            {"intent_id": intent.intent_id, "proposal_id": proposal_id},
         ).tagged
         self.store.complete(
-            intent_id,
+            intent.intent_id,
             actor_id=actor_id,
             operation_key=key,
             status=status.model_copy(update={"state": "terminal"}),
