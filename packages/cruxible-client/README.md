@@ -73,7 +73,10 @@ outcome = item.set(
 
 `cx.section(file, heading="slug", body=..., under=("Notes",))` names the
 heading once: the heading line is written at the depth its place needs, and
-the section cited is `(*under, heading)`. The longer form
+the section cited is `(*under, heading)`. When `file` does not exist yet or
+is empty, supplying `under=` initializes those parent headings automatically
+(for example `# Notes`); on an existing populated document, a missing or
+misspelled `under=` heading still refuses and lists the file's headings. The longer form
 `cx.section(file, heading_path, text=..., under=())` takes `text` starting
 with the heading line. Either appends a subtree that leaves one blank line
 after it; with `replace=True` (and `expect=digest`) it replaces the named
@@ -3205,7 +3208,9 @@ section(file: str, heading_path: tuple[str, ...] | None = None, *, text: str | N
 
 `cx.section(...)` beside `write`: a new section's text carried as the evidence
 of one write (`evidence=w.section(file, heading="slug", body="...")` on `set`,
-`add`, `define` or `edit`), appended and cited when the write is admitted.
+`add`, `define` or `edit`), appended and cited when the write is admitted. On a
+missing or empty file, passing `under=` creates the root heading scaffold
+automatically; on a populated file, a misspelled `under=` heading refuses.
 
 <a id="api-world-note"></a>
 
@@ -3222,8 +3227,10 @@ Appends a section and links it `about` Subjects (accepted Subjects and/or
 immediately from this World's write basis (creating any drafted Subjects in
 `about` in the same atomic write). Without `because`, returns a `WorldNote`
 (`WorldWritable`) to pass to `w.write(draft, note, because=...)` or
-`note.write(because=...)`. A Subject's `get` card then points to it, and
-`cruxible section FILE#Heading/Path` reads it.
+`note.write(because=...)`. On a missing or empty file, passing `under=` creates
+the parent heading scaffold automatically; on a populated file, a misspelled
+`under=` heading still refuses with the file's real headings. A Subject's `get`
+card then points to it, and `cruxible section FILE#Heading/Path` reads it.
 
 <a id="api-world-kinds"></a>
 
@@ -8755,6 +8762,35 @@ definitions singular.
 
 These are usage examples, not additional API definitions. Instance-dependent
 examples require the named accepted ontology, definitions, and caller authority.
+
+### Notes and section evidence in a blank workspace
+
+After defining the `shop.part` vocabulary above, `w.section(...)` and
+`w.note(...)` can initialize a missing or empty Markdown file with its parent
+heading scaffold in one atomic write:
+
+```python
+w = cx.world()
+basis = w.section(
+    "notes.md",
+    heading="Stock check",
+    under="Notes",
+    body="Confirmed bp-3300 on the shelf.",
+)
+part = w.shop.part.define(sku="bp-3300", status="in_stock", evidence=basis)
+note = w.note(
+    "notes.md",
+    heading="Handling note",
+    under="Notes",
+    text="Keep bp-3300 in dry storage.",
+    about=[part],
+)
+written = w.write(part, note, because="Record bp-3300 with section evidence and a note.")
+```
+
+Once `notes.md` is populated, any misspelled `under=` heading (such as
+`under="Notess"`) refuses with `cruxible.doc.section_not_found` and lists the
+headings present in the file.
 
 ### Connect, snapshot, and review
 

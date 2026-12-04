@@ -171,6 +171,32 @@ def _default_under(document: SectionDocument, op: AppendSection) -> tuple[str, .
     return first.path
 
 
+def _scaffold_blank_under(content: bytes | None, *, under: tuple[str, ...], file: str) -> bytes:
+    """Initialize missing parent headings on a missing or empty Markdown file.
+
+    Only called when the file does not exist or holds no non-whitespace text;
+    any populated document keeps strict heading lookup so misspelled ``under=``
+    paths continue to refuse with the file's real headings.
+    """
+
+    if len(under) >= 6:
+        raise DocSectionError(
+            "section_invalid",
+            f"{under[-1]!r} is a level-6 heading; Markdown headings go six deep.",
+            repair="Append under a shallower section",
+        )
+    scaffold: bytes | None = None if content is None else b""
+    for depth, title in enumerate(under, start=1):
+        scaffold = append_section(
+            scaffold,
+            under=under[: depth - 1],
+            text=heading_text(title, "", level=depth),
+            file=file,
+        ).content
+    assert scaffold is not None
+    return scaffold
+
+
 def _apply(
     content: bytes | None, op: DocOp, surface: ReadSurface = "cli"
 ) -> tuple[SectionEdit, int, int]:
@@ -180,12 +206,18 @@ def _apply(
         under = op.under
         if surface == "sdk" and "under" not in op.model_fields_set:
             under = _default_under(document, op)
-        parent = document.section(under)
-        start = end = parent.end if under else len(content or b"")
+        target_content = content
+        if under and (content is None or not content.strip()):
+            target_content = _scaffold_blank_under(content, under=under, file=op.file)
+            document = parse_sections(target_content, file=op.file)
+            start = end = len(content or b"")
+        else:
+            parent = document.section(under)
+            start = end = parent.end if under else len(content or b"")
         if op.heading is not None:
             level = heading_level(document, under=under)
             text = heading_text(op.heading, op.text, level=level)
-        result = append_section(content, under=under, text=text, file=op.file)
+        result = append_section(target_content, under=under, text=text, file=op.file)
     else:
         if content is None:
             raise DocSectionError(
