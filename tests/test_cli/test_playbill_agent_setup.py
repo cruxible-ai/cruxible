@@ -268,3 +268,174 @@ def test_cosign_setup_on_an_existing_instance_gives_a_reviewer_that_can_approve(
     receipt = json.loads(approved.stdout[approved.stdout.index("{") :])
     assert receipt["signer_id"] == "reviewer"
     assert receipt["activation"]["status"] == "accepted", receipt
+
+
+def test_principal_add_preflights_signer_key_with_zero_side_effects_and_clean_retry(
+    daemon: Any, tmp_path: Path
+) -> None:
+    """F3.2: invalid, unreadable, or mismatched --signer-key leaves zero keys and zero proposals."""
+
+    from cruxible_core.governance.keys import generate_client_principal_key
+
+    owner_dir = tmp_path / "owner"
+    other_dir = tmp_path / "other-key"
+    agent_dir = tmp_path / "agent-retry"
+    assert _run("init", "--key-dir", str(owner_dir), "--principal-id", "owner").exit_code == 0
+    proposals_before = json.loads(_run("proposal", "list", "--json", principal="owner").stdout)[
+        "entries"
+    ]
+
+    # 1. Missing signer key path.
+    missing = _run(
+        "principal",
+        "add",
+        "agent-retry",
+        "--key-dir",
+        str(agent_dir),
+        "--signer-key",
+        str(tmp_path / "does-not-exist.ed25519"),
+        principal="owner",
+    )
+    assert missing.exit_code != 0
+    assert "does not exist" in missing.output
+    assert not agent_dir.exists()
+    assert (
+        json.loads(_run("proposal", "list", "--json", principal="owner").stdout)["entries"]
+        == proposals_before
+    )
+
+    # 2. Unreadable / overly permissive signer key file.
+    bad_dir = tmp_path / "bad-signer"
+    bad_dir.mkdir(mode=0o700)
+    bad_key = bad_dir / "bad.ed25519"
+    bad_key.write_text("not an openssh key\n", encoding="utf-8")
+    bad_key.chmod(0o644)
+    unreadable = _run(
+        "principal",
+        "add",
+        "agent-retry",
+        "--key-dir",
+        str(agent_dir),
+        "--signer-key",
+        str(bad_key),
+        principal="owner",
+    )
+    assert unreadable.exit_code != 0
+    assert not agent_dir.exists()
+    assert (
+        json.loads(_run("proposal", "list", "--json", principal="owner").stdout)["entries"]
+        == proposals_before
+    )
+
+    # 3. Valid Ed25519 key that does not match the acting principal (owner).
+    wrong_material = generate_client_principal_key(
+        other_dir,
+        principal_id="someone-else",
+        kind="ordinary",
+        forbidden_roots=(),
+    )
+    mismatched = _run(
+        "principal",
+        "add",
+        "agent-retry",
+        "--key-dir",
+        str(agent_dir),
+        "--signer-key",
+        str(wrong_material.private_key_path),
+        principal="owner",
+    )
+    assert mismatched.exit_code != 0
+    assert "does not match" in mismatched.output
+    assert not agent_dir.exists()
+    assert (
+        json.loads(_run("proposal", "list", "--json", principal="owner").stdout)["entries"]
+        == proposals_before
+    )
+
+    # 4. Dry-run with invalid signer key also fails preflight without writing anything.
+    dry_bad = _run(
+        "principal",
+        "add",
+        "agent-retry",
+        "--key-dir",
+        str(agent_dir),
+        "--signer-key",
+        str(wrong_material.private_key_path),
+        "--dry-run",
+        principal="owner",
+    )
+    assert dry_bad.exit_code != 0
+    assert not agent_dir.exists()
+
+    # 5. Clean retry once --signer-key is fixed succeeds on the exact same --key-dir.
+    fixed = _run(
+        "principal",
+        "add",
+        "agent-retry",
+        "--key-dir",
+        str(agent_dir),
+        "--signer-key",
+        str(owner_dir / "owner.ed25519"),
+        principal="owner",
+    )
+    assert fixed.exit_code == 0, fixed.output
+    assert "Principal agent-retry: registered and active" in fixed.output
+    assert (agent_dir / "agent-retry.ed25519").is_file()
+    assert (agent_dir / "cruxible.env").is_file()
+
+
+def test_principal_add_cleans_up_generated_key_when_proposal_submission_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """F3.2: if proposal submission fails after key generation, retry recovers cleanly."""
+
+    from types import SimpleNamespace
+
+    from cruxible_client import contracts
+    from cruxible_client.errors import CoreError
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
+    custody = tmp_path / "agent-cleanup"
+    attempts = 0
+    coord = contracts.AcceptedCoordinate(
+        git_oid="1" * 64,
+        semantic_root="sha256:" + "2" * 64,
+        generation_root="sha256:" + "3" * 64,
+        compiler_digest="sha256:" + "4" * 64,
+    )
+
+    class FlakyClient:
+        def orient(self, instance_id: str, **values: Any) -> Any:
+            return SimpleNamespace(principals=(), truncated=False, next_cursor=None)
+
+        def propose_principal_change(self, instance_id: str, **_: object) -> Any:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise CoreError("simulated proposal failure")
+            return contracts.ProposalInspection(
+                proposal={"admission": {"proposal_id": "sha256:" + "5" * 64}},
+                accepted_coordinate=coord,
+            )
+
+    monkeypatch.setattr("cruxible_core.cli.commands._common._get_client", lambda: FlakyClient())
+    base = [
+        "--server-url",
+        "https://principals.example.test",
+        "--instance-id",
+        "inst_cleanup",
+        "principal",
+        "add",
+        "agent-cleanup",
+        "--key-dir",
+        str(custody),
+    ]
+    failed = CliRunner().invoke(cli, base)
+    assert failed.exit_code != 0
+    assert not custody.exists()
+
+    retried = CliRunner().invoke(cli, base)
+    assert retried.exit_code == 0, retried.output
+    assert (custody / "agent-cleanup.ed25519").is_file()

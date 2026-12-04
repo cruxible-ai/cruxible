@@ -5798,6 +5798,7 @@ def add_principal(
     except ValueError as exc:
         raise click.BadParameter(str(exc), param_hint="--name") from exc
     custody = Path(key_dir).expanduser()
+    signer_key_path = None if signer_key is None else Path(signer_key).expanduser()
     mode = cast(contracts.RuntimeCredentialPermissionMode, permission_mode)
     if dry_run:
         preview = _preview_principal_change(
@@ -5807,6 +5808,7 @@ def add_principal(
             proposal_name=ref_name,
             at=at,
             refuse_existing=True,
+            signer_key_path=signer_key_path,
         )
         _emit_principal_preview(preview, output_json=output_json)
         return
@@ -5816,28 +5818,48 @@ def add_principal(
         if any(item.principal_id == principal_id for item in existing):
             raise click.ClickException(f"Cruxible principal already exists: {principal_id}")
         require_authoring_compatibility(client)
+        identity: contracts.WhoAmI | None = None
+        if signer_key_path is not None:
+            identity = client.whoami(instance_id)
+            _preflight_principal_signer_key(
+                existing=existing,
+                signer_id=identity.actor_id,
+                private_key_path=signer_key_path,
+            )
+        custody_existed = custody.exists()
         material = generate_client_principal_key(
             custody,
             principal_id=principal_id,
             kind=principal_kind,
             forbidden_roots=_custody_forbidden_roots(),
         )
-        proposed = client.propose_principal_change(
-            instance_id,
-            principal=material.principal.model_dump(mode="json"),
-            proposal_name=ref_name,
-            dry_run=False if dry_run is False else None,
-            at=at,
-        )
+        try:
+            proposed = client.propose_principal_change(
+                instance_id,
+                principal=material.principal.model_dump(mode="json"),
+                proposal_name=ref_name,
+                dry_run=False if dry_run is False else None,
+                at=at,
+            )
+        except Exception:
+            for generated in (material.private_key_path, material.public_key_path):
+                generated.unlink(missing_ok=True)
+            if not custody_existed:
+                try:
+                    custody.rmdir()
+                except OSError:
+                    pass
+            raise
         outcome = _PrincipalAddOutcome(
             instance_id=instance_id,
             material=material,
             proposal=proposed,
             proposal_id=_admitted_proposal_id(proposed),
         )
-        if signer_key is None or outcome.proposal_id is None:
+        if signer_key_path is None or outcome.proposal_id is None:
             return outcome
-        identity = client.whoami(instance_id)
+        if identity is None:
+            identity = client.whoami(instance_id)
         if identity.actor_id is None:
             return outcome
         outcome.signer_id = identity.actor_id
@@ -5846,7 +5868,7 @@ def add_principal(
             instance_id,
             outcome.proposal_id,
             signer_id=identity.actor_id,
-            private_key_path=Path(signer_key).expanduser(),
+            private_key_path=signer_key_path,
         )
         # The actor's own signature completes a lifecycle candidate, so the
         # approval activates it unless more approvals are required.
@@ -5941,6 +5963,42 @@ def _admitted_proposal_id(proposed: contracts.ProposalInspection) -> str | None:
     return None
 
 
+def _preflight_principal_signer_key(
+    *,
+    existing: Sequence[PrincipalRecord],
+    signer_id: str | None,
+    private_key_path: Path,
+) -> None:
+    """Validate --signer-key custody and principal match before creating keys or proposals."""
+
+    from cruxible_client.contracts.errors import SigningKeyError
+
+    _ensure("LocalEd25519ApprovalSigner")
+    if not private_key_path.is_symlink() and not private_key_path.exists():
+        raise SigningKeyError(f"signer key does not exist: {private_key_path}")
+    forbidden = _custody_forbidden_roots()
+    if signer_id is None:
+        LocalEd25519ApprovalSigner.from_key(
+            signer_id="unbound",
+            private_key_path=private_key_path,
+            forbidden_roots=forbidden,
+        )
+        return
+    record = next((item for item in existing if item.principal_id == signer_id), None)
+    if record is None:
+        raise SigningKeyError(f"signing principal {signer_id!r} is not registered on this instance")
+    if record.status != "active":
+        raise SigningKeyError(
+            f"signing principal {signer_id!r} is {record.status} and cannot sign approvals"
+        )
+    LocalEd25519ApprovalSigner.open(
+        signer_id=signer_id,
+        private_key_path=private_key_path,
+        expected_public_key=record.public_key,
+        forbidden_roots=forbidden,
+    )
+
+
 def _approve_with_key(
     client: CruxibleClient,
     instance_id: str,
@@ -6001,6 +6059,7 @@ def _preview_principal_change(
     proposal_name: str,
     at: str | None,
     refuse_existing: bool,
+    signer_key_path: Path | None = None,
 ) -> contracts.ProposalInspection:
     """Preview a principal change whose key would be generated: nothing is written.
 
@@ -6016,6 +6075,13 @@ def _preview_principal_change(
             raise click.ClickException(f"Cruxible principal already exists: {principal_id}")
         if not refuse_existing and target is None:
             raise click.ClickException(f"Unknown Cruxible principal: {principal_id}")
+        if signer_key_path is not None:
+            identity = client.whoami(instance_id)
+            _preflight_principal_signer_key(
+                existing=matches,
+                signer_id=identity.actor_id,
+                private_key_path=signer_key_path,
+            )
         principal_kind = kind if target is None else target.kind
         assert principal_kind is not None
         record = preview_client_principal(
