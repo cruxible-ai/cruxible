@@ -167,6 +167,21 @@ it whole. The MCP server also serves these skills, and any installed kit's
 skills, to hosts that implement the MCP Skills extension (see
 [MCP tools](mcp-tools.md#skills)).
 
+The 23 user Markdown guides ship inside the `cruxible` package too, readable
+completely offline with no daemon and no initialized workspace:
+
+~~~bash
+cruxible docs list
+cruxible docs show cli-reference --sections
+cruxible docs show lines-and-automation#a-pure-provider-in-one-file
+cruxible docs search "based-on" --limit 5
+cruxible docs path
+~~~
+
+Use `--sections` before reading large references like `cli-reference`, and
+`--section` (or `DOC#SECTION`) or `cruxible docs search` to pull only the
+relevant passage into context.
+
 `survey` assesses a project with no instance or kit yet, `adopt-kit` starts
 from a kit, and `create-state`, `automate-state` and `review-state` cover the
 work after that. Optional Claude Code and Codex plugin bundles (which package
@@ -583,12 +598,21 @@ part.set(title="Front brake pads, semi-metallic", because="Acme's corrected box 
 ~~~
 
 To send several Subjects' changes as one change set, build them instead:
-`w.<kind>.define(...)` drafts a new Subject, and `subject.edit().set(...)`
-collects changes to an accepted one; nothing is sent until `w.write(...)`:
+`w.<kind>.define(...)` drafts a new Subject, `subject.edit().set(...)`
+collects changes to an accepted one, and `w.note(..., about=[draft])` (without
+`because=`) returns a `WorldNote` that links a new note section to accepted
+Subjects or drafts in the same write; nothing is sent until `w.write(...)`:
 
 ~~~python
 rotor = w.catalog.part.define("rt-500", title="Front brake rotor", category="brakes")
-w.write(rotor, part.edit().add(replaces=rotor), because="New rotor line from Acme's 2026 list.")
+rotor_note = w.note(
+    "docs/fitment.md",
+    heading="rt-500 intake",
+    under=("Fitment notes",),
+    text="Catalogued from Acme's 2026 list.",
+    about=[rotor],
+)
+w.write(rotor, part.edit().add(replaces=rotor), rotor_note, because="New rotor line from Acme's 2026 list.")
 ~~~
 
 Passing `part.set(...)` itself to `w.write` fails (it has already tried to
@@ -603,8 +627,13 @@ script.py` type-checks it against the vocabulary (`from world import World`).
 
 ### Definitions
 
-`cx.changes(rationale=...)` collects definitions and Claims into one change
-set that lands whole or not at all:
+`cx.change_set(rationale=...)` (alias of `cx.changes(rationale=...)`) collects
+definitions, automation, and Claims into one change set that lands whole or not
+at all. Chain `.field(...)`, `.subject_kind(...)`, `.contract(...)`,
+`.capability(...)`, `.capture_contract(...)`, `.procedure(...)`, `.line(...)`,
+`.procedure_mandate(...)`, and `.trigger(...)` using top-level `cruxible_client`
+exports (`ContractInput`, `CapabilityInput`, `CaptureContractInputRecord`,
+`ProcedureSequence`, `ProcedureMandateInput`, `item_ref`, and schedule types):
 
 ~~~python
 draft = cx.changes(rationale="Record a fitment finding as a note.")
@@ -692,7 +721,11 @@ A signer outside the MCP process uses the full-profile pair
 Review the candidate first: `proposal review` (MCP `cruxible_proposal_review`,
 SDK `str()` of the summary) prints each value change with what it cites and
 the cited text, then one block per definition; page long proposals with
-`changes_from` and `definitions_from`. `--detail` gives the `git diff` command
+`changes_from` and `definitions_from`. On the CLI, `proposal review --json`
+returns a compact summary by default (counts, `candidate_digest`, governance,
+definitions, and counts-only blast radius); add `--include-changes`,
+`--include-groups`, `--include-blast-radius`, or `--expand all` when full
+detail is needed. `--detail` gives the `git diff` command
 for the ledger. An agent with no attached workspace reads the same branches
 from the ledger mirror (`mirror_url` in `orient --json`).
 
@@ -711,12 +744,17 @@ Lines run Procedures on schedules and events; the [Lines and
 automation](lines-and-automation.md) guide walks through one. From the SDK:
 
 - A Procedure is authored in one typed form, the `ProcedureSpec` (JSON over
-  MCP/HTTP, YAML on the CLI). In Python, `Sequence`
-  (`cruxible_client.authoring.procedures`) is a thin builder over that spec:
-  `read`, `call` (fetch, then derive), `extract`, `transform` (filter and
-  dedupe), `claims` and `inbox` steps, typed references (`handle["field"]`)
-  and typed predicates (`eq`, `gt`, `present`, `all_of`, ...), with
-  `.preview()` before submitting. Every other step kind refuses
+  MCP/HTTP, YAML on the CLI). In Python, import `ProcedureSequence` (alias of
+  `cruxible_client.authoring.procedures.Sequence`), `ContractInput`,
+  `CapabilityInput`, `CaptureContractInputRecord`, `LineInput`,
+  `ProcedureMandateInput`, `TriggerInput`, and `item_ref` directly from
+  `cruxible_client`, and author them together via `cx.change_set(rationale=...)`
+  with `.contract(...)`, `.capability(...)`, `.capture_contract(...)`,
+  `.procedure(...)`, `.line(...)`, `.procedure_mandate(...)`, and `.trigger(...)`.
+  `ProcedureSequence` provides `read`, `call` (fetch, then derive), `extract`,
+  `transform` (filter and dedupe), `claims` and `inbox` steps, typed references
+  (`handle["field"]`) and typed predicates (`eq`, `gt`, `present`, `all_of`, ...),
+  with `.preview()` before submitting. Every other step kind refuses
   `procedure_step_closed`: computation lives in a provider derive. Each slot
   names a capability (`slots={"read": {"capability": "workspace.file@1"}}`),
   never a provider; `orient --section capabilities` lists them. An extract
@@ -744,8 +782,14 @@ automation](lines-and-automation.md) guide walks through one. From the SDK:
 3. Cite where a value came from. Your own words are the default evidence; a
    file passage, section, ingested snapshot, or Capture is checkable. Check the
    verdict and `WriteOutcome.blast_radius` on every write.
-4. Record disagreement as evidence (`claim attest --contradict`, or the value
-   you observed), never as an inverse field.
+4. Record disagreement as signed examination
+   (`cruxible claim attest CLAIM --contradict --capture CAP-...` or
+   `--because "..."`, or `--support` / `--unsure`), never as an inverse field.
+   `claim attest` does **not** rebind drifted citations (use `cruxible rebind`
+   to clear `citation_drifted`) and does **not** refresh `based-on` pins (for
+   `claim_dependency_stale`, inspect the upstream change with `cruxible get ...
+   --detail dependents` or `--detail why`, then revise and re-pin with
+   `--based-on` or retire the Claim).
 5. Put reasoning in a document section the Claim cites, not in a field.
    Measurements belong in a Procedure's readings, never in a title.
 6. Make one `write` per checkpoint, with one `because`.

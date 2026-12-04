@@ -382,7 +382,22 @@ the two kinds, and a mismatched argument refuses with which is which:
   ~~~
 
   `cruxible note` writes the section and links it in one step: an append of
-  the text plus the `about` link, a note and never a Claim.
+  the text plus the `about` link, a note and never a Claim. In Python,
+  `w.note(..., about=[draft])` (omitting `because=`) returns a `WorldNote` you
+  can pass into `w.write(...)` alongside new Subject drafts so Subject creation,
+  its initial Claims, and the linked note land in one atomic change set:
+
+  ~~~python
+  blade = w.catalog.part.define("wb-510", title="Winter wiper blade", category="wipers")
+  note_draft = w.note(
+      "docs/fitment.md",
+      heading="wb-510 cold-weather check",
+      under=("Fitment notes",),
+      text="Tested at -10C: clears frost without chatter.",
+      about=[blade],
+  )
+  w.write(blade, note_draft, because="Add winter blade and link its shop note.").status  # 'accepted'
+  ~~~
 
   ~~~text
   $ cruxible note docs/fitment.md --under 'Fitment notes' --heading "wb-500 squeak" \

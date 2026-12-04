@@ -226,7 +226,7 @@ proposal.
 Domain packages own the artifact kinds and their acceptance laws: `claims/`
 (Subjects, ClaimTypes, Claims, attestations), `evidence/` (Captures and
 CaptureContracts), `documents/`, `query/` (named queries), `procedures/`
-(graph-format-6 Procedures, Blueprints, Lines, measurements), `providers/`
+(graph-format-8 Procedures, Blueprints, Lines, measurements), `providers/`
 (ProviderInterfaces, Providers, installation and the built-in
 `workspace.file`), `triggers/`, `governance/` (principals, approval policy,
 genesis seeds), `curation/`, `coverage/` and `floor/`. `consumers/` runs the

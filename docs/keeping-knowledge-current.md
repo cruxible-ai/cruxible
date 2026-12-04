@@ -55,6 +55,7 @@ rows leave it out.
 | Family | Rows | What happened |
 |---|---|---|
 | Drift | `citation_drifted`, `document_modified`, `evidence_unavailable` | A cited passage or a governed Document changed, or stored evidence can't be read. |
+| Dependencies | `claim_dependency_stale` | An upstream Claim pinned via `based-on` was revised, retired, or contradicted. |
 | Freshness | `evidence_expiring`, `claim_stale_evidence` | Evidence is about to expire, or has, under the field's `stale_after`. |
 | Disagreement | `claim_conflicted`, `claim_contradicting_evidence_available` | Two values compete for a field that holds one, or someone attested against a Claim. |
 | Weak evidence | `claim_uncovered` | A value was written that nothing admitted backs. |
@@ -113,6 +114,14 @@ comes back as `citation_drifted`. Read the new text, then decide:
 - **It no longer holds**: retire it (`cruxible retire CLM-… --reason was-wrong
   --because "…"`).
 
+`cruxible claim attest` does **not** rebind drifted citations or refresh
+`based-on` pins: use `cruxible rebind` (`cx.rebind(...)`) to clear
+`citation_drifted`. When a judgment pinned with `--based-on` wakes as
+`claim_dependency_stale`, inspect the upstream change first (`cruxible get
+kind/id#field --detail dependents` on the upstream Claim, or `cruxible get
+CLM-... --detail why` on the dependent), then revise and re-pin it with
+`--based-on` (or drop the pin with `--clear-based-on`) or retire it.
+
 A governed Document that changed (`document_modified`) is resolved by
 proposing its next revision (`cruxible files propose --file NAME --name
 NAME`), which lands under your approval policy like any change.
@@ -148,11 +157,14 @@ accepted (generation 24, bc3542c8b1b5)
   retire catalog.part/bp-2210 title: Ceramic pads, front  [CLM-dffb2bf7…]
 ~~~
 
-When someone attests against a Claim (a mechanic reporting that a listed part
-doesn't fit), `next` lists `claim_contradicting_evidence_available`. The
-verdict doesn't change on its own. Examine the attestation (`get CLM-…
---detail evidence` lists it), then revise or retire the Claim, or leave it if
-the contradiction doesn't hold up.
+When someone attests against a Claim (for example,
+`cruxible claim attest CLAIM --contradict --capture CAP-...` with a new scan or
+observation Capture, or `--because "..."` for a shop check), `next` lists
+`claim_contradicting_evidence_available`. An attestation records signed
+examination (`--support`, `--contradict`, `--unsure`) and does not change the
+verdict on its own, rebind citations, or refresh `based-on` pins. Examine the
+attestation (`get CLM-... --detail evidence` lists it), then revise or retire
+the Claim, or leave it if the contradiction doesn't hold up.
 
 ### Weak evidence
 

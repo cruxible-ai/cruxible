@@ -68,7 +68,8 @@ accepted state with a signed Git ledger and per-field history.
 
 ## Reference
 
-- [CLI reference](cli-reference.md)
+- [CLI reference](cli-reference.md) (all 23 guides are also bundled offline in
+  the package via `cruxible docs list|show|search|path`)
 - [MCP tools](mcp-tools.md)
 - [Python SDK](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/README.md)
 - [Architecture](architecture.md)

@@ -440,7 +440,7 @@ NOT_RUN: dict[tuple[str, int], str] = {
         "the Procedure's shape: its slot, CaptureContract and row Contract are not accepted "
         "in the page world"
     ),
-    ("lines-and-automation.md", 860): (
+    ("lines-and-automation.md", 861): (
         "a single-file provider: it imports `cruxible-provider-runtime` 0.6.0, which the "
         "test environment does not pin, and runs only inside the provider harness"
     ),

@@ -42,9 +42,11 @@ A judgment can also name the Claims it was made from: `set` or `add
 Claim) pins each at its current version. A `based-on` pin is provenance, not
 evidence: the field's rules never read it and it does not change the verdict.
 When a pinned Claim is later revised, retired or contradicted, the judgment
-stays live and `next` lists it as `claim_dependency_stale` until it is
-re-pinned (`--based-on` again), its pins are dropped (`--clear-based-on`), or
-it is retired ([write](cli-reference.md#set-add-retire-rebind-and-write)).
+stays live and `next` lists it as `claim_dependency_stale`. Inspect the
+upstream change first (`cruxible get ... --detail dependents` or `cruxible get
+CLM-... --detail why`), then revise and re-pin it (`--based-on` again), drop
+its pins (`--clear-based-on`), or retire it; `claim attest` does not refresh
+`based-on` pins ([write](cli-reference.md#set-add-retire-rebind-and-write)).
 
 `get --detail evidence` shows what a Claim rests on and whether each piece
 counts. Here, a fitment the shop checked and wrote up, and a fitment cited from
@@ -601,10 +603,18 @@ repair  claim_contradicting_evidence_available  Claim:CLM-ef7f11e2…  next=crux
 
 The verdict doesn't move on its own: Cruxible shows the disagreement, and a
 person or an agent decides whether to revise the Claim, retire it, or leave
-it. An
-attestation counts toward the verdict only when it is accepted citing a
-Capture the Claim admits, or when the field's attestation consequence policy
-says so.
+it. An attestation counts toward the verdict only when it is accepted citing a
+Capture the Claim admits (for example,
+`cruxible claim attest CLAIM --contradict --capture CAP-...`), or when the
+field's attestation consequence policy says so.
+
+**What `claim attest` does and does not do.** An attestation only records
+signed examination (`--support`, `--contradict`, `--unsure`) of an exact Claim
+version. It does **not** rebind drifted citations (use `cruxible rebind` to
+clear `citation_drifted`) and does **not** refresh `based-on` pins (for
+`claim_dependency_stale`, inspect the upstream change with `cruxible get ...
+--detail dependents` or `--detail why`, then revise and re-pin with
+`--based-on` or retire the Claim).
 
 Record disagreement this way, or record what you observed instead, rather
 than creating an inverse field ("does not fit").
