@@ -882,10 +882,12 @@ def discontinued_summary(listing: CaptureView, limit: int = 50) -> dict:
 
 - **What it declares.** The first argument names the operation; `serves` the
   capability (or capabilities) a Procedure slot binds it by; `input_contract`
-  and `output_contract` its Contracts, as `name@N`. The capability, those
-  Contracts and every CaptureKind they name must be accepted on the instance
-  (or given in `--declares FILE`), and the slot's capability must declare
-  `pure`. The description defaults to the docstring's first paragraph;
+  and `output_contract` its Contracts, as `name@N`. Those Contracts and every
+  CaptureKind they name must be accepted on the instance or given in
+  `--declares FILE` (which supplies `{"contracts": [...], "capture_kinds": [...]}`
+  only, never Capabilities). The capability itself is authored on the instance
+  (checked at Line binding and registration) and must declare `pure`. The
+  description defaults to the docstring's first paragraph;
   `may_truncate` and `refusals` (each code `decline` may raise, with its detail
   Contract) are optional. A bad declaration raises when the file is imported.
 - **Its input.** Each parameter receives the input field of the same name; one
@@ -948,6 +950,16 @@ condition reads its fields (the full
 rule). The output and the
 proposal's review say which applied: `retains observation settle on ...;
 retains Line enablement`, or `settle -> propose:` and the reason.
+
+In Python, author the Contracts, `pure` Capability, CaptureContract, Procedure,
+Line, Mandate, and Trigger in one atomic change set with
+`cx.change_set(rationale=...)` using top-level `cruxible_client` exports
+(`ContractInput`, `CapabilityInput`, `CaptureContractInputRecord`,
+`ProcedureSequence`, `LineInput`, `ProcedureMandateInput`, `TriggerInput`,
+`item_ref`): chain `.contract(...)`, `.capability(...)`,
+`.capture_contract(...)`, `.procedure(...)`, `.line(...)`,
+`.procedure_mandate(...)`, and `.trigger(...)`, then package and install the
+provider file with `cruxible provider publish FILE`.
 
 ## Recovering missed work
 

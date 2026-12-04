@@ -33,12 +33,14 @@ SKILL_SHARED_REFS: dict[str, tuple[str, ...]] = {
     "survey": ("copy-in.md", "governance-flow.md"),
 }
 #: Core docs copied into each skill's own ``references/`` directory.
+#: Kept empty now that all 23 user docs ship offline in the wheel via
+#: ``cruxible docs``; ``BUNDLED_DOCS`` still populate ``plugins/cruxible/docs/``.
 SKILL_BUNDLED_DOCS: dict[str, tuple[str, ...]] = {
-    "adopt-kit": ("kits.md",),
-    "automate-state": ("lines-and-automation.md",),
-    "create-state": ("evolving-your-vocabulary.md", "documents-and-notes.md"),
+    "adopt-kit": (),
+    "automate-state": (),
+    "create-state": (),
     "review-state": (),
-    "survey": ("evolving-your-vocabulary.md",),
+    "survey": (),
 }
 PLUGIN_ICON_SOURCE = Path("assets/brand/cruxible-org-avatar.png")
 PLUGIN_ICON_TARGET = Path("assets/icon.png")
@@ -149,9 +151,12 @@ def plugin_files(root: Path = ROOT) -> dict[Path, bytes]:
                 allowed_docs=doc_names,
             )
     files.update(generated_skill_refs)
+    managed_ref_dirs = {
+        Path("skills") / skill_name / "references" for skill_name in SKILL_SHARED_REFS
+    }
     for source in sorted((root / "skills").rglob("*.md")):
         rel = source.relative_to(root)
-        if rel in generated_skill_refs:
+        if rel in generated_skill_refs or any(rel.is_relative_to(d) for d in managed_ref_dirs):
             continue
         files[PACKAGE / rel] = source.read_bytes()
     for rel, body in generated_skill_refs.items():

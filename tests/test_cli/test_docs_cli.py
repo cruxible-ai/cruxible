@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import json
+import re
 import subprocess
 import tomllib
 from pathlib import Path
@@ -318,3 +320,39 @@ def test_doc_sections_ignores_fenced_code_comments() -> None:
     # Comments inside ```bash or ~~~text fences must never be parsed as headings.
     assert not any(sec.title.startswith("add ") or "TODO" in sec.title for sec in sections)
     assert all(sec.start_line <= sec.end_line for sec in sections)
+
+
+def test_create_state_skill_python_snippet_is_syntactically_valid() -> None:
+    text = (REPO_ROOT / "skills" / "create-state" / "SKILL.md").read_text(encoding="utf-8")
+    blocks = re.findall(r"(?:```|~~~)python\n(.*?)\n(?:```|~~~)", text, flags=re.DOTALL)
+    assert len(blocks) == 1, f"expected one concise Python SDK snippet, found {len(blocks)}"
+    snippet = blocks[0]
+    ast.parse(snippet, filename="skills/create-state/SKILL.md")
+    for required in ("Cruxible.connect()", "cx.world()", ".define(", "w.note(", "w.write("):
+        assert required in snippet, f"missing {required!r} in create-state Python snippet"
+
+
+def test_audit_doc_and_skill_inaccuracies_stay_fixed() -> None:
+    agents_md = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    assert "graph-format-6" not in agents_md
+    assert "graph-format-8" in agents_md
+
+    lines_doc = (REPO_ROOT / "docs" / "lines-and-automation.md").read_text(encoding="utf-8")
+    assert "The capability, those Contracts" not in lines_doc
+    assert "--declares FILE" in lines_doc
+    assert "never Capabilities" in lines_doc
+
+    create_skill = (REPO_ROOT / "skills" / "create-state" / "SKILL.md").read_text(encoding="utf-8")
+    assert "until review and attestation harden" not in create_skill
+    assert "never rebinds drifted citations" in create_skill
+    assert "never refreshes `based-on` pins" in create_skill
+
+    for doc_name in (
+        "keeping-knowledge-current.md",
+        "evidence-and-admission.md",
+        "for-ai-agents.md",
+    ):
+        body = (REPO_ROOT / "docs" / doc_name).read_text(encoding="utf-8")
+        assert "claim attest" in body
+        assert "rebind" in body
+        assert "based-on" in body
