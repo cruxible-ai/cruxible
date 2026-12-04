@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import secrets
 from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Protocol
@@ -161,27 +162,28 @@ class ActivationPublisher:
         *,
         base: AcceptedProjectionCoordinate,
         crash_hook: ActivationCrashHook | None = None,
-        before_commit: Callable[[], None] | None = None,
+        commit_guard: Callable[[], AbstractContextManager[None]] | None = None,
         on_completed: Callable[[ActivationResult], None] | None = None,
     ) -> ActivationResult:
         """Publish and optionally hand off the outcome while still excluding writers.
 
-        ``before_commit`` runs under the ledger activation lock immediately
-        before any Git CAS write; raising aborts publication cleanly before
-        accepted state moves. ``on_completed`` runs after all normal
-        publication steps, including on a lost CAS. A callback failure cannot
-        undo a committed acceptance. Callbacks must not reacquire the ledger
-        activation lock.
+        ``commit_guard`` is entered under the ledger activation lock before any
+        Git CAS write and held until ``_activate_locked`` finishes; raising on
+        entry aborts publication cleanly before accepted state moves, while
+        holding any operational writer lock across ``MAIN_CAS`` prevents
+        evidence appends from racing the final check. ``on_completed`` runs
+        after ``commit_guard`` exits, including on a lost CAS. A callback
+        failure cannot undo a committed acceptance. Callbacks must not
+        reacquire the ledger activation lock.
         """
         with self.ledger.activation_lock():
-            if before_commit is not None:
-                before_commit()
-            result = self._activate_locked(
-                bundle,
-                projection,
-                base=base,
-                crash_hook=crash_hook,
-            )
+            with commit_guard() if commit_guard is not None else nullcontext():
+                result = self._activate_locked(
+                    bundle,
+                    projection,
+                    base=base,
+                    crash_hook=crash_hook,
+                )
             if on_completed is not None:
                 on_completed(result)
             return result

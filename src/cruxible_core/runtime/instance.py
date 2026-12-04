@@ -12,7 +12,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import Context, ContextVar
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -2228,13 +2228,14 @@ class PlaybillInstance:
             ClaimAttestationEvidenceStore,
         )
 
-        if self._claim_attestation_store is None:
-            paths = self._validated_paths(self.root, self.descriptor.storage)
-            self._claim_attestation_store = ClaimAttestationEvidenceStore(
-                paths["exhaust"],
-                instance_id=self.descriptor.instance_id,
-            )
-        return self._claim_attestation_store
+        with self._state_lock:
+            if self._claim_attestation_store is None:
+                paths = self._validated_paths(self.root, self.descriptor.storage)
+                self._claim_attestation_store = ClaimAttestationEvidenceStore(
+                    paths["exhaust"],
+                    instance_id=self.descriptor.instance_id,
+                )
+            return self._claim_attestation_store
 
     def accepted_history(self) -> tuple[RecoveredGeneration, ...]:
         """Return genesis-rooted history verified by acceptance or replay.
@@ -3203,7 +3204,8 @@ class PlaybillInstance:
         mandate_digest: str | None = None,
         admitted: AdmittedEvaluation | None = None,
         accepting_admission: AcceptingAdmission | None = None,
-        before_publish: Callable[[AcceptedProjectionCoordinate], None] | None = None,
+        commit_guard: Callable[[AcceptedProjectionCoordinate], AbstractContextManager[None]]
+        | None = None,
     ) -> ActivationResult:
         """Publish one owned preparation and install its verified successor state.
 
@@ -3213,8 +3215,9 @@ class PlaybillInstance:
         """
         with self._state_lock, self._ledger.generation_attempt():
             previous = self._recovered
-            if before_publish is not None and previous.coordinate == base:
-                before_publish(base)
+            if commit_guard is not None and previous.coordinate == base:
+                with commit_guard(base):
+                    pass
             bundle = self.prepare_generation(
                 base=base,
                 candidate_tree=candidate_tree,
@@ -3309,9 +3312,7 @@ class PlaybillInstance:
                     bundle,
                     projection,
                     base=base,
-                    before_commit=(
-                        None if before_publish is None else lambda: before_publish(base)
-                    ),
+                    commit_guard=(None if commit_guard is None else lambda: commit_guard(base)),
                     on_completed=install,
                 )
             except Exception:

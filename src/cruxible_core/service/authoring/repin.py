@@ -2251,16 +2251,20 @@ def inherited_backing_members_for_proposal(
     instance: PlaybillInstance,
     proposal: Any,
 ) -> tuple[ClaimAuthoringPayload, ...]:
-    """Return every ``InheritedBackingSource`` member carried by ``proposal``'s origin intent."""
+    """Return every ``InheritedBackingSource`` member carried by ``proposal``'s origin intent.
+
+    Fails closed with ``ProposalStale`` (``input_unavailable`` / ``origin_cycle``) when a
+    proposal names a readmission or authoring origin that cannot be established, so
+    missing or corrupt origin evidence can never suppress repin settlement guards.
+    """
+
+    from pydantic import ValidationError
 
     from cruxible_core.authoring.preflight import authoring_intent_id_for_proposal_ref
     from cruxible_core.authoring.store import AuthoringIntentStoreError
     from cruxible_core.service.proposals.recompile import lowering_origin
 
-    try:
-        origin = lowering_origin(instance, proposal)
-    except ProposalStale:
-        return ()
+    origin = lowering_origin(instance, proposal)
     if origin is None or origin.admission.procedure_operation is not None:
         return ()
     intent_id = authoring_intent_id_for_proposal_ref(
@@ -2272,8 +2276,16 @@ def inherited_backing_members_for_proposal(
         intent = AuthoringIntentCoordinator.for_instance(instance).store.get(
             intent_id, actor_id=origin.admission.actor_id
         )
-    except AuthoringIntentStoreError:
-        return ()
+    except (AuthoringIntentStoreError, ValidationError) as exc:
+        raise ProposalStale(
+            str(proposal.admission.proposal_id),
+            reason="input_unavailable",
+            detail=(
+                f"Authoring origin intent {intent_id} is unavailable: {exc}. "
+                "Cannot verify whether this proposal carries inherited-backing repins; "
+                "resubmit or replan against the current head."
+            ),
+        ) from exc
     payload = intent.payload
     if isinstance(payload, ClaimAuthoringPayload):
         return (payload,) if isinstance(payload.source, InheritedBackingSource) else ()

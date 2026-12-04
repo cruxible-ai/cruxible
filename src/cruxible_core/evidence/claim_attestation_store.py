@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import os
 import stat
+import threading
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -268,24 +269,58 @@ class ClaimAttestationEvidenceStore:
                 tuple[tuple[Path, tuple[int, ...] | None], ...],
             ],
         ] = {}
+        self._thread_lock = threading.RLock()
+        self._lock_depth = 0
+        self._lock_fd: int | None = None
+
+    @contextmanager
+    def _hold_lock(self) -> Iterator[None]:
+        with self._thread_lock:
+            if self._lock_depth > 0:
+                self._lock_depth += 1
+                try:
+                    yield
+                finally:
+                    self._lock_depth -= 1
+                return
+            if self.lock_path.is_symlink():
+                raise _error("store_corrupt", "attestation lock is not trustworthy")
+            try:
+                descriptor = os.open(
+                    self.lock_path,
+                    os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                )
+            except OSError as exc:
+                raise _error("store_corrupt", "attestation lock could not be opened") from exc
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                os.close(descriptor)
+                raise _error("store_corrupt", "attestation lock is not a regular file")
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX)
+                self._lock_fd = descriptor
+                self._lock_depth = 1
+                try:
+                    yield
+                finally:
+                    self._lock_depth = 0
+                    self._lock_fd = None
+            finally:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_UN)
+                finally:
+                    os.close(descriptor)
+
+    @contextmanager
+    def serialization_lock(self) -> Iterator[None]:
+        """Hold the attestation writer lock across repin eligibility checks and publication."""
+
+        with self._hold_lock():
+            yield
 
     @contextmanager
     def _locked(self) -> Iterator[None]:
-        if self.lock_path.is_symlink():
-            raise _error("store_corrupt", "attestation lock is not trustworthy")
-        try:
-            descriptor = os.open(
-                self.lock_path,
-                os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
-                0o600,
-            )
-        except OSError as exc:
-            raise _error("store_corrupt", "attestation lock could not be opened") from exc
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            os.close(descriptor)
-            raise _error("store_corrupt", "attestation lock is not a regular file")
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
+        with self._hold_lock():
             try:
                 yield
             except (ValidationError, ValueError) as exc:
@@ -293,9 +328,6 @@ class ClaimAttestationEvidenceStore:
                     "store_corrupt",
                     "attestation store validation failed",
                 ) from exc
-        finally:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
-            os.close(descriptor)
 
     def _crash(self, boundary: str) -> None:
         if self.crash_hook is not None:

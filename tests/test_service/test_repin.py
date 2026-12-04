@@ -2510,3 +2510,262 @@ def test_finding4_unrelated_moved_head_still_enforces_operational_evidence_reche
     with pytest.raises(ProposalStale):
         approve(pending.proposal.proposal_id, activate=True)
     assert inst.accepted_coordinate().git_oid == head_before
+
+
+def test_finding4_attestation_append_is_serialized_with_repin_settlement_cas(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Residual #4a: attestation append cannot race between repin check and MAIN_CAS."""
+
+    import threading
+
+    from cruxible_core.ledger.activation import ActivationPublisher
+    from cruxible_core.service.authoring.documents import service_activate_playbill_proposal
+
+    # Part A: pause settlement AFTER commit_guard yields and BEFORE MAIN_CAS.
+    # A concurrent contradicting attestation append must block until MAIN_CAS finishes.
+    dir_a = tmp_path / "race_a"
+    dir_a.mkdir()
+    inst_a, keys_a = _repin_world(dir_a, cosign=True)
+    approve_a, write_a, revise_a = _make_cosign_helpers(inst_a, keys_a, dir_a)
+
+    up_sub_a = write_a(create("ua", ITEM, "up")).changes[0].subject
+    down_sub_a = write_a(create("da", ITEM, "down")).changes[0].subject
+    assert up_sub_a is not None and down_sub_a is not None
+    up_id_a = (
+        write_a({"op": "set", "subject": up_sub_a, "field": "status", "value": "active"})
+        .changes[0]
+        .claim
+    )
+    assert up_id_a is not None
+    down_id_a = (
+        write_a(
+            {
+                "op": "set",
+                "subject": down_sub_a,
+                "field": "note",
+                "value": "dep",
+                "based_on": [up_id_a],
+            }
+        )
+        .changes[0]
+        .claim
+    )
+    assert down_id_a is not None
+
+    revise_a(up_id_a, b"Meaning-preserving upstream refresh v2.")
+    pending_a = _repin(inst_a, targets=(down_id_a,))
+    assert pending_a.status == "awaiting_approval" and pending_a.proposal is not None
+    held_a = approve_a(pending_a.proposal.proposal_id, activate=False)
+    assert held_a.not_activated == "held"
+
+    signed_a = _sign_claim_attestation(
+        inst_a, keys_a["owner"], down_id_a, dir_a, stance="contradict"
+    )
+    entered_publish = threading.Event()
+    release_publish = threading.Event()
+    append_started = threading.Event()
+    append_done = threading.Event()
+    order: list[str] = []
+    order_lock = threading.Lock()
+    orig_activate_locked = ActivationPublisher._activate_locked
+
+    def _paused_activate_locked(self: Any, *args: Any, **kwargs: Any) -> Any:
+        with order_lock:
+            order.append("publish_entered")
+        entered_publish.set()
+        assert release_publish.wait(timeout=10.0)
+        result = orig_activate_locked(self, *args, **kwargs)
+        with order_lock:
+            order.append("publish_done")
+        return result
+
+    monkeypatch.setattr(ActivationPublisher, "_activate_locked", _paused_activate_locked)
+
+    activate_out: dict[str, Any] = {}
+    append_out: dict[str, Any] = {}
+
+    def _run_activate() -> None:
+        try:
+            activate_out["result"] = service_activate_playbill_proposal(
+                inst_a,
+                proposal_id=pending_a.proposal.proposal_id,
+                activated_by="reviewer",
+            )
+        except BaseException as exc:
+            activate_out["error"] = exc
+
+    def _run_append() -> None:
+        try:
+            append_started.set()
+            append_out["result"] = service_append_claim_attestation(
+                inst_a,
+                request=ClaimAttestationAppendRequest(attestation=signed_a),
+                actor_id="owner",
+            )
+            with order_lock:
+                order.append("append_done")
+        except BaseException as exc:
+            append_out["error"] = exc
+        finally:
+            append_done.set()
+
+    t_activate = threading.Thread(target=_run_activate)
+    t_activate.start()
+    assert entered_publish.wait(timeout=10.0)
+
+    t_append = threading.Thread(target=_run_append)
+    t_append.start()
+    assert append_started.wait(timeout=5.0)
+    # While settlement is paused inside commit_guard before MAIN_CAS, the attestation
+    # append must remain blocked on the shared attestation store serialization lock.
+    assert not append_done.wait(timeout=0.25)
+
+    release_publish.set()
+    t_activate.join(timeout=10.0)
+    t_append.join(timeout=10.0)
+    assert not t_activate.is_alive() and not t_append.is_alive()
+    assert "error" not in activate_out, activate_out.get("error")
+    assert "error" not in append_out, append_out.get("error")
+    assert getattr(activate_out["result"], "status", None) == "accepted"
+    assert order == ["publish_entered", "publish_done", "append_done"]
+
+    # Part B: when the contradicting append completes before commit_guard enters,
+    # settlement refuses before _activate_locked / MAIN_CAS ever runs.
+    monkeypatch.undo()
+    dir_b = tmp_path / "race_b"
+    dir_b.mkdir()
+    inst_b, keys_b = _repin_world(dir_b, cosign=True)
+    approve_b, write_b, revise_b = _make_cosign_helpers(inst_b, keys_b, dir_b)
+
+    up_sub_b = write_b(create("ub", ITEM, "up")).changes[0].subject
+    down_sub_b = write_b(create("db", ITEM, "down")).changes[0].subject
+    assert up_sub_b is not None and down_sub_b is not None
+    up_id_b = (
+        write_b({"op": "set", "subject": up_sub_b, "field": "status", "value": "active"})
+        .changes[0]
+        .claim
+    )
+    assert up_id_b is not None
+    down_id_b = (
+        write_b(
+            {
+                "op": "set",
+                "subject": down_sub_b,
+                "field": "note",
+                "value": "dep",
+                "based_on": [up_id_b],
+            }
+        )
+        .changes[0]
+        .claim
+    )
+    assert down_id_b is not None
+
+    revise_b(up_id_b, b"Meaning-preserving upstream refresh v2.")
+    pending_b = _repin(inst_b, targets=(down_id_b,))
+    assert pending_b.status == "awaiting_approval" and pending_b.proposal is not None
+    assert approve_b(pending_b.proposal.proposal_id, activate=False).not_activated == "held"
+    head_before_b = inst_b.accepted_coordinate().git_oid
+
+    cas_called = False
+    orig_activate_locked_b = ActivationPublisher._activate_locked
+
+    def _spy_activate_locked(self: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal cas_called
+        cas_called = True
+        return orig_activate_locked_b(self, *args, **kwargs)
+
+    monkeypatch.setattr(ActivationPublisher, "_activate_locked", _spy_activate_locked)
+
+    signed_b = _sign_claim_attestation(
+        inst_b, keys_b["owner"], down_id_b, dir_b, stance="contradict"
+    )
+    service_append_claim_attestation(
+        inst_b,
+        request=ClaimAttestationAppendRequest(attestation=signed_b),
+        actor_id="owner",
+    )
+    with pytest.raises(ProposalStale) as stale_b:
+        service_activate_playbill_proposal(
+            inst_b,
+            proposal_id=pending_b.proposal.proposal_id,
+            activated_by="reviewer",
+        )
+    assert stale_b.value.reason == "cruxible.repin.contradicting_evidence"
+    assert not cas_called
+    assert inst_b.accepted_coordinate().git_oid == head_before_b
+
+
+def test_finding4_missing_origin_intent_fails_closed_on_approval_activation_and_moved_head(
+    tmp_path: Path,
+) -> None:
+    """Residual #4b: unreadable origin intent cannot disable repin settlement guards."""
+
+    import shutil
+
+    from cruxible_core.service.authoring.documents import service_activate_playbill_proposal
+
+    inst, keys = _repin_world(tmp_path, cosign=True)
+    approve, write, revise = _make_cosign_helpers(inst, keys, tmp_path)
+
+    up_sub = write(create("u", ITEM, "up")).changes[0].subject
+    down_sub = write(create("d", ITEM, "down")).changes[0].subject
+    assert up_sub is not None and down_sub is not None
+    up_id = (
+        write({"op": "set", "subject": up_sub, "field": "status", "value": "active"})
+        .changes[0]
+        .claim
+    )
+    assert up_id is not None
+    down_id = (
+        write(
+            {"op": "set", "subject": down_sub, "field": "note", "value": "dep", "based_on": [up_id]}
+        )
+        .changes[0]
+        .claim
+    )
+    assert down_id is not None
+
+    revise(up_id, b"Meaning-preserving upstream refresh v2.")
+
+    pending_approve = _repin(inst, targets=(down_id,))
+    pending_activate = _repin(inst, targets=(down_id,))
+    pending_moved = _repin(inst, targets=(down_id,))
+    assert (
+        pending_approve.proposal is not None
+        and pending_activate.proposal is not None
+        and pending_moved.proposal is not None
+    )
+    assert approve(pending_activate.proposal.proposal_id, activate=False).not_activated == "held"
+
+    # Remove retained authoring intents so the origin cannot be established.
+    exhaust = inst.root / inst.descriptor.storage.exhaust
+    shutil.rmtree(exhaust / "authoring-intents")
+    head_before = inst.accepted_coordinate().git_oid
+
+    # 1. Same-head approval must fail closed with input_unavailable (not treat as ordinary).
+    with pytest.raises(ProposalStale) as approve_exc:
+        approve(pending_approve.proposal.proposal_id, activate=True)
+    assert approve_exc.value.reason == "input_unavailable"
+    assert inst.accepted_coordinate().git_oid == head_before
+
+    # 2. Same-head activation must fail closed with input_unavailable.
+    with pytest.raises(ProposalStale) as activate_exc:
+        service_activate_playbill_proposal(
+            inst,
+            proposal_id=pending_activate.proposal.proposal_id,
+            activated_by="reviewer",
+        )
+    assert activate_exc.value.reason == "input_unavailable"
+    assert inst.accepted_coordinate().git_oid == head_before
+
+    # 3. Moved-head review must NOT fall back to _land_exact_bytes_for_review.
+    write(create("unrelated", ITEM, "unrelated"))
+    head_after_unrelated = inst.accepted_coordinate().git_oid
+    assert head_after_unrelated != head_before
+    with pytest.raises(ProposalStale) as moved_exc:
+        approve(pending_moved.proposal.proposal_id, activate=True)
+    assert moved_exc.value.reason == "input_unavailable"
+    assert inst.accepted_coordinate().git_oid == head_after_unrelated

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Literal, cast
@@ -515,13 +516,14 @@ def service_submit_playbill_approval(
         repin_tree = instance.proposal_tree(
             eval_tree_oid, base_oid=repin_base.git_oid, proposal_id=proposal_id
         )
-        validate_repin_settlement_eligibility(
-            instance,
-            proposal=proposal,
-            base=repin_base,
-            candidate_tree=repin_tree,
-            inherited_members=inherited_members,
-        )
+        with instance.claim_attestation_evidence_store().serialization_lock():
+            validate_repin_settlement_eligibility(
+                instance,
+                proposal=proposal,
+                base=repin_base,
+                candidate_tree=repin_tree,
+                inherited_members=inherited_members,
+            )
     evidence = instance.proposal_evidence()
     # One lock, held from the store write through the note's own read-back. The
     # note restates the WHOLE canonical list rather than appending one signer,
@@ -574,7 +576,8 @@ def service_submit_playbill_approval(
             )
         except ProposalStale as exc:
             if exc.reason is not None and (
-                exc.reason.startswith("cruxible.repin.")
+                exc.reason in {"input_unavailable", "origin_cycle"}
+                or exc.reason.startswith("cruxible.repin.")
                 or exc.reason.startswith("cruxible.authoring.repin_")
             ):
                 raise
@@ -758,13 +761,13 @@ def land_for_signer(
             reason="changed_since_base",
             detail="changed at the head since its base: " + render_stale_paths(stale_paths),
         )
-    from cruxible_core.service.proposals.proposals import cannot_rebase
+    from cruxible_core.service.proposals.proposals import cannot_rebase, readmit_refused
     from cruxible_core.service.proposals.recompile import lowering_origin
 
     try:
         origin = lowering_origin(instance, proposal)
-    except ProposalStale:
-        origin = None
+    except ProposalStale as exc:
+        raise readmit_refused(instance, proposal, exc, approver=True) from exc
     # Retained authoring input recompiles at the head; anything else would land
     # by its bytes, which a late signer may not do for a kit change or a closure.
     reason = None if origin is not None else cannot_rebase(proposal, late_signer=True)
@@ -1110,19 +1113,24 @@ def _activate_candidate(
     )
 
     inherited_members = inherited_backing_members_for_proposal(instance, proposal)
-    before_publish: Callable[[AcceptedProjectionCoordinate], None] | None = None
+    commit_guard: Callable[[AcceptedProjectionCoordinate], AbstractContextManager[None]] | None = (
+        None
+    )
     if inherited_members:
 
-        def _guard_repin_eligibility(coord: AcceptedProjectionCoordinate) -> None:
-            validate_repin_settlement_eligibility(
-                instance,
-                proposal=proposal,
-                base=coord,
-                candidate_tree=candidate_tree,
-                inherited_members=inherited_members,
-            )
+        @contextmanager
+        def _guard_repin_eligibility(coord: AcceptedProjectionCoordinate) -> Iterator[None]:
+            with instance.claim_attestation_evidence_store().serialization_lock():
+                validate_repin_settlement_eligibility(
+                    instance,
+                    proposal=proposal,
+                    base=coord,
+                    candidate_tree=candidate_tree,
+                    inherited_members=inherited_members,
+                )
+                yield
 
-        before_publish = _guard_repin_eligibility
+        commit_guard = _guard_repin_eligibility
     activation = instance.settle_and_activate(
         base=base,
         candidate_tree=candidate_tree,
@@ -1137,7 +1145,7 @@ def _activate_candidate(
         accepting_admission=AcceptingAdmission.of(proposal.admission),
         mandate_digest=mandate_digest,
         admitted=None if submitted is None else submitted.evaluation,
-        before_publish=before_publish,
+        commit_guard=commit_guard,
     )
     if activation.status not in {"accepted", "lost_cas"}:
         raise SettlementIntegrityError("activation returned an unsupported terminal status")
@@ -1213,17 +1221,22 @@ def _recompile_for_review(
         )
     try:
         origin = lowering_origin(instance, source)
-    except ProposalStale:
-        origin = None
+    except ProposalStale as exc:
+        if not approver:
+            raise
+        raise readmit_refused(instance, source, exc, approver=True) from exc
     from cruxible_core.service.authoring.repin import inherited_backing_members_for_proposal
     from cruxible_core.service.proposals.proposals import holds_claim_type_closure
 
+    try:
+        has_inherited_backing = bool(inherited_backing_members_for_proposal(instance, source))
+    except ProposalStale as exc:
+        if not approver:
+            raise
+        raise readmit_refused(instance, source, exc, approver=True) from exc
+
     if (origin is None or origin.admission.procedure_operation is None) and not (
-        origin is not None
-        and (
-            holds_claim_type_closure(source)
-            or bool(inherited_backing_members_for_proposal(instance, source))
-        )
+        origin is not None and (holds_claim_type_closure(source) or has_inherited_backing)
     ):
         # Nothing it touches changed since its base: the same change set lands
         # at the head by its own bytes. A Line's or Procedure's proposal
