@@ -71,10 +71,12 @@ def test_losing_exclusive_create_on_public_key_unlinks_only_private_created_by_l
     winner_pub = b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIwinner playbill:reviewer\n"
     real_exclusive_write = keys._exclusive_write
 
-    def racing_exclusive_write(path: Path, content: bytes, mode: int) -> None:
+    def racing_exclusive_write(
+        path: Path, content: bytes, mode: int, *, dir_fd: int | None = None
+    ) -> None:
         if path == public_path and not public_path.exists():
-            real_exclusive_write(public_path, winner_pub, 0o644)
-        real_exclusive_write(path, content, mode)
+            real_exclusive_write(public_path, winner_pub, 0o644, dir_fd=dir_fd)
+        real_exclusive_write(path, content, mode, dir_fd=dir_fd)
 
     monkeypatch.setattr(keys, "_exclusive_write", racing_exclusive_write)
 
@@ -150,3 +152,83 @@ def test_generate_client_principal_key_refuses_symlinks(tmp_path: Path) -> None:
         )
     assert not outside_target.exists()
     assert (real_dir / "reviewer.ed25519").is_symlink()
+
+
+def test_key_creation_pins_verified_dir_fd_across_directory_swap(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Swapping the custody path after dir_fd verification must not divert writes or cleanup."""
+
+    custody = tmp_path / "custody"
+    moved_away = tmp_path / "original-custody-inode"
+    decoy_dir = tmp_path / "decoy"
+    decoy_dir.mkdir(mode=0o700)
+    os.chmod(decoy_dir, 0o700)
+
+    real_generate = Ed25519PrivateKey.generate
+
+    def swap_directory_during_generate() -> Ed25519PrivateKey:
+        # After _open_secure_directory opened custody, swap the pathname to a symlink
+        # pointing at decoy_dir. All subsequent writes must stay bound to the original dir_fd.
+        custody.rename(moved_away)
+        custody.symlink_to(decoy_dir, target_is_directory=True)
+        return real_generate()
+
+    monkeypatch.setattr(
+        keys.Ed25519PrivateKey, "generate", staticmethod(swap_directory_during_generate)
+    )
+
+    keys.generate_client_principal_key(
+        custody,
+        principal_id="reviewer",
+        kind="ordinary",
+        forbidden_roots=(),
+    )
+    assert not list(decoy_dir.iterdir())
+    assert (moved_away / "reviewer.ed25519").is_file()
+    assert (moved_away / "reviewer.ed25519.pub").is_file()
+
+
+def test_adopt_client_principal_key_validates_and_reads_via_single_dir_fd(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Adoption opens each key once via the verified dir_fd + O_NOFOLLOW without pathname reopen."""
+
+    custody = tmp_path / "custody"
+    generated = keys.generate_client_principal_key(
+        custody,
+        principal_id="reviewer",
+        kind="ordinary",
+        forbidden_roots=(),
+    )
+
+    opened_key_calls: list[tuple[object, int, int | None]] = []
+    real_open = os.open
+
+    def spy_open(path: object, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        fd = real_open(path, flags, mode, dir_fd=dir_fd)  # type: ignore[arg-type]
+        if str(path) in {"reviewer.ed25519", "reviewer.ed25519.pub"}:
+            opened_key_calls.append((path, flags, dir_fd))
+        return fd
+
+    monkeypatch.setattr(os, "open", spy_open)
+    monkeypatch.setattr(
+        Path,
+        "read_bytes",
+        lambda _self: pytest.fail("adopt_client_principal_key must not reopen keys via Path"),
+    )
+
+    adopted = keys.adopt_client_principal_key(
+        custody,
+        principal_id="reviewer",
+        kind="ordinary",
+        forbidden_roots=(),
+    )
+    assert adopted.principal.public_key == generated.principal.public_key
+    assert len(opened_key_calls) == 2
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    for _name, flags, dir_fd in opened_key_calls:
+        assert dir_fd is not None
+        assert (flags & nofollow) == nofollow

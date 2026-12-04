@@ -6716,8 +6716,12 @@ def _submit_principal_add_with_custody(
     except Exception as exc:
         if _is_definite_non_admission_error(exc):
             if newly_generated:
-                for generated in (material.private_key_path, material.public_key_path):
-                    generated.unlink(missing_ok=True)
+                from cruxible_core.governance.keys import remove_client_principal_key_files
+
+                remove_client_principal_key_files(
+                    custody,
+                    (material.private_key_path.name, material.public_key_path.name),
+                )
                 _clear_principal_add_pending_marker(custody, material.principal.principal_id)
                 if not custody_existed:
                     _remove_lock_and_empty_custody_dir(custody, lock_path)

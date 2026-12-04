@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import os
 import stat
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -71,11 +72,12 @@ def _key_directory_mode_refusal(path: Path) -> str:
     )
 
 
-def _secure_directory(path: Path) -> None:
+@contextmanager
+def _open_secure_directory(path: Path, *, create: bool = True) -> Iterator[int]:
     if path.is_symlink():
         raise SigningKeyError(f"key directory is not a real directory: {path}")
     created = False
-    if not path.exists():
+    if create and not path.exists():
         try:
             path.mkdir(parents=True, mode=0o700)
             created = True
@@ -87,18 +89,60 @@ def _secure_directory(path: Path) -> None:
     except OSError as exc:
         raise SigningKeyError(f"key directory is not a real directory: {path}") from exc
     try:
+        st = os.fstat(dir_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise SigningKeyError(f"key directory is not a real directory: {path}")
         if created:
             os.fchmod(dir_fd, 0o700)
-        mode = stat.S_IMODE(os.fstat(dir_fd).st_mode)
+            st = os.fstat(dir_fd)
+        mode = stat.S_IMODE(st.st_mode)
         if mode & 0o077:
             raise SigningKeyError(_key_directory_mode_refusal(path))
+        yield dir_fd
     finally:
         os.close(dir_fd)
 
 
-def _exclusive_write(path: Path, content: bytes, mode: int) -> None:
+def _secure_directory(path: Path) -> None:
+    with _open_secure_directory(path, create=True):
+        pass
+
+
+def _unlink_at(dir_fd: int, filename: str) -> None:
+    try:
+        st = os.lstat(filename, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(st.st_mode):
+        return
+    try:
+        os.unlink(filename, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return
+
+
+def _exists_or_symlink_at(dir_fd: int, filename: str) -> bool:
+    try:
+        os.lstat(filename, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _exclusive_write(
+    path: Path,
+    content: bytes,
+    mode: int,
+    *,
+    dir_fd: int | None = None,
+) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    descriptor = os.open(path, flags, mode)
+    if dir_fd is None:
+        with _open_secure_directory(path.parent, create=False) as verified_dir_fd:
+            _exclusive_write(path, content, mode, dir_fd=verified_dir_fd)
+        return
+    filename = path.name
+    descriptor = os.open(filename, flags, mode, dir_fd=dir_fd)
     try:
         try:
             os.fchmod(descriptor, mode)
@@ -110,8 +154,65 @@ def _exclusive_write(path: Path, content: bytes, mode: int) -> None:
         finally:
             os.close(descriptor)
     except BaseException:
-        path.unlink(missing_ok=True)
+        _unlink_at(dir_fd, filename)
         raise
+
+
+def _read_regular_file_at(
+    dir_fd: int,
+    filename: str,
+    *,
+    display_path: Path,
+    require_private_mode: bool,
+    missing_message: str,
+) -> bytes:
+    """Open once via ``dir_fd`` with ``O_NOFOLLOW``, verify ``fstat``, and read that descriptor."""
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(filename, flags, dir_fd=dir_fd)
+    except OSError as exc:
+        raise SigningKeyError(missing_message) from exc
+    try:
+        st = os.fstat(descriptor)
+        if not stat.S_ISREG(st.st_mode):
+            raise SigningKeyError(missing_message)
+        if require_private_mode and stat.S_IMODE(st.st_mode) & 0o077:
+            raise SigningKeyError(
+                f"private key permissions must exclude group/world access: {display_path}"
+            )
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(descriptor, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError as exc:
+        raise SigningKeyError(missing_message) from exc
+    finally:
+        os.close(descriptor)
+
+
+def remove_client_principal_key_files(directory: Path, filenames: Sequence[str]) -> None:
+    """Remove generated regular key files strictly through a verified ``dir_fd``."""
+
+    if directory.is_symlink():
+        return
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        dir_fd = os.open(directory, dir_flags)
+    except OSError:
+        return
+    try:
+        if not stat.S_ISDIR(os.fstat(dir_fd).st_mode):
+            return
+        for name in filenames:
+            if not name or "/" in name or name in {".", ".."}:
+                continue
+            _unlink_at(dir_fd, name)
+    finally:
+        os.close(dir_fd)
 
 
 def _serialize_private(private_key: Ed25519PrivateKey) -> bytes:
@@ -142,33 +243,35 @@ def _generate_key_material(
     private_filename: str,
     public_filename: str,
 ) -> GeneratedKeyMaterial:
-    _secure_directory(directory)
     private_path = directory / private_filename
     public_path = directory / public_filename
-    if (
-        private_path.exists()
-        or private_path.is_symlink()
-        or public_path.exists()
-        or public_path.is_symlink()
-    ):
-        raise SigningKeyError(f"refusing to overwrite existing key material for {principal_id}")
-    private_key = Ed25519PrivateKey.generate()
-    created: list[Path] = []
-    try:
-        _exclusive_write(private_path, _serialize_private(private_key), 0o600)
-        created.append(private_path)
-        _exclusive_write(public_path, _serialize_public(private_key, principal_id), 0o644)
-        created.append(public_path)
-    except FileExistsError as exc:
-        for path in reversed(created):
-            path.unlink(missing_ok=True)
-        raise SigningKeyError(
-            f"refusing to overwrite existing key material for {principal_id}"
-        ) from exc
-    except BaseException:
-        for path in reversed(created):
-            path.unlink(missing_ok=True)
-        raise
+    with _open_secure_directory(directory, create=True) as dir_fd:
+        if _exists_or_symlink_at(dir_fd, private_filename) or _exists_or_symlink_at(
+            dir_fd, public_filename
+        ):
+            raise SigningKeyError(f"refusing to overwrite existing key material for {principal_id}")
+        private_key = Ed25519PrivateKey.generate()
+        created: list[str] = []
+        try:
+            _exclusive_write(private_path, _serialize_private(private_key), 0o600, dir_fd=dir_fd)
+            created.append(private_filename)
+            _exclusive_write(
+                public_path,
+                _serialize_public(private_key, principal_id),
+                0o644,
+                dir_fd=dir_fd,
+            )
+            created.append(public_filename)
+        except FileExistsError as exc:
+            for filename in reversed(created):
+                _unlink_at(dir_fd, filename)
+            raise SigningKeyError(
+                f"refusing to overwrite existing key material for {principal_id}"
+            ) from exc
+        except BaseException:
+            for filename in reversed(created):
+                _unlink_at(dir_fd, filename)
+            raise
     return GeneratedKeyMaterial(
         principal=PrincipalRecord(
             principal_id=principal_id,
@@ -190,14 +293,23 @@ def generate_daemon_key(credentials_directory: Path) -> GeneratedKeyMaterial:
         private_filename=DAEMON_PRIVATE_KEY_FILE,
         public_filename=DAEMON_PUBLIC_KEY_FILE,
     )
-    public_fields = material.public_key_path.read_bytes().split()
-    if len(public_fields) < 2:
-        raise SigningKeyError("generated daemon public key is malformed")
-    _exclusive_write(
-        credentials_directory / ALLOWED_SIGNERS_FILE,
-        b"daemon " + b" ".join(public_fields[:2]) + b"\n",
-        0o600,
-    )
+    with _open_secure_directory(credentials_directory, create=False) as dir_fd:
+        public_bytes = _read_regular_file_at(
+            dir_fd,
+            DAEMON_PUBLIC_KEY_FILE,
+            display_path=material.public_key_path,
+            require_private_mode=False,
+            missing_message="generated daemon public key is unreadable",
+        )
+        public_fields = public_bytes.split()
+        if len(public_fields) < 2:
+            raise SigningKeyError("generated daemon public key is malformed")
+        _exclusive_write(
+            credentials_directory / ALLOWED_SIGNERS_FILE,
+            b"daemon " + b" ".join(public_fields[:2]) + b"\n",
+            0o600,
+            dir_fd=dir_fd,
+        )
     return material
 
 
@@ -307,20 +419,23 @@ def adopt_client_principal_key(
         kind=kind,
         forbidden_roots=forbidden_roots,
     )
-    for path in (target.private_key_path, target.public_key_path):
-        if path.is_symlink() or not path.is_file():
-            raise SigningKeyError(
-                f"retry adoption requires a complete regular key pair for {principal_id}"
-            )
-    if stat.S_IMODE(target.private_key_path.stat().st_mode) & 0o077:
-        raise SigningKeyError(
-            f"private key permissions must exclude group/world access: {target.private_key_path}"
+    missing_msg = f"retry adoption requires a complete regular key pair for {principal_id}"
+    with _open_secure_directory(target.directory, create=False) as dir_fd:
+        private_content = _read_regular_file_at(
+            dir_fd,
+            target.private_key_path.name,
+            display_path=target.private_key_path,
+            require_private_mode=True,
+            missing_message=missing_msg,
         )
-    private_public = public_key_hex_from_private_file(target.private_key_path)
-    try:
-        public_content = target.public_key_path.read_bytes()
-    except OSError as exc:
-        raise SigningKeyError("client public key is missing or unreadable") from exc
+        public_content = _read_regular_file_at(
+            dir_fd,
+            target.public_key_path.name,
+            display_path=target.public_key_path,
+            require_private_mode=False,
+            missing_message=missing_msg,
+        )
+    private_public = public_key_hex_from_private_bytes(private_content)
     public_hex = raw_public_key_hex_from_openssh(public_content)
     if private_public != public_hex:
         raise SigningKeyError("client public/private key pair does not correspond")
@@ -331,16 +446,41 @@ def adopt_client_principal_key(
     )
 
 
-def public_key_hex_from_private_file(path: Path) -> str:
-    """Load an unencrypted OpenSSH Ed25519 key and return its raw public bytes."""
+def public_key_hex_from_private_bytes(content: bytes) -> str:
+    """Parse an unencrypted OpenSSH Ed25519 private key from bytes and return its public hex."""
 
     try:
-        private_key = serialization.load_ssh_private_key(path.read_bytes(), password=None)
-    except (OSError, ValueError) as exc:
+        private_key = serialization.load_ssh_private_key(content, password=None)
+    except ValueError as exc:
         raise SigningKeyError("daemon private key is missing or unreadable") from exc
     if not isinstance(private_key, Ed25519PrivateKey):
         raise SigningKeyError("Cruxible requires an Ed25519 daemon private key")
     return _public_key_hex(private_key)
+
+
+def public_key_hex_from_private_file(path: Path) -> str:
+    """Load an unencrypted OpenSSH Ed25519 key via one ``O_NOFOLLOW`` fd and return public hex."""
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as exc:
+        raise SigningKeyError("daemon private key is missing or unreadable") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise SigningKeyError("daemon private key is missing or unreadable")
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(descriptor, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        content = b"".join(chunks)
+    except OSError as exc:
+        raise SigningKeyError("daemon private key is missing or unreadable") from exc
+    finally:
+        os.close(descriptor)
+    return public_key_hex_from_private_bytes(content)
 
 
 def raw_public_key_hex_from_openssh(content: bytes) -> str:
@@ -369,7 +509,9 @@ __all__ = [
     "generate_client_principal_key",
     "generate_daemon_key",
     "preview_client_principal",
+    "public_key_hex_from_private_bytes",
     "public_key_hex_from_private_file",
     "raw_public_key_hex_from_openssh",
+    "remove_client_principal_key_files",
     "validate_client_principal_key_target",
 ]
