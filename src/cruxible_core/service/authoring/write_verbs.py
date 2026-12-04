@@ -200,6 +200,7 @@ from cruxible_client.contracts.write import (
     CreateKeyPart,
     DocEditObservation,
     DocOutcome,
+    Evidence,
     ExpectedValue,
     FileEvidence,
     NewerCaptureNotCitableWarning,
@@ -2583,6 +2584,42 @@ class _Planner:
 
     # -- evidence ----------------------------------------------------------------
 
+    def _creation_evidence_item(
+        self,
+        evidence: Evidence,
+        *,
+        index: int,
+        path: str,
+    ) -> tuple[Any, WorkingSelectionObservation | None]:
+        """Resolve one CreateChange evidence item to (source, located_at)."""
+
+        if isinstance(evidence, ContractEvidence):
+            raise _refuse(
+                "cruxible.write.create_contract_evidence",
+                "contract evidence finds a Capture by the Subject it is about, and this "
+                "Subject does not exist until the write lands",
+                change=index,
+                repair="Cite the Capture by its handle (--capture CAP-...), or a section or file",
+                field_path=f"{path}.contract",
+            )
+        if isinstance(evidence, CaptureEvidence):
+            digest = (
+                evidence.capture
+                if evidence.capture.startswith("sha256:")
+                else self.capture_by_handle(evidence.capture, index=index, path=f"{path}.capture")
+            )
+            return ExistingCaptureCitationSource(capture_digest=digest), None
+        if isinstance(evidence, SelfEvidence):
+            body = evidence.self.encode("utf-8")
+            return SelfSourceBody(content_base64=base64.b64encode(body).decode("ascii")), None
+        if isinstance(evidence, SnapshotEvidence):
+            return self._observed_snapshot(evidence, index=index), None
+        observation = self._observed(evidence, index=index)
+        if isinstance(evidence, SectionEvidence) and evidence.own_words:
+            # Located own words, as a set's: one Capture sourced at the section.
+            return SelfSourceBody(content_base64=observation.selected_content_base64), observation
+        return observation, None
+
     def creation_backing(self, change: CreateChange, *, index: int) -> dict[str, Any]:
         """What a create's key Claims cite, and their role: the creation member's fields.
 
@@ -2599,47 +2636,42 @@ class _Planner:
         path = f"changes[{index}].evidence"
         if evidence is None:
             return backing
-        if isinstance(evidence, ContractEvidence):
-            raise _refuse(
-                "cruxible.write.create_contract_evidence",
-                "contract evidence finds a Capture by the Subject it is about, and this "
-                "Subject does not exist until the write lands",
-                change=index,
-                repair="Cite the Capture by its handle (--capture CAP-...), or a section or file",
-                field_path=f"{path}.contract",
-            )
-        if isinstance(evidence, CaptureEvidence):
-            digest = (
-                evidence.capture
-                if evidence.capture.startswith("sha256:")
-                else self.capture_by_handle(evidence.capture, index=index, path=f"{path}.capture")
-            )
-            return {
+        if isinstance(evidence, tuple):
+            own_words: tuple[SelfSourceBody, WorkingSelectionObservation] | None = None
+            independent: list[Any] = []
+            for item_idx, item in enumerate(evidence):
+                item_source, item_located = self._creation_evidence_item(
+                    item, index=index, path=f"{path}[{item_idx}]"
+                )
+                if isinstance(item_source, SelfSourceBody) and item_located is not None:
+                    own_words = (item_source, item_located)
+                else:
+                    independent.append(item_source)
+            if own_words is not None:
+                result: dict[str, Any] = {
+                    **backing,
+                    "source": own_words[0],
+                    "located_at": own_words[1],
+                }
+                if independent:
+                    result["additional_sources"] = tuple(independent)
+                return result
+            result = {
                 **backing,
-                "source": ExistingCaptureCitationSource(capture_digest=digest),
+                "source": independent[0],
                 "citation_role": "evidence",
             }
-        if isinstance(evidence, SelfEvidence):
-            body = evidence.self.encode("utf-8")
-            return {
-                **backing,
-                "source": SelfSourceBody(content_base64=base64.b64encode(body).decode("ascii")),
-            }
-        if isinstance(evidence, SnapshotEvidence):
-            return {
-                **backing,
-                "source": self._observed_snapshot(evidence, index=index),
-                "citation_role": "evidence",
-            }
-        observation = self._observed(evidence, index=index)
-        if isinstance(evidence, SectionEvidence) and evidence.own_words:
-            # Located own words, as a set's: one Capture sourced at the section.
-            return {
-                **backing,
-                "source": SelfSourceBody(content_base64=observation.selected_content_base64),
-                "located_at": observation,
-            }
-        return {**backing, "source": observation, "citation_role": "evidence"}
+            if len(independent) > 1:
+                result["additional_sources"] = tuple(independent[1:])
+            return result
+        item_source, item_located = self._creation_evidence_item(evidence, index=index, path=path)
+        if isinstance(item_source, SelfSourceBody):
+            return (
+                {**backing, "source": item_source, "located_at": item_located}
+                if item_located is not None
+                else {**backing, "source": item_source}
+            )
+        return {**backing, "source": item_source, "citation_role": "evidence"}
 
     def _plan_sources(self) -> None:
         """Lower ``request.sources`` into atomic SourceAuthoringPayload members."""
@@ -2842,33 +2874,54 @@ class _Planner:
             field_path=path,
         )
 
-    def source(
+    def _cited_capture_item(
+        self,
+        evidence: Evidence | None,
+        *,
+        subject: str,
+        subject_path_value: str,
+        index: int,
+        path: str,
+    ) -> str | None:
+        if isinstance(evidence, CaptureEvidence):
+            if evidence.capture.startswith("sha256:"):
+                return evidence.capture
+            return self.capture_by_handle(evidence.capture, index=index, path=f"{path}.capture")
+        if isinstance(evidence, ContractEvidence):
+            return self.capture_by_contract(
+                evidence.contract,
+                subject=subject,
+                subject_path_value=subject_path_value,
+                index=index,
+                path=f"{path}.contract",
+            )
+        return None
+
+    def _source_item(
         self,
         info: PredicateInfo,
-        change: SetChange | AddChange,
+        evidence: Evidence | None,
         *,
-        role: str,
         index: int,
         field_name: str,
         capture: str | None,
-    ) -> tuple[Any, Literal["evidence", "copy"] | None]:
-        """The Claim's source and citation role for this change's evidence."""
+        path: str,
+    ) -> tuple[Any, Literal["evidence", "copy"] | None, WorkingSelectionObservation | None]:
+        """Resolve one evidence item to (source, citation_role, located_at)."""
 
-        evidence = change.evidence
-        path = f"changes[{index}].evidence"
         if capture is not None:
-            return ExistingCaptureCitationSource(capture_digest=capture), "evidence"
+            return ExistingCaptureCitationSource(capture_digest=capture), "evidence", None
         if isinstance(evidence, FileEvidence):
             self._refuse_file_quote_for_captured(info, field_name, index=index, path=path)
-            return self._observed(evidence, index=index), "evidence"
+            return self._observed(evidence, index=index), "evidence", None
         if isinstance(evidence, SnapshotEvidence):
             self._refuse_file_quote_for_captured(info, field_name, index=index, path=path)
-            return self._observed_snapshot(evidence, index=index), "evidence"
+            return self._observed_snapshot(evidence, index=index), "evidence", None
         if isinstance(evidence, SectionEvidence):
             observation = self._observed(evidence, index=index)
             if not evidence.own_words:
                 self._refuse_file_quote_for_captured(info, field_name, index=index, path=path)
-                return observation, "evidence"
+                return observation, "evidence", None
             if requires_captured_evidence(info.claim_type):
                 raise _refuse(
                     "cruxible.write.evidence_required",
@@ -2877,7 +2930,11 @@ class _Planner:
                     field_path=path,
                     repair="Cite a produced Capture under a ClaimType-admitted contract",
                 )
-            return SelfSourceBody(content_base64=observation.selected_content_base64), None
+            return (
+                SelfSourceBody(content_base64=observation.selected_content_base64),
+                None,
+                observation,
+            )
         text = evidence.self if isinstance(evidence, SelfEvidence) else self.request.because
         body = text.encode("utf-8")
         if requires_captured_evidence(info.claim_type):
@@ -2908,7 +2965,137 @@ class _Planner:
                 repair=_captured_repair(field_name, shown),
                 field_path=path,
             )
-        return SelfSourceBody(content_base64=base64.b64encode(body).decode("ascii")), None
+        return SelfSourceBody(content_base64=base64.b64encode(body).decode("ascii")), None, None
+
+    def source(
+        self,
+        info: PredicateInfo,
+        change: SetChange | AddChange,
+        *,
+        role: str,
+        index: int,
+        field_name: str,
+        capture: str | None,
+    ) -> tuple[Any, Literal["evidence", "copy"] | None]:
+        """The Claim's source and citation role for a single-evidence change."""
+
+        evidence = change.evidence
+        assert not isinstance(evidence, tuple)
+        resolved, citation_role, _located = self._source_item(
+            info,
+            evidence,
+            index=index,
+            field_name=field_name,
+            capture=capture,
+            path=f"changes[{index}].evidence",
+        )
+        return resolved, citation_role
+
+    def resolve_claim_evidence(
+        self,
+        info: PredicateInfo,
+        change: SetChange | AddChange,
+        *,
+        subject: str,
+        subject_path_value: str,
+        role: str,
+        index: int,
+        field_name: str,
+    ) -> tuple[
+        Any,
+        Literal["evidence", "copy"] | None,
+        tuple[Any, ...],
+        WorkingSelectionObservation | None,
+        str | None,
+        str | None,
+    ]:
+        """Resolve single or multi-citation evidence for a SetChange/AddChange."""
+
+        evidence = change.evidence
+        base_path = f"changes[{index}].evidence"
+        if not isinstance(evidence, tuple):
+            capture = self._cited_capture_item(
+                evidence,
+                subject=subject,
+                subject_path_value=subject_path_value,
+                index=index,
+                path=base_path,
+            )
+            resolved, citation_role, located_at = self._source_item(
+                info,
+                evidence,
+                index=index,
+                field_name=field_name,
+                capture=capture,
+                path=base_path,
+            )
+            used_contract = (
+                COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT.identity.name
+                if isinstance(resolved, SelfSourceBody)
+                else foreign_source_capture_contract(resolved.source_id).identity.name
+                if isinstance(evidence, FileEvidence)
+                else snapshot_source_capture_contract(resolved.source_id).identity.name
+                if isinstance(evidence, SnapshotEvidence)
+                else None
+            )
+            return resolved, citation_role, (), located_at, capture, used_contract
+
+        own_words: tuple[SelfSourceBody, WorkingSelectionObservation] | None = None
+        independent_sources: list[Any] = []
+        captures: list[str] = []
+        used_contracts: list[str] = []
+        for item_idx, item in enumerate(evidence):
+            item_path = f"{base_path}[{item_idx}]"
+            item_capture = self._cited_capture_item(
+                item,
+                subject=subject,
+                subject_path_value=subject_path_value,
+                index=index,
+                path=item_path,
+            )
+            if item_capture is not None:
+                captures.append(item_capture)
+            if isinstance(item, SectionEvidence) and item.own_words:
+                obs = self._observed(item, index=index)
+                own_words = (SelfSourceBody(content_base64=obs.selected_content_base64), obs)
+                continue
+            item_source, _item_role, _item_loc = self._source_item(
+                info,
+                item,
+                index=index,
+                field_name=field_name,
+                capture=item_capture,
+                path=item_path,
+            )
+            independent_sources.append(item_source)
+            if isinstance(item, FileEvidence):
+                used_contracts.append(
+                    foreign_source_capture_contract(item_source.source_id).identity.name
+                )
+            elif isinstance(item, SnapshotEvidence):
+                used_contracts.append(
+                    snapshot_source_capture_contract(item_source.source_id).identity.name
+                )
+
+        first_capture = captures[0] if captures else None
+        first_contract = used_contracts[0] if used_contracts else None
+        if own_words is not None:
+            return (
+                own_words[0],
+                None,
+                tuple(independent_sources),
+                own_words[1],
+                first_capture,
+                first_contract or COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT.identity.name,
+            )
+        return (
+            independent_sources[0],
+            "evidence",
+            tuple(independent_sources[1:]),
+            None,
+            first_capture,
+            first_contract,
+        )
 
     # -- Captures by handle or by contract ----------------------------------------
 
@@ -2918,20 +3105,15 @@ class _Planner:
         """The digest of the Capture this change's evidence cites, if it cites one."""
 
         evidence = change.evidence
-        path = f"changes[{index}].evidence"
-        if isinstance(evidence, CaptureEvidence):
-            if evidence.capture.startswith("sha256:"):
-                return evidence.capture
-            return self.capture_by_handle(evidence.capture, index=index, path=f"{path}.capture")
-        if isinstance(evidence, ContractEvidence):
-            return self.capture_by_contract(
-                evidence.contract,
-                subject=subject,
-                subject_path_value=subject_path_value,
-                index=index,
-                path=f"{path}.contract",
-            )
-        return None
+        if isinstance(evidence, tuple):
+            return None
+        return self._cited_capture_item(
+            evidence,
+            subject=subject,
+            subject_path_value=subject_path_value,
+            index=index,
+            path=f"changes[{index}].evidence",
+        )
 
     def _verified_capture(self, digest: str) -> bool:
         """Whether ``digest`` is a Capture this instance holds that verifies at the head."""
@@ -3331,11 +3513,27 @@ class _Planner:
                 )
                 if pending_bound is not None:
                     pending_value = pending_bound.label
-        capture = self.cited_capture(change, subject=subject, subject_path_value=path, index=index)
-        source, citation_role = self.source(
-            info, change, role=role, index=index, field_name=name, capture=capture
+        (
+            source,
+            citation_role,
+            additional_sources,
+            located_at,
+            capture,
+            used_contract,
+        ) = self.resolve_claim_evidence(
+            info,
+            change,
+            subject=subject,
+            subject_path_value=path,
+            role=role,
+            index=index,
+            field_name=name,
         )
-        if isinstance(change.value, NoneValue) and isinstance(source, SelfSourceBody):
+        if (
+            isinstance(change.value, NoneValue)
+            and isinstance(source, SelfSourceBody)
+            and not additional_sources
+        ):
             unit = "nothing" if change.value.none is None else f"no {_brief(change.value.none)}"
             self.none_evidence(info, index=index, field_name=name, unit=unit)
         live = (
@@ -3470,19 +3668,12 @@ class _Planner:
             "revises": revises,
             "dependency_drafts": ClaimDependencyDrafts(),
         }
-        if isinstance(change.evidence, SectionEvidence) and change.evidence.own_words:
-            values["located_at"] = change.evidence.observation
+        if additional_sources:
+            values["additional_sources"] = additional_sources
+        if located_at is not None:
+            values["located_at"] = located_at
         # ``based_on`` resolves once the whole write is planned (resolve_based_on).
         member = ClaimAuthoringPayload(**values)
-        used_contract = (
-            COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT.identity.name
-            if isinstance(source, SelfSourceBody)
-            else foreign_source_capture_contract(source.source_id).identity.name
-            if isinstance(change.evidence, FileEvidence)
-            else snapshot_source_capture_contract(source.source_id).identity.name
-            if isinstance(change.evidence, SnapshotEvidence)
-            else None
-        )
         return _Planned(
             change=change,
             claim_type=claim_type,
@@ -5447,6 +5638,8 @@ def _citation_rebind_key(
     # Dry-run ephemeral captures live in memory rather than disk CAS; derive
     # their contract and location directly from the planned change's evidence.
     evidence = planned.change.evidence
+    if isinstance(evidence, tuple):
+        return None
     if isinstance(evidence, FileEvidence) and planned.used_contract is not None:
         return (citation.role, citation.origin, f"CaptureContract:{planned.used_contract}", None)
     if isinstance(evidence, SnapshotEvidence) and planned.used_contract is not None:
@@ -5632,7 +5825,11 @@ def _retained_citation_warnings(
             surface,
             claim_id,
             citation=target_cit,
-            evidence=None if planned.change is None else planned.change.evidence,
+            evidence=(
+                None
+                if planned.change is None or isinstance(planned.change.evidence, tuple)
+                else planned.change.evidence
+            ),
             added_capture=added[0].capture_digest,
             matching=use_new_evidence,
             retained_kind=retained_kind,

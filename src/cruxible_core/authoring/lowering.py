@@ -43,6 +43,7 @@ from cruxible_client.contracts.authoring.models import (
     CaptureLandingByNameSchedule,
     ChangeSetAuthoringPayload,
     ClaimAuthoringPayload,
+    ClaimAuthoringSource,
     ClaimRetirementMember,
     ClaimTypeAuthoringPayload,
     ClaimTypeSuccessionDependent,
@@ -2092,14 +2093,6 @@ def _lower_claim(
         )
 
     public_base = AcceptedCoordinate.from_internal(base)
-    built_capture: CaptureBuildResult | DirectCaptureBuildResult | None = None
-    accepted_contract: AcceptedCaptureContract | None = None
-    accepted_producer_digests: dict[str, str] = {}
-    install_contract = True
-    located_path = ""
-    located_contract: CaptureContractAny | None = None
-    located_install = False
-    contract: CaptureContractAny
     if payload.located_at is not None and not isinstance(payload.source, SelfSourceBody):
         _refuse(
             "cruxible.authoring.location_mismatch",
@@ -2108,314 +2101,433 @@ def _lower_claim(
             repair_kind="observe_section",
             repair_description="Observe the authored section again.",
         )
-    if isinstance(payload.source, SelfSourceBody):
-        profile_path = capture_contract_path(COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT.identity.name)
-        previous_profile_bytes = candidate_base_tree.get(profile_path)
-        previous_profile = (
-            None
-            if previous_profile_bytes is None
-            else parse_capture_contract(previous_profile_bytes, path=profile_path)
-        )
-        contract = builtin_contract_for_write(
-            COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT, previous_profile
-        )
-        install_contract = previous_profile != contract
-        location = payload.located_at
-        if location is not None:
-            if location.selected_content != payload.source.content:
-                _refuse(
-                    "cruxible.authoring.location_mismatch",
-                    "located_at",
-                    "A location must cite the same bytes as the Claim's own words.",
-                    repair_kind="observe_section",
-                    repair_description="Observe the authored section again.",
+
+    @dataclass(frozen=True)
+    class _LoweredClaimSource:
+        source: ClaimAuthoringSource
+        capture_digest: str
+        envelope: CaptureEnvelopeAny
+        contract: CaptureContractAny
+        install_contract: bool
+        accepted_contract: AcceptedCaptureContract | None
+        accepted_producer_digests: dict[str, str]
+        citation_role: CitationRole
+        citation_origin: CitationOrigin
+        offending_prefix: str
+        located_path: str = ""
+        located_contract: CaptureContractAny | None = None
+        located_install: bool = False
+
+    staged_contracts: dict[str, CaptureContractAny] = {}
+
+    def _lower_one_source(
+        source_item: ClaimAuthoringSource,
+        *,
+        source_role: CitationRole | None,
+        offending_prefix: str,
+        located_at: WorkingSelectionObservation | None,
+    ) -> _LoweredClaimSource:
+        built_capture: CaptureBuildResult | DirectCaptureBuildResult | None = None
+        accepted_contract: AcceptedCaptureContract | None = None
+        accepted_producer_digests: dict[str, str] = {}
+        install_contract = True
+        located_path = ""
+        located_contract: CaptureContractAny | None = None
+        located_install = False
+        contract: CaptureContractAny
+        existing_envelope: CaptureEnvelopeAny | None = None
+        if isinstance(source_item, SelfSourceBody):
+            profile_path = capture_contract_path(
+                COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT.identity.name
+            )
+            staged_profile = staged_contracts.get(profile_path)
+            if staged_profile is not None:
+                contract = staged_profile
+                install_contract = False
+            else:
+                previous_profile_bytes = candidate_base_tree.get(profile_path)
+                previous_profile = (
+                    None
+                    if previous_profile_bytes is None
+                    else parse_capture_contract(previous_profile_bytes, path=profile_path)
                 )
-            # The file's contract is installed with its first own words (no pin:
-            # no Capture is taken under it), as the located copy did, so a later
-            # attestation citing the file finds its contract accepted.
-            located_path = capture_contract_path(
-                foreign_source_capture_contract(location.source_id).identity.name
-            )
-            previous_located = candidate_base_tree.get(located_path)
-            located_head = (
-                None
-                if previous_located is None
-                else parse_capture_contract(previous_located, path=located_path)
-            )
-            _refuse_retired_source(
-                located_head, source_id=location.source_id, offending_element="located_at"
-            )
-            located_contract = builtin_contract_for_write(
-                foreign_source_capture_contract(location.source_id), located_head
-            )
-            located_install = located_contract != located_head
-        try:
-            built_capture = build_coordinator_self_source_capture(
-                store=instance.body_store(),
-                actor_id=actor_id,
-                claim_id=claim_id,
-                body=payload.source.content,
-                accepted_contract=contract,
-                observed_at=observed_at,
-                accepted_coordinate=public_base,
-                location=location,
-            )
-        except _WORKING_SELECTION_REFUSALS as exc:
-            _refuse(
-                "cruxible.authoring.working_selection_refused",
-                "located_at",
-                f"The located selection cannot be captured: {exc}",
-                repair_kind="revise_selection",
-                repair_description="Select admitted prose outside projection blocks.",
-            )
-        citation_role: CitationRole = "copy"
-        citation_origin: CitationOrigin = "self_source"
-    elif isinstance(payload.source, ExistingCaptureCitationSource):
-        install_contract = False
-        store = instance.body_store()
-        # The request may already have verified this Capture for a sibling Claim.
-        verified = captures.recall_verified(payload.source.capture_digest)
-        envelope = (
-            verified.envelope
-            if verified is not None
-            else _read_existing_capture(store, payload.source.capture_digest)
-        )
-        accepted_contract = _capture_contract_at_base(
-            instance,
-            base=base,
-            base_tree=candidate_base_tree,
-            contract_digest=envelope.capture_contract_digest,
-            staged_paths=dependency_paths,
-        )
-        try:
-            accepted_producer_digests = _producer_digests_for_capture(
-                candidate_base_tree,
-                producer=envelope.producer,
-                executable=envelope.run_coordinate.executable_identity,
-            )
-            envelope = verify_capture(
-                payload.source.capture_digest,
-                store=store,
-                contract=accepted_contract.contract,
-                ledger_resolver=_TreeLedgerResolver(
-                    candidate_base_tree,
-                    AcceptedCoordinate.from_internal(base),
-                ),
-                producer_artifact_digests=accepted_producer_digests,
-                producer_receipt_resolver=captures,
-                # A Capture the accepted predecessor already cites is not new
-                # evidence; the Claim law judges whether the revision cites it
-                # a new way.
-                require_production_proof=not (
-                    predecessor is not None
-                    and payload.source.capture_digest in predecessor.backing.capture_digests
-                ),
-            )
-        except CaptureProductionUnproven as exc:
-            _refuse_unproduced_capture(exc)
-        except (CruxibleError, ValueError):
-            _refuse(
-                "cruxible.authoring.existing_capture_invalid",
-                "source.capture_digest",
-                "The existing Capture does not verify against its exact accepted contract.",
-                repair_kind="replace_capture",
-                repair_description="Use a verified Capture returned at this accepted coordinate.",
-            )
-        classification = classify_capture_reuse(
-            envelope,
-            contract=accepted_contract.contract,
-            store=store,
-            claim_id=claim_id,
-        )
-        if classification == "claim_bound_mismatch":
-            _refuse(
-                "cruxible.claim.self_source_capture_unbound",
-                "source.capture_digest",
-                "The Claim-bound Capture belongs to another Claim or has mismatched "
-                "family signals.",
-                repair_kind="replace_capture",
-                repair_description="Use a shareable observed Capture or one bound to this Claim.",
-            )
-        if classification == "not_shareable":
-            _refuse(
-                "cruxible.authoring.capture_not_shareable",
-                "source.capture_digest",
-                "Only verified observed Captures are shareable across Claims.",
-                repair_kind="replace_capture",
-                repair_description="Use an observed Capture or author new source evidence.",
-            )
-        assert payload.citation_role is not None
-        if classification == "claim_bound" and payload.citation_role != "copy":
-            _refuse(
-                "cruxible.authoring.existing_capture_not_admitted",
-                "citation_role",
-                "Claim-bound self-source Captures remain non-evidentiary copies.",
-                repair_kind="replace_citation_role",
-                repair_description="Use citation_role=copy for this Claim-bound Capture.",
-                replacement="copy",
-            )
-        contract = accepted_contract.contract
-        citation_role = payload.citation_role
-        citation_origin = "self_source" if classification == "claim_bound" else "independent"
-    elif isinstance(payload.source, SnapshotSelectionObservation):
-        from cruxible_client.contracts.sources import (
-            SnapshotSourceSpec,
-            SourceFormatError,
-            parse_source,
-            source_path,
-        )
-
-        snap_source = payload.source
-        if not admits_revision_76(base.compiler):
-            _refuse(
-                "cruxible.authoring.source_requires_compiler_upgrade",
-                "source.source_id",
-                "Snapshot citations require compiler revision 76; this instance is on an "
-                "earlier revision.",
-                repair_kind="upgrade_compiler",
-                repair_description="Back up the instance, then run `cruxible compiler upgrade`.",
-            )
-        reg_path = source_path(snap_source.source_id)
-        reg_bytes = candidate_base_tree.get(reg_path)
-        reg = None
-        if reg_bytes is not None:
+                contract = builtin_contract_for_write(
+                    COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT, previous_profile
+                )
+                install_contract = previous_profile != contract
+                staged_contracts[profile_path] = contract
+            location = located_at
+            if location is not None:
+                if location.selected_content != source_item.content:
+                    _refuse(
+                        "cruxible.authoring.location_mismatch",
+                        "located_at",
+                        "A location must cite the same bytes as the Claim's own words.",
+                        repair_kind="observe_section",
+                        repair_description="Observe the authored section again.",
+                    )
+                # The file's contract is installed with its first own words (no pin:
+                # no Capture is taken under it), as the located copy did, so a later
+                # attestation citing the file finds its contract accepted.
+                located_path = capture_contract_path(
+                    foreign_source_capture_contract(location.source_id).identity.name
+                )
+                staged_located = staged_contracts.get(located_path)
+                if staged_located is not None:
+                    located_contract = staged_located
+                    located_install = False
+                else:
+                    previous_located = candidate_base_tree.get(located_path)
+                    located_head = (
+                        None
+                        if previous_located is None
+                        else parse_capture_contract(previous_located, path=located_path)
+                    )
+                    _refuse_retired_source(
+                        located_head, source_id=location.source_id, offending_element="located_at"
+                    )
+                    located_contract = builtin_contract_for_write(
+                        foreign_source_capture_contract(location.source_id), located_head
+                    )
+                    located_install = located_contract != located_head
+                    staged_contracts[located_path] = located_contract
             try:
-                reg = parse_source(reg_bytes, path=reg_path)
-            except SourceFormatError:
-                reg = None
-        if (
-            reg is None
-            or reg.lifecycle.state != "live"
-            or not isinstance(reg.spec, SnapshotSourceSpec)
-        ):
-            _refuse(
-                "cruxible.authoring.snapshot_source_missing",
-                "source.source_id",
-                f"Snapshot source {snap_source.source_id!r} is not registered as a live snapshot.",
-                repair_kind="replace_input",
-                repair_description=(
-                    f"Register Source {snap_source.source_id!r} with `cruxible source ingest` or "
-                    "include it in the same write."
-                ),
+                built_capture = build_coordinator_self_source_capture(
+                    store=instance.body_store(),
+                    actor_id=actor_id,
+                    claim_id=claim_id,
+                    body=source_item.content,
+                    accepted_contract=contract,
+                    observed_at=observed_at,
+                    accepted_coordinate=public_base,
+                    location=location,
+                )
+            except _WORKING_SELECTION_REFUSALS as exc:
+                _refuse(
+                    "cruxible.authoring.working_selection_refused",
+                    "located_at",
+                    f"The located selection cannot be captured: {exc}",
+                    repair_kind="revise_selection",
+                    repair_description="Select admitted prose outside projection blocks.",
+                )
+            item_citation_role: CitationRole = "copy"
+            item_citation_origin: CitationOrigin = "self_source"
+        elif isinstance(source_item, ExistingCaptureCitationSource):
+            install_contract = False
+            store = instance.body_store()
+            # The request may already have verified this Capture for a sibling Claim.
+            verified = captures.recall_verified(source_item.capture_digest)
+            existing_envelope = (
+                verified.envelope
+                if verified is not None
+                else _read_existing_capture(store, source_item.capture_digest)
             )
-        if (
-            reg.spec.body_digest != snap_source.source_content_digest
-            or reg.spec.byte_length != snap_source.source_byte_length
-        ):
-            _refuse(
-                "cruxible.authoring.snapshot_source_mismatch",
-                "source.source_content_digest",
-                f"Snapshot observation digest/length differs from registered Source "
-                f"{snap_source.source_id!r}.",
-                repair_kind="refresh_head",
-                repair_description=(
-                    f"Re-read Source {snap_source.source_id!r} and retry against its "
-                    "current digest."
-                ),
+            accepted_contract = _capture_contract_at_base(
+                instance,
+                base=base,
+                base_tree=candidate_base_tree,
+                contract_digest=existing_envelope.capture_contract_digest,
+                staged_paths=dependency_paths,
             )
-        head_path = capture_contract_path(
-            snapshot_source_capture_contract(snap_source.source_id).identity.name
-        )
-        head_bytes = candidate_base_tree.get(head_path)
-        head = None if head_bytes is None else parse_capture_contract(head_bytes, path=head_path)
-        _refuse_retired_source(head, source_id=snap_source.source_id, offending_element="source")
-        if head is not None and head.lifecycle.state == "live":
-            successor = builtin_contract_for_write(
-                snapshot_source_capture_contract(snap_source.source_id), head
-            )
-            install_contract = successor != head
-            head = successor
-        try:
-            built_selection = build_snapshot_selection_capture(
-                accepted_contract=None if head is None or head.lifecycle.state != "live" else head,
-                store=instance.body_store(),
-                actor_id=actor_id,
+            try:
+                accepted_producer_digests = _producer_digests_for_capture(
+                    candidate_base_tree,
+                    producer=existing_envelope.producer,
+                    executable=existing_envelope.run_coordinate.executable_identity,
+                )
+                existing_envelope = verify_capture(
+                    source_item.capture_digest,
+                    store=store,
+                    contract=accepted_contract.contract,
+                    ledger_resolver=_TreeLedgerResolver(
+                        candidate_base_tree,
+                        AcceptedCoordinate.from_internal(base),
+                    ),
+                    producer_artifact_digests=accepted_producer_digests,
+                    producer_receipt_resolver=captures,
+                    # A Capture the accepted predecessor already cites is not new
+                    # evidence; the Claim law judges whether the revision cites it
+                    # a new way.
+                    require_production_proof=not (
+                        predecessor is not None
+                        and source_item.capture_digest in predecessor.backing.capture_digests
+                    ),
+                )
+            except CaptureProductionUnproven as exc:
+                _refuse_unproduced_capture(exc)
+            except (CruxibleError, ValueError):
+                _refuse(
+                    "cruxible.authoring.existing_capture_invalid",
+                    f"{offending_prefix}.capture_digest",
+                    "The existing Capture does not verify against its exact accepted contract.",
+                    repair_kind="replace_capture",
+                    repair_description=(
+                        "Use a verified Capture returned at this accepted coordinate."
+                    ),
+                )
+            classification = classify_capture_reuse(
+                existing_envelope,
+                contract=accepted_contract.contract,
+                store=store,
                 claim_id=claim_id,
-                rationale=payload.rationale,
-                observed_at=observed_at,
-                accepted_coordinate=public_base,
-                source_id=snap_source.source_id,
-                source_content_digest=snap_source.source_content_digest,
-                source_byte_length=snap_source.source_byte_length,
-                selector=snap_source.selector.model_dump(mode="json"),
-                selected_bytes_digest=snap_source.selected_bytes_digest,
             )
-        except _WORKING_SELECTION_REFUSALS as exc:
-            _refuse(
-                "cruxible.authoring.working_selection_refused",
-                "source.selector",
-                f"The snapshot selection cannot be captured: {exc}",
-                repair_kind="revise_selection",
-                repair_description=(
-                    "Ensure the snapshot body is present in CAS and the selector fits within it."
-                ),
+            if classification == "claim_bound_mismatch":
+                _refuse(
+                    "cruxible.claim.self_source_capture_unbound",
+                    f"{offending_prefix}.capture_digest",
+                    "The Claim-bound Capture belongs to another Claim or has mismatched "
+                    "family signals.",
+                    repair_kind="replace_capture",
+                    repair_description=(
+                        "Use a shareable observed Capture or one bound to this Claim."
+                    ),
+                )
+            if classification == "not_shareable":
+                _refuse(
+                    "cruxible.authoring.capture_not_shareable",
+                    f"{offending_prefix}.capture_digest",
+                    "Only verified observed Captures are shareable across Claims.",
+                    repair_kind="replace_capture",
+                    repair_description="Use an observed Capture or author new source evidence.",
+                )
+            assert source_role is not None
+            if classification == "claim_bound" and source_role != "copy":
+                _refuse(
+                    "cruxible.authoring.existing_capture_not_admitted",
+                    "citation_role" if offending_prefix == "source" else offending_prefix,
+                    "Claim-bound self-source Captures remain non-evidentiary copies.",
+                    repair_kind="replace_citation_role",
+                    repair_description="Use citation_role=copy for this Claim-bound Capture.",
+                    replacement="copy",
+                )
+            contract = accepted_contract.contract
+            item_citation_role = source_role
+            item_citation_origin = (
+                "self_source" if classification == "claim_bound" else "independent"
             )
-        built_capture = built_selection
-        contract = built_selection.contract
-        assert payload.citation_role is not None
-        citation_role = payload.citation_role
-        citation_origin = "independent"
-    else:
-        source = payload.source
-        assert isinstance(source, WorkingSelectionObservation)
-        # A source contract improved through a successor is captured under its
-        # accepted head, which is then already installed; the first capture of a
-        # source installs its deterministic contract.
-        head_path = capture_contract_path(
-            foreign_source_capture_contract(source.source_id).identity.name
-        )
-        head_bytes = candidate_base_tree.get(head_path)
-        head = None if head_bytes is None else parse_capture_contract(head_bytes, path=head_path)
-        _refuse_retired_source(head, source_id=source.source_id, offending_element="source")
-        if head is not None and head.lifecycle.state == "live":
-            successor = builtin_contract_for_write(
-                foreign_source_capture_contract(source.source_id), head
+        elif isinstance(source_item, SnapshotSelectionObservation):
+            from cruxible_client.contracts.sources import (
+                SnapshotSourceSpec,
+                SourceFormatError,
+                parse_source,
+                source_path,
             )
-            install_contract = successor != head
-            head = successor
-        try:
-            built_selection = build_working_selection_capture(
-                accepted_contract=None if head is None or head.lifecycle.state != "live" else head,
-                store=instance.body_store(),
-                actor_id=actor_id,
-                claim_id=claim_id,
-                rationale=payload.rationale,
-                observed_at=observed_at,
-                accepted_coordinate=public_base,
-                source_id=source.source_id,
-                coordinate=source.coordinate.model_dump(mode="json"),
-                selector=source.selector.model_dump(mode="json"),
-                selected_content=source.selected_content,
-            )
-        except _WORKING_SELECTION_REFUSALS as exc:
-            # The capture contracts refusing the observation -- a selector that
-            # carries a locator, a selection over its byte budget -- is a
-            # refusal of THIS request, and it used to leave as an unhandled
-            # server fault the author could only read in the daemon log.
-            _refuse(
-                "cruxible.authoring.working_selection_refused",
-                "source.selector",
-                f"The working selection cannot be captured: {exc}",
-                repair_kind="revise_selection",
-                repair_description=(
-                    "Anchor on prose the source rules admit and grow the window with "
-                    "surrounding lines; a URL may appear in an anchor but never in "
-                    "another selector field."
-                ),
-            )
-        built_capture = built_selection
-        contract = built_selection.contract
-        assert payload.citation_role is not None
-        citation_role = payload.citation_role
-        citation_origin = "independent"
 
-    if isinstance(payload.source, ExistingCaptureCitationSource):
-        capture_digest_value = payload.source.capture_digest
-        capture_envelope = envelope
-    else:
-        assert built_capture is not None
-        capture_digest_value = built_capture.capture_digest
-        capture_envelope = built_capture.envelope
+            snap_source = source_item
+            if not admits_revision_76(base.compiler):
+                _refuse(
+                    "cruxible.authoring.source_requires_compiler_upgrade",
+                    f"{offending_prefix}.source_id",
+                    "Snapshot citations require compiler revision 76; this instance is on an "
+                    "earlier revision.",
+                    repair_kind="upgrade_compiler",
+                    repair_description=(
+                        "Back up the instance, then run `cruxible compiler upgrade`."
+                    ),
+                )
+            reg_path = source_path(snap_source.source_id)
+            reg_bytes = candidate_base_tree.get(reg_path)
+            reg = None
+            if reg_bytes is not None:
+                try:
+                    reg = parse_source(reg_bytes, path=reg_path)
+                except SourceFormatError:
+                    reg = None
+            if (
+                reg is None
+                or reg.lifecycle.state != "live"
+                or not isinstance(reg.spec, SnapshotSourceSpec)
+            ):
+                _refuse(
+                    "cruxible.authoring.snapshot_source_missing",
+                    f"{offending_prefix}.source_id",
+                    f"Snapshot source {snap_source.source_id!r} is not registered as a live "
+                    "snapshot.",
+                    repair_kind="replace_input",
+                    repair_description=(
+                        f"Register Source {snap_source.source_id!r} with `cruxible source ingest` "
+                        "or include it in the same write."
+                    ),
+                )
+            if (
+                reg.spec.body_digest != snap_source.source_content_digest
+                or reg.spec.byte_length != snap_source.source_byte_length
+            ):
+                _refuse(
+                    "cruxible.authoring.snapshot_source_mismatch",
+                    f"{offending_prefix}.source_content_digest",
+                    f"Snapshot observation digest/length differs from registered Source "
+                    f"{snap_source.source_id!r}.",
+                    repair_kind="refresh_head",
+                    repair_description=(
+                        f"Re-read Source {snap_source.source_id!r} and retry against its "
+                        "current digest."
+                    ),
+                )
+            head_path = capture_contract_path(
+                snapshot_source_capture_contract(snap_source.source_id).identity.name
+            )
+            staged_head = staged_contracts.get(head_path)
+            if staged_head is not None:
+                head: CaptureContractAny | None = staged_head
+                install_contract = False
+            else:
+                head_bytes = candidate_base_tree.get(head_path)
+                head = (
+                    None
+                    if head_bytes is None
+                    else parse_capture_contract(head_bytes, path=head_path)
+                )
+                _refuse_retired_source(
+                    head, source_id=snap_source.source_id, offending_element=offending_prefix
+                )
+                if head is not None and head.lifecycle.state == "live":
+                    successor = builtin_contract_for_write(
+                        snapshot_source_capture_contract(snap_source.source_id), head
+                    )
+                    install_contract = successor != head
+                    head = successor
+            try:
+                built_selection = build_snapshot_selection_capture(
+                    accepted_contract=(
+                        None if head is None or head.lifecycle.state != "live" else head
+                    ),
+                    store=instance.body_store(),
+                    actor_id=actor_id,
+                    claim_id=claim_id,
+                    rationale=payload.rationale,
+                    observed_at=observed_at,
+                    accepted_coordinate=public_base,
+                    source_id=snap_source.source_id,
+                    source_content_digest=snap_source.source_content_digest,
+                    source_byte_length=snap_source.source_byte_length,
+                    selector=snap_source.selector.model_dump(mode="json"),
+                    selected_bytes_digest=snap_source.selected_bytes_digest,
+                )
+            except _WORKING_SELECTION_REFUSALS as exc:
+                _refuse(
+                    "cruxible.authoring.working_selection_refused",
+                    f"{offending_prefix}.selector",
+                    f"The snapshot selection cannot be captured: {exc}",
+                    repair_kind="revise_selection",
+                    repair_description=(
+                        "Ensure the snapshot body is present in CAS and the selector fits within "
+                        "it."
+                    ),
+                )
+            built_capture = built_selection
+            contract = built_selection.contract
+            staged_contracts[head_path] = contract
+            assert source_role is not None
+            item_citation_role = source_role
+            item_citation_origin = "independent"
+        else:
+            source = source_item
+            assert isinstance(source, WorkingSelectionObservation)
+            # A source contract improved through a successor is captured under its
+            # accepted head, which is then already installed; the first capture of a
+            # source installs its deterministic contract.
+            head_path = capture_contract_path(
+                foreign_source_capture_contract(source.source_id).identity.name
+            )
+            staged_head = staged_contracts.get(head_path)
+            if staged_head is not None:
+                head = staged_head
+                install_contract = False
+            else:
+                head_bytes = candidate_base_tree.get(head_path)
+                head = (
+                    None
+                    if head_bytes is None
+                    else parse_capture_contract(head_bytes, path=head_path)
+                )
+                _refuse_retired_source(
+                    head, source_id=source.source_id, offending_element=offending_prefix
+                )
+                if head is not None and head.lifecycle.state == "live":
+                    successor = builtin_contract_for_write(
+                        foreign_source_capture_contract(source.source_id), head
+                    )
+                    install_contract = successor != head
+                    head = successor
+            try:
+                built_selection = build_working_selection_capture(
+                    accepted_contract=(
+                        None if head is None or head.lifecycle.state != "live" else head
+                    ),
+                    store=instance.body_store(),
+                    actor_id=actor_id,
+                    claim_id=claim_id,
+                    rationale=payload.rationale,
+                    observed_at=observed_at,
+                    accepted_coordinate=public_base,
+                    source_id=source.source_id,
+                    coordinate=source.coordinate.model_dump(mode="json"),
+                    selector=source.selector.model_dump(mode="json"),
+                    selected_content=source.selected_content,
+                )
+            except _WORKING_SELECTION_REFUSALS as exc:
+                # The capture contracts refusing the observation -- a selector that
+                # carries a locator, a selection over its byte budget -- is a
+                # refusal of THIS request, and it used to leave as an unhandled
+                # server fault the author could only read in the daemon log.
+                _refuse(
+                    "cruxible.authoring.working_selection_refused",
+                    f"{offending_prefix}.selector",
+                    f"The working selection cannot be captured: {exc}",
+                    repair_kind="revise_selection",
+                    repair_description=(
+                        "Anchor on prose the source rules admit and grow the window with "
+                        "surrounding lines; a URL may appear in an anchor but never in "
+                        "another selector field."
+                    ),
+                )
+            built_capture = built_selection
+            contract = built_selection.contract
+            staged_contracts[head_path] = contract
+            assert source_role is not None
+            item_citation_role = source_role
+            item_citation_origin = "independent"
+
+        if isinstance(source_item, ExistingCaptureCitationSource):
+            assert existing_envelope is not None
+            cap_digest = source_item.capture_digest
+            cap_env = existing_envelope
+        else:
+            assert built_capture is not None
+            cap_digest = built_capture.capture_digest
+            cap_env = built_capture.envelope
+        return _LoweredClaimSource(
+            source=source_item,
+            capture_digest=cap_digest,
+            envelope=cap_env,
+            contract=contract,
+            install_contract=install_contract,
+            accepted_contract=accepted_contract,
+            accepted_producer_digests=accepted_producer_digests,
+            citation_role=item_citation_role,
+            citation_origin=item_citation_origin,
+            offending_prefix=offending_prefix,
+            located_path=located_path,
+            located_contract=located_contract,
+            located_install=located_install,
+        )
+
+    primary = _lower_one_source(
+        payload.source,
+        source_role=payload.citation_role,
+        offending_prefix="source",
+        located_at=payload.located_at,
+    )
+    extra_lowered = [
+        _lower_one_source(
+            extra_source,
+            source_role="evidence",
+            offending_prefix=f"additional_sources[{extra_index}]",
+            located_at=None,
+        )
+        for extra_index, extra_source in enumerate(payload.additional_sources)
+    ]
 
     # Located own words are judged where they stand: the observation's page
     # (handed over when it declares a block) and the one Capture's location.
@@ -2426,13 +2538,24 @@ def _lower_claim(
             if payload.located_at is None
             else payload.model_copy(update={"source": payload.located_at})
         ),
-        envelope=capture_envelope,
+        envelope=primary.envelope,
         memo=(
             captures.recall_verified(payload.source.capture_digest)
             if isinstance(payload.source, ExistingCaptureCitationSource)
             else None
         ),
     )
+    for extra_item in extra_lowered:
+        _refuse_citation_into_projection_window(
+            instance,
+            payload=payload.model_copy(update={"source": extra_item.source, "located_at": None}),
+            envelope=extra_item.envelope,
+            memo=(
+                captures.recall_verified(extra_item.source.capture_digest)
+                if isinstance(extra_item.source, ExistingCaptureCitationSource)
+                else None
+            ),
+        )
 
     identity = (
         predecessor.identity
@@ -2441,10 +2564,14 @@ def _lower_claim(
     )
     citation = build_claim_citation(
         identity,
-        capture_digest=capture_digest_value,
-        role=citation_role,
-        origin=citation_origin,
+        capture_digest=primary.capture_digest,
+        role=primary.citation_role,
+        origin=primary.citation_origin,
     )
+    capture_digest_value = primary.capture_digest
+    capture_envelope = primary.envelope
+    install_contract = primary.install_contract
+    located_install = primary.located_install
     # Under `replace` a revision that changes what it states carries exactly
     # the evidence it cites now; one that states the same thing again, and every
     # revision under `accumulate`, keeps everything its predecessors cited.
@@ -2522,8 +2649,9 @@ def _lower_claim(
                     "must match the dropped citation's role, origin, and CaptureContract.",
                     repair_kind="replace_evidence",
                     repair_description=(
-                        "Re-bind with evidence matching the dropped citation's role, origin, "
-                        "and CaptureContract."
+                        "Re-bind onto evidence with the same role, origin, and CaptureContract "
+                        "(the same file, snapshot source, or Capture contract), or restate the "
+                        "Claim with set/add on the new evidence, or retire it."
                     ),
                 )
             citation = matched_kept
@@ -2533,6 +2661,67 @@ def _lower_claim(
             )
             install_contract = False
             located_install = False
+
+    primary_final = _LoweredClaimSource(
+        source=primary.source,
+        capture_digest=capture_digest_value,
+        envelope=capture_envelope,
+        contract=primary.contract,
+        install_contract=install_contract,
+        accepted_contract=primary.accepted_contract,
+        accepted_producer_digests=primary.accepted_producer_digests,
+        citation_role=primary.citation_role,
+        citation_origin=primary.citation_origin,
+        offending_prefix=primary.offending_prefix,
+        located_path=primary.located_path,
+        located_contract=primary.located_contract,
+        located_install=located_install,
+    )
+    all_entries: list[tuple[_LoweredClaimSource, ClaimCitation]] = [(primary_final, citation)]
+    for extra_item in extra_lowered:
+        extra_citation = build_claim_citation(
+            identity,
+            capture_digest=extra_item.capture_digest,
+            role=extra_item.citation_role,
+            origin=extra_item.citation_origin,
+        )
+        all_entries.append((extra_item, extra_citation))
+
+    # Deduplicate identical associations within one multi-citation write, and on a
+    # same-statement restatement omit entries already held on the predecessor when
+    # at least one new citation is being added.
+    effective_entries = all_entries
+    if len(all_entries) > 1:
+        seen_assocs: set[tuple[str, str, str, str]] = set()
+        deduped: list[tuple[_LoweredClaimSource, ClaimCitation]] = []
+        for entry, cit in all_entries:
+            assoc = (
+                entry.envelope.capture_contract_digest,
+                observed_content(entry.envelope).digest,
+                cit.role,
+                cit.origin,
+            )
+            if assoc not in seen_assocs:
+                seen_assocs.add(assoc)
+                deduped.append((entry, cit))
+        effective_entries = deduped
+        if inherited is not None and rebound is None:
+            held_assocs = _cited_associations(instance, original_predecessor_citations)
+            fresh_entries = [
+                (entry, cit)
+                for entry, cit in effective_entries
+                if cit not in original_predecessor_citations
+                and (
+                    entry.envelope.capture_contract_digest,
+                    observed_content(entry.envelope).digest,
+                    cit.role,
+                    cit.origin,
+                )
+                not in held_assocs
+            ]
+            if fresh_entries:
+                effective_entries = fresh_entries
+
     capture_digests = tuple(
         sorted(
             {
@@ -2545,28 +2734,25 @@ def _lower_claim(
                         if rebound is None or item not in rebound.captures
                     )
                 ),
-                capture_digest_value,
+                *(entry.capture_digest for entry, _cit in effective_entries),
             },
             key=lambda item: item.encode("ascii"),
         )
     )
-    source_mapping = SourceMapping(
-        subject=claim_statement_address(path),
-        spans=(
-            ContentSpan(
-                content_digest=capture_envelope.commitment.digest,
-                start_byte=0,
-                end_byte=capture_envelope.commitment.byte_length or 0,
+    source_mappings = tuple(
+        SourceMapping(
+            subject=claim_statement_address(path),
+            spans=(
+                ContentSpan(
+                    content_digest=entry.envelope.commitment.digest,
+                    start_byte=0,
+                    end_byte=entry.envelope.commitment.byte_length or 0,
+                ),
             ),
-        ),
+        )
+        for entry, _cit in effective_entries
     )
     pins = [
-        _claim_pin(
-            role="capture-contract",
-            target=contract.identity,
-            artifact_digest=capture_contract_digest(contract).tagged,
-            previous=() if predecessor is None else predecessor.pins,
-        ),
         _claim_pin(
             role="claim-type",
             target=claim_type.identity,
@@ -2580,22 +2766,31 @@ def _lower_claim(
             previous=() if predecessor is None else predecessor.pins,
         ),
     ]
-    for producer_identity in {
-        capture_envelope.producer,
-        capture_envelope.run_coordinate.executable_identity,
-    }:
-        producer_digest_value = accepted_producer_digests.get(producer_identity.qualified)
-        if producer_digest_value is not None and producer_identity.kind in {
-            "Provider",
-            "Procedure",
-        }:
-            pins.append(
-                _claim_pin(
-                    role=producer_identity.kind.casefold(),
-                    target=producer_identity,
-                    artifact_digest=producer_digest_value,
-                )
+    for entry, _cit in effective_entries:
+        pins.append(
+            _claim_pin(
+                role="capture-contract",
+                target=entry.contract.identity,
+                artifact_digest=capture_contract_digest(entry.contract).tagged,
+                previous=() if predecessor is None else predecessor.pins,
             )
+        )
+        for producer_identity in {
+            entry.envelope.producer,
+            entry.envelope.run_coordinate.executable_identity,
+        }:
+            producer_digest_value = entry.accepted_producer_digests.get(producer_identity.qualified)
+            if producer_digest_value is not None and producer_identity.kind in {
+                "Provider",
+                "Procedure",
+            }:
+                pins.append(
+                    _claim_pin(
+                        role=producer_identity.kind.casefold(),
+                        target=producer_identity,
+                        artifact_digest=producer_digest_value,
+                    )
+                )
     if object_referent is not None:
         pins.append(
             _claim_pin(
@@ -2657,7 +2852,7 @@ def _lower_claim(
             capture_digests=capture_digests,
             citations=merge_claim_citations(
                 predecessor_citations,
-                (citation,),
+                tuple(cit for _entry, cit in effective_entries),
             ),
             input_claim_digests=(
                 tuple(sorted(pin.artifact_digest for pin in derivation.inputs))
@@ -2676,7 +2871,7 @@ def _lower_claim(
                     if rebound is None
                     or not any(span.content_digest in rebound.commitments for span in item.spans)
                 ),
-                (source_mapping,),
+                source_mappings,
             ),
         ),
         pins=_merge_pins(
@@ -2704,56 +2899,58 @@ def _lower_claim(
     # When re-binding onto a citation the Claim already holds (``matched_kept``),
     # no new Capture is being admitted onto the Claim; the Claim acceptance law
     # still evaluates the surviving backing against the ClaimType.
-    if (
-        isinstance(payload.source, ExistingCaptureCitationSource)
-        and citation_role == "evidence"
-        and not subject_creation_key
-        and matched_kept is None
-    ):
-        assert accepted_contract is not None
-        admissions = evaluate_capture_evidence_admissions(
-            claim,
-            claim_type=claim_type,
-            capture_digest=capture_digest_value,
-            capture_contract=accepted_contract,
-            envelope=capture_envelope,
-            verified_attestations=(),
-            historical_capture_contract=lambda digest: (
-                _staged_capture_contract_by_digest(candidate_base_tree, dependency_paths, digest)
-                or instance.accepted_capture_contract_version(public_base, digest)
-            ),
-        )
-        if not any(decision.trace.result.verdict == "eligible" for decision in admissions):
-            _refuse(
-                "cruxible.authoring.existing_capture_not_admitted",
-                "source.capture_digest",
-                "The existing Capture satisfies no evidence admission rule for this Claim.",
-                repair_kind="replace_capture_or_role",
-                repair_description=(
-                    "Use a Capture admitted by the ClaimType or cite it as a non-evidentiary copy."
+    for entry, _cit in all_entries:
+        if (
+            isinstance(entry.source, ExistingCaptureCitationSource)
+            and entry.citation_role == "evidence"
+            and not subject_creation_key
+            and matched_kept is None
+        ):
+            assert entry.accepted_contract is not None
+            admissions = evaluate_capture_evidence_admissions(
+                claim,
+                claim_type=claim_type,
+                capture_digest=entry.capture_digest,
+                capture_contract=entry.accepted_contract,
+                envelope=entry.envelope,
+                verified_attestations=(),
+                historical_capture_contract=lambda digest: (
+                    _staged_capture_contract_by_digest(
+                        candidate_base_tree, dependency_paths, digest
+                    )
+                    or instance.accepted_capture_contract_version(public_base, digest)
                 ),
-                replacement={
-                    "closest_rule_ids": sorted(
-                        {
-                            decision.trace.closest_rule_id
-                            for decision in admissions
-                            if decision.trace.closest_rule_id is not None
-                        },
-                        key=lambda item: item.encode("utf-8"),
-                    ),
-                    "underlying_refusal_codes": sorted(
-                        {
-                            decision.trace.result.refusal_code
-                            for decision in admissions
-                            if decision.trace.result.refusal_code is not None
-                        },
-                        key=lambda item: item.encode("utf-8"),
-                    ),
-                },
             )
+            if not any(decision.trace.result.verdict == "eligible" for decision in admissions):
+                _refuse(
+                    "cruxible.authoring.existing_capture_not_admitted",
+                    f"{entry.offending_prefix}.capture_digest",
+                    "The existing Capture satisfies no evidence admission rule for this Claim.",
+                    repair_kind="replace_capture_or_role",
+                    repair_description=(
+                        "Use a Capture admitted by the ClaimType or cite it as a non-evidentiary "
+                        "copy."
+                    ),
+                    replacement={
+                        "closest_rule_ids": sorted(
+                            {
+                                decision.trace.closest_rule_id
+                                for decision in admissions
+                                if decision.trace.closest_rule_id is not None
+                            },
+                            key=lambda item: item.encode("utf-8"),
+                        ),
+                        "underlying_refusal_codes": sorted(
+                            {
+                                decision.trace.result.refusal_code
+                                for decision in admissions
+                                if decision.trace.result.refusal_code is not None
+                            },
+                            key=lambda item: item.encode("utf-8"),
+                        ),
+                    },
+                )
     candidate_tree = fork_tree(candidate_base_tree)
-    contract_member_path = capture_contract_path(contract.identity.name)
-    contract_bytes = render_capture_contract(contract)
     claim_bytes = render_claim(claim)
     # The Claim is final: take the one sealed parse of its bytes that evaluation
     # and projection share, so its statement and artifact digests are taken once
@@ -2766,16 +2963,16 @@ def _lower_claim(
         final = sealed_claim_member(claim_bytes, path=path).claim
     except ClaimFormatError:
         pass
-    if install_contract:
-        candidate_tree[contract_member_path] = contract_bytes
-    if located_install and located_contract is not None:
-        candidate_tree[located_path] = render_capture_contract(located_contract)
-    candidate_tree[path] = claim_bytes
     member_paths = {path}
-    if install_contract:
-        member_paths.add(contract_member_path)
-    if located_install and located_contract is not None:
-        member_paths.add(located_path)
+    for entry, _cit in all_entries:
+        if entry.install_contract:
+            contract_member_path = capture_contract_path(entry.contract.identity.name)
+            candidate_tree[contract_member_path] = render_capture_contract(entry.contract)
+            member_paths.add(contract_member_path)
+        if entry.located_install and entry.located_contract is not None:
+            candidate_tree[entry.located_path] = render_capture_contract(entry.located_contract)
+            member_paths.add(entry.located_path)
+    candidate_tree[path] = claim_bytes
     member_paths.update(dependency_paths)
     changed = tuple(
         (member_path, candidate_tree[member_path])
@@ -2811,21 +3008,34 @@ def _lower_claim(
         and all(item.disposition == "not_tested" for item in payload.existing_claim_dispositions)
         and not dependency_paths
     )
-    recited = same_statement and citation in original_predecessor_citations
-    reobserved = (
-        same_statement
-        and not recited
-        and (
-            capture_envelope.capture_contract_digest,
-            observed_content(capture_envelope).digest,
-            citation.role,
-            citation.origin,
-        )
-        in _cited_associations(instance, original_predecessor_citations)
-    )
-    idempotent = (
-        isinstance(payload.source, ExistingCaptureCitationSource) and bool(recited)
-    ) or bool(reobserved)
+    reobserved = False
+    idempotent = False
+    if same_statement:
+        held_assocs = _cited_associations(instance, original_predecessor_citations)
+        all_idempotent = True
+        any_reobserved = False
+        for entry, cit in all_entries:
+            entry_recited = cit in original_predecessor_citations
+            entry_reobserved = (
+                not entry_recited
+                and (
+                    entry.envelope.capture_contract_digest,
+                    observed_content(entry.envelope).digest,
+                    cit.role,
+                    cit.origin,
+                )
+                in held_assocs
+            )
+            entry_idempotent = (
+                isinstance(entry.source, ExistingCaptureCitationSource) and entry_recited
+            ) or entry_reobserved
+            if not entry_idempotent:
+                all_idempotent = False
+                break
+            if entry_reobserved:
+                any_reobserved = True
+        idempotent = all_idempotent
+        reobserved = any_reobserved
     if idempotent and payload.located_at is not None:
         # Own words written again where they stand already are the same; the
         # same words located for the first time (or in another file) are not.
@@ -5949,12 +6159,18 @@ def _stage_subject_creation(
         located: dict[str, Any] = (
             {} if member.located_at is None else {"located_at": member.located_at}
         )
+        additional: dict[str, Any] = (
+            {}
+            if not member.additional_sources
+            else {"additional_sources": member.additional_sources}
+        )
         payload = (
             ClaimAuthoringPayload(
                 statement=statement,
                 rationale=rationale,
                 source=member.source,
                 citation_role=member.citation_role,
+                **additional,
             )
             if member.source is not None and not isinstance(member.source, SelfSourceBody)
             else ClaimAuthoringPayload(
@@ -5965,6 +6181,7 @@ def _stage_subject_creation(
                     content_base64=base64.b64encode(rationale.encode("utf-8")).decode("ascii")
                 ),
                 **located,
+                **additional,
             )
         )
         lowered = _lower_claim(

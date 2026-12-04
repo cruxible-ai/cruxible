@@ -784,6 +784,10 @@ ClaimAuthoringSource = Annotated[
     | ExistingCaptureCitationSource,
     Field(discriminator="tag"),
 ]
+IndependentClaimAuthoringSource = Annotated[
+    WorkingSelectionObservation | SnapshotSelectionObservation | ExistingCaptureCitationSource,
+    Field(discriminator="tag"),
+]
 
 
 class ClaimDependencyDrafts(_StrictAuthoringModel):
@@ -833,6 +837,9 @@ class ClaimAuthoringPayload(_StrictAuthoringModel):
     statement: AuthoringClaimStatement
     rationale: str
     source: ClaimAuthoringSource
+    additional_sources: tuple[IndependentClaimAuthoringSource, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
     citation_role: Literal["evidence", "copy"] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -923,6 +930,8 @@ class ClaimAuthoringPayload(_StrictAuthoringModel):
             raise ValueError(
                 "replacing citations re-binds a live Claim, so it names what it revises"
             )
+        if self.additional_sources and self.replaces_citations:
+            raise ValueError("replaces_citations cannot be combined with additional_sources")
         return self
 
     _rationale_line = field_validator("rationale")(claim_rationale)
@@ -1018,6 +1027,9 @@ class SubjectCreationAuthoringPayload(_StrictAuthoringModel):
     )
     source: ClaimAuthoringSource | None = Field(
         default=None, exclude_if=lambda value: value is None
+    )
+    additional_sources: tuple[IndependentClaimAuthoringSource, ...] = Field(
+        default=(), exclude_if=lambda value: not value
     )
     citation_role: Literal["evidence", "copy"] | None = Field(
         default=None, exclude_if=lambda value: value is None
@@ -3018,6 +3030,7 @@ __all__ = [
     "ClaimTypeSuccessionDisposition",
     "ClaimTypeSuccessionMember",
     "ClaimAuthoringSource",
+    "IndependentClaimAuthoringSource",
     "ClaimDependencyDrafts",
     "DiagnosticFrontierLimits",
     "DiagnosticFrontier",

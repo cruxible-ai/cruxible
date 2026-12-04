@@ -95,12 +95,17 @@ def observe_changes(changes: Sequence[Change], *, workspace: Path) -> tuple[Chan
 
     observed: list[Change] = []
     for change in changes:
-        if isinstance(change, SetChange | AddChange | CreateChange | RebindChange) and isinstance(
-            change.evidence, FileEvidence | SectionEvidence
-        ):
-            change = change.model_copy(
-                update={"evidence": observe_evidence(change.evidence, workspace=workspace)}
-            )
+        if isinstance(change, SetChange | AddChange | CreateChange | RebindChange):
+            ev = change.evidence
+            if isinstance(ev, tuple):
+                updated_items = tuple(
+                    observe_evidence(item, workspace=workspace) or item for item in ev
+                )
+                change = change.model_copy(update={"evidence": updated_items})
+            elif isinstance(ev, FileEvidence | SectionEvidence):
+                change = change.model_copy(
+                    update={"evidence": observe_evidence(ev, workspace=workspace)}
+                )
         observed.append(change)
     return tuple(observed)
 
@@ -161,7 +166,7 @@ def rebind_evidence(
         )
     located = catalogued_path(workspace, path)
     if file is not None:
-        return FileEvidence(file=f"{located}#{rest}")
+        return FileEvidence.from_anchor(located, rest)
     return SectionEvidence(file=located, section=tuple(item for item in rest.split("/") if item))
 
 

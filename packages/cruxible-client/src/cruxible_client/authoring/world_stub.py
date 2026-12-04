@@ -959,10 +959,11 @@ def render_world_stub(world: World) -> str:
         '#       w = cast("World", cx.world())',
         "#       rows = w.<kind>.where(...).select(...).run().rows",
         '#       a = w.<kind>.define(slug="...").set('
-        'field=..., evidence=FileEvidence(file="PATH#ANCHOR"),'
+        'field=..., evidence=FileEvidence.from_anchor("PATH", "ANCHOR"),'
         ' based_on=["kind/id#field"]).add(many_field=...)',
         '#       b = w.<kind>["id"].edit(field=..., evidence=..., based_on=[...])'
-        '  # opts: evidence, based_on, role, contend; or FileEvidence(file="PATH", lines=(10, 20))',
+        "  # opts: evidence (or [ev1, ev2]), based_on, role, contend; "
+        'or FileEvidence.from_lines("PATH", 10, 20)',
         '#       w.write(a, b, because="...")  # atomic write; because: 1 line <= 280 chars',
         '#       n = w.note("notes.md", heading="...", text="...", about=[a])  '
         '# batch in w.write(a, n, because="...")',

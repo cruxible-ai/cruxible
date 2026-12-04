@@ -45,7 +45,7 @@ from cruxible_client.contracts.write import (
     WriteRole as WriteRole,
 )
 
-Ev: TypeAlias = Evidence | AuthoredSection | None
+Ev: TypeAlias = Evidence | AuthoredSection | Sequence[Evidence | AuthoredSection] | None
 BasedOn: TypeAlias = (
     str
     | ClaimRef

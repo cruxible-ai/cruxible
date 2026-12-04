@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeAlias, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, TypeAlias, cast, overload
 
 from pydantic import (
     AfterValidator,
@@ -365,6 +365,64 @@ class FileEvidence(_StrictWriteModel):
         description="Filled by the client that read the file; leave it out.",
     )
 
+    if TYPE_CHECKING:
+        # Static type checkers reject bare FileEvidence(file="path") with no selector;
+        # require explicit lines=, anchor=, or observation=, or use from_lines / from_anchor.
+        @overload
+        def __init__(
+            self,
+            *,
+            file: str,
+            lines: int | tuple[int, int],
+            kind: Literal["file"] = "file",
+            observation: WorkingSelectionObservation | None = None,
+        ) -> None: ...
+
+        @overload
+        def __init__(
+            self,
+            *,
+            file: str,
+            anchor: str,
+            kind: Literal["file"] = "file",
+            observation: WorkingSelectionObservation | None = None,
+        ) -> None: ...
+
+        @overload
+        def __init__(
+            self,
+            *,
+            file: str,
+            observation: WorkingSelectionObservation,
+            kind: Literal["file"] = "file",
+            lines: int | tuple[int, int] | None = None,
+        ) -> None: ...
+
+        def __init__(self, **data: Any) -> None: ...
+
+    @model_validator(mode="before")
+    @classmethod
+    def _anchor_kwarg(cls, data: object) -> object:
+        # Accept explicit anchor= beside file="PATH" and fold into PATH#ANCHOR so
+        # wire serialization and JSON schema keep their exact shape.
+        if not isinstance(data, Mapping) or "anchor" not in data:
+            return data
+        raw = dict(data)
+        anchor = raw.pop("anchor")
+        if anchor is None:
+            return raw
+        if not isinstance(anchor, str) or not anchor:
+            raise ValueError(
+                "anchor must be a non-empty quote string; for a whole-file snapshot, use "
+                "SnapshotEvidence(snapshot=path, whole=True)"
+            )
+        file_value = raw.get("file")
+        if isinstance(file_value, str):
+            if "#" in file_value:
+                raise ValueError("file evidence takes PATH#ANCHOR or anchor=..., not both")
+            raw["file"] = f"{file_value}#{anchor}"
+        return raw
+
     @field_validator("lines", mode="before")
     @classmethod
     def _one_line(cls, value: object) -> object:
@@ -379,7 +437,10 @@ class FileEvidence(_StrictWriteModel):
         if self.lines is None:
             if not anchored:
                 raise ValueError(
-                    "file evidence needs PATH#ANCHOR, or PATH with lines=N or lines=(START, END)"
+                    "file evidence needs PATH#ANCHOR, or PATH with lines=N or lines=(START, END) "
+                    "(prefer FileEvidence.from_anchor(path, quote) or "
+                    "FileEvidence.from_lines(path, start, end)); for a whole-file snapshot, "
+                    "use SnapshotEvidence(snapshot=path, whole=True)"
                 )
             return self
         if anchored:
@@ -392,8 +453,9 @@ class FileEvidence(_StrictWriteModel):
         if end - start + 1 > FILE_EVIDENCE_MAX_LINES:
             raise ValueError(
                 f"lines ({start}, {end}) span {end - start + 1} lines; a line citation "
-                f"takes at most {FILE_EVIDENCE_MAX_LINES}: cite a section, or propose "
-                "the file as a governed Document"
+                f"takes at most {FILE_EVIDENCE_MAX_LINES}: cite a section, use "
+                "SnapshotEvidence(snapshot=path, whole=True) for a whole-file snapshot, "
+                "or propose the file as a governed Document"
             )
         return self
 
@@ -406,7 +468,38 @@ class FileEvidence(_StrictWriteModel):
         return self.file.partition("#")[2]
 
     @classmethod
-    def parse(cls, spec: str) -> FileEvidence:
+    def from_lines(cls, path: str, start: int, end: int | None = None) -> Self:
+        """Cite lines ``start..end`` (1-indexed, inclusive) of workspace file ``path``.
+
+        For a whole-file snapshot, use ``SnapshotEvidence(snapshot=path, whole=True)``.
+        """
+
+        if not path or "#" in path:
+            raise ValueError(
+                "from_lines takes a bare file path without '#'; use "
+                "FileEvidence.from_anchor(path, quote) for an anchor citation"
+            )
+        resolved_end = start if end is None else end
+        return cls(file=path, lines=(start, resolved_end))
+
+    @classmethod
+    def from_anchor(cls, path: str, quote: str) -> Self:
+        """Cite exact unique text ``quote`` in workspace file ``path``.
+
+        For a whole-file snapshot, use ``SnapshotEvidence(snapshot=path, whole=True)``.
+        """
+
+        if not path or "#" in path:
+            raise ValueError("from_anchor takes a bare file path without '#'")
+        if not quote:
+            raise ValueError(
+                "from_anchor requires a non-empty quote; for a whole-file snapshot, use "
+                "SnapshotEvidence(snapshot=path, whole=True)"
+            )
+        return cls(file=path, anchor=quote)
+
+    @classmethod
+    def parse(cls, spec: str) -> Self:
         """``PATH#ANCHOR``, ``PATH:LINE`` or ``PATH:START-END``, as ``--evidence-file`` takes it.
 
         A ``#`` always means an anchor, so a quoted ``x:12`` stays a quote.
@@ -418,7 +511,7 @@ class FileEvidence(_StrictWriteModel):
                 start = int(matched["start"])
                 end = int(matched["end"] or start)
                 return cls(file=matched["path"], lines=(start, end))
-        return cls(file=spec)
+        return cls.model_validate({"file": spec})
 
 
 class SectionEvidence(_StrictWriteModel):
@@ -617,6 +710,59 @@ Evidence = Annotated[
     | SectionEvidence
     | SnapshotEvidence,
     Field(discriminator="kind"),
+]
+
+MAX_WRITE_EVIDENCE_ITEMS = 32
+
+
+def _normalize_write_evidence(value: object) -> object:
+    """Validate and normalize single or multi-citation ``evidence`` on a write change."""
+
+    if value is None:
+        return None
+    if isinstance(value, (set, frozenset)):
+        raise ValueError("evidence sequence must be a list or tuple, not a set")
+    if isinstance(value, (list, tuple)):
+        if not value:
+            raise ValueError(
+                "evidence list must not be empty; pass at least one Evidence item or omit evidence"
+            )
+        if len(value) > MAX_WRITE_EVIDENCE_ITEMS:
+            raise ValueError(
+                f"evidence accepts at most {MAX_WRITE_EVIDENCE_ITEMS} citations per change"
+            )
+        if len(value) == 1:
+            return value[0]
+        return tuple(value)
+    return value
+
+
+def _check_multi_evidence(
+    value: Evidence | tuple[Evidence, ...],
+) -> Evidence | tuple[Evidence, ...]:
+    if not isinstance(value, tuple):
+        return value
+    if len(value) == 1:
+        return value[0]
+    own_words_count = 0
+    for item in value:
+        if isinstance(item, SelfEvidence):
+            raise ValueError(
+                "multi-citation evidence takes independent primary citations "
+                "(FileEvidence, SectionEvidence, SnapshotEvidence, CaptureEvidence, "
+                "ContractEvidence), not SelfEvidence"
+            )
+        if isinstance(item, SectionEvidence) and item.own_words:
+            own_words_count += 1
+    if own_words_count > 1:
+        raise ValueError("multi-citation evidence takes at most one own-words SectionEvidence")
+    return value
+
+
+WriteEvidence: TypeAlias = Annotated[
+    Evidence | tuple[Evidence, ...],
+    BeforeValidator(_normalize_write_evidence),
+    AfterValidator(_check_multi_evidence),
 ]
 
 
@@ -861,12 +1007,12 @@ class CreateChange(_StrictWriteModel):
         default=None,
         description="The key Claims' role, when the key field permits more than one.",
     )
-    evidence: Evidence | None = Field(
+    evidence: WriteEvidence | None = Field(
         default=None,
         description=(
             "What the key Claims cite, as a set's evidence: a section (one this write "
-            "appends: its text is the author's own words), a file, a Capture, or self. "
-            "Default: the write's `because`."
+            "appends: its text is the author's own words), a file, a Capture, or self, "
+            "or a sequence of independent citations. Default: the write's `because`."
         ),
     )
 
@@ -1000,7 +1146,7 @@ class SetChange(_StrictWriteModel):
         default=None,
         description="Only when the field permits more than one role.",
     )
-    evidence: Evidence | None = Field(
+    evidence: WriteEvidence | None = Field(
         default=None, description="Default: the write's `because` as self evidence."
     )
     contend: bool = False
@@ -1024,7 +1170,7 @@ class AddChange(_StrictWriteModel):
         default=None,
         description="Only when the field permits more than one role.",
     )
-    evidence: Evidence | None = Field(
+    evidence: WriteEvidence | None = Field(
         default=None, description="Default: the write's `because` as self evidence."
     )
     expect_absent: bool = Field(
@@ -1296,7 +1442,7 @@ class SetRequest(_WriteRequestBase):
     field: FieldName
     value: WriteValue
     role: WriteRole | None = None
-    evidence: Evidence | None = None
+    evidence: WriteEvidence | None = None
     contend: bool = False
     expect: ExpectedValue | None = Field(default=None, description=_EXPECT_DESCRIPTION)
     based_on: tuple[str, ...] | None = Field(default=None, exclude_if=_omit_none)
@@ -1798,6 +1944,7 @@ __all__ = [
     "SetRequest",
     "WriteRequest",
     "MAX_REBIND_FROM_CAPTURE",
+    "MAX_WRITE_EVIDENCE_ITEMS",
     "RebindChange",
     "RetireChange",
     "SelfEvidence",
@@ -1810,6 +1957,7 @@ __all__ = [
     "subject_reference",
     "VerdictNotSupportedWarning",
     "WriteAccept",
+    "WriteEvidence",
     "write_accept",
     "WriteOp",
     "WriteOutcome",

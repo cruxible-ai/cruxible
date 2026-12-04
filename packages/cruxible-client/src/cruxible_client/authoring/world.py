@@ -106,6 +106,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
         "str | ClaimRef | ClaimView | WorldDraftPin"
         " | Sequence[str | ClaimRef | ClaimView | WorldDraftPin]"
     )
+    WorldEvidence: TypeAlias = "Evidence | AuthoredSection | Sequence[Evidence | AuthoredSection]"
 
 _SEGMENT_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 
@@ -648,7 +649,7 @@ class WorldSubject(SubjectRef):
         /,
         *positional: object,
         because: str,
-        evidence: Evidence | AuthoredSection | None = None,
+        evidence: WorldEvidence | None = None,
         role: WriteRole | None = None,
         contend: bool = False,
         based_on: WorldBasedOn | None = None,
@@ -685,7 +686,7 @@ class WorldSubject(SubjectRef):
         /,
         *positional: object,
         because: str,
-        evidence: Evidence | AuthoredSection | None = None,
+        evidence: WorldEvidence | None = None,
         role: WriteRole | None = None,
         expect_absent: bool = False,
         based_on: WorldBasedOn | None = None,
@@ -734,7 +735,7 @@ class WorldSubject(SubjectRef):
         self,
         /,
         *positional: object,
-        evidence: Evidence | AuthoredSection | None = None,
+        evidence: WorldEvidence | None = None,
         role: WriteRole | None = None,
         contend: bool = False,
         based_on: WorldBasedOn | None = None,
@@ -810,7 +811,7 @@ class _FieldChange:
     op: Literal["set", "add"]
     field: str
     value: object
-    evidence: Evidence | AuthoredSection | None = None
+    evidence: WorldEvidence | None = None
     role: WriteRole | None = None
     contend: bool = False
     expect_absent: bool = False
@@ -860,7 +861,7 @@ class WorldNewSubject(WorldWritable):
     _create_new: bool = False
     _expect_new: bool = False
     #: What the key Claims cite and their role, from ``define(evidence=, role=)``.
-    _evidence: Evidence | AuthoredSection | None = None
+    _evidence: WorldEvidence | None = None
     _role: WriteRole | None = None
     _changes: tuple[_FieldChange, ...] = ()
     _landing: _Landing = field(default_factory=_Landing, repr=False)
@@ -878,7 +879,7 @@ class WorldNewSubject(WorldWritable):
         self,
         /,
         *positional: object,
-        evidence: Evidence | AuthoredSection | None = None,
+        evidence: WorldEvidence | None = None,
         role: WriteRole | None = None,
         based_on: WorldBasedOn | None = None,
         **fields: object,
@@ -906,7 +907,7 @@ class WorldNewSubject(WorldWritable):
         self,
         /,
         *positional: object,
-        evidence: Evidence | AuthoredSection | None = None,
+        evidence: WorldEvidence | None = None,
         role: WriteRole | None = None,
         based_on: WorldBasedOn | None = None,
         **fields: object,
@@ -1023,7 +1024,7 @@ class WorldSubjectEdit(WorldWritable):
         self,
         /,
         *positional: object,
-        evidence: Evidence | AuthoredSection | None = None,
+        evidence: WorldEvidence | None = None,
         role: WriteRole | None = None,
         contend: bool = False,
         based_on: WorldBasedOn | None = None,
@@ -1056,7 +1057,7 @@ class WorldSubjectEdit(WorldWritable):
         self,
         /,
         *positional: object,
-        evidence: Evidence | AuthoredSection | None = None,
+        evidence: WorldEvidence | None = None,
         role: WriteRole | None = None,
         expect_absent: bool = False,
         based_on: WorldBasedOn | None = None,
@@ -1224,7 +1225,7 @@ class KindNamespace:
         *key: SubjectKeyValue | SubjectRef | WorldNewSubject | WorldSubjectEdit,
         create_new: bool = False,
         expect_new: bool = False,
-        evidence: Evidence | AuthoredSection | None = None,
+        evidence: WorldEvidence | None = None,
         role: WriteRole | None = None,
         **fields: object,
     ) -> WorldNewSubject:
@@ -1980,14 +1981,38 @@ class World:
                     )
                 )
 
-        def cited(evidence: Evidence | AuthoredSection | None) -> Evidence | None:
+        def cited(
+            evidence: WorldEvidence | None,
+        ) -> Evidence | tuple[Evidence, ...] | None:
             # A section carried as prose is authored once per write, however
-            # many changes cite it.
+            # many changes cite it. A sequence carries independent citations.
+            if evidence is None:
+                return None
             if isinstance(evidence, AuthoredSection):
                 if id(evidence) not in authored:
                     authored.add(id(evidence))
                     docs.append(evidence.operation)
                 return evidence.citation
+            if isinstance(evidence, (set, frozenset)):
+                raise ValueError("evidence sequence must be a list or tuple, not a set")
+            if isinstance(evidence, Sequence) and not isinstance(evidence, (str, bytes)):
+                if not evidence:
+                    raise ValueError(
+                        "evidence list must not be empty; pass at least one Evidence item "
+                        "or omit evidence"
+                    )
+                resolved_items: list[Evidence] = []
+                for item in evidence:
+                    if isinstance(item, AuthoredSection):
+                        if id(item) not in authored:
+                            authored.add(id(item))
+                            docs.append(item.operation)
+                        resolved_items.append(item.citation)
+                    else:
+                        resolved_items.append(item)
+                if len(resolved_items) == 1:
+                    return resolved_items[0]
+                return tuple(resolved_items)
             return evidence
 
         def key_of(draft: WorldNewSubject) -> _Step[CreateKey]:
@@ -2234,7 +2259,7 @@ class World:
         *,
         create_new: bool,
         expect_new: bool,
-        evidence: Evidence | AuthoredSection | None = None,
+        evidence: WorldEvidence | None = None,
         role: WriteRole | None = None,
     ) -> WorldNewSubject:
         """One draft: its key read by the kind's identity rule, the other keywords as fields."""
@@ -2361,7 +2386,7 @@ class World:
         op: Literal["set", "add"],
         fields: Mapping[str, object],
         *,
-        evidence: Evidence | AuthoredSection | None,
+        evidence: WorldEvidence | None,
         role: WriteRole | None,
         contend: bool = False,
         expect_absent: bool = False,

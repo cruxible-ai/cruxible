@@ -733,6 +733,22 @@ def _compiler_diagnostic(
     elif field is not None and artifact_path is not None and artifact_path == singular_claim_path:
         offending = f"statement.{field}"
         owner = {"artifact_path": artifact_path}
+    if item.code == "cruxible.claim.rebind_unmatched":
+        return _diagnostic(
+            code=item.code,
+            stage="proposal_evaluation",
+            offending_element=offending,
+            message=item.message,
+            repairs=(
+                _repair(
+                    "replace_evidence",
+                    "Re-bind onto evidence with the same role, origin, and CaptureContract "
+                    "(the same file, snapshot source, or Capture contract), or restate the "
+                    "Claim with set/add on the new evidence, or retire it.",
+                    {"offending_element": offending, **owner},
+                ),
+            ),
+        )
     return _diagnostic(
         code=item.code,
         stage="proposal_evaluation",
@@ -831,52 +847,58 @@ def _claim_surface_diagnostics(
     """Refusals knowable from one authored Claim's own surface, before any tree."""
 
     diagnostics: list[AuthoringDiagnostic] = []
-    if isinstance(payload.source, WorkingSelectionObservation):
-        count = payload.source.selector.observed_occurrence_count
-        if count > 1 and payload.source.selector.selected_occurrence is None:
-            diagnostics.append(
-                _diagnostic(
-                    code="cruxible.authoring.working_selection_ambiguous",
-                    stage="source_binding",
-                    offending_element=f"{prefix}source.selector.selected_occurrence",
-                    message=(
-                        "The working-source anchor occurred more than once and the "
-                        f"client did not select one of the {count} occurrences."
-                    ),
-                    repairs=(
-                        _repair(
-                            "select_occurrence",
-                            "Select one 1-based occurrence of the working-source anchor.",
-                            {"minimum": 1, "maximum": count},
+    sources: list[tuple[str, object]] = [(f"{prefix}source", payload.source)]
+    sources.extend(
+        (f"{prefix}additional_sources[{index}]", extra)
+        for index, extra in enumerate(payload.additional_sources)
+    )
+    for source_path_label, source_item in sources:
+        if isinstance(source_item, WorkingSelectionObservation):
+            count = source_item.selector.observed_occurrence_count
+            if count > 1 and source_item.selector.selected_occurrence is None:
+                diagnostics.append(
+                    _diagnostic(
+                        code="cruxible.authoring.working_selection_ambiguous",
+                        stage="source_binding",
+                        offending_element=f"{source_path_label}.selector.selected_occurrence",
+                        message=(
+                            "The working-source anchor occurred more than once and the "
+                            f"client did not select one of the {count} occurrences."
                         ),
-                    ),
-                )
-            )
-    elif isinstance(payload.source, SnapshotSelectionObservation):
-        snap_count = payload.source.selector.observed_occurrence_count
-        if (
-            snap_count is not None
-            and snap_count > 1
-            and payload.source.selector.selected_occurrence is None
-        ):
-            diagnostics.append(
-                _diagnostic(
-                    code="cruxible.authoring.working_selection_ambiguous",
-                    stage="source_binding",
-                    offending_element=f"{prefix}source.selector.selected_occurrence",
-                    message=(
-                        "The snapshot anchor occurred more than once and the "
-                        f"client did not select one of the {snap_count} occurrences."
-                    ),
-                    repairs=(
-                        _repair(
-                            "select_occurrence",
-                            "Select one 1-based occurrence of the snapshot anchor.",
-                            {"minimum": 1, "maximum": snap_count},
+                        repairs=(
+                            _repair(
+                                "select_occurrence",
+                                "Select one 1-based occurrence of the working-source anchor.",
+                                {"minimum": 1, "maximum": count},
+                            ),
                         ),
-                    ),
+                    )
                 )
-            )
+        elif isinstance(source_item, SnapshotSelectionObservation):
+            snap_count = source_item.selector.observed_occurrence_count
+            if (
+                snap_count is not None
+                and snap_count > 1
+                and source_item.selector.selected_occurrence is None
+            ):
+                diagnostics.append(
+                    _diagnostic(
+                        code="cruxible.authoring.working_selection_ambiguous",
+                        stage="source_binding",
+                        offending_element=f"{source_path_label}.selector.selected_occurrence",
+                        message=(
+                            "The snapshot anchor occurred more than once and the "
+                            f"client did not select one of the {snap_count} occurrences."
+                        ),
+                        repairs=(
+                            _repair(
+                                "select_occurrence",
+                                "Select one 1-based occurrence of the snapshot anchor.",
+                                {"minimum": 1, "maximum": snap_count},
+                            ),
+                        ),
+                    )
+                )
     return tuple(diagnostics)
 
 

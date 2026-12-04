@@ -84,6 +84,7 @@ from cruxible_client.contracts.write import (
     DocEditObservation,
     DocOp,
     DocOutcome,
+    Evidence,
     FileEvidence,
     RebindChange,
     ReplaceSection,
@@ -457,12 +458,14 @@ def write_workspace(
     bodies still agree. Conflicts after admission report written=false; accepted
     Claims retain their basis and the outcome names the repair.
     """
+
+    def _needs_observation(ev: object) -> bool:
+        if isinstance(ev, tuple):
+            return any(_needs_observation(item) for item in ev)
+        return isinstance(ev, FileEvidence | SectionEvidence | SnapshotEvidence)
+
     if not request.docs and not any(
-        isinstance(c, AboutChange)
-        or isinstance(
-            getattr(c, "evidence", None),
-            FileEvidence | SectionEvidence | SnapshotEvidence,
-        )
+        isinstance(c, AboutChange) or _needs_observation(getattr(c, "evidence", None))
         for c in request.changes
     ):
         return submit(request)
@@ -780,27 +783,20 @@ def _write_workspace(
             records.append((op.file, state, observation))
         changes: list[Change] = []
         pending_uploads: dict[str, tuple[bytes, str]] = {}
-        for change in request.changes:
-            if isinstance(change, AboutChange):
-                changes.append(_observe_about(change, sections=sections, load=load))
-                continue
-            evidence = getattr(change, "evidence", None)
-            if isinstance(evidence, SectionEvidence) and evidence.ref is not None:
-                target = sections.get(evidence.ref)
+
+        def _observe_one_evidence(ev: Evidence) -> Evidence:
+            if isinstance(ev, SectionEvidence) and ev.ref is not None:
+                target = sections.get(ev.ref)
                 if target is None:
                     raise DocSectionError(
-                        "section_ref_unknown", f"No doc operation has id {evidence.ref!r}."
+                        "section_ref_unknown", f"No doc operation has id {ev.ref!r}."
                     )
-                evidence = SectionEvidence(
-                    file=target[0], section=target[1], own_words=evidence.own_words
-                )
+                ev = SectionEvidence(file=target[0], section=target[1], own_words=ev.own_words)
             # Snapshot evidence: validate locally first; defer CAS uploads until the
             # entire batch passes local checks so a refused change leaves zero CAS bytes.
-            if isinstance(
-                change, SetChange | AddChange | CreateChange | RebindChange
-            ) and isinstance(evidence, SnapshotEvidence):
+            if isinstance(ev, SnapshotEvidence):
                 updated_snap, snap_reg = _observe_snapshot_evidence(
-                    evidence,
+                    ev,
                     workspace=workspace,
                     client=client,
                     instance_id=instance_id,
@@ -811,13 +807,11 @@ def _write_workspace(
                 )
                 if snap_reg is not None and snap_reg.source_id not in auto_sources:
                     auto_sources[snap_reg.source_id] = snap_reg
-                change = change.model_copy(update={"evidence": updated_snap})
+                return updated_snap
             # A rebind's new text is read here too, so one write re-cites every
             # Claim an edited section drifted (and sees this write's own edits).
-            elif isinstance(
-                change, SetChange | AddChange | CreateChange | RebindChange
-            ) and isinstance(evidence, SectionEvidence | FileEvidence):
-                cited = evidence.file if isinstance(evidence, SectionEvidence) else evidence.path
+            if isinstance(ev, SectionEvidence | FileEvidence):
+                cited = ev.file if isinstance(ev, SectionEvidence) else ev.path
                 state = load(cited, citing=True)
                 if state.current is None:
                     raise DocSectionError(
@@ -826,27 +820,23 @@ def _write_workspace(
                         repair="Cite a file that exists, by its path from the workspace root",
                     )
                 selector = FileSelector(state.path, state.source_id, state.current)
-                if isinstance(evidence, SectionEvidence):
-                    selection = selector.section(*evidence.section)
+                if isinstance(ev, SectionEvidence):
+                    selection = selector.section(*ev.section)
                     authored = any(
-                        (not edit.section and not evidence.section)
-                        or bool(
-                            edit.section and evidence.section[: len(edit.section)] == edit.section
-                        )
+                        (not edit.section and not ev.section)
+                        or bool(edit.section and ev.section[: len(edit.section)] == edit.section)
                         for edit in state.edits
                     )
-                    state.citations[evidence.section] = selection.observation().selected_content
-                    evidence = evidence.model_copy(
+                    state.citations[ev.section] = selection.observation().selected_content
+                    return ev.model_copy(
                         update={
                             "observation": selection.observation(),
-                            "own_words": authored
-                            if evidence.own_words is None
-                            else evidence.own_words,
+                            "own_words": authored if ev.own_words is None else ev.own_words,
                             "file": state.source_id,
                         }
                     )
-                elif evidence.lines is not None:
-                    start, end = evidence.lines
+                if ev.lines is not None:
+                    start, end = ev.lines
                     try:
                         selection = selector.lines(start, end)
                     except SourceAnchorNotUnique as exc:
@@ -859,27 +849,40 @@ def _write_workspace(
                         raise DocSectionError(
                             "lines_invalid", f"{cited}:{start}-{end}: {exc}"
                         ) from exc
-                    evidence = evidence.model_copy(update={"observation": selection.observation()})
-                else:
-                    try:
-                        selection = selector.anchor(evidence.anchor)
-                    except SourceAnchorNotFound as exc:
-                        raise DocSectionError(
-                            "anchor_not_found",
-                            f"{evidence.anchor!r} in {cited}: {exc}",
-                            repair="Quote text as the file reads now: copy one line "
-                            "(leading indentation may stay)",
-                        ) from exc
-                    except SourceSelectionError as exc:
-                        raise DocSectionError(
-                            "anchor_not_unique",
-                            f"{evidence.anchor!r} in {cited}: {exc}",
-                            repair="Quote text that occurs exactly once in the file "
-                            "(a longer phrase, a whole line, or the line with its "
-                            "indentation)",
-                        ) from exc
-                    evidence = evidence.model_copy(update={"observation": selection.observation()})
-                change = change.model_copy(update={"evidence": evidence})
+                    return ev.model_copy(update={"observation": selection.observation()})
+                try:
+                    selection = selector.anchor(ev.anchor)
+                except SourceAnchorNotFound as exc:
+                    raise DocSectionError(
+                        "anchor_not_found",
+                        f"{ev.anchor!r} in {cited}: {exc}",
+                        repair="Quote text as the file reads now: copy one line "
+                        "(leading indentation may stay)",
+                    ) from exc
+                except SourceSelectionError as exc:
+                    raise DocSectionError(
+                        "anchor_not_unique",
+                        f"{ev.anchor!r} in {cited}: {exc}",
+                        repair="Quote text that occurs exactly once in the file "
+                        "(a longer phrase, a whole line, or the line with its "
+                        "indentation)",
+                    ) from exc
+                return ev.model_copy(update={"observation": selection.observation()})
+            return ev
+
+        for change in request.changes:
+            if isinstance(change, AboutChange):
+                changes.append(_observe_about(change, sections=sections, load=load))
+                continue
+            if isinstance(change, SetChange | AddChange | CreateChange | RebindChange):
+                evidence = change.evidence
+                if isinstance(evidence, tuple):
+                    observed_tuple = tuple(_observe_one_evidence(item) for item in evidence)
+                    change = change.model_copy(update={"evidence": observed_tuple})
+                elif evidence is not None:
+                    observed_item = _observe_one_evidence(evidence)
+                    if observed_item is not evidence:
+                        change = change.model_copy(update={"evidence": observed_item})
             changes.append(change)
     except (ValueError, OSError) as exc:
         # Each code carries its own repair; a refusal whose message already says

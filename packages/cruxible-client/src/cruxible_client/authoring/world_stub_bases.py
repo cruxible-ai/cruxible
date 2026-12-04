@@ -23,7 +23,7 @@ from cruxible_client.authoring.world import (
 )
 from cruxible_client.contracts.write import Evidence, WriteAccept, WriteOutcome, WriteRole
 
-Ev: TypeAlias = Evidence | AuthoredSection | None
+Ev: TypeAlias = Evidence | AuthoredSection | Sequence[Evidence | AuthoredSection] | None
 BasedOn: TypeAlias = (
     str
     | ClaimRef

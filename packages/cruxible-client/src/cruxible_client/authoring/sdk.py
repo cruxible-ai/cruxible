@@ -2177,6 +2177,42 @@ _WriteValue: TypeAlias = (
     "ClaimValue | date | SubjectRef | LiteralValue | NoneValue | CreatedSubject"
     " | SubjectCreationDraft"
 )
+_WriteEvidence: TypeAlias = "Evidence | AuthoredSection | Sequence[Evidence | AuthoredSection]"
+
+
+def _resolve_sdk_evidence(
+    evidence: _WriteEvidence | None,
+) -> tuple[tuple[DocOp, ...], Evidence | tuple[Evidence, ...] | None]:
+    """Split SDK evidence (single or sequence, possibly with AuthoredSection) into docs + wire."""
+
+    if evidence is None:
+        return (), None
+    if isinstance(evidence, AuthoredSection):
+        return (evidence.operation,), evidence.citation
+    if isinstance(evidence, (set, frozenset)):
+        raise ValueError("evidence sequence must be a list or tuple, not a set")
+    if isinstance(evidence, Sequence) and not isinstance(evidence, (str, bytes)):
+        if not evidence:
+            raise ValueError(
+                "evidence list must not be empty; pass at least one Evidence item or omit evidence"
+            )
+        docs: list[DocOp] = []
+        seen_docs: set[int] = set()
+        resolved: list[Evidence] = []
+        for item in evidence:
+            if isinstance(item, AuthoredSection):
+                if id(item) not in seen_docs:
+                    seen_docs.add(id(item))
+                    docs.append(item.operation)
+                resolved.append(item.citation)
+            else:
+                resolved.append(item)
+        if len(resolved) == 1:
+            return tuple(docs), resolved[0]
+        return tuple(docs), tuple(resolved)
+    return (), evidence
+
+
 #: One key part of a create: a literal, or a pair's end (an accepted Subject, a
 #: Subject this write creates, or a ``cx.new_subject`` draft of one).
 _CreateKeyPartInput: TypeAlias = (
@@ -2248,7 +2284,7 @@ class WriteBatch:
         create_new: bool = False,
         expect_new: bool = False,
         role: WriteRole | None = None,
-        evidence: Evidence | None = None,
+        evidence: _WriteEvidence | None = None,
         label: str | None = None,
     ) -> CreatedSubject:
         """Create a Subject of ``kind`` by its key in this write; core assigns the id.
@@ -2274,6 +2310,8 @@ class WriteBatch:
         elif label in self._labels:
             raise ValueError(f"create label {label!r} is already used in this write")
         self._labels.add(label)
+        extra_docs, wire_evidence = _resolve_sdk_evidence(evidence)
+        self.docs.extend(extra_docs)
         self.changes.append(
             CreateChange(
                 label=label,
@@ -2282,7 +2320,7 @@ class WriteBatch:
                 create_new=create_new,
                 expect_new=expect_new,
                 role=role,
-                evidence=evidence,
+                evidence=wire_evidence,
             )
         )
         return CreatedSubject(created=label)
@@ -2402,7 +2440,7 @@ class WriteBatch:
         value: _WriteValue,
         /,
         *,
-        evidence: Evidence | None = None,
+        evidence: _WriteEvidence | None = None,
         supported_by: SectionEvidence | None = None,
         role: WriteRole | None = None,
         contend: bool = False,
@@ -2418,7 +2456,7 @@ class WriteBatch:
         /,
         *,
         subject: _WriteSubject | None = None,
-        evidence: Evidence | None = None,
+        evidence: _WriteEvidence | None = None,
         supported_by: SectionEvidence | None = None,
         role: WriteRole | None = None,
         contend: bool = False,
@@ -2430,7 +2468,7 @@ class WriteBatch:
         self,
         *operands: Any,
         subject: _WriteSubject | None = None,
-        evidence: Evidence | None = None,
+        evidence: _WriteEvidence | None = None,
         supported_by: SectionEvidence | None = None,
         role: WriteRole | None = None,
         contend: bool = False,
@@ -2449,13 +2487,15 @@ class WriteBatch:
             if evidence is not None:
                 raise ValueError("choose evidence or supported_by, not both")
             evidence = supported_by
+        extra_docs, wire_evidence = _resolve_sdk_evidence(evidence)
+        self.docs.extend(extra_docs)
         named, field_name, value = _batch_operands("set", operands, subject)
         self.changes.append(
             SetChange(
                 subject=self._target(named),
                 field=_write_field(field_name),
                 value=self._value(value),
-                evidence=evidence,
+                evidence=wire_evidence,
                 role=role,
                 contend=contend,
                 expect=_write_expect(expect),
@@ -2472,7 +2512,7 @@ class WriteBatch:
         value: _WriteValue,
         /,
         *,
-        evidence: Evidence | None = None,
+        evidence: _WriteEvidence | None = None,
         supported_by: SectionEvidence | None = None,
         role: WriteRole | None = None,
         expect_absent: bool = False,
@@ -2487,7 +2527,7 @@ class WriteBatch:
         /,
         *,
         subject: _WriteSubject | None = None,
-        evidence: Evidence | None = None,
+        evidence: _WriteEvidence | None = None,
         supported_by: SectionEvidence | None = None,
         role: WriteRole | None = None,
         expect_absent: bool = False,
@@ -2498,7 +2538,7 @@ class WriteBatch:
         self,
         *operands: Any,
         subject: _WriteSubject | None = None,
-        evidence: Evidence | None = None,
+        evidence: _WriteEvidence | None = None,
         supported_by: SectionEvidence | None = None,
         role: WriteRole | None = None,
         expect_absent: bool = False,
@@ -2515,13 +2555,15 @@ class WriteBatch:
             if evidence is not None:
                 raise ValueError("choose evidence or supported_by, not both")
             evidence = supported_by
+        extra_docs, wire_evidence = _resolve_sdk_evidence(evidence)
+        self.docs.extend(extra_docs)
         named, field_name, value = _batch_operands("add", operands, subject)
         self.changes.append(
             AddChange(
                 subject=self._target(named),
                 field=_write_field(field_name),
                 value=self._value(value),
-                evidence=evidence,
+                evidence=wire_evidence,
                 role=role,
                 expect_absent=expect_absent,
                 based_on=_based_on(based_on),
@@ -4494,7 +4536,7 @@ class Cruxible:
         value: ClaimValue | date | SubjectRef | LiteralValue | NoneValue,
         *,
         because: str,
-        evidence: Evidence | AuthoredSection | None = None,
+        evidence: _WriteEvidence | None = None,
         role: WriteRole | None = None,
         contend: bool = False,
         expect: WriteExpect | None = None,
@@ -4524,17 +4566,18 @@ class Cruxible:
         the value back with its verdict.
         """
 
-        if isinstance(evidence, AuthoredSection):
+        docs, wire_evidence = _resolve_sdk_evidence(evidence)
+        if docs:
             return self._write(
                 WriteRequest(
                     because=because,
-                    docs=(evidence.operation,),
+                    docs=docs,
                     changes=(
                         SetChange(
                             subject=_write_subject(subject),
                             field=_write_field(field),
                             value=_write_value(value),
-                            evidence=evidence.citation,
+                            evidence=wire_evidence,
                             role=role,
                             contend=contend,
                             expect=_write_expect(expect),
@@ -4553,7 +4596,7 @@ class Cruxible:
             field=_write_field(field),
             value=_write_value(value),
             because=because,
-            evidence=evidence,
+            evidence=wire_evidence,
             role=role,
             contend=contend,
             expect=_write_expect(expect),
@@ -4564,9 +4607,9 @@ class Cruxible:
             surface="sdk",
             full_coordinate=True,
         )
-        if isinstance(request.evidence, FileEvidence | SectionEvidence | SnapshotEvidence):
+        if isinstance(request.evidence, FileEvidence | SectionEvidence | SnapshotEvidence | tuple):
             # Through the workspace write, as add and write: cited workspace files
-            # and snapshots are observed here and auto-registered into the ledger.
+            # and snapshots (single or multi-citation) are observed here and auto-registered.
             return self._write(as_write_request(request))
         return self._written(self._client.set(self._instance_id, request=request))
 
@@ -4577,7 +4620,7 @@ class Cruxible:
         value: ClaimValue | date | SubjectRef | LiteralValue | NoneValue,
         *,
         because: str,
-        evidence: Evidence | AuthoredSection | None = None,
+        evidence: _WriteEvidence | None = None,
         role: WriteRole | None = None,
         expect_absent: bool = False,
         based_on: Sequence[str | ClaimRef] | None = None,
@@ -4598,9 +4641,7 @@ class Cruxible:
         the values back.
         """
 
-        docs: tuple[DocOp, ...] = ()
-        if isinstance(evidence, AuthoredSection):
-            docs, evidence = (evidence.operation,), evidence.citation
+        docs, wire_evidence = _resolve_sdk_evidence(evidence)
         # The workspace write observes file and section evidence on this side.
         request = WriteRequest(
             because=because,
@@ -4609,7 +4650,7 @@ class Cruxible:
                     subject=_write_subject(subject),
                     field=_write_field(field),
                     value=_write_value(value),
-                    evidence=evidence,
+                    evidence=wire_evidence,
                     role=role,
                     expect_absent=expect_absent,
                     based_on=_based_on(based_on),
