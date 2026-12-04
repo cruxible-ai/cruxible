@@ -135,6 +135,10 @@ the project's own state instance.
 - **Click 8.0-8.3 compatibility:** avoided runtime subscripting of
   `click.Choice[str]` in CLI option definitions so Click 8.0-8.3 imports
   cleanly without `TypeError`.
+- **FastAPI 0.165+ native telemetry compatibility:** explicitly disabled
+  FastAPI's default native OpenTelemetry middleware when `FastAPI.__init__`
+  accepts `telemetry`, preventing HTTP 500 crashes under `fastapi>=0.165.1`
+  with `opentelemetry-api>=1.46.0` on clean wheel installs.
 - **Durability, concurrency, and floor integrity hardening:** hardened
   parent-directory fsync durability for provider credentials, snapshot selector
   privacy and erasure provenance, concurrent source edit detection, unambiguous
