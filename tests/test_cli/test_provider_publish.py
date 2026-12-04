@@ -116,6 +116,91 @@ def test_the_configured_runtime_interpreter_comes_first(
     command = publish.packager_command(runtime_wheel=wheel, offline=True)
     assert command[1:5] == ("run", "--no-project", "--offline", "--with")
     assert command[5] == str(wheel.resolve())
+    links_dir = tmp_path / "wheels"
+    links_dir.mkdir()
+    with_links = publish.packager_command(runtime_wheel=wheel, offline=True, find_links=links_dir)
+    assert with_links[1:8] == (
+        "run",
+        "--no-project",
+        "--offline",
+        "--with",
+        str(wheel.resolve()),
+        "--find-links",
+        str(links_dir.resolve()),
+    )
+
+
+def test_pyproject_keeps_project_dependencies_clean_and_emits_local_constraints() -> None:
+    import tomllib
+
+    text = publish._pyproject(
+        distribution="local-inc",
+        version="0.0.0.dev1",
+        module_name="local_inc",
+        requirement="cruxible-provider-runtime>=0.6.0",
+        entry_points={"local.increment": "local_inc:increment"},
+        runtime_wheel="cruxible_provider_runtime-0.6.0-py3-none-any.whl",
+        constraint_wheels={
+            "pyyaml": "pyyaml-6.0.3-cp313-cp313-macosx_11_0_arm64.whl",
+            "pydantic": "pydantic-2.12.5-py3-none-any.whl",
+        },
+    )
+    parsed = tomllib.loads(text)
+    assert parsed["project"]["dependencies"] == ["cruxible-provider-runtime>=0.6.0"]
+    assert parsed["tool"]["uv"]["sources"] == {
+        "cruxible-provider-runtime": {
+            "path": "wheels/cruxible_provider_runtime-0.6.0-py3-none-any.whl"
+        }
+    }
+    assert parsed["tool"]["uv"]["constraint-dependencies"] == [
+        "pydantic @ file://${PROJECT_ROOT}/wheels/pydantic-2.12.5-py3-none-any.whl",
+        "pyyaml @ file://${PROJECT_ROOT}/wheels/pyyaml-6.0.3-cp313-cp313-macosx_11_0_arm64.whl",
+    ]
+
+
+def test_collect_local_wheels_deduplicates_identical_and_refuses_conflicts(tmp_path: Path) -> None:
+    rt = tmp_path / "cruxible_provider_runtime-0.6.0-py3-none-any.whl"
+    rt.write_bytes(b"runtime-bytes")
+    rt_copy = tmp_path / "copy" / rt.name
+    rt_copy.parent.mkdir()
+    rt_copy.write_bytes(b"runtime-bytes")
+    pyyaml = tmp_path / "pyyaml-6.0.3-cp313-cp313-macosx_11_0_arm64.whl"
+    pyyaml.write_bytes(b"yaml-bytes")
+
+    effective, local = publish._collect_local_wheels(
+        distribution="local-inc",
+        runtime_wheel=rt,
+        dependency_wheels=(rt_copy, pyyaml),
+    )
+    assert effective == rt.resolve()
+    assert set(local) == {"cruxible-provider-runtime", "pyyaml"}
+
+    # Passing runtime wheel via --dependency alone still promotes it to effective runtime wheel.
+    promoted, local2 = publish._collect_local_wheels(
+        distribution="local-inc",
+        runtime_wheel=None,
+        dependency_wheels=(rt, pyyaml),
+    )
+    assert promoted == rt.resolve()
+    assert set(local2) == {"cruxible-provider-runtime", "pyyaml"}
+
+    other_yaml = tmp_path / "pyyaml-6.0.2-cp313-cp313-macosx_11_0_arm64.whl"
+    other_yaml.write_bytes(b"other-yaml-bytes")
+    with pytest.raises(ConfigError, match="conflicting local wheels supplied for 'pyyaml'"):
+        publish._collect_local_wheels(
+            distribution="local-inc",
+            runtime_wheel=rt,
+            dependency_wheels=(pyyaml, other_yaml),
+        )
+
+    self_wheel = tmp_path / "local_inc-0.1.0-py3-none-any.whl"
+    self_wheel.write_bytes(b"self")
+    with pytest.raises(ConfigError, match="same distribution name as the provider"):
+        publish._collect_local_wheels(
+            distribution="local-inc",
+            runtime_wheel=rt,
+            dependency_wheels=(self_wheel,),
+        )
 
 
 class _Client:
@@ -251,9 +336,11 @@ def test_publish_renders_the_build_the_move_and_the_proposal(
     monkeypatch.setattr(publish, "publish_provider_file", fake_publish)
     monkeypatch.setattr(playbill, "_server_call", lambda call, command_name: call(object(), "inst"))
     runner = CliRunner()
-    result = runner.invoke(cli, ["provider", "publish", str(file), "--move", "--only", "Line:inc"])
+    result = runner.invoke(
+        cli, ["provider", "publish", str(file), "--move", "--only", "Line:inc", "--offline"]
+    )
     assert result.exit_code == 0, result.output
-    assert seen["move"] is True and seen["only"] == ("Line:inc",)
+    assert seen["move"] is True and seen["only"] == ("Line:inc",) and seen["offline"] is True
     assert "Built local-inc 0.0.0.dev7 (local_inc.py): local.increment" in result.output
     assert "local-inc/abc: awaiting_approval" in result.output
     assert "successor: Line:inc: local-inc/old -> local-inc/abc" in result.output

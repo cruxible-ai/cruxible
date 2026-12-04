@@ -66,9 +66,11 @@ def _require_checkout() -> Path:
         pytest.fail(f"{CHECKOUT_ENV}={checkout} is not a cruxible-providers checkout")
     try:
         import cruxible_provider_runtime  # noqa: F401
+        import cruxible_provider_runtime.single_file  # noqa: F401
     except ModuleNotFoundError:
         pytest.fail(
-            f"{CHECKOUT_ENV} is set but cruxible_provider_runtime is not importable; run "
+            f"{CHECKOUT_ENV} is set but cruxible_provider_runtime>=0.6.0 (including "
+            "cruxible_provider_runtime.single_file) is not importable; run "
             f'uv pip install "{checkout}/packages/cruxible-provider-runtime"'
         )
     return checkout

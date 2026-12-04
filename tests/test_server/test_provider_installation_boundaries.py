@@ -1,6 +1,7 @@
 """Installation authority and request failures stay ahead of executable work."""
 
 import contextlib
+from pathlib import Path
 
 import pytest
 
@@ -155,3 +156,44 @@ def test_a_preparation_refusal_keeps_the_runtimes_message(monkeypatch):
     )
     assert "token" not in message
     assert len(message) < 1200
+
+
+def test_offline_artifact_transport_blocks_network_and_allows_local_custody(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cruxible_core.errors import RequestRefusedError
+    from cruxible_core.providers import package_materialization as materialization
+
+    monkeypatch.setattr(
+        materialization.httpx,
+        "stream",
+        lambda *args, **kwargs: pytest.fail("offline transport attempted network fetch"),
+    )
+    local_file = tmp_path / "pyyaml-6.0.3-cp313-cp313-macosx_11_0_arm64.whl"
+    local_file.write_bytes(b"wheel-bytes")
+
+    url = "https://files.pythonhosted.org/packages/pyyaml-6.0.3-cp313-cp313-macosx_11_0_arm64.whl"
+    transport = materialization.ArtifactTransport(
+        tmp_path,
+        offline=True,
+        offline_context={
+            url: materialization.OfflineArtifactContext(
+                package="pyyaml",
+                version="6.0.3",
+                lock_entry=(
+                    "pyyaml-6.0.3-cp313-cp313-macosx_11_0_arm64.whl "
+                    "(source=registry=https://pypi.org/simple)"
+                ),
+            )
+        },
+        supplied_wheels=("cruxible_provider_runtime-0.6.0-py3-none-any.whl",),
+    )
+    assert transport.get(local_file.as_uri()).body == b"wheel-bytes"
+    with pytest.raises(RequestRefusedError) as refused:
+        transport.get(url)
+    assert refused.value.error_code == "cruxible.provider.offline_artifact_missing"
+    detail = str(refused.value)
+    assert "pyyaml==6.0.3" in detail
+    assert "registry=https://pypi.org/simple" in detail
+    assert "cruxible_provider_runtime-0.6.0-py3-none-any.whl" in detail
+    assert "--dependency" in detail

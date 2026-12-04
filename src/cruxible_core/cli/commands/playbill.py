@@ -2464,6 +2464,11 @@ def _provider_move_options(fn: Callable[..., Any]) -> Callable[..., Any]:
     help="The control domain the Provider definition records for this package.",
 )
 @click.option("--reverify", is_flag=True, help="Recheck a retained installation explicitly.")
+@click.option(
+    "--offline",
+    is_flag=True,
+    help="Refuse daemon network fetches; require local wheels, file indexes, or retained cache.",
+)
 @_provider_move_options
 @change_control_options
 @json_option
@@ -2475,6 +2480,7 @@ def install_provider(
     extras: tuple[str, ...],
     control_domain: str,
     reverify: bool,
+    offline: bool,
     move: bool,
     only: tuple[str, ...],
     dry_run: bool | None,
@@ -2517,6 +2523,7 @@ def install_provider(
                 reverify=reverify,
                 move=move,
                 move_only=only,
+                offline=offline,
                 at=at,
             ),
             command_name="cruxible provider install",
@@ -2533,6 +2540,7 @@ def install_provider(
             reverify=reverify,
             move=move,
             move_only=tuple(sorted(set(only))),
+            offline=offline,
             dry_run=dry_run,
             at=at,
         )
@@ -2601,7 +2609,14 @@ def _echo_provider_install(result: ProviderInstallResult) -> None:
     default=None,
     help="A declares block of Contracts and CaptureKinds the instance does not hold.",
 )
-@click.option("--offline", is_flag=True, help="Lock and build from the uv cache and local wheels.")
+@click.option(
+    "--offline",
+    is_flag=True,
+    help=(
+        "Lock, build, and install offline from local wheels and cache; "
+        "refuse daemon network fetches."
+    ),
+)
 @change_control_options
 @json_option
 @handle_errors

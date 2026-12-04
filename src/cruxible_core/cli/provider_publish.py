@@ -24,6 +24,7 @@ file the same one.
 from __future__ import annotations
 
 import hashlib
+import importlib
 import importlib.util
 import json
 import os
@@ -31,6 +32,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -150,6 +152,15 @@ def content_version(
 
 
 def _uv() -> str:
+    try:
+        packaged = importlib.import_module("uv")
+    except ImportError:
+        pass
+    else:
+        try:
+            return str(packaged.find_uv_bin())
+        except FileNotFoundError:
+            pass
     uv = shutil.which("uv")
     if uv is None:
         raise ConfigError("provider publish needs uv on PATH (it locks and builds the wheel)")
@@ -169,7 +180,12 @@ def _importable(python: str) -> bool:
     return probe.returncode == 0
 
 
-def packager_command(*, runtime_wheel: Path | None, offline: bool) -> tuple[str, ...]:
+def packager_command(
+    *,
+    runtime_wheel: Path | None,
+    offline: bool,
+    find_links: Path | None = None,
+) -> tuple[str, ...]:
     """How to run ``python -m cruxible_provider_runtime.single_file``.
 
     In order: the interpreter ``CRUXIBLE_PROVIDER_RUNTIME_PYTHON`` names; the
@@ -187,13 +203,14 @@ def packager_command(*, runtime_wheel: Path | None, offline: bool) -> tuple[str,
             )
         return (configured, "-m", SINGLE_FILE_MODULE)
     uv_run = (_uv(), "run", "--no-project", *(("--offline",) if offline else ()), "--with")
+    links = ("--find-links", str(find_links.resolve())) if find_links is not None else ()
     if runtime_wheel is not None:
-        return (*uv_run, str(runtime_wheel.resolve()), "python", "-m", SINGLE_FILE_MODULE)
+        return (*uv_run, str(runtime_wheel.resolve()), *links, "python", "-m", SINGLE_FILE_MODULE)
     if importlib.util.find_spec("cruxible_provider_runtime") is not None and (
         importlib.util.find_spec(SINGLE_FILE_MODULE) is not None
     ):
         return (sys.executable, "-m", SINGLE_FILE_MODULE)
-    return (*uv_run, RUNTIME_REQUIREMENT, "python", "-m", SINGLE_FILE_MODULE)
+    return (*uv_run, RUNTIME_REQUIREMENT, *links, "python", "-m", SINGLE_FILE_MODULE)
 
 
 def run_packager(
@@ -380,16 +397,24 @@ def _pyproject(
     requirement: str,
     entry_points: Mapping[str, str],
     runtime_wheel: str | None,
+    constraint_wheels: Mapping[str, str] | None = None,
 ) -> str:
     points = "".join(
         f"{json.dumps(name)} = {json.dumps(value)}\n"
         for name, value in sorted(entry_points.items())
     )
+    constraints = ""
+    if constraint_wheels:
+        constraint_lines = "".join(
+            f"  {json.dumps(f'{name} @ file://${{PROJECT_ROOT}}/wheels/{filename}')},\n"
+            for name, filename in sorted(constraint_wheels.items())
+        )
+        constraints = f"\n[tool.uv]\nconstraint-dependencies = [\n{constraint_lines}]\n"
     sources = (
         ""
         if runtime_wheel is None
         else "\n[tool.uv.sources]\n"
-        f'cruxible-provider-runtime = {{ path = "wheels/{runtime_wheel}" }}\n'
+        f"cruxible-provider-runtime = {{ path = {json.dumps(f'wheels/{runtime_wheel}')} }}\n"
     )
     return (
         "[project]\n"
@@ -404,6 +429,7 @@ def _pyproject(
         'build-backend = "hatchling.build"\n'
         "\n[tool.hatch.build.targets.wheel]\n"
         f'packages = ["src/{module_name}"]\n'
+        f"{constraints}"
         f"{sources}"
     )
 
@@ -433,6 +459,68 @@ def _wheel_name(path: Path, *, label: str) -> str:
         raise ConfigError(f"{label} {path} is not a wheel file name") from exc
 
 
+def _collect_local_wheels(
+    *,
+    distribution: str,
+    runtime_wheel: Path | None,
+    dependency_wheels: Sequence[Path],
+) -> tuple[Path | None, dict[str, Path]]:
+    """Validate and deduplicate supplied local wheels by canonical distribution name."""
+
+    local_by_name: dict[str, Path] = {}
+    digests_by_name: dict[str, str] = {}
+
+    def register(path: Path, *, label: str) -> str:
+        resolved = path.resolve()
+        pkg_name = _wheel_name(resolved, label=label)
+        if pkg_name == distribution:
+            raise ConfigError(
+                f"{label} {path} has the same distribution name as the provider ({distribution!r})"
+            )
+        digest = hashlib.sha256(resolved.read_bytes()).hexdigest()
+        existing = local_by_name.get(pkg_name)
+        if existing is not None:
+            if existing.name == resolved.name and digests_by_name[pkg_name] == digest:
+                return pkg_name
+            raise ConfigError(
+                f"conflicting local wheels supplied for {pkg_name!r}: "
+                f"{existing.name} and {resolved.name}"
+            )
+        local_by_name[pkg_name] = resolved
+        digests_by_name[pkg_name] = digest
+        return pkg_name
+
+    effective_runtime: Path | None = None
+    if runtime_wheel is not None:
+        if register(runtime_wheel, label="--runtime-wheel") != "cruxible-provider-runtime":
+            raise ConfigError(
+                f"--runtime-wheel {runtime_wheel} is not a cruxible-provider-runtime wheel"
+            )
+        effective_runtime = local_by_name["cruxible-provider-runtime"]
+    for path in dependency_wheels:
+        pkg_name = register(path, label="--dependency")
+        if pkg_name == "cruxible-provider-runtime" and effective_runtime is None:
+            effective_runtime = local_by_name[pkg_name]
+    return effective_runtime, dict(sorted(local_by_name.items()))
+
+
+def _locked_runtime_packages(
+    lock_path: Path, *, distribution: str
+) -> dict[str, list[dict[str, Any]]]:
+    """Parse ``uv.lock`` and index non-root package rows by canonical distribution name."""
+
+    document = tomllib.loads(lock_path.read_text(encoding="utf-8"))
+    packages: dict[str, list[dict[str, Any]]] = {}
+    for row in document.get("package", []):
+        if not isinstance(row, dict) or "name" not in row:
+            continue
+        pkg_name = canonicalize_name(str(row["name"]))
+        if pkg_name == distribution:
+            continue
+        packages.setdefault(pkg_name, []).append(row)
+    return packages
+
+
 def publish_provider_file(  # noqa: PLR0913
     client: CruxibleClient,
     instance_id: str,
@@ -457,19 +545,31 @@ def publish_provider_file(  # noqa: PLR0913
         raise ConfigError(f"{file} is not a Python file")
     distribution = canonical_distribution_name(name) if name else default_distribution_name(file)
     module_name = file.stem
-    if runtime_wheel is not None and _wheel_name(runtime_wheel, label="--runtime-wheel") != (
-        "cruxible-provider-runtime"
-    ):
-        raise ConfigError(
-            f"--runtime-wheel {runtime_wheel} is not a cruxible-provider-runtime wheel"
-        )
-    for path in dependency_wheels:
-        _wheel_name(path, label="--dependency")
+    effective_runtime, local_by_name = _collect_local_wheels(
+        distribution=distribution,
+        runtime_wheel=runtime_wheel,
+        dependency_wheels=dependency_wheels,
+    )
+    dependency_by_name = {
+        pkg_name: path
+        for pkg_name, path in local_by_name.items()
+        if pkg_name != "cruxible-provider-runtime"
+    }
     given = _read_declares(declares) if declares is not None else _Pool()
     source = file.read_bytes()
-    command = packager_command(runtime_wheel=runtime_wheel, offline=offline)
     with tempfile.TemporaryDirectory(prefix="cruxible-publish-") as scratch:
         root = Path(scratch)
+        staged_wheels: Path | None = None
+        if local_by_name:
+            staged_wheels = root / "staged-wheels"
+            staged_wheels.mkdir()
+            for path in local_by_name.values():
+                shutil.copyfile(path, staged_wheels / path.name)
+        command = packager_command(
+            runtime_wheel=effective_runtime,
+            offline=offline,
+            find_links=staged_wheels,
+        )
         described = run_packager(
             command,
             ("describe", str(file), "--module-name", module_name),
@@ -514,24 +614,68 @@ def publish_provider_file(  # noqa: PLR0913
             shutil.copyfile(metadata / item, package / item)
         wheels = project / "wheels"
         wheels.mkdir()
-        local = [*(() if runtime_wheel is None else (runtime_wheel,)), *dependency_wheels]
-        for path in local:
+        for path in local_by_name.values():
             shutil.copyfile(path, wheels / path.name)
+        requirement = str(built.get("runtime_requirement") or RUNTIME_REQUIREMENT)
+        entry_points = built.get("entry_points") or {}
+        runtime_filename = None if effective_runtime is None else effective_runtime.name
+        all_constraints = {pkg_name: path.name for pkg_name, path in dependency_by_name.items()}
         (project / "pyproject.toml").write_text(
             _pyproject(
                 distribution=distribution,
                 version=chosen,
                 module_name=module_name,
-                requirement=str(built.get("runtime_requirement") or RUNTIME_REQUIREMENT),
-                entry_points=built.get("entry_points") or {},
-                runtime_wheel=None if runtime_wheel is None else runtime_wheel.name,
+                requirement=requirement,
+                entry_points=entry_points,
+                runtime_wheel=runtime_filename,
+                constraint_wheels=all_constraints,
             )
         )
         offline_flag = ("--offline",) if offline else ()
-        links = ("--find-links", str(wheels)) if dependency_wheels else ()
-        _uv_step(("lock", *offline_flag, *links), cwd=project, what="uv lock")
+        _uv_step(("lock", *offline_flag), cwd=project, what="uv lock")
+        lock_path = project / "uv.lock"
+        locked_packages = _locked_runtime_packages(lock_path, distribution=distribution)
+        used_constraints = {
+            pkg_name: filename
+            for pkg_name, filename in all_constraints.items()
+            if pkg_name in locked_packages
+        }
+        # Re-lock without unused (build-only or unrelated) constraints so uv.lock
+        # never records or depends on packages outside the provider's runtime closure.
+        if len(used_constraints) != len(all_constraints):
+            (project / "pyproject.toml").write_text(
+                _pyproject(
+                    distribution=distribution,
+                    version=chosen,
+                    module_name=module_name,
+                    requirement=requirement,
+                    entry_points=entry_points,
+                    runtime_wheel=runtime_filename,
+                    constraint_wheels=used_constraints,
+                )
+            )
+            _uv_step(("lock", *offline_flag), cwd=project, what="uv lock")
+            locked_packages = _locked_runtime_packages(lock_path, distribution=distribution)
+        transferred: list[Path] = []
+        for pkg_name, path in local_by_name.items():
+            rows = locked_packages.get(pkg_name)
+            if not rows:
+                continue
+            for row in rows:
+                locked_source = row.get("source")
+                if (
+                    not isinstance(locked_source, dict)
+                    or "registry" in locked_source
+                    or "path" not in locked_source
+                ):
+                    raise ConfigError(
+                        f"uv lock did not bind local wheel {path.name} for {pkg_name!r} as a "
+                        f"local path source (locked source: {locked_source!r})"
+                    )
+            transferred.append(path)
+        build_links = ("--find-links", str(wheels)) if local_by_name else ()
         _uv_step(
-            ("build", "--wheel", *offline_flag, *links, "--out-dir", str(root / "dist")),
+            ("build", "--wheel", *offline_flag, *build_links, "--out-dir", str(root / "dist")),
             cwd=project,
             what="uv build --wheel",
         )
@@ -555,11 +699,12 @@ def publish_provider_file(  # noqa: PLR0913
             client,
             instance_id,
             wheel=wheel,
-            lock=project / "uv.lock",
-            dependency_wheels=tuple(local),
+            lock=lock_path,
+            dependency_wheels=tuple(transferred),
             control_domain=control_domain,
             move=move,
             move_only=only,
+            offline=offline,
             dry_run=dry_run,
             at=at,
         )

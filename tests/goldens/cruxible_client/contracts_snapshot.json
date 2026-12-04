@@ -84626,6 +84626,19 @@
             "type": "array"
           }
         },
+        "offline": {
+          "default": false,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "offline",
+          "required": false,
+          "schema": {
+            "default": false,
+            "title": "Offline",
+            "type": "boolean"
+          }
+        },
         "package": {
           "default": null,
           "default_json_serializable": true,
@@ -84795,6 +84808,11 @@
             },
             "title": "Move Only",
             "type": "array"
+          },
+          "offline": {
+            "default": false,
+            "title": "Offline",
+            "type": "boolean"
           },
           "package": {
             "anyOf": [

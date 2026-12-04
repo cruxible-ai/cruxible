@@ -2,8 +2,8 @@
   "format": "playbill-served-surface-v1",
   "succession": {
     "ratified_by": "maintainer",
-    "register_entry": "2026-12-03:x070-mcp-default-budget-compaction",
-    "surface_digest": "sha256:ac7001ceb5a518c3ad6d16f2d796c61bb019350fc92515c27f0c7af66f623c69"
+    "register_entry": "2026-12-03:core-070-offline-provider-publish-and-ci-060",
+    "surface_digest": "sha256:5a6ab940a2842e5709a83fe36b0d57c62e004ace0f5b615fcb073d9b49f6be19"
   },
   "surface": {
     "cli_leaves": [
@@ -2000,7 +2000,7 @@
         "method": "POST",
         "path": "/api/v1/{instance_id}/providers/install",
         "request_model": "cruxible_client.contracts.provider_installation.ProviderInstallRequest",
-        "request_schema_digest": "sha256:ded95ac10bd7c625c6044d2cf244815d0dc9a9f041b3f7d824645a7a8fa095a4",
+        "request_schema_digest": "sha256:1438a7e8681549c06c6a3c27a88611daa723e88c545a0721b01347bef732ecb1",
         "response_model": "cruxible_client.contracts.provider_installation.ProviderInstallResult",
         "response_schema_digest": "sha256:deacf3b7838517fe1ab685e1f180112531197a81d7506bf9d26aecd62f4178b3"
       },
@@ -2915,7 +2915,7 @@
           "install_provider"
         ],
         "delegate": "cruxible_core.mcp.handlers.handle_playbill_provider_install",
-        "input_schema_digest": "sha256:f40f23567d3908032fef00c5a2c646fffe11f60bcd87191ebd777711bfd04bde",
+        "input_schema_digest": "sha256:13a4290b0cde72db166592822440ea7c5f803f3bd8f509fc0dc4d7855e168fce",
         "name": "cruxible_provider_install",
         "output_schema_digest": "sha256:3e7b70c7231acf90ebd8e6f7a4da478ebd44ee91f286d8aa21c7def7c9ab9b48",
         "permission": "ADMIN"
