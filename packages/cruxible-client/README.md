@@ -384,6 +384,22 @@ as `subject=` is created by the same write), sent as one change set by `.write(d
 | `because` | `None` | Why: opens a `WriteBatch`, whose change set carries it as its rationale. |
 | `subject` | `None` | With `because`: the Subject of every change that names none. |
 
+<a id="api-cruxible-change-set"></a>
+
+### `Cruxible.change_set`
+
+[Source](src/cruxible_client/authoring/sdk.py)
+
+```text
+change_set(*, rationale: str | None = None) -> ChangeSetDraft
+```
+
+Opens a governed authoring `ChangeSetDraft` (equivalent to `cx.changes(rationale=...)` without the `because=` write-batch overload). Chain `.field(...)`, `.subject_kind(...)`, `.contract(...)`, `.capability(...)`, `.capture_contract(...)`, `.procedure(...)`, `.line(...)`, `.procedure_mandate(...)`, and `.trigger(...)` into one atomic proposal. Package and publish providers with `cruxible provider publish`.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `rationale` | `None` | Author-supplied explanation retained with this changeset proposal. |
+
 ### Defining a vocabulary
 
 A vocabulary is SubjectKinds (how Subjects of a kind are named) and ClaimTypes
@@ -1834,6 +1850,48 @@ about it without the caller retyping the address as a string.
 | Parameter | Default | Meaning |
 |---|---|---|
 | `definition` | Required | Typed definition being authored; use the exact input type shown in this operation’s signature. |
+
+<a id="api-changesetdraft-contract"></a>
+
+### `ChangeSetDraft.contract`
+
+[Source](src/cruxible_client/authoring/sdk.py)
+
+```text
+contract(definition: ContractInput, /) -> ChangeSetDraft
+contract(name: str, /, *, version: int = 1, fields: Mapping[str, str | ContractFieldInput], description: str | None = None) -> ChangeSetDraft
+```
+
+Define one Contract version inside this changeset, backed by `ContractInput` and the shared authoring-input lowering.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `name` / `definition` | Required | Either a `ContractInput` or the Contract name (with `fields=`). |
+| `version` | `1` | Contract version number (starting at 1). |
+| `fields` | Required (with `name`) | Field name to closed Contract type spelling or `ContractFieldInput`. |
+| `description` | `None` | Optional human-readable description of the Contract. |
+
+<a id="api-changesetdraft-capability"></a>
+
+### `ChangeSetDraft.capability`
+
+[Source](src/cruxible_client/authoring/sdk.py)
+
+```text
+capability(definition: CapabilityInput, /) -> ChangeSetDraft
+capability(name: str, /, *, version: int = 1, description: str, effect: Literal['pure', 'external_read', 'external_mutation'], in_: str, out: str) -> ChangeSetDraft
+```
+
+Define one Capability version inside this changeset, backed by `CapabilityInput` and the shared authoring-input lowering. `in_` and `out` name accepted or same-changeset Contract versions (`name@N`). Provider packaging and publishing stays on the `cruxible provider publish` CLI.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `name` / `definition` | Required | Either a `CapabilityInput` or the Capability name. |
+| `version` | `1` | Capability version number (starting at 1). |
+| `description` | Required (with `name`) | What the capability does, led by its result. |
+| `effect` | Required (with `name`) | `pure`, `external_read`, or `external_mutation`. |
+| `in_` | Required (with `name`) | Request Contract version (`name@N`). |
+| `out` | Required (with `name`) | Result Contract version (`name@N`). |
 
 <a id="api-changesetdraft-capture-contract"></a>
 

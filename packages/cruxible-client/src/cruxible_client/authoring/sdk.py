@@ -107,6 +107,9 @@ from cruxible_client.contracts.artifacts import (
     ArtifactPin,
 )
 from cruxible_client.contracts.authoring.inputs import (
+    CapabilityInput,
+    ContractFieldInput,
+    ContractInput,
     ProcedureInput,
     ProcedureMandateInput,
     QueryDefinitionInput,
@@ -124,6 +127,7 @@ from cruxible_client.contracts.authoring.models import (
     AuthoringProgramStamp,
     AuthoringReferenceExpectation,
     AuthoringTriggerSchedule,
+    CapabilityAuthoringPayload,
     CaptureContractAuthoringPayload,
     ChangeSetAuthoringPayload,
     ClaimAuthoringPayload,
@@ -132,6 +136,7 @@ from cruxible_client.contracts.authoring.models import (
     ClaimTypeAuthoringPayload,
     ClaimTypeSuccessionDependent,
     ClaimTypeSuccessionMember,
+    ContractAuthoringPayload,
     ExistingCaptureCitationSource,
     LineAuthoringPayload,
     ProcedureAuthoringPayload,
@@ -241,6 +246,7 @@ from cruxible_client.contracts.procedures.windows import (
     TriggerEventReference,
 )
 from cruxible_client.contracts.projection import AcceptedCoordinate
+from cruxible_client.contracts.provider_operations import OperationEffect
 from cruxible_client.contracts.query.definitions import QueryDefinitionSpec
 from cruxible_client.contracts.query.grammar import QueryBudgets
 from cruxible_client.contracts.read_values import TruncatedText
@@ -1224,6 +1230,148 @@ class ChangeSetDraft:
             address=shell.identity.name,
             coordinate=self._playbill.coordinate,
         )
+
+    @overload
+    def contract(self, definition: ContractInput, /) -> ChangeSetDraft: ...
+
+    @overload
+    def contract(
+        self,
+        name: str,
+        /,
+        *,
+        version: int = 1,
+        fields: Mapping[str, str | ContractFieldInput],
+        description: str | None = None,
+    ) -> ChangeSetDraft: ...
+
+    def contract(
+        self,
+        name_or_definition: str | ContractInput,
+        /,
+        *,
+        version: int = 1,
+        fields: Mapping[str, str | ContractFieldInput] | None = None,
+        description: str | None = None,
+    ) -> ChangeSetDraft:
+        """Define one Contract version inside this changeset.
+
+        Pass a ``ContractInput``, or ``(name, fields=..., version=1, description=...)``
+        backed by ``ContractInput`` and the shared authoring-input lowering. Each field
+        uses the closed Contract type grammar (for example ``"string"``,
+        ``"int{0..9}"``, ``"enum[a, b]"``, ``"list<string>{max_items: 50}"``, or a
+        nested Contract ``"name@N"``).
+
+        Next: ``.capability(...)`` or ``.capture_contract(...)``, then ``.submit()``.
+        """
+
+        if isinstance(name_or_definition, ContractInput):
+            if fields is not None or description is not None or version != 1:
+                raise TypeError(
+                    "contract() takes either a ContractInput or "
+                    "(name, fields=..., version=..., description=...)"
+                )
+            definition = name_or_definition
+        else:
+            if fields is None:
+                raise TypeError("contract(name, ...) requires fields=")
+            definition = ContractInput(
+                kind="contract",
+                name=name_or_definition,
+                version=version,
+                description=description,
+                fields=dict(fields),
+            )
+        payload = lower_authoring_input(definition)
+        assert isinstance(payload, ContractAuthoringPayload)
+        self._members.append(
+            _ChangeSetMember(
+                payload=payload,
+                expectations=(),
+                source_map=DiagnosticSourceMap(()),
+                decisions=definition.model_dump(mode="json"),
+            )
+        )
+        return self
+
+    @overload
+    def capability(self, definition: CapabilityInput, /) -> ChangeSetDraft: ...
+
+    @overload
+    def capability(
+        self,
+        name: str,
+        /,
+        *,
+        version: int = 1,
+        description: str,
+        effect: OperationEffect,
+        in_: str,
+        out: str,
+    ) -> ChangeSetDraft: ...
+
+    def capability(
+        self,
+        name_or_definition: str | CapabilityInput,
+        /,
+        *,
+        version: int = 1,
+        description: str | None = None,
+        effect: OperationEffect | None = None,
+        in_: str | None = None,
+        out: str | None = None,
+    ) -> ChangeSetDraft:
+        """Define one Capability version inside this changeset.
+
+        Pass a ``CapabilityInput``, or ``(name, description=..., effect=...,
+        in_="req@1", out="resp@1", version=1)`` backed by ``CapabilityInput``
+        and the shared authoring-input lowering. ``in_`` and ``out`` name
+        Contracts accepted earlier or defined in this same changeset. Package
+        and publish providers with ``cruxible provider publish``.
+
+        Next: ``.procedure(...)`` or ``.submit()``.
+        """
+
+        if isinstance(name_or_definition, CapabilityInput):
+            if (
+                description is not None
+                or effect is not None
+                or in_ is not None
+                or out is not None
+                or version != 1
+            ):
+                raise TypeError(
+                    "capability() takes either a CapabilityInput or "
+                    "(name, description=..., effect=..., in_=..., out=..., version=...)"
+                )
+            definition = name_or_definition
+        else:
+            if description is None or effect is None or in_ is None or out is None:
+                raise TypeError(
+                    "capability(name, ...) requires description=, effect=, in_=, and out="
+                )
+            definition = CapabilityInput.model_validate(
+                {
+                    "kind": "capability",
+                    "name": name_or_definition,
+                    "version": version,
+                    "description": description,
+                    "effect": effect,
+                    "in": in_,
+                    "out": out,
+                }
+            )
+        payload = lower_authoring_input(definition)
+        assert isinstance(payload, CapabilityAuthoringPayload)
+        self._members.append(
+            _ChangeSetMember(
+                payload=payload,
+                expectations=(),
+                source_map=DiagnosticSourceMap(()),
+                decisions=definition.model_dump(mode="json", by_alias=True),
+            )
+        )
+        return self
 
     def capture_contract(
         self, contract: CaptureContract | CaptureContractInputRecord
@@ -2877,10 +3025,13 @@ class Cruxible:
     Open one with ``Cruxible.connect()``. Reading: ``cx.orient()`` maps what exists,
     ``cx.query(kind, ...)`` answers questions over it, ``cx.get(ref)`` opens one thing, and the
     exported floor under ``.cruxible/floor/current/`` is plain files to grep. ``cx.world()``
-    hands back the vocabulary as objects; ``cx.world().describe()`` lists every verb and field.
-    Writing: ``cx.set``, ``cx.retire`` and ``cx.changes(because=...)``; authoring anything else:
-    ``cx.changes(rationale=...)``. Next: ``cx.next(expiring_within=...)`` for what needs
-    attention.
+    hands back the vocabulary as typed objects; ``cx.world().describe()`` lists every verb and
+    field. Writing values and citations: ``cx.set``, ``cx.rebind``, ``cx.retire``, ``cx.attest``,
+    ``cx.changes(because=...)``, or ``w.write(...)`` (with drafted ``w.note(...)``). Definitions
+    and automation: ``cx.change_set(rationale=...)`` (or ``cx.changes(rationale=...)``) chains
+    ``.field``, ``.subject_kind``, ``.contract``, ``.capability``, ``.capture_contract``,
+    ``.procedure``, ``.line``, ``.procedure_mandate``, and ``.trigger``. Next:
+    ``cx.next(expiring_within=...)`` for what needs attention.
     """
 
     def __init__(
@@ -3976,6 +4127,20 @@ class Cruxible:
             return WriteBatch(self, because=because, subject=subject)
         if subject is not None:
             raise ValueError("subject= names the default Subject of a write batch (because=)")
+        return ChangeSetDraft(self.at(self.coordinate), rationale)
+
+    def change_set(self, *, rationale: str | None = None) -> ChangeSetDraft:
+        """Open a governed authoring changeset for definitions and automation.
+
+        Equivalent to ``cx.changes(rationale=...)`` without the ``because=``
+        write-batch overload: chain ``.field(...)``, ``.subject_kind(...)``,
+        ``.contract(...)``, ``.capability(...)``, ``.capture_contract(...)``,
+        ``.procedure(...)``, ``.line(...)``, ``.procedure_mandate(...)``, and
+        ``.trigger(...)`` into one atomic proposal.
+
+        Next: add members, ``.prepare()`` to check, or ``.submit()`` to propose.
+        """
+
         return ChangeSetDraft(self.at(self.coordinate), rationale)
 
     # -- the write verbs -------------------------------------------------------

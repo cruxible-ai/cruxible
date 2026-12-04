@@ -3,8 +3,11 @@
 Start with ``cx = Cruxible.connect()``, then read: ``cx.orient()`` maps
 accepted state, ``cx.query(kind, ...)`` answers questions over it, ``cx.get(ref)``
 opens one thing, and the exported floor (``.cruxible/floor/current/``) is
-greppable. ``cx.world().describe()`` names every verb and the vocabulary;
-``cx.next(...)`` says what needs attention.
+greppable. ``cx.world()`` exposes typed kinds and ``w.write(...)`` (with drafted
+``w.note(...)``), ``cx.world().describe()`` names every verb and the vocabulary,
+``cx.rebind(...)`` and ``cx.attest(...)`` update citations and attestations,
+``cx.change_set()`` authors definitions and automation, and ``cx.next(...)``
+says what needs attention.
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ if TYPE_CHECKING:
         LocalEd25519ClaimAttestationSigner,
     )
     from cruxible_client.authoring.compact_query import CompactQuery, QueryNameError, QueryResult
+    from cruxible_client.authoring.procedures import Sequence as ProcedureSequence
     from cruxible_client.authoring.sdk import Cruxible, Prediction, PredictionSettlement
     from cruxible_client.authoring.sdk_types import (
         AbsentSubject,
@@ -71,16 +75,57 @@ if TYPE_CHECKING:
         WorldStructureError,
         WorldSubject,
     )
+    from cruxible_client.contracts._capture_decodings import (
+        CaptureCsvDecoding,
+        CaptureDecoding,
+        CaptureDecodingLimits,
+    )
     from cruxible_client.contracts.artifacts import (
         ArtifactIdentity,
         ArtifactLifecycle,
         ArtifactPin,
     )
+    from cruxible_client.contracts.authoring.inputs import (
+        CapabilityInput,
+        ContractFieldInput,
+        ContractInput,
+        LineInput,
+        ProcedureInput,
+        ProcedureMandateInput,
+        TriggerInput,
+    )
+    from cruxible_client.contracts.authoring.models import (
+        CaptureEventByNameWindow,
+        CaptureLandingByNameSchedule,
+        MandateConditionAuthoring,
+        MandateScopeAuthoring,
+        WindowCloseAuthoringSchedule,
+    )
+    from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
+    from cruxible_client.contracts.capture_layouts import CaptureLayout, LayoutRecordSet
     from cruxible_client.contracts.captures import CanonicalDuration
+    from cruxible_client.contracts.mandate_scope import (
+        MandateChanges,
+        MandateChangeScope,
+        MandateValueCondition,
+    )
     from cruxible_client.contracts.policies import (
         ClaimAdmissionPolicy,
         ClaimResolutionPolicy,
     )
+    from cruxible_client.contracts.procedures.acquisition_rules import LineAcquisitionRule
+    from cruxible_client.contracts.procedures.authored import (
+        ClaimsExpectBySpec,
+        ClaimsSubjectSpec,
+        ClaimTemplateSpec,
+        DedupeSpec,
+        FilterSpec,
+        ProcedureLimits,
+        ReturnFields,
+        ReturnFrom,
+    )
+    from cruxible_client.contracts.procedures.extract import ExtractField
+    from cruxible_client.contracts.procedures.line_specs import LineFindings
     from cruxible_client.contracts.procedures.models import (
         ProcedureBudget,
         ProcedureDefinition,
@@ -94,6 +139,7 @@ if TYPE_CHECKING:
         ShownObject,
         TruncatedText,
     )
+    from cruxible_client.contracts.refs import Ref, item_ref
     from cruxible_client.contracts.sources import (
         RemoteSourceSpec,
         SnapshotSourceSpec,
@@ -101,6 +147,11 @@ if TYPE_CHECKING:
         SourceListResponse,
         SourceRegistration,
         WorkspaceSourceSpec,
+    )
+    from cruxible_client.contracts.triggers import (
+        CadenceSchedule,
+        CronSchedule,
+        GenerationAcceptedSchedule,
     )
     from cruxible_client.contracts.write import (
         CaptureEvidence,
@@ -205,6 +256,44 @@ __all__ = [
     "ShownObject",
     "TruncatedText",
     "WholeValueUnavailable",
+    "CadenceSchedule",
+    "CapabilityInput",
+    "CaptureContractInputRecord",
+    "CaptureCsvDecoding",
+    "CaptureDecoding",
+    "CaptureDecodingLimits",
+    "CaptureEventByNameWindow",
+    "CaptureLandingByNameSchedule",
+    "CaptureLayout",
+    "ClaimTemplateSpec",
+    "ClaimsExpectBySpec",
+    "ClaimsSubjectSpec",
+    "ContractFieldInput",
+    "ContractInput",
+    "CronSchedule",
+    "DedupeSpec",
+    "ExtractField",
+    "FilterSpec",
+    "GenerationAcceptedSchedule",
+    "LayoutRecordSet",
+    "LineAcquisitionRule",
+    "LineFindings",
+    "LineInput",
+    "MandateChangeScope",
+    "MandateChanges",
+    "MandateConditionAuthoring",
+    "MandateScopeAuthoring",
+    "MandateValueCondition",
+    "ProcedureInput",
+    "ProcedureLimits",
+    "ProcedureMandateInput",
+    "ProcedureSequence",
+    "Ref",
+    "ReturnFields",
+    "ReturnFrom",
+    "TriggerInput",
+    "WindowCloseAuthoringSchedule",
+    "item_ref",
 ]
 
 __version__ = "0.6.5"
@@ -362,4 +451,79 @@ def __getattr__(name: str) -> Any:
         from cruxible_client.authoring import workspace
 
         return getattr(workspace, name)
+    if name == "ProcedureSequence":
+        from cruxible_client.authoring.procedures import Sequence
+
+        return Sequence
+    if name in {
+        "CapabilityInput",
+        "ContractFieldInput",
+        "ContractInput",
+        "LineInput",
+        "ProcedureInput",
+        "ProcedureMandateInput",
+        "TriggerInput",
+    }:
+        from cruxible_client.contracts.authoring import inputs as authoring_inputs
+
+        return getattr(authoring_inputs, name)
+    if name in {
+        "CaptureEventByNameWindow",
+        "CaptureLandingByNameSchedule",
+        "MandateConditionAuthoring",
+        "MandateScopeAuthoring",
+        "WindowCloseAuthoringSchedule",
+    }:
+        from cruxible_client.contracts.authoring import models as authoring_models
+
+        return getattr(authoring_models, name)
+    if name == "CaptureContractInputRecord":
+        from cruxible_client.contracts import capture_contract_inputs
+
+        return capture_contract_inputs.CaptureContractInputRecord
+    if name in {"CaptureCsvDecoding", "CaptureDecoding", "CaptureDecodingLimits"}:
+        from cruxible_client.contracts import _capture_decodings
+
+        return getattr(_capture_decodings, name)
+    if name in {"CaptureLayout", "LayoutRecordSet"}:
+        from cruxible_client.contracts import capture_layouts
+
+        return getattr(capture_layouts, name)
+    if name == "ExtractField":
+        from cruxible_client.contracts.procedures import extract
+
+        return extract.ExtractField
+    if name == "LineAcquisitionRule":
+        from cruxible_client.contracts.procedures import acquisition_rules
+
+        return acquisition_rules.LineAcquisitionRule
+    if name == "LineFindings":
+        from cruxible_client.contracts.procedures import line_specs
+
+        return line_specs.LineFindings
+    if name in {
+        "ClaimsExpectBySpec",
+        "ClaimsSubjectSpec",
+        "ClaimTemplateSpec",
+        "DedupeSpec",
+        "FilterSpec",
+        "ProcedureLimits",
+        "ReturnFields",
+        "ReturnFrom",
+    }:
+        from cruxible_client.contracts.procedures import authored
+
+        return getattr(authored, name)
+    if name in {"MandateChangeScope", "MandateChanges", "MandateValueCondition"}:
+        from cruxible_client.contracts import mandate_scope
+
+        return getattr(mandate_scope, name)
+    if name in {"Ref", "item_ref"}:
+        from cruxible_client.contracts import refs
+
+        return getattr(refs, name)
+    if name in {"CadenceSchedule", "CronSchedule", "GenerationAcceptedSchedule"}:
+        from cruxible_client.contracts import triggers
+
+        return getattr(triggers, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

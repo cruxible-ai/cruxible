@@ -1321,6 +1321,18 @@ _DESCRIBED_VERBS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
                 "w.note(FILE, text=..., about=[...])",
                 "draft a note for w.write (add because= to send now)",
             ),
+            (
+                'cx.rebind(claim, file="PATH#ANCHOR", because="...")',
+                "re-cite a drifted Claim without restating it",
+            ),
+            (
+                'cx.attest(claim, stance="affirms", signer=...)',
+                "append a signed attestation on an exact Claim",
+            ),
+            (
+                'cx.change_set(rationale="...")',
+                "author Contracts, Capabilities, Procedures, Lines, Mandates, Triggers",
+            ),
         ),
     ),
     ("Then:", (("cx.next(expiring_within=...)", "what needs attention"),)),

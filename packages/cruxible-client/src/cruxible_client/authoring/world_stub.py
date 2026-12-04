@@ -946,7 +946,13 @@ def render_world_stub(world: World) -> str:
         '#       b = w.<kind>["id"].edit(field=..., evidence=..., based_on=[...])'
         '  # opts: evidence, based_on, role, contend; or FileEvidence(file="PATH", lines=(10, 20))',
         '#       w.write(a, b, because="...")  # atomic write; because: 1 line <= 280 chars',
+        '#       n = w.note("notes.md", heading="...", text="...", about=[a])  '
+        '# batch in w.write(a, n, because="...")',
         '#       cx.get("kind/id", detail="dependents")  # or "kind/id#field" for blast radius',
+        '#       cx.rebind(claim, file="PATH#ANCHOR", because="...")  '
+        '# cx.attest(claim, stance="affirms", signer=...)',
+        '#       cx.change_set(rationale="...").contract(...).capability(...)'
+        ".procedure(...).line(...).submit()",
         "",
     ]
     return "\n".join(header) + "\n" + rendered
