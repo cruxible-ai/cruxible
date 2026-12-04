@@ -1280,23 +1280,6 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
         module="skills",
         attr="skills_group",
     ),
-    "docs": _group(
-        "Browse and search the user documentation bundled with this release.",
-        {
-            "list": _command("docs", "docs_list", "List the bundled user documentation."),
-            "show": _command(
-                "docs", "docs_show", "Show a bundled doc, its heading outline, or one section."
-            ),
-            "search": _command(
-                "docs", "docs_search", "Search bundled documentation with ranked, bounded excerpts."
-            ),
-            "path": _command(
-                "docs", "docs_path", "Print the local filesystem path to bundled documentation."
-            ),
-        },
-        module="docs",
-        attr="docs_group",
-    ),
     "secret": _group(
         "Manage local operator-custody Provider secrets.",
         {

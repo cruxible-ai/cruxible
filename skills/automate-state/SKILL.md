@@ -5,32 +5,24 @@ description: Author or adapt requested Cruxible Procedures, Lines, Triggers, Man
 
 # Automate state
 
-> Primary path: `cruxible` CLI, typed Python SDK (`cruxible python`, `cruxible stub --out .cruxible/world.pyi`), Workspace Floor (`.cruxible/floor/`), and offline docs (`cruxible docs list|show|search`). MCP is optional for MCP-only clients.
+> Start with `cruxible orient`, `cruxible next`, and `.cruxible/floor/`. Author through the typed Python SDK (`cruxible python`, typed by `.cruxible/world.pyi`). When you need exact syntax, grep the `Docs:` folder printed by `cruxible orient` with `rg` instead of dumping whole doc files.
 
 Procedures and Lines keep accepted state aligned with reality at zero LLM tokens so new Captures and observation Claims confirm standing beliefs or wake `cruxible next` for review.
 
-## 1. Inspect live definitions and docs first
+## 1. Inspect live state first
 
-- Check `cruxible orient`, `cruxible orient --section capabilities`, `cruxible next`, and `.cruxible/floor/changes/INDEX`.
-- Register governed inputs with `cruxible source add PATH...` (workspace/remote) or `cruxible source ingest PATH` (CAS snapshots up to 16 MiB).
-- Read exact construct rules offline with `cruxible docs show lines-and-automation --sections`, `cruxible docs show lines-and-automation#a-pure-provider-in-one-file`, or `cruxible docs search <query>`.
+- Run `cruxible orient` and `cruxible next`, and check `.cruxible/floor/`.
+- Grep the `Docs:` folder (`lines-and-automation.md`) and the `SDK doc:` file only for the specific construct or syntax you need.
 
 ## 2. Design boundaries
 
-- **Procedures** are deterministic graphs over accepted state (state taps) and versioned **capabilities** (never concrete providers). Keep complex parsing, filtering, experiments, and scoring in Python providers rather than large graphs.
-- **Lines** bind each capability slot to a provider operation under a **Mandate** ceiling. Facts copied from sources settle under observation Mandates; judgments always need review.
-- **Triggers** fire on time (cron/cadence), `capture_landing`, `generation_accepted`, or window close. **Runbooks** order Line runs and actions without widening authority.
+- **Procedures** are deterministic graphs over accepted state and versioned capabilities (never concrete providers). Keep parsing, filtering, experiments, and scoring in pure Python `@derive` providers rather than large graphs; return rich reports as Captures and store only coarse durable facts as Claims.
+- **Lines** bind capability slots to provider operations under a **Mandate** ceiling. Facts copied from sources may settle under an observation Mandate; judgments always need review.
+- **Triggers** and **Runbooks** schedule and sequence work without widening authority.
 
-## 3. Pure `@derive` providers and `cx.change_set(...)`
+## 3. Author, review, and roll out
 
-- Write pure computation as one Python file of `@derive` functions (`cruxible-provider-runtime>=0.6.0`), taking `CaptureView` inputs and returning `derived_capture` / `view.derive(...)` as a `procedure_output` Capture so rich reports stay Captures while Claims hold coarse durable facts.
-- Package and install from the workspace with `cruxible provider publish FILE` (or `--move` after an edit to register the new build and move Lines in one proposal, keeping observation settle and enablement when no operation widens). `--declares FILE` supplies only `contracts` and `capture_kinds`; capabilities are authored on the instance and must declare `pure`.
-- Author Contracts, `pure` Capabilities, CaptureContracts, Procedures (`ProcedureSequence`), Lines, Mandates, and Triggers atomically in Python via `cx.change_set(rationale=...)` with `.contract(...)`, `.capability(...)`, `.capture_contract(...)`, `.procedure(...)`, `.line(...)`, `.procedure_mandate(...)`, and `.trigger(...)` using top-level `cruxible_client` exports.
-
-## 4. Review, grants, and rollout
-
-- Kit automation templates are inert until tailored and submitted. Never self-approve: an independent `reviewer` principal inspects `cruxible proposal review ID` (`--json` is compact by default; expand with `--include-changes` or `--expand all`) and approves.
-- After acceptance, run `cruxible runbook preview <start>`, then `cruxible runbook run <start>` when authorized.
-- Grant observation settle explicitly (`cruxible line grant LINE --settle-observations`, or `scope: "observations"` with span `expires: "90d"`) and enable scheduled execution separately (`cruxible line enable LINE... --runbook RUNBOOK`).
-
-Follow the [copy-in rule](references/copy-in.md), [guarded edits](references/concurrent-edits.md), and [governance](references/governance-flow.md).
+- Author contracts, capabilities, Procedures, Lines, Mandates, and Triggers through the typed Python SDK (`cruxible python`), and package pure Python providers from the workspace. For a new provider, publish and register its build before submitting the Line that binds it.
+- Kit automation templates are inert until tailored and independently reviewed. Never approve your own proposal; an independent `reviewer` principal inspects the exact candidate before approving.
+- Preview before running, and grant observation settle and enable scheduled execution as separate deliberate steps.
+- Follow the [copy-in rule](references/copy-in.md), [guarded edits](references/concurrent-edits.md), and [governance](references/governance-flow.md).

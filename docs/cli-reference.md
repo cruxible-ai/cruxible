@@ -770,43 +770,12 @@ with `--claude`, or to `DIR/<name>/` with `--dir`. A folder that already holds
 the same files is reported `unchanged`. A folder with other content is
 `skipped` and the command exits 1, unless `--force` replaces the folder whole,
 so no file of another release survives. `--dry-run` reports the outcomes and
-writes nothing. `--json` prints the package version, the target directory and
-each skill's path, outcome and digest (`sha256:` over every file's path and
-digest). Like `mcp`, it reads no root options or remembered context.
-
-## docs
-
-```text
-cruxible docs list [--json]
-cruxible docs show DOC [--section HEADING_OR_SLUG | --sections] [--json]
-cruxible docs search QUERY [--doc DOC] [--limit N] [--max-chars N] [--json]
-cruxible docs path [DOC] [--json]
-```
-
-Browses and searches the 23 user Markdown guides bundled inside the installed
-`cruxible` package. Runs completely offline with no network, no daemon, and no
-initialized workspace, always matching the running CLI version. Like `skills`,
-it reads no root options or remembered context.
-
-- `cruxible docs list` prints each bundled doc's slug, filename, line and byte
-  size, title, and top-level (`##`) sections (`--json` emits the structured
-  index and local root path).
-- `cruxible docs show DOC` prints one bundled doc. `DOC` accepts a slug
-  (`lines-and-automation`), filename (`lines-and-automation.md`), or
-  `DOC#SECTION` shorthand. Pass `--sections` to inspect the `#`/`##`/`###`
-  heading outline with 1-indexed line numbers and GitHub-style slugs before
-  reading large files such as `cli-reference`. Pass `--section HEADING_OR_SLUG`
-  (or `DOC#SECTION`) to extract only that section down to the next equal or
-  shallower heading (matching exact slug, case-insensitive title, or
-  unambiguous substring, and listing available sections on unknown or ambiguous
-  queries).
-- `cruxible docs search QUERY` runs a case-insensitive multi-word search across
-  all bundled docs (or one `--doc` filter), ranking title and heading matches
-  ahead of body matches and returning bounded excerpts (`--limit 10`,
-  `--max-chars 240` by default) with doc slug, enclosing section, line number,
-  and match kind.
-- `cruxible docs path [DOC]` prints the absolute local path to the bundled docs
-  directory or to one bundled Markdown file.
+writes nothing. `--json` prints the package version, the target directory, the
+bundled offline Markdown docs directory (`docs_dir`), the Python SDK reference
+path (`sdk_doc`), and each skill's path, outcome and digest (`sha256:` over
+every file's path and digest). Human output also prints `docs: <path>` and
+`sdk doc: <path>` for local `rg`/`grep`. Like `mcp`, it reads no root options
+or remembered context.
 
 ## hook
 

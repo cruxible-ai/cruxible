@@ -2,8 +2,8 @@
   "format": "playbill-served-surface-v1",
   "succession": {
     "ratified_by": "maintainer",
-    "register_entry": "2026-12-03:dd-070-mk4-hold-and-fix-cut:b2-bundled-docs-cli",
-    "surface_digest": "sha256:4b852c68a0ce4b6650bb6c6d695617cd604d5e5764245fca91010f0ed565b257"
+    "register_entry": "2026-12-04:dd-070-mk4-hold-and-fix-cut:remove-docs-cli-expose-md-folder",
+    "surface_digest": "sha256:2becaae96a905bb812ae66b25eed757db1a21fbe6cab8d0d0b40cd5f2ae96060"
   },
   "surface": {
     "cli_leaves": [
@@ -259,26 +259,6 @@
         ],
         "command": "credential rotate",
         "delegate": "cruxible_core.cli.commands.credentials.rotate_cmd"
-      },
-      {
-        "client_operations": [],
-        "command": "docs list",
-        "delegate": "cruxible_core.cli.commands.docs.docs_list"
-      },
-      {
-        "client_operations": [],
-        "command": "docs path",
-        "delegate": "cruxible_core.cli.commands.docs.docs_path"
-      },
-      {
-        "client_operations": [],
-        "command": "docs search",
-        "delegate": "cruxible_core.cli.commands.docs.docs_search"
-      },
-      {
-        "client_operations": [],
-        "command": "docs show",
-        "delegate": "cruxible_core.cli.commands.docs.docs_show"
       },
       {
         "client_operations": [

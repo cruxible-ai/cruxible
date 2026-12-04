@@ -5,59 +5,28 @@ description: Define or extend Cruxible vocabulary and evidence-backed values for
 
 # Create state
 
-> Primary path: `cruxible` CLI, typed Python SDK (`cruxible python`, `cruxible stub --out .cruxible/world.pyi`), Workspace Floor (`.cruxible/floor/`), and offline docs (`cruxible docs list|show|search`). MCP is optional for MCP-only clients.
+> Start with `cruxible orient`, `cruxible next`, and `.cruxible/floor/`. Write through the typed Python SDK (`cruxible python`, typed by `.cruxible/world.pyi`). When you need exact syntax, grep the `Docs:` folder printed by `cruxible orient` with `rg` instead of dumping whole doc files.
 
-## 1. Introspect live state before writing
+## 1. Inspect live state before writing
 
-Do not guess kinds, fields, or enum values from memory:
+- Run `cruxible orient` and `cruxible next`, and inspect `.cruxible/floor/` and `.cruxible/world.pyi`.
+- Never guess kinds, fields, or enum values from memory. Reuse accepted Claims instead of re-deriving settled facts.
 
-- Run `cruxible orient`, `cruxible next`, and `cruxible get ClaimType:NAME` (or `cx.world().describe()` in Python).
-- Browse `.cruxible/floor/current/<kind>/INDEX` and `.cruxible/floor/changes/INDEX` (last 25 accepted generations newest-first).
-- Address single-live-Claim slots as `kind/id#field` (or 12-hex `CLM-` handles; `--full-ids` for 32-hex). Reuse accepted Claims instead of re-deriving settled facts.
-- Use offline docs for syntax and rules: `cruxible docs show evolving-your-vocabulary`, `cruxible docs show documents-and-notes`, `cruxible docs show evidence-and-admission`, or `cruxible docs search <query>`.
+## 2. Decide what belongs in state
 
-## 2. Vocabulary, sources, and boundaries
+- Apply [copy-in](references/copy-in.md) and [data readiness](references/data-readiness.md) before copying external data into Claims.
+- Keep prose in workspace Markdown or linked notes; keep typed Claims small and durable.
+- Register files or snapshots as governed sources rather than duplicating raw material.
 
-- Evolve kinds and fields in `.cruxible/vocabulary.yaml` (`cruxible vocabulary export|plan|apply`); omitted entries stay untouched.
-- Apply the [copy-in rule](references/copy-in.md) and [data readiness](references/data-readiness.md) before copying external data into Claims. Keep reasoning in Markdown sections/notes linked to Subjects or cited as evidence.
-- Manage governed sources in the ledger with `cruxible source add PATH...` (workspace/remote) and `cruxible source ingest PATH` (CAS-backed snapshots up to 16 MiB); `.cruxible/files.yaml` is an optional declarative view (`cruxible source export|plan|apply`).
+## 3. Write atomically through the typed Python SDK
 
-## 3. Write atomically with the typed Python SDK
+- Prefer `cruxible python` against `cx.world()` (typed by `.cruxible/world.pyi`) for multi-change writes, new Subjects, and linked notes.
+- For new kinds or fields, grep the `SDK doc:` file from `cruxible orient` for `Defining a vocabulary`.
+- Dry-run first, confirm verdicts are supported and inspect blast radius, then commit.
 
-Use `cruxible python` with `cx.world()` for multi-change writes, Subject creation (`w.<kind>.define(...)`), and same-write Note linking (`w.note(..., about=[draft])`). Check scripts against the instance vocabulary with `cruxible python --check script.py` (and refresh `.cruxible/world.pyi` via `cruxible stub --out .cruxible/world.pyi`):
+## 4. Provenance, drift, and governance
 
-```python
-from typing import TYPE_CHECKING, cast
-
-from cruxible_client import Cruxible, FileEvidence
-
-if TYPE_CHECKING:
-    from world import World  # refresh with `cruxible stub --out .cruxible/world.pyi`
-
-with Cruxible.connect() as cx:
-    w = cast("World", cx.world())
-    item = w.app.decision.define(slug="primary-db").set(
-        ruling="PostgreSQL 16",
-        evidence=FileEvidence(file="docs/ARCHITECTURE.md#PostgreSQL 16"),
-    )
-    note = w.note(
-        "docs/decisions.md",
-        heading="primary-db rationale",
-        under=("Decisions",),
-        text="Chosen for concurrent writers and transactional durability.",
-        about=[item],
-    )
-    print(w.write(item, note, because="Record primary-db decision and note", dry_run=True))
-```
-
-Dry-run first (`dry_run=True`), verify verdicts are `supported`, inspect `WriteOutcome.blast_radius`, then commit. For shell-only single writes, use `cruxible set|add|retire|write`.
-
-## 4. Provenance, drift, and attestations
-
-- **Positive vs. negative Claims:** cite exact bytes (`FileEvidence`, `SectionEvidence`, or `cx.section(...)`) for positive observations and rulings. For negative Claims ("no matches in `src/`"), cite a complete scan Capture (`matches: []`); an incomplete or unrun scan is `unknown`.
-- **Impact checks:** run `cruxible backlinks --file PATH` (or `--section FILE#Heading/Path`) before editing cited files, and `cruxible get kind/id#field --detail dependents` before revising foundational Claims.
-- **Drifted citations (`citation_drifted`):** inspect the updated passage, then clear drift with `cruxible rebind` (`cx.rebind(...)`), revise the Claim, or retire it.
-- **Stale dependencies (`claim_dependency_stale`):** pin judgments with `--based-on` (`based_on=[draft.pin("field")]`). When an upstream Claim changes, inspect the upstream change first (`cruxible get ... --detail dependents` / `why`), then revise and re-pin with `--based-on` (or `--clear-based-on`) or retire the Claim.
-- **Attestations (`claim attest`):** use `cruxible claim attest CLAIM --contradict --capture CAP-...` (or `--support` / `--unsure` / `--because`) ONLY to record signed examination or contradiction. `claim attest` never rebinds drifted citations and never refreshes `based-on` pins.
-
-Follow [guarded edits](references/concurrent-edits.md) and [governance](references/governance-flow.md); never self-approve (`reviewer` principal approves). Report accepted references and coordinate, or pending proposals. Hand live reality checks to `automate-state`.
+- **Positive vs. negative Claims:** cite exact passages or sections for positive observations and rulings. For negative Claims ("no matches in `src/`"), cite a complete scan Capture; an unrun or incomplete scan is `unknown`.
+- **Dependencies and drift:** pin judgments to the upstream Claims they rest on so edits wake only affected dependents in `cruxible next`. Inspect drifted citations before rebinding, revising, or retiring; inspect changed dependencies before revising and re-pinning or retiring.
+- **Attestations:** record signed examination or contradiction only when requested. Attestations never rebind drifted citations or refresh dependency pins.
+- Follow [guarded edits](references/concurrent-edits.md) and [governance](references/governance-flow.md). Never self-approve; an independent `reviewer` reviews and approves. Hand repeatable automation to `automate-state`.

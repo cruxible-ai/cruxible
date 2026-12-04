@@ -32,8 +32,14 @@ def _allowlisted_doc_paths(root: Path) -> tuple[str, ...]:
             key
             for mapping in (wheel_fi, sdist_fi)
             if isinstance(mapping, dict)
-            for key in mapping
-            if isinstance(key, str) and key.startswith("docs/")
+            for key, dest in mapping.items()
+            if isinstance(key, str)
+            and isinstance(dest, str)
+            and (
+                key.startswith("docs/")
+                or dest.startswith("cruxible_core/bundled_docs/")
+                or key == "packages/cruxible-client/README.md"
+            )
         }
     )
     if not paths:

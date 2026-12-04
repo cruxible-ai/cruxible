@@ -33,8 +33,9 @@ SKILL_SHARED_REFS: dict[str, tuple[str, ...]] = {
     "survey": ("copy-in.md", "governance-flow.md"),
 }
 #: Core docs copied into each skill's own ``references/`` directory.
-#: Kept empty now that all 23 user docs ship offline in the wheel via
-#: ``cruxible docs``; ``BUNDLED_DOCS`` still populate ``plugins/cruxible/docs/``.
+#: Kept empty now that all 24 user/SDK docs ship as plain Markdown files inside
+#: the wheel (``cruxible_core/bundled_docs/``, reported by ``cruxible orient``);
+#: ``BUNDLED_DOCS`` still populate ``plugins/cruxible/docs/``.
 SKILL_BUNDLED_DOCS: dict[str, tuple[str, ...]] = {
     "adopt-kit": (),
     "automate-state": (),

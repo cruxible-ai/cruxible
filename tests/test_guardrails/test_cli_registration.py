@@ -34,14 +34,13 @@ def _command_modules() -> list[ModuleType]:
     # stdio MCP entry that registry launchers reach through ``cruxible mcp``,
     # `cruxible console` (the read-only console listener), `cruxible python`
     # (the SDK script runner and checker), `cruxible skills` (the bundled agent
-    # skills), `cruxible docs` (the bundled user docs), `cruxible hook` (the
-    # coding-agent session hook), and their shared formatting/dispatch helper.
+    # skills), `cruxible hook` (the coding-agent session hook), and their shared
+    # formatting/dispatch helper.
     assert {module.__name__.rsplit(".", 1)[-1] for module in modules} == {
         "_common",
         "console",
         "context",
         "credentials",
-        "docs",
         "mcp",
         "playbill",
         "python_runner",
@@ -116,9 +115,8 @@ def test_every_command_registered_on_a_group_is_in_the_lazy_cli_map() -> None:
     # `vocabulary` (the vocabulary file) one more; `curation` left with 0.5.0.
     # `skills` (the bundled agent skills) adds one; `hook` (the session-start
     # attention hook) adds one; `secret` (local Provider secret custody) adds one;
-    # `source` (governed source registry) adds one; `docs` (offline bundled docs)
-    # adds one.
-    assert len(groups) == 36, f"expected 36 Cruxible/host groups, found {len(groups)}"
+    # `source` (governed source registry) adds one.
+    assert len(groups) == 35, f"expected 35 Cruxible/host groups, found {len(groups)}"
 
     problems: list[str] = []
     for group, origin in groups:
@@ -161,9 +159,9 @@ def test_every_command_defined_in_the_commands_package_is_reachable() -> None:
     # `kit adopt` and `kit run`; `skills list|install` add two; `hook
     # session-start|install` add two; `secret set|list|remove` add three;
     # `source ingest|add|remove|list|show|export|plan|apply` add eight while
-    # `files add|remove` leave (+6 net); `docs list|show|search|path` add four.
-    assert len(leaf_claims) == 139, (
-        f"expected 139 Cruxible/host leaf commands, found {len(leaf_claims)}"
+    # `files add|remove` leave (+6 net).
+    assert len(leaf_claims) == 135, (
+        f"expected 135 Cruxible/host leaf commands, found {len(leaf_claims)}"
     )
 
     reachable = set(leaf_claims)

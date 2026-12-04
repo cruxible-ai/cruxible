@@ -43,12 +43,13 @@ the project's own state instance.
 - **Scope-backed evidence guidance for negative Claims:** documented
   scope-backed Capture patterns for negative and reachability assertions in
   `docs/evidence-and-admission.md` and `docs/security-walkthrough.md`.
-- **Wheel-bundled user documentation and offline `cruxible docs` CLI:** bundled
-  the 23 tracked user Markdown guides under `docs/` inside the `cruxible` wheel
-  and sdist (validated by a Hatch build hook so `docs/dev/` and non-regular
-  files never ship) and added offline `cruxible docs list|show|search|path`
-  with heading-level `--sections`/`--section` slicing and bounded search
-  excerpts.
+- **Wheel-bundled plain Markdown user and SDK docs:** bundled the 23 tracked
+  user Markdown guides under `docs/` plus `packages/cruxible-client/README.md`
+  (as `python-sdk.md`) inside the `cruxible` wheel and sdist as plain `.md`
+  files (validated by a Hatch build hook so `docs/dev/` and non-regular files
+  never ship) and surfaced their local directory and Python SDK reference paths
+  in `cruxible orient` and `cruxible skills install` for direct `rg`/`grep`
+  lookup without dumping whole files into agent context.
 - **Same-write Subject creation and Note linking:** `AboutChange.subjects`,
   `NoteAuthoringPayload.about_creations`, and `World.write` (`w.note(...)`)
   now link newly created minted or keyed Subjects to a Note in one atomic
@@ -74,10 +75,11 @@ the project's own state instance.
   (and additive `include_changes`/`include_blast_radius` service/HTTP/MCP
   flags).
 - **Slimmer, schema-independent core skills:** slimmed all five core `SKILL.md`
-  files (-48% bytes) and removed bulky per-skill doc duplicates (-78% total
-  `skills/` size) in favor of live introspection (`orient`, `next`,
-  `cx.world()`, `cruxible stub`, `cruxible python --check`) and offline
-  `cruxible docs`, and refreshed `plugins/cruxible/` mirrors.
+  files and shared references into command-minimal, schema-independent
+  governance pointers built around `cruxible orient`, `cruxible next`,
+  `.cruxible/floor/`, the typed Python SDK (`cruxible python`,
+  `.cruxible/world.pyi`), and grepping the bundled `Docs:` folder, and
+  refreshed `plugins/cruxible/` mirrors.
 - **Inspect-first `next` repairs for `claim_dependency_stale`:** prioritized
   read/inspect repairs before re-pinning and ensured many-valued Claim repair
   commands emit unambiguous 12-hex `CLM-` handles.

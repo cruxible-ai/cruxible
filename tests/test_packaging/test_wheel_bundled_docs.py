@@ -6,14 +6,17 @@ from a copied project tree containing a sentinel ``docs/dev/secret.md`` and
 checks from a fresh temporary working directory outside the repository checkout:
 
 1. Verifies the sdist and wheel carry exactly the 23 tracked user Markdown docs
-   and zero ``docs/dev/`` or ``docs/assets/`` files.
-2. Runs ``cruxible docs list|show|search|path`` completely offline with no
-   daemon and no initialized workspace.
+   plus ``packages/cruxible-client/README.md`` (as ``python-sdk.md`` in the
+   wheel) and zero ``docs/dev/`` or ``docs/assets/`` files.
+2. Verifies ``cruxible docs`` is not registered, and that ``cruxible skills
+   install --json`` exposes the installed ``docs_dir`` and ``sdk_doc`` paths
+   completely offline with no daemon and no initialized workspace.
 3. Runs ``cruxible skills install --dir <tmp>`` from the installed wheel.
-4. Imports the 0.7.0 Python automation SDK surface from the installed wheel and
-   exercises ``cx.change_set().contract(...).capability(...)`` plus atomic
-   ``w.write(draft, w.note(..., about=[draft]))`` through ``cruxible python``
-   against a scratch local daemon started from the installed wheel.
+4. Imports the 0.7.0 Python automation SDK surface from the installed wheel,
+   verifies ``cruxible orient`` prints the venv ``Docs:`` and ``SDK doc:``
+   paths, and exercises ``cx.change_set().contract(...).capability(...)`` plus
+   atomic ``w.write(draft, w.note(..., about=[draft]))`` through ``cruxible
+   python`` against a scratch local daemon started from the installed wheel.
 """
 
 from __future__ import annotations
@@ -31,7 +34,7 @@ from pathlib import Path
 import pytest
 
 from cruxible_core.agent_skills import CORE_SKILL_NAMES
-from cruxible_core.bundled_docs import BUNDLED_DOC_NAMES
+from cruxible_core.bundled_docs import BUNDLED_DOC_NAMES, USER_DOC_NAMES
 from tests.support.short_temporary_root import short_temporary_directory
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -319,7 +322,7 @@ def installed_wheel(built_artifacts: BuiltArtifacts) -> InstalledWheelEnv:
     )
 
 
-def test_built_sdist_and_wheel_carry_exact_23_user_docs_and_no_dev_or_assets(
+def test_built_sdist_and_wheel_carry_exact_24_docs_and_no_dev_or_assets(
     built_artifacts: BuiltArtifacts,
 ) -> None:
     with tarfile.open(built_artifacts.sdist) as archive:
@@ -332,9 +335,10 @@ def test_built_sdist_and_wheel_carry_exact_23_user_docs_and_no_dev_or_assets(
         name for name in wheel_names if name.startswith("cruxible_core/bundled_docs/")
     )
 
-    assert sdist_docs == [f"docs/{name}" for name in BUNDLED_DOC_NAMES]
+    assert sdist_docs == [f"docs/{name}" for name in USER_DOC_NAMES]
+    assert "packages/cruxible-client/README.md" in sdist_names
     assert wheel_docs == [f"cruxible_core/bundled_docs/{name}" for name in BUNDLED_DOC_NAMES]
-    assert len(wheel_docs) == 23
+    assert len(wheel_docs) == 24
     assert not any("docs/dev" in name or "secret.md" in name for name in sdist_names)
     assert not any("docs/assets" in name for name in sdist_names)
     assert not any("dev/" in name or "secret.md" in name for name in wheel_names)
@@ -355,8 +359,11 @@ def test_build_hook_refuses_symlinked_or_directory_doc_inputs(tmp_path: Path) ->
     clean.mkdir()
     shutil.copy2(REPO_ROOT / "pyproject.toml", clean / "pyproject.toml")
     (clean / "docs").mkdir()
-    for name in BUNDLED_DOC_NAMES:
+    for name in USER_DOC_NAMES:
         (clean / "docs" / name).write_text("# doc\n", encoding="utf-8")
+    sdk_readme = clean / "packages" / "cruxible-client" / "README.md"
+    sdk_readme.parent.mkdir(parents=True)
+    sdk_readme.write_text("# Python SDK\n", encoding="utf-8")
     validate(clean)
 
     # Symlinked doc file fails.
@@ -373,6 +380,16 @@ def test_build_hook_refuses_symlinked_or_directory_doc_inputs(tmp_path: Path) ->
     target.mkdir()
     with pytest.raises(RuntimeError, match="regular file"):
         validate(clean)
+    target.rmdir()
+    target.write_text("# doc\n", encoding="utf-8")
+
+    # Symlinked Python SDK README fails.
+    sdk_readme.unlink()
+    os.symlink(outside, sdk_readme)
+    with pytest.raises(RuntimeError, match="symbolic link"):
+        validate(clean)
+    sdk_readme.unlink()
+    sdk_readme.write_text("# Python SDK\n", encoding="utf-8")
 
     # Symlinked docs/ directory fails.
     shutil.rmtree(clean / "docs")
@@ -399,10 +416,23 @@ def test_build_hook_refuses_symlinked_or_directory_doc_inputs(tmp_path: Path) ->
         shutil.copytree(REPO_ROOT / "src", bad / "src", ignore=_IGNORE)
         shutil.copytree(REPO_ROOT / "skills", bad / "skills", ignore=_IGNORE)
         shutil.copytree(REPO_ROOT / "docs", bad / "docs", ignore=_IGNORE)
+        shutil.copytree(
+            REPO_ROOT / "packages" / "cruxible-client",
+            bad / "packages" / "cruxible-client",
+            ignore=_IGNORE,
+        )
         (bad / "docs" / "index.md").unlink()
         os.symlink(outside, bad / "docs" / "index.md")
         failed = subprocess.run(
-            [uv, "build", "--sdist", "--out-dir", str(tmp_path / "bad-out")],
+            [
+                uv,
+                "build",
+                "--package",
+                "cruxible",
+                "--sdist",
+                "--out-dir",
+                str(tmp_path / "bad-out"),
+            ],
             cwd=bad,
             capture_output=True,
             text=True,
@@ -412,8 +442,9 @@ def test_build_hook_refuses_symlinked_or_directory_doc_inputs(tmp_path: Path) ->
         assert "symbolic link" in (failed.stdout + failed.stderr)
 
 
-def test_installed_wheel_docs_cli_runs_offline_outside_checkout(
+def test_installed_wheel_exposes_plain_bundled_docs_and_has_no_docs_cli(
     installed_wheel: InstalledWheelEnv,
+    tmp_path: Path,
 ) -> None:
     env = _clean_env(
         {
@@ -425,46 +456,35 @@ def test_installed_wheel_docs_cli_runs_offline_outside_checkout(
     cwd = installed_wheel.outside_cwd
     venv_root = installed_wheel.venv.resolve()
 
-    listed = _run([cli_bin, "docs", "list", "--json"], cwd=cwd, env=env)
-    list_payload = json.loads(listed.stdout)
-    assert list_payload["count"] == 23
-    assert [row["name"] for row in list_payload["docs"]] == list(BUNDLED_DOC_NAMES)
-    docs_root = Path(list_payload["root"]).resolve()
+    # The CLI no longer ships a `cruxible docs` printer subcommand.
+    missing = subprocess.run(
+        [cli_bin, "docs"],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert missing.returncode != 0
+    assert "No such command 'docs'" in (missing.stdout + missing.stderr)
+
+    # `skills install --json` reports the plain bundled_docs directory inside the wheel venv.
+    installed = _run(
+        [cli_bin, "skills", "install", "--dir", str(tmp_path / "s"), "--json"],
+        cwd=cwd,
+        env=env,
+    )
+    payload = json.loads(installed.stdout)
+    docs_root = Path(payload["docs_dir"]).resolve()
+    sdk_doc = Path(payload["sdk_doc"]).resolve()
     assert docs_root.is_relative_to(venv_root)
     assert not docs_root.is_relative_to(REPO_ROOT.resolve())
-
-    outline = _run([cli_bin, "docs", "show", "cli-reference", "--sections"], cwd=cwd, env=env)
-    assert "[#docs]" in outline.stdout
-    assert "[#skills]" in outline.stdout
-    assert "[#proposal]" in outline.stdout
-
-    sliced = _run(
-        [
-            cli_bin,
-            "docs",
-            "show",
-            "lines-and-automation",
-            "--section",
-            "A pure provider in one file",
-        ],
-        cwd=cwd,
-        env=env,
+    assert sdk_doc == docs_root / "python-sdk.md"
+    assert sorted(p.name for p in docs_root.glob("*.md")) == list(BUNDLED_DOC_NAMES)
+    assert "never Capabilities" in (docs_root / "lines-and-automation.md").read_text(
+        encoding="utf-8"
     )
-    assert sliced.stdout.startswith("## A pure provider in one file\n")
-    assert "never Capabilities" in sliced.stdout
-    assert "## Recovering missed work" not in sliced.stdout
-
-    searched = _run(
-        [cli_bin, "docs", "search", "based-on", "--limit", "5", "--json"],
-        cwd=cwd,
-        env=env,
-    )
-    search_payload = json.loads(searched.stdout)
-    assert 1 <= len(search_payload["hits"]) <= 5
-    assert all(len(hit["excerpt"]) <= 240 for hit in search_payload["hits"])
-
-    path_out = _run([cli_bin, "docs", "path"], cwd=cwd, env=env)
-    assert Path(path_out.stdout.strip()).resolve() == docs_root
+    assert "Defining a vocabulary" in sdk_doc.read_text(encoding="utf-8")
 
 
 def test_installed_wheel_skills_install_runs_outside_checkout(
@@ -520,6 +540,19 @@ def test_installed_wheel_070_sdk_end_to_end_against_scratch_daemon(
         init_payload = json.loads(init_res.stdout)
         assert init_payload["instance_id"].startswith("inst_")
         assert sock.exists()
+
+        # `cruxible orient` reports the packaged plain-Markdown Docs directory and SDK doc.
+        oriented = _run([cli_bin, "orient"], cwd=workspace, env=env)
+        docs_line = next(line for line in oriented.stdout.splitlines() if line.startswith("Docs: "))
+        sdk_doc_line = next(
+            line for line in oriented.stdout.splitlines() if line.startswith("SDK doc: ")
+        )
+        oriented_docs = Path(docs_line.removeprefix("Docs: ").split(" (", 1)[0]).resolve()
+        oriented_sdk_doc = Path(sdk_doc_line.removeprefix("SDK doc: ").strip()).resolve()
+        assert oriented_docs.is_relative_to(installed_wheel.venv.resolve())
+        assert oriented_sdk_doc == oriented_docs / "python-sdk.md"
+        assert oriented_sdk_doc.is_file()
+        assert (oriented_docs / "lines-and-automation.md").is_file()
 
         script = workspace / "smoke_070.py"
         script.write_text(_SDK_SMOKE_SCRIPT, encoding="utf-8")

@@ -1510,6 +1510,24 @@ def orient(
         if (workspace_root / WORLD_STUB_PATH).is_file():
             # The typed authoring surface, when this folder has its vocabulary stub.
             click.echo(f"SDK: cruxible python SCRIPT (types: {WORLD_STUB_PATH})")
+    from cruxible_core.bundled_docs import (
+        DocBundleError,
+        bundled_docs_root,
+        bundled_python_sdk_doc,
+    )
+
+    try:
+        docs_root = bundled_docs_root().resolve()
+    except DocBundleError:
+        docs_root = None
+    try:
+        sdk_doc = bundled_python_sdk_doc()
+    except DocBundleError:
+        sdk_doc = None
+    if docs_root is not None:
+        click.echo(f"Docs: {docs_root} (grep with rg; do not cat whole files)")
+    if sdk_doc is not None:
+        click.echo(f"SDK doc: {sdk_doc}")
 
 
 # -- backlinks ----------------------------------------------------------------

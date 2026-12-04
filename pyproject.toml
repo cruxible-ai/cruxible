@@ -120,9 +120,10 @@ artifacts = ["src/cruxible_core/console_dist/**"]
 "skills/automate-state" = "cruxible_core/bundled_skills/automate-state"
 "skills/adopt-kit" = "cruxible_core/bundled_skills/adopt-kit"
 "skills/review-state" = "cruxible_core/bundled_skills/review-state"
-# The 23 git-tracked user Markdown docs ship inside the wheel (read offline by
-# `cruxible docs` through cruxible_core.bundled_docs). Explicitly enumerated so
-# untracked docs/dev/ notes and docs/assets/ never enter the wheel.
+# The 23 git-tracked user Markdown docs plus the Python SDK reference ship as
+# plain Markdown files inside the wheel (exposed via cruxible_core.bundled_docs
+# for local grep/rg). Explicitly enumerated so untracked docs/dev/ notes and
+# docs/assets/ never enter the wheel.
 "docs/architecture.md" = "cruxible_core/bundled_docs/architecture.md"
 "docs/asking-questions.md" = "cruxible_core/bundled_docs/asking-questions.md"
 "docs/building-team-knowledge.md" = "cruxible_core/bundled_docs/building-team-knowledge.md"
@@ -146,13 +147,14 @@ artifacts = ["src/cruxible_core/console_dist/**"]
 "docs/review-and-governance.md" = "cruxible_core/bundled_docs/review-and-governance.md"
 "docs/security-walkthrough.md" = "cruxible_core/bundled_docs/security-walkthrough.md"
 "docs/upgrading.md" = "cruxible_core/bundled_docs/upgrading.md"
+"packages/cruxible-client/README.md" = "cruxible_core/bundled_docs/python-sdk.md"
 
 [tool.hatch.build.targets.sdist]
 # `uv build` makes the wheel from the sdist, so the sdist must carry it too.
 artifacts = ["src/cruxible_core/console_dist/**"]
 # Exclude everything under docs/ by default so docs/dev/, docs/assets/, and any
 # local scratch files never leak into the sdist; force-include only the 23
-# tracked user Markdown docs below.
+# tracked user Markdown docs and Python SDK README below.
 exclude = ["/docs/**"]
 
 [tool.hatch.build.targets.sdist.force-include]
@@ -179,6 +181,7 @@ exclude = ["/docs/**"]
 "docs/review-and-governance.md" = "docs/review-and-governance.md"
 "docs/security-walkthrough.md" = "docs/security-walkthrough.md"
 "docs/upgrading.md" = "docs/upgrading.md"
+"packages/cruxible-client/README.md" = "packages/cruxible-client/README.md"
 
 [tool.uv.workspace]
 members = ["packages/cruxible-client"]

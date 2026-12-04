@@ -167,20 +167,12 @@ it whole. The MCP server also serves these skills, and any installed kit's
 skills, to hosts that implement the MCP Skills extension (see
 [MCP tools](mcp-tools.md#skills)).
 
-The 23 user Markdown guides ship inside the `cruxible` package too, readable
-completely offline with no daemon and no initialized workspace:
-
-~~~bash
-cruxible docs list
-cruxible docs show cli-reference --sections
-cruxible docs show lines-and-automation#a-pure-provider-in-one-file
-cruxible docs search "based-on" --limit 5
-cruxible docs path
-~~~
-
-Use `--sections` before reading large references like `cli-reference`, and
-`--section` (or `DOC#SECTION`) or `cruxible docs search` to pull only the
-relevant passage into context.
+The 23 user Markdown guides plus the Python SDK reference (`python-sdk.md`)
+ship as plain Markdown files inside the installed `cruxible` package. Both
+`cruxible orient` and `cruxible skills install` print the docs directory and
+resolved Python SDK doc path (`Docs: <path>`, `SDK doc: <path>`) so agents can
+search them offline with `rg` or `grep` and read only the matching lines
+instead of dumping whole documents into context.
 
 `survey` assesses a project with no instance or kit yet, `adopt-kit` starts
 from a kit, and `create-state`, `automate-state` and `review-state` cover the
