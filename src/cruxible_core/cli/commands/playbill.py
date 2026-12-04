@@ -6994,13 +6994,24 @@ def _principal_successor(
         if target is None:
             raise click.ClickException(f"Unknown Cruxible principal: {target_id}")
         require_authoring_compatibility(client)
+        from cruxible_core.governance.keys import validate_client_principal_key_target
+
         successor_custody = Path(key_dir).expanduser()
+        forbidden = _custody_forbidden_roots()
+        # Validate forbidden roots and custody target BEFORE creating any
+        # directory or lock file inside successor_custody.
+        validate_client_principal_key_target(
+            successor_custody,
+            principal_id=target_id,
+            kind=target.kind,
+            forbidden_roots=forbidden,
+        )
         with _principal_add_custody_lock(successor_custody, target_id) as (_lock_path, dir_fd):
             material = generate_client_principal_key(
                 successor_custody,
                 principal_id=target_id,
                 kind=target.kind,
-                forbidden_roots=_custody_forbidden_roots(),
+                forbidden_roots=forbidden,
                 dir_fd=dir_fd,
             )
             generated.append((instance_id, material))

@@ -254,7 +254,7 @@ def remove_client_principal_key_files(
             try:
                 st = os.lstat(name, dir_fd=dir_fd)
             except FileNotFoundError:
-                continue
+                return False
             if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != expected:
                 return False
     removed_all = True

@@ -831,3 +831,100 @@ def test_principal_add_rollback_preserves_in_place_replaced_keypair_in_same_dir(
     # preserve BOTH files intact instead of deleting either one.
     assert (custody / "reviewer.ed25519").read_bytes() == other_priv_bytes
     assert (custody / "reviewer.ed25519.pub").read_bytes() == captured_pub_bytes[0]
+
+
+def test_principal_add_rollback_preserves_surviving_file_when_other_file_missing(
+    tmp_path: Path,
+) -> None:
+    """Finding #1 P1: missing created key file during submit preserves the surviving file."""
+
+    from cruxible_client.errors import DataValidationError
+    from cruxible_core.cli.commands import playbill
+
+    custody = tmp_path / "custody"
+    captured_pub_bytes: list[bytes] = []
+
+    class DeletePrivateOnProposeClient:
+        def propose_principal_change(
+            self,
+            instance_id: str,
+            *,
+            principal: dict[str, Any],
+            proposal_name: str,
+            **_: object,
+        ) -> contracts.ProposalInspection:
+            captured_pub_bytes.append((custody / "reviewer.ed25519.pub").read_bytes())
+            # Remove one of the two created key files before non-admission rollback.
+            (custody / "reviewer.ed25519").unlink()
+            raise DataValidationError("simulated definite non-admission")
+
+    with pytest.raises(DataValidationError, match="definite non-admission"):
+        playbill._principal_add_locked_custody_and_proposal(
+            DeletePrivateOnProposeClient(),  # type: ignore[arg-type]
+            "inst_missing",
+            custody=custody,
+            custody_existed=False,
+            principal_id="reviewer",
+            principal_kind="ordinary",
+            forbidden=(),
+            ref_name="add-reviewer",
+            dry_run=None,
+            at=None,
+        )
+
+    # Missing expected file must fail identity preflight and preserve the surviving file.
+    assert (custody / "reviewer.ed25519.pub").read_bytes() == captured_pub_bytes[0]
+
+
+def test_principal_successor_validates_forbidden_root_before_creating_dir_or_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding #1 P1: rotate/recover validate forbidden roots before creating dir or lock."""
+
+    from cruxible_client.contracts.types import PrincipalRecord
+    from cruxible_core.cli.commands import playbill
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    forbidden_key_dir = workspace / "forbidden-keys"
+
+    class StubClient:
+        def server_info(self) -> Any:
+            return type("Info", (), {"api_version": "1", "server_version": "0.7.0"})()
+
+        def propose_principal_change(self, *args: object, **kwargs: object) -> Any:
+            raise AssertionError("must refuse before proposing")
+
+    monkeypatch.setattr(playbill, "_custody_forbidden_roots", lambda: (workspace,))
+    monkeypatch.setattr(
+        playbill,
+        "_server_call",
+        lambda fn, **kwargs: fn(StubClient(), "inst_rot"),
+    )
+    monkeypatch.setattr(
+        playbill,
+        "principal_records",
+        lambda _client, _iid: (
+            PrincipalRecord(
+                principal_id="reviewer",
+                public_key="a" * 64,
+                kind="ordinary",
+            ),
+        ),
+    )
+    monkeypatch.setattr(playbill, "require_authoring_compatibility", lambda _client: None)
+
+    from cruxible_client.contracts.errors import SigningKeyError
+
+    with pytest.raises(SigningKeyError, match="must remain outside workspaces"):
+        playbill._principal_successor(
+            target_id="reviewer",
+            key_dir=str(forbidden_key_dir),
+            proposal_name="rotate-reviewer",
+            dry_run=None,
+            at=None,
+            output_json=False,
+            command="cruxible principal rotate",
+        )
+    assert not forbidden_key_dir.exists()
