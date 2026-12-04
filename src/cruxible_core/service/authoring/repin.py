@@ -45,6 +45,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal
 
+from pydantic import ValidationError
+
 from cruxible_client.contracts.artifacts import ArtifactPin
 from cruxible_client.contracts.authoring.models import (
     AuthoringChangeSetMember,
@@ -107,8 +109,10 @@ from cruxible_client.contracts.repin import (
 )
 from cruxible_client.contracts.shapes import EnumOfType, EnumType, FieldType, ListType
 from cruxible_client.contracts.sources import (
+    RemoteSourceSpec,
     SnapshotSourceSpec,
     SourceFormatError,
+    WorkspaceSourceSpec,
     parse_source,
     source_path,
 )
@@ -156,9 +160,12 @@ from cruxible_core.service.claims.claims import _claim_law_evidence_by_artifact_
 from cruxible_core.service.discovery.claim_status import ClaimStatus, claim_resolution_statuses
 from cruxible_core.service.discovery.field_names import resolve_field_in
 from cruxible_core.service.discovery.next import (
+    NextWorkspaceObservation,
+    NextWorkspaceObservationInvalid,
     _claim_threshold_rows,
     _DoorFold,
     _historical_claim,
+    _source_citation_item,
     claim_citation_commitments,
     snapshot_source_drift_rows,
 )
@@ -276,6 +283,7 @@ class _RepinPlanner:
         read_at: AcceptedProjectionCoordinate,
         evaluation_time: datetime,
         request: RepinRequest,
+        check_workspace_citations: bool = True,
     ) -> None:
         self.instance = instance
         self.head = head
@@ -283,6 +291,7 @@ class _RepinPlanner:
         self.read_at = read_at
         self.evaluation_time = evaluation_time
         self.request = request
+        self.check_workspace_citations = check_workspace_citations
         self.read_context = ClaimVerdictReadContext(instance, head)
         self.head_tree = self.read_context.tree
         self.vocabulary: QueryVocabulary = load_query_vocabulary(instance, head)
@@ -297,7 +306,10 @@ class _RepinPlanner:
         self._slot_live_ids: dict[tuple[str, str, str | None], tuple[str, ...]] = {}
         self._door_fold: _DoorFold | None = None
         self._door_contradictions: dict[str, bool] = {}
-        self._snapshot_drift_cache: dict[str, bool] = {}
+        self._citation_drift_cache: dict[str, str | None] = {}
+        self._workspace_observation_parsed: bool = False
+        self._workspace_observation: NextWorkspaceObservation | None = None
+        self._workspace_observation_invalid: bool = False
         self._upstream_health: dict[str, tuple[bool, str | None]] = {}
         self._own_evidence_failure: dict[
             str, tuple[RepinBlockedReason, str, str | None] | None
@@ -633,13 +645,29 @@ class _RepinPlanner:
         self._door_contradictions[cid] = blocked
         return blocked
 
-    def _has_snapshot_citation_drift(self, claim: ClaimArtifact) -> bool:
-        """Check governed snapshot SourceRegistration drift or unavailable citation envelopes."""
+    def _parse_workspace_observation(self) -> tuple[NextWorkspaceObservation | None, bool]:
+        """Validate ``request.workspace_observation`` lazily once per planner."""
+
+        if self._workspace_observation_parsed:
+            return self._workspace_observation, self._workspace_observation_invalid
+        self._workspace_observation_parsed = True
+        raw = self.request.workspace_observation
+        if raw is None:
+            return None, False
+        try:
+            self._workspace_observation = NextWorkspaceObservation.model_validate(raw)
+        except ValidationError:
+            self._workspace_observation_invalid = True
+            return None, True
+        return self._workspace_observation, False
+
+    def _citation_drift_reason(self, claim: ClaimArtifact) -> str | None:
+        """Check governed snapshot and workspace citation drift or unavailable envelopes."""
 
         cid = claim.identity.name
-        if cid in self._snapshot_drift_cache:
-            return self._snapshot_drift_cache[cid]
-        drifted = False
+        if cid in self._citation_drift_cache:
+            return self._citation_drift_cache[cid]
+        reason: str | None = None
         try:
             commitments, unavailable = claim_citation_commitments(
                 self.instance,
@@ -649,29 +677,38 @@ class _RepinPlanner:
                 claim_types={},
             )
         except CruxibleError:
-            self._snapshot_drift_cache[cid] = True
-            return True
+            self._citation_drift_cache[cid] = "unavailable_citation"
+            return "unavailable_citation"
         if unavailable:
-            self._snapshot_drift_cache[cid] = True
-            return True
-        by_source: dict[str, list[Any]] = {}
+            self._citation_drift_cache[cid] = "unavailable_citation"
+            return "unavailable_citation"
+
+        snapshot_by_source: dict[str, list[Any]] = {}
+        foreign_commitments: list[Any] = []
         for commitment in commitments:
             if commitment.source_kind == "snapshot" and commitment.source_id is not None:
-                by_source.setdefault(commitment.source_id, []).append(commitment)
-        for source_id, source_commitments in by_source.items():
+                snapshot_by_source.setdefault(commitment.source_id, []).append(commitment)
+            elif (
+                commitment.source_id is not None
+                and commitment.source_digest is not None
+                and commitment.source_kind != "snapshot"
+            ):
+                foreign_commitments.append(commitment)
+
+        for source_id, source_commitments in snapshot_by_source.items():
             raw = self.head_tree.get(source_path(source_id))
             if raw is None:
-                drifted = True
+                reason = "snapshot_citation_drifted"
                 break
             try:
                 registration = parse_source(raw, path=source_path(source_id))
             except SourceFormatError:
-                drifted = True
+                reason = "snapshot_citation_drifted"
                 break
             if registration.lifecycle.state != "live" or not isinstance(
                 registration.spec, SnapshotSourceSpec
             ):
-                drifted = True
+                reason = "snapshot_citation_drifted"
                 break
             items, _reads = snapshot_source_drift_rows(
                 self.instance,
@@ -681,10 +718,82 @@ class _RepinPlanner:
                 commitments=source_commitments,
             )
             if items:
-                drifted = True
+                reason = "snapshot_citation_drifted"
                 break
-        self._snapshot_drift_cache[cid] = drifted
-        return drifted
+
+        if reason is None and foreign_commitments and self.check_workspace_citations:
+            workspace_commitments: list[tuple[Any, Any]] = []
+            for commitment in foreign_commitments:
+                src_raw = self.head_tree.get(source_path(commitment.source_id))
+                reg: Any = None
+                if src_raw is not None:
+                    try:
+                        parsed_reg = parse_source(src_raw, path=source_path(commitment.source_id))
+                    except SourceFormatError:
+                        reason = "workspace_citation_drifted"
+                        break
+                    if parsed_reg.lifecycle.state == "live":
+                        if isinstance(parsed_reg.spec, (SnapshotSourceSpec, RemoteSourceSpec)):
+                            continue
+                        reg = parsed_reg
+                workspace_commitments.append((commitment, reg))
+
+            if reason is None and workspace_commitments:
+                obs, obs_invalid = self._parse_workspace_observation()
+                if obs_invalid or obs is None:
+                    reason = "workspace_citation_unobserved"
+                elif obs.drift_observations is not None:
+                    by_cit = {d.citation_id: d for d in obs.drift_observations}
+                    for commitment, _reg in workspace_commitments:
+                        drift = by_cit.get(commitment.citation_id)
+                        if (
+                            drift is None
+                            or drift.expected_commitment_digest != commitment.commitment_digest
+                            or drift.observed_commitment_digest != commitment.commitment_digest
+                        ):
+                            reason = "workspace_citation_drifted"
+                            break
+                elif obs.source_observations is not None or obs.observed_roots is not None:
+                    observed_by_source = {
+                        src.source_id: src for src in (obs.source_observations or ())
+                    }
+                    for commitment, reg in workspace_commitments:
+                        if reg is not None and isinstance(reg.spec, WorkspaceSourceSpec):
+                            if (
+                                obs.observed_roots is not None
+                                and reg.spec.root not in obs.observed_roots
+                            ):
+                                reason = "workspace_citation_unobserved"
+                                break
+                            if observed_by_source.get(commitment.source_id) is None:
+                                reason = "workspace_citation_gone"
+                                break
+                        elif reg is None:
+                            if obs.observed_roots is not None and not obs.observed_roots:
+                                reason = "workspace_citation_unobserved"
+                                break
+                        try:
+                            item = _source_citation_item(
+                                citation_id=commitment.citation_id,
+                                commitment=commitment,
+                                observed=observed_by_source.get(commitment.source_id),
+                                coordinate=self.public_head,
+                            )
+                        except NextWorkspaceObservationInvalid:
+                            reason = "workspace_citation_drifted"
+                            break
+                        if item is not None:
+                            reason = (
+                                "workspace_citation_unobserved"
+                                if item.reason == "citation_source_unobserved"
+                                else "workspace_citation_drifted"
+                            )
+                            break
+                else:
+                    reason = "workspace_citation_unobserved"
+
+        self._citation_drift_cache[cid] = reason
+        return reason
 
     def _reverse_based_on_dependents(self, target_claim_id: str) -> list[tuple[str, str]]:
         """Live Claims pinning ``target_claim_id`` via ``based-on``, using ``pins_by_target``."""
@@ -937,6 +1046,11 @@ class _RepinPlanner:
             return result
         if evidence.replay_unavailable:
             result = (False, "upstream_evidence_unavailable")
+            self._upstream_health[uid] = result
+            return result
+        drift_reason = self._citation_drift_reason(upstream)
+        if drift_reason is not None:
+            result = (False, f"upstream_{drift_reason}")
             self._upstream_health[uid] = result
             return result
         if self._has_door_or_threshold_block(upstream):
@@ -1357,13 +1471,38 @@ class _RepinPlanner:
                         "repin never silently rebinds.",
                         f"Rebind {short_id} onto fresh evidence with rebind, or retire it.",
                     )
-                elif self._has_snapshot_citation_drift(claim):
-                    failure = (
-                        "citation_drifted",
-                        f"{short_id} has a drifted or unavailable snapshot citation; repin "
-                        "never silently performs a rebind.",
-                        f"Review and rebind {short_id}'s drifted citation with rebind first.",
-                    )
+                elif (drift_reason := self._citation_drift_reason(claim)) is not None:
+                    if drift_reason == "workspace_citation_unobserved":
+                        failure = (
+                            "citation_drifted",
+                            f"{short_id} cites a workspace file whose current bytes could not be "
+                            "established from workspace observation; repin refuses unverified "
+                            "workspace citations.",
+                            "Run repin from an attached workspace with current source observation, "
+                            f"or rebind {short_id}.",
+                        )
+                    elif drift_reason in {"workspace_citation_drifted", "workspace_citation_gone"}:
+                        failure = (
+                            "citation_drifted",
+                            f"{short_id} has a drifted or missing workspace file citation; repin "
+                            "never silently performs a rebind.",
+                            f"Review and rebind {short_id}'s drifted workspace citation with "
+                            "rebind first.",
+                        )
+                    elif drift_reason == "unavailable_citation":
+                        failure = (
+                            "citation_drifted",
+                            f"{short_id} cites an unavailable or unreadable Capture envelope; "
+                            "repin never silently performs a rebind.",
+                            f"Review and rebind {short_id}'s citation with rebind first.",
+                        )
+                    else:
+                        failure = (
+                            "citation_drifted",
+                            f"{short_id} has a drifted or unavailable snapshot citation; repin "
+                            "never silently performs a rebind.",
+                            f"Review and rebind {short_id}'s drifted citation with rebind first.",
+                        )
                 elif self._has_door_or_threshold_block(claim):
                     failure = (
                         "contradicting_evidence",
@@ -1406,6 +1545,17 @@ class _RepinPlanner:
 
     def build(self) -> _RepinPlan:
         plan = _RepinPlan()
+
+        # Validate workspace observation eagerly when supplied so malformed payloads refuse cleanly.
+        if self.request.workspace_observation is not None:
+            _obs, obs_invalid = self._parse_workspace_observation()
+            if obs_invalid:
+                raise _refuse(
+                    "cruxible.repin.workspace_observation_invalid",
+                    "workspace_observation is not a valid playbill-next-workspace-observation-v1.",
+                    repair="Observe the current workspace with the client and retry repin.",
+                    field_path="workspace_observation",
+                )
 
         # 0. Validate selector grammar & allow_value_changed restriction.
         modes = (
@@ -2141,6 +2291,7 @@ def validate_repin_settlement_eligibility(
             all_stale=True,
             because="Revalidate inherited-backing repin eligibility before settlement.",
         ),
+        check_workspace_citations=False,
     )
     with _active_repin_planner(planner):
         for member in members:

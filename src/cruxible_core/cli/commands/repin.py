@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import click
 from pydantic import ValidationError
 
+from cruxible_client import CruxibleClient
 from cruxible_client.contracts.repin import (
     RepinOutcome,
     RepinRequest,
@@ -141,8 +144,22 @@ def repin(
         ) from None
 
     instance_id = _require_instance_id()
+
+    def _run_repin(client: CruxibleClient) -> RepinOutcome:
+        from cruxible_client.authoring.workspace import observe_next_workspace_with_coverage
+        from cruxible_core.cli.commands.read_commands import _local_workspace_root
+
+        ws = _local_workspace_root().workspace_root or Path.cwd().resolve()
+        observed, _scanned = observe_next_workspace_with_coverage(
+            client,
+            instance_id,
+            ws,
+        )
+        effective = request.model_copy(update={"workspace_observation": observed})
+        return client.repin(instance_id, request=effective)
+
     outcome = _dispatch_cli(
-        lambda client: client.repin(instance_id, request=request),
+        _run_repin,
         lambda: None,
         allow_local=False,
         command_name="cruxible repin",

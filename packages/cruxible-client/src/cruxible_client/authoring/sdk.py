@@ -4804,6 +4804,12 @@ class Cruxible:
             normalized_targets = tuple(_repin_target(item) for item in targets)
 
         upstream_ref = None if from_upstream is None else _repin_target(from_upstream)
+        workspace_observation, _scanned = observe_next_workspace_with_coverage(
+            self._client,
+            self._instance_id,
+            self._workspace_root,
+            resolve_coordinate=lambda: self._client.whoami(self._instance_id).coordinate,
+        )
         request = RepinRequest(
             targets=normalized_targets,
             all_stale=all_stale,
@@ -4815,6 +4821,7 @@ class Cruxible:
             at=self._write_at(at),
             surface="sdk",
             full_coordinate=True,
+            workspace_observation=workspace_observation,
         )
         outcome = self._client.repin(self._instance_id, request=request)
         pinned = outcome.accepted_coordinate

@@ -106833,6 +106833,28 @@
             "title": "Targets",
             "type": "array"
           }
+        },
+        "workspace_observation": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "workspace_observation",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Client-side workspace citation observation (playbill-next-workspace-observation-v1) used to verify affected workspace file citations and detect anchor drift.",
+            "title": "Workspace Observation"
+          }
         }
       },
       "json_schema": {
@@ -106975,6 +106997,20 @@
             "maxItems": 500,
             "title": "Targets",
             "type": "array"
+          },
+          "workspace_observation": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Client-side workspace citation observation (playbill-next-workspace-observation-v1) used to verify affected workspace file citations and detect anchor drift.",
+            "title": "Workspace Observation"
           }
         },
         "required": [

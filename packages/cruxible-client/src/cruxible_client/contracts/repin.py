@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Annotated, Final, Literal
+from typing import Annotated, Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -113,6 +113,14 @@ class RepinRequest(_StrictRepinModel):
     surface: ReadSurface = "sdk"
     full_coordinate: bool = False
     full_ids: bool = Field(default=False, exclude_if=lambda value: not value)
+    workspace_observation: dict[str, Any] | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description=(
+            "Client-side workspace citation observation (playbill-next-workspace-observation-v1) "
+            "used to verify affected workspace file citations and detect anchor drift."
+        ),
+    )
 
     @field_validator("targets")
     @classmethod

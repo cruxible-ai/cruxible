@@ -26,7 +26,8 @@ from cruxible_client.contracts.claims import (
     parse_claim,
 )
 from cruxible_client.contracts.errors import WriteRefusalError
-from cruxible_client.contracts.write import SlotRef
+from cruxible_client.contracts.repin import RepinRequest
+from cruxible_client.contracts.write import FileEvidence, SlotRef
 from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
 from cruxible_core.cli.main import cli
 from cruxible_core.proposals.proposals import AuthenticatedActor
@@ -368,3 +369,235 @@ def test_repin_http_route_enforces_permission_tiers(
     assert resp.status_code == 200, resp.text
     assert resp.json()["status"] == "accepted"
     reset_permissions()
+
+
+def _define_workspace_backed_field(instance: Any, field: str) -> None:
+    """Register a ClaimType on KIND admitting own-words and workspace file citations."""
+    from cruxible_client.authoring.inputs import (
+        ChangeSetInput,
+        ClaimTypeInput,
+        lower_authoring_input,
+    )
+    from cruxible_client.contracts.artifacts import ArtifactRef
+    from cruxible_client.contracts.captures import COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT
+    from cruxible_client.contracts.policies import (
+        CAPTURE_CONTRACT_REF_ROLE,
+        ClaimEvidenceAdmissionPolicy,
+        ClaimEvidenceAdmissionRule,
+    )
+    from tests.core_support._identity_support import identity_claim_type
+
+    actor = _owner_actor(instance)
+    ct = identity_claim_type(
+        field,
+        value_type={"type": "string"},
+        canonical_form=None,
+        predicate=f"{KIND}.{field}",
+        subject_kinds=(KIND,),
+    ).model_copy(
+        update={
+            "evidence_admission_policy": ClaimEvidenceAdmissionPolicy(
+                rules=(
+                    ClaimEvidenceAdmissionRule(
+                        rule_id="self-or-workspace",
+                        claim_roles=("observation",),
+                        capture_contracts=(
+                            ArtifactRef(
+                                role=CAPTURE_CONTRACT_REF_ROLE,
+                                target=COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT.identity,
+                            ),
+                        ),
+                        capture_contract_families=("workspace_file",),
+                        admission="direct",
+                        subject_binding="exact_claim_subject",
+                    ),
+                )
+            )
+        }
+    )
+    coord = AuthoringIntentCoordinator.for_instance(instance)
+    ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    view = coord.create(
+        actor=actor,
+        payload=lower_authoring_input(
+            ChangeSetInput(
+                kind="change_set",
+                rationale=f"Add workspace-backed field {field}.",
+                members=(ClaimTypeInput(kind="claim_type", claim_type=ct),),
+            )
+        ),
+        canonical_timestamp=ts,
+    )
+    sub = coord.submit(view.intent.intent_id, actor=actor)
+    assert sub.status.proposal_id is not None
+    receipt = service_activate_playbill_proposal(
+        instance, proposal_id=sub.status.proposal_id, activated_by=actor.actor_id
+    )
+    assert getattr(receipt, "status", None) == "accepted"
+
+
+def test_finding5_workspace_file_anchor_drift_refuses_repin_across_sdk_cli_and_http(
+    playbill_http: tuple[Any, str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding #5: drifted or unobserved workspace citations refuse repin even with live CAS."""
+
+    cx, instance, workspace = _context(playbill_http, tmp_path)
+    http, instance_id, _ = playbill_http
+    _define_workspace_backed_field(instance, "ws_note")
+    cx.refresh()
+
+    policy_file = workspace / "docs" / "policy.md"
+    policy_file.parent.mkdir(parents=True, exist_ok=True)
+    original_bytes = b"# Policy\nRule: status must remain ready.\nFooter line.\n"
+    policy_file.write_bytes(original_bytes)
+
+    w_up = cx.set(f"{KIND}/wi-1", "status", "ready", because="Seed upstream.")
+    up_id = _full_claim_id(instance, w_up.changes[0].claim or "")
+    w_down = cx.set(
+        f"{KIND}/wi-2",
+        "ws_note",
+        "ready-policy",
+        based_on=[up_id],
+        evidence=FileEvidence.from_lines("docs/policy.md", 1, 2),
+        because="Seed workspace-cited dependent.",
+    )
+    down_id = _full_claim_id(instance, w_down.changes[0].claim or "")
+    _revise_meaning_preserving(instance, up_id, note="ws-drift-v2")
+    cx.refresh()
+
+    transport = CruxibleClient(base_url="http://cruxible")
+    transport._client = http  # type: ignore[assignment]
+    monkeypatch.setattr("cruxible_core.cli.commands._common._get_client", lambda: transport)
+    monkeypatch.setenv("CRUXIBLE_CLI_CONTEXT_PATH", str(tmp_path / "cli-context.json"))
+    monkeypatch.chdir(workspace)
+    runner = CliRunner()
+    prefix = ["--server-url", "http://cruxible", "--instance-id", instance_id]
+
+    # 1. With unmodified workspace file, SDK and CLI dry-run both verify current bytes and pass.
+    ok_preview = cx.repin(targets=[down_id], because="Verify current workspace file.", dry_run=True)
+    assert ok_preview.status == "would_accept"
+    assert ok_preview.summary.repinned == 1
+    assert ok_preview.summary.blocked == 0
+
+    cli_ok = runner.invoke(
+        cli,
+        [*prefix, "repin", down_id, "--because", "CLI verify current.", "--dry-run", "--json"],
+    )
+    assert cli_ok.exit_code == 0, cli_ok.output
+    assert json.loads(cli_ok.stdout)["status"] == "would_accept"
+
+    # 2. Direct HTTP repin without workspace_observation cannot establish workspace evidence.
+    no_obs = transport.repin(
+        instance_id,
+        request=RepinRequest(targets=(down_id,), because="No workspace observation.", dry_run=True),
+    )
+    assert no_obs.refused
+    assert no_obs.refusal is not None
+    assert no_obs.refusal.code == "cruxible.repin.citation_drifted"
+    assert no_obs.blocked[0].reason == "citation_drifted"
+
+    # 3. Malformed workspace_observation refuses cleanly with workspace_observation_invalid.
+    bad_obs = transport.repin(
+        instance_id,
+        request=RepinRequest(
+            targets=(down_id,),
+            because="Malformed observation.",
+            dry_run=True,
+            workspace_observation={"tag": "not-valid-observation"},
+        ),
+    )
+    assert bad_obs.refused
+    assert bad_obs.refusal is not None
+    assert bad_obs.refusal.code == "cruxible.repin.workspace_observation_invalid"
+
+    # 4. Edit the cited lines on disk while the retained Capture in CAS stays completely intact.
+    policy_file.write_bytes(b"# Policy\nRule: status changed to blocked.\nFooter line.\n")
+    with pytest.raises(WriteRefusalError) as sdk_drifted:
+        cx.repin(targets=[down_id], because="Must refuse drifted workspace anchor.")
+    assert sdk_drifted.value.outcome.refusal is not None
+    assert sdk_drifted.value.outcome.refusal.code == "cruxible.repin.citation_drifted"
+    assert sdk_drifted.value.outcome.blocked[0].reason == "citation_drifted"
+
+    bulk_drifted = cx.repin(all_stale=True, because="Bulk skips drifted workspace citation.")
+    assert bulk_drifted.status == "unchanged"
+    assert bulk_drifted.summary.repinned == 0
+    assert bulk_drifted.summary.blocked == 1
+    assert bulk_drifted.blocked[0].reason == "citation_drifted"
+
+    cli_drifted = runner.invoke(
+        cli,
+        [*prefix, "repin", down_id, "--because", "CLI must refuse drifted file.", "--json"],
+    )
+    assert cli_drifted.exit_code == 1
+    cli_drifted_data = json.loads(cli_drifted.stdout)
+    assert cli_drifted_data["status"] == "refused"
+    assert cli_drifted_data["refusal"]["code"] == "cruxible.repin.citation_drifted"
+
+    # 5. Deleting the cited file on disk also refuses repin.
+    policy_file.unlink()
+    with pytest.raises(WriteRefusalError) as sdk_gone:
+        cx.repin(targets=[down_id], because="Must refuse deleted workspace file.")
+    assert sdk_gone.value.outcome.refusal is not None
+    assert sdk_gone.value.outcome.refusal.code == "cruxible.repin.citation_drifted"
+
+    # 6. Restoring exact cited bytes allows repin to succeed cleanly.
+    policy_file.write_bytes(original_bytes)
+    accepted = cx.repin(targets=[down_id], because="Workspace bytes restored.")
+    assert accepted.status == "accepted"
+    assert accepted.summary.repinned == 1
+
+
+def test_finding5_upstream_workspace_citation_drift_blocks_repin(
+    playbill_http: tuple[Any, str, Path],
+    tmp_path: Path,
+) -> None:
+    """Finding #5: drifted workspace citation on an upstream Claim routes edge to unverified."""
+
+    cx, instance, workspace = _context(playbill_http, tmp_path)
+    _define_workspace_backed_field(instance, "ws_note")
+    cx.refresh()
+
+    up_file = workspace / "docs" / "upstream.md"
+    up_file.parent.mkdir(parents=True, exist_ok=True)
+    up_file.write_bytes(b"Upstream spec v1.\nLine two.\n")
+
+    w_up = cx.set(
+        f"{KIND}/wi-1",
+        "ws_note",
+        "spec-v1",
+        evidence=FileEvidence.from_lines("docs/upstream.md", 1, 2),
+        because="Seed workspace-cited upstream.",
+    )
+    up_id = _full_claim_id(instance, w_up.changes[0].claim or "")
+    w_down = cx.set(
+        f"{KIND}/wi-2",
+        "status",
+        "ready",
+        based_on=[up_id],
+        because="Seed self-sourced downstream.",
+    )
+    down_id = _full_claim_id(instance, w_down.changes[0].claim or "")
+
+    # Update up_id to a fresh revision citing up_file (still matching on disk right now).
+    cx.set(
+        f"{KIND}/wi-1",
+        "ws_note",
+        "spec-v2",
+        evidence=FileEvidence.from_lines("docs/upstream.md", 1, 2),
+        because="Move upstream citing workspace file.",
+    )
+    cx.refresh()
+
+    # Now drift docs/upstream.md on disk!
+    up_file.write_bytes(b"Upstream spec DRIFTED.\nLine two.\n")
+    with pytest.raises(WriteRefusalError) as refused:
+        cx.repin(
+            targets=[down_id],
+            allow_value_changed=True,
+            because="Upstream workspace file drifted.",
+        )
+    assert refused.value.outcome.refusal is not None
+    assert refused.value.outcome.blocked[0].reason == "retired_or_unverified"
+    assert refused.value.outcome.blocked[0].edges[0].reason == "upstream_workspace_citation_drifted"
