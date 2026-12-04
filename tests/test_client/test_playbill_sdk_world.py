@@ -2597,7 +2597,7 @@ def test_three_kind_stub_stays_compact_carries_quickstart_and_preserves_type_che
         'w = cast("World", cx.world())',
         "w.<kind>.where(...).select(...).run().rows",
         'a = w.<kind>.define(slug="...").set(',
-        "FileEvidence(",
+        "FileEvidence.from_lines(",
         'based_on=["kind/id#field"]',
         ".add(",
         'w.write(a, b, because="...")',
@@ -2629,7 +2629,7 @@ def test_three_kind_stub_stays_compact_carries_quickstart_and_preserves_type_che
         ' domain__in=["runtime", "sdk"]).select("slug", "status").limit(10).run().rows\n'
         '    a = w.arch.premise.define(slug="p1").set(\n'
         '        statement="s", status="holds", confidence="high", domain="runtime",\n'
-        '        evidence=FileEvidence(file="README.md#line"),\n'
+        '        evidence=FileEvidence.from_lines("README.md", 1, 10),\n'
         '    ).add(tags=["t1"])\n'
         '    b = w.arch.decision.define(slug="d1").set(\n'
         '        title="t", status="accepted", rationale="r", based_on=[a.pin("status")],\n'

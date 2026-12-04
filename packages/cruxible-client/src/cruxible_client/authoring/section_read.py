@@ -111,7 +111,7 @@ def _resolve_section_file(
         raise SectionReadError(
             "cruxible.doc.protected_path",
             f"{file!r} targets a protected directory.",
-            repair="Choose a regular Markdown file outside .cruxible and .git.",
+            repair="Choose a regular Markdown file outside .cruxible/ and .git/.",
         )
     aliases = load_local_root_aliases(root)
 

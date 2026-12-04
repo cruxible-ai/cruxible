@@ -1855,7 +1855,7 @@ def source_ingest_for(
             raise SourceFileError(
                 "cruxible.doc.protected_path",
                 f"Path {file_path.as_posix()!r} targets protected directory {part!r}.",
-                repair_line="Choose a regular file outside .cruxible and .git.",
+                repair_line="Choose a regular file outside .cruxible/ and .git/.",
             )
     resolved = file_path.expanduser().resolve()
     content = read_bounded_snapshot_file(resolved, max_bytes=SNAPSHOT_SOURCE_MAX_BYTES)
@@ -1928,7 +1928,7 @@ def _refuse_protected_workspace_path(rel_posix: str) -> None:
             raise SourceFileError(
                 "cruxible.doc.protected_path",
                 f"Workspace path {rel_posix!r} targets protected directory {part!r}.",
-                repair_line="Choose a regular workspace file outside .cruxible and .git.",
+                repair_line="Choose a regular workspace file outside .cruxible/ and .git/.",
             )
 
 
@@ -1944,7 +1944,7 @@ def _validated_workspace_source_spec(
         raise SourceFileError(
             error_code,
             f"Invalid workspace source path {path!r}: {exc}",
-            repair_line="Use a normalized repo-relative POSIX path outside .cruxible and .git.",
+            repair_line="Use a normalized repo-relative POSIX path outside .cruxible/ and .git/.",
         ) from exc
 
 
