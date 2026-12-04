@@ -354,6 +354,302 @@ def test_publish_run_edit_and_move_is_one_command_and_one_approval(
     assert _run_line(instance_id, line) == {"n": 4}
 
 
+def test_publish_discovers_accepted_structured_row_contracts_and_partial_declares(
+    publisher: tuple[Any, CruxibleClient, str, Any, Path],
+    tmp_path: Path,
+) -> None:
+    """Publish discovers structured row Contracts from accepted kinds and partial --declares."""
+
+    from cruxible_client import (
+        CaptureContractInputRecord,
+        CaptureDecoding,
+        CaptureDecodingLimits,
+        CaptureLayout,
+        Cruxible,
+        ExtractField,
+        LayoutRecordSet,
+    )
+    from cruxible_client.contracts.get_reads import GetRequest
+
+    _http, client, instance_id, _reviewer, runtime = publisher
+    cx = Cruxible._from_client(client, instance_id=instance_id, workspace=tmp_path)
+
+    # Seed accepted nested detail Contracts, row Contracts, a CaptureContract with a structured
+    # LayoutRecordSet.row, and the operation's in/out Contracts.
+    contracts_intent = (
+        cx.change_set(rationale="Seed row Contracts and nested detail Contracts.")
+        .contract(
+            "feed.row.detail",
+            version=1,
+            fields={"code": "string{min_len: 1, max_len: 32}"},
+            description="Nested detail pinned by feed.row.",
+        )
+        .contract(
+            "feed.row",
+            version=1,
+            fields={
+                "item_id": "string{min_len: 1, max_len: 64}",
+                "detail": "feed.row.detail@1",
+            },
+            description="Row Contract for feed.json.",
+        )
+        .contract(
+            "partial.struct.detail",
+            version=1,
+            fields={"code": "string{min_len: 1, max_len: 32}"},
+            description="Nested detail pinned by partial.struct.row.",
+        )
+        .contract(
+            "partial.struct.row",
+            version=1,
+            fields={
+                "item_id": "string{min_len: 1, max_len: 64}",
+                "detail": "partial.struct.detail@1",
+            },
+            description="Row Contract reached via structured row ref in partial --declares.",
+        )
+        .contract(
+            "partial.str.detail",
+            version=1,
+            fields={"note": "string{min_len: 1, max_len: 64}"},
+            description="Nested detail pinned by partial.str.row.",
+        )
+        .contract(
+            "partial.str.row",
+            version=1,
+            fields={
+                "item_id": "string{min_len: 1, max_len: 64}",
+                "detail": "partial.str.detail@1",
+            },
+            description="Row Contract reached via string row ref in partial --declares.",
+        )
+        .submit()
+    )
+    assert contracts_intent.outcome is not None and contracts_intent.outcome.status == "landed", (
+        contracts_intent.diagnostics
+    )
+
+    accepted_kind_intent = (
+        cx.change_set(rationale="Accept CaptureContract with structured row Contract.")
+        .capture_contract(
+            CaptureContractInputRecord(
+                name="feed.json",
+                shape="foreign_span",
+                decoding=CaptureDecoding(
+                    format="json",
+                    limits=CaptureDecodingLimits(decoded_bytes=65536, depth=16, records=100),
+                ),
+                layout=CaptureLayout(
+                    records={
+                        "rows": LayoutRecordSet(
+                            at="/rows/*",
+                            row="feed.row@1",
+                            fields={
+                                "item_id": ExtractField(at="/item_id"),
+                                "detail": ExtractField(at="/detail", type="feed.row.detail@1"),
+                            },
+                        )
+                    }
+                ),
+            )
+        )
+        .contract(
+            "feed.consume.in",
+            version=1,
+            fields={"doc": "capture<feed.json>"},
+            description="Input referencing accepted CaptureKind feed.json.",
+        )
+        .contract(
+            "feed.consume.out",
+            version=1,
+            fields={"count": "int{min: 0}"},
+            description="Output count.",
+        )
+        .capability(
+            "feed.consume",
+            version=1,
+            description="Consume feed.json captures.",
+            effect="pure",
+            in_="feed.consume.in@1",
+            out="feed.consume.out@1",
+        )
+        .submit()
+    )
+    assert (
+        accepted_kind_intent.outcome is not None and accepted_kind_intent.outcome.status == "landed"
+    ), accepted_kind_intent.diagnostics
+
+    # Verify the accepted CaptureContract proof envelope serializes row as a structured dict.
+    proof = client.get(
+        instance_id,
+        request=GetRequest(ref="CaptureContract:feed.json", detail="proof", surface="cli"),
+    ).proof
+    assert proof is not None
+    accepted_row = proof["envelope"]["layout"]["records"]["rows"]["row"]
+    assert isinstance(accepted_row, dict)
+    assert accepted_row["name"] == "feed.row"
+    assert accepted_row["version"] == 1
+
+    # 1. Zero --declares against already-accepted structured row Contract.
+    zero_declares_src = tmp_path / "consume_accepted_feed.py"
+    zero_declares_src.write_text(
+        '''"""Consume an accepted feed.json CaptureKind."""
+
+from cruxible_provider_runtime import derive
+
+
+@derive(
+    "feed.consume",
+    serves="feed.consume",
+    input_contract="feed.consume.in@1",
+    output_contract="feed.consume.out@1",
+)
+def consume(doc) -> dict:
+    """Count rows in doc."""
+    return {"count": 0}
+''',
+        encoding="utf-8",
+    )
+    published_accepted = publish_provider_file(
+        client,
+        instance_id,
+        zero_declares_src,
+        runtime_wheel=runtime,
+    )
+    assert published_accepted.install.status == "ready"
+    assert published_accepted.install.registered is True
+    assert set(published_accepted.package.carries) == {
+        "feed.consume.in@1",
+        "feed.consume.out@1",
+        "feed.row@1",
+        "feed.row.detail@1",
+        "feed.json",
+    }
+
+    # 2. Partial --declares supplying unaccepted CaptureKinds (one structured row ref, one string
+    # row ref) while omitting the already-accepted row Contracts and nested detail Contracts.
+    partial_declares = tmp_path / "partial_declares.json"
+    partial_declares.write_text(
+        json.dumps(
+            {
+                "contracts": [
+                    {
+                        "artifact_format": "cruxible-contract-v1",
+                        "name": "partial.consume.in",
+                        "version": 1,
+                        "fields": {
+                            "structured_doc": {
+                                "type": {
+                                    "kind": "capture",
+                                    "capture_kind": "partial.struct.json",
+                                }
+                            },
+                            "string_doc": {
+                                "type": {
+                                    "kind": "capture",
+                                    "capture_kind": "partial.str.json",
+                                }
+                            },
+                        },
+                    },
+                    {
+                        "artifact_format": "cruxible-contract-v1",
+                        "name": "partial.consume.out",
+                        "version": 1,
+                        "fields": {"ok": {"type": {"kind": "bool"}}},
+                    },
+                ],
+                "capture_kinds": [
+                    {
+                        "name": "partial.struct.json",
+                        "decoding": {
+                            "format": "json",
+                            "limits": {"decoded_bytes": 65536, "depth": 16, "records": 100},
+                        },
+                        "layout": {
+                            "records": {
+                                "rows": {
+                                    "at": "/rows/*",
+                                    "row": {"name": "partial.struct.row", "version": 1},
+                                    "fields": {
+                                        "item_id": {"at": "/item_id"},
+                                        "detail": {
+                                            "at": "/detail",
+                                            "type": "partial.struct.detail@1",
+                                        },
+                                    },
+                                }
+                            }
+                        },
+                    },
+                    {
+                        "name": "partial.str.json",
+                        "decoding": {
+                            "format": "json",
+                            "limits": {"decoded_bytes": 65536, "depth": 16, "records": 100},
+                        },
+                        "layout": {
+                            "records": {
+                                "rows": {
+                                    "at": "/rows/*",
+                                    "row": "partial.str.row@1",
+                                    "fields": {
+                                        "item_id": {"at": "/item_id"},
+                                        "detail": {
+                                            "at": "/detail",
+                                            "type": "partial.str.detail@1",
+                                        },
+                                    },
+                                }
+                            }
+                        },
+                    },
+                ],
+                "built_against": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    partial_src = tmp_path / "consume_partial_feed.py"
+    partial_src.write_text(
+        '''"""Consume CaptureKinds supplied via partial --declares."""
+
+from cruxible_provider_runtime import derive
+
+
+@derive(
+    "partial.consume",
+    serves="partial.consume",
+    input_contract="partial.consume.in@1",
+    output_contract="partial.consume.out@1",
+)
+def consume_partial(structured_doc, string_doc) -> dict:
+    """Acknowledge both feeds."""
+    return {"ok": True}
+''',
+        encoding="utf-8",
+    )
+    published_partial = publish_provider_file(
+        client,
+        instance_id,
+        partial_src,
+        runtime_wheel=runtime,
+        declares=partial_declares,
+    )
+    assert published_partial.install.status == "ready"
+    assert published_partial.install.registered is True
+    assert set(published_partial.package.carries) == {
+        "partial.consume.in@1",
+        "partial.consume.out@1",
+        "partial.struct.row@1",
+        "partial.struct.detail@1",
+        "partial.str.row@1",
+        "partial.str.detail@1",
+        "partial.struct.json",
+        "partial.str.json",
+    }
+
+
 @pytest.mark.parametrize(
     ("body", "kind", "fragment"),
     [

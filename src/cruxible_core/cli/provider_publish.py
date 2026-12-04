@@ -327,6 +327,84 @@ def _accepted_envelope(client: CruxibleClient, instance_id: str, ref: str) -> An
     return proof.get("envelope")
 
 
+def _contract_ref_spelling(value: Any) -> str | None:
+    """Normalize a ContractRef, dict ``{'name', 'version'}`` or ``name@N`` string to ``name@N``."""
+
+    from cruxible_client.contracts.shapes import ContractRef, parse_contract_ref
+
+    if isinstance(value, ContractRef):
+        return value.spelling
+    if isinstance(value, str):
+        try:
+            return parse_contract_ref(value).spelling
+        except ValueError:
+            return None
+    if isinstance(value, Mapping):
+        try:
+            return ContractRef.model_validate(value).spelling
+        except ValueError:
+            return None
+    return None
+
+
+def _layout_references(layout: Any) -> tuple[list[str], list[str]]:
+    """Contract spellings and CaptureKind names reached through one CaptureKind layout."""
+
+    from cruxible_client.contracts.capture_layouts import CaptureLayout, LayoutRecordSet
+    from cruxible_client.contracts.procedures.extract import ExtractField
+    from cruxible_client.contracts.shapes import ContractField, parse_type, type_refs
+
+    contracts: list[str] = []
+    capture_kinds: list[str] = []
+
+    def add_rule_type(declared_type: Any) -> None:
+        if declared_type is None:
+            return
+        try:
+            if isinstance(declared_type, str):
+                field_type = parse_type(declared_type)
+            elif isinstance(declared_type, Mapping):
+                field_type = ContractField.model_validate({"type": declared_type}).type
+            else:
+                return
+        except ValueError:
+            return
+        contracts.extend(ref.spelling for ref in type_refs(field_type))
+        capture_kinds.extend(_field_kinds(field_type))
+
+    def walk_rules(rules: Any) -> None:
+        if not isinstance(rules, Mapping):
+            return
+        for rule in rules.values():
+            if isinstance(rule, ExtractField):
+                add_rule_type(rule.type)
+            elif isinstance(rule, Mapping):
+                add_rule_type(rule.get("type"))
+
+    if isinstance(layout, CaptureLayout):
+        walk_rules(layout.header)
+        records: Any = layout.records
+    elif isinstance(layout, Mapping):
+        walk_rules(layout.get("header"))
+        records = layout.get("records")
+    else:
+        return contracts, capture_kinds
+
+    if isinstance(records, Mapping):
+        for record_set in records.values():
+            if isinstance(record_set, LayoutRecordSet):
+                contracts.append(record_set.row.spelling)
+                walk_rules(record_set.key)
+                walk_rules(record_set.fields)
+            elif isinstance(record_set, Mapping):
+                row_spelling = _contract_ref_spelling(record_set.get("row"))
+                if row_spelling is not None:
+                    contracts.append(row_spelling)
+                walk_rules(record_set.get("key"))
+                walk_rules(record_set.get("fields"))
+    return contracts, capture_kinds
+
+
 def instance_pool(
     client: CruxibleClient,
     instance_id: str,
@@ -336,41 +414,46 @@ def instance_pool(
     """``given`` plus every Contract and CaptureKind the operations reach that the
     instance accepts and ``given`` lacks: their in, out and refusal Contracts, the
     Contracts those pin, the kinds their ``capture`` fields name and those kinds'
-    record-set row Contracts. Cost: one read per shape reached."""
+    record-set row Contracts and layout rule types (transitively, including through
+    partial ``--declares``). Cost: one read per shape reached."""
 
     from cruxible_client.contracts.shapes import Contract, all_field_refs, parse_contract_ref
 
     pool = _Pool(dict(given.contracts), dict(given.capture_kinds), list(given.built_against))
     queue = list(_operation_refs(operations))
     kinds: list[str] = []
-    seen: set[str] = set()
+    seen_contracts: set[tuple[str, int]] = set()
+    seen_kinds: set[str] = set()
     while queue or kinds:
         if kinds:
             kind = kinds.pop()
-            if kind in seen or kind in pool.capture_kinds:
+            if kind in seen_kinds:
                 continue
-            seen.add(kind)
-            envelope = _accepted_envelope(client, instance_id, f"CaptureContract:{kind}")
-            if envelope is None:
-                continue
-            declared: dict[str, Any] = {"name": kind}
-            for part in ("decoding", "layout"):
-                if envelope.get(part) is not None:
-                    declared[part] = envelope[part]
-            pool.capture_kinds[kind] = declared
-            for record_set in ((envelope.get("layout") or {}).get("records") or {}).values():
-                if isinstance(record_set, dict) and isinstance(record_set.get("row"), str):
-                    queue.append(record_set["row"])
+            seen_kinds.add(kind)
+            declared = pool.capture_kinds.get(kind)
+            if declared is None:
+                envelope = _accepted_envelope(client, instance_id, f"CaptureContract:{kind}")
+                if envelope is None:
+                    continue
+                declared = {"name": kind}
+                for part in ("decoding", "layout"):
+                    if envelope.get(part) is not None:
+                        declared[part] = envelope[part]
+                pool.capture_kinds[kind] = declared
+            layout = declared.get("layout") if isinstance(declared, Mapping) else None
+            layout_contracts, layout_kinds = _layout_references(layout)
+            queue.extend(layout_contracts)
+            kinds.extend(layout_kinds)
             continue
         spelling = queue.pop()
-        if spelling in seen:
-            continue
-        seen.add(spelling)
         try:
             ref = parse_contract_ref(spelling)
         except ValueError:
             continue
         key = (ref.name, ref.version)
+        if key in seen_contracts:
+            continue
+        seen_contracts.add(key)
         contract_document = pool.contracts.get(key)
         if contract_document is None:
             contract_document = _accepted_envelope(
@@ -380,7 +463,7 @@ def instance_pool(
                 continue
             pool.contracts[key] = contract_document
         contract = Contract.model_validate(contract_document)
-        queue.extend(f"{item.name}@{item.version}" for item in all_field_refs(contract))
+        queue.extend(item.spelling for item in all_field_refs(contract))
         for declared_field in contract.fields.values():
             kinds.extend(_field_kinds(declared_field.type))
     return pool

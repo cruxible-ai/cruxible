@@ -274,6 +274,254 @@ def test_the_pool_is_what_the_operations_reach_from_the_instance_under_declares(
     assert "Contract:feed.missing@1" in client.reads  # absent here: the packager says so
 
 
+def test_instance_pool_discovers_structured_row_contracts_transitively() -> None:
+    from cruxible_client.contracts.capture_layouts import CaptureLayout, LayoutRecordSet
+    from cruxible_client.contracts.procedures.extract import ExtractField
+    from cruxible_client.contracts.shapes import ContractRef
+
+    digest = "sha256:" + "a" * 64
+    header_meta = {
+        "artifact_format": "cruxible-contract-v1",
+        "name": "feed.header.meta",
+        "version": 1,
+        "fields": {"source": {"type": {"kind": "string"}}},
+    }
+    row_detail = {
+        "artifact_format": "cruxible-contract-v1",
+        "name": "feed.row.detail",
+        "version": 1,
+        "fields": {"code": {"type": {"kind": "string"}}},
+    }
+    nested_row = {
+        "artifact_format": "cruxible-contract-v1",
+        "name": "nested.row",
+        "version": 1,
+        "fields": {"label": {"type": {"kind": "string"}}},
+    }
+    extra_row = {
+        "artifact_format": "cruxible-contract-v1",
+        "name": "feed.extra.row",
+        "version": 1,
+        "fields": {"flag": {"type": {"kind": "bool"}}},
+    }
+    feed_row = {
+        "artifact_format": "cruxible-contract-v1",
+        "name": "feed.row",
+        "version": 1,
+        "fields": {
+            "id": {"type": {"kind": "string"}},
+            "detail": {
+                "type": {
+                    "kind": "contract",
+                    "contract": {"name": "feed.row.detail", "version": 1, "digest": digest},
+                }
+            },
+            "attachment": {"type": {"kind": "capture", "capture_kind": "nested.json"}},
+        },
+    }
+    op_in = {
+        "artifact_format": "cruxible-contract-v1",
+        "name": "feed.consume.in",
+        "version": 1,
+        "fields": {"doc": {"type": {"kind": "capture", "capture_kind": "feed.json"}}},
+    }
+    op_out = {
+        "artifact_format": "cruxible-contract-v1",
+        "name": "feed.consume.out",
+        "version": 1,
+        "fields": {"count": {"type": {"kind": "int"}}},
+    }
+    # Accepted CaptureContract envelopes serialize LayoutRecordSet.row as a structured dict.
+    feed_kind = {
+        "identity": {"kind": "CaptureContract", "name": "feed.json"},
+        "decoding": {"format": "json"},
+        "layout": {
+            "header": {"meta": {"at": "/meta", "type": "feed.header.meta@1"}},
+            "records": {
+                "rows": {
+                    "at": "/rows/*",
+                    "row": {"name": "feed.row", "version": 1, "digest": digest},
+                    "fields": {"id": {"at": "/id"}},
+                },
+                "extras": LayoutRecordSet(
+                    at="/extras/*",
+                    row=ContractRef(name="feed.extra.row", version=1, digest=digest),
+                    fields={"flag": ExtractField(at="/flag", parse="bool")},
+                ),
+            },
+        },
+    }
+    nested_kind = {
+        "identity": {"kind": "CaptureContract", "name": "nested.json"},
+        "decoding": {"format": "json"},
+        "layout": CaptureLayout(
+            records={
+                "items": LayoutRecordSet(
+                    at="/items/*",
+                    row=ContractRef(name="nested.row", version=1, digest=digest),
+                    fields={"label": ExtractField(at="/label")},
+                )
+            }
+        ),
+    }
+    client = _Client(
+        {
+            "Contract:feed.consume.in@1": op_in,
+            "Contract:feed.consume.out@1": op_out,
+            "Contract:feed.row@1": feed_row,
+            "Contract:feed.row.detail@1": row_detail,
+            "Contract:feed.header.meta@1": header_meta,
+            "Contract:feed.extra.row@1": extra_row,
+            "Contract:nested.row@1": nested_row,
+            "CaptureContract:feed.json": feed_kind,
+            "CaptureContract:nested.json": nested_kind,
+            "Contract:unrelated@1": INC,
+        }
+    )
+    operations = [{"in": "feed.consume.in@1", "out": "feed.consume.out@1"}]
+    pool = publish.instance_pool(client, "inst", operations, publish._Pool()).document()  # type: ignore[arg-type]
+    assert [item["name"] for item in pool["contracts"]] == [
+        "feed.consume.in",
+        "feed.consume.out",
+        "feed.extra.row",
+        "feed.header.meta",
+        "feed.row",
+        "feed.row.detail",
+        "nested.row",
+    ]
+    assert [item["name"] for item in pool["capture_kinds"]] == ["feed.json", "nested.json"]
+    assert "Contract:unrelated@1" not in client.reads
+    assert len(client.reads) == len(set(client.reads))
+
+
+def test_instance_pool_traverses_partial_declares_capture_kinds_for_rows() -> None:
+    digest = "sha256:" + "b" * 64
+    struct_detail = {
+        "artifact_format": "cruxible-contract-v1",
+        "name": "partial.struct.detail",
+        "version": 1,
+        "fields": {"code": {"type": {"kind": "string"}}},
+    }
+    str_detail = {
+        "artifact_format": "cruxible-contract-v1",
+        "name": "partial.str.detail",
+        "version": 1,
+        "fields": {"note": {"type": {"kind": "string"}}},
+    }
+    struct_row = {
+        "artifact_format": "cruxible-contract-v1",
+        "name": "partial.struct.row",
+        "version": 1,
+        "fields": {
+            "detail": {
+                "type": {
+                    "kind": "contract",
+                    "contract": {"name": "partial.struct.detail", "version": 1, "digest": digest},
+                }
+            },
+            # Cycle back to the partial --declares CaptureKind must terminate cleanly.
+            "back": {"type": {"kind": "capture", "capture_kind": "partial.struct.json"}},
+        },
+    }
+    str_row = {
+        "artifact_format": "cruxible-contract-v1",
+        "name": "partial.str.row",
+        "version": 1,
+        "fields": {
+            "detail": {
+                "type": {
+                    "kind": "contract",
+                    "contract": {"name": "partial.str.detail", "version": 1, "digest": digest},
+                }
+            }
+        },
+    }
+    op_in = {
+        "artifact_format": "cruxible-contract-v1",
+        "name": "partial.op.in",
+        "version": 1,
+        "fields": {
+            "a": {"type": {"kind": "capture", "capture_kind": "partial.struct.json"}},
+            "b": {"type": {"kind": "capture", "capture_kind": "partial.str.json"}},
+        },
+    }
+    op_out = {
+        "artifact_format": "cruxible-contract-v1",
+        "name": "partial.op.out",
+        "version": 1,
+        "fields": {"ok": {"type": {"kind": "bool"}}},
+    }
+    given_struct_kind = {
+        "name": "partial.struct.json",
+        "decoding": {"format": "json"},
+        "layout": {
+            "records": {
+                "rows": {
+                    "at": "/rows/*",
+                    "row": {"name": "partial.struct.row", "version": 1},
+                    "fields": {"detail": {"at": "/detail"}, "back": {"at": "/back"}},
+                }
+            }
+        },
+    }
+    given_str_kind = {
+        "name": "partial.str.json",
+        "decoding": {"format": "json"},
+        "layout": {
+            "records": {
+                "rows": {
+                    "at": "/rows/*",
+                    "row": "partial.str.row@1",
+                    "fields": {"detail": {"at": "/detail"}},
+                }
+            }
+        },
+    }
+    given = publish._Pool(
+        contracts={
+            ("partial.op.in", 1): op_in,
+            ("partial.op.out", 1): op_out,
+        },
+        capture_kinds={
+            "partial.struct.json": given_struct_kind,
+            "partial.str.json": given_str_kind,
+        },
+    )
+    client = _Client(
+        {
+            "Contract:partial.struct.row@1": struct_row,
+            "Contract:partial.struct.detail@1": struct_detail,
+            "Contract:partial.str.row@1": str_row,
+            "Contract:partial.str.detail@1": str_detail,
+        }
+    )
+    operations = [{"in": "partial.op.in@1", "out": "partial.op.out@1"}]
+    pool = publish.instance_pool(client, "inst", operations, given).document()  # type: ignore[arg-type]
+    assert [item["name"] for item in pool["contracts"]] == [
+        "partial.op.in",
+        "partial.op.out",
+        "partial.str.detail",
+        "partial.str.row",
+        "partial.struct.detail",
+        "partial.struct.row",
+    ]
+    assert [item["name"] for item in pool["capture_kinds"]] == [
+        "partial.str.json",
+        "partial.struct.json",
+    ]
+    # Partial --declares shapes win and are never re-read from the instance.
+    assert "CaptureContract:partial.struct.json" not in client.reads
+    assert "CaptureContract:partial.str.json" not in client.reads
+    assert "Contract:partial.op.in@1" not in client.reads
+    assert "Contract:partial.op.out@1" not in client.reads
+    assert set(client.reads) == {
+        "Contract:partial.struct.row@1",
+        "Contract:partial.struct.detail@1",
+        "Contract:partial.str.row@1",
+        "Contract:partial.str.detail@1",
+    }
+
+
 def test_publish_renders_the_build_the_move_and_the_proposal(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
