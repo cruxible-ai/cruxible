@@ -206,7 +206,9 @@ def test_inherited_backing_source_validators() -> None:
             statement=stmt,
             rationale="Unexpected additional_sources.",
             source=valid_source,
-            additional_sources=(ExistingCaptureCitationSource(capture_digest="sha256:" + "4" * 64),),
+            additional_sources=(
+                ExistingCaptureCitationSource(capture_digest="sha256:" + "4" * 64),
+            ),
             revises=cid,
             based_on=(upstream,),
         )
