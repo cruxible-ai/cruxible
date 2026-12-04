@@ -2550,12 +2550,18 @@ def test_finding4_attestation_append_is_serialized_with_repin_settlement_cas(
     """Residual #4a: attestation append cannot race between repin check and MAIN_CAS."""
 
     import threading
+    from contextlib import contextmanager
 
+    from cruxible_core.evidence.claim_attestation_store import ClaimAttestationEvidenceStore
     from cruxible_core.ledger.activation import ActivationPublisher
     from cruxible_core.service.authoring.documents import service_activate_playbill_proposal
 
-    # Part A: pause settlement AFTER commit_guard yields and BEFORE MAIN_CAS.
-    # A concurrent contradicting attestation append must block until MAIN_CAS finishes.
+    # Part A: let a concurrent service_append_claim_attestation finish all pre-lock
+    # verification (resolve_accepted_coordinate, verify_attestation_referent, duplicate,
+    # verify_attestation_admission) and pause right at ClaimAttestationEvidenceStore.append
+    # entry. Then start settlement and pause it AFTER commit_guard enters serialization_lock
+    # and BEFORE MAIN_CAS. Release the append thread and prove it reaches _hold_lock and
+    # blocks specifically on the shared attestation store lock until MAIN_CAS finishes.
     dir_a = tmp_path / "race_a"
     dir_a.mkdir()
     inst_a, keys_a = _repin_world(dir_a, cosign=True)
@@ -2594,13 +2600,25 @@ def test_finding4_attestation_append_is_serialized_with_repin_settlement_cas(
     signed_a = _sign_claim_attestation(
         inst_a, keys_a["owner"], down_id_a, dir_a, stance="contradict"
     )
+    append_ready_to_write = threading.Event()
+    release_append_write = threading.Event()
     entered_publish = threading.Event()
     release_publish = threading.Event()
-    append_started = threading.Event()
+    append_entering_lock = threading.Event()
+    append_acquired_lock = threading.Event()
     append_done = threading.Event()
     order: list[str] = []
     order_lock = threading.Lock()
     orig_activate_locked = ActivationPublisher._activate_locked
+    orig_store_append = ClaimAttestationEvidenceStore.append
+    orig_hold_lock = ClaimAttestationEvidenceStore._hold_lock
+    append_thread_ref: list[threading.Thread] = []
+
+    def _paused_store_append(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if append_thread_ref and threading.current_thread() is append_thread_ref[0]:
+            append_ready_to_write.set()
+            assert release_append_write.wait(timeout=10.0)
+        return orig_store_append(self, *args, **kwargs)
 
     def _paused_activate_locked(self: Any, *args: Any, **kwargs: Any) -> Any:
         with order_lock:
@@ -2612,7 +2630,29 @@ def test_finding4_attestation_append_is_serialized_with_repin_settlement_cas(
             order.append("publish_done")
         return result
 
+    @contextmanager
+    def _instrumented_hold_lock(self: Any) -> Any:
+        # Only track _hold_lock after append_ready_to_write is set (i.e. inside
+        # store.append itself, not the earlier pre-verification duplicate() read).
+        is_store_append_lock = bool(
+            append_thread_ref
+            and threading.current_thread() is append_thread_ref[0]
+            and append_ready_to_write.is_set()
+        )
+        if is_store_append_lock:
+            with order_lock:
+                order.append("append_entering_lock")
+            append_entering_lock.set()
+        with orig_hold_lock(self):
+            if is_store_append_lock:
+                with order_lock:
+                    order.append("append_acquired_lock")
+                append_acquired_lock.set()
+            yield
+
+    monkeypatch.setattr(ClaimAttestationEvidenceStore, "append", _paused_store_append)
     monkeypatch.setattr(ActivationPublisher, "_activate_locked", _paused_activate_locked)
+    monkeypatch.setattr(ClaimAttestationEvidenceStore, "_hold_lock", _instrumented_hold_lock)
 
     activate_out: dict[str, Any] = {}
     append_out: dict[str, Any] = {}
@@ -2629,7 +2669,6 @@ def test_finding4_attestation_append_is_serialized_with_repin_settlement_cas(
 
     def _run_append() -> None:
         try:
-            append_started.set()
             append_out["result"] = service_append_claim_attestation(
                 inst_a,
                 request=ClaimAttestationAppendRequest(attestation=signed_a),
@@ -2642,16 +2681,23 @@ def test_finding4_attestation_append_is_serialized_with_repin_settlement_cas(
         finally:
             append_done.set()
 
+    # Start append first so it completes all pre-lock verification and pauses at store.append.
+    t_append = threading.Thread(target=_run_append)
+    append_thread_ref.append(t_append)
+    t_append.start()
+    assert append_ready_to_write.wait(timeout=10.0)
+
+    # Now start settlement and pause it inside commit_guard right before MAIN_CAS.
     t_activate = threading.Thread(target=_run_activate)
     t_activate.start()
     assert entered_publish.wait(timeout=10.0)
 
-    t_append = threading.Thread(target=_run_append)
-    t_append.start()
-    assert append_started.wait(timeout=5.0)
-    # While settlement is paused inside commit_guard before MAIN_CAS, the attestation
-    # append must remain blocked on the shared attestation store serialization lock.
-    assert not append_done.wait(timeout=0.25)
+    # Release the pre-verified store.append and prove it reaches _hold_lock immediately
+    # and stays blocked on the attestation store serialization lock while MAIN_CAS is paused.
+    release_append_write.set()
+    assert append_entering_lock.wait(timeout=5.0)
+    assert not append_acquired_lock.wait(timeout=0.25)
+    assert not append_done.is_set()
 
     release_publish.set()
     t_activate.join(timeout=10.0)
@@ -2660,7 +2706,13 @@ def test_finding4_attestation_append_is_serialized_with_repin_settlement_cas(
     assert "error" not in activate_out, activate_out.get("error")
     assert "error" not in append_out, append_out.get("error")
     assert getattr(activate_out["result"], "status", None) == "accepted"
-    assert order == ["publish_entered", "publish_done", "append_done"]
+    assert order == [
+        "publish_entered",
+        "append_entering_lock",
+        "publish_done",
+        "append_acquired_lock",
+        "append_done",
+    ]
 
     # Part B: when the contradicting append completes before commit_guard enters,
     # settlement refuses before _activate_locked / MAIN_CAS ever runs.
