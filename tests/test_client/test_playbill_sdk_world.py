@@ -416,7 +416,7 @@ class _WorldClient:
 
         self.write_requests.append(request)
         return WriteOutcome(
-            status="accepted",
+            status="would_accept" if request.dry_run else "accepted",
             changes=tuple(
                 ChangeOutcome(
                     op="create", subject=f"{change.subject_kind}/{change.label}", resolved="created"
@@ -633,7 +633,7 @@ def test_drafts_grow_in_place_and_one_write_sends_each_create_first_by_its_label
         playbill.world().write(click, because="Elsewhere.")
     with pytest.raises(TypeError, match="at least one field"):
         click.set()
-    with pytest.raises(TypeError, match="drafts and edits"):
+    with pytest.raises(TypeError, match="drafts, edits, and notes"):
         world.write("sec.package/click", because="Not a draft.")  # type: ignore[arg-type]
 
 
@@ -2065,7 +2065,8 @@ def test_world_section_and_note_sit_beside_write_and_send_one_change_set(
     assert "    def section(\n        self,\n        file: str,\n" in world_body
     assert "    ) -> AuthoredSection: ...\n" in world_body
     assert "    def note(\n        self,\n        file: str,\n" in world_body
-    assert "        about: Sequence[str | SubjectRef],\n" in world_body
+    assert "        about: Sequence[str | SubjectRef | WorldNewSubject],\n" in world_body
+    assert "    ) -> WorldNote: ...\n" in world_body
 
 
 def test_subject_edit_takes_fields_as_a_set_and_still_chains(
@@ -2777,3 +2778,126 @@ def test_world_stub_bases_runtime_exports_match_stub() -> None:
     assert {"evidence", "role", "based_on", "contend"} <= set(
         world_stub_bases.EditSetOpts.__annotations__
     )
+
+
+def test_world_note_drafts_batch_with_new_subjects_and_type_check(
+    connection: tuple[Cruxible, _WorldClient],
+    tmp_path: Path,
+) -> None:
+    """w.note() without because drafts a WorldNote that batches with w.write() and type-checks."""
+
+    from cruxible_client import WorldNote
+    from cruxible_client.contracts.write import AboutChange, CreateChange, CreatedSubject
+
+    playbill, client = connection
+    world = playbill.world()
+    existing = world.sec.vulnerability["cve-2026-69247"]
+
+    # 1. Draft + Note together in w.write(draft, note, because=...), mixing draft & existing.
+    minted = world.sec.vulnerability.define(severity=world.sec.vuln.severity.high)
+    note = world.note(
+        "corpus/runbook.md",
+        heading="Advisory Note",
+        text="Same-write context.",
+        about=[minted, existing],
+    )
+    assert isinstance(note, WorldNote)
+    with pytest.raises(TypeError, match="require because="):
+        world.note("corpus/runbook.md", text="# X\nBody\n", about=[minted], dry_run=True)
+
+    runbook_before = (
+        (playbill._workspace_root / "corpus" / "runbook.md").read_text(encoding="utf-8")
+        if (playbill._workspace_root / "corpus" / "runbook.md").exists()
+        else None
+    )
+    dry = world.write(minted, note, because="Preview minted + note.", dry_run=True)
+    assert dry.status == "would_accept"
+    assert minted.address is None
+    assert (
+        (playbill._workspace_root / "corpus" / "runbook.md").read_text(encoding="utf-8")
+        if (playbill._workspace_root / "corpus" / "runbook.md").exists()
+        else None
+    ) == runbook_before
+
+    outcome = world.write(minted, note, because="Create minted + note.")
+    assert outcome.status == "accepted"
+    assert minted.address == "sec.vulnerability/new-1"
+    request = client.write_requests[-1]
+    assert [c.op for c in request.changes] == ["create", "set", "about"]
+    assert isinstance(request.changes[0], CreateChange)
+    about_change = request.changes[2]
+    assert isinstance(about_change, AboutChange)
+    assert about_change.subjects == (
+        CreatedSubject(created="new-1"),
+        "sec.vulnerability/cve-2026-69247",
+    )
+
+    # 2. Draft mentioned ONLY by the Note is created too (with its field changes).
+    orphan = world.sec.package.define("httpx")
+    note_only = world.note(
+        "corpus/runbook.md",
+        heading="Only Note",
+        text="References orphan draft only.",
+        about=[orphan],
+    )
+    outcome2 = world.write(note_only, because="Create draft via note only.")
+    assert outcome2.status == "accepted"
+    assert orphan.address == "sec.package/new-1"
+    req2 = client.write_requests[-1]
+    assert [c.op for c in req2.changes] == ["create", "about"]
+    assert isinstance(req2.changes[1], AboutChange)
+    assert req2.changes[1].subjects == (CreatedSubject(created="new-1"),)
+
+    # 3. Multiple WorldNotes in one w.write() get distinct doc refs.
+    pkg2 = world.sec.package.define("anyio")
+    n1 = world.note("corpus/runbook.md", heading="First", text="One.", about=[pkg2])
+    n2 = world.note("corpus/runbook.md", heading="Second", text="Two.", about=[pkg2, existing])
+    outcome3 = world.write(pkg2, n1, n2, because="Two notes in one write.")
+    assert outcome3.status == "accepted"
+    req3 = client.write_requests[-1]
+    assert [c.op for c in req3.changes] == ["create", "about", "about"]
+    assert len(req3.docs) == 2
+
+    # 4. Cross-World note or draft refuses cleanly.
+    other_world = playbill.world()
+    other_draft = other_world.sec.package.define("other")
+    with pytest.raises(WorldStructureError, match="another World"):
+        world.write(
+            world.note("corpus/runbook.md", heading="Cross", text="No.", about=[other_draft]),
+            because="Cross world.",
+        )
+
+    # 5. Generated world.pyi type-checks same-write Notes cleanly (as `cruxible python --check`).
+    project = tmp_path / "same-write-note-types"
+    project.mkdir()
+    (project / "world.pyi").write_text(world.stub(), encoding="utf-8")
+    (project / "notes_ok.py").write_text(
+        "from __future__ import annotations\n"
+        "from typing import TYPE_CHECKING, cast\n"
+        "from cruxible_client import Cruxible, WorldNote\n"
+        "from cruxible_client.contracts.write import WriteOutcome\n"
+        "if TYPE_CHECKING:\n"
+        "    from world import World\n"
+        "\n"
+        "def ok(cx: Cruxible) -> WriteOutcome:\n"
+        '    w = cast("World", cx.world())\n'
+        '    existing = w.sec.vulnerability["cve-2026-69247"]\n'
+        '    draft = w.sec.vulnerability.define(severity="high")\n'
+        "    note: WorldNote = w.note(\n"
+        '        "corpus/runbook.md",\n'
+        '        heading="Triage",\n'
+        '        text="Context.",\n'
+        "        about=[draft, existing],\n"
+        "    )\n"
+        "    imm: WriteOutcome = w.note(\n"
+        '        "corpus/runbook.md",\n'
+        '        heading="Immediate",\n'
+        '        text="Now.",\n'
+        "        about=[draft],\n"
+        '        because="Immediate write.",\n'
+        "    )\n"
+        "    _ = imm\n"
+        '    return w.write(draft, note, because="Batch write.")\n',
+        encoding="utf-8",
+    )
+    assert _mypy(project, "notes_ok.py") == ""

@@ -1079,11 +1079,14 @@ class AboutChange(_StrictWriteModel):
     file: str = ""
     section: SectionPath = ()
     ref: str | None = Field(default=None, min_length=1, exclude_if=_omit_none)
-    subjects: tuple[SubjectRef, ...] = Field(
+    subjects: tuple[SubjectTarget, ...] = Field(
         default=(),
         max_length=64,
         exclude_if=_omit_empty,
-        description="Subjects the section is about (kind/id); default: the write's subject.",
+        description=(
+            "Subjects the section is about (kind/id or {created: label}); "
+            "default: the write's subject."
+        ),
     )
     unlink: tuple[SubjectRef, ...] = Field(default=(), max_length=64, exclude_if=_omit_empty)
     observation: WorkingSelectionObservation | None = Field(
@@ -1107,7 +1110,7 @@ class AboutChange(_StrictWriteModel):
                 raise ValueError("about ref cannot be combined with file, section or observation")
         elif not self.file or not self.section:
             raise ValueError("about names a section: ref, or file and a nonempty section")
-        if set(self.subjects) & set(self.unlink):
+        if {item for item in self.subjects if isinstance(item, str)} & set(self.unlink):
             raise ValueError("about cannot both link and unlink one Subject")
         if self.observation is not None:
             label = self.observation.selector.section

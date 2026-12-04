@@ -1842,16 +1842,26 @@ class NoteAuthoringPayload(_StrictAuthoringModel):
     """Link one workspace section ``about`` Subjects, or unlink it (contracts/notes.py).
 
     ``about`` is the note's complete Subject set after this change, sorted and
-    unique; empty retires the note. ``source`` is the section the writer's
-    adapter observed now (heading-path label required). Without one the change
-    names the ``note`` and only edits its links: they stay on the section bytes
-    the note already retains, so a deleted section can still be unlinked.
+    unique; empty retires the note when ``about_creations`` is also empty.
+    ``about_creations`` names Subjects created by sibling
+    ``SubjectCreationAuthoringPayload`` members of the same change set
+    (``subject-creation-v1`` addresses), sorted and unique; lowering resolves
+    each through the shared creation assignment and unions it into ``about``.
+    ``source`` is the section the writer's adapter observed now (heading-path
+    label required). Without one the change names the ``note`` and only edits
+    its links: they stay on the section bytes the note already retains, so a
+    deleted section can still be unlinked.
     """
 
     tag: Literal["playbill-note-authoring-payload-v1"] = "playbill-note-authoring-payload-v1"
     source: WorkingSelectionObservation | None = None
     note: str | None = Field(default=None, pattern=r"^NOTE-[0-9a-f]{32}$")
     about: tuple[ArtifactIdentity, ...] = Field(default=(), max_length=64)
+    about_creations: tuple[SemanticAddress, ...] = Field(
+        default=(),
+        max_length=64,
+        exclude_if=lambda value: not value,
+    )
 
     @model_validator(mode="after")
     def _shape(self) -> NoteAuthoringPayload:
@@ -1860,6 +1870,19 @@ class NoteAuthoringPayload(_StrictAuthoringModel):
         keys = [item.qualified.encode("utf-8") for item in self.about]
         if keys != sorted(set(keys)) or any(item.kind != "Subject" for item in self.about):
             raise ValueError("note about must be sorted, unique Subject identities")
+        if self.about_creations:
+            if any(item.selector.scheme != "subject-creation-v1" for item in self.about_creations):
+                raise ValueError("note about_creations must use subject-creation-v1 addresses")
+            creation_keys = [
+                (item.artifact_path.encode("utf-8"), item.selector.value.encode("ascii"))
+                for item in self.about_creations
+            ]
+            if creation_keys != sorted(set(creation_keys)):
+                raise ValueError("note about_creations must be sorted and unique")
+            if len(self.about) + len(self.about_creations) > 64:
+                raise ValueError(
+                    "note about and about_creations together may name at most 64 Subjects"
+                )
         if self.source is not None:
             label = self.source.selector.section
             if label is None or not label.path:

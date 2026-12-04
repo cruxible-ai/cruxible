@@ -1,5 +1,5 @@
 from collections.abc import Iterator, Sequence
-from typing import Literal, Self, TypeAlias, TypedDict, Unpack
+from typing import Literal, Self, TypeAlias, TypedDict, Unpack, overload
 
 from cruxible_client.authoring.compact_query import QueryResult
 from cruxible_client.authoring.sdk import ClaimView as ClaimView
@@ -22,6 +22,7 @@ from cruxible_client.authoring.world import (
     Names,
     WorldClaimType,
     WorldNewSubject,
+    WorldNote,
     WorldSubjectEdit,
     WorldWritable,
 )
@@ -209,18 +210,30 @@ class WorldBase:
         replace: bool = ...,
         expect: str | None = ...,
     ) -> AuthoredSection: ...
+    @overload
     def note(
         self,
         file: str,
         *,
         text: str,
-        about: Sequence[str | SubjectRef],
+        about: Sequence[str | SubjectRef | WorldNewSubject],
         because: str,
         under: str | tuple[str, ...] | None = ...,
         heading: str | None = ...,
         dry_run: bool = ...,
         accept: WriteAccept = ...,
     ) -> WriteOutcome: ...
+    @overload
+    def note(
+        self,
+        file: str,
+        *,
+        text: str,
+        about: Sequence[str | SubjectRef | WorldNewSubject],
+        because: None = None,
+        under: str | tuple[str, ...] | None = ...,
+        heading: str | None = ...,
+    ) -> WorldNote: ...
 
 __all__ = [
     "AddOpts",
@@ -247,6 +260,7 @@ __all__ = [
     "SubjectBase",
     "WorldBase",
     "WorldDraftPin",
+    "WorldNote",
     "WriteOutcome",
     "WriteRole",
 ]

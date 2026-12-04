@@ -5796,6 +5796,45 @@ def _naming_creations(
     )
 
 
+def _naming_note_creations(
+    payload: NoteAuthoringPayload,
+    creations: Mapping[str, _Creation],
+    *,
+    element: str,
+) -> NoteAuthoringPayload:
+    """The Note with each Subject it names by creation member resolved to its assigned identity.
+
+    Uses the exact same creation-member assignment as Claims (``_naming_creations``),
+    unioned with ``payload.about`` and sorted canonically.
+    """
+
+    if not payload.about_creations:
+        return payload
+    resolved: dict[str, ArtifactIdentity] = {item.qualified: item for item in payload.about}
+    for index, address in enumerate(payload.about_creations):
+        kind = address.artifact_path.removeprefix(SUBJECT_KIND_PREFIX).removesuffix(".json")
+        creation = creations.get(f"SubjectCreation:{kind}@{address.selector.value}")
+        if creation is None or address.artifact_path != subject_kind_path(creation.kind):
+            _refuse(
+                SUBJECT_CREATION_REFERENCE_UNRESOLVED,
+                f"{element}.about_creations[{index}]",
+                "The Note names a Subject by a creation member this change does not hold "
+                f"({address.artifact_path}, {address.selector.value}).",
+                repair_kind="replace_subject",
+                repair_description=(
+                    "Name the Subject by the reference its creation member returned in this "
+                    "change set, or by an existing kind/id."
+                ),
+            )
+        identity = ArtifactIdentity(
+            kind="Subject",
+            name=f"{creation.kind}/{creation.subject_id}",
+        )
+        resolved[identity.qualified] = identity
+    about = tuple(sorted(resolved.values(), key=lambda item: item.qualified.encode("utf-8")))
+    return payload.model_copy(update={"about": about, "about_creations": ()})
+
+
 def _key_claim_role(claim_type: ClaimType) -> ClaimRole | None:
     """The role a key Claim takes: the ClaimType's default role, or its only authorable one."""
 
@@ -6754,7 +6793,7 @@ def _stage_change_set_member(
     if isinstance(member, NoteAuthoringPayload):
         return _stage_note(
             instance,
-            member=member,
+            member=_naming_note_creations(member, creations or {}, element=path),
             intent=intent,
             actor_id=actor_id,
             base=base,

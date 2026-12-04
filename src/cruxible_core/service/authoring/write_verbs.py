@@ -209,6 +209,7 @@ from cruxible_client.contracts.write import (
     SetChange,
     SlotRef,
     SnapshotEvidence,
+    SubjectTarget,
     VerdictNotSupportedWarning,
     WriteOutcome,
     WriteProposalRef,
@@ -876,6 +877,8 @@ class _Planned:
     # submission: the label, so the outcome names the id once it is known.
     pending_subject: str | None = None
     pending_value: str | None = None
+    # An about change referencing Subjects created in the same write: their labels.
+    pending_about: tuple[str, ...] = ()
     # A Subject's retirement: the Claims it retires with the Subject (its own,
     # under with_claims, and its key Claims, which core retires), and the
     # retirement members beside the Subject's own.
@@ -4179,27 +4182,84 @@ class _Planner:
             else {item.qualified for item in previous.about}
         )
 
-        def identity_of(ref: str, position: int, field: str) -> str:
-            element = f"{path}.{field}[{position}]"
+        added: set[str] = set()
+        pending_creations: dict[str, SemanticAddress] = {}
+        pending_labels: list[str] = []
+
+        def resolve_link(ref: SubjectTarget, position: int) -> None:
+            element = f"{path}.subjects[{position}]"
+            if isinstance(ref, CreatedSubject):
+                bound = self.bound(ref.created, index=index, path=element)
+                if bound.path is not None:
+                    added.add(
+                        "Subject:" + bound.path.removeprefix("subjects/").removesuffix(".json")
+                    )
+                    return
+                assert bound.member is not None
+                if bound.member not in pending_creations:
+                    pending_creations[bound.member] = bound.address
+                    pending_labels.append(bound.label)
+                return
             _kind, _id, subject_file = self.resolve_subject(ref, index=index, path=element)
+            if subject_file.startswith("pending:"):
+                bound = self._pending_paths[subject_file]
+                assert bound.member is not None
+                if bound.member not in pending_creations:
+                    pending_creations[bound.member] = bound.address
+                    pending_labels.append(bound.label)
+                return
             created = subject_file in self._landed_paths
-            # An unlink names a Subject the note holds, live or since retired.
-            if subject_file.startswith("pending:") or not (
-                field == "unlink" or created or self.subject_exists(subject_file)
-            ):
+            if not (created or self.subject_exists(subject_file)):
                 raise _refuse(
                     "cruxible.write.subject_not_found",
                     f"{ref} names no live Subject a note can link",
                     change=index,
                     field_path=element,
-                    repair="Link an existing Subject; create it in an earlier write first",
+                    repair=(
+                        "Link an existing Subject, or create it in this write and pass "
+                        "{created: label}"
+                    ),
+                )
+            added.add("Subject:" + subject_file.removeprefix("subjects/").removesuffix(".json"))
+
+        def resolve_unlink(ref: str, position: int) -> str:
+            element = f"{path}.unlink[{position}]"
+            _kind, _id, subject_file = self.resolve_subject(ref, index=index, path=element)
+            # An unlink names a Subject the note holds, live or since retired.
+            if subject_file.startswith("pending:"):
+                raise _refuse(
+                    "cruxible.write.subject_not_found",
+                    f"{ref} names a Subject being created in this write, which no note can unlink",
+                    change=index,
+                    field_path=element,
+                    repair="Leave the unlink out; a newly created Subject is not yet linked",
                 )
             return "Subject:" + subject_file.removeprefix("subjects/").removesuffix(".json")
 
-        added = {identity_of(ref, i, "subjects") for i, ref in enumerate(change.subjects)}
-        removed = {identity_of(ref, i, "unlink") for i, ref in enumerate(change.unlink)}
+        for i, ref in enumerate(change.subjects):
+            resolve_link(ref, i)
+        removed = {resolve_unlink(ref, i) for i, ref in enumerate(change.unlink)}
+        overlap = sorted(added & removed, key=lambda item: item.encode("utf-8"))
+        if overlap:
+            names = ", ".join(item.removeprefix("Subject:") for item in overlap)
+            raise _refuse(
+                "cruxible.write.about_conflict",
+                f"about cannot both link and unlink {names}",
+                change=index,
+                field_path=path,
+                repair="List each Subject in subjects or unlink, not both",
+            )
         after = sorted((held | added) - removed, key=lambda item: item.encode("utf-8"))
-        if not after and not held:
+        about_creations = tuple(
+            sorted(
+                pending_creations.values(),
+                key=lambda item: (
+                    item.artifact_path.encode("utf-8"),
+                    item.selector.value.encode("ascii"),
+                ),
+            )
+        )
+        if not after and not about_creations and not held:
             raise _refuse(
                 "cruxible.write.note_not_found",
                 f"section {section!r} of {source_id!r} has no note to unlink",
@@ -4207,12 +4267,22 @@ class _Planner:
                 field_path=path,
                 repair="Leave the unlink out; nothing links this section",
             )
+        if len(after) + len(about_creations) > 64:
+            raise _refuse(
+                "cruxible.write.about_limit",
+                f"section {section!r} of {source_id!r} would link "
+                f"{len(after) + len(about_creations)} Subjects (limit 64)",
+                change=index,
+                field_path=path,
+                repair="Keep at most 64 Subjects on one note",
+            )
         # Without an observation (a pure unlink of a section that may be gone)
         # the remaining links stay on the bytes the note already retains.
         member = NoteAuthoringPayload(
-            source=observation if after else None,
+            source=observation if (after or about_creations) else None,
             note=name if previous is not None else None,
             about=tuple(parse_artifact_identity(item) for item in after),
+            about_creations=about_creations,
         )
         return _Planned(
             index=index,
@@ -4221,9 +4291,12 @@ class _Planner:
                 "note": name,
                 "file": source_id,
                 "section": section,
-                "about": tuple(item.removeprefix("Subject:") for item in after),
+                "about": None
+                if (not after and pending_labels)
+                else tuple(item.removeprefix("Subject:") for item in after),
             },
             member=member,
+            pending_about=tuple(pending_labels),
         )
 
     def subject_retire_change(self, index: int, change: RetireChange) -> _Planned:
@@ -5053,6 +5126,21 @@ def _bind_pending(
                 item.slot = (subject_path(*ref.split("/", 1)), item.slot[1])
         if item.pending_value is not None:
             item.outcome["after"] = summary_value(refs[item.pending_value])
+        if item.pending_about:
+            known = set(item.outcome.get("about") or ())
+            unresolved = False
+            for label in item.pending_about:
+                ref = refs.get(label)
+                if ref is None:
+                    unresolved = True
+                else:
+                    known.add(ref)
+            if known:
+                item.outcome["about"] = tuple(sorted(known, key=lambda s: s.encode("utf-8")))
+            elif unresolved:
+                item.outcome["about"] = None
+            else:
+                item.outcome["about"] = ()
 
 
 def _subjects_added(plan: _Plan) -> tuple[str, ...]:

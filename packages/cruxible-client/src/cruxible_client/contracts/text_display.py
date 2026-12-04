@@ -479,7 +479,11 @@ def _compact_change_outcome_line(
     elif change.op == "about":
         file = "-" if change.file is None else file_shown(change.file, file_paths)
         where = f"{file}#{'/'.join(change.section or ())}"
-        about = ", ".join(change.about or ()) or "(unlinked: retired)"
+        about = (
+            "(id assigned on submit)"
+            if change.about is None
+            else ", ".join(change.about) or "(unlinked: retired)"
+        )
         line = f"note {where} about {about} [{change.note}]"
     elif change.op in ("retire", "add", "rebind"):
         line = f"{change.op} {target}"
@@ -531,7 +535,11 @@ def change_outcome_line(
     elif change.op == "about":
         file = "-" if change.file is None else file_shown(change.file, file_paths)
         where = f"{file}#{'/'.join(change.section or ())}"
-        about = ", ".join(change.about or ()) or "(unlinked: retired)"
+        about = (
+            "(id assigned on submit)"
+            if change.about is None
+            else ", ".join(change.about) or "(unlinked: retired)"
+        )
         line = f"note {where} about {about}  [{change.note}]"
     elif change.before is None:
         line = f"set {target}: {_value_text(change.after)}"

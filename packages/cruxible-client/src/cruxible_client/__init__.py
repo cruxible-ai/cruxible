@@ -67,6 +67,7 @@ if TYPE_CHECKING:
         KindNamespace,
         World,
         WorldClaimType,
+        WorldNote,
         WorldStructureError,
         WorldSubject,
     )
@@ -198,6 +199,7 @@ __all__ = [
     "TransformNode",
     "World",
     "WorldClaimType",
+    "WorldNote",
     "WorldStructureError",
     "WorldSubject",
     "ShownObject",
@@ -322,6 +324,7 @@ def __getattr__(name: str) -> Any:
         "KindNamespace",
         "World",
         "WorldClaimType",
+        "WorldNote",
         "WorldStructureError",
         "WorldSubject",
     }:

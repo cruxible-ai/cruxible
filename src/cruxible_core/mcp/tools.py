@@ -392,11 +392,11 @@ class McpAboutChange(AboutChange):
     ref: Annotated[str, Field(min_length=1)] | SkipJsonSchema[None] = Field(
         default=None, exclude_if=lambda value: value is None, json_schema_extra=bare_json_schema
     )
-    subjects: tuple[_McpSubjectRef, ...] = Field(
+    subjects: tuple[_McpSubjectRef | CreatedSubject, ...] = Field(
         default=(),
         max_length=64,
         exclude_if=_omit_empty,
-        description="kind/id; default: the write's subject.",
+        description="kind/id or {created: label}; default: the write's subject.",
     )
     unlink: tuple[_McpSubjectRef, ...] = Field(
         default=(),

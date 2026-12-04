@@ -35,7 +35,7 @@ import re
 from collections import deque
 from collections.abc import Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar, cast, overload
 
 from cruxible_client.authoring.sdk_types import (
     AbsentSubject,
@@ -788,7 +788,7 @@ class _Landing:
 
 
 class WorldWritable:
-    """What ``World.write`` sends: a new Subject's draft or an accepted Subject's edit."""
+    """What ``World.write`` sends: a new Subject's draft, an edit, or a drafted note."""
 
     __slots__ = ()
 
@@ -1058,6 +1058,38 @@ class WorldSubjectEdit(WorldWritable):
         return f"<WorldSubjectEdit {self.address} changes={len(self._changes)}>"
 
 
+@dataclass(frozen=True, repr=False, eq=False)
+class WorldNote(WorldWritable):
+    """A section note drafted by ``w.note(...)`` without ``because``; nothing is sent yet.
+
+    Pass it to ``w.write(draft, note, because=...)`` (or ``note.write(because=...)``)
+    to append the section and link it ``about`` accepted Subjects and/or
+    ``WorldNewSubject`` drafts in one atomic write. A draft named only in
+    ``about`` is created too.
+    """
+
+    file: str
+    text: str
+    about: tuple[str | SubjectRef | WorldNewSubject, ...]
+    _world: World = field(repr=False)
+    under: str | tuple[str, ...] | None = None
+    heading: str | None = None
+
+    def write(
+        self, *, because: str, dry_run: bool = False, accept: WriteAccept = "if_allowed"
+    ) -> WriteOutcome:
+        """Send this note (and any drafts it names) as one change set.
+
+        Next: ``cx.backlinks(subject)`` lists the note.
+        """
+
+        return self._world.write(self, because=because, dry_run=dry_run, accept=accept)
+
+    def __repr__(self) -> str:
+        target = f"{self.file}#{self.heading}" if self.heading else self.file
+        return f"<WorldNote {target} about={len(self.about)}>"
+
+
 #: Collection-method names an agent reaches for on a kind (``w.<kind>.list()``).
 #: As attributes they name no structure; unless a Subject holds the ID they
 #: refuse with how to list instead of reading as an absent Subject.
@@ -1280,9 +1312,15 @@ _DESCRIBED_VERBS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             ('w.<kind>["<id>"].add(<field>=...)', "add to a many-valued field"),
             ('w.<kind>["<id>"].retire("<field>")', "end the live value"),
             ("w.<kind>.define(<key>, <field>=...)", "draft a new Subject by its key"),
-            ('w.write(*drafts, *edits, because="...")', "drafts and edit()s as one change set"),
+            (
+                'w.write(*drafts, *edits, *notes, because="...")',
+                "drafts, edit()s and note()s as one change set",
+            ),
             ("w.section(FILE, heading=..., body=...)", "prose a write cites (evidence=)"),
-            ("w.note(FILE, text=..., about=[...])", "a section linked about Subjects"),
+            (
+                "w.note(FILE, text=..., about=[...])",
+                "draft a note for w.write (add because= to send now)",
+            ),
         ),
     ),
     ("Then:", (("cx.next(expiring_within=...)", "what needs attention"),)),
@@ -1496,11 +1534,12 @@ class World:
         dry_run: bool = False,
         accept: WriteAccept = "if_allowed",
     ) -> WriteOutcome:
-        """Send new Subjects' drafts and accepted Subjects' edits as one change set.
+        """Send new Subjects' drafts, accepted Subjects' edits, and notes as one change set.
 
-        Each draft is one ``create`` change, sent first, and the drafts and edits
-        name it by a label the write assigns, so a draft may be the value of
-        another in any order; a draft named only as a value is created too. A
+        Each draft is one ``create`` change, sent first, and the drafts, edits
+        and notes name it by a label the write assigns, so a draft may be the
+        value of another or linked by a ``w.note(...)`` in any order; a draft
+        named only as a value, pin, or note ``about`` target is created too. A
         ``based_on=draft.pin(field)`` (or ``edit.pin(field)``) pins the Claim
         this same write makes in that field, in any argument order.
         Checked from this World's write basis, like every write of it. Once
@@ -1509,7 +1548,9 @@ class World:
         Next: ``outcome.next``; ``cx.world()`` again to read what landed.
         """
 
+        from cruxible_client.authoring.sdk import _note_append
         from cruxible_client.contracts.write import (
+            AboutChange,
             AddChange,
             CreateChange,
             CreatedSubject,
@@ -1518,7 +1559,7 @@ class World:
         )
 
         if not items:
-            raise TypeError("write() needs at least one draft or edit")
+            raise TypeError("write() needs at least one draft, edit, or note")
         labels: dict[int, str] = {}
         sent: dict[int, list[_FieldChange]] = {}
         creates: list[tuple[_Landing, CreateChange]] = []
@@ -1710,6 +1751,24 @@ class World:
                 else:
                     run(label(draft))
 
+        note_count = 0
+
+        def note_subjects(
+            about: tuple[str | SubjectRef | WorldNewSubject, ...],
+        ) -> _Step[tuple[str | CreatedSubject, ...]]:
+            resolved: list[str | CreatedSubject] = []
+            for target in about:
+                if isinstance(target, WorldNewSubject):
+                    if target._landing.ref is not None:
+                        resolved.append((yield landed(target)))
+                    else:
+                        resolved.append(CreatedSubject(created=(yield label(target))))
+                elif isinstance(target, SubjectRef):
+                    resolved.append(target.address)
+                else:
+                    resolved.append(target)
+            return tuple(resolved)
+
         for item in items:
             if isinstance(item, WorldNewSubject):
                 if item._landing.ref is not None:
@@ -1726,8 +1785,26 @@ class World:
                     else:
                         changes.append(change)
                 flush_pending()
+            elif isinstance(item, WorldNote):
+                mine(item)
+                note_count += 1
+                ref = "note" if note_count == 1 else f"note-{note_count}"
+                subjects = run(note_subjects(item.about))
+                docs.append(
+                    _note_append(
+                        item.file,
+                        under=item.under,
+                        text=item.text,
+                        heading=item.heading,
+                        id=ref,
+                    )
+                )
+                changes.append(AboutChange(ref=ref, subjects=subjects))
+                flush_pending()
             else:
-                raise TypeError(f"write() takes drafts and edits, not {type(item).__name__}")
+                raise TypeError(
+                    f"write() takes drafts, edits, and notes, not {type(item).__name__}"
+                )
         outcome = self._write(
             [create for _landing, create in creates] + changes,
             docs=docs,
@@ -1774,37 +1851,73 @@ class World:
             expect=expect,
         )
 
+    @overload
     def note(
         self,
         file: str,
         *,
         text: str,
-        about: Sequence[str | SubjectRef],
+        about: Sequence[str | SubjectRef | WorldNewSubject],
         because: str,
         under: str | tuple[str, ...] | None = None,
         heading: str | None = None,
         dry_run: bool = False,
         accept: WriteAccept = "if_allowed",
-    ) -> WriteOutcome:
+    ) -> WriteOutcome: ...
+
+    @overload
+    def note(
+        self,
+        file: str,
+        *,
+        text: str,
+        about: Sequence[str | SubjectRef | WorldNewSubject],
+        because: None = None,
+        under: str | tuple[str, ...] | None = None,
+        heading: str | None = None,
+    ) -> WorldNote: ...
+
+    def note(
+        self,
+        file: str,
+        *,
+        text: str,
+        about: Sequence[str | SubjectRef | WorldNewSubject],
+        because: str | None = None,
+        under: str | tuple[str, ...] | None = None,
+        heading: str | None = None,
+        dry_run: bool = False,
+        accept: WriteAccept = "if_allowed",
+    ) -> WriteOutcome | WorldNote:
         """Append a section to ``file`` linked ``about`` Subjects: a note, never a Claim.
 
-        As ``cx.note``, checked from this World's write basis like its other
-        writes. ``text`` starts with the heading, or ``heading=`` names it once.
+        With ``because=``, sends immediately (as ``cx.note``, checked from this
+        World's write basis; any ``WorldNewSubject`` in ``about`` is created in
+        the same write). Without ``because``, returns a ``WorldNote``
+        (``WorldWritable``) to batch inside ``w.write(draft, note, because=...)``;
+        a draft named only in ``about`` is created too. ``text`` starts with the
+        heading, or ``heading=`` names it once.
 
-        Next: ``cx.get(subject)`` lists the note; ``cruxible section FILE#Heading`` reads it.
+        Next: ``w.write(draft, note, because=...)`` (when drafted), ``cx.get(subject)``,
+        or ``cruxible section FILE#Heading``.
         """
 
-        from cruxible_client.authoring.sdk import _note_append
-        from cruxible_client.contracts.write import AboutChange
-
-        subjects = tuple(item.address if isinstance(item, SubjectRef) else item for item in about)
-        return self._write(
-            [AboutChange(ref="note", subjects=subjects)],
-            docs=[_note_append(file, under=under, text=text, heading=heading)],
-            because=because,
-            dry_run=dry_run,
-            accept=accept,
+        drafted = WorldNote(
+            file=file,
+            text=text,
+            about=tuple(about),
+            _world=self,
+            under=under,
+            heading=heading,
         )
+        if because is None:
+            if dry_run or accept != "if_allowed":
+                raise TypeError(
+                    "dry_run and accept require because=; otherwise pass the note to "
+                    "w.write(..., because=...)"
+                )
+            return drafted
+        return self.write(drafted, because=because, dry_run=dry_run, accept=accept)
 
     def _define(
         self,
@@ -2796,6 +2909,7 @@ __all__ = [
     "WorldClaimType",
     "WorldDraftPin",
     "WorldNewSubject",
+    "WorldNote",
     "WorldStructureError",
     "WorldSubject",
     "WorldSubjectEdit",

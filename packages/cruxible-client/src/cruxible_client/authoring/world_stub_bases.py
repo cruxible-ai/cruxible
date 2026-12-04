@@ -18,6 +18,7 @@ from cruxible_client.authoring.section_evidence import AuthoredSection
 from cruxible_client.authoring.world import (
     WorldDraftPin,
     WorldNewSubject,
+    WorldNote,
     WorldSubjectEdit,
 )
 from cruxible_client.contracts.write import Evidence, WriteAccept, WriteOutcome, WriteRole
@@ -135,6 +136,7 @@ __all__ = [
     "SubjectBase",
     "WorldBase",
     "WorldDraftPin",
+    "WorldNote",
     "WriteOutcome",
     "WriteRole",
 ]

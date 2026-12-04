@@ -3086,11 +3086,12 @@ members and description. `print(w.describe())`.
 write(*items: WorldWritable, because: str, dry_run: bool = False, accept: Literal['if_allowed', 'never'] = 'if_allowed') -> WriteOutcome
 ```
 
-Sends new Subjects' drafts and accepted Subjects' edits as one change set. Each
-draft is one `create` change, sent first; a draft may be the value of another
-in any order, and a draft named only as a value is created too. Checked from
-this World's write basis. Once accepted, each draft's `address` is the id the
-outcome reports.
+Sends new Subjects' drafts, accepted Subjects' edits, and drafted notes as one
+change set. Each draft is one `create` change, sent first; a draft may be the
+value of another, pinned with `based_on=draft.pin(field)`, or named in a
+`w.note(..., about=[draft])` in any order, and a draft named only as a value,
+pin, or note target is created too. Checked from this World's write basis. Once
+accepted, each draft's `address` is the id the outcome reports.
 
 <a id="api-world-section"></a>
 
@@ -3113,12 +3114,16 @@ of one write (`evidence=w.section(file, heading="slug", body="...")` on `set`,
 [Source](src/cruxible_client/authoring/world.py)
 
 ```text
-note(file: str, *, text: str, about: Sequence[str | SubjectRef], because: str, under: tuple[str, ...] = (), heading: str | None = None, dry_run: bool = False, accept: Literal['if_allowed', 'never'] = 'if_allowed') -> WriteOutcome
+note(file: str, *, text: str, about: Sequence[str | SubjectRef | WorldNewSubject], because: str | None = None, under: str | tuple[str, ...] | None = None, heading: str | None = None, dry_run: bool = False, accept: Literal['if_allowed', 'never'] = 'if_allowed') -> WriteOutcome | WorldNote
 ```
 
-`cx.note(...)` checked from this World's write basis: appends a section and
-links it `about` Subjects, a note and never a Claim. A Subject's `get` card then
-points to it, and `cruxible section FILE#Heading/Path` reads it.
+Appends a section and links it `about` Subjects (accepted Subjects and/or
+`WorldNewSubject` drafts): a note and never a Claim. With `because=`, sends
+immediately from this World's write basis (creating any drafted Subjects in
+`about` in the same atomic write). Without `because`, returns a `WorldNote`
+(`WorldWritable`) to pass to `w.write(draft, note, because=...)` or
+`note.write(because=...)`. A Subject's `get` card then points to it, and
+`cruxible section FILE#Heading/Path` reads it.
 
 <a id="api-world-kinds"></a>
 

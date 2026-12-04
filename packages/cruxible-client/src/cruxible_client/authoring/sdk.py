@@ -1879,13 +1879,18 @@ def _under(under: str | Sequence[str]) -> tuple[str, ...]:
 
 
 def _note_append(
-    file: str, *, under: str | Sequence[str] | None, text: str, heading: str | None
+    file: str,
+    *,
+    under: str | Sequence[str] | None,
+    text: str,
+    heading: str | None,
+    id: str = "note",
 ) -> AppendSection:
     """A note's append; ``under`` None leaves the parent to the write (a file's one H1)."""
 
     if under is None:
-        return AppendSection(id="note", file=file, text=text, heading=heading)
-    return AppendSection(id="note", file=file, under=_under(under), text=text, heading=heading)
+        return AppendSection(id=id, file=file, text=text, heading=heading)
+    return AppendSection(id=id, file=file, under=_under(under), text=text, heading=heading)
 
 
 def _write_subject(subject: str | SubjectRef) -> str:
