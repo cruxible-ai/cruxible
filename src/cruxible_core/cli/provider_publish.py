@@ -1099,9 +1099,21 @@ def publish_provider_file(  # noqa: PLR0913
                 local_by_name=local_by_name,
             )
             if locked_missing:
+                build_missing = _knowable_missing_for_roots(
+                    root_requirements=(BUILD_BACKEND,),
+                    local_by_name=local_by_name,
+                )
+                combined_missing = list(locked_missing)
+                seen_missing_names = {
+                    canonicalize_name(item.split("==", 1)[0].split(" ", 1)[0])
+                    for item in locked_missing
+                }
+                for pkg_name in sorted(build_missing):
+                    if pkg_name not in seen_missing_names:
+                        combined_missing.append(f"{build_missing[pkg_name]} [build backend]")
                 raise _offline_missing_wheels_error(
                     what="uv lock",
-                    missing=locked_missing,
+                    missing=tuple(sorted(combined_missing)),
                     local_by_name=local_by_name,
                 )
         transferred: list[Path] = []

@@ -326,6 +326,7 @@ def response_to_error(status: int, body: ErrorResponse) -> CoreError:
         exc = CoreError(body.message)
     if body.error_code is not None:
         setattr(exc, "error_code", body.error_code)
+    setattr(exc, "http_status", status)
     setattr(exc, "repair", body.repair)
     if isinstance(body.repair, RepairOperation) and "Repair:" not in body.message:
         # The SDK's spelling of the served repair, shown under the traceback.

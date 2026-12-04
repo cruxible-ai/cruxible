@@ -248,9 +248,9 @@ class CruxibleClient:
             body = ErrorResponse.model_validate(response.json())
         except Exception as exc:
             detail = response.text[:500]
-            raise CoreError(
-                f"Server request failed with status {response.status_code}: {detail}"
-            ) from exc
+            err = CoreError(f"Server request failed with status {response.status_code}: {detail}")
+            setattr(err, "http_status", response.status_code)
+            raise err from exc
         raise response_to_error(response.status_code, body)
 
     def _parse_model(self, response: httpx.Response, model_cls: type[ModelT]) -> ModelT:

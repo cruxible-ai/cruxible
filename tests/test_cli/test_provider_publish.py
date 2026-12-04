@@ -848,3 +848,108 @@ def test_publish_renders_the_build_the_move_and_the_proposal(
     assert document["install"]["moved"][0]["identity"] == "Line:inc"
     only_alone = runner.invoke(cli, ["provider", "publish", str(file), "--only", "Line:inc"])
     assert only_alone.exit_code != 0 and "requires --move" in only_alone.output
+
+
+def test_offline_publish_merges_locked_runtime_and_build_backend_gaps_in_one_refusal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Review finding #17: post-lock offline refusal merges build-backend gaps into one pass."""
+
+    import zipfile
+
+    from cruxible_core.errors import ConfigError
+
+    provider_file = tmp_path / "local_inc.py"
+    provider_file.write_text("x = 1\n", encoding="utf-8")
+
+    runtime_wheel = tmp_path / "cruxible_provider_runtime-0.6.0-py3-none-any.whl"
+    with zipfile.ZipFile(runtime_wheel, "w") as archive:
+        archive.writestr(
+            "cruxible_provider_runtime-0.6.0.dist-info/METADATA",
+            "Metadata-Version: 2.1\nName: cruxible-provider-runtime\nVersion: 0.6.0\n",
+        )
+
+    lock_text = """
+version = 1
+requires-python = ">=3.11"
+
+[[package]]
+name = "local-inc"
+version = "0.0.0.dev1"
+source = { virtual = "." }
+dependencies = [
+    { name = "cruxible-provider-runtime" },
+]
+
+[[package]]
+name = "cruxible-provider-runtime"
+version = "0.6.0"
+source = { path = "wheels/cruxible_provider_runtime-0.6.0-py3-none-any.whl" }
+dependencies = [
+    { name = "pydantic" },
+]
+
+[[package]]
+name = "pydantic"
+version = "2.12.5"
+source = { registry = "https://pypi.org/simple" }
+"""
+
+    monkeypatch.setattr(publish, "packager_command", lambda **_kw: ("fake-packager",))
+
+    def fake_run_packager(
+        _command: Any, arguments: Any, *, file: Path, cwd: Path
+    ) -> dict[str, Any]:
+        if arguments[0] == "describe":
+            return {
+                "operations": [
+                    {
+                        "name": "local.increment",
+                        "in": "local.increment.value@1",
+                        "out": "local.increment.value@1",
+                    }
+                ]
+            }
+        assert arguments[0] == "build"
+        out_dir = Path(arguments[arguments.index("--out") + 1])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "registration.json").write_text(
+            json.dumps({"declares": {"contracts": [], "capture_kinds": []}}),
+            encoding="utf-8",
+        )
+        (out_dir / "manifest.json").write_text("{}", encoding="utf-8")
+        return {
+            "runtime_requirement": "cruxible-provider-runtime>=0.6.0",
+            "entry_points": {"local.increment": "local_inc:op"},
+        }
+
+    def fake_uv_step(args: tuple[str, ...], *, cwd: Path, what: str) -> None:
+        if args[0] == "lock":
+            (cwd / "uv.lock").write_text(lock_text, encoding="utf-8")
+            return
+        raise AssertionError(f"unexpected uv step after post-lock refusal: {args!r}")
+
+    monkeypatch.setattr(publish, "run_packager", fake_run_packager)
+    monkeypatch.setattr(publish, "_uv_step", fake_uv_step)
+    monkeypatch.setattr(
+        publish,
+        "install_provider_wheel",
+        lambda *a, **kw: pytest.fail("daemon install should not run with missing locked wheels"),
+    )
+    monkeypatch.setattr(
+        publish,
+        "instance_pool",
+        lambda *_args, **_kwargs: publish._Pool(contracts={("local.increment.value", 1): INC}),
+    )
+
+    with pytest.raises(ConfigError) as caught:
+        publish.publish_provider_file(
+            object(),  # type: ignore[arg-type]
+            "inst_offline_merge",
+            provider_file,
+            runtime_wheel=runtime_wheel,
+            offline=True,
+        )
+    message = str(caught.value)
+    assert "pydantic==2.12.5" in message
+    assert "hatchling" in message and "[build backend]" in message

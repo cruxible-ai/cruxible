@@ -392,7 +392,7 @@ def test_principal_add_cleans_up_generated_key_when_proposal_submission_fails(
     from types import SimpleNamespace
 
     from cruxible_client import contracts
-    from cruxible_client.errors import CoreError
+    from cruxible_client.errors import DataValidationError
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -414,7 +414,7 @@ def test_principal_add_cleans_up_generated_key_when_proposal_submission_fails(
             nonlocal attempts
             attempts += 1
             if attempts == 1:
-                raise CoreError("simulated proposal failure")
+                raise DataValidationError("simulated proposal refusal")
             return contracts.ProposalInspection(
                 proposal={"admission": {"proposal_id": "sha256:" + "5" * 64}},
                 accepted_coordinate=coord,
@@ -439,3 +439,123 @@ def test_principal_add_cleans_up_generated_key_when_proposal_submission_fails(
     retried = CliRunner().invoke(cli, base)
     assert retried.exit_code == 0, retried.output
     assert (custody / "agent-cleanup.ed25519").is_file()
+
+
+def test_principal_add_retains_custody_on_ambiguous_failure_and_reconciles_by_public_key(
+    daemon: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Review finding #1: lost response after admission keeps custody and reconciles on retry."""
+
+    from cruxible_client.errors import ServerUnreachableError
+    from cruxible_client.transport.http import CruxibleClient
+
+    owner_dir = tmp_path / "owner"
+    agent_dir = tmp_path / "agent-ambiguous"
+    assert _run("init", "--key-dir", str(owner_dir), "--principal-id", "owner").exit_code == 0
+
+    real_propose = CruxibleClient.propose_principal_change
+    calls = 0
+
+    def drop_after_admit(self: CruxibleClient, *args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        real_propose(self, *args, **kwargs)
+        raise ServerUnreachableError("http://cruxible", "simulated response drop after admission")
+
+    monkeypatch.setattr(CruxibleClient, "propose_principal_change", drop_after_admit)
+    first = _run(
+        "principal",
+        "add",
+        "agent-ambiguous",
+        "--key-dir",
+        str(agent_dir),
+        "--signer-key",
+        str(owner_dir / "owner.ed25519"),
+        principal="owner",
+    )
+    assert first.exit_code != 0
+    assert "key custody was retained" in first.output
+    assert calls == 1
+    priv_path = agent_dir / "agent-ambiguous.ed25519"
+    pub_path = agent_dir / "agent-ambiguous.ed25519.pub"
+    assert priv_path.is_file() and pub_path.is_file()
+    original_private = priv_path.read_bytes()
+    original_public = pub_path.read_bytes()
+    open_after_first = json.loads(
+        _run("proposal", "list", "--status", "open", "--json", principal="owner").stdout
+    )["entries"]
+    assert len(open_after_first) == 1
+    admitted_id = open_after_first[0]["proposal_id"]
+
+    # Retry with transport restored: reconciles the admitted proposal by public key,
+    # never submits a duplicate proposal, and preserves exact key material.
+    propose_retries = 0
+
+    def fail_if_duplicate(self: CruxibleClient, *args: Any, **kwargs: Any) -> Any:
+        nonlocal propose_retries
+        propose_retries += 1
+        return real_propose(self, *args, **kwargs)
+
+    monkeypatch.setattr(CruxibleClient, "propose_principal_change", fail_if_duplicate)
+    retried = _run(
+        "principal",
+        "add",
+        "agent-ambiguous",
+        "--key-dir",
+        str(agent_dir),
+        "--signer-key",
+        str(owner_dir / "owner.ed25519"),
+        "--json",
+        principal="owner",
+    )
+    assert retried.exit_code == 0, retried.output
+    payload = json.loads(retried.stdout)
+    assert payload["proposal_id"] == admitted_id
+    assert payload["status"] == "active"
+    assert propose_retries == 0
+    assert priv_path.read_bytes() == original_private
+    assert pub_path.read_bytes() == original_public
+    assert not (agent_dir / ".pending-add-agent-ambiguous.json").exists()
+
+
+def test_principal_add_refuses_signer_key_for_unbound_caller_before_side_effects(
+    daemon: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Review finding #16: unbound caller with --signer-key refuses before generating keys."""
+
+    operator = get_runtime_credential_store().create_credential(
+        instance_id=INSTANCE,
+        label="unbound-admin",
+        permission_mode=PermissionMode.ADMIN,
+        created_by="runtime_bootstrap",
+    )
+    monkeypatch.setenv("CRUXIBLE_SERVER_AUTH", "true")
+    monkeypatch.setenv("CRUXIBLE_SERVER_BEARER_TOKEN", operator.token)
+    owner_dir = tmp_path / "owner"
+    agent_dir = tmp_path / "agent-unbound"
+    assert _run("init", "--key-dir", str(owner_dir), "--principal-id", "owner").exit_code == 0
+    proposals_before = json.loads(_run("proposal", "list", "--json", principal=None).stdout)[
+        "entries"
+    ]
+
+    # Use the unbound admin bearer credential (whoami.actor_id is None) with --signer-key.
+    monkeypatch.setenv("CRUXIBLE_CLI_CONTEXT_PATH", str(tmp_path / "unbound-context.json"))
+    who = json.loads(_run("whoami", "--json", principal=None).stdout)
+    assert who["actor_id"] is None
+    result = _run(
+        "principal",
+        "add",
+        "agent-unbound",
+        "--key-dir",
+        str(agent_dir),
+        "--signer-key",
+        str(owner_dir / "owner.ed25519"),
+        principal=None,
+    )
+    assert result.exit_code != 0
+    assert "without an active caller principal" in result.output
+    assert not agent_dir.exists()
+    assert (
+        json.loads(_run("proposal", "list", "--json", principal=None).stdout)["entries"]
+        == proposals_before
+    )

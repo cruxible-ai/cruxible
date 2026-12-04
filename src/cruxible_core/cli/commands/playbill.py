@@ -410,6 +410,7 @@ if TYPE_CHECKING:
     )
     from cruxible_core.governance.keys import (
         GeneratedKeyMaterial,
+        adopt_client_principal_key,
         generate_client_principal_key,
         preview_client_principal,
         validate_client_principal_key_target,
@@ -622,6 +623,10 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "document_example": ("cruxible_client.authoring.examples", "document_example"),
     "file_ref_shown": ("cruxible_client.contracts.get_text", "file_ref_shown"),
     "floor_export_parts": ("cruxible_client.authoring.workspace", "floor_export_parts"),
+    "adopt_client_principal_key": (
+        "cruxible_core.governance.keys",
+        "adopt_client_principal_key",
+    ),
     "generate_client_principal_key": (
         "cruxible_core.governance.keys",
         "generate_client_principal_key",
@@ -5922,6 +5927,7 @@ def add_principal(
     """
     _ensure(
         "PrincipalKind",
+        "adopt_client_principal_key",
         "canonical_proposal_ref_name",
         "generate_client_principal_key",
         "principal_records",
@@ -5965,29 +5971,76 @@ def add_principal(
                 private_key_path=signer_key_path,
             )
         custody_existed = custody.exists()
-        material = generate_client_principal_key(
-            custody,
-            principal_id=principal_id,
-            kind=principal_kind,
-            forbidden_roots=_custody_forbidden_roots(),
-        )
-        try:
-            proposed = client.propose_principal_change(
-                instance_id,
-                principal=material.principal.model_dump(mode="json"),
-                proposal_name=ref_name,
-                dry_run=False if dry_run is False else None,
-                at=at,
+        forbidden = _custody_forbidden_roots()
+        private_candidate = custody / f"{principal_id}.ed25519"
+        public_candidate = custody / f"{principal_id}.ed25519.pub"
+        material: GeneratedKeyMaterial
+        proposed: contracts.ProposalInspection
+        newly_generated = False
+
+        if private_candidate.exists() or public_candidate.exists():
+            from cruxible_client.contracts.errors import SigningKeyError
+
+            material = adopt_client_principal_key(
+                custody,
+                principal_id=principal_id,
+                kind=principal_kind,
+                forbidden_roots=forbidden,
             )
-        except Exception:
-            for generated in (material.private_key_path, material.public_key_path):
-                generated.unlink(missing_ok=True)
-            if not custody_existed:
-                try:
-                    custody.rmdir()
-                except OSError:
-                    pass
-            raise
+            matched = _reconcile_existing_principal_proposal(
+                client,
+                instance_id,
+                principal_id=principal_id,
+                kind=principal_kind,
+                public_key=material.principal.public_key,
+            )
+            if matched is not None:
+                proposed = matched
+                _clear_principal_add_pending_marker(custody, principal_id)
+            elif _matches_principal_add_pending_marker(
+                custody,
+                instance_id=instance_id,
+                principal_id=principal_id,
+                kind=principal_kind,
+                public_key=material.principal.public_key,
+            ):
+                proposed = _submit_principal_add_with_custody(
+                    client,
+                    instance_id,
+                    custody=custody,
+                    custody_existed=custody_existed,
+                    material=material,
+                    ref_name=ref_name,
+                    dry_run=dry_run,
+                    at=at,
+                    newly_generated=False,
+                )
+                _clear_principal_add_pending_marker(custody, principal_id)
+            else:
+                raise SigningKeyError(
+                    f"refusing to overwrite existing key material for {principal_id}; "
+                    f"no open proposal matches {material.private_key_path}"
+                )
+        else:
+            material = generate_client_principal_key(
+                custody,
+                principal_id=principal_id,
+                kind=principal_kind,
+                forbidden_roots=forbidden,
+            )
+            newly_generated = True
+            proposed = _submit_principal_add_with_custody(
+                client,
+                instance_id,
+                custody=custody,
+                custody_existed=custody_existed,
+                material=material,
+                ref_name=ref_name,
+                dry_run=dry_run,
+                at=at,
+                newly_generated=newly_generated,
+            )
+            _clear_principal_add_pending_marker(custody, principal_id)
         outcome = _PrincipalAddOutcome(
             instance_id=instance_id,
             material=material,
@@ -6112,16 +6165,15 @@ def _preflight_principal_signer_key(
     from cruxible_client.contracts.errors import SigningKeyError
 
     _ensure("LocalEd25519ApprovalSigner")
+    if signer_id is None:
+        raise SigningKeyError(
+            "cannot sign with --signer-key without an active caller principal; "
+            "pass --as <principal> or set CRUXIBLE_PRINCIPAL "
+            "(or omit --signer-key to propose without signing)"
+        )
     if not private_key_path.is_symlink() and not private_key_path.exists():
         raise SigningKeyError(f"signer key does not exist: {private_key_path}")
     forbidden = _custody_forbidden_roots()
-    if signer_id is None:
-        LocalEd25519ApprovalSigner.from_key(
-            signer_id="unbound",
-            private_key_path=private_key_path,
-            forbidden_roots=forbidden,
-        )
-        return
     record = next((item for item in existing if item.principal_id == signer_id), None)
     if record is None:
         raise SigningKeyError(f"signing principal {signer_id!r} is not registered on this instance")
@@ -6135,6 +6187,228 @@ def _preflight_principal_signer_key(
         expected_public_key=record.public_key,
         forbidden_roots=forbidden,
     )
+
+
+def _is_definite_non_admission_error(exc: BaseException) -> bool:
+    """True only when the daemon definitely rejected the request without admitting a proposal."""
+
+    from cruxible_client.errors import (
+        AuthenticationError,
+        ConfigError,
+        CoreError,
+        DataValidationError,
+        InstanceNotFoundError,
+        InstanceScopeError,
+        PermissionDeniedError,
+        ServerUnreachableError,
+    )
+    from cruxible_client.transport._http_types import IncompatibleDaemonVersion
+
+    if isinstance(exc, ServerUnreachableError):
+        return False
+    if isinstance(
+        exc,
+        (
+            ConfigError,
+            DataValidationError,
+            PermissionDeniedError,
+            AuthenticationError,
+            InstanceScopeError,
+            InstanceNotFoundError,
+            IncompatibleDaemonVersion,
+        ),
+    ):
+        return True
+    if isinstance(exc, CoreError):
+        status = getattr(exc, "http_status", None)
+        return isinstance(status, int) and 400 <= status < 500
+    return False
+
+
+def _principal_add_pending_marker(custody: Path, principal_id: str) -> Path:
+    return custody / f".pending-add-{principal_id}.json"
+
+
+def _write_principal_add_pending_marker(
+    custody: Path,
+    *,
+    instance_id: str,
+    principal_id: str,
+    kind: PrincipalKind,
+    public_key: str,
+) -> None:
+    marker = _principal_add_pending_marker(custody, principal_id)
+    payload = json.dumps(
+        {
+            "instance_id": instance_id,
+            "principal_id": principal_id,
+            "kind": kind,
+            "public_key": public_key,
+        },
+        sort_keys=True,
+    ).encode("utf-8")
+    try:
+        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, payload)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(marker, 0o600)
+    except OSError:
+        pass
+
+
+def _clear_principal_add_pending_marker(custody: Path, principal_id: str) -> None:
+    _principal_add_pending_marker(custody, principal_id).unlink(missing_ok=True)
+
+
+def _matches_principal_add_pending_marker(
+    custody: Path,
+    *,
+    instance_id: str,
+    principal_id: str,
+    kind: PrincipalKind,
+    public_key: str,
+) -> bool:
+    marker = _principal_add_pending_marker(custody, principal_id)
+    if marker.is_symlink() or not marker.is_file():
+        return False
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(data, dict)
+        and data.get("instance_id") == instance_id
+        and data.get("principal_id") == principal_id
+        and data.get("kind") == kind
+        and data.get("public_key") == public_key
+    )
+
+
+def _reconcile_existing_principal_proposal(
+    client: CruxibleClient,
+    instance_id: str,
+    *,
+    principal_id: str,
+    kind: PrincipalKind,
+    public_key: str,
+) -> contracts.ProposalInspection | None:
+    """Find an open proposal matching ``(principal_id, kind, public_key)`` or refuse conflicts."""
+
+    target_path = f"principals/{principal_id}.json"
+    conflict_id: str | None = None
+    for status in ("open", "awaiting_readmit"):
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        while True:
+            page = client.list_proposals(
+                instance_id,
+                status=status,
+                cursor=cursor,
+            )
+            for entry in page.entries:
+                if entry.verdict != "candidate":
+                    continue
+                review = client.review_proposal(
+                    instance_id,
+                    entry.proposal_id,
+                    detail=True,
+                    include_body=True,
+                    include_blast_radius=False,
+                    groups=False,
+                )
+                if not isinstance(review, contracts.ProposalReview):
+                    continue
+                for member in review.members:
+                    if member.path != target_path:
+                        continue
+                    artifact = member.candidate_semantic_artifact
+                    if not isinstance(artifact, Mapping):
+                        continue
+                    if (
+                        artifact.get("principal_id") == principal_id
+                        and artifact.get("kind") == kind
+                        and artifact.get("public_key") == public_key
+                    ):
+                        return contracts.ProposalInspection(
+                            proposal={
+                                "admission": {
+                                    "proposal_id": review.proposal_id,
+                                    "target_ref": entry.target_ref,
+                                    "actor_id": entry.actor_id,
+                                    "admitted_at": entry.admitted_at,
+                                },
+                                "evaluation": {
+                                    "verdict": "candidate",
+                                    "candidate_digest": review.candidate_digest,
+                                },
+                                "candidate": review.candidate,
+                            },
+                            accepted_coordinate=review.settlement_base,
+                        )
+                    conflict_id = review.proposal_id
+            if not page.truncated or not page.next_cursor or page.next_cursor in seen_cursors:
+                break
+            seen_cursors.add(page.next_cursor)
+            cursor = page.next_cursor
+    if conflict_id is not None:
+        raise click.ClickException(
+            f"an open proposal ({conflict_id}) already targets principal {principal_id!r} with a "
+            "different public key or kind; inspect or withdraw it before retrying"
+        )
+    return None
+
+
+def _submit_principal_add_with_custody(
+    client: CruxibleClient,
+    instance_id: str,
+    *,
+    custody: Path,
+    custody_existed: bool,
+    material: GeneratedKeyMaterial,
+    ref_name: str,
+    dry_run: bool | None,
+    at: str | None,
+    newly_generated: bool,
+) -> contracts.ProposalInspection:
+    """Submit a principal-add proposal, cleaning up keys ONLY on definite non-admission."""
+
+    from cruxible_client.errors import CoreError
+
+    try:
+        return client.propose_principal_change(
+            instance_id,
+            principal=material.principal.model_dump(mode="json"),
+            proposal_name=ref_name,
+            dry_run=False if dry_run is False else None,
+            at=at,
+        )
+    except Exception as exc:
+        if _is_definite_non_admission_error(exc):
+            if newly_generated:
+                for generated in (material.private_key_path, material.public_key_path):
+                    generated.unlink(missing_ok=True)
+                _clear_principal_add_pending_marker(custody, material.principal.principal_id)
+                if not custody_existed:
+                    try:
+                        custody.rmdir()
+                    except OSError:
+                        pass
+            raise
+        _write_principal_add_pending_marker(
+            custody,
+            instance_id=instance_id,
+            principal_id=material.principal.principal_id,
+            kind=material.principal.kind,
+            public_key=material.principal.public_key,
+        )
+        raise CoreError(
+            f"{exc}; key custody was retained at {material.private_key_path} because proposal "
+            "admission could not be confirmed. Retry `cruxible principal add` with the same "
+            "--key-dir to reconcile any admitted proposal by public key."
+        ) from exc
 
 
 def _approve_with_key(
