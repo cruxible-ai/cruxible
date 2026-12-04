@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import errno
 import getpass
 import importlib
 import json
 import os
+import secrets
 import shlex
+import stat
 import sys
 import tempfile
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -6005,6 +6009,7 @@ def add_principal(
         "principal_records",
         "require_authoring_compatibility",
         "sign_runtime_credential_mint",
+        "validate_client_principal_key_target",
         "write_principal_settings",
     )
 
@@ -6044,75 +6049,24 @@ def add_principal(
             )
         custody_existed = custody.exists()
         forbidden = _custody_forbidden_roots()
-        private_candidate = custody / f"{principal_id}.ed25519"
-        public_candidate = custody / f"{principal_id}.ed25519.pub"
-        material: GeneratedKeyMaterial
-        proposed: contracts.ProposalInspection
-        newly_generated = False
-
-        if private_candidate.exists() or public_candidate.exists():
-            from cruxible_client.contracts.errors import SigningKeyError
-
-            material = adopt_client_principal_key(
-                custody,
-                principal_id=principal_id,
-                kind=principal_kind,
-                forbidden_roots=forbidden,
-            )
-            matched = _reconcile_existing_principal_proposal(
-                client,
-                instance_id,
-                principal_id=principal_id,
-                kind=principal_kind,
-                public_key=material.principal.public_key,
-            )
-            if matched is not None:
-                proposed = matched
-                _clear_principal_add_pending_marker(custody, principal_id)
-            elif _matches_principal_add_pending_marker(
-                custody,
-                instance_id=instance_id,
-                principal_id=principal_id,
-                kind=principal_kind,
-                public_key=material.principal.public_key,
-            ):
-                proposed = _submit_principal_add_with_custody(
-                    client,
-                    instance_id,
-                    custody=custody,
-                    custody_existed=custody_existed,
-                    material=material,
-                    ref_name=ref_name,
-                    dry_run=dry_run,
-                    at=at,
-                    newly_generated=False,
-                )
-                _clear_principal_add_pending_marker(custody, principal_id)
-            else:
-                raise SigningKeyError(
-                    f"refusing to overwrite existing key material for {principal_id}; "
-                    f"no open proposal matches {material.private_key_path}"
-                )
-        else:
-            material = generate_client_principal_key(
-                custody,
-                principal_id=principal_id,
-                kind=principal_kind,
-                forbidden_roots=forbidden,
-            )
-            newly_generated = True
-            proposed = _submit_principal_add_with_custody(
-                client,
-                instance_id,
-                custody=custody,
-                custody_existed=custody_existed,
-                material=material,
-                ref_name=ref_name,
-                dry_run=dry_run,
-                at=at,
-                newly_generated=newly_generated,
-            )
-            _clear_principal_add_pending_marker(custody, principal_id)
+        validate_client_principal_key_target(
+            custody,
+            principal_id=principal_id,
+            kind=principal_kind,
+            forbidden_roots=forbidden,
+        )
+        material, proposed = _principal_add_locked_custody_and_proposal(
+            client,
+            instance_id,
+            custody=custody,
+            custody_existed=custody_existed,
+            principal_id=principal_id,
+            principal_kind=principal_kind,
+            forbidden=forbidden,
+            ref_name=ref_name,
+            dry_run=dry_run,
+            at=at,
+        )
         outcome = _PrincipalAddOutcome(
             instance_id=instance_id,
             material=material,
@@ -6297,6 +6251,211 @@ def _is_definite_non_admission_error(exc: BaseException) -> bool:
     return False
 
 
+def _principal_add_lock_path(custody: Path, principal_id: str) -> Path:
+    return custody / f".principal-add-{principal_id}.lock"
+
+
+@contextmanager
+def _principal_add_custody_lock(custody: Path, principal_id: str) -> Iterator[Path]:
+    """Serialize principal-add custody creation and reconciliation per target."""
+
+    import fcntl
+
+    from cruxible_client.contracts.errors import SigningKeyError
+    from cruxible_core.governance.keys import _secure_directory
+
+    lock_path = _principal_add_lock_path(custody, principal_id)
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    lock_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    symlink_errnos = {errno.ELOOP, getattr(errno, "EMLINK", errno.ELOOP)}
+    fd = -1
+    try:
+        while True:
+            _secure_directory(custody)
+            try:
+                dir_fd = os.open(custody, dir_flags)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise SigningKeyError(f"key directory is not a real directory: {custody}") from exc
+            try:
+                try:
+                    fd = os.open(lock_path.name, lock_flags, 0o600, dir_fd=dir_fd)
+                except OSError as exc:
+                    if exc.errno in symlink_errnos:
+                        raise SigningKeyError(
+                            f"principal custody lock is a symbolic link: {lock_path}"
+                        ) from exc
+                    if exc.errno == errno.ENOENT:
+                        continue
+                    raise
+            finally:
+                os.close(dir_fd)
+            try:
+                st_fd = os.fstat(fd)
+                if not stat.S_ISREG(st_fd.st_mode):
+                    raise SigningKeyError(
+                        f"principal custody lock is not a regular file: {lock_path}"
+                    )
+                os.fchmod(fd, 0o600)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                try:
+                    verify_dir_fd = os.open(custody, dir_flags)
+                except FileNotFoundError:
+                    os.close(fd)
+                    fd = -1
+                    continue
+                except OSError as exc:
+                    raise SigningKeyError(
+                        f"key directory is not a real directory: {custody}"
+                    ) from exc
+                try:
+                    st_path = os.lstat(lock_path.name, dir_fd=verify_dir_fd)
+                except FileNotFoundError:
+                    os.close(fd)
+                    fd = -1
+                    continue
+                finally:
+                    os.close(verify_dir_fd)
+                if stat.S_ISLNK(st_path.st_mode):
+                    raise SigningKeyError(f"principal custody lock is a symbolic link: {lock_path}")
+                if st_path.st_ino != st_fd.st_ino or st_path.st_dev != st_fd.st_dev:
+                    os.close(fd)
+                    fd = -1
+                    continue
+                break
+            except BaseException:
+                if fd >= 0:
+                    os.close(fd)
+                    fd = -1
+                raise
+        yield lock_path
+    finally:
+        if fd >= 0:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(fd)
+
+
+def _remove_lock_and_empty_custody_dir(custody: Path, lock_path: Path | None) -> None:
+    if custody.is_symlink():
+        return
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        dir_fd = os.open(custody, dir_flags)
+    except OSError:
+        return
+    try:
+        if lock_path is not None:
+            names = os.listdir(dir_fd)
+            if names == [lock_path.name]:
+                st = os.lstat(lock_path.name, dir_fd=dir_fd)
+                if stat.S_ISREG(st.st_mode):
+                    os.unlink(lock_path.name, dir_fd=dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+    try:
+        custody.rmdir()
+    except OSError:
+        pass
+
+
+def _principal_add_locked_custody_and_proposal(
+    client: CruxibleClient,
+    instance_id: str,
+    *,
+    custody: Path,
+    custody_existed: bool,
+    principal_id: str,
+    principal_kind: PrincipalKind,
+    forbidden: tuple[Path, ...],
+    ref_name: str,
+    dry_run: bool | None,
+    at: str | None,
+) -> tuple[GeneratedKeyMaterial, contracts.ProposalInspection]:
+    """Serialize custody creation, adoption, marker checks, and proposal submission."""
+
+    _ensure("adopt_client_principal_key", "generate_client_principal_key")
+    from cruxible_client.contracts.errors import SigningKeyError
+
+    private_candidate = custody / f"{principal_id}.ed25519"
+    public_candidate = custody / f"{principal_id}.ed25519.pub"
+    with _principal_add_custody_lock(custody, principal_id) as lock_path:
+        if (
+            private_candidate.exists()
+            or private_candidate.is_symlink()
+            or public_candidate.exists()
+            or public_candidate.is_symlink()
+        ):
+            material = adopt_client_principal_key(
+                custody,
+                principal_id=principal_id,
+                kind=principal_kind,
+                forbidden_roots=forbidden,
+            )
+            matched = _reconcile_existing_principal_proposal(
+                client,
+                instance_id,
+                principal_id=principal_id,
+                kind=principal_kind,
+                public_key=material.principal.public_key,
+            )
+            if matched is not None:
+                proposed = matched
+                _clear_principal_add_pending_marker(custody, principal_id)
+            elif _matches_principal_add_pending_marker(
+                custody,
+                instance_id=instance_id,
+                principal_id=principal_id,
+                kind=principal_kind,
+                public_key=material.principal.public_key,
+            ):
+                proposed = _submit_principal_add_with_custody(
+                    client,
+                    instance_id,
+                    custody=custody,
+                    custody_existed=custody_existed,
+                    material=material,
+                    ref_name=ref_name,
+                    dry_run=dry_run,
+                    at=at,
+                    newly_generated=False,
+                    lock_path=lock_path,
+                )
+                _clear_principal_add_pending_marker(custody, principal_id)
+            else:
+                raise SigningKeyError(
+                    f"refusing to overwrite existing key material for {principal_id}; "
+                    f"no open proposal matches {material.private_key_path}"
+                )
+            return material, proposed
+
+        material = generate_client_principal_key(
+            custody,
+            principal_id=principal_id,
+            kind=principal_kind,
+            forbidden_roots=forbidden,
+        )
+        proposed = _submit_principal_add_with_custody(
+            client,
+            instance_id,
+            custody=custody,
+            custody_existed=custody_existed,
+            material=material,
+            ref_name=ref_name,
+            dry_run=dry_run,
+            at=at,
+            newly_generated=True,
+            lock_path=lock_path,
+        )
+        _clear_principal_add_pending_marker(custody, principal_id)
+        return material, proposed
+
+
 def _principal_add_pending_marker(custody: Path, principal_id: str) -> Path:
     return custody / f".pending-add-{principal_id}.json"
 
@@ -6309,7 +6468,13 @@ def _write_principal_add_pending_marker(
     kind: PrincipalKind,
     public_key: str,
 ) -> None:
+    from cruxible_client.contracts.errors import SigningKeyError
+
+    if custody.is_symlink():
+        raise SigningKeyError(f"key directory is not a real directory: {custody}")
     marker = _principal_add_pending_marker(custody, principal_id)
+    if marker.is_symlink():
+        raise SigningKeyError(f"refusing to write pending marker to symbolic link: {marker}")
     payload = json.dumps(
         {
             "instance_id": instance_id,
@@ -6319,20 +6484,88 @@ def _write_principal_add_pending_marker(
         },
         sort_keys=True,
     ).encode("utf-8")
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        dir_fd = os.open(custody, dir_flags)
+    except OSError as exc:
+        raise SigningKeyError(f"key directory is not a real directory: {custody}") from exc
+    tmp_name = f".pending-add-{principal_id}.tmp-{os.getpid()}-{secrets.token_hex(8)}"
+    tmp_created = False
+    try:
         try:
-            os.write(fd, payload)
+            existing = os.lstat(marker.name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None:
+            if stat.S_ISLNK(existing.st_mode):
+                raise SigningKeyError(
+                    f"refusing to write pending marker to symbolic link: {marker}"
+                )
+            if not stat.S_ISREG(existing.st_mode):
+                raise SigningKeyError(f"pending marker is not a regular file: {marker}")
+        tmp_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(tmp_name, tmp_flags, 0o600, dir_fd=dir_fd)
+        tmp_created = True
+        try:
+            os.fchmod(fd, 0o600)
+            view = memoryview(payload)
+            while view:
+                written = os.write(fd, view)
+                view = view[written:]
             os.fsync(fd)
         finally:
             os.close(fd)
-        os.chmod(marker, 0o600)
-    except OSError:
-        pass
+        try:
+            current = os.lstat(marker.name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            current = None
+        if current is not None:
+            if stat.S_ISLNK(current.st_mode):
+                raise SigningKeyError(
+                    f"refusing to write pending marker to symbolic link: {marker}"
+                )
+            if not stat.S_ISREG(current.st_mode):
+                raise SigningKeyError(f"pending marker is not a regular file: {marker}")
+        os.replace(tmp_name, marker.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        tmp_created = False
+        try:
+            os.fsync(dir_fd)
+        except OSError:
+            pass
+    except BaseException:
+        if tmp_created:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        raise
+    finally:
+        os.close(dir_fd)
 
 
 def _clear_principal_add_pending_marker(custody: Path, principal_id: str) -> None:
-    _principal_add_pending_marker(custody, principal_id).unlink(missing_ok=True)
+    if custody.is_symlink():
+        return
+    marker = _principal_add_pending_marker(custody, principal_id)
+    if marker.is_symlink():
+        return
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        dir_fd = os.open(custody, dir_flags)
+    except OSError:
+        return
+    try:
+        try:
+            st = os.lstat(marker.name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return
+        if not stat.S_ISREG(st.st_mode):
+            return
+        os.unlink(marker.name, dir_fd=dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
 
 
 def _matches_principal_add_pending_marker(
@@ -6343,12 +6576,34 @@ def _matches_principal_add_pending_marker(
     kind: PrincipalKind,
     public_key: str,
 ) -> bool:
+    if custody.is_symlink():
+        return False
     marker = _principal_add_pending_marker(custody, principal_id)
-    if marker.is_symlink() or not marker.is_file():
+    if marker.is_symlink():
+        return False
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        dir_fd = os.open(custody, dir_flags)
+    except OSError:
         return False
     try:
-        data = json.loads(marker.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        try:
+            fd = os.open(marker.name, file_flags, dir_fd=dir_fd)
+        except OSError:
+            return False
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return False
+            with os.fdopen(fd, "rb", closefd=False) as handle:
+                raw = handle.read()
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dir_fd)
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
         return False
     return (
         isinstance(data, dict)
@@ -6444,6 +6699,7 @@ def _submit_principal_add_with_custody(
     dry_run: bool | None,
     at: str | None,
     newly_generated: bool,
+    lock_path: Path | None = None,
 ) -> contracts.ProposalInspection:
     """Submit a principal-add proposal, cleaning up keys ONLY on definite non-admission."""
 
@@ -6464,10 +6720,7 @@ def _submit_principal_add_with_custody(
                     generated.unlink(missing_ok=True)
                 _clear_principal_add_pending_marker(custody, material.principal.principal_id)
                 if not custody_existed:
-                    try:
-                        custody.rmdir()
-                    except OSError:
-                        pass
+                    _remove_lock_and_empty_custody_dir(custody, lock_path)
             raise
         _write_principal_add_pending_marker(
             custody,

@@ -72,28 +72,46 @@ def _key_directory_mode_refusal(path: Path) -> str:
 
 
 def _secure_directory(path: Path) -> None:
-    if path.exists():
-        if path.is_symlink() or not path.is_dir():
-            raise SigningKeyError(f"key directory is not a real directory: {path}")
-        mode = stat.S_IMODE(path.stat().st_mode)
+    if path.is_symlink():
+        raise SigningKeyError(f"key directory is not a real directory: {path}")
+    created = False
+    if not path.exists():
+        try:
+            path.mkdir(parents=True, mode=0o700)
+            created = True
+        except FileExistsError:
+            pass
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        dir_fd = os.open(path, dir_flags)
+    except OSError as exc:
+        raise SigningKeyError(f"key directory is not a real directory: {path}") from exc
+    try:
+        if created:
+            os.fchmod(dir_fd, 0o700)
+        mode = stat.S_IMODE(os.fstat(dir_fd).st_mode)
         if mode & 0o077:
             raise SigningKeyError(_key_directory_mode_refusal(path))
-        return
-    path.mkdir(parents=True, mode=0o700)
-    os.chmod(path, 0o700)
+    finally:
+        os.close(dir_fd)
 
 
 def _exclusive_write(path: Path, content: bytes, mode: int) -> None:
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags, mode)
     try:
-        view = memoryview(content)
-        while view:
-            written = os.write(descriptor, view)
-            view = view[written:]
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-    os.chmod(path, mode)
+        try:
+            os.fchmod(descriptor, mode)
+            view = memoryview(content)
+            while view:
+                written = os.write(descriptor, view)
+                view = view[written:]
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
 
 
 def _serialize_private(private_key: Ed25519PrivateKey) -> bytes:
@@ -127,17 +145,29 @@ def _generate_key_material(
     _secure_directory(directory)
     private_path = directory / private_filename
     public_path = directory / public_filename
-    if private_path.exists() or public_path.exists():
+    if (
+        private_path.exists()
+        or private_path.is_symlink()
+        or public_path.exists()
+        or public_path.is_symlink()
+    ):
         raise SigningKeyError(f"refusing to overwrite existing key material for {principal_id}")
     private_key = Ed25519PrivateKey.generate()
+    created: list[Path] = []
     try:
         _exclusive_write(private_path, _serialize_private(private_key), 0o600)
+        created.append(private_path)
         _exclusive_write(public_path, _serialize_public(private_key, principal_id), 0o644)
+        created.append(public_path)
+    except FileExistsError as exc:
+        for path in reversed(created):
+            path.unlink(missing_ok=True)
+        raise SigningKeyError(
+            f"refusing to overwrite existing key material for {principal_id}"
+        ) from exc
     except BaseException:
-        if public_path.exists():
-            public_path.unlink()
-        if private_path.exists():
-            private_path.unlink()
+        for path in reversed(created):
+            path.unlink(missing_ok=True)
         raise
     return GeneratedKeyMaterial(
         principal=PrincipalRecord(
@@ -216,7 +246,12 @@ def preview_client_principal(
     target = validate_client_principal_key_target(
         key_directory, principal_id=principal_id, kind=kind, forbidden_roots=forbidden_roots
     )
-    if target.private_key_path.exists() or target.public_key_path.exists():
+    if (
+        target.private_key_path.exists()
+        or target.private_key_path.is_symlink()
+        or target.public_key_path.exists()
+        or target.public_key_path.is_symlink()
+    ):
         raise SigningKeyError(f"refusing to overwrite existing key material for {principal_id}")
     return target.principal.model_copy(
         update={"public_key": _public_key_hex(Ed25519PrivateKey.generate())}
@@ -234,6 +269,7 @@ def validate_client_principal_key_target(
 
     if principal_id == "daemon" or kind == "daemon":
         raise SigningKeyError("client keys cannot claim daemon identity or kind")
+    expanded = key_directory.expanduser()
     directory = _resolved(key_directory)
     assert_outside_roots(directory, forbidden_roots)
     principal = PrincipalRecord(
@@ -241,10 +277,12 @@ def validate_client_principal_key_target(
         public_key="0" * 64,
         kind=kind,
     )
+    if expanded.is_symlink():
+        raise SigningKeyError(f"key directory is not a real directory: {expanded}")
     if directory.exists():
         if directory.is_symlink() or not directory.is_dir():
             raise SigningKeyError(f"key directory is not a real directory: {directory}")
-        if stat.S_IMODE(directory.stat().st_mode) & 0o077:
+        if stat.S_IMODE(directory.lstat().st_mode) & 0o077:
             raise SigningKeyError(_key_directory_mode_refusal(directory))
     return ClientPrincipalKeyTarget(
         directory=directory,

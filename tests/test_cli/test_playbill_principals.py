@@ -301,3 +301,417 @@ def test_principal_rotate_writes_the_settings_file_beside_the_new_key(
     # The old file stays the one the CLI acts with until the change is active.
     assert read_principal_settings(old).private_key_path.endswith("old-custody/reviewer.ed25519")
     assert "tok-carried" not in result.output
+
+
+def _proposal_review_for_principal(
+    proposal_id: str,
+    principal: dict[str, Any],
+) -> contracts.ProposalReview:
+    return contracts.ProposalReview(
+        proposal_id=proposal_id,
+        candidate={"candidate_digest": "sha256:" + "6" * 64},
+        candidate_digest="sha256:" + "6" * 64,
+        parent_semantic_root=COORDINATE.semantic_root,
+        settlement_base=COORDINATE,
+        base_oid=COORDINATE.git_oid,
+        complete_members=[],
+        members=[
+            contracts.ReviewedMember(
+                path=f"principals/{principal['principal_id']}.json",
+                artifact_kind="principal",
+                disposition="add",
+                closure_role="authored",
+                predecessor_artifact_digest=None,
+                candidate_artifact_digest="sha256:" + "7" * 64,
+                base_semantic_artifact=None,
+                candidate_semantic_artifact=dict(principal),
+                semantic_delta=[],
+                law_identifier="principal-lifecycle",
+                law_digest="sha256:" + "8" * 64,
+                law_evidence={},
+                dependency_proof_refs=[],
+            )
+        ],
+        governance={},
+        provenance={},
+        attestation_coverage={},
+        documents=[],
+        redactions=[],
+    )
+
+
+def test_concurrent_principal_add_preserves_single_valid_keypair(tmp_path: Path) -> None:
+    """Two concurrent principal-add calls serialize custody and reconcile the single keypair."""
+
+    import threading
+
+    from cruxible_core.cli.commands import playbill
+    from cruxible_core.governance.keys import (
+        public_key_hex_from_private_file,
+        raw_public_key_hex_from_openssh,
+    )
+
+    custody = tmp_path / "concurrent-custody"
+    first_in_propose = threading.Event()
+    release_first = threading.Event()
+    state_lock = threading.Lock()
+    propose_calls: list[dict[str, Any]] = []
+    proposal_id = "sha256:" + "9" * 64
+
+    class ThreadSafeStubClient:
+        def propose_principal_change(
+            self,
+            instance_id: str,
+            *,
+            principal: dict[str, Any],
+            proposal_name: str,
+            **_: object,
+        ) -> contracts.ProposalInspection:
+            assert (instance_id, proposal_name) == ("inst_race", "add-reviewer")
+            with state_lock:
+                propose_calls.append(dict(principal))
+            first_in_propose.set()
+            assert release_first.wait(timeout=5.0)
+            return contracts.ProposalInspection(
+                proposal={
+                    "admission": {
+                        "proposal_id": proposal_id,
+                        "target_ref": "refs/proposals/owner/add-reviewer",
+                        "actor_id": "owner",
+                        "admitted_at": "2026-08-12T15:00:00Z",
+                    },
+                    "evaluation": {
+                        "verdict": "candidate",
+                        "candidate_digest": "sha256:" + "6" * 64,
+                    },
+                    "candidate": {"candidate_digest": "sha256:" + "6" * 64},
+                },
+                accepted_coordinate=COORDINATE,
+            )
+
+        def list_proposals(
+            self,
+            instance_id: str,
+            *,
+            status: str | None = None,
+            cursor: str | None = None,
+        ) -> contracts.ProposalList:
+            assert instance_id == "inst_race" and cursor is None
+            with state_lock:
+                entries = (
+                    [
+                        contracts.ProposalListEntry(
+                            proposal_id=proposal_id,
+                            actor_id="owner",
+                            target_ref="refs/proposals/owner/add-reviewer",
+                            admitted_at="2026-08-12T15:00:00Z",
+                            verdict="candidate",
+                            candidate_digest="sha256:" + "6" * 64,
+                            status="open",
+                        )
+                    ]
+                    if status == "open" and propose_calls
+                    else []
+                )
+            return contracts.ProposalList(
+                coordinate=COORDINATE,
+                status_filter="open" if status == "open" else "awaiting_readmit",
+                entries=entries,
+            )
+
+        def review_proposal(
+            self,
+            instance_id: str,
+            target_id: str,
+            **_: object,
+        ) -> contracts.ProposalReview:
+            assert instance_id == "inst_race" and target_id == proposal_id
+            with state_lock:
+                return _proposal_review_for_principal(proposal_id, propose_calls[0])
+
+    client = ThreadSafeStubClient()
+    results: list[tuple[Any, contracts.ProposalInspection]] = []
+    errors: list[BaseException] = []
+    second_started = threading.Event()
+    second_finished_before_release = threading.Event()
+
+    def run_worker(is_second: bool) -> None:
+        try:
+            if is_second:
+                assert first_in_propose.wait(timeout=5.0)
+                second_started.set()
+            outcome = playbill._principal_add_locked_custody_and_proposal(
+                client,  # type: ignore[arg-type]
+                "inst_race",
+                custody=custody,
+                custody_existed=False,
+                principal_id="reviewer",
+                principal_kind="ordinary",
+                forbidden=(),
+                ref_name="add-reviewer",
+                dry_run=None,
+                at=None,
+            )
+            if is_second and not release_first.is_set():
+                second_finished_before_release.set()
+            with state_lock:
+                results.append(outcome)
+        except BaseException as exc:
+            with state_lock:
+                errors.append(exc)
+
+    t1 = threading.Thread(target=run_worker, args=(False,))
+    t2 = threading.Thread(target=run_worker, args=(True,))
+    t1.start()
+    t2.start()
+    assert second_started.wait(timeout=5.0)
+    # Give thread 2 time to hit flock while thread 1 holds the custody lock.
+    t2.join(timeout=0.1)
+    assert t2.is_alive()
+    assert not second_finished_before_release.is_set()
+    release_first.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    assert not errors, errors
+    assert len(results) == 2
+    assert len(propose_calls) == 1
+    assert results[0][0].principal.public_key == results[1][0].principal.public_key
+    assert playbill._admitted_proposal_id(results[0][1]) == proposal_id
+    assert playbill._admitted_proposal_id(results[1][1]) == proposal_id
+
+    private_path = custody / "reviewer.ed25519"
+    public_path = custody / "reviewer.ed25519.pub"
+    assert private_path.is_file() and public_path.is_file()
+    assert stat.S_IMODE(private_path.stat().st_mode) == 0o600
+    assert public_key_hex_from_private_file(private_path) == propose_calls[0]["public_key"]
+    assert (
+        raw_public_key_hex_from_openssh(public_path.read_bytes())
+        == (propose_calls[0]["public_key"])
+    )
+
+
+def test_concurrent_principal_add_recovers_after_first_definite_non_admission(
+    tmp_path: Path,
+) -> None:
+    """Waiter on custody lock re-verifies inode if winner cleans up an empty new directory."""
+
+    import threading
+
+    from cruxible_client.errors import DataValidationError
+    from cruxible_core.cli.commands import playbill
+    from cruxible_core.governance.keys import public_key_hex_from_private_file
+
+    custody = tmp_path / "cleanup-race-custody"
+    first_in_propose = threading.Event()
+    release_first = threading.Event()
+    state_lock = threading.Lock()
+    attempts = 0
+    accepted_keys: list[str] = []
+
+    class FirstFailsSecondSucceedsClient:
+        def propose_principal_change(
+            self,
+            instance_id: str,
+            *,
+            principal: dict[str, Any],
+            proposal_name: str,
+            **_: object,
+        ) -> contracts.ProposalInspection:
+            nonlocal attempts
+            with state_lock:
+                attempts += 1
+                current = attempts
+            if current == 1:
+                first_in_propose.set()
+                assert release_first.wait(timeout=5.0)
+                raise DataValidationError("simulated definite refusal")
+            with state_lock:
+                accepted_keys.append(str(principal["public_key"]))
+            return contracts.ProposalInspection(
+                proposal={"admission": {"proposal_id": "sha256:" + "a" * 64}},
+                accepted_coordinate=COORDINATE,
+            )
+
+    client = FirstFailsSecondSucceedsClient()
+    outcomes: dict[str, Any] = {}
+    second_started = threading.Event()
+
+    def first_worker() -> None:
+        try:
+            playbill._principal_add_locked_custody_and_proposal(
+                client,  # type: ignore[arg-type]
+                "inst_race",
+                custody=custody,
+                custody_existed=False,
+                principal_id="reviewer",
+                principal_kind="ordinary",
+                forbidden=(),
+                ref_name="add-reviewer",
+                dry_run=None,
+                at=None,
+            )
+        except DataValidationError as exc:
+            outcomes["first_error"] = exc
+
+    def second_worker() -> None:
+        assert first_in_propose.wait(timeout=5.0)
+        second_started.set()
+        outcomes["second"] = playbill._principal_add_locked_custody_and_proposal(
+            client,  # type: ignore[arg-type]
+            "inst_race",
+            custody=custody,
+            custody_existed=False,
+            principal_id="reviewer",
+            principal_kind="ordinary",
+            forbidden=(),
+            ref_name="add-reviewer",
+            dry_run=None,
+            at=None,
+        )
+
+    t1 = threading.Thread(target=first_worker)
+    t2 = threading.Thread(target=second_worker)
+    t1.start()
+    t2.start()
+    assert second_started.wait(timeout=5.0)
+    t2.join(timeout=0.1)
+    assert t2.is_alive()
+    release_first.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    assert isinstance(outcomes.get("first_error"), DataValidationError)
+    material, _proposed = outcomes["second"]
+    assert len(accepted_keys) == 1
+    assert material.principal.public_key == accepted_keys[0]
+    assert public_key_hex_from_private_file(custody / "reviewer.ed25519") == accepted_keys[0]
+
+
+def test_principal_add_pending_marker_refuses_symlinks_and_replaces_atomically(
+    tmp_path: Path,
+) -> None:
+    """Pending marker refuses symlinks on read/write and publishes via atomic replacement."""
+
+    import os
+
+    from cruxible_client.contracts.errors import SigningKeyError
+    from cruxible_core.cli.commands import playbill
+
+    custody = tmp_path / "marker-custody"
+    custody.mkdir(mode=0o700)
+    os.chmod(custody, 0o700)
+
+    victim = tmp_path / "victim.txt"
+    victim.write_text("do-not-truncate", encoding="utf-8")
+    marker = playbill._principal_add_pending_marker(custody, "reviewer")
+    marker.symlink_to(victim)
+
+    # Writing refuses symlink and never follows/truncates target.
+    with pytest.raises(SigningKeyError, match="symbolic link"):
+        playbill._write_principal_add_pending_marker(
+            custody,
+            instance_id="inst_1",
+            principal_id="reviewer",
+            kind="ordinary",
+            public_key="a" * 64,
+        )
+    assert victim.read_text(encoding="utf-8") == "do-not-truncate"
+    assert marker.is_symlink()
+
+    # Reading refuses symlink even if target contains matching marker JSON.
+    forged = tmp_path / "forged.json"
+    forged.write_text(
+        json.dumps(
+            {
+                "instance_id": "inst_1",
+                "principal_id": "reviewer",
+                "kind": "ordinary",
+                "public_key": "a" * 64,
+            }
+        ),
+        encoding="utf-8",
+    )
+    marker.unlink()
+    marker.symlink_to(forged)
+    assert not playbill._matches_principal_add_pending_marker(
+        custody,
+        instance_id="inst_1",
+        principal_id="reviewer",
+        kind="ordinary",
+        public_key="a" * 64,
+    )
+    marker.unlink()
+
+    # Symlinked parent custody directory is refused on write and never followed on read.
+    link_custody = tmp_path / "link-custody"
+    link_custody.symlink_to(custody, target_is_directory=True)
+    with pytest.raises(SigningKeyError, match="not a real directory"):
+        playbill._write_principal_add_pending_marker(
+            link_custody,
+            instance_id="inst_1",
+            principal_id="reviewer",
+            kind="ordinary",
+            public_key="a" * 64,
+        )
+
+    # Symlinked custody lock file is also refused without touching target.
+    lock_path = playbill._principal_add_lock_path(custody, "reviewer")
+    lock_path.symlink_to(victim)
+    with pytest.raises(SigningKeyError, match="symbolic link"):
+        with playbill._principal_add_custody_lock(custody, "reviewer"):
+            pass
+    assert victim.read_text(encoding="utf-8") == "do-not-truncate"
+    lock_path.unlink()
+
+    # Normal write and overwrite publish atomically via temp file + os.replace (new inode).
+    playbill._write_principal_add_pending_marker(
+        custody,
+        instance_id="inst_1",
+        principal_id="reviewer",
+        kind="ordinary",
+        public_key="a" * 64,
+    )
+    assert marker.is_file() and not marker.is_symlink()
+    assert stat.S_IMODE(marker.lstat().st_mode) == 0o600
+    assert playbill._matches_principal_add_pending_marker(
+        custody,
+        instance_id="inst_1",
+        principal_id="reviewer",
+        kind="ordinary",
+        public_key="a" * 64,
+    )
+    assert not playbill._matches_principal_add_pending_marker(
+        link_custody,
+        instance_id="inst_1",
+        principal_id="reviewer",
+        kind="ordinary",
+        public_key="a" * 64,
+    )
+    first_inode = marker.lstat().st_ino
+
+    playbill._write_principal_add_pending_marker(
+        custody,
+        instance_id="inst_1",
+        principal_id="reviewer",
+        kind="ordinary",
+        public_key="b" * 64,
+    )
+    second_inode = marker.lstat().st_ino
+    assert second_inode != first_inode
+    assert stat.S_IMODE(marker.lstat().st_mode) == 0o600
+    assert not playbill._matches_principal_add_pending_marker(
+        custody,
+        instance_id="inst_1",
+        principal_id="reviewer",
+        kind="ordinary",
+        public_key="a" * 64,
+    )
+    assert playbill._matches_principal_add_pending_marker(
+        custody,
+        instance_id="inst_1",
+        principal_id="reviewer",
+        kind="ordinary",
+        public_key="b" * 64,
+    )
+    assert not list(custody.glob(".pending-add-reviewer.tmp-*"))

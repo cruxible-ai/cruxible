@@ -1,0 +1,152 @@
+"""Regression tests for exclusive Ed25519 key creation and custody safety."""
+
+from __future__ import annotations
+
+import os
+import stat
+from pathlib import Path
+
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from cruxible_client.contracts.errors import SigningKeyError
+from cruxible_core.governance import keys
+
+
+def test_losing_exclusive_create_never_unlinks_winner_keypair(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Losing an exclusive create race on private key must preserve the winner's keypair."""
+
+    custody = tmp_path / "custody"
+    real_generate = Ed25519PrivateKey.generate
+    winner_bytes: dict[str, bytes] = {}
+    simulated = False
+
+    def racing_generate() -> Ed25519PrivateKey:
+        nonlocal simulated
+        if not simulated:
+            simulated = True
+            # Simulate a concurrent winner materializing both files after the
+            # initial exists() check and before _exclusive_write().
+            winner = real_generate()
+            priv_bytes = keys._serialize_private(winner)
+            pub_bytes = keys._serialize_public(winner, "reviewer")
+            winner_bytes["private"] = priv_bytes
+            winner_bytes["public"] = pub_bytes
+            keys._exclusive_write(custody / "reviewer.ed25519", priv_bytes, 0o600)
+            keys._exclusive_write(custody / "reviewer.ed25519.pub", pub_bytes, 0o644)
+        return real_generate()
+
+    monkeypatch.setattr(keys.Ed25519PrivateKey, "generate", staticmethod(racing_generate))
+
+    with pytest.raises(SigningKeyError, match="refusing to overwrite existing key material") as exc:
+        keys.generate_client_principal_key(
+            custody,
+            principal_id="reviewer",
+            kind="ordinary",
+            forbidden_roots=(),
+        )
+    assert isinstance(exc.value.__cause__, FileExistsError)
+    private_path = custody / "reviewer.ed25519"
+    public_path = custody / "reviewer.ed25519.pub"
+    assert private_path.is_file()
+    assert public_path.is_file()
+    assert private_path.read_bytes() == winner_bytes["private"]
+    assert public_path.read_bytes() == winner_bytes["public"]
+    assert stat.S_IMODE(private_path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(public_path.stat().st_mode) == 0o644
+
+
+def test_losing_exclusive_create_on_public_key_unlinks_only_private_created_by_loser(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """If public key already exists when opening exclusively, unlink only our new private key."""
+
+    custody = tmp_path / "custody"
+    public_path = custody / "reviewer.ed25519.pub"
+    private_path = custody / "reviewer.ed25519"
+    winner_pub = b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIwinner playbill:reviewer\n"
+    real_exclusive_write = keys._exclusive_write
+
+    def racing_exclusive_write(path: Path, content: bytes, mode: int) -> None:
+        if path == public_path and not public_path.exists():
+            real_exclusive_write(public_path, winner_pub, 0o644)
+        real_exclusive_write(path, content, mode)
+
+    monkeypatch.setattr(keys, "_exclusive_write", racing_exclusive_write)
+
+    with pytest.raises(SigningKeyError, match="refusing to overwrite existing key material") as exc:
+        keys.generate_client_principal_key(
+            custody,
+            principal_id="reviewer",
+            kind="ordinary",
+            forbidden_roots=(),
+        )
+    assert isinstance(exc.value.__cause__, FileExistsError)
+    assert not private_path.exists()
+    assert public_path.is_file()
+    assert public_path.read_bytes() == winner_pub
+
+
+def test_partial_write_failure_cleans_up_files_created_by_this_invocation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """If writing fails after O_EXCL creates a file, only files created by this call are removed."""
+
+    custody = tmp_path / "custody"
+    real_write = os.write
+    calls = 0
+
+    def fail_second_write(fd: int, data: object) -> int:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("simulated disk full")
+        return real_write(fd, data)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "write", fail_second_write)
+
+    with pytest.raises(OSError, match="simulated disk full"):
+        keys.generate_client_principal_key(
+            custody,
+            principal_id="reviewer",
+            kind="ordinary",
+            forbidden_roots=(),
+        )
+    assert not (custody / "reviewer.ed25519").exists()
+    assert not (custody / "reviewer.ed25519.pub").exists()
+
+
+def test_generate_client_principal_key_refuses_symlinks(tmp_path: Path) -> None:
+    """Key generation refuses symlinked custody directories and symlinked key paths."""
+
+    real_dir = tmp_path / "real-dir"
+    real_dir.mkdir(mode=0o700)
+    os.chmod(real_dir, 0o700)
+    link_dir = tmp_path / "link-dir"
+    link_dir.symlink_to(real_dir, target_is_directory=True)
+
+    with pytest.raises(SigningKeyError, match="not a real directory"):
+        keys.generate_client_principal_key(
+            link_dir,
+            principal_id="reviewer",
+            kind="ordinary",
+            forbidden_roots=(),
+        )
+    assert not list(real_dir.iterdir())
+
+    outside_target = tmp_path / "outside-key"
+    (real_dir / "reviewer.ed25519").symlink_to(outside_target)
+    with pytest.raises(SigningKeyError, match="refusing to overwrite existing key material"):
+        keys.generate_client_principal_key(
+            real_dir,
+            principal_id="reviewer",
+            kind="ordinary",
+            forbidden_roots=(),
+        )
+    assert not outside_target.exists()
+    assert (real_dir / "reviewer.ed25519").is_symlink()
