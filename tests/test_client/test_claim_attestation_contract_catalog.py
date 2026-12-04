@@ -54,6 +54,6 @@ def test_claim_attestation_wire_catalog_is_current_and_exhaustive() -> None:
 
 def test_authoring_wire_catalog_cross_check_tracks_the_current_successor() -> None:
     assert AUTHORING_WIRE_CONTRACT_CATALOG_DIGEST == (
-        "sha256:2fc9a989f673c048965d7751d6c85981b2d500afd1c3ec7266d4585259bf9df3"
+        "sha256:a62a6407b6a511264285bc92757d0c68aff2a961846387079f6e2259b4a2a5b9"
     )
     assert authoring_wire_contract_catalog_digest() == AUTHORING_WIRE_CONTRACT_CATALOG_DIGEST

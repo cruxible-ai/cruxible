@@ -264,6 +264,9 @@
   "/api/v1/{instance_id}/query": {
     "POST": "QueryResultRecord"
   },
+  "/api/v1/{instance_id}/repin": {
+    "POST": "RepinOutcome"
+  },
   "/api/v1/{instance_id}/retire": {
     "POST": "WriteOutcome"
   },

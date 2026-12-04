@@ -344,6 +344,7 @@ def test_public_registration_catalogs_are_playbill_only() -> None:
         "set",
         "retire",
         "write",
+        "repin",
         "server_info",
         "server_restart",
         "server_stop",

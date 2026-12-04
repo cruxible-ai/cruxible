@@ -116,6 +116,8 @@ DECLARED_WRITE_GATES: dict[str, frozenset[str]] = {
     ),
     # set, retire and write: one door that lowers onto the coordinator above.
     "cruxible_core/service/authoring/write_verbs.py": frozenset({"service_playbill_write"}),
+    # repin: classified batch-repin door that lowers onto the coordinator above.
+    "cruxible_core/service/authoring/repin.py": frozenset({"service_playbill_repin"}),
     # Both roads that register a block are writes: declaring one records that
     # this instance stands behind a marker, and releasing one withdraws that.
     "cruxible_core/service/proposals/publications.py": frozenset(
