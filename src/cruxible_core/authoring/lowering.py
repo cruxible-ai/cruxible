@@ -1803,6 +1803,27 @@ def _based_on_pins(
     return tuple(pins)
 
 
+def build_inherited_backing_successor(
+    predecessor: ClaimArtifact,
+    based_on: tuple[ArtifactPin, ...],
+) -> ClaimArtifact:
+    """Construct the exact backing-preserving successor ClaimArtifact for a repin."""
+
+    predecessor_digest = claim_artifact_digest(predecessor).tagged
+    non_based_on_pins = tuple(
+        pin for pin in predecessor.pins if pin.role != BASED_ON_CLAIM_PIN_ROLE
+    )
+    return ClaimArtifact(
+        identity=predecessor.identity,
+        statement=predecessor.statement,
+        backing=predecessor.backing,
+        pins=_merge_pins(non_based_on_pins, based_on),
+        lifecycle=ArtifactLifecycle(
+            predecessor_digest=predecessor_digest,
+        ),
+    )
+
+
 def _lower_inherited_backing_claim(
     *,
     payload: ClaimAuthoringPayload,
@@ -1920,18 +1941,7 @@ def _lower_inherited_backing_claim(
                     repair_kind="replan_repin",
                     repair_description="Re-run repin against the current accepted head.",
                 )
-    non_based_on_pins = tuple(
-        pin for pin in predecessor.pins if pin.role != BASED_ON_CLAIM_PIN_ROLE
-    )
-    claim = ClaimArtifact(
-        identity=predecessor.identity,
-        statement=predecessor.statement,
-        backing=predecessor.backing,
-        pins=_merge_pins(non_based_on_pins, based_on),
-        lifecycle=ArtifactLifecycle(
-            predecessor_digest=predecessor_digest,
-        ),
-    )
+    claim = build_inherited_backing_successor(predecessor, based_on)
     claim_bytes = render_claim(claim)
     final: ClaimArtifact = claim
     try:

@@ -1567,3 +1567,127 @@ def test_rule1_ordered_enum_insertion_and_removal_before_selected_member(
     assert bulk_append.status == "accepted"
     assert [item.claim for item in bulk_append.repinned] == [down_id]
     assert bulk_append.repinned[0].repinned_edges[0].classification == "value_unchanged"
+
+
+def test_rule3_blocks_parent_supported_only_by_version_bound_claim_reobservation(
+    tmp_path: Path,
+) -> None:
+    """Successor evaluation must not reuse predecessor version-bound Claim reobservations."""
+
+    from cruxible_client.contracts.claims import LiteralClaimObject
+    from cruxible_client.contracts.semantic import SemanticAddress
+    from cruxible_client.contracts.temporal import utc_now
+    from cruxible_core.service.evidence.evidence import service_evaluate_playbill_claim_verdict
+
+    instance, _keys = _repin_world(tmp_path)
+    reobs_pred = f"{ITEM}.reobs_fresh"
+    reobs_ct = identity_claim_type(
+        "reobs_fresh",
+        value_type={"type": "string"},
+        canonical_form=None,
+        predicate=reobs_pred,
+        subject_kinds=(ITEM,),
+    ).model_copy(
+        update={
+            "evidence_freshness": ClaimEvidenceFreshness(
+                stale_after=ClaimFreshnessDuration(microseconds=60_000_000),
+            )
+        }
+    )
+    _commit_authoring(
+        instance,
+        lower_authoring_input(
+            ChangeSetInput(
+                kind="change_set",
+                rationale="Add 60s freshness ClaimType for version-bound reobservation test.",
+                members=(ClaimTypeInput(kind="claim_type", claim_type=reobs_ct),),
+            )
+        ),
+    )
+
+    up_sub = _create_item(instance, "reobs-up")
+    parent_sub = _create_item(instance, "reobs-parent")
+    child_sub = _create_item(instance, "reobs-child")
+
+    up_id = _set_claim(instance, up_sub, "status", "active")
+
+    # Author parent_id with a backdated timestamp (120s ago > 60s stale_after) so its
+    # original backing Capture is stale now.
+    old_ts = (utc_now() - timedelta(seconds=120)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    parent_subject = SemanticAddress.whole_artifact(f"subjects/{parent_sub}.json")
+    parent_body = SelfSourceBody(content_base64=base64.b64encode(b"parent backing").decode("ascii"))
+    parent_payload = ClaimAuthoringPayload(
+        statement=AuthoringClaimStatement(
+            subject=parent_subject,
+            predicate=reobs_pred,
+            object=LiteralClaimObject(value="fresh-via-reobs"),
+            role="observation",
+        ),
+        rationale="Initial aged observation.",
+        source=parent_body,
+        based_on=(up_id,),
+    )
+    coord = AuthoringIntentCoordinator.for_instance(instance)
+    view = coord.create(actor=OWNER, payload=parent_payload, canonical_timestamp=old_ts)
+    submitted = coord.submit(view.intent.intent_id, actor=OWNER)
+    assert submitted.status.proposal_id is not None
+    receipt = service_activate_playbill_proposal(
+        instance,
+        proposal_id=submitted.status.proposal_id,
+        activated_by=OWNER.actor_id,
+    )
+    assert getattr(receipt, "status", None) == "accepted"
+    parent_id = view.intent.semantic_identity
+
+    # Confirm parent_id is currently stale before re-observation.
+    before_verdict = service_evaluate_playbill_claim_verdict(
+        instance,
+        claim_identity=f"Claim:{parent_id}",
+        evaluation_time=utc_now(),
+    ).verdict
+    assert before_verdict.verdict == "stale_evidence"
+    assert before_verdict.currency == "stale"
+
+    # Restate parent_id with identical content right now: lowers to content_already_cited
+    # and records a version-bound per-Claim reobservation record in ClaimReobservationStore.
+    reobs_ts = utc_now().strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    reobs_payload = parent_payload.model_copy(
+        update={
+            "revises": parent_id,
+            "rationale": "Re-observe identical content.",
+        }
+    )
+    reobs_view = coord.create(actor=OWNER, payload=reobs_payload, canonical_timestamp=reobs_ts)
+    reobs_submitted = coord.submit(reobs_view.intent.intent_id, actor=OWNER)
+    assert reobs_submitted.status.state == "accepted"
+    assert reobs_submitted.status.proposal_id is None
+    assert ReobservationReader.of(instance).sequence(parent_id) > 0
+
+    # Confirm parent_id is now supported & current solely because of the version-bound record.
+    after_reobs_verdict = service_evaluate_playbill_claim_verdict(
+        instance,
+        claim_identity=f"Claim:{parent_id}",
+        evaluation_time=utc_now(),
+    ).verdict
+    assert after_reobs_verdict.verdict == "supported"
+    assert after_reobs_verdict.currency == "current"
+
+    # Attach a healthy child resting on parent_id, then do a meaning-preserving revision of up_id.
+    child_id = _set_claim(instance, child_sub, "note", "depends on parent", based_on=[parent_id])
+    _revise_claim_meaning_preserving(instance, up_id)
+
+    # Bulk repin MUST block parent_id (successor loses version-bound reobservation freshness)
+    # and MUST block child_id (upstream_blocked), staging nothing!
+    bulk = _repin(instance, all_stale=True)
+    assert bulk.status == "unchanged"
+    assert bulk.repinned == ()
+    blocked = {item.claim: item for item in bulk.blocked}
+    assert blocked[parent_id].reason == "successor_loses_support"
+    assert blocked[child_id].reason == "upstream_blocked"
+    assert parent_id in blocked[child_id].blocked_by_claims
+
+    # Explicit target repin on parent_id MUST also refuse with successor_loses_support.
+    explicit = _repin(instance, targets=(parent_id,))
+    assert explicit.refused
+    assert explicit.refusal is not None
+    assert explicit.refusal.code == "cruxible.repin.successor_loses_support"

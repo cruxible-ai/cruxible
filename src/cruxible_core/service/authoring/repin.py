@@ -44,6 +44,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from cruxible_client.contracts.artifacts import ArtifactPin
 from cruxible_client.contracts.authoring.models import (
     AuthoringChangeSetMember,
     AuthoringClaimStatement,
@@ -122,6 +123,7 @@ from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
 from cruxible_core.authoring.lowering import (
     AuthoringLoweringError,
     _based_on_of,
+    build_inherited_backing_successor,
     claim_staging_order,
 )
 from cruxible_core.compiler.compiler import admits_revision_74
@@ -233,7 +235,7 @@ class _ClaimEvidenceCheck:
     """Combined current + proposed-successor evaluation for one Claim."""
 
     current_verdict: ClaimVerdictResult
-    proposed_verdict: ClaimVerdictResult
+    proposed_verdict: ClaimVerdictResult | None
     referent_current: bool
     replay_unavailable: bool
 
@@ -246,6 +248,7 @@ class _PlannedRepin:
     field: str
     predicate: str
     before_digest: str
+    after_digest: str
     based_on: tuple[str, ...]
     repinned_edges: tuple[RepinEdgeReport, ...]
     propagated: bool
@@ -290,7 +293,7 @@ class _RepinPlanner:
             tuple[str, str], tuple[ClaimArtifact, AcceptedProjectionCoordinate] | None
         ] = {}
         self._hist_claim_types: dict[tuple[str, str], ClaimType | None] = {}
-        self._evidence_checks: dict[str, _ClaimEvidenceCheck | None] = {}
+        self._evidence_checks: dict[tuple[str, str | None], _ClaimEvidenceCheck | None] = {}
         self._slot_statuses: dict[tuple[str, str, str | None], dict[str, ClaimStatus]] = {}
         self._slot_live_ids: dict[tuple[str, str, str | None], tuple[str, ...]] = {}
         self._door_events: tuple[Any, ...] | None = None
@@ -420,18 +423,25 @@ class _RepinPlanner:
                     }
         return self._slot_statuses[key].get(claim.identity.name, "ineligible")
 
-    def _evaluate_claim_evidence(self, claim: ClaimArtifact) -> _ClaimEvidenceCheck | None:
-        """Evaluate current verdict and proposed authored-successor verdict (attestations=())."""
+    def _evaluate_claim_evidence(
+        self,
+        claim: ClaimArtifact,
+        *,
+        successor: ClaimArtifact | None = None,
+    ) -> _ClaimEvidenceCheck | None:
+        """Evaluate current verdict and, when given, the actual lowered successor verdict."""
 
         cid = claim.identity.name
-        if cid in self._evidence_checks:
-            return self._evidence_checks[cid]
+        successor_digest = None if successor is None else claim_artifact_digest(successor).tagged
+        cache_key = (cid, successor_digest)
+        if cache_key in self._evidence_checks:
+            return self._evidence_checks[cache_key]
         try:
             accepted = _accepted_claim_artifact(self.read_context.claim(claim.identity.qualified))
             history = self.read_context.history()
             law_evidence = history.law_evidence.get(accepted.path)
             if law_evidence is None:
-                self._evidence_checks[cid] = None
+                self._evidence_checks[cache_key] = None
                 return None
             claim_type = self.read_context.claim_type(claim_type_path(claim.statement.predicate))
             rule = _reproduced_claim_adjudication_rule(
@@ -487,21 +497,31 @@ class _RepinPlanner:
                 resolved_authority_basis=(),
                 reobservations=reading.evidence,
             )
-            # Authored successors get a new claim_artifact_digest, so version-bound
-            # accepted ClaimAttestations attached to the predecessor digest do not apply.
-            proposed_verdict = evaluate_claim_verdict(
-                claim_statement_digest=accepted.statement_digest,
-                rule=rule,
-                evaluation_time=self.evaluation_time,
-                captures=captures,
-                attestations=(),
-                providers=providers,
-                claim_effective_from=claim.statement.effective_from,
-                claim_effective_until=claim.statement.effective_until,
-                referent_current=referent_current,
-                resolved_authority_basis=(),
-                reobservations=reading.evidence,
-            )
+            # Authored successors get a new claim_artifact_digest, so both version-bound
+            # accepted ClaimAttestations and version-bound per-Claim reobservation records
+            # attached to the predecessor digest do not carry over to the successor.
+            proposed_verdict: ClaimVerdictResult | None = None
+            if successor is not None:
+                successor_reading = reobservations_at(
+                    self.instance,
+                    coordinate=self.head,
+                    claim=successor,
+                    captures=captures,
+                    at=self.evaluation_time,
+                )
+                proposed_verdict = evaluate_claim_verdict(
+                    claim_statement_digest=accepted.statement_digest,
+                    rule=rule,
+                    evaluation_time=self.evaluation_time,
+                    captures=captures,
+                    attestations=(),
+                    providers=providers,
+                    claim_effective_from=successor.statement.effective_from,
+                    claim_effective_until=successor.statement.effective_until,
+                    referent_current=referent_current,
+                    resolved_authority_basis=(),
+                    reobservations=successor_reading.evidence,
+                )
             # Check if any direct/derivational backing capture (or required supporting
             # capture when not origin_replay_exempt) lost its body via erasure/damage.
             replay_unavailable = any(
@@ -521,7 +541,7 @@ class _RepinPlanner:
             )
         except (CruxibleError, ValueError):
             check = None
-        self._evidence_checks[cid] = check
+        self._evidence_checks[cache_key] = check
         return check
 
     def _has_door_or_threshold_block(self, claim: ClaimArtifact) -> bool:
@@ -1267,7 +1287,10 @@ class _RepinPlanner:
     # -- Rule 3: Check repinned Claim's own evidence -------------------------------------
 
     def _check_own_evidence(
-        self, claim: ClaimArtifact
+        self,
+        claim: ClaimArtifact,
+        *,
+        successor: ClaimArtifact,
     ) -> tuple[RepinBlockedReason, str, str | None] | None:
         """Verify freshness, drift, contention, and support on both current and successor."""
 
@@ -1298,8 +1321,8 @@ class _RepinPlanner:
                 )
 
         if failure is None:
-            check = self._evaluate_claim_evidence(claim)
-            if check is None:
+            check = self._evaluate_claim_evidence(claim, successor=successor)
+            if check is None or check.proposed_verdict is None:
                 failure = (
                     "claim_not_supported",
                     f"{short_id}'s evidence or law record could not be verified.",
@@ -1388,10 +1411,11 @@ class _RepinPlanner:
                     failure = (
                         "successor_loses_support",
                         f"Repinning {short_id} creates an authored successor that loses "
-                        "version-bound attestations and would no longer stay supported "
-                        f"and eligible (verdict={check.proposed_verdict.verdict}, "
+                        "version-bound attestations or re-observations and would no longer stay "
+                        f"supported and current (verdict={check.proposed_verdict.verdict}, "
+                        f"currency={check.proposed_verdict.currency}, "
                         f"basis={sorted(check.proposed_verdict.basis_kinds)}).",
-                        f"Restate {short_id} with enduring admitted evidence, or re-attest "
+                        f"Restate {short_id} with enduring fresh admitted evidence, or re-attest "
                         "after manual revision.",
                     )
 
@@ -1810,10 +1834,36 @@ class _RepinPlanner:
                 # Non-seed node whose parents did not move and whose own pins are current.
                 continue
 
+            new_based_on = tuple(
+                sorted(
+                    {pin.target.name for pin in pins},
+                    key=lambda item: item.encode("ascii"),
+                )
+            )
+            replacement_pins: list[ArtifactPin] = []
+            for u_id in new_based_on:
+                u_claim = self._claim(u_id)
+                assert u_claim is not None
+                u_target_digest = (
+                    plan.eligible[u_id].after_digest
+                    if u_id in plan.eligible
+                    else claim_artifact_digest(u_claim).tagged
+                )
+                replacement_pins.append(
+                    ArtifactPin(
+                        role=BASED_ON_CLAIM_PIN_ROLE,
+                        target=u_claim.identity,
+                        artifact_digest=u_target_digest,
+                    )
+                )
+            successor_claim = build_inherited_backing_successor(claim, tuple(replacement_pins))
+            successor_digest = claim_artifact_digest(successor_claim).tagged
+
             # Rule 3: Check this Claim's own evidence (freshness, drift, contention,
-            # support, and version-bound attestation loss on authored successor)
-            # BEFORE allowing it to repin or serve as an intermediate in a chain.
-            own_failure = self._check_own_evidence(claim)
+            # support, and version-bound attestation / re-observation loss on the
+            # actual lowered successor) BEFORE allowing it to repin or serve as an
+            # intermediate in a chain.
+            own_failure = self._check_own_evidence(claim, successor=successor_claim)
             if own_failure is not None:
                 own_reason, own_msg, own_repair = own_failure
                 plan.blocked[cid] = RepinBlockedClaim(
@@ -1841,12 +1891,6 @@ class _RepinPlanner:
                 claim.statement.subject.artifact_path,
                 claim.statement.predicate,
                 claim.statement.qualifier,
-            )
-            new_based_on = tuple(
-                sorted(
-                    {pin.target.name for pin in pins},
-                    key=lambda item: item.encode("ascii"),
-                )
             )
             upstream_slots: list[tuple[str, str, str, str | None, tuple[str, ...]]] = []
             external_pins: list[InheritedBackingPin] = []
@@ -1881,6 +1925,7 @@ class _RepinPlanner:
                 field=field_name,
                 predicate=predicate,
                 before_digest=claim_artifact_digest(claim).tagged,
+                after_digest=successor_digest,
                 based_on=new_based_on,
                 repinned_edges=tuple(e for e in edges if e.stale),
                 propagated=propagated_from_parent,
