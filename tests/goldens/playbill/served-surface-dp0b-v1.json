@@ -3,7 +3,7 @@
   "succession": {
     "ratified_by": "maintainer",
     "register_entry": "2026-12-03:dd-070-mk4-hold-and-fix-cut:b2-bundled-docs-cli",
-    "surface_digest": "sha256:1a50c4c9e4f7d0deba2a4457d095de1f165428a213d833dd79e5db25db6223cc"
+    "surface_digest": "sha256:4b852c68a0ce4b6650bb6c6d695617cd604d5e5764245fca91010f0ed565b257"
   },
   "surface": {
     "cli_leaves": [
@@ -3109,7 +3109,7 @@
           "write"
         ],
         "delegate": "cruxible_core.mcp.handlers.handle_playbill_write",
-        "input_schema_digest": "sha256:3a3bf75e2a26a90102c141c3bd03e66c5ecfbce66b6581a3c44ef1081323ea64",
+        "input_schema_digest": "sha256:6f4aab3dfa62bee89eadb0423cd5311d3f90e3b7e6302a1a5bde64aacd596c25",
         "name": "cruxible_write",
         "output_schema_digest": "sha256:edd714061c6c25c6332592a87b7fbda59875f525ea4a6334ac533b881a5ded59",
         "permission": "GOVERNED_WRITE"

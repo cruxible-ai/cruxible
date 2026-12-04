@@ -154,9 +154,14 @@ def build_local_call(
     (module / "__init__.py").write_text("")
     entry_points = "".join(f'"{operation}" = "{entrypoint}"\n' for operation in operations)
     # The lock below is copied verbatim from the noop package's own lock
-    # (its root), so this package's own version must match that root's version
-    # exactly, or resolve_provider_package's lock-root identity check fails.
+    # (its root), so this package's own version and build backend must match
+    # that package's exactly, or offline `uv build` / lock-root checks fail.
     version = _lock_root_version(repository / "packages/cruxible-provider-noop/uv.lock")
+    noop_pyproject = tomllib.loads(
+        (repository / "packages/cruxible-provider-noop/pyproject.toml").read_text()
+    )
+    build_requires = noop_pyproject.get("build-system", {}).get("requires") or ["hatchling==1.33.0"]
+    requires_toml = ", ".join(json.dumps(item) for item in build_requires)
     (project / "pyproject.toml").write_text(f"""[project]
 name = "{name}"
 version = "{version}"
@@ -164,7 +169,7 @@ requires-python = ">=3.11"
 dependencies = ["cruxible-provider-runtime>=0.3.0"]
 [project.entry-points."cruxible.providers"]
 {entry_points}[build-system]
-requires = ["hatchling==1.32.1"]
+requires = [{requires_toml}]
 build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/{module_name}"]

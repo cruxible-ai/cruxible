@@ -384,25 +384,28 @@ class McpRebindChange(RebindChange):
 
 #: A Subject reference whose shape the field description already gives.
 _McpSubjectRef = Annotated[SubjectRef, WithJsonSchema({"type": "string"})]
+_McpAboutSubject = Annotated[
+    SubjectRef | CreatedSubject, WithJsonSchema({"type": ["string", "object"]})
+]
 
 
 class McpAboutChange(AboutChange):
-    """A note: link a section (ref: a docs op id; or file + section) about Subjects."""
+    """Note: link a section (ref or file+section) about Subjects."""
 
     ref: Annotated[str, Field(min_length=1)] | SkipJsonSchema[None] = Field(
         default=None, exclude_if=lambda value: value is None, json_schema_extra=bare_json_schema
     )
-    subjects: tuple[_McpSubjectRef | CreatedSubject, ...] = Field(
+    subjects: tuple[_McpAboutSubject, ...] = Field(
         default=(),
         max_length=64,
         exclude_if=_omit_empty,
-        description="kind/id or {created: label}; default: the write's subject.",
+        description='kind/id or {"created": label}; default: write subject.',
     )
     unlink: tuple[_McpSubjectRef, ...] = Field(
         default=(),
         max_length=64,
         exclude_if=_omit_empty,
-        description="kind/id; a note left with none retires.",
+        description="kind/id; empty retires note.",
     )
     observation: SkipJsonSchema[WorkingSelectionObservation | None] = None
 
@@ -717,11 +720,10 @@ def register_tools(
         include_changes: bool = True,
         include_blast_radius: bool = True,
     ) -> contracts.ProposalReviewResponse:
-        """A proposal as a reviewer reads it: value changes with cited text, definitions.
+        """Proposal review: value changes with citations and definitions.
 
-        Page with changes_from / definitions_from (the *_next a page returns);
-        groups=true adds stored fields grouped by kind; include_changes=false or
-        include_blast_radius=false trims those lists to counts; detail=true is the full review.
+        Page via changes_from/definitions_from (*_next); groups=true adds grouped
+        fields; include_changes/include_blast_radius=false trims lists; detail=true is full.
         """
         return handlers.handle_playbill_review(
             require_instance_id(instance_id),
@@ -1669,29 +1671,22 @@ def register_tools(
         *,
         changes: Annotated[
             list[McpChange] | SkipJsonSchema[None],
-            Field(
-                description=(
-                    'Refer to a create\'s Subject as {"created": label} in subject or value, '
-                    "in any order."
-                ),
-            ),
+            Field(description='Use {"created": label} in subject, value, or about.subjects.'),
         ] = None,
-        because: Annotated[str, Field(description="Why: the change set's rationale.")],
+        because: Annotated[str, Field(description="Rationale.")],
         docs: list[McpDocOp] | SkipJsonSchema[None] = None,
         subject: Annotated[
             str | SkipJsonSchema[None],
-            Field(description="The Subject (kind/id) of each change that names none."),
+            Field(description="Default Subject (kind/id) for changes."),
         ] = None,
-        dry_run: Annotated[
-            bool, Field(description="Run every check up to the commit; write nothing.")
-        ] = False,
+        dry_run: Annotated[bool, Field(description="Validate without committing.")] = False,
         accept: Annotated[
             WriteAccept,
-            Field(description="if_allowed: accept now when policy lets you; never: propose only."),
+            Field(description="if_allowed: accept if permitted; never: propose only."),
         ] = "if_allowed",
         at: Annotated[
             str | SkipJsonSchema[None],
-            Field(description="The coordinate you read at; default: head."),
+            Field(description="Base coordinate; default head."),
         ] = None,
     ) -> WriteOutcome:
         """Write doc sections and Claims together. Cite prose with kind=section evidence."""
