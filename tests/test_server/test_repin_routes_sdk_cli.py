@@ -1474,7 +1474,9 @@ def test_finding5_abbreviated_hold_approval_bumps_canonical_epoch_before_publish
     monkeypatch.setattr(docs_mod, "outstanding_approvals", _paused_outstanding)
 
     hold_out: dict[str, Any] = {}
+    mint_contended = threading.Event()
     mint_done = threading.Event()
+    probe_blocked: list[bool] = []
 
     def _run_hold_approval() -> None:
         try:
@@ -1492,6 +1494,13 @@ def test_finding5_abbreviated_hold_approval_bumps_canonical_epoch_before_publish
 
     def _run_mid_window_mint() -> None:
         try:
+            # Deterministically prove the barrier lock is actively held before
+            # blocking on record_coverage_observation (no sleep-based race).
+            acquired = instance._coverage_observation_lock.acquire(blocking=False)
+            if acquired:
+                instance._coverage_observation_lock.release()
+            probe_blocked.append(not acquired)
+            mint_contended.set()
             instance.record_coverage_observation(
                 coordinate_oid=head_before,
                 verified_sources={},
@@ -1507,10 +1516,12 @@ def test_finding5_abbreviated_hold_approval_bumps_canonical_epoch_before_publish
     try:
         assert before_write_approval.wait(timeout=10.0)
         # Attempt to mint a coverage receipt in the window between the epoch bump
-        # and write_approval: the barrier must block issuance until write_approval
-        # finishes publishing the signature.
+        # and write_approval: the contender deterministically observes the held
+        # barrier lock and blocks until write_approval finishes publishing.
         t_mint.start()
-        assert not mint_done.wait(timeout=0.05)
+        assert mint_contended.wait(timeout=10.0)
+        assert probe_blocked == [True]
+        assert not mint_done.is_set()
         release_before_write.set()
         assert wrote_approval.wait(timeout=10.0)
         assert mint_done.wait(timeout=10.0)
@@ -2022,3 +2033,42 @@ def test_finding5_capacity_eviction_retains_active_reserved_observation_receipt(
             verified_sources=commitments,
         )
     assert reserved_token not in instance._coverage_observations
+
+    # Even when 512 older receipts are ALL actively reserved simultaneously,
+    # issuing a 513th receipt must protect the newly minted token (never evict it
+    # on issuance) and trim capacity back down once reservations finish.
+    live_tokens: list[tuple[str, str]] = []
+    for idx in range(512):
+        tok = instance.record_coverage_observation(
+            coordinate_oid=coord,
+            verified_sources=commitments,
+        )
+        req_id = f"req_live_{idx}"
+        ok_i, err_i = instance.verify_coverage_observation_receipt(
+            tok,
+            coordinate_oid=coord,
+            required_commitments=required,
+            request_id=req_id,
+        )
+        assert ok_i and err_i is None
+        live_tokens.append((tok, req_id))
+
+    token_513 = instance.record_coverage_observation(
+        coordinate_oid=coord,
+        verified_sources=commitments,
+    )
+    assert token_513 in instance._coverage_observations
+    assert len(instance._coverage_observations) == 513
+    ok_513, err_513 = instance.verify_coverage_observation_receipt(
+        token_513,
+        coordinate_oid=coord,
+        required_commitments=required,
+        request_id="req_513",
+    )
+    assert ok_513 and err_513 is None
+
+    # Consuming reservations trims back to <= 512 cleanly.
+    instance.consume_coverage_observation_receipt(token_513, request_id="req_513")
+    for tok, req_id in live_tokens:
+        instance.consume_coverage_observation_receipt(tok, request_id=req_id)
+    assert len(instance._coverage_observations) <= 512

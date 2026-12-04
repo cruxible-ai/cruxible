@@ -506,15 +506,20 @@ class PlaybillInstance:
         with self._coverage_observation_lock:
             yield
 
-    def _trim_coverage_observations_locked(self) -> None:
-        """Evict oldest unreserved or consumed receipts while retaining active reservations."""
+    def _trim_coverage_observations_locked(self, *, protect_token: str | None = None) -> None:
+        """Evict oldest unreserved or consumed receipts while retaining active reservations.
+
+        ``protect_token`` protects a newly issued receipt from immediate eviction
+        when 512 older receipts are simultaneously reserved by in-flight requests;
+        capacity trims back once those reservations are consumed.
+        """
 
         while len(self._coverage_observations) > 512:
             evict_key = next(
                 (
                     key
                     for key, entry in self._coverage_observations.items()
-                    if entry.consumed or entry.reserved_by is None
+                    if key != protect_token and (entry.consumed or entry.reserved_by is None)
                 ),
                 None,
             )
@@ -539,7 +544,7 @@ class PlaybillInstance:
                 epoch=epoch,
                 verified_sources=dict(verified_sources),
             )
-            self._trim_coverage_observations_locked()
+            self._trim_coverage_observations_locked(protect_token=token)
             return token
 
     def mark_repin_proposal_epoch(self, proposal_id: str) -> int:
