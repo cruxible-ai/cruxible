@@ -104,18 +104,54 @@ CITATION_REF_PATTERN = r"^(?:sha256:)?[0-9a-f]{12,64}$"
 _GIT_OID = re.compile(r"^[0-9a-f]{1,64}$")
 
 _SUBJECT_REF = re.compile(SUBJECT_REF_PATTERN)
+_SUBJECT_PATH_RE = re.compile(
+    rf"^subjects/({SUBJECT_KIND_PATTERN})/([^/\x00-\x1f\x7f]{{1,1024}})\.json$"
+)
+
+
+def canonical_subject_ref(value: str) -> str | None:
+    """Canonicalize a Subject path or prefixed reference to ``kind/id``, or None if not one.
+
+    Recognizes ``subjects/<kind>/<id>.json``, ``Subject:subjects/<kind>/<id>.json``,
+    ``Subject:<kind>/<id>``, ``@<kind>/<id>``, and ``<kind>/<id>``. Preserves an ID
+    that itself ends in ``.json`` (``kind/report.json``) when there is no leading
+    ``subjects/`` prefix.
+    """
+
+    text = value
+    if text.startswith("Subject:"):
+        text = text[len("Subject:") :]
+    elif text.startswith("@"):
+        text = text[1:]
+    matched_path = _SUBJECT_PATH_RE.fullmatch(text)
+    if matched_path is not None:
+        return f"{matched_path.group(1)}/{matched_path.group(2)}"
+    if _SUBJECT_REF.fullmatch(text):
+        return text
+    return None
 
 
 def subject_reference(value: object) -> object:
-    """``@kind/id`` names the same Subject as ``kind/id``; anything else is unchanged.
+    """Canonicalize ``@kind/id``, ``Subject:kind/id``, or ``subjects/kind/id.json`` to ``kind/id``.
 
-    Scripts mark a Subject with a leading ``@`` to tell it from a string. No
-    Subject kind starts with ``@``, so wherever a Subject is expected the sigil
-    is unambiguous: one is dropped when what follows is a Subject reference.
+    Anything that does not match a Subject reference is returned unchanged so
+    downstream validators report the caller's exact input.
     """
 
-    if isinstance(value, str) and value.startswith("@") and _SUBJECT_REF.fullmatch(value[1:]):
-        return value[1:]
+    if not isinstance(value, str):
+        return value
+    if value.startswith("@"):
+        inner = value[1:]
+        if _SUBJECT_REF.fullmatch(inner):
+            return inner
+        return value
+    if value.startswith("Subject:"):
+        canonical = canonical_subject_ref(value)
+        return value if canonical is None else canonical
+    if value.startswith("subjects/") and value.endswith(".json"):
+        matched_path = _SUBJECT_PATH_RE.fullmatch(value)
+        if matched_path is not None:
+            return f"{matched_path.group(1)}/{matched_path.group(2)}"
     return value
 
 
@@ -1770,6 +1806,7 @@ __all__ = [
     "SlotRef",
     "SubjectRef",
     "SubjectTarget",
+    "canonical_subject_ref",
     "subject_reference",
     "VerdictNotSupportedWarning",
     "WriteAccept",

@@ -138,6 +138,7 @@ _STUB_IMPORTS = (
     "    SetOpts as _SetOpts,",
     "    SubjectBase as _Subject,",
     "    SubjFilter as _SubjFilter,",
+    "    SubjLookup as _SubjLookup,",
     "    SubjMany as _SubjMany,",
     "    SubjVal as _SubjVal,",
     "    WorldBase as _World,",
@@ -734,7 +735,7 @@ def _namespace_block(
         assert schema is not None
         subject = _subject_class_name(node.path)
         _define_member(world, node, schema, body)
-        body.declare(f"def __getitem__(self, subject_id: str) -> {subject}: ...")
+        body.declare(f"def __getitem__(self, subject_id: _SubjLookup) -> {subject}: ...")
         body.declare(f"def __iter__(self) -> Iterator[{subject}]: ...")
     else:
         body.declare("subject_kind: None")
@@ -870,9 +871,8 @@ def _predicate_block(world: World, node: _Node) -> list[str]:
     body = _Body()
     if node.subject_kind:
         body.declare(f"as_kind: {_kind_class_name(node.path)}")
-        body.declare(
-            f"def __getitem__(self, subject_id: str) -> {_subject_class_name(node.path)}: ..."
-        )
+        subj_cls = _subject_class_name(node.path)
+        body.declare(f"def __getitem__(self, subject_id: _SubjLookup) -> {subj_cls}: ...")
     _children(node, body, reserved=CLAIM_TYPE_MEMBERS, world=world)
     leaf = node.path.rsplit(".", 1)[-1]
     for member in _sorted(claim_type.members):

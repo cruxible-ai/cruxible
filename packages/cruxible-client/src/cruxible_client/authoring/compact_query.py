@@ -38,8 +38,14 @@ from cruxible_client.contracts.compact_query import (
 )
 from cruxible_client.contracts.public_names import public_name
 from cruxible_client.contracts.read_values import ShownObject, TruncatedText
-from cruxible_client.contracts.shapes import claim_value_kind, ordered_enum, value_type_name
+from cruxible_client.contracts.shapes import (
+    claim_value_kind,
+    ordered_enum,
+    subject_value_kinds,
+    value_type_name,
+)
 from cruxible_client.contracts.temporal import temporal_value_text
+from cruxible_client.contracts.write import subject_reference
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from cruxible_client.authoring.world import World
@@ -489,6 +495,21 @@ class CompactQuery:
         if predicate is None:
             if operator == "exists":
                 raise QueryNameError("subject_id always exists; use eq, ne, in or contains")
+            from cruxible_client.authoring.world import WorldSubjectEdit
+
+            if operator == "in" and isinstance(value, Sequence) and not isinstance(value, str):
+                return [
+                    self._world._resolve_kind_subject_id(self._kind, item, strict=True)
+                    if isinstance(item, (str, SubjectRef, WorldSubjectEdit))
+                    else item
+                    for item in value
+                ]
+            if operator == "contains":
+                if isinstance(value, (SubjectRef, WorldSubjectEdit)):
+                    return self._world._resolve_kind_subject_id(self._kind, value, strict=True)
+                return value
+            if isinstance(value, (str, SubjectRef, WorldSubjectEdit)):
+                return self._world._resolve_kind_subject_id(self._kind, value, strict=True)
             return value
         claim_type = self._world.claim_type(predicate)
         object_kind = claim_value_kind(claim_type.value_type)
@@ -516,7 +537,29 @@ class CompactQuery:
         values = list(value) if operator == "in" and isinstance(value, Sequence) else [value]
         if operator == "in" and (isinstance(value, str) or not values):
             raise QueryNameError(f"{name}__in takes a nonempty list of values")
-        wired = [_wire_value(item) for item in values]
+        if object_kind == "subject":
+            from cruxible_client.authoring.world import WorldStructureError, WorldSubjectEdit
+
+            allowed = subject_value_kinds(claim_type.value_type)
+            wired: list[object] = []
+            for item in values:
+                if isinstance(item, (SubjectRef, WorldSubjectEdit)):
+                    address = self._world._check_subject_handle(item)
+                    if operator != "contains" and allowed:
+                        actual_kind = address.partition("/")[0]
+                        if actual_kind not in allowed:
+                            raise WorldStructureError(
+                                f"{item!r} is a {actual_kind!r} Subject, not "
+                                + " or ".join(allowed)
+                            )
+                    wired.append(address)
+                elif isinstance(item, str) and operator != "contains":
+                    canonical = subject_reference(item)
+                    wired.append(canonical if isinstance(canonical, str) else item)
+                else:
+                    wired.append(_wire_value(item))
+        else:
+            wired = [_wire_value(item) for item in values]
         if members and operator != "contains":
             for item in wired:
                 if item not in members:

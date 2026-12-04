@@ -1296,7 +1296,7 @@ def test_the_stub_types_the_vocabulary_alone_and_is_byte_identical_across_coordi
     # Subjects are typed by kind, never one attribute each: the stub reads no
     # Subject and does not grow with them.
     assert "cryptography" not in first
-    assert "    def __getitem__(self, subject_id: str) -> _S_sec__package: ..." in first
+    assert "    def __getitem__(self, subject_id: _SubjLookup) -> _S_sec__package: ..." in first
     assert "    def __iter__(self) -> Iterator[_S_sec__package]: ..." in first
     assert "    def __contains__(self, subject_id: object) -> bool: ..." in bases_pyi
     assert client.subject_queries == []
@@ -2065,7 +2065,10 @@ def test_world_section_and_note_sit_beside_write_and_send_one_change_set(
     assert "    def section(\n        self,\n        file: str,\n" in world_body
     assert "    ) -> AuthoredSection: ...\n" in world_body
     assert "    def note(\n        self,\n        file: str,\n" in world_body
-    assert "        about: Sequence[str | SubjectRef | WorldNewSubject],\n" in world_body
+    assert (
+        "        about: Sequence[str | SubjectRef | WorldNewSubject | WorldSubjectEdit],\n"
+        in world_body
+    )
     assert "    ) -> WorldNote: ...\n" in world_body
 
 
@@ -2901,3 +2904,301 @@ def test_world_note_drafts_batch_with_new_subjects_and_type_check(
         encoding="utf-8",
     )
     assert _mypy(project, "notes_ok.py") == ""
+
+
+def test_world_subject_edit_in_setters_composite_keys_and_notes(tmp_path: Path) -> None:
+    """WorldSubjectEdit works symmetrically with WorldNewSubject and flushes staged changes once."""
+
+    from cruxible_client.contracts.write import (
+        AboutChange,
+        AddChange,
+        CreateChange,
+        CreateKeyPart,
+        RetireChange,
+        SetChange,
+    )
+
+    class _PairClient(_WorldClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.subject_kinds.append(
+                {
+                    "kind": "sec.exposure",
+                    "rule": "keys",
+                    "keys": ("sec.exposure.package", "sec.exposure.vulnerability"),
+                    "uniqueness": "unique",
+                }
+            )
+
+        def _claim_type_list(self, instance_id: str, *, at: Any = None) -> ClaimTypeListing:
+            listing = super()._claim_type_list(instance_id, at=at)
+            listing.claim_types.extend(
+                [
+                    _claim_type(
+                        "sec.exposure.package",
+                        value_type=("sec.package",),
+                        allowed_subject_kinds=("sec.exposure",),
+                    ),
+                    _claim_type(
+                        "sec.exposure.vulnerability",
+                        value_type=("sec.vulnerability",),
+                        allowed_subject_kinds=("sec.exposure",),
+                    ),
+                ]
+            )
+            return listing
+
+    _workspace(tmp_path)
+    client = _PairClient()
+    playbill = Cruxible._from_client(  # type: ignore[arg-type]
+        client,
+        instance_id="inst_world",
+        workspace=tmp_path,
+        clock=lambda: datetime(2026, 9, 7, 12, tzinfo=UTC),
+    )
+
+    world = playbill.world()
+    pkg = world.sec.package["cryptography"]
+    vuln = world.sec.vulnerability["cve-2026-69247"]
+
+    # 1. Staged WorldSubjectEdit referenced in setter + composite key + note + top-level:
+    #    staged changes (including RetireChange) flush ONCE and emit edit.address.
+    pkg_edit = pkg.edit()
+    vuln_edit = (
+        vuln.edit()
+        .set(severity=world.sec.vuln.severity.high)
+        .add(affects_package=pkg_edit)
+        .retire("severity")
+    )
+    exposure = world.sec.exposure.define(package=pkg_edit, vulnerability=vuln_edit)
+    note = world.note(
+        "corpus/runbook.md",
+        heading="Edit Note",
+        text="Linked edited subjects.",
+        about=[pkg_edit, vuln_edit, exposure],
+    )
+
+    # Dry run must NOT mark edits as accepted.
+    dry = world.write(vuln_edit, exposure, note, because="Preview edits.", dry_run=True)
+    assert dry.status == "would_accept"
+    assert not vuln_edit._accepted
+
+    outcome = world.write(vuln_edit, exposure, note, because="Apply edits.")
+    assert outcome.status == "accepted"
+    request = client.write_requests[-1]
+
+    creates = [c for c in request.changes if isinstance(c, CreateChange)]
+    assert len(creates) == 1
+    assert creates[0].subject_kind == "sec.exposure"
+    assert creates[0].key == (
+        CreateKeyPart(predicate="sec.exposure.package", value="sec.package/cryptography"),
+        CreateKeyPart(
+            predicate="sec.exposure.vulnerability", value="sec.vulnerability/cve-2026-69247"
+        ),
+    )
+
+    sets = [c for c in request.changes if isinstance(c, SetChange)]
+    adds = [c for c in request.changes if isinstance(c, AddChange)]
+    retires = [c for c in request.changes if isinstance(c, RetireChange)]
+    abouts = [c for c in request.changes if isinstance(c, AboutChange)]
+    assert len(sets) == 1
+    assert sets[0].subject == "sec.vulnerability/cve-2026-69247"
+    assert len(adds) == 1
+    assert adds[0].value == "sec.package/cryptography"
+    assert len(retires) == 1
+    assert len(abouts) == 1
+    assert abouts[0].subjects[0] == "sec.package/cryptography"
+    assert abouts[0].subjects[1] == "sec.vulnerability/cve-2026-69247"
+
+    # 2. Reusing an accepted WorldSubjectEdit only sends newly added changes.
+    vuln_edit.set(severity=world.sec.vuln.severity.low)
+    second = world.write(vuln_edit, because="Follow-up edit.")
+    assert second.status == "accepted"
+    second_req = client.write_requests[-1]
+    assert len(second_req.changes) == 1
+    assert isinstance(second_req.changes[0], SetChange)
+    assert second_req.changes[0].value == "low"
+
+    # 3. Cross-World and cross-instance WorldSubjectEdit refused by mine(edit).
+    other_world = playbill.world()
+    other_edit = other_world.sec.package["cryptography"].edit()
+    with pytest.raises(WorldStructureError, match="another World"):
+        world.write(vuln.edit().add(affects_package=other_edit), because="Cross world.")
+    with pytest.raises(WorldStructureError, match="another World"):
+        world.sec.exposure.define(package=other_edit, vulnerability=vuln)
+    with pytest.raises(WorldStructureError, match="another World"):
+        world.write(
+            world.note("corpus/runbook.md", heading="X", text="Y", about=[other_edit]),
+            because="Cross world note.",
+        )
+
+    other_instance = Cruxible._from_client(  # noqa: SLF001
+        client,
+        instance_id="inst_other",
+        workspace=playbill._workspace_root,  # type: ignore[arg-type]
+    )
+    other_inst_world = other_instance.world()
+    other_inst_edit = other_inst_world.sec.package["cryptography"].edit()
+    with pytest.raises(WorldStructureError, match="another Cruxible instance"):
+        world.write(vuln.edit().add(affects_package=other_inst_edit), because="Cross inst.")
+    with pytest.raises(WorldStructureError, match="another Cruxible instance"):
+        world.sec.exposure.define(package=other_inst_edit, vulnerability=vuln)
+
+    # 4. Generated world.pyi type-checks WorldSubjectEdit in setters, composite keys, notes,
+    #    lookups, prefetch, and where filters.
+    project = tmp_path / "edit-handle-types"
+    project.mkdir()
+    (project / "world.pyi").write_text(world.stub(), encoding="utf-8")
+    (project / "edits_ok.py").write_text(
+        "from __future__ import annotations\n"
+        "from typing import TYPE_CHECKING, cast\n"
+        "from cruxible_client import Cruxible\n"
+        "if TYPE_CHECKING:\n"
+        "    from world import World\n"
+        "\n"
+        "def ok(cx: Cruxible) -> None:\n"
+        '    w = cast("World", cx.world())\n'
+        '    pkg = w.sec.package["cryptography"]\n'
+        '    vuln = w.sec.vulnerability["cve-2026-69247"]\n'
+        "    pkg_edit = pkg.edit()\n"
+        '    vuln_edit = vuln.edit(severity="high", affects_package=pkg_edit)\n'
+        "    exp = w.sec.exposure.define(package=pkg_edit, vulnerability=vuln_edit)\n"
+        "    _ = w.sec.package[pkg_edit]\n"
+        "    _ = w.sec.package[pkg]\n"
+        "    _ = w.prefetch(subjects=[pkg, pkg_edit])\n"
+        "    _ = w.sec.package.where(subject_id=pkg_edit)\n"
+        "    _ = w.sec.vulnerability.where(affects_package=pkg_edit)\n"
+        '    note = w.note("notes.md", heading="H", text="T", about=[pkg_edit, vuln, exp])\n'
+        '    w.write(vuln_edit, exp, note, because="All handle types check.")\n',
+        encoding="utf-8",
+    )
+    assert _mypy(project, "edits_ok.py") == ""
+
+
+def test_subject_handle_canonicalization_lookups_reads_and_comparisons(
+    connection: tuple[Cruxible, _WorldClient],
+) -> None:
+    """Canonical Subject spellings round-trip across lookups, reads, filters, and comparisons."""
+
+    from cruxible_client.authoring.sdk_types import SubjectRef
+    from cruxible_client.contracts.projection import AcceptedCoordinate
+
+    playbill, client = connection
+    world = playbill.world()
+    pkg = world.sec.package["cryptography"]
+    vuln = world.sec.vulnerability["cve-2026-69247"]
+    pkg_edit = pkg.edit()
+
+    # 1. SubjectRef canonicalizes all path/prefix spellings and compares equal to WorldSubject.
+    ref_path = SubjectRef("subjects/sec.package/cryptography.json", world.coordinate)
+    ref_addr = SubjectRef("sec.package/cryptography", world.coordinate)
+    ref_sigil = SubjectRef("@sec.package/cryptography", world.coordinate)
+    ref_prefixed = SubjectRef("Subject:subjects/sec.package/cryptography.json", world.coordinate)
+    assert ref_path.address == "sec.package/cryptography"
+    assert ref_sigil.address == "sec.package/cryptography"
+    assert ref_prefixed.address == "sec.package/cryptography"
+    assert ref_path == ref_addr == pkg
+    assert pkg == ref_path
+    assert hash(ref_path) == hash(ref_addr) == hash(pkg)
+
+    # Same instance, same coordinate -> equal; different instance or coordinate -> unequal.
+    same_world = playbill.world()
+    assert same_world.sec.package["cryptography"] == pkg
+
+    other_instance = Cruxible._from_client(  # noqa: SLF001
+        client,
+        instance_id="inst_other",
+        workspace=playbill._workspace_root,  # type: ignore[arg-type]
+    )
+    other_inst_world = other_instance.world()
+    other_inst_pkg = other_inst_world.sec.package["cryptography"]
+    assert other_inst_pkg != pkg
+    assert pkg != other_inst_pkg
+
+    stale_coord = AcceptedCoordinate(
+        git_oid="9" * 40,
+        semantic_root="sha256:" + "9" * 64,
+        generation_root="sha256:" + "8" * 64,
+        compiler_digest="sha256:" + "7" * 64,
+    )
+    stale_ref = SubjectRef("sec.package/cryptography", stale_coord)
+    assert stale_ref != pkg
+    assert pkg != stale_ref
+
+    # 2. All canonical forms resolve identically in w.<kind>[ref] and `ref in w.<kind>`.
+    for spelling in (
+        "cryptography",
+        "sec.package/cryptography",
+        "@sec.package/cryptography",
+        "Subject:sec.package/cryptography",
+        "subjects/sec.package/cryptography.json",
+        "Subject:subjects/sec.package/cryptography.json",
+        ref_path,
+        pkg,
+        pkg_edit,
+    ):
+        assert spelling in world.sec.package
+        assert world.sec.package[spelling] == pkg
+
+    # 3. Kind, instance, and coordinate mismatches strictly refuse on lookup and False on `in`.
+    for wrong_kind in (
+        vuln,
+        vuln.edit(),
+        SubjectRef("sec.vulnerability/cve-2026-69247", world.coordinate),
+        "sec.vulnerability/cve-2026-69247",
+        "subjects/sec.vulnerability/cve-2026-69247.json",
+        "@sec.vulnerability/cve-2026-69247",
+        "Subject:sec.vulnerability/cve-2026-69247",
+    ):
+        assert wrong_kind not in world.sec.package
+        with pytest.raises(WorldStructureError, match="not 'sec.package'"):
+            _ = world.sec.package[wrong_kind]
+
+    for wrong_inst in (other_inst_pkg, other_inst_pkg.edit()):
+        assert wrong_inst not in world.sec.package
+        with pytest.raises(WorldStructureError, match="another Cruxible instance"):
+            _ = world.sec.package[wrong_inst]
+
+    assert stale_ref not in world.sec.package
+    with pytest.raises(ValueError, match="accepted state has moved"):
+        _ = world.sec.package[stale_ref]
+
+    # 4. CompactQuery where() canonicalizes Subject refs and checks kind/instance/coordinate.
+    q_id = world.sec.package.where(subject_id="subjects/sec.package/cryptography.json").request()
+    assert q_id.where[0].eq == "cryptography"
+    assert world.sec.package.where(subject_id=pkg_edit).request().where[0].eq == "cryptography"
+    q_field = world.sec.vulnerability.where(
+        affects_package="subjects/sec.package/cryptography.json"
+    ).request()
+    assert q_field.where[0].eq == "sec.package/cryptography"
+    assert (
+        world.sec.vulnerability.where(affects_package=pkg_edit).request().where[0].eq
+        == "sec.package/cryptography"
+    )
+    with pytest.raises(WorldStructureError, match="not 'sec.package'"):
+        world.sec.package.where(subject_id=vuln)
+    with pytest.raises(WorldStructureError, match="not sec.package"):
+        world.sec.vulnerability.where(affects_package=vuln)
+    with pytest.raises(WorldStructureError, match="another Cruxible instance"):
+        world.sec.vulnerability.where(affects_package=other_inst_pkg)
+    with pytest.raises(ValueError, match="accepted state has moved"):
+        world.sec.vulnerability.where(affects_package=stale_ref)
+
+    # 5. prefetch() enforces instance & coordinate checks and accepts WorldSubjectEdit.
+    with pytest.raises(WorldStructureError, match="another Cruxible instance"):
+        world.prefetch(subjects=[other_inst_pkg])
+    with pytest.raises(ValueError, match="accepted state has moved"):
+        world.prefetch(subjects=[stale_ref])
+    assert world.prefetch(subjects=[vuln.edit()], predicates=[SEVERITY])
+
+    # 6. Subject-valued write canonicalizes `subjects/<kind>/<id>.json` and preserves string fields.
+    write_out = world.write(
+        vuln.edit().add(affects_package="subjects/sec.package/cryptography.json"),
+        because="Canonicalize Subject path on write.",
+    )
+    assert write_out.status == "accepted"
+    assert client.write_requests[-1].changes[0].value == "sec.package/cryptography"
+    with pytest.raises(WorldStructureError, match="another Cruxible instance"):
+        world.write(vuln.edit().add(affects_package=other_inst_pkg), because="Cross inst value.")
+    with pytest.raises(ValueError, match="accepted state has moved"):
+        world.write(vuln.edit().add(affects_package=stale_ref), because="Stale value.")

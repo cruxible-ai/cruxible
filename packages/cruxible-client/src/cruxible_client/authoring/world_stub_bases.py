@@ -32,9 +32,10 @@ BasedOn: TypeAlias = (
     | Sequence[str | ClaimRef | ClaimView | WorldDraftPin]
     | None
 )
-SubjVal: TypeAlias = str | SubjectRef | WorldNewSubject
+SubjVal: TypeAlias = str | SubjectRef | WorldNewSubject | WorldSubjectEdit
 SubjMany: TypeAlias = SubjVal | Sequence[SubjVal]
-SubjFilter: TypeAlias = str | SubjectRef
+SubjFilter: TypeAlias = str | SubjectRef | WorldSubjectEdit
+SubjLookup: TypeAlias = str | SubjectRef | WorldSubjectEdit
 BaseSel: TypeAlias = Literal["last_changed", "subject_id"]
 
 
@@ -66,13 +67,13 @@ class AddOpts(EditAddOpts, RunOpts, total=False):
 
 
 class BaseWhere(TypedDict, total=False):
-    subject_id: str | None
-    subject_id__ne: str | None
-    subject_id__lt: str | None
-    subject_id__lte: str | None
-    subject_id__gt: str | None
-    subject_id__gte: str | None
-    subject_id__in: Sequence[str] | None
+    subject_id: SubjFilter | None
+    subject_id__ne: SubjFilter | None
+    subject_id__lt: SubjFilter | None
+    subject_id__lte: SubjFilter | None
+    subject_id__gt: SubjFilter | None
+    subject_id__gte: SubjFilter | None
+    subject_id__in: Sequence[SubjFilter] | None
     subject_id__contains: str | None
     last_changed: int | None
     last_changed__ne: int | None
@@ -131,6 +132,7 @@ __all__ = [
     "RunOpts",
     "SetOpts",
     "SubjFilter",
+    "SubjLookup",
     "SubjMany",
     "SubjVal",
     "SubjectBase",

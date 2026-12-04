@@ -54,9 +54,10 @@ BasedOn: TypeAlias = (
     | Sequence[str | ClaimRef | ClaimView | WorldDraftPin]
     | None
 )
-SubjVal: TypeAlias = str | SubjectRef | WorldNewSubject
+SubjVal: TypeAlias = str | SubjectRef | WorldNewSubject | WorldSubjectEdit
 SubjMany: TypeAlias = SubjVal | Sequence[SubjVal]
-SubjFilter: TypeAlias = str | SubjectRef
+SubjFilter: TypeAlias = str | SubjectRef | WorldSubjectEdit
+SubjLookup: TypeAlias = str | SubjectRef | WorldSubjectEdit
 BaseSel: TypeAlias = Literal["last_changed", "subject_id"]
 
 class NewOpts(TypedDict, total=False):
@@ -158,13 +159,13 @@ class KindBase:
     def __len__(self) -> int: ...
 
 class BaseWhere(TypedDict, total=False):
-    subject_id: str | None
-    subject_id__ne: str | None
-    subject_id__lt: str | None
-    subject_id__lte: str | None
-    subject_id__gt: str | None
-    subject_id__gte: str | None
-    subject_id__in: Sequence[str] | None
+    subject_id: SubjFilter | None
+    subject_id__ne: SubjFilter | None
+    subject_id__lt: SubjFilter | None
+    subject_id__lte: SubjFilter | None
+    subject_id__gt: SubjFilter | None
+    subject_id__gte: SubjFilter | None
+    subject_id__in: Sequence[SubjFilter] | None
     subject_id__contains: str | None
     last_changed: int | None
     last_changed__ne: int | None
@@ -186,7 +187,7 @@ class WorldBase:
     def prefetch(
         self,
         *,
-        subjects: Sequence[str | SubjectRef],
+        subjects: Sequence[str | SubjectRef | WorldSubjectEdit],
         predicates: Sequence[str | ClaimTypeRef] = (),
         page_size: int = 128,
         max_claims: int = 4096,
@@ -216,7 +217,7 @@ class WorldBase:
         file: str,
         *,
         text: str,
-        about: Sequence[str | SubjectRef | WorldNewSubject],
+        about: Sequence[str | SubjectRef | WorldNewSubject | WorldSubjectEdit],
         because: str,
         under: str | tuple[str, ...] | None = ...,
         heading: str | None = ...,
@@ -229,7 +230,7 @@ class WorldBase:
         file: str,
         *,
         text: str,
-        about: Sequence[str | SubjectRef | WorldNewSubject],
+        about: Sequence[str | SubjectRef | WorldNewSubject | WorldSubjectEdit],
         because: None = None,
         under: str | tuple[str, ...] | None = ...,
         heading: str | None = ...,
@@ -255,6 +256,7 @@ __all__ = [
     "RunOpts",
     "SetOpts",
     "SubjFilter",
+    "SubjLookup",
     "SubjMany",
     "SubjVal",
     "SubjectBase",

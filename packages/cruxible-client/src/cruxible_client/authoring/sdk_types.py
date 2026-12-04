@@ -75,7 +75,7 @@ class _ShortRefRepr:
         return f"{type(self).__name__}({self.address!r} @ {self.coordinate.git_oid[:12]})"
 
 
-@dataclass(frozen=True, repr=False)
+@dataclass(frozen=True, repr=False, eq=False)
 class SubjectRef(_ShortRefRepr):
     """One accepted Subject at the coordinate it was read at.
 
@@ -86,6 +86,36 @@ class SubjectRef(_ShortRefRepr):
     address: str
     coordinate: AcceptedCoordinate
     kind: ClassVar[RefKind] = RefKind.SUBJECT
+
+    def __post_init__(self) -> None:
+        if isinstance(self, PendingSubjectRef) and self.creation is not None:
+            return
+        from cruxible_client.contracts.write import subject_reference
+
+        canonical = subject_reference(self.address)
+        if isinstance(canonical, str) and canonical != self.address:
+            object.__setattr__(self, "address", canonical)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(self, PendingSubjectRef) or isinstance(other, PendingSubjectRef):
+            return (
+                isinstance(self, PendingSubjectRef)
+                and isinstance(other, PendingSubjectRef)
+                and type(self) is type(other)
+                and self.address == other.address
+                and self.coordinate == other.coordinate
+                and self.creation == other.creation
+            )
+        if type(other) is SubjectRef:
+            return self.address == other.address and self.coordinate == other.coordinate
+        if isinstance(other, SubjectRef):
+            return NotImplemented
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        if isinstance(self, PendingSubjectRef):
+            return hash((self.address, self.coordinate, self.creation))
+        return hash((self.address, self.coordinate))
 
 
 @dataclass(frozen=True, repr=False)
