@@ -953,3 +953,219 @@ source = { registry = "https://pypi.org/simple" }
     message = str(caught.value)
     assert "pydantic==2.12.5" in message
     assert "hatchling" in message and "[build backend]" in message
+
+
+def _write_minimal_wheel(
+    directory: Path,
+    name: str,
+    version: str,
+    *,
+    requires: tuple[str, ...] = (),
+) -> Path:
+    import zipfile
+
+    dist = name.replace("-", "_")
+    path = directory / f"{dist}-{version}-py3-none-any.whl"
+    dist_info = f"{dist}-{version}.dist-info"
+    meta_lines = ["Metadata-Version: 2.1", f"Name: {name}", f"Version: {version}"]
+    meta_lines.extend(f"Requires-Dist: {req}" for req in requires)
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(f"{dist}/__init__.py", "")
+        archive.writestr(f"{dist_info}/METADATA", "\n".join(meta_lines) + "\n")
+        archive.writestr(f"{dist_info}/WHEEL", "Wheel-Version: 1.0\nTag: py3-none-any\n")
+    return path
+
+
+def _setup_offline_publish_stubs(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    lock_text: str,
+) -> None:
+    monkeypatch.setattr(publish, "packager_command", lambda **_kw: ("fake-packager",))
+
+    def fake_run_packager(
+        _command: Any, arguments: Any, *, file: Path, cwd: Path
+    ) -> dict[str, Any]:
+        if arguments[0] == "describe":
+            return {
+                "operations": [
+                    {
+                        "name": "local.increment",
+                        "in": "local.increment.value@1",
+                        "out": "local.increment.value@1",
+                    }
+                ]
+            }
+        assert arguments[0] == "build"
+        out_dir = Path(arguments[arguments.index("--out") + 1])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "registration.json").write_text(
+            json.dumps({"declares": {"contracts": [], "capture_kinds": []}}),
+            encoding="utf-8",
+        )
+        (out_dir / "manifest.json").write_text("{}", encoding="utf-8")
+        return {
+            "runtime_requirement": "cruxible-provider-runtime>=0.6.0",
+            "entry_points": {"local.increment": "local_inc:op"},
+        }
+
+    def fake_uv_step(args: tuple[str, ...], *, cwd: Path, what: str) -> None:
+        if args[0] == "lock":
+            (cwd / "uv.lock").write_text(lock_text, encoding="utf-8")
+            return
+        raise AssertionError(f"unexpected uv step after post-lock refusal: {args!r}")
+
+    monkeypatch.setattr(publish, "run_packager", fake_run_packager)
+    monkeypatch.setattr(publish, "_uv_step", fake_uv_step)
+    monkeypatch.setattr(
+        publish,
+        "install_provider_wheel",
+        lambda *a, **kw: pytest.fail("daemon install should not run with missing locked wheels"),
+    )
+    monkeypatch.setattr(
+        publish,
+        "instance_pool",
+        lambda *_args, **_kwargs: publish._Pool(contracts={("local.increment.value", 1): INC}),
+    )
+
+
+def test_offline_publish_preserves_differing_runtime_and_build_backend_versions(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Residual #17: differing runtime and build-backend versions of one package both report."""
+
+    provider_file = tmp_path / "local_inc.py"
+    provider_file.write_text("x = 1\n", encoding="utf-8")
+    runtime_wheel = _write_minimal_wheel(
+        tmp_path,
+        "cruxible-provider-runtime",
+        "0.6.0",
+        requires=("pkg==1.0",),
+    )
+    hatchling_version = publish.BUILD_BACKEND.split("==", 1)[1]
+    hatchling_wheel = _write_minimal_wheel(
+        tmp_path,
+        "hatchling",
+        hatchling_version,
+        requires=("pkg==2.0",),
+    )
+    lock_text = """
+version = 1
+requires-python = ">=3.11"
+
+[[package]]
+name = "local-inc"
+version = "0.0.0.dev1"
+source = { virtual = "." }
+dependencies = [{ name = "cruxible-provider-runtime" }]
+
+[[package]]
+name = "cruxible-provider-runtime"
+version = "0.6.0"
+source = { path = "wheels/cruxible_provider_runtime-0.6.0-py3-none-any.whl" }
+dependencies = [{ name = "pkg" }]
+
+[[package]]
+name = "pkg"
+version = "1.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [{ url = "https://files.pythonhosted.org/packages/pkg-1.0-py3-none-any.whl" }]
+"""
+    _setup_offline_publish_stubs(monkeypatch, lock_text=lock_text)
+
+    with pytest.raises(ConfigError) as caught:
+        publish.publish_provider_file(
+            object(),  # type: ignore[arg-type]
+            "inst_diff_versions",
+            provider_file,
+            runtime_wheel=runtime_wheel,
+            dependency_wheels=(hatchling_wheel,),
+            offline=True,
+        )
+    message = str(caught.value)
+    assert "pkg==1.0 (expected wheel pkg-1.0-py3-none-any.whl)" in message
+    assert "pkg==2.0 [build backend]" in message
+    assert "missing 2 required local wheel(s)" in message
+
+    # Pre-lock knowable diagnostic merger also preserves differing specs for the same package.
+    knowable = publish._knowable_offline_missing_distributions(
+        runtime_requirements=("cruxible-provider-runtime>=0.6.0",),
+        local_by_name={
+            "cruxible-provider-runtime": runtime_wheel,
+            "hatchling": hatchling_wheel,
+        },
+        include_build_backend=True,
+        host_tags={"py3-none-any"},
+    )
+    assert knowable == ("pkg==1.0", "pkg==2.0 [build backend]")
+
+
+def test_offline_publish_deduplicates_exact_runtime_and_build_backend_matches(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Exact identical (canonical_name, version_or_spec) requirements are not duplicated noisily."""
+
+    provider_file = tmp_path / "local_inc.py"
+    provider_file.write_text("x = 1\n", encoding="utf-8")
+    runtime_wheel = _write_minimal_wheel(
+        tmp_path,
+        "cruxible-provider-runtime",
+        "0.6.0",
+        requires=("pkg==1.0",),
+    )
+    hatchling_version = publish.BUILD_BACKEND.split("==", 1)[1]
+    hatchling_wheel = _write_minimal_wheel(
+        tmp_path,
+        "hatchling",
+        hatchling_version,
+        requires=("Pkg == 1.0", "build-only==3.0"),
+    )
+    lock_text = """
+version = 1
+requires-python = ">=3.11"
+
+[[package]]
+name = "local-inc"
+version = "0.0.0.dev1"
+source = { virtual = "." }
+dependencies = [{ name = "cruxible-provider-runtime" }]
+
+[[package]]
+name = "cruxible-provider-runtime"
+version = "0.6.0"
+source = { path = "wheels/cruxible_provider_runtime-0.6.0-py3-none-any.whl" }
+dependencies = [{ name = "pkg" }]
+
+[[package]]
+name = "pkg"
+version = "1.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [{ url = "https://files.pythonhosted.org/packages/pkg-1.0-py3-none-any.whl" }]
+"""
+    _setup_offline_publish_stubs(monkeypatch, lock_text=lock_text)
+
+    with pytest.raises(ConfigError) as caught:
+        publish.publish_provider_file(
+            object(),  # type: ignore[arg-type]
+            "inst_same_version",
+            provider_file,
+            runtime_wheel=runtime_wheel,
+            dependency_wheels=(hatchling_wheel,),
+            offline=True,
+        )
+    message = str(caught.value)
+    assert "pkg==1.0 (expected wheel pkg-1.0-py3-none-any.whl)" in message
+    assert "pkg==1.0 [build backend]" not in message
+    assert "build-only==3.0 [build backend]" in message
+    assert "missing 2 required local wheel(s)" in message
+
+    knowable = publish._knowable_offline_missing_distributions(
+        runtime_requirements=("cruxible-provider-runtime>=0.6.0",),
+        local_by_name={
+            "cruxible-provider-runtime": runtime_wheel,
+            "hatchling": hatchling_wheel,
+        },
+        include_build_backend=True,
+        host_tags={"py3-none-any"},
+    )
+    assert knowable == ("build-only==3.0 [build backend]", "pkg==1.0")

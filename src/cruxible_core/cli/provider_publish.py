@@ -752,6 +752,36 @@ def _knowable_missing_for_roots(
     return formatted
 
 
+def _missing_entry_key(entry: str) -> tuple[str, str]:
+    """Extract canonical ``(distribution_name, version_or_spec)`` for deduplication."""
+
+    head = entry.split(" (", 1)[0].split(" [", 1)[0].strip()
+    try:
+        req = Requirement(head)
+    except InvalidRequirement:
+        name, sep, rest = head.partition("==")
+        if sep:
+            return canonicalize_name(name), f"=={rest.strip()}"
+        return canonicalize_name(head.split(" ", 1)[0]), ""
+    return canonicalize_name(req.name), str(req.specifier)
+
+
+def _merge_runtime_and_build_missing(
+    runtime_entries: Sequence[str],
+    build_entries: Sequence[str],
+) -> tuple[str, ...]:
+    """Merge runtime and build-backend missing-wheel entries, preserving differing specs."""
+
+    combined = list(runtime_entries)
+    seen_keys = {_missing_entry_key(entry) for entry in runtime_entries}
+    for entry in build_entries:
+        key = _missing_entry_key(entry)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            combined.append(f"{entry} [build backend]")
+    return tuple(sorted(combined))
+
+
 def _knowable_offline_missing_distributions(
     *,
     runtime_requirements: Sequence[str],
@@ -778,11 +808,10 @@ def _knowable_offline_missing_distributions(
         env_markers=markers,
         host_tags=tags,
     )
-    combined: dict[str, str] = dict(runtime_missing)
-    for pkg_name, entry in build_missing.items():
-        if pkg_name not in combined:
-            combined[pkg_name] = f"{entry} [build backend]"
-    return tuple(combined[name] for name in sorted(combined))
+    return _merge_runtime_and_build_missing(
+        tuple(runtime_missing[name] for name in sorted(runtime_missing)),
+        tuple(build_missing[name] for name in sorted(build_missing)),
+    )
 
 
 def _pick_lock_wheel_filename(row: Mapping[str, Any], *, host_tags: set[str]) -> str | None:
@@ -1103,17 +1132,13 @@ def publish_provider_file(  # noqa: PLR0913
                     root_requirements=(BUILD_BACKEND,),
                     local_by_name=local_by_name,
                 )
-                combined_missing = list(locked_missing)
-                seen_missing_names = {
-                    canonicalize_name(item.split("==", 1)[0].split(" ", 1)[0])
-                    for item in locked_missing
-                }
-                for pkg_name in sorted(build_missing):
-                    if pkg_name not in seen_missing_names:
-                        combined_missing.append(f"{build_missing[pkg_name]} [build backend]")
+                combined_missing = _merge_runtime_and_build_missing(
+                    locked_missing,
+                    tuple(build_missing[pkg_name] for pkg_name in sorted(build_missing)),
+                )
                 raise _offline_missing_wheels_error(
                     what="uv lock",
-                    missing=tuple(sorted(combined_missing)),
+                    missing=combined_missing,
                     local_by_name=local_by_name,
                 )
         transferred: list[Path] = []
