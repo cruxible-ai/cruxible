@@ -980,6 +980,8 @@ class ClaimAuthoringPayload(_StrictAuthoringModel):
         if isinstance(self.source, InheritedBackingSource):
             if self.citation_role is not None:
                 raise ValueError("inherited backing carries no citation_role")
+            if self.additional_sources:
+                raise ValueError("inherited backing cannot carry additional_sources")
             if self.revises is None:
                 raise ValueError("inherited backing requires revises naming the live Claim")
             if self.based_on is None:

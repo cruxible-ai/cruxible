@@ -9,6 +9,7 @@ from cruxible_client.contracts.authoring.models import (
     AuthoringClaimStatement,
     ClaimAuthoringPayload,
     ClaimDependencyDrafts,
+    ExistingCaptureCitationSource,
     InheritedBackingPin,
     InheritedBackingSource,
     SubjectCreationAuthoringPayload,
@@ -163,6 +164,21 @@ def test_inherited_backing_source_validators() -> None:
             rationale="Unexpected citation_role.",
             source=InheritedBackingSource(),
             citation_role="evidence",
+            revises=cid,
+            based_on=(upstream,),
+        )
+
+    with pytest.raises(ValidationError, match="cannot carry additional_sources"):
+        ClaimAuthoringPayload(
+            statement=stmt,
+            rationale="Unexpected additional_sources.",
+            source=InheritedBackingSource(
+                expected_predecessor_digest="sha256:" + "1" * 64,
+                expected_upstream_pins=(
+                    InheritedBackingPin(claim_id=upstream, artifact_digest="sha256:" + "2" * 64),
+                ),
+            ),
+            additional_sources=(ExistingCaptureCitationSource(capture_digest="sha256:" + "4" * 64),),
             revises=cid,
             based_on=(upstream,),
         )

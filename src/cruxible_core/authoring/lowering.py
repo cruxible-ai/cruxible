@@ -1833,6 +1833,14 @@ def _lower_inherited_backing_claim(
             repair_kind="replace_revises",
             repair_description="Name a live Claim at the current accepted head.",
         )
+    if payload.additional_sources:
+        _refuse(
+            "cruxible.authoring.repin_additional_sources_forbidden",
+            "additional_sources",
+            "A backing-preserving repin cannot carry additional_sources.",
+            repair_kind="omit_additional_sources",
+            repair_description="Remove additional_sources from the repin member.",
+        )
     if dependency_paths:
         _refuse(
             "cruxible.authoring.repin_dependency_drafts_forbidden",
