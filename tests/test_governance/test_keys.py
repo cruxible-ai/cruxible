@@ -229,6 +229,52 @@ def test_adopt_client_principal_key_validates_and_reads_via_single_dir_fd(
     assert adopted.principal.public_key == generated.principal.public_key
     assert len(opened_key_calls) == 2
     nofollow = getattr(os, "O_NOFOLLOW", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
     for _name, flags, dir_fd in opened_key_calls:
         assert dir_fd is not None
         assert (flags & nofollow) == nofollow
+        assert (flags & nonblock) == nonblock
+
+
+def test_adopt_client_principal_key_rejects_fifo_without_blocking(tmp_path: Path) -> None:
+    """Finding #1 P2: FIFO key candidate fails fast via O_NONBLOCK instead of hanging."""
+
+    custody = tmp_path / "fifo-custody"
+    custody.mkdir(mode=0o700)
+    os.chmod(custody, 0o700)
+    os.mkfifo(custody / "reviewer.ed25519", 0o600)
+    (custody / "reviewer.ed25519.pub").write_text("ssh-ed25519 AAAA playbill:reviewer\n")
+
+    with pytest.raises(SigningKeyError, match="complete regular key pair"):
+        keys.adopt_client_principal_key(
+            custody,
+            principal_id="reviewer",
+            kind="ordinary",
+            forbidden_roots=(),
+        )
+
+
+def test_generate_daemon_key_uses_single_dir_fd_for_allowed_signers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding #1 P1: daemon keypair and allowed_signers share one verified dir_fd."""
+
+    from contextlib import contextmanager
+
+    creds = tmp_path / "daemon-creds"
+    open_dir_calls = 0
+    real_open_secure = keys._open_secure_directory
+
+    @contextmanager
+    def spy_open_secure(directory: Path, *, create: bool = True):
+        nonlocal open_dir_calls
+        open_dir_calls += 1
+        with real_open_secure(directory, create=create) as fd:
+            yield fd
+
+    monkeypatch.setattr(keys, "_open_secure_directory", spy_open_secure)
+    material = keys.generate_daemon_key(creds)
+    assert open_dir_calls == 1
+    assert material.private_key_path.is_file()
+    assert material.public_key_path.is_file()
+    assert (creds / keys.ALLOWED_SIGNERS_FILE).is_file()

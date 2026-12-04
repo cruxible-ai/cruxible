@@ -715,3 +715,62 @@ def test_principal_add_pending_marker_refuses_symlinks_and_replaces_atomically(
         public_key="b" * 64,
     )
     assert not list(custody.glob(".pending-add-reviewer.tmp-*"))
+
+
+def test_principal_add_rollback_uses_held_dir_fd_when_custody_directory_is_replaced(
+    tmp_path: Path,
+) -> None:
+    """Finding #1 P1: swapping custody during submit never deletes the new directory's keypair."""
+
+    import os
+
+    from cruxible_client.errors import DataValidationError
+    from cruxible_core.cli.commands import playbill
+    from cruxible_core.governance.keys import generate_client_principal_key
+
+    custody = tmp_path / "custody"
+    moved_aside = tmp_path / "custody-original"
+    replacement = tmp_path / "custody-replacement"
+    existing_other = generate_client_principal_key(
+        replacement,
+        principal_id="reviewer",
+        kind="ordinary",
+        forbidden_roots=(),
+    )
+    other_priv_bytes = existing_other.private_key_path.read_bytes()
+    other_pub_bytes = existing_other.public_key_path.read_bytes()
+
+    class SwapOnProposeClient:
+        def propose_principal_change(
+            self,
+            instance_id: str,
+            *,
+            principal: dict[str, Any],
+            proposal_name: str,
+            **_: object,
+        ) -> contracts.ProposalInspection:
+            # Replace custody directory with a different real directory holding another keypair!
+            os.rename(custody, moved_aside)
+            os.rename(replacement, custody)
+            raise DataValidationError("simulated definite non-admission")
+
+    with pytest.raises(DataValidationError, match="definite non-admission"):
+        playbill._principal_add_locked_custody_and_proposal(
+            SwapOnProposeClient(),  # type: ignore[arg-type]
+            "inst_swap",
+            custody=custody,
+            custody_existed=False,
+            principal_id="reviewer",
+            principal_kind="ordinary",
+            forbidden=(),
+            ref_name="add-reviewer",
+            dry_run=None,
+            at=None,
+        )
+
+    # Replacement directory's keypair must be 100% untouched!
+    assert (custody / "reviewer.ed25519").read_bytes() == other_priv_bytes
+    assert (custody / "reviewer.ed25519.pub").read_bytes() == other_pub_bytes
+    # Generated keypair inside the original (moved-aside) dir_fd must have been cleaned up!
+    assert not (moved_aside / "reviewer.ed25519").exists()
+    assert not (moved_aside / "reviewer.ed25519.pub").exists()

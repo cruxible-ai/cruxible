@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import stat
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -166,9 +166,9 @@ def _read_regular_file_at(
     require_private_mode: bool,
     missing_message: str,
 ) -> bytes:
-    """Open once via ``dir_fd`` with ``O_NOFOLLOW``, verify ``fstat``, and read that descriptor."""
+    """Open once via ``dir_fd`` with ``O_NOFOLLOW | O_NONBLOCK``, verify ``fstat``, and read."""
 
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         descriptor = os.open(filename, flags, dir_fd=dir_fd)
     except OSError as exc:
@@ -194,25 +194,35 @@ def _read_regular_file_at(
         os.close(descriptor)
 
 
-def remove_client_principal_key_files(directory: Path, filenames: Sequence[str]) -> None:
+def remove_client_principal_key_files(
+    directory: Path,
+    filenames: Sequence[str],
+    *,
+    dir_fd: int | None = None,
+) -> None:
     """Remove generated regular key files strictly through a verified ``dir_fd``."""
 
-    if directory.is_symlink():
-        return
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        dir_fd = os.open(directory, dir_flags)
-    except OSError:
-        return
-    try:
-        if not stat.S_ISDIR(os.fstat(dir_fd).st_mode):
+    if dir_fd is None:
+        if directory.is_symlink():
             return
-        for name in filenames:
-            if not name or "/" in name or name in {".", ".."}:
-                continue
-            _unlink_at(dir_fd, name)
-    finally:
-        os.close(dir_fd)
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            opened_fd = os.open(directory, dir_flags)
+        except OSError:
+            return
+        try:
+            if not stat.S_ISDIR(os.fstat(opened_fd).st_mode):
+                return
+            remove_client_principal_key_files(directory, filenames, dir_fd=opened_fd)
+        finally:
+            os.close(opened_fd)
+        return
+    if not stat.S_ISDIR(os.fstat(dir_fd).st_mode):
+        return
+    for name in filenames:
+        if not name or "/" in name or name in {".", ".."}:
+            continue
+        _unlink_at(dir_fd, name)
 
 
 def _serialize_private(private_key: Ed25519PrivateKey) -> bytes:
@@ -242,36 +252,48 @@ def _generate_key_material(
     kind: PrincipalKind,
     private_filename: str,
     public_filename: str,
+    dir_fd: int | None = None,
+    extra_files: Callable[[bytes], Sequence[tuple[str, bytes, int]]] | None = None,
 ) -> GeneratedKeyMaterial:
+    if dir_fd is None:
+        with _open_secure_directory(directory, create=True) as opened_fd:
+            return _generate_key_material(
+                directory,
+                principal_id=principal_id,
+                kind=kind,
+                private_filename=private_filename,
+                public_filename=public_filename,
+                dir_fd=opened_fd,
+                extra_files=extra_files,
+            )
     private_path = directory / private_filename
     public_path = directory / public_filename
-    with _open_secure_directory(directory, create=True) as dir_fd:
-        if _exists_or_symlink_at(dir_fd, private_filename) or _exists_or_symlink_at(
-            dir_fd, public_filename
-        ):
-            raise SigningKeyError(f"refusing to overwrite existing key material for {principal_id}")
-        private_key = Ed25519PrivateKey.generate()
-        created: list[str] = []
-        try:
-            _exclusive_write(private_path, _serialize_private(private_key), 0o600, dir_fd=dir_fd)
-            created.append(private_filename)
-            _exclusive_write(
-                public_path,
-                _serialize_public(private_key, principal_id),
-                0o644,
-                dir_fd=dir_fd,
-            )
-            created.append(public_filename)
-        except FileExistsError as exc:
-            for filename in reversed(created):
-                _unlink_at(dir_fd, filename)
-            raise SigningKeyError(
-                f"refusing to overwrite existing key material for {principal_id}"
-            ) from exc
-        except BaseException:
-            for filename in reversed(created):
-                _unlink_at(dir_fd, filename)
-            raise
+    if _exists_or_symlink_at(dir_fd, private_filename) or _exists_or_symlink_at(
+        dir_fd, public_filename
+    ):
+        raise SigningKeyError(f"refusing to overwrite existing key material for {principal_id}")
+    private_key = Ed25519PrivateKey.generate()
+    public_bytes = _serialize_public(private_key, principal_id)
+    created: list[str] = []
+    try:
+        _exclusive_write(private_path, _serialize_private(private_key), 0o600, dir_fd=dir_fd)
+        created.append(private_filename)
+        _exclusive_write(public_path, public_bytes, 0o644, dir_fd=dir_fd)
+        created.append(public_filename)
+        if extra_files is not None:
+            for extra_name, extra_bytes, extra_mode in extra_files(public_bytes):
+                _exclusive_write(directory / extra_name, extra_bytes, extra_mode, dir_fd=dir_fd)
+                created.append(extra_name)
+    except FileExistsError as exc:
+        for filename in reversed(created):
+            _unlink_at(dir_fd, filename)
+        raise SigningKeyError(
+            f"refusing to overwrite existing key material for {principal_id}"
+        ) from exc
+    except BaseException:
+        for filename in reversed(created):
+            _unlink_at(dir_fd, filename)
+        raise
     return GeneratedKeyMaterial(
         principal=PrincipalRecord(
             principal_id=principal_id,
@@ -286,31 +308,20 @@ def _generate_key_material(
 def generate_daemon_key(credentials_directory: Path) -> GeneratedKeyMaterial:
     """Generate the one instance-specific Git signing key in managed custody."""
 
-    material = _generate_key_material(
+    def _allowed_signers_entry(public_bytes: bytes) -> Sequence[tuple[str, bytes, int]]:
+        public_fields = public_bytes.split()
+        if len(public_fields) < 2:
+            raise SigningKeyError("generated daemon public key is malformed")
+        return ((ALLOWED_SIGNERS_FILE, b"daemon " + b" ".join(public_fields[:2]) + b"\n", 0o600),)
+
+    return _generate_key_material(
         credentials_directory,
         principal_id="daemon",
         kind="daemon",
         private_filename=DAEMON_PRIVATE_KEY_FILE,
         public_filename=DAEMON_PUBLIC_KEY_FILE,
+        extra_files=_allowed_signers_entry,
     )
-    with _open_secure_directory(credentials_directory, create=False) as dir_fd:
-        public_bytes = _read_regular_file_at(
-            dir_fd,
-            DAEMON_PUBLIC_KEY_FILE,
-            display_path=material.public_key_path,
-            require_private_mode=False,
-            missing_message="generated daemon public key is unreadable",
-        )
-        public_fields = public_bytes.split()
-        if len(public_fields) < 2:
-            raise SigningKeyError("generated daemon public key is malformed")
-        _exclusive_write(
-            credentials_directory / ALLOWED_SIGNERS_FILE,
-            b"daemon " + b" ".join(public_fields[:2]) + b"\n",
-            0o600,
-            dir_fd=dir_fd,
-        )
-    return material
 
 
 def generate_client_principal_key(
@@ -319,6 +330,7 @@ def generate_client_principal_key(
     principal_id: str,
     kind: PrincipalKind,
     forbidden_roots: Sequence[Path],
+    dir_fd: int | None = None,
 ) -> GeneratedKeyMaterial:
     """Generate a client-held approval/recovery key outside daemon storage."""
 
@@ -337,6 +349,7 @@ def generate_client_principal_key(
         kind=placeholder.kind,
         private_filename=f"{placeholder.principal_id}.ed25519",
         public_filename=f"{placeholder.principal_id}.ed25519.pub",
+        dir_fd=dir_fd,
     )
 
 
@@ -410,6 +423,7 @@ def adopt_client_principal_key(
     principal_id: str,
     kind: PrincipalKind,
     forbidden_roots: Sequence[Path],
+    dir_fd: int | None = None,
 ) -> GeneratedKeyMaterial:
     """Load one exact complete client key pair after an external retry receipt check."""
 
@@ -420,7 +434,23 @@ def adopt_client_principal_key(
         forbidden_roots=forbidden_roots,
     )
     missing_msg = f"retry adoption requires a complete regular key pair for {principal_id}"
-    with _open_secure_directory(target.directory, create=False) as dir_fd:
+    if dir_fd is None:
+        with _open_secure_directory(target.directory, create=False) as opened_fd:
+            private_content = _read_regular_file_at(
+                opened_fd,
+                target.private_key_path.name,
+                display_path=target.private_key_path,
+                require_private_mode=True,
+                missing_message=missing_msg,
+            )
+            public_content = _read_regular_file_at(
+                opened_fd,
+                target.public_key_path.name,
+                display_path=target.public_key_path,
+                require_private_mode=False,
+                missing_message=missing_msg,
+            )
+    else:
         private_content = _read_regular_file_at(
             dir_fd,
             target.private_key_path.name,
@@ -459,9 +489,9 @@ def public_key_hex_from_private_bytes(content: bytes) -> str:
 
 
 def public_key_hex_from_private_file(path: Path) -> str:
-    """Load an unencrypted OpenSSH Ed25519 key via one ``O_NOFOLLOW`` fd and return public hex."""
+    """Load an unencrypted OpenSSH Ed25519 key via one ``O_NOFOLLOW | O_NONBLOCK`` fd."""
 
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         descriptor = os.open(path, flags)
     except OSError as exc:

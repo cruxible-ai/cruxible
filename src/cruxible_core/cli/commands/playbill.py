@@ -6311,8 +6311,13 @@ def _principal_add_lock_path(custody: Path, principal_id: str) -> Path:
 
 
 @contextmanager
-def _principal_add_custody_lock(custody: Path, principal_id: str) -> Iterator[Path]:
-    """Serialize principal-add custody creation and reconciliation per target."""
+def _principal_add_custody_lock(custody: Path, principal_id: str) -> Iterator[tuple[Path, int]]:
+    """Serialize principal-add custody creation and reconciliation per target.
+
+    Yields ``(lock_path, dir_fd)`` with ``dir_fd`` held open on the verified
+    custody directory for the full duration of key creation, submission,
+    rollback, and marker updates.
+    """
 
     import fcntl
 
@@ -6324,6 +6329,7 @@ def _principal_add_custody_lock(custody: Path, principal_id: str) -> Iterator[Pa
     lock_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
     symlink_errnos = {errno.ELOOP, getattr(errno, "EMLINK", errno.ELOOP)}
     fd = -1
+    held_dir_fd = -1
     try:
         while True:
             _secure_directory(custody)
@@ -6365,26 +6371,34 @@ def _principal_add_custody_lock(custody: Path, principal_id: str) -> Iterator[Pa
                         f"key directory is not a real directory: {custody}"
                     ) from exc
                 try:
+                    st_dir = os.fstat(verify_dir_fd)
+                    if not stat.S_ISDIR(st_dir.st_mode) or stat.S_IMODE(st_dir.st_mode) & 0o077:
+                        os.close(verify_dir_fd)
+                        os.close(fd)
+                        fd = -1
+                        raise SigningKeyError(f"key directory is not a secure directory: {custody}")
                     st_path = os.lstat(lock_path.name, dir_fd=verify_dir_fd)
                 except FileNotFoundError:
+                    os.close(verify_dir_fd)
                     os.close(fd)
                     fd = -1
                     continue
-                finally:
-                    os.close(verify_dir_fd)
                 if stat.S_ISLNK(st_path.st_mode):
+                    os.close(verify_dir_fd)
                     raise SigningKeyError(f"principal custody lock is a symbolic link: {lock_path}")
                 if st_path.st_ino != st_fd.st_ino or st_path.st_dev != st_fd.st_dev:
+                    os.close(verify_dir_fd)
                     os.close(fd)
                     fd = -1
                     continue
+                held_dir_fd = verify_dir_fd
                 break
             except BaseException:
                 if fd >= 0:
                     os.close(fd)
                     fd = -1
                 raise
-        yield lock_path
+        yield lock_path, held_dir_fd
     finally:
         if fd >= 0:
             try:
@@ -6392,29 +6406,37 @@ def _principal_add_custody_lock(custody: Path, principal_id: str) -> Iterator[Pa
             except OSError:
                 pass
             os.close(fd)
+        if held_dir_fd >= 0:
+            os.close(held_dir_fd)
 
 
-def _remove_lock_and_empty_custody_dir(custody: Path, lock_path: Path | None) -> None:
-    if custody.is_symlink():
+def _remove_lock_and_empty_custody_dir(
+    custody: Path, lock_path: Path | None, *, dir_fd: int | None = None
+) -> None:
+    if dir_fd is None:
+        if custody.is_symlink():
+            return
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            opened_fd = os.open(custody, dir_flags)
+        except OSError:
+            return
+        try:
+            _remove_lock_and_empty_custody_dir(custody, lock_path, dir_fd=opened_fd)
+        finally:
+            os.close(opened_fd)
         return
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        dir_fd = os.open(custody, dir_flags)
-    except OSError:
-        return
-    try:
+        st_held = os.fstat(dir_fd)
         if lock_path is not None:
             names = os.listdir(dir_fd)
             if names == [lock_path.name]:
                 st = os.lstat(lock_path.name, dir_fd=dir_fd)
                 if stat.S_ISREG(st.st_mode):
                     os.unlink(lock_path.name, dir_fd=dir_fd)
-    except OSError:
-        pass
-    finally:
-        os.close(dir_fd)
-    try:
-        custody.rmdir()
+        st_path = os.lstat(custody)
+        if st_path.st_ino == st_held.st_ino and st_path.st_dev == st_held.st_dev:
+            custody.rmdir()
     except OSError:
         pass
 
@@ -6436,21 +6458,20 @@ def _principal_add_locked_custody_and_proposal(
 
     _ensure("adopt_client_principal_key", "generate_client_principal_key")
     from cruxible_client.contracts.errors import SigningKeyError
+    from cruxible_core.governance.keys import _exists_or_symlink_at
 
-    private_candidate = custody / f"{principal_id}.ed25519"
-    public_candidate = custody / f"{principal_id}.ed25519.pub"
-    with _principal_add_custody_lock(custody, principal_id) as lock_path:
-        if (
-            private_candidate.exists()
-            or private_candidate.is_symlink()
-            or public_candidate.exists()
-            or public_candidate.is_symlink()
+    private_name = f"{principal_id}.ed25519"
+    public_name = f"{principal_id}.ed25519.pub"
+    with _principal_add_custody_lock(custody, principal_id) as (lock_path, dir_fd):
+        if _exists_or_symlink_at(dir_fd, private_name) or _exists_or_symlink_at(
+            dir_fd, public_name
         ):
             material = adopt_client_principal_key(
                 custody,
                 principal_id=principal_id,
                 kind=principal_kind,
                 forbidden_roots=forbidden,
+                dir_fd=dir_fd,
             )
             matched = _reconcile_existing_principal_proposal(
                 client,
@@ -6461,13 +6482,14 @@ def _principal_add_locked_custody_and_proposal(
             )
             if matched is not None:
                 proposed = matched
-                _clear_principal_add_pending_marker(custody, principal_id)
+                _clear_principal_add_pending_marker(custody, principal_id, dir_fd=dir_fd)
             elif _matches_principal_add_pending_marker(
                 custody,
                 instance_id=instance_id,
                 principal_id=principal_id,
                 kind=principal_kind,
                 public_key=material.principal.public_key,
+                dir_fd=dir_fd,
             ):
                 proposed = _submit_principal_add_with_custody(
                     client,
@@ -6478,10 +6500,11 @@ def _principal_add_locked_custody_and_proposal(
                     ref_name=ref_name,
                     dry_run=dry_run,
                     at=at,
-                    newly_generated=False,
+                    created_filenames=(),
                     lock_path=lock_path,
+                    dir_fd=dir_fd,
                 )
-                _clear_principal_add_pending_marker(custody, principal_id)
+                _clear_principal_add_pending_marker(custody, principal_id, dir_fd=dir_fd)
             else:
                 raise SigningKeyError(
                     f"refusing to overwrite existing key material for {principal_id}; "
@@ -6494,6 +6517,7 @@ def _principal_add_locked_custody_and_proposal(
             principal_id=principal_id,
             kind=principal_kind,
             forbidden_roots=forbidden,
+            dir_fd=dir_fd,
         )
         proposed = _submit_principal_add_with_custody(
             client,
@@ -6504,10 +6528,11 @@ def _principal_add_locked_custody_and_proposal(
             ref_name=ref_name,
             dry_run=dry_run,
             at=at,
-            newly_generated=True,
+            created_filenames=(material.private_key_path.name, material.public_key_path.name),
             lock_path=lock_path,
+            dir_fd=dir_fd,
         )
-        _clear_principal_add_pending_marker(custody, principal_id)
+        _clear_principal_add_pending_marker(custody, principal_id, dir_fd=dir_fd)
         return material, proposed
 
 
@@ -6522,14 +6547,33 @@ def _write_principal_add_pending_marker(
     principal_id: str,
     kind: PrincipalKind,
     public_key: str,
+    dir_fd: int | None = None,
 ) -> None:
     from cruxible_client.contracts.errors import SigningKeyError
 
-    if custody.is_symlink():
-        raise SigningKeyError(f"key directory is not a real directory: {custody}")
     marker = _principal_add_pending_marker(custody, principal_id)
-    if marker.is_symlink():
-        raise SigningKeyError(f"refusing to write pending marker to symbolic link: {marker}")
+    if dir_fd is None:
+        if custody.is_symlink():
+            raise SigningKeyError(f"key directory is not a real directory: {custody}")
+        if marker.is_symlink():
+            raise SigningKeyError(f"refusing to write pending marker to symbolic link: {marker}")
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            opened_fd = os.open(custody, dir_flags)
+        except OSError as exc:
+            raise SigningKeyError(f"key directory is not a real directory: {custody}") from exc
+        try:
+            _write_principal_add_pending_marker(
+                custody,
+                instance_id=instance_id,
+                principal_id=principal_id,
+                kind=kind,
+                public_key=public_key,
+                dir_fd=opened_fd,
+            )
+        finally:
+            os.close(opened_fd)
+        return
     payload = json.dumps(
         {
             "instance_id": instance_id,
@@ -6539,11 +6583,6 @@ def _write_principal_add_pending_marker(
         },
         sort_keys=True,
     ).encode("utf-8")
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        dir_fd = os.open(custody, dir_flags)
-    except OSError as exc:
-        raise SigningKeyError(f"key directory is not a real directory: {custody}") from exc
     tmp_name = f".pending-add-{principal_id}.tmp-{os.getpid()}-{secrets.token_hex(8)}"
     tmp_created = False
     try:
@@ -6594,20 +6633,24 @@ def _write_principal_add_pending_marker(
             except OSError:
                 pass
         raise
-    finally:
-        os.close(dir_fd)
 
 
-def _clear_principal_add_pending_marker(custody: Path, principal_id: str) -> None:
-    if custody.is_symlink():
-        return
+def _clear_principal_add_pending_marker(
+    custody: Path, principal_id: str, *, dir_fd: int | None = None
+) -> None:
     marker = _principal_add_pending_marker(custody, principal_id)
-    if marker.is_symlink():
-        return
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        dir_fd = os.open(custody, dir_flags)
-    except OSError:
+    if dir_fd is None:
+        if custody.is_symlink() or marker.is_symlink():
+            return
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            opened_fd = os.open(custody, dir_flags)
+        except OSError:
+            return
+        try:
+            _clear_principal_add_pending_marker(custody, principal_id, dir_fd=opened_fd)
+        finally:
+            os.close(opened_fd)
         return
     try:
         try:
@@ -6619,8 +6662,6 @@ def _clear_principal_add_pending_marker(custody: Path, principal_id: str) -> Non
         os.unlink(marker.name, dir_fd=dir_fd)
     except OSError:
         pass
-    finally:
-        os.close(dir_fd)
 
 
 def _matches_principal_add_pending_marker(
@@ -6630,32 +6671,40 @@ def _matches_principal_add_pending_marker(
     principal_id: str,
     kind: PrincipalKind,
     public_key: str,
+    dir_fd: int | None = None,
 ) -> bool:
-    if custody.is_symlink():
-        return False
     marker = _principal_add_pending_marker(custody, principal_id)
-    if marker.is_symlink():
-        return False
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        dir_fd = os.open(custody, dir_flags)
-    except OSError:
-        return False
-    try:
+    if dir_fd is None:
+        if custody.is_symlink() or marker.is_symlink():
+            return False
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
         try:
-            fd = os.open(marker.name, file_flags, dir_fd=dir_fd)
+            opened_fd = os.open(custody, dir_flags)
         except OSError:
             return False
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                return False
-            with os.fdopen(fd, "rb", closefd=False) as handle:
-                raw = handle.read()
+            return _matches_principal_add_pending_marker(
+                custody,
+                instance_id=instance_id,
+                principal_id=principal_id,
+                kind=kind,
+                public_key=public_key,
+                dir_fd=opened_fd,
+            )
         finally:
-            os.close(fd)
+            os.close(opened_fd)
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(marker.name, file_flags, dir_fd=dir_fd)
+    except OSError:
+        return False
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            raw = handle.read()
     finally:
-        os.close(dir_fd)
+        os.close(fd)
     try:
         data = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
@@ -6753,10 +6802,11 @@ def _submit_principal_add_with_custody(
     ref_name: str,
     dry_run: bool | None,
     at: str | None,
-    newly_generated: bool,
+    created_filenames: Sequence[str],
     lock_path: Path | None = None,
+    dir_fd: int | None = None,
 ) -> contracts.ProposalInspection:
-    """Submit a principal-add proposal, cleaning up keys ONLY on definite non-admission."""
+    """Submit a principal-add proposal, cleaning up ONLY this invocation's created files."""
 
     from cruxible_client.errors import CoreError
 
@@ -6770,16 +6820,19 @@ def _submit_principal_add_with_custody(
         )
     except Exception as exc:
         if _is_definite_non_admission_error(exc):
-            if newly_generated:
+            if created_filenames:
                 from cruxible_core.governance.keys import remove_client_principal_key_files
 
                 remove_client_principal_key_files(
                     custody,
-                    (material.private_key_path.name, material.public_key_path.name),
+                    created_filenames,
+                    dir_fd=dir_fd,
                 )
-                _clear_principal_add_pending_marker(custody, material.principal.principal_id)
+                _clear_principal_add_pending_marker(
+                    custody, material.principal.principal_id, dir_fd=dir_fd
+                )
                 if not custody_existed:
-                    _remove_lock_and_empty_custody_dir(custody, lock_path)
+                    _remove_lock_and_empty_custody_dir(custody, lock_path, dir_fd=dir_fd)
             raise
         _write_principal_add_pending_marker(
             custody,
@@ -6787,6 +6840,7 @@ def _submit_principal_add_with_custody(
             principal_id=material.principal.principal_id,
             kind=material.principal.kind,
             public_key=material.principal.public_key,
+            dir_fd=dir_fd,
         )
         raise CoreError(
             f"{exc}; key custody was retained at {material.private_key_path} because proposal "
