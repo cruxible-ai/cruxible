@@ -1325,6 +1325,7 @@ def test_finding5_abbreviated_hold_approval_bumps_canonical_epoch_before_publish
     from cruxible_client.contracts.attestations import ApprovalStatement
     from cruxible_client.contracts.errors import ProposalStale
     from cruxible_client.contracts.repin import RepinRequest
+    from cruxible_core.proposals.proposal_evidence import ProposalEvidenceStore
     from cruxible_core.service.authoring import documents as docs_mod
     from cruxible_core.service.authoring.documents import (
         service_activate_playbill_proposal,
@@ -1412,10 +1413,25 @@ def test_finding5_abbreviated_hold_approval_bumps_canonical_epoch_before_publish
         transport, instance_id, workspace, only_source_ids=required_sources
     )
 
+    before_write_approval = threading.Event()
+    release_before_write = threading.Event()
     wrote_approval = threading.Event()
     release_after_write = threading.Event()
     hold_thread_ref: list[threading.Thread] = []
+    event_order: list[str] = []
+    orig_write_approval = ProposalEvidenceStore.write_approval
     orig_outstanding = docs_mod.outstanding_approvals
+
+    def _paused_write_approval(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if hold_thread_ref and threading.current_thread() is hold_thread_ref[0]:
+            # Runs inside coverage_observation_barrier() AFTER mark_repin_proposal_epoch
+            # and immediately BEFORE the approval file is written to disk.
+            before_write_approval.set()
+            assert release_before_write.wait(timeout=10.0)
+            result = orig_write_approval(self, *args, **kwargs)
+            event_order.append("write_approval_done")
+            return result
+        return orig_write_approval(self, *args, **kwargs)
 
     def _paused_outstanding(*args: Any, **kwargs: Any) -> Any:
         # Runs immediately after write_approval + review_projection_lock release,
@@ -1425,9 +1441,11 @@ def test_finding5_abbreviated_hold_approval_bumps_canonical_epoch_before_publish
             assert release_after_write.wait(timeout=10.0)
         return orig_outstanding(*args, **kwargs)
 
+    monkeypatch.setattr(ProposalEvidenceStore, "write_approval", _paused_write_approval)
     monkeypatch.setattr(docs_mod, "outstanding_approvals", _paused_outstanding)
 
     hold_out: dict[str, Any] = {}
+    mint_done = threading.Event()
 
     def _run_hold_approval() -> None:
         try:
@@ -1443,11 +1461,32 @@ def test_finding5_abbreviated_hold_approval_bumps_canonical_epoch_before_publish
         except BaseException as exc:
             hold_out["error"] = exc
 
+    def _run_mid_window_mint() -> None:
+        try:
+            instance.record_coverage_observation(
+                coordinate_oid=head_before,
+                verified_sources={},
+            )
+            event_order.append("mint_completed")
+        finally:
+            mint_done.set()
+
     t_hold = threading.Thread(target=_run_hold_approval)
     hold_thread_ref.append(t_hold)
+    t_mint = threading.Thread(target=_run_mid_window_mint)
     t_hold.start()
     try:
+        assert before_write_approval.wait(timeout=10.0)
+        # Attempt to mint a coverage receipt in the window between the epoch bump
+        # and write_approval: the barrier must block issuance until write_approval
+        # finishes publishing the signature.
+        t_mint.start()
+        assert not mint_done.wait(timeout=0.05)
+        release_before_write.set()
         assert wrote_approval.wait(timeout=10.0)
+        assert mint_done.wait(timeout=10.0)
+        assert event_order == ["write_approval_done", "mint_completed"]
+
         # While service_submit_playbill_approval is STILL paused right after
         # write_approval (and even though it was called with abbreviated_pid),
         # the canonical proposal epoch must ALREADY be bumped so prefetched_pre_hold_obs
@@ -1462,7 +1501,10 @@ def test_finding5_abbreviated_hold_approval_bumps_canonical_epoch_before_publish
         assert race_exc.value.reason == "cruxible.repin.workspace_observation_stale"
         assert instance.accepted_coordinate().git_oid == head_before
     finally:
+        release_before_write.set()
         release_after_write.set()
+        if t_mint.is_alive():
+            t_mint.join(timeout=10.0)
         t_hold.join(timeout=10.0)
 
     assert "error" not in hold_out, hold_out.get("error")
@@ -1827,3 +1869,127 @@ def test_finding5_transport_approve_proposal_lands_late_signer_workspace_repin(
             workspace_observation=single_obs,
         )
     assert second_phase_exc.value.reason == "cruxible.repin.workspace_observation_required"
+
+    # 3. With BOTH a pre-landing static workspace_observation AND workspace=workspace,
+    # the workspace observer takes precedence for BOTH phases and discards the
+    # pre-landing static receipt so late-signer landing + submission succeeds cleanly.
+    w_up3 = cx.set(f"{KIND}/wi-5", "status", "ready", because="Seed up3.")
+    up3_id = _full_claim_id(instance, w_up3.changes[0].claim or "")
+    w_down3 = cx.set(
+        f"{KIND}/wi-6",
+        "ws_note",
+        "dep3",
+        evidence=FileEvidence.from_lines("docs/transport_late.md", 1, 2),
+        based_on=[up3_id],
+        because="Seed down3.",
+    )
+    down3_id = _full_claim_id(instance, w_down3.changes[0].claim or "")
+    _revise_meaning_preserving(instance, up3_id, note="up3-v2")
+    cx.refresh()
+    pending3 = cx.repin(targets=[down3_id], accept="never", because="Plan repin 3.")
+    assert pending3.proposal is not None
+    pid3 = pending3.proposal.proposal_id
+
+    late2 = generate_client_principal_key(
+        tmp_path / "late2-custody",
+        principal_id="late2",
+        kind="ordinary",
+        forbidden_roots=(workspace, instance.root),
+    )
+    proposed_late2 = playbill_api.playbill_propose_principal_change(
+        instance_id,
+        principal=late2.principal,
+        proposal_name="register-late2-transport",
+    )
+    late2_pid = proposed_late2.proposal["admission"]["proposal_id"]
+    reg_receipt2 = sign_and_submit(
+        http, instance_id, late2_pid, signer="operator", key=owner_key_path
+    )
+    assert reg_receipt2["activation"]["status"] == "accepted", reg_receipt2  # type: ignore[index]
+    late2_signer = LocalEd25519ApprovalSigner.open(
+        signer_id="late2",
+        private_key_path=late2.private_key_path,
+        expected_public_key=late2.principal.public_key,
+        forbidden_roots=(workspace, instance.root),
+    )
+
+    def _sign_stmt2(stmt: dict[str, Any]) -> dict[str, Any]:
+        return late2_signer.sign(ApprovalStatement.model_validate(stmt)).model_dump(mode="json")
+
+    pre_landing_static_obs, _ = observe_next_workspace_with_coverage(
+        transport, instance_id, workspace
+    )
+    head_before_3 = instance.accepted_coordinate().git_oid
+    receipt3 = transport.approve_proposal(
+        instance_id,
+        pid3,
+        signer_id="late2",
+        signer=_sign_stmt2,
+        workspace_observation=pre_landing_static_obs,
+        workspace=workspace,
+    )
+    assert getattr(receipt3, "status", None) == "accepted" or (
+        getattr(receipt3, "activation", None) is not None
+        and receipt3.activation.status == "accepted"  # type: ignore[union-attr]
+    )
+    assert getattr(receipt3, "proposal_id", None) != pid3
+    assert instance.accepted_coordinate().git_oid != head_before_3
+
+
+def test_finding5_capacity_eviction_retains_active_reserved_observation_receipt(
+    playbill_http: tuple[Any, str, Path],
+    tmp_path: Path,
+) -> None:
+    """Finding #5 P1 availability: capacity churn never evicts an in-flight reserved receipt."""
+
+    _cx, instance, _workspace = _context(playbill_http, tmp_path)
+    coord = instance.accepted_coordinate().git_oid
+    src_digest = "sha256:" + "a" * 64
+    commit_digest = "sha256:" + "b" * 64
+    commitments = {"doc.alpha": (src_digest, frozenset({(commit_digest, 42)}))}
+    required = {"doc.alpha": (src_digest, {(commit_digest, 42)})}
+
+    reserved_token = instance.record_coverage_observation(
+        coordinate_oid=coord,
+        verified_sources=commitments,
+    )
+    ok, err = instance.verify_coverage_observation_receipt(
+        reserved_token,
+        coordinate_oid=coord,
+        required_commitments=required,
+        request_id="req_inflight",
+    )
+    assert ok and err is None
+
+    # Churn > 512 unreserved receipts to trigger capacity trimming.
+    for _ in range(600):
+        instance.record_coverage_observation(
+            coordinate_oid=coord,
+            verified_sources=commitments,
+        )
+
+    assert len(instance._coverage_observations) == 512
+    assert reserved_token in instance._coverage_observations
+    ok2, err2 = instance.verify_coverage_observation_receipt(
+        reserved_token,
+        coordinate_oid=coord,
+        required_commitments=required,
+        request_id="req_inflight",
+    )
+    assert ok2 and err2 is None
+
+    # Once consumed by its owner, the receipt is eligible for eviction and cannot replay.
+    instance.consume_coverage_observation_receipt(reserved_token, request_id="req_inflight")
+    ok3, _err3 = instance.verify_coverage_observation_receipt(
+        reserved_token,
+        coordinate_oid=coord,
+        required_commitments=required,
+        request_id="req_inflight",
+    )
+    assert not ok3
+    for _ in range(520):
+        instance.record_coverage_observation(
+            coordinate_oid=coord,
+            verified_sources=commitments,
+        )
+    assert reserved_token not in instance._coverage_observations

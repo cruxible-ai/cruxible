@@ -573,10 +573,6 @@ def _service_submit_playbill_approval_inner(
                 workspace_observation=workspace_observation,
                 request_id=request_id,
             )
-            # Advance the canonical proposal's minimum observation epoch BEFORE
-            # the approval is written so no concurrent activation can settle with
-            # a pre-approval unused receipt once the approval becomes visible.
-            instance.mark_repin_proposal_epoch(canonical_proposal_id)
     evidence = instance.proposal_evidence()
     # One lock, held from the store write through the note's own read-back. The
     # note restates the WHOLE canonical list rather than appending one signer,
@@ -592,7 +588,15 @@ def _service_submit_playbill_approval_inner(
             )
             affected = grouped.oids_for_candidate(candidate.candidate_digest)
             previous_notes = grouped.validate_and_snapshot(instance._ledger, affected)
-            evidence.write_approval(candidate.candidate_digest, submission)
+            if inherited_members:
+                # Hold the leaf coverage-observation barrier across the canonical
+                # epoch bump and approval write so no coverage receipt can be
+                # minted between the bump and the signature becoming visible.
+                with instance.coverage_observation_barrier():
+                    instance.mark_repin_proposal_epoch(canonical_proposal_id)
+                    evidence.write_approval(candidate.candidate_digest, submission)
+            else:
+                evidence.write_approval(candidate.candidate_digest, submission)
             grouped.publish(instance._ledger, affected, previous=previous_notes)
     outstanding = outstanding_approvals(
         evidence.read_approvals(candidate.candidate_digest),

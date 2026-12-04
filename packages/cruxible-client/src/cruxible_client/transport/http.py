@@ -1281,7 +1281,8 @@ class CruxibleClient:
                 return observed
             return None
 
-        remaining_static_obs = workspace_observation
+        has_observer = observe_workspace is not None or workspace is not None
+        remaining_static_obs = None if has_observer else workspace_observation
         try:
             challenge = self.prepare_approval(
                 instance_id,
@@ -1309,6 +1310,9 @@ class CruxibleClient:
                 workspace_observation=prep_obs,
             )
         target_proposal_id = challenge.proposal_id
+        if target_proposal_id != proposal_id:
+            # Any pre-landing static observation predates the landed successor.
+            remaining_static_obs = None
         attestation = signer(dict(challenge.statement))
         try:
             return self.submit_approval(

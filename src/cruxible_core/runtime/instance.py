@@ -489,10 +489,38 @@ class PlaybillInstance:
         self._verified_record_source = _record_source_binding(self.blob_at, self)
         # Single-use coverage observation receipts for workspace-backed repin
         # planning and settlement, keyed by opaque server-minted token.
+        # _coverage_observation_lock is a strict leaf lock (never acquires any
+        # other instance/ledger lock) so approval publication can serialize
+        # epoch bumps and approval writes against concurrent receipt issuance
+        # without introducing lock-order cycles.
+        self._coverage_observation_lock = threading.RLock()
         self._coverage_observation_epoch: int = 0
         self._evicted_min_observation_epoch: int = 0
         self._coverage_observations: OrderedDict[str, _CoverageObservationReceipt] = OrderedDict()
         self._proposal_min_observation_epochs: OrderedDict[str, int] = OrderedDict()
+
+    @contextmanager
+    def coverage_observation_barrier(self) -> Iterator[None]:
+        """Serialize coverage receipt issuance with proposal epoch bump and approval write."""
+
+        with self._coverage_observation_lock:
+            yield
+
+    def _trim_coverage_observations_locked(self) -> None:
+        """Evict oldest unreserved or consumed receipts while retaining active reservations."""
+
+        while len(self._coverage_observations) > 512:
+            evict_key = next(
+                (
+                    key
+                    for key, entry in self._coverage_observations.items()
+                    if entry.consumed or entry.reserved_by is None
+                ),
+                None,
+            )
+            if evict_key is None:
+                break
+            del self._coverage_observations[evict_key]
 
     def record_coverage_observation(
         self,
@@ -502,7 +530,7 @@ class PlaybillInstance:
     ) -> str:
         """Mint one single-use receipt binding a coverage scan to its coordinate and digests."""
 
-        with self._state_lock:
+        with self._coverage_observation_lock:
             self._coverage_observation_epoch += 1
             epoch = self._coverage_observation_epoch
             token = secrets.token_hex(16)
@@ -511,14 +539,13 @@ class PlaybillInstance:
                 epoch=epoch,
                 verified_sources=dict(verified_sources),
             )
-            while len(self._coverage_observations) > 512:
-                self._coverage_observations.popitem(last=False)
+            self._trim_coverage_observations_locked()
             return token
 
     def mark_repin_proposal_epoch(self, proposal_id: str) -> int:
         """Advance the minimum observation epoch required to settle or land ``proposal_id``."""
 
-        with self._state_lock:
+        with self._coverage_observation_lock:
             self._coverage_observation_epoch += 1
             epoch = self._coverage_observation_epoch
             self._proposal_min_observation_epochs[proposal_id] = epoch
@@ -541,7 +568,7 @@ class PlaybillInstance:
     ) -> tuple[bool, str | None]:
         """Verify and atomically reserve ``token`` for one request covering all sources."""
 
-        with self._state_lock:
+        with self._coverage_observation_lock:
             if not token:
                 return (
                     False,
@@ -627,7 +654,7 @@ class PlaybillInstance:
 
         if not token:
             return
-        with self._state_lock:
+        with self._coverage_observation_lock:
             entry = self._coverage_observations.get(token)
             if entry is None:
                 return
@@ -638,6 +665,8 @@ class PlaybillInstance:
             ):
                 return
             entry.consumed = True
+            entry.reserved_by = None
+            self._trim_coverage_observations_locked()
 
     @staticmethod
     def _accepted_query_facts(
