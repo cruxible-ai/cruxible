@@ -15,7 +15,7 @@ Procedures and Lines keep accepted state aligned with reality at zero LLM tokens
 - Register governed inputs with `cruxible source add PATH...` (workspace/remote) or `cruxible source ingest PATH` (CAS snapshots up to 16 MiB).
 - Read exact construct rules offline with `cruxible docs show lines-and-automation --sections`, `cruxible docs show lines-and-automation#a-pure-provider-in-one-file`, or `cruxible docs search <query>`.
 
-## 2. Core design boundaries
+## 2. Design boundaries
 
 - **Procedures** are deterministic graphs over accepted state (state taps) and versioned **capabilities** (never concrete providers). Keep complex parsing, filtering, experiments, and scoring in Python providers rather than large graphs.
 - **Lines** bind each capability slot to a provider operation under a **Mandate** ceiling. Facts copied from sources settle under observation Mandates; judgments always need review.
