@@ -139,10 +139,318 @@ def test_glob_work_is_bounded_by_the_scan_budget_not_the_directory(
     assert examined[0] == MAX_GLOB_SCAN_ENTRIES + 1
 
 
-@pytest.mark.parametrize("glob", ["data/**/x.json", "data/x.json", "../*.json", "/abs/*.json"])
+@pytest.mark.parametrize(
+    "glob",
+    [
+        "data/x.json",
+        "../*.json",
+        "/abs/*.json",
+        "pkg/**/*.py/",
+        "pkg/**/../x.py",
+        "",
+    ],
+)
 def test_a_glob_names_a_pattern_within_its_workspace(glob: str) -> None:
     with pytest.raises(ValidationError):
         _request(glob)
+
+
+def test_recursive_glob_matches_zero_and_nested_directories_in_utf8_byte_order(
+    tmp_path: Path,
+) -> None:
+    """``starlette/**/*.py`` matches zero-depth and nested files, skips hidden dirs and dirs."""
+
+    files = (
+        "starlette/app.py",
+        "starlette/Z.py",
+        "starlette/a-1/x.py",
+        "starlette/a.py",
+        "starlette/a/b.py",
+        "starlette/a_1/x.py",
+        "starlette/middleware/cors.py",
+        "starlette/routing/http/handlers.py",
+        "starlette/é.py",
+    )
+    for rel in files:
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("# py\n")
+    (tmp_path / "starlette" / "README.md").write_text("docs")
+    (tmp_path / "starlette" / ".hidden.py").write_text("# hidden")
+    (tmp_path / "starlette" / ".venv").mkdir()
+    (tmp_path / "starlette" / ".venv" / "dep.py").write_text("# venv")
+    (tmp_path / "starlette" / "dir.py").mkdir()
+    (tmp_path / "starlette" / "dir.py" / "inside.py").write_text("# inside dir.py")
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other" / "app.py").write_text("# other")
+
+    expected = tuple(
+        sorted(
+            (*files, "starlette/dir.py/inside.py"),
+            key=lambda item: item.encode("utf-8"),
+        )
+    )
+    assert _reader(tmp_path).expand(_request("starlette/**/*.py")) == expected
+    # Leading ``**`` matches root-level (zero directories) and nested files.
+    (tmp_path / "root.py").write_text("# root")
+    assert _reader(tmp_path).expand(_request("**/*.py")) == tuple(
+        sorted((*expected, "other/app.py", "root.py"), key=lambda item: item.encode("utf-8"))
+    )
+    # Trailing ``**`` matches every non-hidden descendant file at any depth, never dirs.
+    assert _reader(tmp_path).expand(_request("starlette/**")) == tuple(
+        sorted((*expected, "starlette/README.md"), key=lambda item: item.encode("utf-8"))
+    )
+    # Explicit dot-prefixed prefix or leaf still matches non-denied hidden entries.
+    (tmp_path / ".config" / "sub").mkdir(parents=True)
+    (tmp_path / ".config" / "a.json").write_text("{}")
+    (tmp_path / ".config" / "sub" / "b.json").write_text("{}")
+    assert _reader(tmp_path).expand(_request(".config/**/*.json")) == (
+        ".config/a.json",
+        ".config/sub/b.json",
+    )
+    (tmp_path / "starlette" / ".env").write_text("k=v")
+    (tmp_path / "starlette" / "middleware" / ".env").write_text("k=v")
+    assert _reader(tmp_path).expand(_request("starlette/**/.env")) == (
+        "starlette/.env",
+        "starlette/middleware/.env",
+    )
+
+
+def test_recursive_glob_deduplicates_overlapping_matches_and_scans_each_dir_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``**/**`` and ``a/**/b/**/*.py`` emit each file once without rescanning directories."""
+
+    import cruxible_core.documents.workspace_file as module
+
+    for rel in (
+        "top.py",
+        "a/b/top.py",
+        "a/b/b/x.py",
+        "a/x/b/y/b/z.py",
+    ):
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("# py\n")
+
+    assert _reader(tmp_path).expand(_request("**/**", max_files=4)) == (
+        "a/b/b/x.py",
+        "a/b/top.py",
+        "a/x/b/y/b/z.py",
+        "top.py",
+    )
+
+    scanned_dirs: list[tuple[int, int]] = []
+    real_scandir = os.scandir
+
+    def recording_scandir(target: Any) -> Any:
+        st = os.fstat(target) if isinstance(target, int) else os.stat(target)
+        scanned_dirs.append((st.st_dev, st.st_ino))
+        return real_scandir(target)
+
+    monkeypatch.setattr(module.os, "scandir", recording_scandir)
+    assert _reader(tmp_path).expand(_request("a/**/b/**/*.py", max_files=3)) == (
+        "a/b/b/x.py",
+        "a/b/top.py",
+        "a/x/b/y/b/z.py",
+    )
+    assert len(scanned_dirs) == len(set(scanned_dirs)), "a directory was scanned more than once"
+
+
+def test_recursive_glob_never_traverses_or_matches_git_cruxible_or_managed_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``.git``, ``.cruxible`` (case-insensitively) and managed roots are never entered."""
+
+    import cruxible_core.documents.workspace_file as module
+    from cruxible_core.documents.workspace_file import MAX_GLOB_DEPTH
+
+    workspace = tmp_path / "workspace"
+    managed = workspace / "managed"
+    (workspace / "pkg").mkdir(parents=True)
+    (workspace / "pkg" / "ok.py").write_text("# ok")
+    (managed / "sub").mkdir(parents=True)
+    (managed / "sub" / "secret.py").write_text("# managed")
+
+    # Deep tree inside .git (deeper than MAX_GLOB_DEPTH) must never be entered or trip depth.
+    deep_git = workspace / ".git"
+    for level in range(MAX_GLOB_DEPTH + 5):
+        deep_git = deep_git / f"d{level}"
+    deep_git.mkdir(parents=True)
+    (deep_git / "hook.py").write_text("# git")
+
+    (workspace / "pkg" / ".Git").mkdir()
+    (workspace / "pkg" / ".Git" / "nested.py").write_text("# git mixed case")
+    (workspace / ".cruxible").mkdir()
+    (workspace / ".cruxible" / "on_tick.py").write_text("# control")
+    (workspace / "pkg" / ".CRUXIBLE").mkdir()
+    (workspace / "pkg" / ".CRUXIBLE" / "script.py").write_text("# control upper")
+
+    scanned_inodes: set[tuple[int, int]] = set()
+    real_scandir = os.scandir
+
+    def recording_scandir(target: Any) -> Any:
+        st = os.fstat(target) if isinstance(target, int) else os.stat(target)
+        scanned_inodes.add((st.st_dev, st.st_ino))
+        return real_scandir(target)
+
+    monkeypatch.setattr(module.os, "scandir", recording_scandir)
+    reader = WorkspaceFileReader(
+        instance_id="inst_test",
+        operating_profile="local",
+        attached_roots=(workspace,),
+        managed_roots=(managed,),
+    )
+
+    assert reader.expand(_request("**/*.py")) == ("pkg/ok.py",)
+    assert reader.expand(_request("**/**")) == ("pkg/ok.py",)
+    for pattern in (
+        ".*/**/*.py",
+        ".git/**/*.py",
+        ".GIT/**/*.py",
+        ".cruxible/**/*.py",
+        ".CRUXIBLE/**/*.py",
+        "pkg/**/.*/*.py",
+        "pkg/**/.Git/*.py",
+        "pkg/**/.CRUXIBLE/*.py",
+        "managed/**/*.py",
+        "MANAGED/**/*.py",
+    ):
+        assert reader.expand(_request(pattern)) == (), pattern
+
+    forbidden_inodes = {
+        (st.st_dev, st.st_ino)
+        for p in (
+            workspace / ".git",
+            workspace / "pkg" / ".Git",
+            workspace / ".cruxible",
+            workspace / "pkg" / ".CRUXIBLE",
+            managed,
+        )
+        for st in (os.lstat(p),)
+    }
+    assert scanned_inodes.isdisjoint(forbidden_inodes)
+
+
+def test_recursive_glob_never_follows_directory_symlinks_or_cycles(tmp_path: Path) -> None:
+    """Symlinks to outside dirs or ancestor dirs are skipped; leaf symlinks are never followed."""
+
+    workspace = tmp_path / "workspace"
+    outside = tmp_path / "outside"
+    (workspace / "pkg" / "sub").mkdir(parents=True)
+    (outside / "nested").mkdir(parents=True)
+    (workspace / "pkg" / "ok.py").write_text("# ok")
+    (outside / "secret.py").write_text("# secret")
+    (outside / "nested" / "deep.py").write_text("# deep secret")
+
+    os.symlink(outside, workspace / "pkg" / "escape")
+    os.symlink(outside, workspace / "top_escape")
+    os.symlink(workspace / "pkg", workspace / "pkg" / "sub" / "loop")
+
+    reader = _reader(workspace)
+    assert reader.expand(_request("pkg/**/*.py")) == ("pkg/ok.py",)
+    assert reader.expand(_request("**/*.py")) == ("pkg/ok.py",)
+    assert reader.expand(_request("top_escape/**/*.py")) == ()
+
+
+def test_recursive_glob_refuses_depth_limit_fail_closed(tmp_path: Path) -> None:
+    """Traversing up to ``MAX_GLOB_DEPTH`` succeeds; one level deeper refuses fail-closed."""
+
+    from cruxible_core.documents.workspace_file import MAX_GLOB_DEPTH
+
+    at_limit = tmp_path / "at_limit"
+    cursor = at_limit
+    for level in range(MAX_GLOB_DEPTH):
+        cursor = cursor / f"d{level:02d}"
+    cursor.mkdir(parents=True)
+    (cursor / "leaf.py").write_text("# at limit")
+    expected_rel = "/".join(f"d{level:02d}" for level in range(MAX_GLOB_DEPTH)) + "/leaf.py"
+    assert _reader(at_limit).expand(_request("**/*.py")) == (expected_rel,)
+
+    over_limit = tmp_path / "over_limit"
+    cursor = over_limit
+    for level in range(MAX_GLOB_DEPTH + 1):
+        cursor = cursor / f"d{level:02d}"
+    cursor.mkdir(parents=True)
+    (cursor / "too_deep.py").write_text("# over limit")
+    (over_limit / "shallow.py").write_text("# shallow")
+    with pytest.raises(WorkspaceFileReadRefused) as refused:
+        _reader(over_limit).expand(_request("**/*.py"))
+    assert refused.value.path_class == "glob_scan_budget"
+    assert f"deeper than {MAX_GLOB_DEPTH} directory levels" in str(refused.value)
+
+
+def test_recursive_glob_refuses_scan_budget_across_nested_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The global directory-entry scan bound spans every directory visited by ``**``."""
+
+    import cruxible_core.documents.workspace_file as module
+
+    monkeypatch.setattr(module, "MAX_GLOB_SCAN_ENTRIES", 25)
+    for directory in range(6):
+        subdir = tmp_path / "pkg" / f"d{directory}"
+        subdir.mkdir(parents=True)
+        for index in range(5):
+            (subdir / f"f{index}.txt").touch()
+    (tmp_path / "pkg" / "wanted.py").write_text("# py")
+
+    examined = _examined(monkeypatch)
+    with pytest.raises(WorkspaceFileReadRefused) as refused:
+        _reader(tmp_path).expand(_request("pkg/**/*.py"))
+    assert refused.value.path_class == "glob_scan_budget"
+    # 1 literal probe for "pkg" + 25 scandir entries = 26 examined -> refuses on entry 26.
+    assert examined[0] <= 26
+
+
+def test_recursive_glob_literal_leaf_and_over_cap_and_leaf_symlink_refusal(
+    tmp_path: Path,
+) -> None:
+    """Literal leaves after ``**`` match files (never dirs); over-cap and leaf symlinks refuse."""
+
+    from datetime import UTC, datetime
+
+    from cruxible_client.contracts.projection import AcceptedCoordinate
+
+    workspace = tmp_path / "workspace"
+    outside = tmp_path / "outside"
+    (workspace / "a" / "x").mkdir(parents=True)
+    (workspace / "a" / "y" / "b").mkdir(parents=True)
+    (outside).mkdir()
+    (workspace / "a" / "b").write_text("zero-dir")
+    (workspace / "a" / "x" / "b").write_text("nested")
+    (workspace / "a" / "y" / "b" / "c.py").write_text("# inside dir named b")
+    (outside / "secret.py").write_text("# outside")
+    os.symlink(outside / "secret.py", workspace / "a" / "x" / "link.py")
+
+    reader = _reader(workspace)
+    assert reader.expand(_request("a/**/b")) == ("a/b", "a/x/b")
+    assert reader.expand(_request("a/**/*.py")) == ("a/x/link.py", "a/y/b/c.py")
+
+    # Reading the matched leaf symlink refuses strictly no-follow without reading outside.
+    executed = reader.resolve(_request("a/**/*.py").member("a/x/link.py"))
+    with pytest.raises(WorkspaceFileReadRefused) as symlink_refused:
+        reader.read(
+            executed,
+            run_id="RUN-symlink",
+            admission_binding_digest="sha256:" + "1" * 64,
+            occurrence_path="source:read",
+            policy_coordinate=AcceptedCoordinate(
+                git_oid="a" * 64,
+                semantic_root="sha256:" + "b" * 64,
+                generation_root="sha256:" + "c" * 64,
+                compiler_digest="sha256:" + "d" * 64,
+            ),
+            resolved_max_bytes=1024,
+            derived_request_digest="sha256:" + "2" * 64,
+            read_at=datetime(2026, 9, 2, tzinfo=UTC),
+        )
+    assert symlink_refused.value.path_class == "symlink"
+
+    # Over-cap across nested directories refuses glob_over_cap.
+    with pytest.raises(WorkspaceFileReadRefused) as cap_refused:
+        reader.expand(_request("a/**/*.py", max_files=1))
+    assert cap_refused.value.path_class == "glob_over_cap"
 
 
 def test_a_glob_input_is_told_apart_and_never_carries_the_binding_digest() -> None:

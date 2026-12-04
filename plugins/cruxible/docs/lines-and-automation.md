@@ -253,8 +253,9 @@ $ cruxible get Procedure:catalog.acme-discontinued
 To read many files at once, use the capability `workspace.files@1` instead:
 its request is `{logical_source, glob, max_files}` and its result one field,
 `captures`, a list. Each component of the glob may use `*`, `?` and `[...]`;
-`**` is not a pattern. Cruxible lists the matches, sorted by their real names, and
-reads each one as an ordinary file read, so the list holds one Capture per
+`**` matches zero or more non-hidden directories within the daemon's depth and
+scan limits. Cruxible lists the unique matches, sorted by their UTF-8 path bytes,
+and reads each one as an ordinary file read, so the list holds one Capture per
 file, and an extract over it cites each record's own file. Hidden files match
 only a pattern that starts with `.`. More matches than `max_files` (default
 100, at most 1000) refuses the read before any file is read (`glob_over_cap`).

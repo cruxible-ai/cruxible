@@ -57,7 +57,7 @@ WorkspaceFilePathClass = Literal[
     "workspace_unknown",
     # A glob read matches more files than its cap (D-R41).
     "glob_over_cap",
-    # A glob read examines more directory entries than its scan budget.
+    # A glob read exceeds its directory-entry scan or traversal-depth budget.
     "glob_scan_budget",
 ]
 
@@ -332,9 +332,6 @@ _GLOB_CHARACTERS = frozenset("*?[")
 
 def _glob_value(value: str) -> str:
     _relative_path_value(value)
-    parts = value.split("/")
-    if any(part == "**" for part in parts):
-        raise ValueError("a workspace glob matches within one directory per component")
     if not any(character in _GLOB_CHARACTERS for character in value):
         raise ValueError("a workspace glob names a pattern; read one file by relative_path")
     return value
@@ -377,13 +374,14 @@ class WorkspaceFilesRequest(_StrictWorkspaceFileModel):
     ``workspace.files.request@1``, and every field core's builtin reads.
 
     ``glob`` is a relative POSIX path whose components may use ``*``, ``?`` and
-    ``[...]`` (a ``**`` component is not a pattern). The daemon lists the
-    matches under the resolved workspace, sorted by their real names, and reads
+    ``[...]``, or ``**`` to match zero or more non-hidden directories within
+    the daemon's depth and scan bounds. The daemon lists the unique matches
+    under the resolved workspace, sorted by their UTF-8 path bytes, and reads
     each as one ordinary file read: the call's one list field holds one Capture
-    per file, in that order. More matches than ``max_files`` refuses the read
-    before any file is read. A file that fails to read is dropped and the list
-    is incomplete; a file the glob no longer matches is simply not read, and
-    nothing about it retires.
+    per file, in that order. More matches than ``max_files`` (or exceeding the
+    scan or depth bound) refuses the read before any file is read. A file that
+    fails to read is dropped and the list is incomplete; a file the glob no
+    longer matches is simply not read, and nothing about it retires.
     """
 
     logical_source: str
