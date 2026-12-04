@@ -113,11 +113,15 @@ def _path(workspace: Path, file: str) -> Path:
                 "external file into CAS"
             ),
         )
-    if any(
-        part.casefold() in {".cruxible", ".git"} for part in (*candidate.parts, *resolved.parts)
-    ):
+    rel_parts = resolved.relative_to(workspace).parts
+    cand_rel_parts = (
+        candidate.relative_to(workspace).parts if candidate.is_relative_to(workspace) else ()
+    )
+    if any(part.casefold() in {".cruxible", ".git"} for part in (*cand_rel_parts, *rel_parts)):
         raise DocSectionError(
-            "protected_path", "Choose a workspace Markdown path outside .cruxible and .git."
+            "protected_path",
+            "Choose a workspace path outside .cruxible and .git.",
+            repair="Choose a regular workspace file outside .cruxible and .git.",
         )
     # The reader below opens the agent's path with O_NOFOLLOW, including when
     # the real name check above followed a final symlink.
@@ -373,6 +377,14 @@ def _observe_snapshot_evidence(
     anchor = inline_anchor if has_hash else evidence.anchor
     candidate = Path(raw_path).expanduser()
     resolved = candidate.resolve() if candidate.is_absolute() else (workspace / candidate).resolve()
+    if resolved.is_relative_to(workspace) and any(
+        part.casefold() in {".cruxible", ".git"} for part in resolved.relative_to(workspace).parts
+    ):
+        raise WriteRefusalError(
+            "cruxible.doc.protected_path",
+            f"Snapshot path {raw_path!r} targets a protected workspace directory.",
+            repair_line="Choose a regular file outside .cruxible and .git.",
+        )
     if not resolved.is_file():
         # Check cwd fallback for relative CLI paths when workspace != cwd
         cwd_candidate = candidate.resolve()

@@ -25,7 +25,11 @@ from cruxible_client.authoring.attestations import (
 from cruxible_client.authoring.bind import bind_catalogued_selection_input
 from cruxible_client.authoring.blocks import repin_projection_block, sync_projection_blocks
 from cruxible_client.authoring.doc_writes import write_workspace
-from cruxible_client.authoring.examples import authoring_example, authoring_example_note
+from cruxible_client.authoring.examples import (
+    authoring_example,
+    authoring_example_note,
+    normalize_authoring_example_name,
+)
 from cruxible_client.authoring.files import (
     compile_client_file_context,
     load_file_catalog,
@@ -1281,13 +1285,14 @@ def handle_playbill_authoring_example(
     claim_id: str | None = None,
     capture_digest: str | None = None,
 ) -> contracts.AuthoringExampleResult:
+    normalized = cast(contracts.AuthoringExampleName, normalize_authoring_example_name(name))
     payload = authoring_example(
-        name,
+        normalized,
         claim_id=claim_id,
         capture_digest=capture_digest,
     )
     return contracts.AuthoringExampleResult(
-        name=name, payload=payload, note=authoring_example_note(name)
+        name=normalized, payload=payload, note=authoring_example_note(normalized)
     )
 
 

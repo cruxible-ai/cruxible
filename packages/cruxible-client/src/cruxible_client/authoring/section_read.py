@@ -101,6 +101,18 @@ def _resolve_section_file(
     from cruxible_client.contracts.sources import SourceRegistration, WorkspaceSourceSpec
 
     root = workspace.expanduser().resolve()
+    raw_probe = Path(file).expanduser()
+    resolved_probe = (
+        raw_probe.resolve() if raw_probe.is_absolute() else (root / raw_probe).resolve()
+    )
+    if resolved_probe.is_relative_to(root) and any(
+        part.casefold() in {".cruxible", ".git"} for part in resolved_probe.relative_to(root).parts
+    ):
+        raise SectionReadError(
+            "cruxible.doc.protected_path",
+            f"{file!r} targets a protected directory.",
+            repair="Choose a regular Markdown file outside .cruxible and .git.",
+        )
     aliases = load_local_root_aliases(root)
 
     # Configured daemon path: O(1) keyed source lookups; fail closed on registry errors.

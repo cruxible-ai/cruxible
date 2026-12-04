@@ -148,6 +148,7 @@ FileCatalogEditRefusal = Literal[
     "catalog_ambiguous",
     "path_outside_workspace",
     "path_not_a_file",
+    "protected_path",
 ]
 
 
@@ -265,9 +266,16 @@ def _workspace_locator(root: Path, path: Path) -> str:
             f"{path} is outside the workspace {root}; a portable catalog names "
             "workspace-relative files only",
         )
+    rel = resolved.relative_to(root)
+    if any(part.casefold() in {".cruxible", ".git"} for part in rel.parts):
+        raise FileCatalogEditError(
+            "protected_path",
+            f"{rel.as_posix()} targets a protected directory; choose a workspace file "
+            "outside .cruxible and .git",
+        )
     if not resolved.is_file():
         raise FileCatalogEditError("path_not_a_file", f"{path} is not a regular file")
-    return resolved.relative_to(root).as_posix()
+    return rel.as_posix()
 
 
 #: A catalog name, as ``FileCatalogEntry.name`` takes it.

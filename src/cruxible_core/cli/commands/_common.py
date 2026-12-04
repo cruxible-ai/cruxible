@@ -217,6 +217,38 @@ def _can_confirm() -> bool:
     return sys.stdin.isatty() and sys.stderr.isatty()
 
 
+#: Commands decorated with ``change_control_options`` that commit directly by default.
+_DIRECT_COMMIT_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
+    {
+        ("line", "enable"),
+        ("line", "disable"),
+        ("proposal", "readmit"),
+        ("proposal", "withdraw"),
+        ("proposal", "reject"),
+        ("provider", "install"),
+        ("ledger", "publish"),
+        ("host", "create"),
+        ("workspace", "attach"),
+        ("workspace", "detach"),
+        ("credential", "mint"),
+        ("credential", "claim-bootstrap"),
+        ("credential", "recover-admin"),
+        ("block", "depublish"),
+        ("block", "detach"),
+    }
+)
+
+
+def _ctx_command_path(ctx: click.Context) -> tuple[str, ...]:
+    names: list[str] = []
+    current: click.Context | None = ctx
+    while current is not None and current.parent is not None:
+        if current.command.name:
+            names.append(current.command.name)
+        current = current.parent
+    return tuple(reversed(names))
+
+
 def change_control_options(fn: Callable[..., Any]) -> Callable[..., Any]:
     """``--dry-run/--commit``, ``--at`` and ``--yes``: the R12 change control on every change.
 
@@ -240,16 +272,25 @@ def change_control_options(fn: Callable[..., Any]) -> Callable[..., Any]:
         if yes and kwargs.get("dry_run") is False:
             # --commit already commits without a preview to confirm: --yes adds nothing.
             yes = False
+        ctx = click.get_current_context()
         if yes and output_json:
+            path = _ctx_command_path(ctx)
+            cmd = " ".join(("cruxible", *path)) if path else "cruxible"
+            if path in _DIRECT_COMMIT_COMMANDS:
+                raise click.UsageError(
+                    f"--yes only confirms commands that preview by default; `{cmd}` commits "
+                    "directly and cannot be combined with --json.\n"
+                    f"Repair: rerun `{cmd}` without --yes (use --json alone or --commit --json)"
+                )
             raise click.UsageError(
-                "--yes renders the preview and then commits it; with --json, commit the "
-                "preview with --commit --at OID"
+                "--yes renders a human preview and then commits it, so it cannot be combined "
+                "with --json.\n"
+                f"Repair: preview with `{cmd} --json`, then commit with `--commit --at OID --json`"
             )
         if yes and kwargs.get("dry_run") is not None:
             raise click.UsageError(
                 "--yes commits a change that previews by default; drop --dry-run"
             )
-        ctx = click.get_current_context()
         offer = kwargs.get("dry_run") is None and not output_json
         offer = offer and (yes or _interactive_terminal())
         ctx.meta[_COMMIT_OFFER_KEY] = offer

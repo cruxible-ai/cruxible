@@ -579,6 +579,18 @@ def _after_command_update_check(ctx: click.Context) -> None:
         return
 
 
+_MISSING_SUBCOMMAND_HINTS: dict[tuple[str, str], str] = {
+    ("principal", "list"): (
+        "No such command 'list'. Principals are listed via orient.\n"
+        "Repair: cruxible orient --section principals"
+    ),
+    ("line", "list"): (
+        "No such command 'list'. Lines are listed via orient.\n"
+        "Repair: cruxible orient --section lines"
+    ),
+}
+
+
 class LazyGroup(click.Group):
     """Click group whose registry is visible without importing command modules."""
 
@@ -594,6 +606,18 @@ class LazyGroup(click.Group):
         super().__init__(*args, **kwargs)
         if lazy_subcommands:
             self._install_lazy_commands(lazy_subcommands)
+
+    def resolve_command(
+        self, ctx: click.Context, args: list[str]
+    ) -> tuple[str | None, click.Command | None, list[str]]:
+        try:
+            return super().resolve_command(ctx, args)
+        except click.UsageError:
+            if args and self.name is not None:
+                hint = _MISSING_SUBCOMMAND_HINTS.get((self.name, args[0]))
+                if hint is not None:
+                    ctx.fail(hint)
+            raise
 
     def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
         if ctx.parent is None:

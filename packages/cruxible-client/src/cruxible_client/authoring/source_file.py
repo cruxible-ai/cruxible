@@ -53,6 +53,7 @@ from cruxible_client.contracts.sources import (
     RemoteSourceSpec,
     SnapshotSourceSpec,
     SourceClass,
+    SourceFormatError,
     SourceListResponse,
     SourceRegistration,
     SourceSpec,
@@ -932,9 +933,10 @@ def _parse_entry_dict(source_id: str, raw: Mapping[str, Any]) -> SourceFileEntry
                 f"Source {source_id!r}: `root` must be a nonempty string.",
                 repair_line="Use a valid workspace root name or omit `root` for 'default'.",
             )
-        spec: SourceSpec = WorkspaceSourceSpec(
+        spec: SourceSpec = _validated_workspace_source_spec(
             root=root_val,
             path=_require_str_field(source_id, raw, "path"),
+            error_code="cruxible.source_file.invalid",
         )
     elif source_class == "remote" or (source_class is None and "uri" in raw):
         spec = RemoteSourceSpec(
@@ -1087,9 +1089,10 @@ def load_source_file_full(
                 continue
             entries[item.name] = SourceFileEntry(
                 source_id=item.name,
-                spec=WorkspaceSourceSpec(
+                spec=_validated_workspace_source_spec(
                     root=item.root_alias or "default",
                     path=PurePosixPath(item.locator).as_posix(),
+                    error_code="cruxible.source_file.invalid",
                 ),
                 media_type=item.media_type,
                 document_id=item.document_id,
@@ -1847,12 +1850,26 @@ def source_ingest_for(
 ) -> SourceMutationResult:
     """Upload a local file (UTF-8 or binary, up to 16 MiB) to CAS as a snapshot Source."""
 
+    for part in file_path.parts:
+        if part.casefold() in _FORBIDDEN_RESOLVED_COMPONENTS:
+            raise SourceFileError(
+                "cruxible.doc.protected_path",
+                f"Path {file_path.as_posix()!r} targets protected directory {part!r}.",
+                repair_line="Choose a regular file outside .cruxible and .git.",
+            )
     resolved = file_path.expanduser().resolve()
     content = read_bounded_snapshot_file(resolved, max_bytes=SNAPSHOT_SOURCE_MAX_BYTES)
     digest = "sha256:" + hashlib.sha256(content).hexdigest()
     display_label = label or resolved.name
     chosen_id = source_id or default_snapshot_source_id(display_label, body_digest=digest)
-    source_path(chosen_id)
+    try:
+        source_path(chosen_id)
+    except (SourceFormatError, ValueError) as exc:
+        raise SourceFileError(
+            "cruxible.source.id_invalid",
+            str(exc),
+            repair_line="Pass a valid lowercase source_id with --id.",
+        ) from exc
     chosen_media = media_type or media_type_for(resolved)
 
     ignore_codes: frozenset[str] = frozenset()
@@ -1901,6 +1918,34 @@ def source_ingest_for(
         diagnostics=diagnostics,
         coordinate=coord,
     )
+
+
+def _refuse_protected_workspace_path(rel_posix: str) -> None:
+    """Refuse workspace source paths that target protected .cruxible or .git directories."""
+
+    for part in PurePosixPath(rel_posix).parts:
+        if part.casefold() in _FORBIDDEN_RESOLVED_COMPONENTS:
+            raise SourceFileError(
+                "cruxible.doc.protected_path",
+                f"Workspace path {rel_posix!r} targets protected directory {part!r}.",
+                repair_line="Choose a regular workspace file outside .cruxible and .git.",
+            )
+
+
+def _validated_workspace_source_spec(
+    *, root: str, path: str, error_code: str = "cruxible.source.path_invalid"
+) -> WorkspaceSourceSpec:
+    """Build a WorkspaceSourceSpec, turning protected-path or format errors into SourceFileError."""
+
+    _refuse_protected_workspace_path(path)
+    try:
+        return WorkspaceSourceSpec(root=root, path=path)
+    except (ValidationError, ValueError) as exc:
+        raise SourceFileError(
+            error_code,
+            f"Invalid workspace source path {path!r}: {exc}",
+            repair_line="Use a normalized repo-relative POSIX path outside .cruxible and .git.",
+        ) from exc
 
 
 def _resolve_workspace_source_spec(
@@ -1959,9 +2004,17 @@ def _resolve_workspace_source_spec(
                 )
             rel_posix = posix.as_posix()
             chosen_media = media_type or media_type_for(Path(rel_posix))
-    chosen_id = source_id or default_workspace_source_id(rel_posix, root=root)
-    source_path(chosen_id)
-    return chosen_id, WorkspaceSourceSpec(root=root, path=rel_posix), chosen_media
+    spec = _validated_workspace_source_spec(root=root, path=rel_posix)
+    try:
+        chosen_id = source_id or default_workspace_source_id(rel_posix, root=root)
+        source_path(chosen_id)
+    except (SourceFormatError, ValueError) as exc:
+        raise SourceFileError(
+            "cruxible.source.id_invalid",
+            str(exc),
+            repair_line="Pass a valid lowercase source_id with --id.",
+        ) from exc
+    return chosen_id, spec, chosen_media
 
 
 def source_add_for(
@@ -2019,8 +2072,15 @@ def source_add_for(
                     )
                 ),
             )
-        source_path(source_id)
-        spec: SourceSpec = RemoteSourceSpec(uri=uri, provider=provider)
+        try:
+            source_path(source_id)
+            spec: SourceSpec = RemoteSourceSpec(uri=uri, provider=provider)
+        except (SourceFormatError, ValidationError, ValueError) as exc:
+            raise SourceFileError(
+                "cruxible.source.remote_invalid",
+                str(exc),
+                repair_line="Pass a valid source_id, --uri URL, and --provider NAME.",
+            ) from exc
         chosen_id = source_id
         chosen_media = media_type
     else:

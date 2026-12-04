@@ -87,6 +87,7 @@ if TYPE_CHECKING:
     )
     from cruxible_client.contracts.authoring.inputs import (
         CapabilityInput,
+        CaptureContractInput,
         ContractFieldInput,
         ContractInput,
         LineInput,
@@ -272,6 +273,7 @@ __all__ = [
     "WholeValueUnavailable",
     "CadenceSchedule",
     "CapabilityInput",
+    "CaptureContractInput",
     "CaptureContractInputRecord",
     "CaptureCsvDecoding",
     "CaptureDecoding",
@@ -471,6 +473,7 @@ def __getattr__(name: str) -> Any:
         return Sequence
     if name in {
         "CapabilityInput",
+        "CaptureContractInput",
         "ContractFieldInput",
         "ContractInput",
         "LineInput",

@@ -3822,6 +3822,13 @@ class Cruxible:
             return FileSelector(path=local_p, source_id=raw, content=read_regular_file(local_p))
         candidate = Path(path).expanduser()
         target = candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()
+        if target.is_relative_to(root) and any(
+            part.casefold() in {".cruxible", ".git"} for part in target.relative_to(root).parts
+        ):
+            raise SourceSelectionError(
+                f"cruxible.doc.protected_path: {path!s} targets a protected directory; "
+                "choose a workspace file outside .cruxible and .git"
+            )
         matches = [
             (sid, local_p) for sid, (_shown, local_p) in resolved.items() if local_p == target
         ]

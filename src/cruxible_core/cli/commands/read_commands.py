@@ -1418,11 +1418,32 @@ def since(
 # -- orient -------------------------------------------------------------------
 
 
+if TYPE_CHECKING:
+    _OrientChoiceBase = click.Choice[str]
+else:
+    _OrientChoiceBase = click.Choice
+
+
+class _OrientSectionChoice(_OrientChoiceBase):
+    """Click Choice for ``orient --section`` with explicit hints for common guesses."""
+
+    def convert(self, value: Any, param: click.Parameter | None, ctx: click.Context | None) -> Any:
+        if isinstance(value, str) and value.strip().lower() == "automation":
+            self.fail(
+                "'automation' is not a single orient section. Use one of: "
+                "procedures, lines, runbooks, mandates, runs, running.\n"
+                "Repair: cruxible orient --section lines",
+                param,
+                ctx,
+            )
+        return super().convert(value, param, ctx)
+
+
 @click.command("orient")
 @click.option("--kind", default=None, help="Read one Subject kind in full.")
 @click.option(
     "--section",
-    type=click.Choice(list(get_args(OrientSection))),
+    type=_OrientSectionChoice(list(get_args(OrientSection))),
     default=None,
     help=(
         "Page one artifact family, graph (live Subjects, then the Claims between them), "

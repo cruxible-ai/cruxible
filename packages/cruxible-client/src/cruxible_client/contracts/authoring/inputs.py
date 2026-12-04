@@ -32,6 +32,7 @@ from cruxible_client.contracts.authoring.models import (
     AuthoringPayload,
     AuthoringTriggerSchedule,
     CapabilityAuthoringPayload,
+    CaptureContractAuthoringPayload,
     ChangeSetAuthoringPayload,
     ClaimAuthoringPayload,
     ClaimDependencyDrafts,
@@ -60,6 +61,8 @@ from cruxible_client.contracts.authoring.models import (
     authoring_member_identity,
     mandate_validity_problem,
 )
+from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
+from cruxible_client.contracts.captures import CaptureContract, NamedCaptureContract
 from cruxible_client.contracts.claim_types import ClaimType
 from cruxible_client.contracts.claims import (
     ClaimRetireDependent,
@@ -682,7 +685,9 @@ class CapabilityInput(_StrictInputModel):
     version never changes: author the next.
     """
 
-    model_config = ConfigDict(extra="forbid", frozen=True, populate_by_name=True)
+    model_config = ConfigDict(
+        extra="forbid", frozen=True, populate_by_name=True, serialize_by_alias=True
+    )
 
     kind: Literal["capability"]
     name: str = Field(description="The capability name, e.g. 'security.osv.match'.")
@@ -697,6 +702,26 @@ class CapabilityInput(_StrictInputModel):
     out: str = Field(description="The result Contract, 'name@N'.")
 
 
+class CaptureContractInput(_StrictInputModel):
+    """One CaptureContract authored in a change set or as a standalone input.
+
+    Accepts either ``{"kind": "capture_contract", "capture_contract": {...}}``
+    or flat ``CaptureContractInputRecord`` fields beside ``"kind": "capture_contract"``.
+    """
+
+    kind: Literal["capture_contract"]
+    capture_contract: CaptureContract | NamedCaptureContract | CaptureContractInputRecord
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_flat_record(cls, value: object) -> object:
+        if isinstance(value, dict) and "capture_contract" not in value and "name" in value:
+            body = dict(value)
+            kind = body.pop("kind", "capture_contract")
+            return {"kind": kind, "capture_contract": body}
+        return value
+
+
 AuthoringChangeSetMemberInput: TypeAlias = Annotated[
     ClaimInput
     | ClaimTypeInput
@@ -708,6 +733,7 @@ AuthoringChangeSetMemberInput: TypeAlias = Annotated[
     | ApprovalPolicyInput
     | ProcedureRuntimePolicyInput
     | ProcedureMandateInput
+    | CaptureContractInput
     | LineInput
     | TriggerInput
     | RunbookInput
@@ -745,6 +771,7 @@ AuthoringInput: TypeAlias = Annotated[
     | ApprovalPolicyInput
     | ProcedureRuntimePolicyInput
     | ProcedureMandateInput
+    | CaptureContractInput
     | LineInput
     | TriggerInput
     | RunbookInput
@@ -1190,6 +1217,8 @@ def _change_set_member(member: AuthoringChangeSetMemberInput) -> AuthoringChange
         return ProcedureRuntimePolicyAuthoringPayload(
             procedure_runtime_policy=member.procedure_runtime_policy
         )
+    if isinstance(member, CaptureContractInput):
+        return CaptureContractAuthoringPayload(capture_contract=member.capture_contract)
     if isinstance(member, LineInput):
         return _line_payload(member)
     if isinstance(member, TriggerInput):
@@ -1257,6 +1286,8 @@ def _lower_authoring_input(value: AuthoringInput) -> AuthoringPayload:
         )
     if isinstance(value, ProcedureMandateInput):
         return _mandate_payload(value)
+    if isinstance(value, CaptureContractInput):
+        return CaptureContractAuthoringPayload(capture_contract=value.capture_contract)
     if isinstance(value, LineInput):
         return _line_payload(value)
     if isinstance(value, TriggerInput):
@@ -1321,6 +1352,7 @@ __all__ = [
     "AuthoringObjectInput",
     "AuthoringSourceInput",
     "CapabilityInput",
+    "CaptureContractInput",
     "ChangeSetInput",
     "ClaimDispositionInput",
     "ClaimRetirementInput",

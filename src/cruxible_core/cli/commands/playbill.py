@@ -780,6 +780,67 @@ class _LazyChoice(_ChoiceBase):
             self._loaded = tuple(value)
 
 
+class _AuthoringExampleChoice(_LazyChoice):
+    """Click Choice accepting snake_case kind names (e.g. procedure_mandate) beside kebab-case."""
+
+    def convert(self, value: Any, param: click.Parameter | None, ctx: click.Context | None) -> Any:
+        if isinstance(value, str):
+            choices = self.choices
+            if value not in choices:
+                dashed = value.replace("_", "-")
+                if dashed in choices:
+                    value = dashed
+        return super().convert(value, param, ctx)
+
+
+class _AlwaysJsonCommand(click.Command):
+    """Command that always outputs JSON; guide callers who pass ``--json``."""
+
+    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        raw_args = list(args)
+        try:
+            return super().parse_args(ctx, args)
+        except click.NoSuchOption as exc:
+            if exc.option_name == "--json":
+                names: list[str] = []
+                current: click.Context | None = ctx
+                while current is not None and current.parent is not None:
+                    if current.command.name:
+                        names.append(current.command.name)
+                    current = current.parent
+                command = " ".join(("cruxible", *reversed(names)))
+                cleaned = [arg for arg in raw_args if arg != "--json"]
+                rerun = " ".join((command, *cleaned)).strip()
+                ctx.fail(
+                    f"No such option: --json. `{command}` always outputs JSON; omit --json.\n"
+                    f"Repair: {rerun}"
+                )
+            raise
+
+
+class _HintedGroup(click.Group):
+    """Click group that prints an explicit repair hint for common missing subcommand guesses."""
+
+    def __init__(
+        self,
+        *args: Any,
+        missing_command_hints: Mapping[str, str] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self._missing_command_hints = dict(missing_command_hints or {})
+        super().__init__(*args, **kwargs)
+
+    def resolve_command(
+        self, ctx: click.Context, args: list[str]
+    ) -> tuple[str | None, click.Command | None, list[str]]:
+        try:
+            return super().resolve_command(ctx, args)
+        except click.UsageError:
+            if args and args[0] in self._missing_command_hints:
+                ctx.fail(self._missing_command_hints[args[0]])
+            raise
+
+
 _AUTHORING_INPUT_ADAPTER_CACHE: TypeAdapter[AuthoringInput] | None = None
 _CLAIM_TYPE_MIGRATION_ADAPTER_CACHE: TypeAdapter[ClaimTypeMigrationRequest] | None = None
 
@@ -4129,7 +4190,7 @@ def capture_group() -> None:
     """Read retained evidence from completed observations and Procedures, or erase a body."""
 
 
-@capture_group.command("read")
+@capture_group.command("read", cls=_AlwaysJsonCommand)
 @click.argument("capture_digest")
 @click.option(
     "--max-bytes",
@@ -4285,15 +4346,80 @@ def list_proposals(status: str | None, limit: int, cursor: str | None, output_js
     _echo_list_continuation(result.next_cursor)
 
 
+def _compact_readmit_json(result: Any) -> dict[str, Any]:
+    """Compact JSON summary for ``proposal readmit --json`` (pass ``--full`` for full candidate)."""
+
+    assert result.proposal is not None
+    proposal_doc = result.proposal.proposal
+    admission = proposal_doc.get("admission") if isinstance(proposal_doc, dict) else None
+    evaluation = proposal_doc.get("evaluation") if isinstance(proposal_doc, dict) else None
+    candidate = proposal_doc.get("candidate") if isinstance(proposal_doc, dict) else None
+    admitted_id = admission.get("proposal_id") if isinstance(admission, dict) else None
+    target_ref = admission.get("target_ref") if isinstance(admission, dict) else None
+    verdict = evaluation.get("verdict") if isinstance(evaluation, dict) else None
+    candidate_digest = (
+        evaluation.get("candidate_digest")
+        if isinstance(evaluation, dict) and evaluation.get("candidate_digest") is not None
+        else (candidate.get("candidate_digest") if isinstance(candidate, dict) else None)
+    )
+    member_count: int | None = None
+    if isinstance(candidate, dict) and isinstance(candidate.get("members"), list):
+        member_count = len(candidate["members"])
+    payload: dict[str, Any] = {
+        "tag": result.tag,
+        "status": result.status,
+        "proposal_status": result.proposal.status,
+        "source_proposal_id": result.source_proposal_id,
+        "operation_digest": result.operation_digest,
+        "proposal_id": admitted_id,
+        "verdict": verdict,
+        "candidate_digest": candidate_digest,
+        "accepted_coordinate": result.proposal.accepted_coordinate.model_dump(mode="json"),
+    }
+    if target_ref is not None:
+        payload["target_ref"] = target_ref
+    if member_count is not None:
+        payload["member_count"] = member_count
+    diagnostics = evaluation.get("diagnostics") if isinstance(evaluation, dict) else None
+    if isinstance(diagnostics, list) and diagnostics:
+        payload["diagnostics"] = [
+            {"code": item.get("code"), "message": item.get("message")}
+            if isinstance(item, dict)
+            else item
+            for item in diagnostics[:10]
+        ]
+    if result.reobservations_refused:
+        payload["reobservations_refused"] = dict(result.reobservations_refused)
+    return payload
+
+
 @proposal_group.command("readmit")
 @click.argument("proposal_id")
+@click.option(
+    "--full",
+    "full_output",
+    is_flag=True,
+    default=False,
+    help="Include the full proposal and candidate payload in --json output.",
+)
 @change_control_options
 @full_ids_option
 @json_option
 @handle_errors
 def readmit_proposal(
-    proposal_id: str, dry_run: bool | None, at: str | None, output_json: bool
+    proposal_id: str,
+    full_output: bool,
+    dry_run: bool | None,
+    at: str | None,
+    output_json: bool,
 ) -> None:
+    """Re-admit a stale proposal at the current head.
+
+    ``--json`` emits a compact summary (new proposal id, verdict, candidate
+    digest, and accepted coordinate) without the full candidate blob; pass
+    ``--full`` with ``--json`` for the complete wire result.
+    """
+
     result = _server_call(
         lambda client, instance_id: client.readmit_proposal(
             instance_id,
@@ -4304,7 +4430,10 @@ def readmit_proposal(
         command_name="cruxible proposal readmit",
     )
     if output_json:
-        _emit_json(result.model_dump(mode="json"))
+        if full_output or result.proposal is None:
+            _emit_json(result.model_dump(mode="json"))
+        else:
+            _emit_json(_compact_readmit_json(result))
         return
     if result.proposal is None:
         echo_human(
@@ -5715,9 +5844,18 @@ def propose_files(
     echo_preview_next(result.status, result.accepted_coordinate)
 
 
-@playbill_group.group("principal")
+@playbill_group.group(
+    "principal",
+    cls=_HintedGroup,
+    missing_command_hints={
+        "list": (
+            "No such command 'list'. Principals are listed via orient.\n"
+            "Repair: cruxible orient --section principals"
+        )
+    },
+)
 def principal_group() -> None:
-    """List and govern ordinary/recovery public keys."""
+    """Govern ordinary/recovery public keys (list via `cruxible orient --section principals`)."""
 
 
 @principal_group.command("add")
@@ -7164,7 +7302,7 @@ def authoring_group() -> None:
     "name",
     required=False,
     metavar="[NAME]",
-    type=_LazyChoice(lambda: _lazy("AUTHORING_EXAMPLE_NAMES")),
+    type=_AuthoringExampleChoice(lambda: _lazy("AUTHORING_EXAMPLE_NAMES")),
 )
 @click.option(
     "--attestation-claim-id",
@@ -7185,20 +7323,22 @@ def authoring_example_command(
     \b
     With NAME, prints that example as one JSON document on stdout (any note goes
     to stderr), ready to edit and pass to `authoring compile -` or
-    `authoring submit -`. Without NAME, lists every example name. Nothing is sent
-    to the daemon.
+    `authoring submit -`. Both kebab-case (`procedure-mandate`) and snake_case
+    (`procedure_mandate`) names are accepted. Without NAME, lists every example
+    name. Nothing is sent to the daemon.
 
     \b
     Input kind family: claim | procedure |
     subject | subject_kind | subject_succession | query_definition |
     approval_policy | procedure_runtime_policy | procedure_mandate |
-    line | trigger | runbook | source | contract | capability | change_set (tagless).
+    capture_contract | line | trigger | runbook | source | contract |
+    capability | change_set (tagless).
 
     \b
     Change-set member kind family: claim | claim_type | claim_type_succession |
     claim_retirement | subject | subject_kind | subject_succession |
-    query_definition | procedure_mandate | line | trigger | runbook | source |
-    contract | capability | procedure.
+    query_definition | procedure_mandate | capture_contract | line | trigger |
+    runbook | source | contract | capability | procedure.
     claim_type, claim_type_succession and
     claim_retirement are member kinds only -- none is a top-level input.
     approval_policy and procedure_runtime_policy are the reverse: the member
@@ -7236,7 +7376,7 @@ def authoring_example_command(
         raise click.UsageError(str(exc)) from exc
     click.echo(
         json.dumps(
-            example.model_dump(mode="json"),
+            example.model_dump(mode="json", by_alias=True),
             ensure_ascii=False,
             indent=2,
             sort_keys=True,
@@ -10434,7 +10574,16 @@ def inbox_link(item_id: str, proposal: str | None, subject: str | None, output_j
     _echo_inbox_disposition(result)
 
 
-@playbill_group.group("line")
+@playbill_group.group(
+    "line",
+    cls=_HintedGroup,
+    missing_command_hints={
+        "list": (
+            "No such command 'list'. Lines are listed via orient.\n"
+            "Repair: cruxible orient --section lines"
+        )
+    },
+)
 def line_group() -> None:
     """Enable, run, grant and recover accepted Lines.
 

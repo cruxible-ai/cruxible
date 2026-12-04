@@ -6748,6 +6748,13 @@ def _member_primary_path(
         return query_definition_path(member.query_definition.identity.name)
     if isinstance(member, NoteAuthoringPayload):
         return note_path(member.note_name)
+    if isinstance(member, CaptureContractAuthoringPayload):
+        name = (
+            member.capture_contract.name
+            if isinstance(member.capture_contract, CaptureContractInputRecord)
+            else member.capture_contract.identity.name
+        )
+        return capture_contract_path(name)
     path, _content, _digest = _render_non_procedure_member(member)
     return path
 
