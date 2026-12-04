@@ -485,8 +485,13 @@ def test_next_coalesces_multiple_stale_inputs_into_one_derived_claim_row(
             )
         )
     )
-    assert row.repair.operation == "cruxible.claim.retire"
-    assert row.repair.required_change == "retire_claim_with_attribution"
+    assert row.repair.operation == "cruxible.get"
+    assert row.repair.required_change == "read_what_changed_then_judge_the_claim"
+    assert [alt.operation for alt in row.repair.alternatives] == [
+        "cruxible.get",
+        "cruxible.claim.retire",
+    ]
+    assert row.repair.alternatives[-1].required_change == "retire_claim_with_attribution"
     assert walked_sources == [first_current.accepted.path, second_current.accepted.path]
 
 

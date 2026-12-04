@@ -3923,28 +3923,30 @@ def claim_dependency_row(
             for item in stale_inputs
         )
     )
+    read_repairs = tuple(
+        PlaybillNextRepairV1(
+            operation="cruxible.get",
+            target=identity,
+            required_change="read_what_changed_then_judge_the_claim",
+            arguments={"claim_id": claim_id, "ref": ref},
+        )
+        for ref in reads
+    )
     retire = _retire_alternative(identity, claim_id)
+    repair = (
+        read_repairs[0].model_copy(update={"alternatives": (*read_repairs[1:], retire)})
+        if read_repairs
+        else retire
+    )
     return _item(
         severity="repair",
         reason="claim_dependency_stale",
         subject_identity=identity,
         related_identities=related,
         detail={"stale_inputs": stale_inputs},
-        # Retiring clears the row; a revision from current inputs, or the end
-        # observed again, clears it too. The reads show what changed first.
-        repair=retire.model_copy(
-            update={
-                "alternatives": tuple(
-                    PlaybillNextRepairV1(
-                        operation="cruxible.get",
-                        target=identity,
-                        required_change="read_what_changed_then_judge_the_claim",
-                        arguments={"claim_id": claim_id, "ref": ref},
-                    )
-                    for ref in reads
-                )
-            }
-        ),
+        # Read what changed first so the caller can judge and revise the
+        # dependent against current inputs; retiring stays a secondary option.
+        repair=repair,
     )
 
 
@@ -7563,10 +7565,12 @@ def _humanize_next_items(
 ) -> tuple[PlaybillNextItemV1, ...]:
     """Replace 32-hex Claim IDs in ``next`` items with ``kind/id#field`` and 12-hex handles.
 
-    Single-live-Claim slots surface as ``kind/id#field`` (both as
-    ``subject_identity`` and as the runnable target in ``repair.command``),
-    while multi-claim or qualified slots surface as 12-hex ``CLM-<12 hex>``
-    handles so every emitted command runs without ambiguity. Cost: O(rows).
+    Single-live-Claim slots surface as ``kind/id#field`` for display
+    (``subject_identity``, ``related_identities``, ``repair.target``), while
+    executable Claim arguments (``claim_id``, ``ref``, ``claim``, ``claim_ids``,
+    ``changes[].target``) always resolve to unambiguous 12-hex ``CLM-<12 hex>``
+    handles so emitted CLI/MCP/SDK commands never fail with slot ambiguity on
+    many-valued or newly contested fields. Cost: O(rows).
     """
 
     from cruxible_client.contracts.claim_handles import (
@@ -7590,17 +7594,32 @@ def _humanize_next_items(
         info = refs.get(raw)
         return info.handle if info is not None else short_claim_id(raw).removeprefix("Claim:")
 
+    def claim_arg_handle(raw: str) -> str:
+        """Exact 12-hex handle when ``raw`` names a Claim; non-Claim refs stay intact."""
+
+        info = refs.get(raw)
+        if info is not None:
+            return info.handle
+        bare = raw.removeprefix("Claim:")
+        if CLAIM_FULL_RE.fullmatch(bare):
+            return short_claim_id(bare)
+        return raw
+
     def rewrite_repair(repair: PlaybillNextRepairV1) -> PlaybillNextRepairV1:
         new_target = preferred(repair.target)
         new_args: dict[str, Any] = {}
         raw_args = repair.arguments if isinstance(repair.arguments, Mapping) else {}
         for key, val in raw_args.items():
             if key in {"claim_id", "ref"} and isinstance(val, str):
-                new_args[key] = preferred(val)
+                new_args[key] = claim_arg_handle(val)
             elif key == "claim_ids" and isinstance(val, list):
-                new_args[key] = [handle(item) if isinstance(item, str) else item for item in val]
+                new_args[key] = [
+                    claim_arg_handle(item) if isinstance(item, str) else item for item in val
+                ]
             elif key == "claim" and isinstance(val, list):
-                new_args[key] = [preferred(item) if isinstance(item, str) else item for item in val]
+                new_args[key] = [
+                    claim_arg_handle(item) if isinstance(item, str) else item for item in val
+                ]
             elif key == "changes" and isinstance(val, list):
                 rewritten_changes: list[Any] = []
                 for change in val:

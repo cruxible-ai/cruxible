@@ -376,19 +376,19 @@ def test_cruxible_next_retains_stale_inputs_concisely(
             ]
         },
         repair=contracts.NextRepair(
-            operation="cruxible.claim.retire",
+            operation="cruxible.get",
             target="Claim:CLM-" + "1" * 32,
-            required_change="retire_claim_with_attribution",
-            arguments={"claim_id": "CLM-" + "1" * 32},
-            command=f'cruxible_retire(target="CLM-{"1" * 32}", because="<TEXT>")',
-            operands_to_add=("because",),
+            required_change="read_what_changed_then_judge_the_claim",
+            arguments={"claim_id": "CLM-" + "1" * 32, "ref": "CLM-" + "2" * 32},
+            command=f'cruxible_get(ref="CLM-{"2" * 32}")',
             alternatives=(
                 contracts.NextRepair(
-                    operation="cruxible.get",
+                    operation="cruxible.claim.retire",
                     target="Claim:CLM-" + "1" * 32,
-                    required_change="read_what_changed_then_judge_the_claim",
-                    arguments={"claim_id": "CLM-" + "1" * 32, "ref": "CLM-" + "2" * 32},
-                    command=f'cruxible_get(ref="CLM-{"2" * 32}")',
+                    required_change="retire_claim_with_attribution",
+                    arguments={"claim_id": "CLM-" + "1" * 32},
+                    command=f'cruxible_retire(target="CLM-{"1" * 32}", because="<TEXT>")',
+                    operands_to_add=("because",),
                 ),
             ),
         ),
@@ -417,8 +417,14 @@ def test_cruxible_next_retains_stale_inputs_concisely(
             "impact_reasons": ["revised"],
         }
     ]
+    assert item["repair"]["operation"] == "cruxible.get"
+    assert item["repair"]["command"] == f'cruxible_get(ref="CLM-{"2" * 32}")'
     assert item["repair"]["alternatives"] == [
-        {"operation": "cruxible.get", "command": f'cruxible_get(ref="CLM-{"2" * 32}")'}
+        {
+            "operation": "cruxible.claim.retire",
+            "command": f'cruxible_retire(target="CLM-{"1" * 32}", because="<TEXT>")',
+            "operands_to_add": ["because"],
+        }
     ]
 
 
@@ -816,21 +822,36 @@ def test_grouped_citation_source_unobserved_and_multi_stale_inputs_stay_compact(
             ]
         },
         repair=contracts.NextRepair(
-            operation="cruxible.claim.retire",
+            operation="cruxible.get",
             target="Claim:CLM-" + "e" * 32,
-            required_change="retire_claim_with_attribution",
-            arguments={"claim_id": "CLM-" + "e" * 32},
-            command=f'cruxible_retire(target="CLM-{"e" * 32}", because="<TEXT>")',
-            operands_to_add=("because",),
-            alternatives=tuple(
+            required_change="read_what_changed_then_judge_the_claim",
+            arguments={
+                "claim_id": "CLM-" + "e" * 32,
+                "ref": stale_ids[0].removeprefix("Claim:"),
+            },
+            command=f'cruxible_get(ref="{stale_ids[0].removeprefix("Claim:")}")',
+            alternatives=(
+                *(
+                    contracts.NextRepair(
+                        operation="cruxible.get",
+                        target="Claim:CLM-" + "e" * 32,
+                        required_change="read_what_changed_then_judge_the_claim",
+                        arguments={
+                            "claim_id": "CLM-" + "e" * 32,
+                            "ref": cid.removeprefix("Claim:"),
+                        },
+                        command=f'cruxible_get(ref="{cid.removeprefix("Claim:")}")',
+                    )
+                    for cid in stale_ids[1:]
+                ),
                 contracts.NextRepair(
-                    operation="cruxible.get",
+                    operation="cruxible.claim.retire",
                     target="Claim:CLM-" + "e" * 32,
-                    required_change="read_what_changed_then_judge_the_claim",
-                    arguments={"ref": cid.removeprefix("Claim:")},
-                    command=f'cruxible_get(ref="{cid.removeprefix("Claim:")}")',
-                )
-                for cid in stale_ids
+                    required_change="retire_claim_with_attribution",
+                    arguments={"claim_id": "CLM-" + "e" * 32},
+                    command=f'cruxible_retire(target="CLM-{"e" * 32}", because="<TEXT>")',
+                    operands_to_add=("because",),
+                ),
             ),
         ),
     )
@@ -861,7 +882,15 @@ def test_grouped_citation_source_unobserved_and_multi_stale_inputs_stay_compact(
     assert child0["detail"] == {"field_ref": "arch.decision/d00#rationale"}
     assert child0["repair"] == {"operation": "cruxible.set"}
     assert "related_identities" not in stale
-    assert stale["repair"]["alternatives"] == [{"operation": "cruxible.get"}]
+    assert stale["repair"]["operation"] == "cruxible.get"
+    assert stale["repair"]["alternatives"] == [
+        {"operation": "cruxible.get"},
+        {
+            "operation": "cruxible.claim.retire",
+            "command": f'cruxible_retire(target="CLM-{"e" * 32}", because="<TEXT>")',
+            "operands_to_add": ["because"],
+        },
+    ]
 
 
 def test_default_profile_tools_emit_compact_single_line_json(

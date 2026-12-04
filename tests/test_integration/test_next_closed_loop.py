@@ -166,8 +166,8 @@ EXPECTED_OPERATIONS = {
     # A marker the page has lost is repaired by releasing the registration that
     # demands it; a marker the page has mangled is repaired by restoring it.
     "projection_marker_invalid": frozenset({"cruxible.block.repin", "cruxible.block.depublish"}),
-    # Retire the judgment (reads of what changed beside it), or revise it.
-    "claim_dependency_stale": "cruxible.claim.retire",
+    # Read what changed first to judge/revise the dependent; retire stays secondary.
+    "claim_dependency_stale": "cruxible.get",
     "claim_attestation_threshold_met": "cruxible.set",
     "claim_contradicting_evidence_available": "cruxible.authoring.example",
     "claim_new_evidence_supporting": "cruxible.authoring.example",
@@ -1238,6 +1238,7 @@ def _claim_dependency_stale(root: Path, monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setattr("cruxible_core.service.discovery.next._bounded_claim_lineages", lineages)
     row = _row(instance, "claim_dependency_stale", _request(instance))
     assert row.repair.operation == EXPECTED_OPERATIONS["claim_dependency_stale"]
+    assert any(alt.operation == "cruxible.claim.retire" for alt in row.repair.alternatives)
 
     repaired = True
     _assert_gone(instance, "claim_dependency_stale", _request(instance))

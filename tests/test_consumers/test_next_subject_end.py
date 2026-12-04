@@ -129,12 +129,14 @@ def _assert_repair_and_text(row: Any, *, judgment: str, end: str) -> None:
 
     claim_id = row.subject_identity.removeprefix("Claim:")
     assert short_claim_id(claim_id) == judgment.removeprefix("Claim:")
-    assert row.repair.operation == "cruxible.claim.retire"
-    assert row.repair.arguments == {"claim_id": claim_id}
-    assert row.repair.command == f"cruxible retire {claim_id} --because '<TEXT>'"
-    (read,) = row.repair.alternatives
-    assert read.operation == "cruxible.get"
-    assert read.command == f"cruxible get {end.removeprefix('Subject:')}"
+    assert row.repair.operation == "cruxible.get"
+    assert row.repair.required_change == "read_what_changed_then_judge_the_claim"
+    assert row.repair.arguments == {"claim_id": claim_id, "ref": end.removeprefix("Subject:")}
+    assert row.repair.command == f"cruxible get {end.removeprefix('Subject:')}"
+    (retire,) = row.repair.alternatives
+    assert retire.operation == "cruxible.claim.retire"
+    assert retire.arguments == {"claim_id": claim_id}
+    assert retire.command == f"cruxible retire {claim_id} --because '<TEXT>'"
     item = contracts.NextItem.model_validate(row.model_dump(mode="json"))
     status = contracts.NextStatus.model_validate(
         {
@@ -162,7 +164,7 @@ def _assert_repair_and_text(row: Any, *, judgment: str, end: str) -> None:
         in text
     )
     assert f"  repair: {row.repair.command}" in text
-    assert f"  or: {read.command}" in text
+    assert f"  or: {retire.command}" in text
     assert "authoring example" not in text
 
 

@@ -501,3 +501,197 @@ def test_next_surfaces_slot_refs_for_unambiguous_slots_and_12hex_for_multi_claim
         instance, instance.accepted_coordinate(), f"{WI1}#measured"
     ).claim_id
     assert any(item.subject_identity == f"Claim:{full_measured}" for item in queue_full.items)
+
+
+def test_next_stale_repair_priority_and_unambiguous_handles_on_many_valued_fields(
+    tmp_path: Path,
+) -> None:
+    """D2 Phase 1: stale dependencies lead with inspect-first get (retire secondary), and
+    rendered CLI/MCP repair claim_id/ref arguments always resolve uniquely to exact Claims."""
+
+    instance, _ = seed_write_surface(tmp_path)
+    workspace = tmp_path / "ws"
+
+    # Seed WI2#status plus TWO live Claims on many-valued WI1#labels (both based_on WI2#status),
+    # and a single-Claim many-valued slot WI2#labels (based_on WI2#status).
+    seeded = _write(
+        instance,
+        {"op": "set", "subject": WI2, "field": "status", "value": "ready"},
+        because="Seed upstream hub.",
+    )
+    assert seeded.status == "accepted", seeded
+    hub_handle = seeded.changes[0].claim
+    assert hub_handle is not None and _SHORT_CLAIM_RE.fullmatch(hub_handle)
+
+    labels_write = _write(
+        instance,
+        {
+            "op": "add",
+            "subject": WI1,
+            "field": "labels",
+            "value": "alpha",
+            "evidence": report_evidence(workspace, "label alpha evidence"),
+            "based_on": [f"{WI2}#status"],
+        },
+        {
+            "op": "add",
+            "subject": WI1,
+            "field": "labels",
+            "value": "beta",
+            "evidence": report_evidence(workspace, "label beta evidence"),
+            "based_on": [f"{WI2}#status"],
+        },
+        {
+            "op": "add",
+            "subject": WI2,
+            "field": "labels",
+            "value": "gamma",
+            "evidence": report_evidence(workspace, "label gamma evidence"),
+            "based_on": [f"{WI2}#status"],
+        },
+        because="Seed two live Claims on WI1#labels and one on WI2#labels.",
+    )
+    assert labels_write.status == "accepted", labels_write
+    alpha_handle = labels_write.changes[0].claim
+    beta_handle = labels_write.changes[1].claim
+    gamma_handle = labels_write.changes[2].claim
+    assert alpha_handle is not None and beta_handle is not None and gamma_handle is not None
+
+    # Also create WI2#title depending on `alpha` (one of the two live Claims in WI1#labels).
+    dep_on_many = _write(
+        instance,
+        {
+            "op": "set",
+            "subject": WI2,
+            "field": "title",
+            "value": "depends on alpha label",
+            "based_on": [alpha_handle],
+        },
+        because="Depend on one Claim inside a many-valued field.",
+    )
+    assert dep_on_many.status == "accepted", dep_on_many
+    title_handle = dep_on_many.changes[0].claim
+    assert title_handle is not None
+
+    # Move both WI2#status (superseding the hub) and `alpha` (via rebind, keeping BOTH alpha and
+    # beta live on WI1#labels so WI1#labels remains ambiguous).
+    moved = _write(
+        instance,
+        {"op": "set", "subject": WI2, "field": "status", "value": "blocked"},
+        {
+            "op": "rebind",
+            "target": alpha_handle,
+            "evidence": report_evidence(workspace, "label alpha rebound evidence"),
+        },
+        because="Revise upstream hub and rebind alpha while beta stays live.",
+    )
+    assert moved.status == "accepted", moved
+
+    coord = instance.accepted_coordinate()
+    gamma_repair_args: dict[str, str] = {}
+
+    for surface in ("cli", "mcp"):
+        queue = _next(instance, surface=surface, full_ids=False)
+        _assert_no_32hex(queue.model_dump(mode="json"))
+
+        stale_items = [item for item in queue.items if item.reason == "claim_dependency_stale"]
+        by_subject = {item.subject_identity: item for item in stale_items}
+
+        # Multi-claim WI1#labels dependents surface under exact 12-hex handles, not WI1#labels.
+        assert f"{WI1}#labels" not in by_subject
+        assert alpha_handle in by_subject and beta_handle in by_subject
+        # Single-live-Claim WI2#title surfaces as WI2#title for display, while executable repair
+        # arguments stay exact 12-hex handles.
+        assert f"{WI2}#title" in by_subject
+        assert f"{WI2}#labels" in by_subject
+
+        for item in stale_items:
+            assert item.repair is not None and item.repair.command is not None
+            # 1. Repair priority: inspect-first cruxible.get is primary, retire is secondary.
+            assert item.repair.operation == "cruxible.get", (surface, item)
+            assert item.repair.required_change == "read_what_changed_then_judge_the_claim"
+            retire_alts = [
+                alt for alt in item.repair.alternatives if alt.operation == "cruxible.claim.retire"
+            ]
+            assert len(retire_alts) == 1 and retire_alts[0].command is not None
+            assert item.repair.alternatives[-1].operation == "cruxible.claim.retire"
+
+            # 2. Executable claim_id / ref arguments MUST be exact 12-hex handles, NEVER
+            # kind/id#field slot refs that could fail with cruxible.get.ref_ambiguous.
+            for rep in (item.repair, *item.repair.alternatives):
+                assert rep.command is not None
+                assert f"{WI1}#labels" not in rep.command
+                assert f"{WI2}#labels" not in rep.command
+                assert f"{WI2}#status" not in rep.command
+                assert f"{WI2}#title" not in rep.command
+                if isinstance(rep.arguments, dict):
+                    for key in ("claim_id", "ref"):
+                        arg = rep.arguments.get(key)
+                        if isinstance(arg, str):
+                            assert _SHORT_CLAIM_RE.fullmatch(arg), (surface, key, arg, rep)
+                            # Every emitted handle resolves uniquely to its exact Claim.
+                            resolved = resolve_claim_ref(instance, coord, arg, require_live=True)
+                            assert resolved.claim_id.startswith(arg)
+
+            # Specifically verify WI2#title's inspect command opens `alpha` unambiguously via get
+            # with detail="evidence" (which refuses kind/id#field on 2+ live Claims!).
+            if item.subject_identity == f"{WI2}#title":
+                ref_arg = item.repair.arguments["ref"]
+                assert ref_arg == alpha_handle
+                if surface == "cli":
+                    assert item.repair.command == f"cruxible get {alpha_handle}"
+                    assert (
+                        retire_alts[0].command
+                        == f"cruxible retire {title_handle} --because '<TEXT>'"
+                    )
+                else:
+                    assert item.repair.command == f'cruxible_get(ref="{alpha_handle}")'
+                    assert (
+                        retire_alts[0].command
+                        == f'cruxible_retire(target="{title_handle}", because="<TEXT>")'
+                    )
+                ev = service_playbill_get(
+                    instance,
+                    request=GetRequest(ref=ref_arg, detail="evidence", surface=surface),
+                    access=_READER,
+                )
+                assert ev.kind == "claim"
+
+            if item.subject_identity == f"{WI2}#labels":
+                gamma_repair_args[surface] = retire_alts[0].arguments["claim_id"]
+
+    # 3. Even after adding a SECOND live Claim to WI2#labels later, the previously rendered
+    # repair handle for `gamma` still resolves uniquely (never fails with ref_ambiguous).
+    added_second = _write(
+        instance,
+        {
+            "op": "add",
+            "subject": WI2,
+            "field": "labels",
+            "value": "delta",
+            "evidence": report_evidence(workspace, "label delta evidence"),
+        },
+        because="Make WI2#labels hold two live Claims after next ran.",
+    )
+    assert added_second.status == "accepted", added_second
+    new_coord = instance.accepted_coordinate()
+    for surface, handle_arg in gamma_repair_args.items():
+        assert handle_arg == gamma_handle, surface
+        resolved = resolve_claim_ref(instance, new_coord, handle_arg, require_live=True)
+        assert resolved.claim_id.startswith(gamma_handle)
+
+    # 4. READ_ONLY caller still sees inspect-first cruxible.get, with retire filtered out.
+    ro_req = validate_playbill_next_request(
+        NextRequest(
+            evaluation_time=datetime.now(UTC),
+            access_profile=_PROFILE,
+            caller_surface="cli",
+            full_ids=False,
+        )
+    )
+    ro_queue = service_playbill_next(instance, request=ro_req, caller_rung=0)
+    ro_stale = [item for item in ro_queue.items if item.reason == "claim_dependency_stale"]
+    assert ro_stale
+    for item in ro_stale:
+        assert item.repair is not None and item.repair.operation == "cruxible.get"
+        assert all(alt.operation != "cruxible.claim.retire" for alt in item.repair.alternatives)

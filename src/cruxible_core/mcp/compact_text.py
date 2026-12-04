@@ -420,17 +420,46 @@ def _compact_single_repair(
                 ]
                 if ops:
                     out["alternatives"] = ops
-            elif (
-                reason == "claim_dependency_stale"
-                and len(alternatives) > 1
-                and all(
-                    isinstance(alt, Mapping) and alt.get("operation") == "cruxible.get"
+            elif reason == "claim_dependency_stale":
+                get_alts = [
+                    alt
                     for alt in alternatives
-                )
-            ):
-                # Multi-source stale rows already list every source claim in
-                # detail.stale_inputs; avoid repeating N cruxible_get commands.
-                out["alternatives"] = [{"operation": "cruxible.get"}]
+                    if isinstance(alt, Mapping) and alt.get("operation") == "cruxible.get"
+                ]
+                other_alts = [
+                    alt
+                    for alt in alternatives
+                    if isinstance(alt, Mapping) and alt.get("operation") != "cruxible.get"
+                ]
+                if len(get_alts) > 1:
+                    # Multi-source stale rows already list every source claim in
+                    # detail.stale_inputs; avoid repeating N cruxible_get commands
+                    # while keeping non-get alternatives (such as retire).
+                    compacted_others = [
+                        _compact_single_repair(
+                            alt,
+                            subject_identity=subject_identity,
+                            reason=reason,
+                            seen_templates=None,
+                            is_alternative=True,
+                        )
+                        for alt in other_alts
+                    ]
+                    out["alternatives"] = [{"operation": "cruxible.get"}, *compacted_others]
+                else:
+                    compact_alts = [
+                        _compact_single_repair(
+                            alt,
+                            subject_identity=subject_identity,
+                            reason=reason,
+                            seen_templates=None,
+                            is_alternative=True,
+                        )
+                        for alt in alternatives
+                        if isinstance(alt, Mapping)
+                    ]
+                    if compact_alts:
+                        out["alternatives"] = compact_alts
             else:
                 compact_alts = [
                     _compact_single_repair(

@@ -110,7 +110,9 @@ if TYPE_CHECKING:
 #: 22: unbounded stale-dependency detection (no 50-item/32 KiB prefix budget) and
 #: per-edge ``SOURCE`` keys so single-leaf refreshes stay O(1) and upgraded states
 #: recover any omitted stale tails.
-FORMAT = 22
+#: 23: ``claim_dependency_stale`` rows lead with ``cruxible.get`` inspect-first
+#: repairs and place ``cruxible.claim.retire`` as a secondary alternative.
+FORMAT = 23
 #: (<TEXT>, <CLAIM_ID>), and a due dispatch names its Line. A state built at 15 stores
 #: rows with the old commands and ids, so it must rebuild once. (15: subject-end entries
 #: per (end, pair) key; live key-object index.)
