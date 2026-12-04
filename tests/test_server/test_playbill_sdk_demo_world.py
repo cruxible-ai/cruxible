@@ -641,14 +641,15 @@ def test_sdk_revises_an_existing_claim_using_refs_without_dependency_drafts(
     }
     # The repair re-binds the Claim to the redrifted source (the value stays):
     # one change of the typed write on every profile, retire beside it.
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
+    expected_handle = short_claim_id(claim_id)
     assert drift.repair.operation == "cruxible.rebind"
     assert drift.repair.required_change == "rebind_or_retire_drifted_claim"
     assert drift.repair.arguments["source_id"] == "corpus.vuln-response-runbook"
-    assert drift.repair.arguments["claim_id"] == "secops.policy/patch-sla#patch_sla"
+    assert drift.repair.arguments["claim_id"] == expected_handle
     assert drift.repair.command is not None
-    assert drift.repair.command.startswith(
-        'cx.rebind("secops.policy/patch-sla#patch_sla", citation='
-    )
+    assert drift.repair.command.startswith(f'cx.rebind("{expected_handle}", citation=')
     runbook.write_text(original_runbook, encoding="utf-8")
     reverted = pb.next(expiring_within=Duration.days(count=7))
     assert not any(item.reason == "citation_drifted" for item in reverted.items)

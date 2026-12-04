@@ -1932,6 +1932,8 @@ def _claim_evidence_erased(root: Path, _monkeypatch: pytest.MonkeyPatch) -> None
     _erase(world, dry_run=False, at=_erase(world).coordinate.digest)
     _drain(instance, now=WORLD_NOW + timedelta(minutes=1))
 
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
     row = _row(instance, "claim_evidence_erased", request())
     assert row.subject_identity == "project.work_item/wi-1#severity"
     assert row.detail.get("claim") == world.claim
@@ -1939,7 +1941,7 @@ def _claim_evidence_erased(root: Path, _monkeypatch: pytest.MonkeyPatch) -> None
     assert row.severity == "warning"
     assert row.repair.operation == EXPECTED_OPERATIONS["claim_evidence_erased"]
     assert row.repair.command.startswith(
-        "cruxible rebind 'project.work_item/wi-1#severity' --citation "
+        f"cruxible rebind {short_claim_id(world.claim)} --citation "
     )
 
     # The named repair, with the fresh observation the re-binder chooses.
