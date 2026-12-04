@@ -1,0 +1,1490 @@
+"""Comprehensive service tests for F2.4 safe classified batch-repin (Astra Run 4 rules 1-4)."""
+
+from __future__ import annotations
+
+import base64
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from cruxible_client.authoring.attestations import LocalEd25519ClaimAttestationSigner
+from cruxible_client.authoring.signing import LocalEd25519ApprovalSigner
+from cruxible_client.contracts.approval_policy import ApprovalPolicy
+from cruxible_client.contracts.artifacts import ArtifactRef
+from cruxible_client.contracts.authoring.inputs import (
+    ChangeSetInput,
+    ClaimTypeInput,
+    SubjectKindInput,
+    lower_authoring_input,
+)
+from cruxible_client.contracts.authoring.models import (
+    ApprovalPolicyAuthoringPayload,
+    AttestationAuthoringPayload,
+    AuthoringClaimStatement,
+    ChangeSetAuthoringPayload,
+    ClaimAuthoringPayload,
+    ClaimTypeSuccessionDependent,
+    ClaimTypeSuccessionMember,
+    SelfSourceBody,
+    SourceAuthoringPayload,
+)
+from cruxible_client.contracts.captures import (
+    COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT,
+)
+from cruxible_client.contracts.claim_attestations import (
+    ClaimAttestation,
+    ClaimAttestationAppendRequest,
+    ClaimAttestationStatement,
+)
+from cruxible_client.contracts.claim_types import (
+    ClaimEvidenceFreshness,
+    ClaimFreshnessDuration,
+    ClaimTypeMemberDescription,
+    claim_type_path,
+    parse_claim_type,
+)
+from cruxible_client.contracts.claims import (
+    BASED_ON_CLAIM_PIN_ROLE,
+    SubjectClaimObject,
+    claim_artifact_digest,
+    claim_path,
+    claim_statement_digest,
+    parse_claim,
+)
+from cruxible_client.contracts.errors import ProposalStale
+from cruxible_client.contracts.policies import (
+    CAPTURE_CONTRACT_REF_ROLE,
+    ClaimEvidenceAdmissionPolicy,
+    ClaimEvidenceAdmissionRule,
+    ClaimResolutionPolicy,
+)
+from cruxible_client.contracts.repin import RepinRequest
+from cruxible_client.contracts.sources import (
+    SnapshotSourceSpec,
+    parse_source,
+    source_digest,
+    source_path,
+)
+from cruxible_client.contracts.subjects import parse_subject, subject_digest
+from cruxible_client.contracts.write import SnapshotEvidence, WriteRequest
+from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
+from cruxible_core.coverage.contracts import CoverageAccessProfile
+from cruxible_core.evidence.claim_reobservations import ReobservationReader
+from cruxible_core.governance.keys import GeneratedKeyMaterial
+from cruxible_core.indexes.projection import AcceptedCoordinate
+from cruxible_core.proposals.proposals import AuthenticatedActor
+from cruxible_core.runtime.instance import PlaybillInstance
+from cruxible_core.service.authoring.documents import (
+    service_activate_playbill_proposal,
+    service_submit_playbill_approval,
+)
+from cruxible_core.service.authoring.repin import service_playbill_repin
+from cruxible_core.service.authoring.write_verbs import WriteCaller, service_playbill_write
+from cruxible_core.service.discovery.next import NextRequest, service_playbill_next
+from cruxible_core.service.evidence.claim_attestations import service_append_claim_attestation
+from cruxible_core.service.proposals.review import service_prepare_playbill_approval
+from cruxible_core.storage.cas import BodyAccessContext
+from tests.core_support._identity_support import OWNER, identity_claim_type
+from tests.core_support._pair_world import (
+    APP_EXPOSURE,
+    COMPONENT,
+    INVENTORY,
+    OCCURRENCE,
+    VULN,
+    accepted,
+    create,
+    head_tree,
+    pair_world,
+)
+from tests.core_support._support import FIXED_TIMESTAMP, generate_client, initialize_local
+
+ITEM = "acme.item"
+STATUS = f"{ITEM}.status"
+NOTE = f"{ITEM}.note"
+LEVEL = f"{ITEM}.level"
+TAGS = f"{ITEM}.tags"
+FRESH_FIELD = f"{ITEM}.fresh_field"
+TWO_DOMAIN = f"{ITEM}.two_domain"
+SHELL_FIELD = f"{ITEM}.shell_field"
+SNAPSHOT_FIELD = f"{ITEM}.snapshot_field"
+
+ADMIN_CALLER = WriteCaller(actor=OWNER, may_activate=True, may_approve=True)
+
+
+def _commit_authoring(
+    instance: PlaybillInstance,
+    payload: Any,
+    *,
+    actor: AuthenticatedActor = OWNER,
+    timestamp: str | None = None,
+) -> None:
+    coord = AuthoringIntentCoordinator.for_instance(instance)
+    ts = timestamp or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    view = coord.create(actor=actor, payload=payload, canonical_timestamp=ts)
+    submitted = coord.submit(view.intent.intent_id, actor=actor)
+    assert submitted.status.proposal_id is not None, (
+        submitted.status,
+        submitted.intent.last_preflight,
+    )
+    if submitted.status.state == "ready_to_activate":
+        receipt = service_activate_playbill_proposal(
+            instance,
+            proposal_id=submitted.status.proposal_id,
+            activated_by=actor.actor_id,
+        )
+        assert getattr(receipt, "status", None) == "accepted", receipt
+
+
+def _repin_world(
+    tmp_path: Path,
+    *,
+    cosign: bool = False,
+) -> tuple[PlaybillInstance, dict[str, GeneratedKeyMaterial | None]]:
+    """Build a test instance with enum, string, many-valued, fresh, shell, and attested types."""
+
+    reviewer: GeneratedKeyMaterial | None = None
+    if cosign:
+        managed = tmp_path / "managed"
+        owner = generate_client(
+            tmp_path,
+            managed_root=managed,
+            principal_id="owner",
+            roles=("owner",),
+        )
+        reviewer = generate_client(
+            tmp_path,
+            managed_root=managed,
+            principal_id="reviewer",
+            roles=("reviewer",),
+        )
+        instance = PlaybillInstance.initialize(
+            managed,
+            instance_id="inst_repin_cosign",
+            client_principals=(owner.principal, reviewer.principal),
+            workspace_roots=(tmp_path / "workspace",),
+            timestamp=FIXED_TIMESTAMP,
+        )
+    else:
+        instance, owner = initialize_local(tmp_path)
+
+    name_ct = identity_claim_type(
+        "name",
+        value_type={"type": "string"},
+        canonical_form=("trim", "casefold"),
+        predicate=f"{ITEM}.name",
+        subject_kinds=(ITEM,),
+    )
+    both_roles_policy = ClaimEvidenceAdmissionPolicy(
+        rules=(
+            ClaimEvidenceAdmissionRule(
+                rule_id="self",
+                claim_roles=("normative", "observation"),
+                capture_contracts=(
+                    ArtifactRef(
+                        role=CAPTURE_CONTRACT_REF_ROLE,
+                        target=COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT.identity,
+                    ),
+                ),
+                admission="direct",
+                subject_binding="exact_claim_subject",
+            ),
+        )
+    )
+    status_ct = identity_claim_type(
+        "status",
+        value_type={"enum": ["draft", "active", "closed"], "type": "string"},
+        canonical_form=None,
+        predicate=STATUS,
+        subject_kinds=(ITEM,),
+    ).model_copy(
+        update={
+            "permitted_roles": ("normative", "observation"),
+            "default_role": "observation",
+            "evidence_admission_policy": both_roles_policy,
+            "member_descriptions": (
+                ClaimTypeMemberDescription(member="active", description="In active use."),
+                ClaimTypeMemberDescription(member="closed", description="No longer active."),
+                ClaimTypeMemberDescription(member="draft", description="Work in progress."),
+            ),
+        }
+    )
+    note_ct = identity_claim_type(
+        "note",
+        value_type={"type": "string"},
+        canonical_form=None,
+        predicate=NOTE,
+        subject_kinds=(ITEM,),
+    ).model_copy(
+        update={
+            "permitted_roles": ("normative", "observation"),
+            "default_role": "observation",
+            "evidence_admission_policy": both_roles_policy,
+        }
+    )
+    level_ct = identity_claim_type(
+        "level",
+        value_type={"kind": "enum", "members": ["low", "medium", "high"], "ordered": True},
+        canonical_form=None,
+        predicate=LEVEL,
+        subject_kinds=(ITEM,),
+    )
+    tags_ct = identity_claim_type(
+        "tags",
+        value_type={"type": "string"},
+        canonical_form=None,
+        cardinality="many",
+        predicate=TAGS,
+        subject_kinds=(ITEM,),
+    )
+    fresh_ct = identity_claim_type(
+        "fresh_field",
+        value_type={"type": "string"},
+        canonical_form=None,
+        predicate=FRESH_FIELD,
+        subject_kinds=(ITEM,),
+    ).model_copy(
+        update={
+            "evidence_freshness": ClaimEvidenceFreshness(
+                stale_after=ClaimFreshnessDuration(microseconds=1_000_000),
+            )
+        }
+    )
+    two_domain_ct = identity_claim_type(
+        "two_domain",
+        value_type={"type": "string"},
+        canonical_form=None,
+        predicate=TWO_DOMAIN,
+        subject_kinds=(ITEM,),
+    ).model_copy(
+        update={
+            "resolution_policy": ClaimResolutionPolicy(
+                cardinality="one",
+                eligible_verdicts=("supported",),
+                required_basis_kinds=("signature_verified",),
+                require_current=True,
+                selector="only_contender",
+            ),
+        }
+    )
+    shell_ct = identity_claim_type(
+        "shell_field",
+        value_type={"type": "string"},
+        canonical_form=None,
+        predicate=SHELL_FIELD,
+        subject_kinds=(ITEM,),
+    ).model_copy(update={"referent_sensitivity": "shell"})
+    snap_ct = identity_claim_type(
+        "snapshot_field",
+        value_type={"type": "string"},
+        canonical_form=None,
+        predicate=SNAPSHOT_FIELD,
+        subject_kinds=(ITEM,),
+    ).model_copy(
+        update={
+            "evidence_admission_policy": ClaimEvidenceAdmissionPolicy(
+                rules=(
+                    ClaimEvidenceAdmissionRule(
+                        rule_id="self-or-workspace",
+                        claim_roles=("observation",),
+                        capture_contracts=(
+                            ArtifactRef(
+                                role=CAPTURE_CONTRACT_REF_ROLE,
+                                target=COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT.identity,
+                            ),
+                        ),
+                        capture_contract_families=("workspace_file",),
+                        admission="direct",
+                        subject_binding="exact_claim_subject",
+                    ),
+                )
+            )
+        }
+    )
+    kind_input = SubjectKindInput(
+        kind="subject_kind",
+        name=ITEM,
+        keys=(f"{ITEM}.name",),
+    )
+    claim_types = (
+        name_ct,
+        status_ct,
+        note_ct,
+        level_ct,
+        tags_ct,
+        fresh_ct,
+        two_domain_ct,
+        shell_ct,
+        snap_ct,
+    )
+    change_set = lower_authoring_input(
+        ChangeSetInput(
+            kind="change_set",
+            rationale="Declare repin test vocabulary.",
+            members=(
+                kind_input,
+                *(ClaimTypeInput(kind="claim_type", claim_type=ct) for ct in claim_types),
+            ),
+        )
+    )
+    _commit_authoring(instance, change_set)
+
+    if cosign:
+        _commit_authoring(
+            instance,
+            ApprovalPolicyAuthoringPayload(
+                approval_policy=ApprovalPolicy(mode="independent_approval_required")
+            ),
+        )
+
+    return instance, {"owner": owner, "reviewer": reviewer}
+
+
+def _sign_claim_attestation(
+    instance: PlaybillInstance,
+    key: GeneratedKeyMaterial,
+    claim_id: str,
+    root: Path,
+    *,
+    stance: str = "support",
+) -> ClaimAttestation:
+    coord = AcceptedCoordinate.from_internal(instance.accepted_coordinate())
+    tree = instance.tree_at(coord.git_oid)
+    claim = parse_claim(tree[claim_path(claim_id)], path=claim_path(claim_id))
+    subj_path = claim.statement.subject.artifact_path
+    subj_digest = subject_digest(parse_subject(tree[subj_path], path=subj_path)).tagged
+    obj_digest = None
+    if isinstance(claim.statement.object, SubjectClaimObject):
+        obj_path = claim.statement.object.address.artifact_path
+        obj_digest = subject_digest(parse_subject(tree[obj_path], path=obj_path)).tagged
+    evidence_captures = tuple(
+        sorted(
+            {c.capture_digest for c in claim.backing.citations if c.role == "evidence"},
+            key=lambda item: item.encode("ascii"),
+        )
+    )
+    stmt = ClaimAttestationStatement(
+        instance_id=instance.descriptor.instance_id,
+        referent_coordinate=coord,
+        claim_identity=claim.identity,
+        claim_artifact_digest=claim_artifact_digest(claim).tagged,
+        claim_statement_digest=claim_statement_digest(claim.statement).tagged,
+        subject_shell_digest=subj_digest,
+        object_shell_digest=obj_digest,
+        attesting_principal_id=key.principal.principal_id,
+        signing_key_digest=key.principal.public_key_digest,
+        attestation_basis="examined_existing",
+        stance=stance,  # type: ignore[arg-type]
+        cited_capture_digests=evidence_captures,
+        attested_at=datetime.now(UTC),
+    )
+    signer = LocalEd25519ClaimAttestationSigner.open(
+        signer=key.principal.principal_id,
+        signing_key_id=key.principal.public_key_digest,
+        private_key_path=key.private_key_path,
+        expected_public_key=key.principal.public_key,
+        forbidden_roots=(root / "workspace", instance.root),
+    )
+    return signer.sign_claim_attestation_v2(stmt)
+
+
+def _w(instance: PlaybillInstance, *changes: dict[str, Any], because: str = "Write state.") -> Any:
+    return accepted(
+        service_playbill_write(
+            instance,
+            request=WriteRequest.model_validate(
+                {"changes": list(changes), "because": because, "full_ids": True}
+            ),
+            caller=ADMIN_CALLER,
+        )
+    )
+
+
+def _set_claim(
+    instance: PlaybillInstance,
+    subject: str,
+    field: str,
+    value: Any,
+    *,
+    based_on: list[str] | None = None,
+    role: str | None = None,
+    contend: bool = False,
+    evidence: Any = None,
+    because: str = "Set claim.",
+) -> str:
+    change: dict[str, Any] = {
+        "op": "set",
+        "subject": subject,
+        "field": field,
+        "value": value,
+        "contend": contend,
+    }
+    if based_on is not None:
+        change["based_on"] = based_on
+    if role is not None:
+        change["role"] = role
+    if evidence is not None:
+        change["evidence"] = evidence
+    outcome = _w(instance, change, because=because)
+    return next(
+        item.claim.removeprefix("Claim:")
+        for item in outcome.changes
+        if item.op == "set" and item.claim is not None
+    )
+
+
+def _create_item(instance: PlaybillInstance, name: str) -> str:
+    outcome = _w(instance, create("x", ITEM, name), because=f"Create {name}.")
+    subj = next(item.subject for item in outcome.changes if item.op == "create")
+    assert subj is not None
+    return subj
+
+
+def _read_claim(instance: PlaybillInstance, claim_id: str) -> Any:
+    from cruxible_client.contracts.claim_handles import CLAIM_FULL_RE
+    from cruxible_core.service.claims.claim_refs import resolve_claim_ref
+
+    bare = claim_id.removeprefix("Claim:")
+    full = (
+        bare
+        if CLAIM_FULL_RE.fullmatch(bare)
+        else resolve_claim_ref(
+            instance, instance.accepted_coordinate(), bare, require_live=False
+        ).claim_id
+    )
+    path = claim_path(full)
+    return parse_claim(head_tree(instance)[path], path=path)
+
+
+def _based_on_map(instance: PlaybillInstance, claim_id: str) -> dict[str, str]:
+    claim = _read_claim(instance, claim_id)
+    return {
+        pin.target.name: pin.artifact_digest
+        for pin in claim.pins
+        if pin.role == BASED_ON_CLAIM_PIN_ROLE
+    }
+
+
+def _repin(instance: PlaybillInstance, **kwargs: Any) -> Any:
+    kwargs.setdefault("because", "Repin stale based-on pins.")
+    kwargs.setdefault("full_ids", True)
+    req = RepinRequest(**kwargs)
+    return service_playbill_repin(instance, request=req, caller=ADMIN_CALLER)
+
+
+def _revise_claim_meaning_preserving(
+    instance: PlaybillInstance,
+    claim_id: str,
+    *,
+    because: str = "Re-assert same meaning with fresh evidence.",
+    role: str | None = None,
+    qualifier: str | None = "__KEEP__",
+    effective_from: datetime | None = None,
+    effective_until: datetime | None = None,
+    change_effective: bool = False,
+) -> str:
+    """Create a real new Claim revision on the same Claim identity with different backing."""
+
+    old = _read_claim(instance, claim_id)
+    stmt = old.statement
+    new_stmt = AuthoringClaimStatement(
+        subject=stmt.subject,
+        predicate=stmt.predicate,
+        qualifier=stmt.qualifier if qualifier == "__KEEP__" else qualifier,
+        object=stmt.object,
+        role=role if role is not None else stmt.role,
+        effective_from=effective_from if change_effective else stmt.effective_from,
+        effective_until=effective_until if change_effective else stmt.effective_until,
+    )
+    body = f"Updated backing note: {because}".encode()
+    payload = ChangeSetAuthoringPayload(
+        members=(
+            ClaimAuthoringPayload(
+                statement=new_stmt,
+                rationale=because,
+                source=SelfSourceBody(content_base64=base64.b64encode(body).decode("ascii")),
+                revises=old.identity.name,
+            ),
+        ),
+        rationale=because,
+    )
+    _commit_authoring(instance, payload)
+    return claim_artifact_digest(_read_claim(instance, claim_id)).tagged
+
+
+# ---------------------------------------------------------------------------
+# Rule 1: Classify meaning as well as value
+# ---------------------------------------------------------------------------
+
+
+def test_rule1_meaning_preserving_repin_all_modes_and_idempotent_retry(tmp_path: Path) -> None:
+    instance, _keys = _repin_world(tmp_path)
+    up_sub = _create_item(instance, "upstream")
+    d1_sub = _create_item(instance, "down-one")
+    d2_sub = _create_item(instance, "down-two")
+    d3_sub = _create_item(instance, "down-three")
+
+    up_id = _set_claim(instance, up_sub, "status", "active")
+    d1_id = _set_claim(instance, d1_sub, "note", "depends 1", based_on=[up_id])
+    d2_id = _set_claim(instance, d2_sub, "note", "depends 2", based_on=[up_id])
+    d3_id = _set_claim(instance, d3_sub, "note", "depends 3", based_on=[up_id])
+
+    new_up_digest = _revise_claim_meaning_preserving(instance, up_id)
+
+    # Dry-run writes nothing and previews exact classification.
+    head_before = instance.accepted_coordinate().git_oid
+    preview = _repin(instance, targets=(d1_id,), dry_run=True)
+    assert preview.status == "would_accept"
+    assert instance.accepted_coordinate().git_oid == head_before
+    assert [item.claim for item in preview.repinned] == [d1_id]
+    assert preview.repinned[0].repinned_edges[0].classification == "value_unchanged"
+
+    # 1. Repin by Claim ID.
+    out1 = _repin(instance, targets=(d1_id,))
+    assert out1.status == "accepted"
+    assert _based_on_map(instance, d1_id) == {up_id: new_up_digest}
+
+    # 2. Repin by slot (kind/id#field).
+    out2 = _repin(instance, targets=(f"{d2_sub}#note",))
+    assert out2.status == "accepted"
+    assert _based_on_map(instance, d2_id) == {up_id: new_up_digest}
+
+    # 3. Repin by whole Subject ref (mechanical mode).
+    out3 = _repin(instance, targets=(d3_sub,))
+    assert out3.status == "accepted"
+    assert _based_on_map(instance, d3_id) == {up_id: new_up_digest}
+
+    # Retry after acceptance yields unchanged with zero writes.
+    head_after = instance.accepted_coordinate().git_oid
+    retry = _repin(instance, all_stale=True)
+    assert retry.status == "unchanged"
+    assert retry.repinned == ()
+    assert retry.blocked == ()
+    assert instance.accepted_coordinate().git_oid == head_after
+
+
+def test_rule1_canonical_value_change_requires_unambiguous_claim_target(tmp_path: Path) -> None:
+    instance, _keys = _repin_world(tmp_path)
+    up_sub = _create_item(instance, "up")
+    down_sub = _create_item(instance, "down")
+
+    up_id = _set_claim(instance, up_sub, "status", "draft")
+    down_id = _set_claim(instance, down_sub, "note", "judgment", based_on=[up_id])
+
+    # Change upstream canonical value: draft -> active.
+    _set_claim(instance, up_sub, "status", "active", because="Promote upstream to active.")
+    new_up_digest = claim_artifact_digest(_read_claim(instance, up_id)).tagged
+
+    # Bulk all_stale=True MUST NOT repin value_changed.
+    bulk = _repin(instance, all_stale=True)
+    assert bulk.status == "unchanged"
+    assert bulk.repinned == ()
+    assert len(bulk.blocked) == 1
+    assert bulk.blocked[0].claim == down_id
+    assert bulk.blocked[0].classification == "value_changed"
+    assert bulk.blocked[0].edges[0].reason == "canonical_value_changed"
+
+    # Explicit target without allow_value_changed refuses.
+    refused_no_flag = _repin(instance, targets=(down_id,))
+    assert refused_no_flag.refused
+    assert refused_no_flag.refusal is not None
+    assert refused_no_flag.refusal.code == "cruxible.repin.value_changed"
+
+    # Whole-Subject expansion with allow_value_changed=True ALWAYS refuses.
+    refused_subject = _repin(instance, targets=(down_sub,), allow_value_changed=True)
+    assert refused_subject.refused
+    assert refused_subject.refusal is not None
+    assert refused_subject.refusal.code == "cruxible.repin.value_changed_requires_claim_target"
+
+    # all_stale=True with allow_value_changed=True ALWAYS refuses.
+    refused_bulk = _repin(instance, all_stale=True, allow_value_changed=True)
+    assert refused_bulk.refused
+    assert refused_bulk.refusal is not None
+    assert refused_bulk.refusal.code == "cruxible.repin.value_changed_requires_claim_target"
+
+    # from_upstream with allow_value_changed=True ALWAYS refuses.
+    refused_from = _repin(instance, from_upstream=up_id, allow_value_changed=True)
+    assert refused_from.refused
+    assert refused_from.refusal is not None
+    assert refused_from.refusal.code == "cruxible.repin.value_changed_requires_claim_target"
+
+    # Multi-Claim slot with allow_value_changed=True refuses as ambiguous.
+    _w(
+        instance,
+        {"op": "add", "subject": down_sub, "field": "tags", "value": "t1", "based_on": [up_id]},
+        {"op": "add", "subject": down_sub, "field": "tags", "value": "t2", "based_on": [up_id]},
+    )
+    refused_multi_slot = _repin(instance, targets=(f"{down_sub}#tags",), allow_value_changed=True)
+    assert refused_multi_slot.refused
+    assert refused_multi_slot.refusal is not None
+    assert refused_multi_slot.refusal.code == "cruxible.repin.value_changed_requires_claim_target"
+
+    # Unambiguous single Claim target with allow_value_changed=True succeeds!
+    accepted_out = _repin(instance, targets=(down_id,), allow_value_changed=True)
+    assert accepted_out.status == "accepted"
+    assert _based_on_map(instance, down_id) == {up_id: new_up_digest}
+    assert accepted_out.repinned[0].repinned_edges[0].classification == "value_changed"
+
+
+def test_rule1_semantic_changes_with_identical_literal_route_to_value_changed(
+    tmp_path: Path,
+) -> None:
+    """Enum member meaning, role, qualifier, and effective interval changes -> value_changed."""
+
+    instance, _keys = _repin_world(tmp_path)
+    s_enum_changed = _create_item(instance, "enum-changed")
+    s_enum_same = _create_item(instance, "enum-same")
+    s_role = _create_item(instance, "role-up")
+    s_qual = _create_item(instance, "qual-up")
+    s_eff = _create_item(instance, "eff-up")
+    d_enum_changed = _create_item(instance, "dep-enum-changed")
+    d_enum_same = _create_item(instance, "dep-enum-same")
+    d_role = _create_item(instance, "dep-role")
+    d_qual = _create_item(instance, "dep-qual")
+    d_eff = _create_item(instance, "dep-eff")
+
+    # Upstream Claims before semantic revisions.
+    u_active = _set_claim(instance, s_enum_changed, "status", "active")
+    u_draft = _set_claim(instance, s_enum_same, "status", "draft")
+    u_role = _set_claim(instance, s_role, "note", "same text", role="observation")
+    u_qual = _set_claim(instance, s_qual, "note", "same text")
+    u_eff = _set_claim(instance, s_eff, "note", "same text")
+
+    # Downstreams pinning each upstream.
+    c_enum_changed = _set_claim(instance, d_enum_changed, "note", "j1", based_on=[u_active])
+    c_enum_same = _set_claim(instance, d_enum_same, "note", "j2", based_on=[u_draft])
+    c_role = _set_claim(instance, d_role, "note", "j3", based_on=[u_role])
+    c_qual = _set_claim(instance, d_qual, "note", "j4", based_on=[u_qual])
+    c_eff = _set_claim(instance, d_eff, "note", "j5", based_on=[u_eff])
+
+    # 1. Revise ClaimType STATUS changing ONLY the member_description of "active"
+    # (leaving "draft" unchanged!), carrying both live Claims u_active and u_draft.
+    ct_raw = head_tree(instance)[claim_type_path(STATUS)]
+    old_ct = parse_claim_type(ct_raw, path=claim_type_path(STATUS))
+    new_ct = old_ct.model_copy(
+        update={
+            "member_descriptions": (
+                ClaimTypeMemberDescription(
+                    member="active",
+                    description="Production-critical active deployment.",
+                ),
+                ClaimTypeMemberDescription(member="closed", description="No longer active."),
+                ClaimTypeMemberDescription(member="draft", description="Work in progress."),
+            ),
+            "lifecycle": old_ct.lifecycle.model_copy(update={"predecessor_digest": None}),
+        }
+    )
+    from cruxible_client.contracts.claim_types import claim_type_digest
+
+    old_ct_digest = claim_type_digest(old_ct).tagged
+    new_ct = new_ct.model_copy(
+        update={
+            "lifecycle": old_ct.lifecycle.model_copy(update={"predecessor_digest": old_ct_digest})
+        }
+    )
+    _commit_authoring(
+        instance,
+        ChangeSetAuthoringPayload(
+            members=(
+                ClaimTypeSuccessionMember(
+                    successor=new_ct,
+                    dependents=tuple(
+                        sorted(
+                            (
+                                ClaimTypeSuccessionDependent(
+                                    identity=_read_claim(instance, u_active).identity,
+                                    disposition="successor",
+                                ),
+                                ClaimTypeSuccessionDependent(
+                                    identity=_read_claim(instance, u_draft).identity,
+                                    disposition="successor",
+                                ),
+                            ),
+                            key=lambda dep: dep.identity.qualified.encode("utf-8"),
+                        )
+                    ),
+                ),
+            ),
+            rationale="Redefine active enum member meaning.",
+        ),
+    )
+
+    # 2. Revise u_role: same literal, role observation -> normative.
+    _revise_claim_meaning_preserving(instance, u_role, role="normative", because="Change role.")
+    # 3. Revise u_qual: same literal, qualifier None -> "prod".
+    _revise_claim_meaning_preserving(
+        instance, u_qual, qualifier="prod", because="Narrow qualifier."
+    )
+    # 4. Revise u_eff: same literal, effective interval added.
+    now = datetime.now(UTC)
+    _revise_claim_meaning_preserving(
+        instance,
+        u_eff,
+        effective_from=now - timedelta(hours=1),
+        effective_until=now + timedelta(days=7),
+        change_effective=True,
+        because="Add effective window.",
+    )
+
+    # Run bulk all_stale=True:
+    # ONLY c_enum_same (whose pinned enum member "draft" kept identical meaning) may repin!
+    # All four semantic-change downstreams MUST be blocked as value_changed!
+    bulk = _repin(instance, all_stale=True)
+    assert bulk.status == "accepted"
+    assert [item.claim for item in bulk.repinned] == [c_enum_same]
+    blocked_by_id = {item.claim: item for item in bulk.blocked}
+    assert set(blocked_by_id) == {c_enum_changed, c_role, c_qual, c_eff}
+    assert blocked_by_id[c_enum_changed].classification == "value_changed"
+    assert blocked_by_id[c_enum_changed].edges[0].reason == "enum_member_meaning_changed"
+    assert blocked_by_id[c_role].edges[0].reason == "role_changed"
+    assert blocked_by_id[c_qual].edges[0].reason == "qualifier_changed"
+    assert blocked_by_id[c_eff].edges[0].reason == "effective_interval_changed"
+
+
+def test_rule1_retired_contested_nonsupported_and_unverified_always_refused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    instance, _keys = _repin_world(tmp_path)
+    s_ret = _create_item(instance, "up-ret")
+    s_con = _create_item(instance, "up-con")
+    s_unv = _create_item(instance, "up-unv")
+    s_d = _create_item(instance, "down-grp")
+
+    u_ret = _set_claim(instance, s_ret, "note", "will retire")
+    u_con = _set_claim(instance, s_con, "note", "contender A")
+    u_unv = _set_claim(instance, s_unv, "note", "history check")
+
+    d_ret = _set_claim(instance, _create_item(instance, "d-ret"), "note", "x", based_on=[u_ret])
+    d_con = _set_claim(instance, _create_item(instance, "d-con"), "note", "x", based_on=[u_con])
+    d_unv = _set_claim(instance, s_d, "note", "x", based_on=[u_unv])
+
+    # Retire u_ret.
+    _w(instance, {"op": "retire", "target": u_ret, "reason": "was-rescinded"})
+    # Contest u_con by adding a contending value in the same single-valued slot.
+    _set_claim(instance, s_con, "note", "contender B", contend=True)
+    # Revise u_unv (we will simulate missing historical proof below).
+    _revise_claim_meaning_preserving(instance, u_unv)
+
+    # Retired upstream: always refused, even with allow_value_changed=True.
+    out_ret = _repin(instance, targets=(d_ret,), allow_value_changed=True)
+    assert out_ret.refused
+    assert out_ret.refusal is not None
+    assert out_ret.refusal.code == "cruxible.repin.retired_or_unverified"
+    assert out_ret.blocked[0].classification == "retired_or_unverified"
+
+    # Contested upstream: always refused, even with allow_value_changed=True.
+    out_con = _repin(instance, targets=(d_con,), allow_value_changed=True)
+    assert out_con.refused
+    assert out_con.refusal is not None
+    assert out_con.refusal.code == "cruxible.repin.retired_or_unverified"
+    assert out_con.blocked[0].edges[0].reason == "upstream_contested"
+
+    # Missing historical proof: always refused, even with allow_value_changed=True.
+    monkeypatch.setattr(
+        "cruxible_core.service.authoring.repin._historical_claim",
+        lambda *_a, **_kw: None,
+    )
+    out_unv = _repin(instance, targets=(d_unv,), allow_value_changed=True)
+    assert out_unv.refused
+    assert out_unv.refusal is not None
+    assert out_unv.refusal.code == "cruxible.repin.retired_or_unverified"
+    assert out_unv.blocked[0].edges[0].reason == "historical_proof_missing"
+
+
+# ---------------------------------------------------------------------------
+# Rule 2: Per-Claim all-or-nothing eligibility & based-on-only scope
+# ---------------------------------------------------------------------------
+
+
+def test_rule2_any_blocked_edge_leaves_claim_untouched_including_from_upstream(
+    tmp_path: Path,
+) -> None:
+    instance, _keys = _repin_world(tmp_path)
+    u1_sub = _create_item(instance, "u1")
+    u2_sub = _create_item(instance, "u2")
+    clean_sub = _create_item(instance, "clean")
+    mixed_sub = _create_item(instance, "mixed")
+
+    u1 = _set_claim(instance, u1_sub, "status", "active")
+    u2 = _set_claim(instance, u2_sub, "status", "draft")
+    clean_dep = _set_claim(instance, clean_sub, "note", "clean", based_on=[u1])
+    mixed_dep = _set_claim(instance, mixed_sub, "note", "mixed", based_on=[u1, u2])
+
+    u1_new = _revise_claim_meaning_preserving(instance, u1)
+    # u2 changes value -> blocked for mechanical repin.
+    _set_claim(instance, u2_sub, "status", "closed", because="Close u2.")
+
+    mixed_digest_before = claim_artifact_digest(_read_claim(instance, mixed_dep)).tagged
+    # Under --from-upstream u1: clean_dep repins, mixed_dep MUST remain untouched!
+    out = _repin(instance, from_upstream=u1)
+    assert out.status == "accepted"
+    assert [item.claim for item in out.repinned] == [clean_dep]
+    assert _based_on_map(instance, clean_dep) == {u1: u1_new}
+    assert [item.claim for item in out.blocked] == [mixed_dep]
+    assert claim_artifact_digest(_read_claim(instance, mixed_dep)).tagged == mixed_digest_before
+
+
+def test_rule2_clears_based_on_while_preserving_unobserved_subject_end_on_same_row(
+    tmp_path: Path,
+) -> None:
+    """Repaired based-on edges clear while subject_end_unobserved on the same next row remains."""
+
+    instance = pair_world(tmp_path)
+    built = _w(
+        instance,
+        create("c", COMPONENT, "pkg:maven/log4j-core@2.14.1"),
+        create("i", INVENTORY, "web"),
+        create("v", VULN, "CVE-2021-44832"),
+        create("o", OCCURRENCE, {"inventory": {"created": "i"}, "component": {"created": "c"}}),
+        {"op": "set", "subject": {"created": "o"}, "field": "scope", "value": "required"},
+        create(
+            "a",
+            APP_EXPOSURE,
+            {"occurrence": {"created": "o"}, "vulnerability": {"created": "v"}},
+        ),
+    )
+    comp = next(
+        item.subject
+        for item in built.changes
+        if item.op == "create" and item.subject and item.subject.startswith(COMPONENT)
+    )
+    vuln = next(
+        item.subject
+        for item in built.changes
+        if item.op == "create" and item.subject and item.subject.startswith(VULN)
+    )
+    occ = next(
+        item.subject
+        for item in built.changes
+        if item.op == "create" and item.subject and item.subject.startswith(OCCURRENCE)
+    )
+    app_exp = next(
+        item.subject
+        for item in built.changes
+        if item.op == "create" and item.subject and item.subject.startswith(APP_EXPOSURE)
+    )
+    scope_id = next(
+        item.claim.removeprefix("Claim:")
+        for item in built.changes
+        if item.op == "set" and item.field == "scope"
+    )
+    # Add an observation on component so retiring it makes component an unobserved end of occ.
+    end_obs = (
+        _w(
+            instance,
+            {"op": "add", "subject": comp, "field": "affected_by", "value": vuln},
+        )
+        .changes[0]
+        .claim.removeprefix("Claim:")
+    )
+
+    # Place judgment on occ with based-on a separate upstream Claim on app_exp!
+    up_just = (
+        _w(
+            instance,
+            {
+                "op": "set",
+                "subject": app_exp,
+                "field": "justification",
+                "value": "component_not_present",
+            },
+        )
+        .changes[0]
+        .claim.removeprefix("Claim:")
+    )
+
+    # Revise scope_id on occ to pin up_just via based_on.
+    _w(
+        instance,
+        {
+            "op": "set",
+            "subject": occ,
+            "field": "scope",
+            "value": "required",
+            "based_on": [up_just],
+        },
+        because="Pin scope based on app exposure justification.",
+    )
+
+    # 1. Retire component's only non-key observation -> subject_end_unobserved on scope_id!
+    _w(instance, {"op": "retire", "target": end_obs, "reason": "was-rescinded"})
+    # 2. Meaning-preserving revision of up_just -> stale based-on pin on scope_id!
+    new_up_digest = _revise_claim_meaning_preserving(instance, up_just)
+
+    def _stale_inputs_for(cid: str) -> list[dict[str, Any]]:
+        res = service_playbill_next(
+            instance,
+            request=NextRequest(
+                evaluation_time=datetime.now(UTC),
+                access_profile=CoverageAccessProfile(profile_id="owner"),
+                full_ids=True,
+            ),
+        )
+        rows = [
+            item
+            for item in res.items
+            if item.reason == "claim_dependency_stale" and item.subject_identity == f"Claim:{cid}"
+        ]
+        assert len(rows) == 1
+        return list(rows[0].detail["stale_inputs"])
+
+    before_inputs = _stale_inputs_for(scope_id)
+    assert any(entry.get("pin_role") == BASED_ON_CLAIM_PIN_ROLE for entry in before_inputs)
+    assert any(
+        "cruxible.impact.subject_end_unobserved" in entry.get("impact_reasons", ())
+        for entry in before_inputs
+    )
+
+    # Repin clears ONLY the based-on edge; subject_end_unobserved MUST remain on the same row!
+    out = _repin(instance, all_stale=True)
+    assert out.status == "accepted"
+    assert [item.claim for item in out.repinned] == [scope_id]
+    assert _based_on_map(instance, scope_id) == {up_just: new_up_digest}
+
+    after_inputs = _stale_inputs_for(scope_id)
+    assert not any(entry.get("pin_role") == BASED_ON_CLAIM_PIN_ROLE for entry in after_inputs)
+    assert any(
+        "cruxible.impact.subject_end_unobserved" in entry.get("impact_reasons", ())
+        for entry in after_inputs
+    )
+
+
+# ---------------------------------------------------------------------------
+# Rule 3: Preserve complete backing, check own evidence, attestations, governance
+# ---------------------------------------------------------------------------
+
+
+def test_rule3_preserves_complete_statement_backing_citations_and_no_reobservations(
+    tmp_path: Path,
+) -> None:
+    instance, _keys = _repin_world(tmp_path)
+    up_sub = _create_item(instance, "up")
+    keep_sub = _create_item(instance, "keep")
+    down_sub = _create_item(instance, "down")
+
+    up_id = _set_claim(instance, up_sub, "status", "active")
+    keep_id = _set_claim(instance, keep_sub, "status", "draft")
+    down_id = _set_claim(
+        instance,
+        down_sub,
+        "shell_field",
+        "exact preserved value",
+        based_on=[up_id, keep_id],
+    )
+    before = _read_claim(instance, down_id)
+    keep_digest = claim_artifact_digest(_read_claim(instance, keep_id)).tagged
+
+    new_up_digest = _revise_claim_meaning_preserving(instance, up_id)
+
+    out = _repin(instance, targets=(down_id,))
+    assert out.status == "accepted"
+
+    after = _read_claim(instance, down_id)
+    # Complete statement, backing, citations, source_mappings, referent_context preserved!
+    assert after.statement == before.statement
+    assert after.backing == before.backing
+    assert after.backing.citations == before.backing.citations
+    assert after.backing.capture_digests == before.backing.capture_digests
+    assert after.backing.source_mappings == before.backing.source_mappings
+    assert after.backing.referent_context == before.backing.referent_context
+    # Non-based-on pins identical; non-stale based-on pin kept; stale based-on pin updated.
+    before_non_based = [p for p in before.pins if p.role != BASED_ON_CLAIM_PIN_ROLE]
+    after_non_based = [p for p in after.pins if p.role != BASED_ON_CLAIM_PIN_ROLE]
+    assert after_non_based == before_non_based
+    assert _based_on_map(instance, down_id) == {up_id: new_up_digest, keep_id: keep_digest}
+    # Zero re-observations manufactured.
+    assert ReobservationReader.of(instance).sequence(down_id) == 0
+
+
+def test_rule3_blocks_stale_evidence_and_snapshot_drift_and_version_bound_attestation_loss(
+    tmp_path: Path,
+) -> None:
+    instance, keys = _repin_world(tmp_path)
+    up_sub = _create_item(instance, "up")
+    stale_sub = _create_item(instance, "stale-claim")
+    snap_sub = _create_item(instance, "snap-claim")
+    att_parent_sub = _create_item(instance, "att-parent")
+    att_child_sub = _create_item(instance, "att-child")
+
+    up_id = _set_claim(instance, up_sub, "status", "active")
+
+    # 1. Claim whose own evidence expires (stale_after = 1s; we backdate its capture/observed_at).
+    stale_id = _set_claim(instance, stale_sub, "fresh_field", "aged", based_on=[up_id])
+
+    # 2. Claim backed by a governed snapshot that subsequently drifts.
+    snap_bytes_v1 = b"alpha: 100\nbeta: 200\n"
+    snap_body_v1 = instance.body_store().store(snap_bytes_v1)
+    _commit_authoring(
+        instance,
+        ChangeSetAuthoringPayload(
+            members=(
+                SourceAuthoringPayload(
+                    source_id="snap-doc",
+                    media_type="text/plain",
+                    spec=SnapshotSourceSpec(
+                        body_digest=snap_body_v1.digest,
+                        byte_length=snap_body_v1.byte_length,
+                        label="doc.txt",
+                    ),
+                ),
+            ),
+            rationale="Register snapshot v1.",
+        ),
+    )
+    snap_id = _set_claim(
+        instance,
+        snap_sub,
+        "snapshot_field",
+        "100",
+        based_on=[up_id],
+        evidence=SnapshotEvidence(source_id="snap-doc", anchor="alpha: 100"),
+    )
+    # Replace snapshot body so snap_id's anchor drifts!
+    snap_bytes_v2 = b"alpha: 999\nbeta: 200\n"
+    snap_body_v2 = instance.body_store().store(snap_bytes_v2)
+    prev_snap = parse_source(
+        head_tree(instance)[source_path("snap-doc")], path=source_path("snap-doc")
+    )
+    _commit_authoring(
+        instance,
+        ChangeSetAuthoringPayload(
+            members=(
+                SourceAuthoringPayload(
+                    source_id="snap-doc",
+                    media_type="text/plain",
+                    spec=SnapshotSourceSpec(
+                        body_digest=snap_body_v2.digest,
+                        byte_length=snap_body_v2.byte_length,
+                        label="doc.txt",
+                    ),
+                    replace=True,
+                    predecessor_digest=source_digest(prev_snap).tagged,
+                ),
+            ),
+            rationale="Update snapshot v2 so anchor drifts.",
+        ),
+    )
+
+    # 3. Claim requiring 2 supporting control domains: 1 self Capture + 1 version-bound
+    # accepted ClaimAttestation. Current revision is supported, BUT an authored successor
+    # loses the version-bound attestation and would become uncovered!
+    # Also attach a healthy grandchild resting on att_parent to prove att_parent is NOT
+    # allowed to serve as an intermediate in the chain!
+    att_parent_id = _set_claim(instance, att_parent_sub, "two_domain", "attested", based_on=[up_id])
+    owner_key = keys["owner"]
+    assert owner_key is not None
+    signed_att = _sign_claim_attestation(
+        instance, owner_key, att_parent_id, tmp_path, stance="support"
+    )
+    _commit_authoring(instance, AttestationAuthoringPayload(attestation=signed_att))
+
+    att_child_id = _set_claim(
+        instance, att_child_sub, "note", "grandchild", based_on=[att_parent_id]
+    )
+
+    # Wait past stale_id's 1s freshness horizon, then do meaning-preserving revision of up_id.
+    import time
+
+    time.sleep(1.1)
+    _revise_claim_meaning_preserving(instance, up_id)
+
+    out = _repin(instance, all_stale=True)
+    assert out.status == "unchanged"
+    assert out.repinned == ()
+    blocked = {item.claim: item for item in out.blocked}
+    assert blocked[stale_id].reason == "claim_evidence_stale"
+    assert blocked[snap_id].reason == "citation_drifted"
+    assert blocked[att_parent_id].reason == "successor_loses_support"
+    assert blocked[att_child_id].reason == "upstream_blocked"
+    assert att_parent_id in blocked[att_child_id].blocked_by_claims
+
+
+def test_rule3_blocks_contradicting_door_attestation(tmp_path: Path) -> None:
+    instance, keys = _repin_world(tmp_path)
+    up_sub = _create_item(instance, "up")
+    down_sub = _create_item(instance, "down")
+    up_id = _set_claim(instance, up_sub, "status", "active")
+    down_id = _set_claim(instance, down_sub, "note", "challenged", based_on=[up_id])
+
+    # Append a contradicting examined_existing door attestation on down_id.
+    owner_key = keys["owner"]
+    assert owner_key is not None
+    signed = _sign_claim_attestation(instance, owner_key, down_id, tmp_path, stance="contradict")
+    service_append_claim_attestation(
+        instance,
+        request=ClaimAttestationAppendRequest(attestation=signed),
+        actor_id="owner",
+    )
+
+    _revise_claim_meaning_preserving(instance, up_id)
+
+    out = _repin(instance, targets=(down_id,))
+    assert out.refused
+    assert out.refusal is not None
+    assert out.refusal.code == "cruxible.repin.contradicting_evidence"
+
+
+def test_rule3_cosign_independent_reviewer_approval_and_replan_if_inputs_move(
+    tmp_path: Path,
+) -> None:
+    instance, keys = _repin_world(tmp_path, cosign=True)
+    reviewer_key = keys["reviewer"]
+    assert reviewer_key is not None
+    reviewer_signer = LocalEd25519ApprovalSigner.open(
+        signer_id="reviewer",
+        private_key_path=reviewer_key.private_key_path,
+        expected_public_key=reviewer_key.principal.public_key,
+        forbidden_roots=(tmp_path / "workspace", instance.root),
+    )
+
+    def _approve_and_activate(proposal_id: str, *, reviewed_digest: str | None = None) -> Any:
+        challenge = service_prepare_playbill_approval(
+            instance,
+            proposal_id=proposal_id,
+            signer_id="reviewer",
+            access=BodyAccessContext(principal_id="reviewer"),
+            reviewed_candidate_digest=reviewed_digest,
+        )
+        approval = reviewer_signer.sign(challenge.statement)
+        return service_submit_playbill_approval(
+            instance,
+            proposal_id=challenge.proposal_id,
+            attestation=approval,
+            authenticated_submitter="reviewer",
+            activate_when_complete=True,
+            may_activate=True,
+            reviewed_candidate_digest=reviewed_digest,
+        )
+
+    def _cosigned_write(*changes: dict[str, Any], because: str = "Cosigned write.") -> Any:
+        out = service_playbill_write(
+            instance,
+            request=WriteRequest(changes=tuple(changes), because=because, full_ids=True),  # type: ignore[arg-type]
+            caller=ADMIN_CALLER,
+        )
+        assert out.status == "awaiting_approval"
+        assert out.proposal is not None
+        receipt = _approve_and_activate(out.proposal.proposal_id)
+        assert getattr(receipt, "activation", None) is not None, receipt
+        assert receipt.activation.status == "accepted", receipt
+        return out
+
+    up_sub = _cosigned_write(create("u", ITEM, "up")).changes[0].subject
+    down_sub = _cosigned_write(create("d", ITEM, "down")).changes[0].subject
+    assert up_sub is not None and down_sub is not None
+    up_id = (
+        _cosigned_write({"op": "set", "subject": up_sub, "field": "status", "value": "active"})
+        .changes[0]
+        .claim
+    )
+    assert up_id is not None
+    down_id = (
+        _cosigned_write(
+            {"op": "set", "subject": down_sub, "field": "note", "value": "dep", "based_on": [up_id]}
+        )
+        .changes[0]
+        .claim
+    )
+    assert down_id is not None
+
+    # Meaning-preserving revision of up_id under cosign.
+    old_up = _read_claim(instance, up_id)
+    coord = AuthoringIntentCoordinator.for_instance(instance)
+    body1 = b"Fresh review backing v2."
+    view = coord.create(
+        actor=OWNER,
+        payload=ChangeSetAuthoringPayload(
+            members=(
+                ClaimAuthoringPayload(
+                    statement=AuthoringClaimStatement(
+                        subject=old_up.statement.subject,
+                        predicate=old_up.statement.predicate,
+                        qualifier=old_up.statement.qualifier,
+                        object=old_up.statement.object,
+                        role=old_up.statement.role,
+                    ),
+                    rationale="Re-assert v2.",
+                    source=SelfSourceBody(content_base64=base64.b64encode(body1).decode("ascii")),
+                    revises=up_id,
+                ),
+            ),
+            rationale="Re-assert v2.",
+        ),
+        canonical_timestamp=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+    )
+    sub = coord.submit(view.intent.intent_id, actor=OWNER)
+    assert sub.status.proposal_id is not None
+    _approve_and_activate(sub.status.proposal_id)
+
+    # 1. Repin submits for independent reviewer approval.
+    pending = _repin(instance, all_stale=True)
+    assert pending.status == "awaiting_approval"
+    assert pending.proposal is not None
+    assert pending.approval is not None
+    assert "reviewer" in pending.approval.eligible_approvers
+
+    # 2. Move the upstream input BEFORE activation -> activating old proposal MUST fail stale!
+    _cosigned_write(
+        {"op": "set", "subject": up_sub, "field": "status", "value": "closed"},
+        because="Move upstream before repin activates.",
+    )
+    with pytest.raises(ProposalStale):
+        _approve_and_activate(pending.proposal.proposal_id)
+
+    # 3. Replan cleanly after upstream changed value: requires explicit allow_value_changed!
+    replan_blocked = _repin(instance, all_stale=True)
+    assert replan_blocked.status == "unchanged"
+    assert replan_blocked.blocked[0].classification == "value_changed"
+
+    replan_explicit = _repin(instance, targets=(down_id,), allow_value_changed=True)
+    assert replan_explicit.status == "awaiting_approval", (
+        replan_explicit.refusal,
+        replan_explicit.blocked,
+    )
+    assert replan_explicit.proposal is not None
+    final_receipt = _approve_and_activate(
+        replan_explicit.proposal.proposal_id,
+    )
+    assert getattr(final_receipt, "activation", None) is not None, final_receipt
+    assert final_receipt.activation.status == "accepted"
+    assert _based_on_map(instance, down_id) == {
+        up_id: claim_artifact_digest(_read_claim(instance, up_id)).tagged
+    }
+
+
+# ---------------------------------------------------------------------------
+# Rule 4: Reverse-pin closure, diamonds, cycles, and 500-change bound
+# ---------------------------------------------------------------------------
+
+
+def test_rule4_atomic_closure_clean_diamond_and_idempotent_retry(tmp_path: Path) -> None:
+    """Diamond A -> B -> C and A -> D -> C deduplicates C and settles atomically in one gen."""
+
+    instance, _keys = _repin_world(tmp_path)
+    sa = _create_item(instance, "a")
+    sb = _create_item(instance, "b")
+    sd = _create_item(instance, "d")
+    sc = _create_item(instance, "c")
+
+    a_id = _set_claim(instance, sa, "status", "active")
+    b_id = _set_claim(instance, sb, "note", "branch B", based_on=[a_id])
+    d_id = _set_claim(instance, sd, "note", "branch D", based_on=[a_id])
+    c_id = _set_claim(instance, sc, "note", "join C", based_on=[b_id, d_id])
+
+    a_new_digest = _revise_claim_meaning_preserving(instance, a_id)
+    gen_before = instance.generation_for_semantic_root(
+        instance.accepted_coordinate().semantic_root
+    ).sequence
+
+    out = _repin(instance, all_stale=True)
+    assert out.status == "accepted"
+    # Exactly one new generation for the entire diamond closure!
+    assert (
+        instance.generation_for_semantic_root(instance.accepted_coordinate().semantic_root).sequence
+        == gen_before + 1
+    )
+    # Deduplicated: C appears exactly once, after BOTH B and D in topological order.
+    assert len(out.closure) == 3
+    assert set(out.closure) == {b_id, d_id, c_id}
+    assert out.closure.index(b_id) < out.closure.index(c_id)
+    assert out.closure.index(d_id) < out.closure.index(c_id)
+    assert out.repinned[-1].claim == c_id
+    assert out.repinned[-1].propagated is True
+
+    # Verify all pins point to the brand-new accepted digests!
+    b_new = claim_artifact_digest(_read_claim(instance, b_id)).tagged
+    d_new = claim_artifact_digest(_read_claim(instance, d_id)).tagged
+    assert _based_on_map(instance, b_id) == {a_id: a_new_digest}
+    assert _based_on_map(instance, d_id) == {a_id: a_new_digest}
+    assert _based_on_map(instance, c_id) == {b_id: b_new, d_id: d_new}
+
+    # Zero stale dependency rows left in next!
+    nxt = service_playbill_next(
+        instance,
+        request=NextRequest(
+            evaluation_time=datetime.now(UTC),
+            access_profile=CoverageAccessProfile(profile_id="owner"),
+            full_ids=True,
+        ),
+    )
+    assert [i for i in nxt.items if i.reason == "claim_dependency_stale"] == []
+
+    # Retry after acceptance yields zero writes.
+    head_after = instance.accepted_coordinate().git_oid
+    retry = _repin(instance, all_stale=True)
+    assert retry.status == "unchanged"
+    assert retry.repinned == ()
+    assert retry.blocked == ()
+    assert instance.accepted_coordinate().git_oid == head_after
+
+
+def test_rule4_diamond_with_one_blocked_branch_and_retry_zero_writes(tmp_path: Path) -> None:
+    """In diamond A->B->C, A->D->C where D is blocked by E, B repins while D & C stay untouched."""
+
+    instance, _keys = _repin_world(tmp_path)
+    sa = _create_item(instance, "a")
+    se = _create_item(instance, "e")
+    sb = _create_item(instance, "b")
+    sd = _create_item(instance, "d")
+    sc = _create_item(instance, "c")
+
+    a_id = _set_claim(instance, sa, "status", "active")
+    e_id = _set_claim(instance, se, "status", "draft")
+    b_id = _set_claim(instance, sb, "note", "clean branch", based_on=[a_id])
+    d_id = _set_claim(instance, sd, "note", "blocked branch", based_on=[a_id, e_id])
+    c_id = _set_claim(instance, sc, "note", "diamond join", based_on=[b_id, d_id])
+
+    a_new = _revise_claim_meaning_preserving(instance, a_id)
+    # E changes value -> blocks branch D and therefore blocks join C.
+    _set_claim(instance, se, "status", "closed", because="Change E value.")
+
+    d_before = claim_artifact_digest(_read_claim(instance, d_id)).tagged
+    c_before = claim_artifact_digest(_read_claim(instance, c_id)).tagged
+
+    out = _repin(instance, all_stale=True)
+    assert out.status == "accepted"
+    assert [item.claim for item in out.repinned] == [b_id]
+    assert out.closure == (b_id,)
+    assert _based_on_map(instance, b_id) == {a_id: a_new}
+
+    # D and C remain completely untouched and clearly reported in blocked.
+    assert claim_artifact_digest(_read_claim(instance, d_id)).tagged == d_before
+    assert claim_artifact_digest(_read_claim(instance, c_id)).tagged == c_before
+    blocked = {item.claim: item for item in out.blocked}
+    assert set(blocked) == {d_id, c_id}
+    assert blocked[d_id].reason == "value_changed"
+    assert blocked[c_id].reason == "upstream_blocked"
+    assert blocked[c_id].blocked_by_claims == (d_id,)
+
+    # Retry after acceptance yields ZERO writes!
+    head_after = instance.accepted_coordinate().git_oid
+    retry = _repin(instance, all_stale=True)
+    assert retry.status == "unchanged"
+    assert retry.repinned == ()
+    assert {item.claim for item in retry.blocked} == {d_id, c_id}
+    assert instance.accepted_coordinate().git_oid == head_after
+
+
+def test_rule4_explicitly_refuses_based_on_cycle(tmp_path: Path) -> None:
+    """A 3-generation cycle (A_v1 <- B_v1 <- A_v2) is explicitly refused with based_on_cycle."""
+
+    instance, _keys = _repin_world(tmp_path)
+    sa = _create_item(instance, "cyc-a")
+    sb = _create_item(instance, "cyc-b")
+
+    # Gen 1: A_v1 (no based_on)
+    a_id = _set_claim(instance, sa, "note", "node A")
+    # Gen 2: B_v1 based_on A_v1
+    b_id = _set_claim(instance, sb, "note", "node B", based_on=[a_id])
+    # Gen 3: A_v2 based_on B_v1 (valid across generations, leaves B_v1 stale on A_v1!)
+    _set_claim(instance, sa, "note", "node A", based_on=[b_id], because="Create cross-gen cycle.")
+
+    head_before = instance.accepted_coordinate().git_oid
+    out = _repin(instance, all_stale=True)
+    assert out.refused
+    assert out.refusal is not None
+    assert out.refusal.code == "cruxible.repin.based_on_cycle"
+    assert instance.accepted_coordinate().git_oid == head_before
+
+
+def test_rule4_explicitly_refuses_batch_exceeding_500_changes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A repin closure exceeding MAX_REPIN_CHANGES is explicitly refused."""
+
+    instance, _keys = _repin_world(tmp_path)
+    up_sub = _create_item(instance, "hub")
+    up_id = _set_claim(instance, up_sub, "status", "active")
+
+    # Use monkeypatch on MAX_REPIN_CHANGES to keep the unit test fast while proving
+    # exact enforcement of the atomic batch bound (and check real constant == 500).
+    from cruxible_client.contracts.repin import MAX_REPIN_CHANGES
+
+    assert MAX_REPIN_CHANGES == 500
+    for idx in range(4):
+        sub = _create_item(instance, f"leaf-{idx}")
+        _set_claim(instance, sub, "note", f"v-{idx}", based_on=[up_id])
+
+    _revise_claim_meaning_preserving(instance, up_id)
+
+    monkeypatch.setattr("cruxible_core.service.authoring.repin.MAX_REPIN_CHANGES", 3)
+    head_before = instance.accepted_coordinate().git_oid
+    out = _repin(instance, all_stale=True)
+    assert out.refused
+    assert out.refusal is not None
+    assert out.refusal.code == "cruxible.repin.batch_limit_exceeded"
+    assert instance.accepted_coordinate().git_oid == head_before
+
+
+def test_rule1_ordered_enum_reordering_and_rule3_at_moved_refusal(tmp_path: Path) -> None:
+    """Ordered enum rank shift routes to value_changed; --at fails if inputs moved."""
+
+    from cruxible_client.contracts.claim_types import claim_type_digest
+    from cruxible_client.contracts.shapes import EnumType
+
+    instance, _keys = _repin_world(tmp_path)
+    up_sub = _create_item(instance, "lvl-up")
+    down_sub = _create_item(instance, "lvl-down")
+    up_id = _set_claim(instance, up_sub, "level", "medium")
+    down_id = _set_claim(instance, down_sub, "note", "uses level", based_on=[up_id])
+
+    # Snapshot coordinate before upstream moves.
+    earlier_oid = instance.accepted_coordinate().git_oid[:12]
+
+    # Reorder ordered_enum from [low, medium, high] to [low, high, medium]:
+    # "medium" keeps the exact same literal string, but its relative rank changed!
+    old_ct = parse_claim_type(
+        head_tree(instance)[claim_type_path(LEVEL)], path=claim_type_path(LEVEL)
+    )
+    new_ct = old_ct.model_copy(
+        update={
+            "value": EnumType(members=("low", "high", "medium"), ordered=True),
+            "lifecycle": old_ct.lifecycle.model_copy(
+                update={"predecessor_digest": claim_type_digest(old_ct).tagged}
+            ),
+        }
+    )
+    _commit_authoring(
+        instance,
+        ChangeSetAuthoringPayload(
+            members=(
+                ClaimTypeSuccessionMember(
+                    successor=new_ct,
+                    dependents=(
+                        ClaimTypeSuccessionDependent(
+                            identity=_read_claim(instance, up_id).identity,
+                            disposition="successor",
+                        ),
+                    ),
+                ),
+            ),
+            rationale="Reorder ordered enum members.",
+        ),
+    )
+
+    # Bulk all_stale MUST classify as value_changed (enum_member_order_changed)!
+    bulk = _repin(instance, all_stale=True)
+    assert bulk.status == "unchanged"
+    assert bulk.repinned == ()
+    assert len(bulk.blocked) == 1
+    assert bulk.blocked[0].classification == "value_changed"
+    assert bulk.blocked[0].edges[0].reason == "enum_member_order_changed"
+
+    # Explicit repin pinned to earlier_oid BEFORE upstream moved MUST refuse inputs_moved!
+    stale_at = _repin(
+        instance,
+        targets=(down_id,),
+        allow_value_changed=True,
+        at=earlier_oid,
+    )
+    assert stale_at.refused
+    assert stale_at.refusal is not None
+    assert stale_at.refusal.code == "cruxible.repin.inputs_moved"
+
+    # Explicit repin at current head with allow_value_changed=True succeeds!
+    ok = _repin(instance, targets=(down_id,), allow_value_changed=True)
+    assert ok.status == "accepted"
+    assert [item.claim for item in ok.repinned] == [down_id]

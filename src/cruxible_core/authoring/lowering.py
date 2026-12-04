@@ -1881,6 +1881,19 @@ def _lower_inherited_backing_claim(
             repair_kind="restate_claim",
             repair_description="Review and restate the Claim with set against the current Subject.",
         )
+    assert isinstance(payload.source, InheritedBackingSource)
+    predecessor_digest = claim_artifact_digest(predecessor).tagged
+    if (
+        payload.source.expected_predecessor_digest is not None
+        and payload.source.expected_predecessor_digest != predecessor_digest
+    ):
+        _refuse(
+            "cruxible.authoring.repin_inputs_moved",
+            "source.expected_predecessor_digest",
+            "The Claim being repinned moved since this repin was planned.",
+            repair_kind="replan_repin",
+            repair_description="Re-run repin against the current accepted head.",
+        )
     based_on = _based_on_pins(
         payload,
         base=base,
@@ -1888,6 +1901,17 @@ def _lower_inherited_backing_claim(
         claim_id=predecessor.identity.name,
         predecessor=predecessor,
     )
+    if payload.source.expected_upstream_pins:
+        lowered_by_id = {pin.target.name: pin.artifact_digest for pin in based_on}
+        for expected_pin in payload.source.expected_upstream_pins:
+            if lowered_by_id.get(expected_pin.claim_id) != expected_pin.artifact_digest:
+                _refuse(
+                    "cruxible.authoring.repin_inputs_moved",
+                    "source.expected_upstream_pins",
+                    f"Upstream Claim {expected_pin.claim_id} moved since this repin was planned.",
+                    repair_kind="replan_repin",
+                    repair_description="Re-run repin against the current accepted head.",
+                )
     non_based_on_pins = tuple(
         pin for pin in predecessor.pins if pin.role != BASED_ON_CLAIM_PIN_ROLE
     )
@@ -1897,7 +1921,7 @@ def _lower_inherited_backing_claim(
         backing=predecessor.backing,
         pins=_merge_pins(non_based_on_pins, based_on),
         lifecycle=ArtifactLifecycle(
-            predecessor_digest=claim_artifact_digest(predecessor).tagged,
+            predecessor_digest=predecessor_digest,
         ),
     )
     claim_bytes = render_claim(claim)

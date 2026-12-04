@@ -9,6 +9,7 @@ from cruxible_client.contracts.authoring.models import (
     AuthoringClaimStatement,
     ClaimAuthoringPayload,
     ClaimDependencyDrafts,
+    InheritedBackingPin,
     InheritedBackingSource,
     SubjectCreationAuthoringPayload,
 )
@@ -117,11 +118,28 @@ def test_inherited_backing_source_validators() -> None:
     payload = ClaimAuthoringPayload(
         statement=stmt,
         rationale="Repin based-on edge.",
-        source=InheritedBackingSource(),
+        source=InheritedBackingSource(
+            expected_predecessor_digest="sha256:" + "1" * 64,
+            expected_upstream_pins=(
+                InheritedBackingPin(claim_id=upstream, artifact_digest="sha256:" + "2" * 64),
+            ),
+        ),
         revises=cid,
         based_on=(upstream,),
     )
     assert isinstance(payload.source, InheritedBackingSource)
+    assert payload.source.expected_predecessor_digest == "sha256:" + "1" * 64
+    assert len(payload.source.expected_upstream_pins) == 1
+
+    second_upstream = new_claim_id()
+    unsorted = sorted((upstream, second_upstream), reverse=True)
+    with pytest.raises(ValidationError, match="sorted and unique"):
+        InheritedBackingSource(
+            expected_upstream_pins=tuple(
+                InheritedBackingPin(claim_id=item, artifact_digest="sha256:" + "3" * 64)
+                for item in unsorted
+            )
+        )
 
     with pytest.raises(ValidationError, match="requires revises"):
         ClaimAuthoringPayload(

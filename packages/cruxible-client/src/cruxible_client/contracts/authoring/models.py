@@ -777,15 +777,64 @@ class ExistingCaptureCitationSource(_StrictAuthoringModel):
         return _sha256(value, label="existing Capture digest")
 
 
+class InheritedBackingPin(_StrictAuthoringModel):
+    """Exact upstream Claim digest bound to one backing-preserving repin candidate."""
+
+    claim_id: str
+    artifact_digest: str
+
+    @field_validator("claim_id")
+    @classmethod
+    def _claim_id(cls, value: str) -> str:
+        bare = value.removeprefix("Claim:")
+        claim_path(bare)
+        return bare
+
+    @field_validator("artifact_digest")
+    @classmethod
+    def _artifact_digest(cls, value: str) -> str:
+        ArtifactDigest.from_tagged(value)
+        return value
+
+
 class InheritedBackingSource(_StrictAuthoringModel):
     """Preserve a revised Claim's complete backing, citations, and non-based-on pins.
 
     Used only for governed repin revisions that update ``based_on`` pins on an
     existing live Claim without manufacturing a Capture, re-observation, or
     citation re-bind.
+
+    ``expected_predecessor_digest`` and ``expected_upstream_pins`` bind the
+    repin payload to the exact predecessor and external upstream Claim digests
+    that were classified, so replanning after an upstream moves produces a
+    distinct candidate rather than colliding with a stale intent, and lowering
+    refuses if any bound digest has moved.
     """
 
     tag: Literal["cruxible-inherited-backing-source-v1"] = "cruxible-inherited-backing-source-v1"
+    expected_predecessor_digest: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    expected_upstream_pins: tuple[InheritedBackingPin, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
+
+    @field_validator("expected_predecessor_digest")
+    @classmethod
+    def _predecessor_digest(cls, value: str | None) -> str | None:
+        if value is not None:
+            ArtifactDigest.from_tagged(value)
+        return value
+
+    @field_validator("expected_upstream_pins")
+    @classmethod
+    def _upstream_pins(
+        cls, value: tuple[InheritedBackingPin, ...]
+    ) -> tuple[InheritedBackingPin, ...]:
+        ids = tuple(item.claim_id for item in value)
+        if ids != tuple(sorted(set(ids), key=lambda item: item.encode("ascii"))):
+            raise ValueError("expected_upstream_pins must be sorted and unique by claim_id")
+        return value
 
 
 ClaimAuthoringSource = Annotated[
@@ -3103,6 +3152,7 @@ __all__ = [
     "SubjectAuthoringPayload",
     "RepairAlternative",
     "ExistingCaptureCitationSource",
+    "InheritedBackingPin",
     "InheritedBackingSource",
     "SelfSourceBody",
     "SnapshotSelectionObservation",

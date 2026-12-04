@@ -1,0 +1,2659 @@
+"""Governed ``repin`` write verb: safe classified batch-repin of ``based-on`` pins.
+
+Implements all four Astra Run 4 rules:
+1. Classify meaning as well as value by comparing the exact pinned historical
+   Claim artifact (and ClaimType) against the current revision of the same
+   Claim identity. Bulk ``all_stale=True`` permits only proven meaning-preserving
+   changes (same canonical value, governed enum member meaning/order, role,
+   qualifier, and effective interval). Semantic changes route to
+   ``value_changed`` (requiring explicit ``allow_value_changed=True`` on an
+   unambiguous Claim target, never whole-Subject expansion). Missing historical
+   proof, retired, contested, or non-``supported`` upstreams route to
+   ``retired_or_unverified`` (always refused).
+2. Per-Claim all-or-nothing eligibility and ``based-on``-only scope: if any
+   required edge on a downstream Claim is blocked, leave that Claim untouched
+   (including under ``from_upstream``). Never touch derivation inputs or
+   unobserved Subject ends that can appear on the same ``claim_dependency_stale``
+   row.
+3. Preserve complete statement, backing, citations, and non-``based-on`` pins
+   via ``InheritedBackingSource``. Check freshness, drift (referent, governed
+   snapshot citations, unavailable/erased Captures), contention (slot conflicts,
+   contradicting attestations, door events, consequence thresholds), and support
+   (including version-bound attestation loss on an authored successor) before
+   allowing a Claim to repin or serve as an intermediate in a chain. Never
+   manufacture a re-observation or silently perform a rebind. Bind approval to
+   the exact candidate via ``AuthoringReferenceExpectation`` and
+   ``AuthoringSlotExpectation`` so moved inputs force replanning.
+4. Seed from ``next`` stale rows, then traverse indexed reverse ``based-on``
+   edges (``pins_by_target``) so grandchildren that become stale when their
+   parent repins are included in one atomic closure. Deduplicate diamonds,
+   report exact topological closure, reuse ``claim_staging_order``, and
+   explicitly refuse cycles and batches exceeding the 500-change atomic write
+   limit.
+"""
+
+from __future__ import annotations
+
+import heapq
+import json
+import shlex
+from collections import deque
+from collections.abc import Iterable, Mapping, Sequence
+from contextlib import nullcontext
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+
+from cruxible_client.contracts.authoring.models import (
+    AuthoringChangeSetMember,
+    AuthoringClaimStatement,
+    AuthoringExistingClaimDisposition,
+    AuthoringNoneClaimObject,
+    AuthoringReferenceExpectation,
+    AuthoringSlotExpectation,
+    ChangeSetAuthoringPayload,
+    ClaimAuthoringPayload,
+    InheritedBackingPin,
+    InheritedBackingSource,
+    authoring_member_identity,
+)
+from cruxible_client.contracts.candidates import CandidateRecord, canonical_candidate_timestamp
+from cruxible_client.contracts.canonical import canonical_bytes
+from cruxible_client.contracts.captures import CanonicalDuration
+from cruxible_client.contracts.claim_handles import (
+    CLAIM_FULL_RE,
+    CLAIM_PREFIX_RE,
+    distinguishing_claim_handles,
+    parse_claim_slot_ref,
+    short_claim_handles_in_text,
+    short_claim_id,
+)
+from cruxible_client.contracts.claim_types import (
+    ClaimType,
+    claim_type_digest,
+    claim_type_path,
+    parse_claim_type,
+)
+from cruxible_client.contracts.claim_verdicts import ClaimVerdictResult, evaluate_claim_verdict
+from cruxible_client.contracts.claims import (
+    BASED_ON_CLAIM_PIN_ROLE,
+    ClaimArtifact,
+    LiteralClaimObject,
+    NoneClaimObject,
+    claim_artifact_digest,
+    claim_path,
+    parse_claim,
+)
+from cruxible_client.contracts.errors import (
+    CruxibleError,
+    ProposalStale,
+    ReadRefusalError,
+    SettlementIntegrityError,
+    WriteRefusalError,
+)
+from cruxible_client.contracts.get_reads import ReadSurface
+from cruxible_client.contracts.recompilation import ProposalRecompiled
+from cruxible_client.contracts.repin import (
+    MAX_REPIN_CHANGES,
+    RepinBlockedClaim,
+    RepinBlockedReason,
+    RepinClaimOutcome,
+    RepinEdgeClassification,
+    RepinEdgeReport,
+    RepinOutcome,
+    RepinRequest,
+    RepinSummary,
+)
+from cruxible_client.contracts.shapes import EnumOfType, EnumType, FieldType, ListType
+from cruxible_client.contracts.sources import (
+    SnapshotSourceSpec,
+    SourceFormatError,
+    parse_source,
+    source_path,
+)
+from cruxible_client.contracts.temporal import utc_now
+from cruxible_client.contracts.write import (
+    ApprovalNeeded,
+    WriteProposalRef,
+    WriteRefusal,
+    WriteStatus,
+)
+from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
+from cruxible_core.authoring.lowering import (
+    AuthoringLoweringError,
+    _based_on_of,
+    claim_staging_order,
+)
+from cruxible_core.compiler.compiler import admits_revision_74
+from cruxible_core.evidence.claim_reobservations import reobservations_at
+from cruxible_core.indexes.projection import AcceptedCoordinate, AcceptedProjectionCoordinate
+from cruxible_core.indexes.subject_identity import (
+    IdentityView,
+    subject_kind_of,
+    tree_key_reader,
+)
+from cruxible_core.indexes.typed_state import LIVE_SLOT_CLAIMS_SQL
+from cruxible_core.proposals.prepared_evaluation import SettlementHandoff
+from cruxible_core.runtime.instance import PlaybillInstance
+from cruxible_core.runtime.phase_timing import timed_operation
+from cruxible_core.runtime.request_scope import projection_request
+from cruxible_core.service.authoring.write_verbs import (
+    WriteCaller,
+    _approval,
+    _approval_reason,
+    _candidate_verdicts,
+    _eligible_approvers,
+    _evaluated_head,
+    _full,
+    _preflight_refusal,
+    _refusal,
+    _requires_approval,
+)
+from cruxible_core.service.change_preview import compact_coordinate, preview_guards
+from cruxible_core.service.claims.claims import _claim_law_evidence_by_artifact_index
+from cruxible_core.service.discovery.claim_status import ClaimStatus, claim_resolution_statuses
+from cruxible_core.service.discovery.field_names import resolve_field_in
+from cruxible_core.service.discovery.next import (
+    DEFAULT_EXPIRING_WITHIN_MICROSECONDS,
+    _claim_threshold_rows,
+    _DoorFold,
+    _historical_claim,
+    claim_citation_commitments,
+    snapshot_source_drift_rows,
+)
+from cruxible_core.service.discovery.query_vocabulary import (
+    PredicateInfo,
+    QueryVocabulary,
+    load_query_vocabulary,
+)
+from cruxible_core.service.evidence.evidence import (
+    ClaimVerdictReadContext,
+    _accepted_claim_artifact,
+    _current_replay_available,
+    _referent_digests,
+    _reproduced_claim_adjudication_rule,
+    accepted_claim_attestations,
+)
+from cruxible_core.service.identity import require_authoring_principal
+from cruxible_core.service.read_refusals import nearest, resolve_read_coordinate
+from cruxible_core.storage.read_positions import read_request, unpositioned_operation
+
+#: Maximum nodes visited during reverse-pin BFS before refusing batch-limit overflow.
+_MAX_CLOSURE_VISIT = MAX_REPIN_CHANGES * 4
+_MAX_CANDIDATES = 8
+
+
+def _refuse(
+    code: str,
+    message: str,
+    *,
+    candidates: Sequence[str] = (),
+    repair: str | None = None,
+    field_path: str | None = None,
+) -> WriteRefusalError:
+    return WriteRefusalError(
+        code,
+        message,
+        candidates=tuple(candidates)[:_MAX_CANDIDATES],
+        repair_line=repair,
+        field_path=field_path,
+    )
+
+
+def _bare_claim_id(raw: str) -> str:
+    return raw.removeprefix("Claim:")
+
+
+def _subject_ref_of(path: str) -> str:
+    return path.removeprefix("subjects/").removesuffix(".json")
+
+
+def _render_repin_allow_value_changed(surface: ReadSurface, claim_id: str) -> str:
+    short_id = short_claim_id(claim_id)
+    if surface == "cli":
+        return f'cruxible repin {shlex.quote(short_id)} --allow-value-changed --because "<reason>"'
+    if surface == "sdk":
+        return (
+            f"cx.repin(targets=[{json.dumps(short_id)}], allow_value_changed=True, "
+            'because="<reason>")'
+        )
+    return f'cruxible repin {shlex.quote(short_id)} --allow-value-changed --because "<reason>"'
+
+
+def _render_commit_hint(surface: ReadSurface, git_oid: str) -> str:
+    if surface == "cli":
+        return f"Re-run without --dry-run (pinning --at {git_oid[:12]}) to commit."
+    if surface == "sdk":
+        return f'Re-run with dry_run=False (at="{git_oid[:12]}") to commit.'
+    return f"Re-run with dry_run=False at {git_oid[:12]} to commit."
+
+
+@dataclass(frozen=True)
+class _ClaimEvidenceCheck:
+    """Combined current + proposed-successor evaluation for one Claim."""
+
+    current_verdict: ClaimVerdictResult
+    proposed_verdict: ClaimVerdictResult
+    referent_current: bool
+    replay_unavailable: bool
+
+
+@dataclass
+class _PlannedRepin:
+    claim_id: str
+    claim: ClaimArtifact
+    subject: str
+    field: str
+    predicate: str
+    before_digest: str
+    based_on: tuple[str, ...]
+    repinned_edges: tuple[RepinEdgeReport, ...]
+    propagated: bool
+    slot_live_claims: tuple[str, ...]
+    upstream_slots: tuple[tuple[str, str, str, str | None, tuple[str, ...]], ...] = ()
+    external_upstream_pins: tuple[InheritedBackingPin, ...] = ()
+
+
+@dataclass
+class _RepinPlan:
+    eligible: dict[str, _PlannedRepin] = field(default_factory=dict)
+    blocked: dict[str, RepinBlockedClaim] = field(default_factory=dict)
+    explicit_claim_ids: set[str] = field(default_factory=set)
+    upstream_filter_id: str | None = None
+    strict_whole_subject_refusal: bool = False
+
+
+class _RepinPlanner:
+    """Plan, classify, and verify one atomic based-on repin closure in O(affected)."""
+
+    def __init__(
+        self,
+        instance: PlaybillInstance,
+        *,
+        head: AcceptedProjectionCoordinate,
+        read_at: AcceptedProjectionCoordinate,
+        evaluation_time: datetime,
+        request: RepinRequest,
+    ) -> None:
+        self.instance = instance
+        self.head = head
+        self.public_head = AcceptedCoordinate.from_internal(head)
+        self.read_at = read_at
+        self.evaluation_time = evaluation_time
+        self.request = request
+        self.read_context = ClaimVerdictReadContext(instance, head)
+        self.head_tree = self.read_context.tree
+        self.vocabulary: QueryVocabulary = load_query_vocabulary(instance, head)
+        self._claims: dict[str, ClaimArtifact | None] = {}
+        self._claim_types: dict[str, ClaimType | None] = {}
+        self._hist_claims: dict[
+            tuple[str, str], tuple[ClaimArtifact, AcceptedProjectionCoordinate] | None
+        ] = {}
+        self._hist_claim_types: dict[tuple[str, str], ClaimType | None] = {}
+        self._evidence_checks: dict[str, _ClaimEvidenceCheck | None] = {}
+        self._slot_statuses: dict[tuple[str, str, str | None], dict[str, ClaimStatus]] = {}
+        self._slot_live_ids: dict[tuple[str, str, str | None], tuple[str, ...]] = {}
+        self._door_events: tuple[Any, ...] | None = None
+        self._accepted_new_capture_attestations: tuple[Any, ...] | None = None
+        self._door_fold: _DoorFold | None = None
+        self._door_contradictions: dict[str, bool] = {}
+        self._snapshot_drift_cache: dict[str, bool] = {}
+        self._upstream_health: dict[str, tuple[bool, str | None]] = {}
+        self._own_evidence_failure: dict[
+            str, tuple[RepinBlockedReason, str, str | None] | None
+        ] = {}
+
+    # -- O(1) indexed readers and caches -------------------------------------------------
+
+    def _claim(self, claim_id: str) -> ClaimArtifact | None:
+        bare = _bare_claim_id(claim_id)
+        if bare not in self._claims:
+            path = claim_path(bare)
+            raw = self.head_tree.get(path)
+            self._claims[bare] = None if raw is None else parse_claim(raw, path=path)
+        return self._claims[bare]
+
+    def _claim_type(self, predicate: str) -> ClaimType | None:
+        if predicate not in self._claim_types:
+            path = claim_type_path(predicate)
+            raw = self.head_tree.get(path)
+            self._claim_types[predicate] = None if raw is None else parse_claim_type(raw, path=path)
+        return self._claim_types[predicate]
+
+    def _claim_type_at(self, git_oid: str, predicate: str) -> ClaimType | None:
+        key = (git_oid, predicate)
+        if key not in self._hist_claim_types:
+            path = claim_type_path(predicate)
+            raw = self.instance.blob_at(git_oid, path)
+            self._hist_claim_types[key] = None if raw is None else parse_claim_type(raw, path=path)
+        return self._hist_claim_types[key]
+
+    def _historical_claim_version(
+        self, identity: str, digest: str
+    ) -> tuple[ClaimArtifact, AcceptedProjectionCoordinate] | None:
+        key = (identity, digest)
+        if key not in self._hist_claims:
+            try:
+                self._hist_claims[key] = _historical_claim(
+                    self.instance,
+                    coordinate=self.head,
+                    identity=identity,
+                    digest=digest,
+                )
+            except CruxibleError:
+                self._hist_claims[key] = None
+        return self._hist_claims[key]
+
+    def _historical_claim_type_by_digest(self, identity: str, digest: str) -> ClaimType | None:
+        key = (identity, digest)
+        if key not in self._hist_claim_types:
+            found: ClaimType | None = None
+            try:
+                with self.instance.accepted_history_reader(at=self.public_head) as history:
+                    location = history.artifact(digest, identity=identity)
+                    if location is not None:
+                        generation = history.generation(location.occurrence_sequence)
+                        raw = self.instance.blob_at(generation.git_oid, location.path)
+                        if raw is not None:
+                            parsed = parse_claim_type(raw, path=location.path)
+                            if (
+                                parsed.identity.qualified == identity
+                                and claim_type_digest(parsed).tagged == digest
+                            ):
+                                found = parsed
+            except (CruxibleError, ValueError):
+                found = None
+            self._hist_claim_types[key] = found
+        return self._hist_claim_types[key]
+
+    def _claim_display(self, claim: ClaimArtifact) -> tuple[str, str, str]:
+        subject_path_val = claim.statement.subject.artifact_path
+        subject = _subject_ref_of(subject_path_val)
+        kind = subject.partition("/")[0]
+        predicate = claim.statement.predicate
+        info = self.vocabulary.predicates.get(predicate)
+        field_name = predicate if info is None else self.vocabulary.field_name(info, (kind,))
+        return subject, field_name, predicate
+
+    def _slot_live(
+        self, subject_path: str, predicate: str, qualifier: str | None
+    ) -> tuple[str, ...]:
+        key = (subject_path, predicate, qualifier)
+        if key not in self._slot_live_ids:
+            with self.instance.bind_accepted_projection(self.head) as projection:
+                rows = projection.typed.connection.execute(
+                    LIVE_SLOT_CLAIMS_SQL,
+                    (subject_path, predicate, qualifier),
+                ).fetchall()
+            self._slot_live_ids[key] = tuple(
+                sorted(
+                    {_bare_claim_id(str(row[0])) for row in rows},
+                    key=lambda item: item.encode("ascii"),
+                )
+            )
+        return self._slot_live_ids[key]
+
+    def _slot_status(self, claim: ClaimArtifact) -> ClaimStatus:
+        subject_path = claim.statement.subject.artifact_path
+        predicate = claim.statement.predicate
+        qualifier = claim.statement.qualifier
+        key = (subject_path, predicate, qualifier)
+        if key not in self._slot_statuses:
+            live_ids = self._slot_live(subject_path, predicate, qualifier)
+            live_claims = tuple(
+                loaded for cid in live_ids if (loaded := self._claim(cid)) is not None
+            )
+            if not live_claims:
+                self._slot_statuses[key] = {}
+            else:
+                try:
+                    self._slot_statuses[key] = claim_resolution_statuses(
+                        self.instance,
+                        claims=live_claims,
+                        at=self.public_head,
+                        evaluation_time=self.evaluation_time,
+                        read_context=self.read_context,
+                    )
+                except CruxibleError:
+                    self._slot_statuses[key] = {
+                        item.identity.name: "ineligible" for item in live_claims
+                    }
+        return self._slot_statuses[key].get(claim.identity.name, "ineligible")
+
+    def _evaluate_claim_evidence(self, claim: ClaimArtifact) -> _ClaimEvidenceCheck | None:
+        """Evaluate current verdict and proposed authored-successor verdict (attestations=())."""
+
+        cid = claim.identity.name
+        if cid in self._evidence_checks:
+            return self._evidence_checks[cid]
+        try:
+            accepted = _accepted_claim_artifact(self.read_context.claim(claim.identity.qualified))
+            history = self.read_context.history()
+            law_evidence = history.law_evidence.get(accepted.path)
+            if law_evidence is None:
+                self._evidence_checks[cid] = None
+                return None
+            claim_type = self.read_context.claim_type(claim_type_path(claim.statement.predicate))
+            rule = _reproduced_claim_adjudication_rule(
+                claim_type=claim_type,
+                evidence_digest=law_evidence.adjudication_rule_digest,
+                history=history,
+                law_digest=law_evidence.law_digest,
+            )
+            store = self.read_context.body_store()
+            captures = tuple(
+                item.model_copy(
+                    update={
+                        "current_replay_available": _current_replay_available(
+                            self.instance,
+                            item.capture_digest,
+                            readers={},
+                            store=store,
+                        )
+                    }
+                )
+                for item in law_evidence.verdict_captures
+            )
+            subject_digest, object_digest = _referent_digests(self.head_tree, claim)
+            referent_current = (
+                claim.backing.referent_context.subject_content_digest == subject_digest
+                and claim.backing.referent_context.object_content_digest == object_digest
+            )
+            attestations = accepted_claim_attestations(
+                self.instance,
+                coordinate=self.head,
+                tree=self.head_tree,
+                claim=claim,
+                envelopes=self.read_context.attestation_envelopes(claim),
+            )
+            reading = reobservations_at(
+                self.instance,
+                coordinate=self.head,
+                claim=claim,
+                captures=captures,
+                at=self.evaluation_time,
+            )
+            providers = self.read_context.providers()
+            current_verdict = evaluate_claim_verdict(
+                claim_statement_digest=accepted.statement_digest,
+                rule=rule,
+                evaluation_time=self.evaluation_time,
+                captures=captures,
+                attestations=attestations,
+                providers=providers,
+                claim_effective_from=claim.statement.effective_from,
+                claim_effective_until=claim.statement.effective_until,
+                referent_current=referent_current,
+                resolved_authority_basis=(),
+                reobservations=reading.evidence,
+            )
+            # Authored successors get a new claim_artifact_digest, so version-bound
+            # accepted ClaimAttestations attached to the predecessor digest do not apply.
+            proposed_verdict = evaluate_claim_verdict(
+                claim_statement_digest=accepted.statement_digest,
+                rule=rule,
+                evaluation_time=self.evaluation_time,
+                captures=captures,
+                attestations=(),
+                providers=providers,
+                claim_effective_from=claim.statement.effective_from,
+                claim_effective_until=claim.statement.effective_until,
+                referent_current=referent_current,
+                resolved_authority_basis=(),
+                reobservations=reading.evidence,
+            )
+            # Check if any direct/derivational backing capture (or required supporting
+            # capture when not origin_replay_exempt) lost its body via erasure/damage.
+            replay_unavailable = any(
+                not item.current_replay_available
+                and not (rule.origin_replay_exempt and item.admission == "origin_only")
+                and (
+                    item.admission in {"direct", "derivational"}
+                    or item.capture_digest in current_verdict.supporting_evidence_digests
+                )
+                for item in captures
+            )
+            check = _ClaimEvidenceCheck(
+                current_verdict=current_verdict,
+                proposed_verdict=proposed_verdict,
+                referent_current=referent_current,
+                replay_unavailable=replay_unavailable,
+            )
+        except (CruxibleError, ValueError):
+            check = None
+        self._evidence_checks[cid] = check
+        return check
+
+    def _has_door_or_threshold_block(self, claim: ClaimArtifact) -> bool:
+        """Check contradicting door attestations and consequence thresholds for one Claim."""
+
+        cid = claim.identity.name
+        if cid in self._door_contradictions:
+            return self._door_contradictions[cid]
+        if self._door_events is None:
+            self._door_events = self.instance.claim_attestation_evidence_store().fold_events()
+        if self._accepted_new_capture_attestations is None:
+            with self.instance.bind_accepted_projection(self.head) as projection:
+                self._accepted_new_capture_attestations = projection.typed.claim_attestations(
+                    basis="new_capture"
+                )
+        claim_qualified = claim.identity.qualified
+        claim_door = tuple(
+            pair
+            for pair in self._door_events
+            if pair[1].attestation.statement.claim_identity == claim.identity
+        )
+        claim_accepted_new = tuple(
+            env
+            for env in self._accepted_new_capture_attestations
+            if env.statement.claim_identity == claim.identity
+        )
+        blocked = False
+        # 1. Check threshold / examined_existing contradicting door attestations.
+        ct = self._claim_type(claim.statement.predicate)
+        if ct is not None and (claim_door or ct.attestation_consequence_policy is not None):
+            law_map: dict[str, Any] = {}
+            if ct.attestation_consequence_policy is not None:
+                ev = self.read_context.history().law_evidence.get(claim_path(cid))
+                if ev is not None:
+                    law_map[claim_path(cid)] = ev
+            ct_map = {claim.statement.predicate: ct}
+            try:
+                threshold_rows = _claim_threshold_rows(
+                    self.instance,
+                    accepted=self.head,
+                    tree=self.head_tree,
+                    claim=claim,
+                    law_evidence=law_map,
+                    claim_types=ct_map,
+                    evaluation_time=self.evaluation_time,
+                    door_events=claim_door,
+                    time_boundaries=None,
+                )
+                if threshold_rows:
+                    blocked = True
+            except CruxibleError:
+                blocked = True
+        # 2. Check new_capture contradicting door / accepted attestations.
+        if not blocked and (claim_door or claim_accepted_new):
+            from cruxible_client.contracts.claim_attestations import (
+                claim_attestation_v2_envelope_digest,
+            )
+
+            observations: list[tuple[Any, str | None, bool | None]] = [
+                (payload.attestation, event.event_digest, payload.current_at_append)
+                for event, payload in claim_door
+                if payload.attestation.statement.attestation_basis == "new_capture"
+                and payload.attestation.statement.stance == "contradict"
+            ]
+            seen = {claim_attestation_v2_envelope_digest(env) for env, _, _ in observations}
+            observations.extend(
+                (env, None, None)
+                for env in claim_accepted_new
+                if env.statement.stance == "contradict"
+                and claim_attestation_v2_envelope_digest(env) not in seen
+            )
+            if observations:
+                if self._door_fold is None:
+                    self._door_fold = _DoorFold(
+                        self.instance,
+                        self.head,
+                        law_by_artifact=lambda: _claim_law_evidence_by_artifact_index(
+                            self.instance, at=self.head
+                        ),
+                        claim_types={},
+                    )
+                for env, event_digest, current_at_append in observations:
+                    try:
+                        door_rows = self._door_fold.rows(
+                            env,
+                            event_digest=event_digest,
+                            current_at_append=current_at_append,
+                            evaluation_time=self.evaluation_time,
+                            time_boundaries=None,
+                        )
+                    except CruxibleError:
+                        blocked = True
+                        break
+                    if any(
+                        row.subject_identity == claim_qualified
+                        and row.reason == "claim_contradicting_evidence_available"
+                        for row in door_rows
+                    ):
+                        blocked = True
+                        break
+        self._door_contradictions[cid] = blocked
+        return blocked
+
+    def _has_snapshot_citation_drift(self, claim: ClaimArtifact) -> bool:
+        """Check governed snapshot SourceRegistration drift or unavailable citation envelopes."""
+
+        cid = claim.identity.name
+        if cid in self._snapshot_drift_cache:
+            return self._snapshot_drift_cache[cid]
+        drifted = False
+        try:
+            commitments, unavailable = claim_citation_commitments(
+                self.instance,
+                claim=claim,
+                coordinate=self.head,
+                store=self.read_context.body_store(),
+                claim_types={},
+            )
+        except CruxibleError:
+            self._snapshot_drift_cache[cid] = True
+            return True
+        if unavailable:
+            self._snapshot_drift_cache[cid] = True
+            return True
+        by_source: dict[str, list[Any]] = {}
+        for commitment in commitments:
+            if commitment.source_kind == "snapshot" and commitment.source_id is not None:
+                by_source.setdefault(commitment.source_id, []).append(commitment)
+        for source_id, source_commitments in by_source.items():
+            raw = self.head_tree.get(source_path(source_id))
+            if raw is None:
+                drifted = True
+                break
+            try:
+                registration = parse_source(raw, path=source_path(source_id))
+            except SourceFormatError:
+                drifted = True
+                break
+            if registration.lifecycle.state != "live" or not isinstance(
+                registration.spec, SnapshotSourceSpec
+            ):
+                drifted = True
+                break
+            items, _reads = snapshot_source_drift_rows(
+                self.instance,
+                coordinate=self.public_head,
+                source_id=source_id,
+                registration=registration,
+                commitments=source_commitments,
+            )
+            if items:
+                drifted = True
+                break
+        self._snapshot_drift_cache[cid] = drifted
+        return drifted
+
+    def _reverse_based_on_dependents(self, target_claim_id: str) -> list[tuple[str, str]]:
+        """Live Claims pinning ``target_claim_id`` via ``based-on``, using ``pins_by_target``."""
+
+        qualified = f"Claim:{_bare_claim_id(target_claim_id)}"
+        with self.instance.bind_accepted_projection(self.head) as projection:
+            rows = projection.typed.connection.execute(
+                "SELECT DISTINCT p.source_identity, p.target_digest "
+                "FROM pins p INDEXED BY pins_by_target "
+                "JOIN claims c ON c.identity = p.source_identity "
+                "WHERE p.target_identity = ? "
+                "  AND p.edge_kind = 'required_pin' "
+                "  AND p.pin_role = ? "
+                "  AND c.lifecycle = 'live' "
+                "ORDER BY p.source_identity",
+                (qualified, BASED_ON_CLAIM_PIN_ROLE),
+            ).fetchall()
+        return [(_bare_claim_id(str(row[0])), str(row[1])) for row in rows]
+
+    # -- Target resolution ---------------------------------------------------------------
+
+    def _resolve_claim_prefix(
+        self, raw_id: str, *, field_path: str, allow_retired: bool = False
+    ) -> str:
+        bare = _bare_claim_id(raw_id)
+        if CLAIM_FULL_RE.fullmatch(bare):
+            loaded = self._claim(bare)
+            if loaded is None:
+                raise _refuse(
+                    "cruxible.repin.target_not_found",
+                    f"No accepted Claim {bare}.",
+                    repair="Pass a live Claim ID (CLM-...), kind/id#field slot, or Subject ref.",
+                    field_path=field_path,
+                )
+            if not allow_retired and loaded.lifecycle.state != "live":
+                raise _refuse(
+                    "cruxible.repin.claim_retired",
+                    f"{short_claim_id(bare)} is retired and cannot be repinned.",
+                    repair="Repin only live Claims, or omit retired targets.",
+                    field_path=field_path,
+                )
+            return bare
+        if not CLAIM_PREFIX_RE.fullmatch(bare):
+            raise _refuse(
+                "cruxible.repin.target_not_found",
+                f"No accepted Claim {bare}.",
+                repair="Pass a live Claim ID (CLM-...), kind/id#field slot, or Subject ref.",
+                field_path=field_path,
+            )
+        lower = f"Claim:{bare}"
+        with self.instance.bind_accepted_projection(self.head) as projection:
+            rows = projection.typed.connection.execute(
+                "SELECT identity FROM claims WHERE identity >= ? AND identity < ? "
+                "ORDER BY identity LIMIT ?",
+                (lower, lower + "\uffff", 11),
+            ).fetchall()
+        matches = [_bare_claim_id(str(row[0])) for row in rows]
+        if not matches:
+            raise _refuse(
+                "cruxible.repin.target_not_found",
+                f"No accepted Claim matches prefix {bare}.",
+                repair="Pass a unique CLM-<12+ hex> handle or kind/id#field slot.",
+                field_path=field_path,
+            )
+        if len(matches) > 1:
+            raise _refuse(
+                "cruxible.repin.target_ambiguous",
+                f"Prefix {bare!r} matches {len(matches)} Claims; name a longer prefix.",
+                candidates=distinguishing_claim_handles(matches[:10]),
+                repair="Pass one of the listed Claims, or pass kind/id#field.",
+                field_path=field_path,
+            )
+        resolved = matches[0]
+        if not allow_retired:
+            loaded = self._claim(resolved)
+            if loaded is None or loaded.lifecycle.state != "live":
+                raise _refuse(
+                    "cruxible.repin.claim_retired",
+                    f"{short_claim_id(resolved)} is retired and cannot be repinned.",
+                    repair="Repin only live Claims, or omit retired targets.",
+                    field_path=field_path,
+                )
+        return resolved
+
+    def _resolve_subject_path(self, raw_subject: str, *, field_path: str) -> tuple[str, str]:
+        cleaned = raw_subject.removeprefix("Subject:")
+        if cleaned.startswith("subjects/") and cleaned.endswith(".json"):
+            cleaned = _subject_ref_of(cleaned)
+        kind, sep, subject_id = cleaned.partition("/")
+        if not sep or not kind or not subject_id:
+            raise _refuse(
+                "cruxible.repin.target_not_found",
+                f"{raw_subject!r} is not a valid Claim ID, kind/id#field slot, or Subject ref.",
+                repair="Pass CLM-..., kind/id#field, or kind/id.",
+                field_path=field_path,
+            )
+        if kind not in self.vocabulary.kinds:
+            raise _refuse(
+                "cruxible.repin.target_not_found",
+                f"No accepted Subject kind is named {kind!r}.",
+                candidates=nearest(kind, self.vocabulary.kinds),
+                repair="Use one of the listed Subject kinds; orient lists every kind.",
+                field_path=field_path,
+            )
+        with self.instance.bind_accepted_projection(self.head) as projection:
+            view = IdentityView(
+                projection.typed.connection,
+                key_reader=tree_key_reader(self.head_tree),
+            )
+            resolution = view.resolve(kind, subject_id)
+        if resolution.ambiguous:
+            raise _refuse(
+                "cruxible.repin.target_ambiguous",
+                f"{raw_subject!r} matches {len(resolution.candidates)} Subjects.",
+                candidates=resolution.candidates,
+                repair="Name one of the listed Subjects as kind/id.",
+                field_path=field_path,
+            )
+        if resolution.path is None or resolution.path not in self.head_tree:
+            raise _refuse(
+                "cruxible.repin.target_not_found",
+                f"Subject {raw_subject!r} does not exist at the accepted head.",
+                repair="Check the Subject reference with get or orient.",
+                field_path=field_path,
+            )
+        resolved_kind, _resolved_id = subject_kind_of(resolution.path)
+        return resolved_kind, resolution.path
+
+    def _resolve_field(self, kind: str, name: str, *, field_path: str) -> PredicateInfo:
+        descriptor = self.vocabulary.descriptor(name)
+        if descriptor is not None:
+            return descriptor
+        applicable = {kind: {info.predicate: info for info in self.vocabulary.predicates_of(kind)}}
+        found = resolve_field_in(name, applicable)
+        if len(found) == 1:
+            return self.vocabulary.predicates[found[0]]
+        if found:
+            raise _refuse(
+                "cruxible.repin.target_ambiguous",
+                f"{name!r} names more than one field of {kind}.",
+                candidates=found,
+                repair="Name the predicate in full.",
+                field_path=field_path,
+            )
+        shown = [self.vocabulary.field_name(info, (kind,)) for info in applicable[kind].values()]
+        raise _refuse(
+            "cruxible.repin.target_not_found",
+            f"{kind} has no field {name!r}.",
+            candidates=nearest(name, (*shown, *applicable[kind])),
+            repair=f"Use a field of {kind}.",
+            field_path=field_path,
+        )
+
+    def _live_claims_for_slot(self, subject_path: str, predicate: str) -> list[str]:
+        with self.instance.bind_accepted_projection(self.head) as projection:
+            rows = projection.typed.connection.execute(
+                "SELECT identity FROM claims INDEXED BY claims_by_subject_predicate "
+                "WHERE subject_path = ? AND predicate = ? AND lifecycle = 'live' "
+                "ORDER BY identity",
+                (subject_path, predicate),
+            ).fetchall()
+        return [_bare_claim_id(str(row[0])) for row in rows]
+
+    def _live_based_on_claims_for_subject(self, subject_path: str) -> list[str]:
+        with self.instance.bind_accepted_projection(self.head) as projection:
+            rows = projection.typed.connection.execute(
+                "SELECT DISTINCT c.identity "
+                "FROM claims c INDEXED BY claims_by_subject_predicate "
+                "JOIN pins p ON p.source_identity = c.identity "
+                "WHERE c.subject_path = ? AND c.lifecycle = 'live' "
+                "  AND p.edge_kind = 'required_pin' AND p.pin_role = ? "
+                "ORDER BY c.identity",
+                (subject_path, BASED_ON_CLAIM_PIN_ROLE),
+            ).fetchall()
+        return [_bare_claim_id(str(row[0])) for row in rows]
+
+    def _seed_all_stale_from_next(self) -> list[str]:
+        """Seed stale based-on Claims from next rows, or O(stale-pins) cold fallback."""
+
+        from cruxible_core.consumers.next.facts import served_claim_rows
+
+        served = served_claim_rows(
+            self.instance,
+            coordinate=self.head,
+            door_head=None,
+            evaluation_time=self.evaluation_time,
+            expiring_within=CanonicalDuration(microseconds=DEFAULT_EXPIRING_WITHIN_MICROSECONDS),
+        )
+        if served is not None:
+            seeds: list[str] = []
+            for row in served.rows:
+                if row.reason != "claim_dependency_stale":
+                    continue
+                detail = row.detail if isinstance(row.detail, Mapping) else {}
+                stale_inputs = detail.get("stale_inputs")
+                if not isinstance(stale_inputs, list):
+                    continue
+                if any(
+                    isinstance(entry, Mapping) and entry.get("pin_role") == BASED_ON_CLAIM_PIN_ROLE
+                    for entry in stale_inputs
+                ):
+                    seeds.append(_bare_claim_id(row.subject_identity))
+            return sorted(set(seeds), key=lambda item: item.encode("ascii"))
+
+        # Cold fallback when the next worker has not materialized facts yet:
+        # query only stale/retired based-on pins directly via SQLite without parsing
+        # the healthy Claim population.
+        seed_set: set[str] = set()
+        with self.instance.bind_accepted_projection(self.head) as projection:
+            conn = projection.typed.connection
+            rows = conn.execute(
+                "SELECT DISTINCT p.source_identity "
+                "FROM pins p "
+                "JOIN claims src ON src.identity = p.source_identity "
+                "LEFT JOIN claims tgt ON tgt.identity = p.target_identity "
+                "WHERE p.edge_kind = 'required_pin' "
+                "  AND p.pin_role = ? "
+                "  AND src.lifecycle = 'live' "
+                "  AND (tgt.identity IS NULL OR tgt.lifecycle != 'live' "
+                "       OR tgt.artifact_digest != p.target_digest) "
+                "ORDER BY p.source_identity",
+                (BASED_ON_CLAIM_PIN_ROLE,),
+            ).fetchall()
+            seed_set.update(_bare_claim_id(str(row[0])) for row in rows)
+            # Also include based-on dependents whose pinned target received a contradicting
+            # accepted or door attestation (SOURCE_CONTRADICTED even when digest matches).
+            contradicted_targets = {
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT DISTINCT claim_identity FROM attestations WHERE stance = 'contradict'"
+                ).fetchall()
+            }
+            if self._door_events is None:
+                self._door_events = self.instance.claim_attestation_evidence_store().fold_events()
+            for _event, payload in self._door_events:
+                if payload.attestation.statement.stance == "contradict":
+                    contradicted_targets.add(payload.attestation.statement.claim_identity.qualified)
+            for target_q in sorted(contradicted_targets):
+                for dep_id, _digest in self._reverse_based_on_dependents(target_q):
+                    seed_set.add(dep_id)
+        return sorted(seed_set, key=lambda item: item.encode("ascii"))
+
+    # -- Rule 1: Classify meaning as well as value ---------------------------------------
+
+    def _check_upstream_health(self, upstream: ClaimArtifact) -> tuple[bool, str | None]:
+        """Verify an upstream Claim is live, uncontested, current, and supported."""
+
+        uid = upstream.identity.name
+        if uid in self._upstream_health:
+            return self._upstream_health[uid]
+        result: tuple[bool, str | None]
+        if upstream.lifecycle.state != "live" or upstream.retirement is not None:
+            result = (False, "upstream_retired")
+            self._upstream_health[uid] = result
+            return result
+        status = self._slot_status(upstream)
+        if status != "accepted":
+            reason = "upstream_contested" if status == "conflicted" else f"upstream_{status}"
+            result = (False, reason)
+            self._upstream_health[uid] = result
+            return result
+        evidence = self._evaluate_claim_evidence(upstream)
+        if evidence is None:
+            result = (False, "upstream_unverified")
+            self._upstream_health[uid] = result
+            return result
+        if evidence.current_verdict.verdict != "supported":
+            result = (False, f"upstream_verdict_{evidence.current_verdict.verdict}")
+            self._upstream_health[uid] = result
+            return result
+        if evidence.current_verdict.currency != "current":
+            result = (False, f"upstream_currency_{evidence.current_verdict.currency}")
+            self._upstream_health[uid] = result
+            return result
+        if self._has_door_or_threshold_block(upstream):
+            result = (False, "upstream_contradicted")
+            self._upstream_health[uid] = result
+            return result
+        result = (True, None)
+        self._upstream_health[uid] = result
+        return result
+
+    def _classify_enum_meaning(
+        self,
+        *,
+        hist_claim: ClaimArtifact,
+        hist_coord: AcceptedProjectionCoordinate,
+        curr_claim: ClaimArtifact,
+    ) -> tuple[RepinEdgeClassification, str | None]:
+        """Check governed enum member descriptions and ordered-enum rank meaning."""
+
+        curr_ct = self._claim_type(curr_claim.statement.predicate)
+        if curr_ct is None:
+            return "retired_or_unverified", "current_claim_type_missing"
+        if hist_claim.statement.claim_type_digest == curr_claim.statement.claim_type_digest:
+            hist_ct = curr_ct
+        else:
+            loaded_hist_ct = self._historical_claim_type_by_digest(
+                hist_claim.statement.claim_type.qualified,
+                hist_claim.statement.claim_type_digest,
+            )
+            if loaded_hist_ct is None:
+                return "retired_or_unverified", "historical_claim_type_missing"
+            hist_ct = loaded_hist_ct
+
+        # Check shell referent sensitivity changes.
+        if hist_ct.referent_sensitivity == "shell" or curr_ct.referent_sensitivity == "shell":
+            if (
+                hist_claim.backing.referent_context.subject_content_digest
+                != curr_claim.backing.referent_context.subject_content_digest
+                or hist_claim.backing.referent_context.object_content_digest
+                != curr_claim.backing.referent_context.object_content_digest
+            ):
+                return "value_changed", "shell_referent_changed"
+
+        # Extract enum values to compare against governed enum member definitions.
+        val_obj = curr_claim.statement.object
+        literal_val: object | None = None
+        has_literal = False
+        if isinstance(val_obj, LiteralClaimObject):
+            literal_val = val_obj.value
+            has_literal = True
+        elif isinstance(val_obj, NoneClaimObject) and isinstance(val_obj.of, LiteralClaimObject):
+            literal_val = val_obj.of.value
+            has_literal = True
+        if not has_literal:
+            return "value_unchanged", None
+
+        return self._compare_enum_field_types(
+            hist_field=hist_ct.value,
+            curr_field=curr_ct.value,
+            hist_owner_ct=hist_ct,
+            curr_owner_ct=curr_ct,
+            hist_coord=hist_coord,
+            value=literal_val,
+        )
+
+    def _compare_enum_field_types(
+        self,
+        *,
+        hist_field: FieldType,
+        curr_field: FieldType,
+        hist_owner_ct: ClaimType,
+        curr_owner_ct: ClaimType,
+        hist_coord: AcceptedProjectionCoordinate,
+        value: object,
+    ) -> tuple[RepinEdgeClassification, str | None]:
+        if isinstance(hist_field, ListType) and isinstance(curr_field, ListType):
+            if not isinstance(value, list):
+                return "value_changed", "value_shape_changed"
+            for item in value:
+                classification, reason = self._compare_enum_field_types(
+                    hist_field=hist_field.item,
+                    curr_field=curr_field.item,
+                    hist_owner_ct=hist_owner_ct,
+                    curr_owner_ct=curr_owner_ct,
+                    hist_coord=hist_coord,
+                    value=item,
+                )
+                if classification != "value_unchanged":
+                    return classification, reason
+            return "value_unchanged", None
+
+        hist_is_enum = isinstance(hist_field, EnumType | EnumOfType)
+        curr_is_enum = isinstance(curr_field, EnumType | EnumOfType)
+        if not hist_is_enum and not curr_is_enum:
+            return "value_unchanged", None
+        if hist_is_enum != curr_is_enum:
+            return "value_changed", "enum_type_changed"
+
+        hist_enum_ct: ClaimType | None
+        curr_enum_ct: ClaimType | None
+        if isinstance(hist_field, EnumType):
+            hist_enum_ct = hist_owner_ct
+            hist_enum_type: EnumType | None = hist_field
+        else:
+            assert isinstance(hist_field, EnumOfType)
+            hist_enum_ct = self._claim_type_at(hist_coord.git_oid, hist_field.claim_type)
+            hist_enum_type = (
+                hist_enum_ct.value
+                if hist_enum_ct is not None and isinstance(hist_enum_ct.value, EnumType)
+                else None
+            )
+        if isinstance(curr_field, EnumType):
+            curr_enum_ct = curr_owner_ct
+            curr_enum_type: EnumType | None = curr_field
+        else:
+            assert isinstance(curr_field, EnumOfType)
+            curr_enum_ct = self._claim_type(curr_field.claim_type)
+            curr_enum_type = (
+                curr_enum_ct.value
+                if curr_enum_ct is not None and isinstance(curr_enum_ct.value, EnumType)
+                else None
+            )
+        if (
+            hist_enum_ct is None
+            or curr_enum_ct is None
+            or hist_enum_type is None
+            or curr_enum_type is None
+        ):
+            return "retired_or_unverified", "historical_enum_definition_missing"
+
+        # 1. Compare governed member description for this exact member.
+        member_key = canonical_bytes(value)
+        hist_desc = next(
+            (
+                item.description
+                for item in hist_enum_ct.member_descriptions
+                if canonical_bytes(item.member) == member_key
+            ),
+            None,
+        )
+        curr_desc = next(
+            (
+                item.description
+                for item in curr_enum_ct.member_descriptions
+                if canonical_bytes(item.member) == member_key
+            ),
+            None,
+        )
+        if hist_desc != curr_desc:
+            return "value_changed", "enum_member_meaning_changed"
+
+        # 2. Compare ordered-enum semantics and relative rank among shared members.
+        if hist_enum_type.ordered != curr_enum_type.ordered:
+            return "value_changed", "enum_ordering_changed"
+        if hist_enum_type.ordered and curr_enum_type.ordered:
+            hist_members = [canonical_bytes(m) for m in hist_enum_type.members]
+            curr_members = [canonical_bytes(m) for m in curr_enum_type.members]
+            if member_key not in hist_members or member_key not in curr_members:
+                return "value_changed", "enum_member_changed"
+            shared = set(hist_members) & set(curr_members)
+            hist_pos = hist_members.index(member_key)
+            curr_pos = curr_members.index(member_key)
+            hist_before = {m for m in hist_members[:hist_pos] if m in shared}
+            curr_before = {m for m in curr_members[:curr_pos] if m in shared}
+            if hist_before != curr_before:
+                return "value_changed", "enum_member_order_changed"
+
+        return "value_unchanged", None
+
+    def _classify_edge(
+        self,
+        *,
+        upstream_id: str,
+        used_digest: str,
+        propagated: bool = False,
+    ) -> RepinEdgeReport:
+        """Classify one based-on edge (Rule 1)."""
+
+        upstream = self._claim(upstream_id)
+        if upstream is None:
+            return RepinEdgeReport(
+                upstream_claim=upstream_id,
+                used_artifact_digest=used_digest,
+                current_artifact_digest=None,
+                classification="retired_or_unverified",
+                reason="upstream_not_found",
+                stale=True,
+                propagated=propagated,
+            )
+        current_digest = claim_artifact_digest(upstream).tagged
+        if upstream.lifecycle.state != "live" or upstream.retirement is not None:
+            return RepinEdgeReport(
+                upstream_claim=upstream_id,
+                used_artifact_digest=used_digest,
+                current_artifact_digest=current_digest,
+                classification="retired_or_unverified",
+                reason="upstream_retired",
+                stale=True,
+                propagated=propagated,
+            )
+
+        healthy, health_reason = self._check_upstream_health(upstream)
+        if not healthy:
+            return RepinEdgeReport(
+                upstream_claim=upstream_id,
+                used_artifact_digest=used_digest,
+                current_artifact_digest=current_digest,
+                classification="retired_or_unverified",
+                reason=health_reason,
+                stale=True,
+                propagated=propagated,
+            )
+
+        if used_digest == current_digest:
+            # Pin already matches current digest; only stale when upstream is repinning
+            # in this same batch (propagated=True), which is meaning-preserving.
+            return RepinEdgeReport(
+                upstream_claim=upstream_id,
+                used_artifact_digest=used_digest,
+                current_artifact_digest=current_digest,
+                classification="value_unchanged",
+                reason="propagated_repin" if propagated else None,
+                stale=propagated,
+                propagated=propagated,
+            )
+
+        historical = self._historical_claim_version(upstream.identity.qualified, used_digest)
+        if historical is None:
+            return RepinEdgeReport(
+                upstream_claim=upstream_id,
+                used_artifact_digest=used_digest,
+                current_artifact_digest=current_digest,
+                classification="retired_or_unverified",
+                reason="historical_proof_missing",
+                stale=True,
+                propagated=propagated,
+            )
+        hist_claim, hist_coord = historical
+        h_stmt = hist_claim.statement
+        c_stmt = upstream.statement
+        if h_stmt.subject != c_stmt.subject or h_stmt.predicate != c_stmt.predicate:
+            return RepinEdgeReport(
+                upstream_claim=upstream_id,
+                used_artifact_digest=used_digest,
+                current_artifact_digest=current_digest,
+                classification="value_changed",
+                reason="statement_identity_changed",
+                stale=True,
+                propagated=propagated,
+            )
+        if canonical_bytes(h_stmt.object.model_dump(mode="json")) != canonical_bytes(
+            c_stmt.object.model_dump(mode="json")
+        ):
+            return RepinEdgeReport(
+                upstream_claim=upstream_id,
+                used_artifact_digest=used_digest,
+                current_artifact_digest=current_digest,
+                classification="value_changed",
+                reason="canonical_value_changed",
+                stale=True,
+                propagated=propagated,
+            )
+        if h_stmt.role != c_stmt.role:
+            return RepinEdgeReport(
+                upstream_claim=upstream_id,
+                used_artifact_digest=used_digest,
+                current_artifact_digest=current_digest,
+                classification="value_changed",
+                reason="role_changed",
+                stale=True,
+                propagated=propagated,
+            )
+        if h_stmt.qualifier != c_stmt.qualifier:
+            return RepinEdgeReport(
+                upstream_claim=upstream_id,
+                used_artifact_digest=used_digest,
+                current_artifact_digest=current_digest,
+                classification="value_changed",
+                reason="qualifier_changed",
+                stale=True,
+                propagated=propagated,
+            )
+        if (
+            h_stmt.effective_from != c_stmt.effective_from
+            or h_stmt.effective_until != c_stmt.effective_until
+        ):
+            return RepinEdgeReport(
+                upstream_claim=upstream_id,
+                used_artifact_digest=used_digest,
+                current_artifact_digest=current_digest,
+                classification="value_changed",
+                reason="effective_interval_changed",
+                stale=True,
+                propagated=propagated,
+            )
+
+        enum_class, enum_reason = self._classify_enum_meaning(
+            hist_claim=hist_claim,
+            hist_coord=hist_coord,
+            curr_claim=upstream,
+        )
+        return RepinEdgeReport(
+            upstream_claim=upstream_id,
+            used_artifact_digest=used_digest,
+            current_artifact_digest=current_digest,
+            classification=enum_class,
+            reason=enum_reason,
+            stale=True,
+            propagated=propagated,
+        )
+
+    # -- Rule 3: Check repinned Claim's own evidence -------------------------------------
+
+    def _check_own_evidence(
+        self, claim: ClaimArtifact
+    ) -> tuple[RepinBlockedReason, str, str | None] | None:
+        """Verify freshness, drift, contention, and support on both current and successor."""
+
+        cid = claim.identity.name
+        if cid in self._own_evidence_failure:
+            return self._own_evidence_failure[cid]
+
+        short_id = short_claim_id(cid)
+        failure: tuple[RepinBlockedReason, str, str | None] | None = None
+
+        ct: ClaimType | None = None
+        if claim.lifecycle.state != "live" or claim.retirement is not None:
+            failure = ("claim_retired", f"{short_id} is retired and cannot be repinned.", None)
+        elif claim.statement.role == "derivation" or claim.backing.procedure_evidence is not None:
+            failure = (
+                "derivation_unsupported",
+                f"{short_id} is a derivation; repin revises only based-on pins, never "
+                "derivation inputs.",
+                "Run the authorized Procedure to refresh this derivation.",
+            )
+        else:
+            ct = self._claim_type(claim.statement.predicate)
+            if ct is None or claim_type_digest(ct).tagged != claim.statement.claim_type_digest:
+                failure = (
+                    "claim_not_supported",
+                    f"{short_id}'s ClaimType is unavailable or does not match the Claim.",
+                    f"Inspect {short_id} with get before revising it.",
+                )
+
+        if failure is None:
+            check = self._evaluate_claim_evidence(claim)
+            if check is None:
+                failure = (
+                    "claim_not_supported",
+                    f"{short_id}'s evidence or law record could not be verified.",
+                    f"Inspect {short_id} with get before revising it.",
+                )
+            elif not check.referent_current:
+                failure = (
+                    "claim_referent_drifted",
+                    f"{short_id}'s Subject or object Subject shell changed since backing; "
+                    "repin refuses drifted referents.",
+                    f"Review and restate {short_id} with set against the current Subject.",
+                )
+            elif (
+                check.current_verdict.verdict in {"stale_evidence", "stale"}
+                or check.current_verdict.currency == "stale"
+            ):
+                failure = (
+                    "claim_evidence_stale",
+                    f"{short_id}'s own evidence is stale (verdict={check.current_verdict.verdict}, "
+                    f"currency={check.current_verdict.currency}); repin never refreshes evidence "
+                    "or manufactures re-observations.",
+                    f"Re-observe fresh evidence for {short_id} before repinning.",
+                )
+            elif check.current_verdict.verdict in {"contradicted", "unresolved"}:
+                failure = (
+                    "claim_contested",
+                    f"{short_id} is {check.current_verdict.verdict}; adjudicate contention "
+                    "before repinning.",
+                    f"Inspect {short_id} with get and resolve the contradiction.",
+                )
+            elif (
+                check.current_verdict.verdict != "supported"
+                or check.current_verdict.currency != "current"
+            ):
+                failure = (
+                    "claim_not_supported",
+                    f"{short_id} is {check.current_verdict.verdict} "
+                    f"(currency={check.current_verdict.currency}); only supported current "
+                    "Claims may be repinned.",
+                    f"Back {short_id} with admitted current evidence first.",
+                )
+            else:
+                slot_status = self._slot_status(claim)
+                required_basis = (
+                    set(ct.resolution_policy.required_basis_kinds) if ct is not None else set()
+                )
+                if slot_status == "conflicted":
+                    failure = (
+                        "claim_contested",
+                        f"{short_id} is conflicted in its slot; resolve contention before "
+                        "repinning.",
+                        "Resolve the slot conflict by retiring or qualifying contenders first.",
+                    )
+                elif slot_status != "accepted":
+                    failure = (
+                        "claim_not_supported",
+                        f"{short_id} has resolution status {slot_status!r} (not accepted).",
+                        f"Inspect {short_id} with get before revising it.",
+                    )
+                elif check.replay_unavailable:
+                    failure = (
+                        "evidence_unavailable",
+                        f"{short_id} cites a Capture whose bytes are erased or unavailable; "
+                        "repin never silently rebinds.",
+                        f"Rebind {short_id} onto fresh evidence with rebind, or retire it.",
+                    )
+                elif self._has_snapshot_citation_drift(claim):
+                    failure = (
+                        "citation_drifted",
+                        f"{short_id} has a drifted or unavailable snapshot citation; repin "
+                        "never silently performs a rebind.",
+                        f"Review and rebind {short_id}'s drifted citation with rebind first.",
+                    )
+                elif self._has_door_or_threshold_block(claim):
+                    failure = (
+                        "contradicting_evidence",
+                        f"{short_id} has active contradicting evidence or an unmet attestation "
+                        "threshold; repinning would write an authored successor over it.",
+                        f"Inspect and adjudicate contradicting evidence on {short_id} first.",
+                    )
+                elif (
+                    check.proposed_verdict.verdict != "supported"
+                    or check.proposed_verdict.currency != "current"
+                    or not required_basis.issubset(check.proposed_verdict.basis_kinds)
+                ):
+                    failure = (
+                        "successor_loses_support",
+                        f"Repinning {short_id} creates an authored successor that loses "
+                        "version-bound attestations and would no longer stay supported "
+                        f"and eligible (verdict={check.proposed_verdict.verdict}, "
+                        f"basis={sorted(check.proposed_verdict.basis_kinds)}).",
+                        f"Restate {short_id} with enduring admitted evidence, or re-attest "
+                        "after manual revision.",
+                    )
+
+        self._own_evidence_failure[cid] = failure
+        return failure
+
+    # -- Full closure planning (Rules 1-4) -----------------------------------------------
+
+    def _claim_has_any_stale_based_on(self, claim: ClaimArtifact) -> bool:
+        for pin in _based_on_of(claim):
+            upstream = self._claim(pin.target.name)
+            if upstream is None or upstream.lifecycle.state != "live":
+                return True
+            if claim_artifact_digest(upstream).tagged != pin.artifact_digest:
+                return True
+            healthy, _reason = self._check_upstream_health(upstream)
+            if not healthy:
+                return True
+        return False
+
+    def build(self) -> _RepinPlan:
+        plan = _RepinPlan()
+
+        # 0. Validate selector grammar & allow_value_changed restriction.
+        modes = (
+            int(bool(self.request.targets))
+            + int(self.request.all_stale)
+            + int(self.request.from_upstream is not None)
+        )
+        if modes == 0:
+            raise _refuse(
+                "cruxible.repin.selector_required",
+                "Specify targets, all_stale=True (--all-unchanged), or from_upstream.",
+                repair="Pass one or more TARGETs, --all-unchanged, or --from-upstream REF.",
+                field_path="targets",
+            )
+        if modes > 1:
+            raise _refuse(
+                "cruxible.repin.selector_conflict",
+                "Pass only one of targets, all_stale=True (--all-unchanged), or from_upstream.",
+                repair="Choose exactly one selector mode.",
+                field_path="targets",
+            )
+        if self.request.allow_value_changed and (
+            self.request.all_stale
+            or self.request.from_upstream is not None
+            or not self.request.targets
+        ):
+            raise _refuse(
+                "cruxible.repin.value_changed_requires_claim_target",
+                "allow_value_changed=True requires explicit unambiguous Claim targets; it "
+                "cannot be combined with all_stale or from_upstream.",
+                repair="Name the exact Claim ID (CLM-...) or single-Claim kind/id#field slot.",
+                field_path="allow_value_changed",
+            )
+        if not admits_revision_74(self.head.compiler):
+            raise _refuse(
+                "cruxible.authoring.based_on_requires_compiler_upgrade",
+                "Based-on Claim pins require compiler revision 74; this instance is on an "
+                "earlier revision.",
+                repair="Back up the instance, then run `cruxible compiler upgrade`.",
+            )
+
+        # 1. Resolve seeds according to selector mode.
+        seed_ids: list[str] = []
+        if self.request.all_stale:
+            seed_ids = self._seed_all_stale_from_next()
+        elif self.request.from_upstream is not None:
+            raw_up = self.request.from_upstream
+            if (slot := parse_claim_slot_ref(raw_up)) is not None:
+                kind, s_path = self._resolve_subject_path(slot[0], field_path="from_upstream")
+                info = self._resolve_field(kind, slot[1], field_path="from_upstream")
+                slot_claims = self._live_claims_for_slot(s_path, info.predicate)
+                if not slot_claims:
+                    raise _refuse(
+                        "cruxible.repin.target_not_found",
+                        f"No live Claim exists at {raw_up!r}.",
+                        repair="Name a Claim ID (CLM-...) or a live single-Claim slot.",
+                        field_path="from_upstream",
+                    )
+                if len(slot_claims) > 1:
+                    raise _refuse(
+                        "cruxible.repin.target_ambiguous",
+                        f"{raw_up!r} holds {len(slot_claims)} live Claims.",
+                        candidates=distinguishing_claim_handles(slot_claims[:10]),
+                        repair="Pass one unambiguous Claim ID to --from-upstream.",
+                        field_path="from_upstream",
+                    )
+                upstream_id = slot_claims[0]
+            else:
+                upstream_id = self._resolve_claim_prefix(
+                    raw_up, field_path="from_upstream", allow_retired=True
+                )
+            plan.upstream_filter_id = upstream_id
+            upstream_claim = self._claim(upstream_id)
+            assert upstream_claim is not None
+            current_up_digest = claim_artifact_digest(upstream_claim).tagged
+            up_healthy, _up_reason = self._check_upstream_health(upstream_claim)
+            dependents = self._reverse_based_on_dependents(upstream_id)
+            for dep_id, pinned_digest in dependents:
+                if pinned_digest != current_up_digest or not up_healthy:
+                    seed_ids.append(dep_id)
+            # If the upstream itself is retired/contested/non-supported and has no
+            # dependents, still refuse explicitly instead of answering unchanged.
+            if not up_healthy and not seed_ids:
+                raise _refuse(
+                    "cruxible.repin.retired_or_unverified",
+                    f"Upstream {short_claim_id(upstream_id)} is not live and supported "
+                    f"({_up_reason}); cannot repin onto it.",
+                    repair="Inspect the upstream Claim and retire or restate dependents manually.",
+                    field_path="from_upstream",
+                )
+        else:
+            # Explicit targets: Claim IDs, kind/id#field slots, or whole Subject refs.
+            for idx, raw_target in enumerate(self.request.targets):
+                fp = f"targets[{idx}]"
+                bare = _bare_claim_id(raw_target)
+                if CLAIM_FULL_RE.fullmatch(bare) or CLAIM_PREFIX_RE.fullmatch(bare):
+                    cid = self._resolve_claim_prefix(raw_target, field_path=fp)
+                    plan.explicit_claim_ids.add(cid)
+                    seed_ids.append(cid)
+                elif (slot := parse_claim_slot_ref(raw_target)) is not None:
+                    kind, s_path = self._resolve_subject_path(slot[0], field_path=fp)
+                    info = self._resolve_field(kind, slot[1], field_path=fp)
+                    slot_claims = self._live_claims_for_slot(s_path, info.predicate)
+                    if not slot_claims:
+                        raise _refuse(
+                            "cruxible.repin.target_not_found",
+                            f"No live Claim exists at {raw_target!r}.",
+                            repair="Name a live Claim ID or populated slot.",
+                            field_path=fp,
+                        )
+                    if self.request.allow_value_changed and len(slot_claims) > 1:
+                        raise _refuse(
+                            "cruxible.repin.value_changed_requires_claim_target",
+                            f"Slot {raw_target!r} holds {len(slot_claims)} live Claims; "
+                            "allow_value_changed=True requires an unambiguous single Claim.",
+                            candidates=distinguishing_claim_handles(slot_claims[:10]),
+                            repair=(
+                                "Pass the exact Claim ID (CLM-...) with allow_value_changed=True."
+                            ),
+                            field_path=fp,
+                        )
+                    if len(slot_claims) == 1 or info.claim_type.cardinality == "one":
+                        for cid in slot_claims:
+                            plan.explicit_claim_ids.add(cid)
+                            seed_ids.append(cid)
+                    else:
+                        # Many-valued slot in mechanical mode: seed stale based-on Claims.
+                        for cid in slot_claims:
+                            loaded = self._claim(cid)
+                            if loaded is not None and self._claim_has_any_stale_based_on(loaded):
+                                seed_ids.append(cid)
+                else:
+                    if self.request.allow_value_changed:
+                        raise _refuse(
+                            "cruxible.repin.value_changed_requires_claim_target",
+                            f"Target {raw_target!r} expands a whole Subject; "
+                            "allow_value_changed=True requires an unambiguous Claim target.",
+                            repair="Name the exact Claim ID (CLM-...) or single-Claim "
+                            "kind/id#field slot.",
+                            field_path=fp,
+                        )
+                    _kind, s_path = self._resolve_subject_path(raw_target, field_path=fp)
+                    plan.strict_whole_subject_refusal = True
+                    for cid in self._live_based_on_claims_for_subject(s_path):
+                        loaded = self._claim(cid)
+                        if loaded is not None and self._claim_has_any_stale_based_on(loaded):
+                            seed_ids.append(cid)
+
+        # Deduplicate seeds in canonical order, keeping explicit targets that are
+        # derivation/retired so they get explicit blocked reports, and dropping
+        # already-current non-stale seeds.
+        active_seeds: list[str] = []
+        seen_seeds: set[str] = set()
+        for cid in sorted(set(seed_ids), key=lambda item: item.encode("ascii")):
+            loaded = self._claim(cid)
+            if loaded is None:
+                if cid in plan.explicit_claim_ids:
+                    active_seeds.append(cid)
+                    seen_seeds.add(cid)
+                continue
+            if loaded.statement.role == "derivation" or loaded.backing.procedure_evidence:
+                if cid in plan.explicit_claim_ids:
+                    active_seeds.append(cid)
+                    seen_seeds.add(cid)
+                continue
+            if self._claim_has_any_stale_based_on(loaded):
+                active_seeds.append(cid)
+                seen_seeds.add(cid)
+
+        if not active_seeds:
+            return plan
+
+        # 2. Traverse indexed reverse based-on edges (Rule 4) to discover the complete
+        # atomic closure (including grandchildren and deduplicated diamonds).
+        closure_nodes: set[str] = set(active_seeds)
+        queue: deque[str] = deque(active_seeds)
+        while queue:
+            current_id = queue.popleft()
+            current_claim = self._claim(current_id)
+            if (
+                current_claim is None
+                or current_claim.lifecycle.state != "live"
+                or current_claim.statement.role == "derivation"
+            ):
+                continue
+            for dep_id, _pinned_digest in self._reverse_based_on_dependents(current_id):
+                if dep_id not in closure_nodes:
+                    closure_nodes.add(dep_id)
+                    if len(closure_nodes) > _MAX_CLOSURE_VISIT:
+                        raise _refuse(
+                            "cruxible.repin.batch_limit_exceeded",
+                            f"The affected reverse based-on closure exceeds {MAX_REPIN_CHANGES} "
+                            "atomic Claim revisions.",
+                            repair="Repin a smaller subset with explicit targets or "
+                            "--from-upstream.",
+                        )
+                    queue.append(dep_id)
+
+        # 3. Build intra-closure dependency graph and detect cycles via Kahn's sort.
+        deps: dict[str, set[str]] = {cid: set() for cid in closure_nodes}
+        children: dict[str, list[str]] = {cid: [] for cid in closure_nodes}
+        for cid in sorted(closure_nodes, key=lambda item: item.encode("ascii")):
+            loaded = self._claim(cid)
+            if loaded is None:
+                continue
+            for pin in _based_on_of(loaded):
+                parent_id = pin.target.name
+                if parent_id in closure_nodes:
+                    if parent_id == cid:
+                        raise _refuse(
+                            "cruxible.repin.based_on_cycle",
+                            f"Claim {short_claim_id(cid)} rests on itself in a based-on cycle.",
+                            candidates=(short_claim_id(cid),),
+                            repair="Revise the Claim to drop its self-referencing based-on pin.",
+                        )
+                    if parent_id not in deps[cid]:
+                        deps[cid].add(parent_id)
+                        children[parent_id].append(cid)
+
+        in_degree = {cid: len(parents) for cid, parents in deps.items()}
+        ready = [cid for cid, deg in in_degree.items() if deg == 0]
+        heapq.heapify(ready)
+        topo_order: list[str] = []
+        while ready:
+            cid = heapq.heappop(ready)
+            topo_order.append(cid)
+            for child in children[cid]:
+                in_degree[child] -= 1
+                if in_degree[child] == 0:
+                    heapq.heappush(ready, child)
+
+        if len(topo_order) != len(closure_nodes):
+            cyclic = sorted(
+                closure_nodes - set(topo_order),
+                key=lambda item: item.encode("ascii"),
+            )
+            short_cyclic = tuple(short_claim_id(cid) for cid in cyclic)
+            raise _refuse(
+                "cruxible.repin.based_on_cycle",
+                "Based-on cycle detected across Claims: "
+                + ", ".join(short_cyclic[:_MAX_CANDIDATES]),
+                candidates=short_cyclic[:_MAX_CANDIDATES],
+                repair="Break the based-on cycle by revising one Claim to drop its based-on pin.",
+            )
+
+        # 4. Evaluate every node in topological order (parents before children).
+        seed_set = set(active_seeds)
+        for cid in topo_order:
+            claim = self._claim(cid)
+            if claim is None or claim.lifecycle.state != "live" or claim.retirement is not None:
+                plan.blocked[cid] = RepinBlockedClaim(
+                    claim=cid,
+                    reason="claim_retired",
+                    message=f"{short_claim_id(cid)} is absent or retired and cannot be repinned.",
+                    repair="Omit retired Claims or author a new Claim lineage.",
+                )
+                continue
+
+            subject, field_name, predicate = self._claim_display(claim)
+            if claim.statement.role == "derivation" or claim.backing.procedure_evidence is not None:
+                plan.blocked[cid] = RepinBlockedClaim(
+                    claim=cid,
+                    subject=subject,
+                    field=field_name,
+                    predicate=predicate,
+                    reason="derivation_unsupported",
+                    message=f"{short_claim_id(cid)} is a derivation; repin revises only "
+                    "based-on pins, never derivation inputs.",
+                    repair="Run the authorized Procedure to refresh this derivation.",
+                )
+                continue
+
+            pins = _based_on_of(claim)
+            edges: list[RepinEdgeReport] = []
+            blocked_by_claims: list[str] = []
+            has_retired_or_unverified = False
+            has_disallowed_value_changed = False
+            has_update_needed = False
+            propagated_from_parent = cid not in seed_set
+
+            for pin in pins:
+                u_id = pin.target.name
+                if u_id in plan.blocked:
+                    blocked_by_claims.append(u_id)
+                    u_claim = self._claim(u_id)
+                    u_curr_digest = (
+                        None if u_claim is None else claim_artifact_digest(u_claim).tagged
+                    )
+                    u_block = plan.blocked[u_id]
+                    edge_class: RepinEdgeClassification = (
+                        u_block.classification
+                        if u_block.classification is not None
+                        else "retired_or_unverified"
+                    )
+                    edges.append(
+                        RepinEdgeReport(
+                            upstream_claim=u_id,
+                            used_artifact_digest=pin.artifact_digest,
+                            current_artifact_digest=u_curr_digest,
+                            classification=edge_class,
+                            reason=f"upstream_blocked:{u_block.reason}",
+                            stale=True,
+                            propagated=True,
+                        )
+                    )
+                    continue
+
+                is_parent_repinning = u_id in plan.eligible
+                edge = self._classify_edge(
+                    upstream_id=u_id,
+                    used_digest=pin.artifact_digest,
+                    propagated=is_parent_repinning,
+                )
+                edges.append(edge)
+                if edge.classification == "retired_or_unverified":
+                    has_retired_or_unverified = True
+                elif edge.classification == "value_changed":
+                    if not (self.request.allow_value_changed and cid in plan.explicit_claim_ids):
+                        has_disallowed_value_changed = True
+                    else:
+                        has_update_needed = True
+                elif edge.stale or is_parent_repinning:
+                    has_update_needed = True
+
+            # Rule 2: if ANY required edge on this downstream Claim is blocked,
+            # leave this Claim completely untouched.
+            if blocked_by_claims or has_retired_or_unverified or has_disallowed_value_changed:
+                if has_retired_or_unverified:
+                    reason: RepinBlockedReason = "retired_or_unverified"
+                    classification: RepinEdgeClassification | None = "retired_or_unverified"
+                    bad_edges = [e for e in edges if e.classification == "retired_or_unverified"]
+                    names = ", ".join(
+                        f"{short_claim_id(e.upstream_claim)} ({e.reason or 'unverified'})"
+                        for e in bad_edges[:4]
+                    )
+                    message = (
+                        f"{short_claim_id(cid)} rests on retired, contested, non-supported, or "
+                        f"historically unverified upstream(s): {names}."
+                    )
+                    repair = (
+                        f"Inspect the upstream Claim(s), then revise or retire "
+                        f"{short_claim_id(cid)} manually."
+                    )
+                elif has_disallowed_value_changed:
+                    reason = "value_changed"
+                    classification = "value_changed"
+                    bad_edges = [e for e in edges if e.classification == "value_changed"]
+                    names = ", ".join(
+                        f"{short_claim_id(e.upstream_claim)} ({e.reason or 'changed'})"
+                        for e in bad_edges[:4]
+                    )
+                    message = (
+                        f"{short_claim_id(cid)} rests on upstream Claim(s) with semantic or value "
+                        f"changes: {names}."
+                    )
+                    repair = (
+                        "Review the upstream change, then repin explicitly: "
+                        + _render_repin_allow_value_changed(self.request.surface, cid)
+                    )
+                else:
+                    reason = "upstream_blocked"
+                    # Propagate the most severe upstream classification if available.
+                    upstream_classes = [plan.blocked[u].classification for u in blocked_by_claims]
+                    if "retired_or_unverified" in upstream_classes:
+                        classification = "retired_or_unverified"
+                    elif "value_changed" in upstream_classes:
+                        classification = "value_changed"
+                    else:
+                        classification = None
+                    names = ", ".join(short_claim_id(u) for u in blocked_by_claims[:4])
+                    message = (
+                        f"{short_claim_id(cid)} rests on blocked upstream Claim(s) in this "
+                        f"closure ({names}); left untouched."
+                    )
+                    repair = (
+                        f"Resolve blocked upstream(s) ({names}) before repinning "
+                        f"{short_claim_id(cid)}."
+                    )
+                plan.blocked[cid] = RepinBlockedClaim(
+                    claim=cid,
+                    subject=subject,
+                    field=field_name,
+                    predicate=predicate,
+                    reason=reason,
+                    classification=classification,
+                    message=message,
+                    edges=tuple(e for e in edges if e.stale),
+                    blocked_by_claims=tuple(sorted(set(blocked_by_claims))),
+                    repair=repair,
+                )
+                continue
+
+            if not has_update_needed:
+                # Non-seed node whose parents did not move and whose own pins are current.
+                continue
+
+            # Rule 3: Check this Claim's own evidence (freshness, drift, contention,
+            # support, and version-bound attestation loss on authored successor)
+            # BEFORE allowing it to repin or serve as an intermediate in a chain.
+            own_failure = self._check_own_evidence(claim)
+            if own_failure is not None:
+                own_reason, own_msg, own_repair = own_failure
+                plan.blocked[cid] = RepinBlockedClaim(
+                    claim=cid,
+                    subject=subject,
+                    field=field_name,
+                    predicate=predicate,
+                    reason=own_reason,
+                    classification=None,
+                    message=own_msg,
+                    edges=tuple(e for e in edges if e.stale),
+                    repair=own_repair,
+                )
+                continue
+
+            if len(plan.eligible) >= MAX_REPIN_CHANGES:
+                raise _refuse(
+                    "cruxible.repin.batch_limit_exceeded",
+                    f"This repin closure requires more than {MAX_REPIN_CHANGES} atomic Claim "
+                    "revisions, exceeding the atomic write limit.",
+                    repair="Repin a smaller subset with explicit targets or --from-upstream.",
+                )
+
+            slot_live = self._slot_live(
+                claim.statement.subject.artifact_path,
+                claim.statement.predicate,
+                claim.statement.qualifier,
+            )
+            new_based_on = tuple(
+                sorted(
+                    {pin.target.name for pin in pins},
+                    key=lambda item: item.encode("ascii"),
+                )
+            )
+            upstream_slots: list[tuple[str, str, str, str | None, tuple[str, ...]]] = []
+            external_pins: list[InheritedBackingPin] = []
+            for u_id in new_based_on:
+                u_claim = self._claim(u_id)
+                if u_claim is not None:
+                    u_stmt = u_claim.statement
+                    upstream_slots.append(
+                        (
+                            u_id,
+                            u_stmt.subject.artifact_path,
+                            u_stmt.predicate,
+                            u_stmt.qualifier,
+                            self._slot_live(
+                                u_stmt.subject.artifact_path,
+                                u_stmt.predicate,
+                                u_stmt.qualifier,
+                            ),
+                        )
+                    )
+                    if u_id not in plan.eligible:
+                        external_pins.append(
+                            InheritedBackingPin(
+                                claim_id=u_id,
+                                artifact_digest=claim_artifact_digest(u_claim).tagged,
+                            )
+                        )
+            plan.eligible[cid] = _PlannedRepin(
+                claim_id=cid,
+                claim=claim,
+                subject=subject,
+                field=field_name,
+                predicate=predicate,
+                before_digest=claim_artifact_digest(claim).tagged,
+                based_on=new_based_on,
+                repinned_edges=tuple(e for e in edges if e.stale),
+                propagated=propagated_from_parent,
+                slot_live_claims=slot_live,
+                upstream_slots=tuple(upstream_slots),
+                external_upstream_pins=tuple(external_pins),
+            )
+
+        return plan
+
+
+# -- Lowering, expectations, summary, and shortening ------------------------------------
+
+
+def _build_repin_change_set(
+    plan: _RepinPlan,
+    *,
+    because: str,
+    planned_at: AcceptedProjectionCoordinate,
+) -> tuple[
+    ChangeSetAuthoringPayload,
+    tuple[AuthoringReferenceExpectation | AuthoringSlotExpectation, ...],
+    dict[str, str],
+]:
+    """Lower eligible repins into one canonical ChangeSetAuthoringPayload with pinned inputs."""
+
+    members_by_identity: dict[str, tuple[ClaimAuthoringPayload, _PlannedRepin]] = {}
+    for item in plan.eligible.values():
+        claim = item.claim
+        dispositions = tuple(
+            AuthoringExistingClaimDisposition(claim_id=other_id, disposition="not_tested")
+            for other_id in sorted(
+                (other for other in item.slot_live_claims if other != item.claim_id),
+                key=lambda val: val.encode("ascii"),
+            )
+        )
+        authored_obj = (
+            AuthoringNoneClaimObject(of=claim.statement.object.of)
+            if isinstance(claim.statement.object, NoneClaimObject)
+            else claim.statement.object
+        )
+        member = ClaimAuthoringPayload(
+            statement=AuthoringClaimStatement(
+                subject=claim.statement.subject,
+                predicate=claim.statement.predicate,
+                qualifier=claim.statement.qualifier,
+                object=authored_obj,
+                role=claim.statement.role,
+                effective_from=claim.statement.effective_from,
+                effective_until=claim.statement.effective_until,
+            ),
+            rationale=because,
+            source=InheritedBackingSource(
+                expected_predecessor_digest=item.before_digest,
+                expected_upstream_pins=item.external_upstream_pins,
+            ),
+            revises=item.claim_id,
+            existing_claim_dispositions=dispositions,
+            based_on=item.based_on,
+        )
+        members_by_identity[authoring_member_identity(member)] = (member, item)
+
+    ordered_identities = sorted(members_by_identity, key=lambda val: val.encode("utf-8"))
+    members: list[AuthoringChangeSetMember] = [
+        members_by_identity[identity][0] for identity in ordered_identities
+    ]
+    claim_id_of = {
+        identity: members_by_identity[identity][1].claim_id for identity in ordered_identities
+    }
+    # Reuse lowering's canonical same-write topological ordering to double-check acyclicity.
+    claim_staging_order(members, range(len(members)), claim_id_of)
+
+    public_coord = AcceptedCoordinate.from_internal(planned_at)
+    expectations: list[AuthoringReferenceExpectation | AuthoringSlotExpectation] = []
+    for position, identity in enumerate(ordered_identities):
+        member_obj, planned = members_by_identity[identity]
+        prefix = f"members[{position}]"
+        # Pin the exact Claim revision being revised.
+        expectations.append(
+            AuthoringReferenceExpectation(
+                payload_path=f"{prefix}.revises",
+                artifact_kind="Claim",
+                address=planned.claim_id,
+                minted_coordinate=public_coord,
+            )
+        )
+        # Pin every based-on upstream Claim (and its slot membership) at planned_at
+        # so approval is bound to the exact classified upstream revisions and replans
+        # if any upstream revises, retires, or becomes contested before activation.
+        upstream_slot_by_id = {row[0]: row[1:] for row in planned.upstream_slots}
+        for ordinal, upstream_id in enumerate(member_obj.based_on or ()):
+            expectations.append(
+                AuthoringReferenceExpectation(
+                    payload_path=f"{prefix}.based_on[{ordinal}]",
+                    artifact_kind="Claim",
+                    address=upstream_id,
+                    minted_coordinate=public_coord,
+                )
+            )
+            u_slot = upstream_slot_by_id.get(upstream_id)
+            if u_slot is not None:
+                u_subject_path, u_predicate, u_qualifier, u_live = u_slot
+                expectations.append(
+                    AuthoringSlotExpectation(
+                        payload_path=f"{prefix}.based_on[{ordinal}].slot",
+                        subject_path=u_subject_path,
+                        predicate=u_predicate,
+                        qualifier=u_qualifier,
+                        live_claims=u_live,
+                        minted_coordinate=public_coord,
+                    )
+                )
+        # Pin the ClaimType and Subject shell.
+        expectations.append(
+            AuthoringReferenceExpectation(
+                payload_path=f"{prefix}.statement.predicate",
+                artifact_kind="ClaimType",
+                address=planned.predicate,
+                minted_coordinate=public_coord,
+            )
+        )
+        subject_path_val = planned.claim.statement.subject.artifact_path
+        if subject_path_val.startswith("subjects/"):
+            expectations.append(
+                AuthoringReferenceExpectation(
+                    payload_path=f"{prefix}.statement.subject",
+                    artifact_kind="Subject",
+                    address=_subject_ref_of(subject_path_val),
+                    minted_coordinate=public_coord,
+                )
+            )
+        elif subject_path_val.startswith("claim-types/"):
+            expectations.append(
+                AuthoringReferenceExpectation(
+                    payload_path=f"{prefix}.statement.subject",
+                    artifact_kind="ClaimType",
+                    address=subject_path_val.removeprefix("claim-types/").removesuffix(".json"),
+                    minted_coordinate=public_coord,
+                )
+            )
+        for ordinal, disp in enumerate(member_obj.existing_claim_dispositions):
+            expectations.append(
+                AuthoringReferenceExpectation(
+                    payload_path=f"{prefix}.existing_claim_dispositions[{ordinal}].claim_id",
+                    artifact_kind="Claim",
+                    address=disp.claim_id,
+                    minted_coordinate=public_coord,
+                )
+            )
+        expectations.append(
+            AuthoringSlotExpectation(
+                payload_path=prefix,
+                subject_path=subject_path_val,
+                predicate=planned.predicate,
+                qualifier=planned.claim.statement.qualifier,
+                live_claims=planned.slot_live_claims,
+                minted_coordinate=public_coord,
+            )
+        )
+
+    sorted_expectations = tuple(
+        sorted(
+            expectations,
+            key=lambda item: (
+                item.payload_path.encode("utf-8"),
+                item.artifact_kind.encode("ascii"),
+                item.address.encode("utf-8"),
+            ),
+        )
+    )
+    payload = ChangeSetAuthoringPayload(members=tuple(members), rationale=because.strip())
+    return payload, sorted_expectations, claim_id_of
+
+
+def _repin_summary(
+    repinned: Sequence[RepinClaimOutcome],
+    blocked: Sequence[RepinBlockedClaim],
+) -> RepinSummary:
+    unchanged = 0
+    changed = 0
+    unverified = 0
+    for item in repinned:
+        for edge in item.repinned_edges:
+            if edge.classification == "value_unchanged":
+                unchanged += 1
+            elif edge.classification == "value_changed":
+                changed += 1
+            else:
+                unverified += 1
+    for blocked_item in blocked:
+        for edge in blocked_item.edges:
+            if edge.classification == "value_unchanged":
+                unchanged += 1
+            elif edge.classification == "value_changed":
+                changed += 1
+            else:
+                unverified += 1
+    return RepinSummary(
+        repinned=len(repinned),
+        blocked=len(blocked),
+        value_unchanged=unchanged,
+        value_changed=changed,
+        retired_or_unverified=unverified,
+    )
+
+
+def _check_inputs_unchanged_since(
+    instance: PlaybillInstance,
+    *,
+    read_at: AcceptedProjectionCoordinate,
+    head: AcceptedProjectionCoordinate,
+    plan: _RepinPlan,
+) -> bool:
+    """Return False if any planned Claim, upstream Claim, or ClaimType moved since read_at."""
+
+    if read_at.git_oid == head.git_oid:
+        return True
+    paths: set[str] = set()
+    for item in plan.eligible.values():
+        paths.add(claim_path(item.claim_id))
+        paths.add(claim_type_path(item.predicate))
+        paths.add(item.claim.statement.subject.artifact_path)
+        for upstream_id in item.based_on:
+            paths.add(claim_path(upstream_id))
+    for path in sorted(paths):
+        if instance.blob_at(read_at.git_oid, path) != instance.blob_at(head.git_oid, path):
+            return False
+    return True
+
+
+def _claim_outcomes(
+    plan: _RepinPlan,
+    *,
+    after_digests: Mapping[str, str] | None = None,
+    verdicts: Mapping[str, str] | None = None,
+) -> tuple[RepinClaimOutcome, ...]:
+    digest_map = dict(after_digests or {})
+    verdict_map = dict(verdicts or {})
+    return tuple(
+        RepinClaimOutcome(
+            claim=item.claim_id,
+            subject=item.subject,
+            field=item.field,
+            predicate=item.predicate,
+            before_digest=item.before_digest,
+            after_digest=digest_map.get(item.claim_id),
+            verdict=verdict_map.get(item.claim_id),
+            based_on=item.based_on,
+            repinned_edges=item.repinned_edges,
+            propagated=item.propagated,
+        )
+        for item in plan.eligible.values()
+    )
+
+
+def _after_digests_from_members(changed_members: Iterable[tuple[str, bytes]]) -> dict[str, str]:
+    found: dict[str, str] = {}
+    for member_path, raw in changed_members:
+        if member_path.startswith("claims/") and member_path.endswith(".json"):
+            parsed = parse_claim(raw, path=member_path)
+            found[parsed.identity.name] = claim_artifact_digest(parsed).tagged
+    return found
+
+
+def _after_digests_at_coordinate(
+    instance: PlaybillInstance,
+    coordinate: AcceptedProjectionCoordinate,
+    plan: _RepinPlan,
+) -> dict[str, str]:
+    found: dict[str, str] = {}
+    for cid in plan.eligible:
+        raw = instance.blob_at(coordinate.git_oid, claim_path(cid))
+        if raw is not None:
+            found[cid] = claim_artifact_digest(parse_claim(raw, path=claim_path(cid))).tagged
+    return found
+
+
+def _candidate_claim_digests(candidate: CandidateRecord | None) -> dict[str, str]:
+    if candidate is None:
+        return {}
+    found: dict[str, str] = {}
+    for member in getattr(candidate, "members", ()):
+        path = getattr(member, "path", "")
+        if path.startswith("claims/") and path.endswith(".json"):
+            cid = path.removeprefix("claims/").removesuffix(".json")
+            digest = getattr(member, "artifact_digest", None)
+            if isinstance(digest, str):
+                found[cid] = digest
+    return found
+
+
+def _shorten_edge(edge: RepinEdgeReport) -> RepinEdgeReport:
+    return edge.model_copy(
+        update={
+            "upstream_claim": short_claim_id(edge.upstream_claim),
+        }
+    )
+
+
+def _shorten_repin_outcome(outcome: RepinOutcome) -> RepinOutcome:
+    repinned = tuple(
+        item.model_copy(
+            update={
+                "claim": short_claim_id(item.claim),
+                "based_on": tuple(short_claim_id(cid) for cid in item.based_on),
+                "repinned_edges": tuple(_shorten_edge(e) for e in item.repinned_edges),
+            }
+        )
+        for item in outcome.repinned
+    )
+    blocked = tuple(
+        item.model_copy(
+            update={
+                "claim": short_claim_id(item.claim),
+                "message": short_claim_handles_in_text(item.message),
+                "edges": tuple(_shorten_edge(e) for e in item.edges),
+                "blocked_by_claims": tuple(short_claim_id(cid) for cid in item.blocked_by_claims),
+                "repair": None if item.repair is None else short_claim_handles_in_text(item.repair),
+            }
+        )
+        for item in outcome.blocked
+    )
+    refusal = outcome.refusal
+    if refusal is not None:
+        refusal = refusal.model_copy(
+            update={
+                "message": short_claim_handles_in_text(refusal.message),
+                "candidates": tuple(
+                    short_claim_id(c) if c.startswith(("CLM-", "Claim:CLM-")) else c
+                    for c in refusal.candidates
+                ),
+                "repair": (
+                    None if refusal.repair is None else short_claim_handles_in_text(refusal.repair)
+                ),
+            }
+        )
+    return outcome.model_copy(
+        update={
+            "repinned": repinned,
+            "blocked": blocked,
+            "closure": tuple(short_claim_id(cid) for cid in outcome.closure),
+            "refusal": refusal,
+            "hint": None if outcome.hint is None else short_claim_handles_in_text(outcome.hint),
+            "next": None if outcome.next is None else short_claim_handles_in_text(outcome.next),
+        }
+    )
+
+
+# -- Public service entry point ----------------------------------------------------------
+
+
+@timed_operation("repin")
+@unpositioned_operation
+@projection_request
+def service_playbill_repin(
+    instance: PlaybillInstance,
+    *,
+    request: RepinRequest,
+    caller: WriteCaller,
+) -> RepinOutcome:
+    """Resolve, classify, check, and atomically repin stale based-on Claims."""
+
+    instance.require_writable()
+    require_authoring_principal(instance, caller.actor.actor_id)
+    with (
+        preview_guards(request.dry_run),
+        read_request(instance) if request.dry_run else nullcontext(),
+        instance.capture_verification_request(),
+    ):
+        outcome = _service_repin(instance, request=request, caller=caller)
+        if request.full_coordinate and outcome.accepted_coordinate is None:
+            pinned = resolve_read_coordinate(instance, outcome.coordinate.git_oid)
+            outcome = outcome.model_copy(update={"accepted_coordinate": _full(pinned)})
+    if not request.full_ids:
+        outcome = _shorten_repin_outcome(outcome)
+    return outcome
+
+
+def _service_repin(
+    instance: PlaybillInstance,
+    *,
+    request: RepinRequest,
+    caller: WriteCaller,
+) -> RepinOutcome:
+    head = instance.accepted_coordinate()
+    evaluation_time = utc_now()
+    refused_status: WriteStatus = "would_refuse" if request.dry_run else "refused"
+    compact_head = compact_coordinate(instance, head)
+
+    def make_refusal(
+        refusal: WriteRefusal,
+        *,
+        blocked: tuple[RepinBlockedClaim, ...] = (),
+    ) -> RepinOutcome:
+        return RepinOutcome(
+            status=refused_status,
+            coordinate=compact_head,
+            accepted_coordinate=_full(head) if request.full_coordinate else None,
+            blocked=blocked,
+            summary=_repin_summary((), blocked),
+            refusal=refusal,
+        )
+
+    try:
+        read_at = resolve_read_coordinate(instance, request.at) if request.at is not None else head
+        planner = _RepinPlanner(
+            instance,
+            head=head,
+            read_at=read_at,
+            evaluation_time=evaluation_time,
+            request=request,
+        )
+        plan = planner.build()
+    except (WriteRefusalError, ReadRefusalError) as error:
+        return make_refusal(_refusal(error))
+
+    blocked_items = tuple(plan.blocked.values())
+
+    # If any explicitly named Claim target was blocked, refuse the request atomically.
+    blocked_explicit = [
+        plan.blocked[cid]
+        for cid in sorted(plan.explicit_claim_ids, key=lambda val: val.encode("ascii"))
+        if cid in plan.blocked
+    ]
+    if blocked_explicit:
+        first = blocked_explicit[0]
+        return make_refusal(
+            WriteRefusal(
+                code=f"cruxible.repin.{first.reason}",
+                message=first.message,
+                repair=first.repair,
+            ),
+            blocked=blocked_items,
+        )
+
+    if not plan.eligible:
+        if not blocked_items:
+            return RepinOutcome(
+                status="unchanged",
+                coordinate=compact_head,
+                accepted_coordinate=_full(head) if request.full_coordinate else None,
+                summary=RepinSummary(),
+                hint="No stale based-on pins require repinning.",
+            )
+        if plan.strict_whole_subject_refusal:
+            first = blocked_items[0]
+            return make_refusal(
+                WriteRefusal(
+                    code=f"cruxible.repin.{first.reason}",
+                    message=first.message,
+                    repair=first.repair,
+                ),
+                blocked=blocked_items,
+            )
+        if plan.upstream_filter_id is not None:
+            upstream_caused = [
+                item
+                for item in blocked_items
+                if any(
+                    edge.upstream_claim == plan.upstream_filter_id
+                    and edge.classification in {"value_changed", "retired_or_unverified"}
+                    for edge in item.edges
+                )
+            ]
+            if upstream_caused:
+                first = upstream_caused[0]
+                return make_refusal(
+                    WriteRefusal(
+                        code=f"cruxible.repin.{first.reason}",
+                        message=first.message,
+                        repair=first.repair,
+                    ),
+                    blocked=blocked_items,
+                )
+        return RepinOutcome(
+            status="unchanged",
+            coordinate=compact_head,
+            accepted_coordinate=_full(head) if request.full_coordinate else None,
+            blocked=blocked_items,
+            summary=_repin_summary((), blocked_items),
+            hint=(
+                f"Zero eligible Claims to repin; {len(blocked_items)} stale Claim(s) remain "
+                "blocked and untouched."
+            ),
+        )
+
+    if not _check_inputs_unchanged_since(instance, read_at=read_at, head=head, plan=plan):
+        return make_refusal(
+            WriteRefusal(
+                code="cruxible.repin.inputs_moved",
+                message="One or more repin targets or upstreams changed since the coordinate "
+                "you read at.",
+                repair="Re-read the stale queue and run repin again against the current head.",
+                field_path="at",
+            ),
+            blocked=blocked_items,
+        )
+
+    try:
+        payload, expectations, _claim_id_of = _build_repin_change_set(
+            plan, because=request.because, planned_at=head
+        )
+    except AuthoringLoweringError as exc:
+        repair_text = exc.repairs[0].description if exc.repairs else None
+        return make_refusal(
+            WriteRefusal(
+                code=exc.code,
+                message=exc.message,
+                field_path=exc.offending_element,
+                repair=repair_text,
+            ),
+            blocked=blocked_items,
+        )
+
+    closure = tuple(plan.eligible.keys())
+    admitted: list[CandidateRecord] = []
+    coordinator = AuthoringIntentCoordinator(
+        instance=instance,
+        store=AuthoringIntentCoordinator.for_instance(instance).store,
+        on_admitted=admitted.append,
+    )
+    operation = coordinator.store.mint_intent_id()
+    timestamp = canonical_candidate_timestamp(evaluation_time)
+
+    # Dry run: preview everything through lowering, preflight, and candidate evaluation,
+    # writing nothing to disk.
+    if request.dry_run:
+        _intent, computed = coordinator.preview(
+            actor=caller.actor,
+            payload=payload,
+            canonical_timestamp=timestamp,
+            reference_expectations=expectations,
+            intent_id=operation,
+        )
+        if computed.result.verdict != "passed":
+            return make_refusal(
+                _preflight_refusal(computed.result),
+                blocked=blocked_items,
+            )
+        after_digests = (
+            _after_digests_from_members(computed.lowered.changed_members)
+            if computed.lowered is not None
+            else {}
+        )
+        cand_verdicts = (
+            {}
+            if computed.evaluation is None or computed.evaluation.candidate is None
+            else _candidate_verdicts(computed.evaluation.candidate)
+        )
+        repinned_items = _claim_outcomes(
+            plan,
+            after_digests=after_digests,
+            verdicts=cand_verdicts,
+        )
+        summary = _repin_summary(repinned_items, blocked_items)
+        requires_approval = _requires_approval(computed)
+        reason = _approval_reason(
+            requires_approval=requires_approval, caller=caller, accept=request.accept
+        )
+        commit_hint = _render_commit_hint(request.surface, head.git_oid)
+        if reason is None:
+            return RepinOutcome(
+                status="would_accept",
+                coordinate=compact_head,
+                accepted_coordinate=_full(head) if request.full_coordinate else None,
+                repinned=repinned_items,
+                blocked=blocked_items,
+                closure=closure,
+                summary=summary,
+                next=commit_hint,
+            )
+        approvers = (
+            _eligible_approvers(instance, head, creator=caller.actor.actor_id)
+            if reason == "independent_approval_required"
+            else ()
+        )
+        return RepinOutcome(
+            status="would_await_approval",
+            coordinate=compact_head,
+            accepted_coordinate=_full(head) if request.full_coordinate else None,
+            repinned=repinned_items,
+            blocked=blocked_items,
+            closure=closure,
+            summary=summary,
+            approval=ApprovalNeeded(
+                reason=reason,
+                minimum_approvals=1 if requires_approval else 0,
+                eligible_approvers=approvers,
+                activate="Submit it first; the outcome then names the activate call",
+            ),
+            next=commit_hint,
+        )
+
+    # Live submit + govern + optional activation.
+    view = coordinator.create(
+        actor=caller.actor,
+        payload=payload,
+        canonical_timestamp=timestamp,
+        reference_expectations=expectations,
+        intent_id=operation,
+    )
+    handoff = SettlementHandoff(instance.prepared_evaluations)
+    submitted = coordinator.submit(view.intent.intent_id, actor=caller.actor, settlement=handoff)
+    intent = submitted.intent
+    status = submitted.status
+
+    if status.state in {"preflight_refused", "conflicted_after_rebase"} or (
+        status.proposal_id is None and status.state != "accepted"
+    ):
+        refusal = (
+            _preflight_refusal(intent.last_preflight)
+            if status.state == "preflight_refused" and intent.last_preflight is not None
+            else WriteRefusal(
+                code="cruxible.repin.inputs_moved",
+                message="Accepted state moved while this repin was being submitted.",
+                repair="Run the same repin again; it is checked against the new head.",
+            )
+        )
+        return make_refusal(refusal, blocked=blocked_items)
+
+    if status.state == "accepted":
+        accepted_coord = (
+            instance.accepted_coordinate()
+            if status.accepted_generation is None
+            else instance.resolve_accepted_coordinate(
+                git_oid=status.accepted_generation.git_oid,
+                semantic_root=status.accepted_generation.semantic_root,
+                generation_root=status.accepted_generation.generation_root,
+                compiler_digest=status.accepted_generation.compiler_digest,
+            )
+        )
+        cand = admitted[-1] if admitted else None
+        cand_verdicts = {} if cand is None else _candidate_verdicts(cand)
+        repinned_items = _claim_outcomes(
+            plan,
+            after_digests=_after_digests_at_coordinate(instance, accepted_coord, plan),
+            verdicts=cand_verdicts,
+        )
+        return RepinOutcome(
+            status="accepted",
+            coordinate=compact_coordinate(instance, accepted_coord),
+            base=compact_head,
+            accepted_coordinate=_full(accepted_coord) if request.full_coordinate else None,
+            repinned=repinned_items,
+            blocked=blocked_items,
+            closure=closure,
+            summary=_repin_summary(repinned_items, blocked_items),
+        )
+
+    assert status.proposal_id is not None
+    proposal_id = status.proposal_id
+    evaluated_at = _evaluated_head(instance, intent, head)
+    reason = _approval_reason(
+        requires_approval=status.state == "awaiting_external_approval",
+        caller=caller,
+        accept=request.accept,
+    )
+    if reason is None and status.state == "ready_to_activate":
+        from cruxible_core.service.authoring.documents import service_activate_playbill_proposal
+
+        try:
+            receipt = service_activate_playbill_proposal(
+                instance,
+                proposal_id=proposal_id,
+                activated_by=caller.actor.actor_id,
+                handoff=handoff,
+            )
+        except (SettlementIntegrityError, ProposalStale):
+            return make_refusal(
+                WriteRefusal(
+                    code="cruxible.repin.inputs_moved",
+                    message="Repin inputs moved before activation; replan against the new head.",
+                    repair="Run repin again against the current accepted head.",
+                ),
+                blocked=blocked_items,
+            )
+        if isinstance(receipt, ProposalRecompiled):
+            if receipt.proposal_id is None:
+                current_head = instance.accepted_coordinate()
+                return RepinOutcome(
+                    status="unchanged",
+                    coordinate=compact_coordinate(instance, current_head),
+                    accepted_coordinate=_full(current_head) if request.full_coordinate else None,
+                    blocked=blocked_items,
+                    summary=_repin_summary((), blocked_items),
+                    hint="Repinned versions were already live at the new head.",
+                )
+            checked_at = instance.coordinate_for_oid(receipt.accepted_coordinate.git_oid)
+            approval = _approval(
+                instance,
+                checked_at,
+                reason="independent_approval_required",
+                minimum=1,
+                caller=caller,
+                surface=request.surface,
+                proposal_id=receipt.proposal_id,
+            )
+            repinned_items = _claim_outcomes(plan)
+            return RepinOutcome(
+                status="awaiting_approval",
+                coordinate=compact_coordinate(instance, checked_at),
+                accepted_coordinate=_full(checked_at) if request.full_coordinate else None,
+                repinned=repinned_items,
+                blocked=blocked_items,
+                closure=closure,
+                summary=_repin_summary(repinned_items, blocked_items),
+                proposal=WriteProposalRef(
+                    proposal_id=receipt.proposal_id, state="awaiting_external_approval"
+                ),
+                approval=approval,
+                next=approval.approve or approval.activate,
+            )
+        if receipt.status == "accepted" and receipt.accepted_coordinate is not None:
+            accepted_coord = instance.resolve_accepted_coordinate(
+                git_oid=receipt.accepted_coordinate.git_oid,
+                semantic_root=receipt.accepted_coordinate.semantic_root,
+                generation_root=receipt.accepted_coordinate.generation_root,
+                compiler_digest=receipt.accepted_coordinate.compiler_digest,
+            )
+            cand = admitted[-1] if admitted else None
+            cand_verdicts = {} if cand is None else _candidate_verdicts(cand)
+            repinned_items = _claim_outcomes(
+                plan,
+                after_digests=_after_digests_at_coordinate(instance, accepted_coord, plan),
+                verdicts=cand_verdicts,
+            )
+            return RepinOutcome(
+                status="accepted",
+                coordinate=compact_coordinate(instance, accepted_coord),
+                base=compact_coordinate(instance, evaluated_at),
+                accepted_coordinate=_full(accepted_coord) if request.full_coordinate else None,
+                repinned=repinned_items,
+                blocked=blocked_items,
+                closure=closure,
+                summary=_repin_summary(repinned_items, blocked_items),
+                proposal=WriteProposalRef(proposal_id=receipt.proposal_id, state="accepted"),
+            )
+        return make_refusal(
+            WriteRefusal(
+                code="cruxible.repin.inputs_moved",
+                message="Another change was accepted first, so this repin was not activated.",
+                repair="Run repin again against the current accepted head.",
+            ),
+            blocked=blocked_items,
+        )
+
+    approval = _approval(
+        instance,
+        evaluated_at,
+        reason=reason or "independent_approval_required",
+        minimum=1 if status.state == "awaiting_external_approval" else 0,
+        caller=caller,
+        surface=request.surface,
+        proposal_id=proposal_id,
+    )
+    candidate = (
+        None
+        if status.candidate_digest is None
+        else instance.proposal_evidence().read_candidate(status.candidate_digest)
+    )
+    repinned_items = _claim_outcomes(
+        plan,
+        after_digests=_candidate_claim_digests(candidate),
+        verdicts={} if candidate is None else _candidate_verdicts(candidate),
+    )
+    return RepinOutcome(
+        status="awaiting_approval",
+        coordinate=compact_coordinate(instance, evaluated_at),
+        accepted_coordinate=_full(evaluated_at) if request.full_coordinate else None,
+        repinned=repinned_items,
+        blocked=blocked_items,
+        closure=closure,
+        summary=_repin_summary(repinned_items, blocked_items),
+        proposal=WriteProposalRef(proposal_id=proposal_id, state=status.state),
+        approval=approval,
+        next=approval.approve or approval.activate,
+    )
+
+
+__all__ = ["service_playbill_repin"]
