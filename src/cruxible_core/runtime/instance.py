@@ -368,6 +368,7 @@ class _CoverageObservationReceipt:
     epoch: int
     verified_sources: dict[str, tuple[str, frozenset[tuple[str, int]]]]
     consumed: bool = False
+    reserved_by: str | None = None
 
 
 class PlaybillInstance:
@@ -536,8 +537,9 @@ class PlaybillInstance:
         required_commitments: Mapping[str, tuple[str, set[tuple[str, int]]]],
         proposal_id: str | None = None,
         allow_same_request_token: str | None = None,
+        request_id: str | None = None,
     ) -> tuple[bool, str | None]:
-        """Verify that ``token`` is an unconsumed fresh server receipt covering all sources."""
+        """Verify and atomically reserve ``token`` for one request covering all sources."""
 
         with self._state_lock:
             if not token:
@@ -559,13 +561,26 @@ class PlaybillInstance:
                     "workspace_observation observation_receipt has already been consumed; "
                     "run a fresh coverage observation.",
                 )
+            if entry.reserved_by is not None and (
+                request_id is None or entry.reserved_by != request_id
+            ):
+                return (
+                    False,
+                    "workspace_observation observation_receipt is already in use by another "
+                    "request; run a fresh coverage observation.",
+                )
             if entry.coordinate_oid != coordinate_oid:
                 return (
                     False,
                     "workspace_observation observation_receipt was issued for a different "
                     "accepted head; run a fresh coverage observation.",
                 )
-            if proposal_id is not None and token != allow_same_request_token:
+            same_request_override = (
+                allow_same_request_token is not None
+                and token == allow_same_request_token
+                and (request_id is None or entry.reserved_by in (None, request_id))
+            )
+            if proposal_id is not None and not same_request_override:
                 min_epoch = self._proposal_min_observation_epochs.get(
                     proposal_id, self._evicted_min_observation_epoch
                 )
@@ -596,17 +611,33 @@ class PlaybillInstance:
                         f"workspace_observation commitment proofs for {source_id!r} disagree "
                         "with the server coverage receipt.",
                     )
+            if request_id is not None:
+                entry.reserved_by = request_id
+            else:
+                entry.consumed = True
             return True, None
 
-    def consume_coverage_observation_receipt(self, token: str | None) -> None:
+    def consume_coverage_observation_receipt(
+        self,
+        token: str | None,
+        *,
+        request_id: str | None = None,
+    ) -> None:
         """Mark one coverage observation receipt consumed so it cannot be replayed."""
 
         if not token:
             return
         with self._state_lock:
             entry = self._coverage_observations.get(token)
-            if entry is not None:
-                entry.consumed = True
+            if entry is None:
+                return
+            if (
+                request_id is not None
+                and entry.reserved_by is not None
+                and entry.reserved_by != request_id
+            ):
+                return
+            entry.consumed = True
 
     @staticmethod
     def _accepted_query_facts(

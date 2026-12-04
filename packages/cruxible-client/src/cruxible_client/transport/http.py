@@ -6,6 +6,7 @@ import functools
 import os
 import re
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any, Literal, TypeVar
 
 import httpx
@@ -13,6 +14,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from cruxible_client import contracts
 from cruxible_client.contracts.errors import (
+    ProposalStale,
     ReviewedBindingUnsupported,
     SinceRequestInvalid,
 )
@@ -1247,20 +1249,91 @@ class CruxibleClient:
         include_body: bool = False,
         hold: bool = False,
         workspace_observation: Mapping[str, Any] | None = None,
+        workspace: str | Path | None = None,
+        observe_workspace: Callable[[tuple[str, ...]], Mapping[str, Any]] | None = None,
     ) -> contracts.ProposalApprovalResult:
-        challenge = self.prepare_approval(
-            instance_id,
-            proposal_id,
-            signer_id=signer_id,
-            include_body=include_body,
-        )
-        return self.submit_approval(
-            instance_id,
-            proposal_id,
-            attestation=signer(dict(challenge.statement)),
-            hold=hold,
-            workspace_observation=workspace_observation,
-        )
+        """Prepare, sign, and submit an approval for ``proposal_id``.
+
+        When a late signer lands a proposal at the head during challenge
+        preparation, the signature is submitted to the landed
+        ``challenge.proposal_id`` rather than the superseded input id. For
+        workspace-backed repin proposals that require fresh per-phase coverage
+        observations, supply ``workspace`` or ``observe_workspace`` so
+        ``prepare_approval`` and ``submit_approval`` each receive an independent
+        single-use receipt; a static ``workspace_observation`` is never replayed
+        across both phases.
+        """
+
+        def _fresh_observation(required_sources: tuple[str, ...]) -> Mapping[str, Any] | None:
+            if observe_workspace is not None:
+                return observe_workspace(required_sources)
+            if workspace is not None:
+                from cruxible_client.authoring.workspace import (
+                    observe_next_workspace_with_coverage,
+                )
+
+                observed, _scanned = observe_next_workspace_with_coverage(
+                    self,
+                    instance_id,
+                    Path(workspace),
+                    only_source_ids=frozenset(required_sources),
+                )
+                return observed
+            return None
+
+        remaining_static_obs = workspace_observation
+        try:
+            challenge = self.prepare_approval(
+                instance_id,
+                proposal_id,
+                signer_id=signer_id,
+                include_body=include_body,
+            )
+        except ProposalStale as exc:
+            if (
+                exc.reason != "cruxible.repin.workspace_observation_required"
+                or not exc.required_workspace_sources
+            ):
+                raise
+            prep_obs = _fresh_observation(exc.required_workspace_sources)
+            if prep_obs is None:
+                if remaining_static_obs is None:
+                    raise
+                prep_obs = remaining_static_obs
+                remaining_static_obs = None
+            challenge = self.prepare_approval(
+                instance_id,
+                proposal_id,
+                signer_id=signer_id,
+                include_body=include_body,
+                workspace_observation=prep_obs,
+            )
+        target_proposal_id = challenge.proposal_id
+        attestation = signer(dict(challenge.statement))
+        try:
+            return self.submit_approval(
+                instance_id,
+                target_proposal_id,
+                attestation=attestation,
+                hold=hold,
+                workspace_observation=remaining_static_obs,
+            )
+        except ProposalStale as exc:
+            if (
+                exc.reason != "cruxible.repin.workspace_observation_required"
+                or not exc.required_workspace_sources
+            ):
+                raise
+            submit_obs = _fresh_observation(exc.required_workspace_sources)
+            if submit_obs is None:
+                raise
+            return self.submit_approval(
+                instance_id,
+                target_proposal_id,
+                attestation=attestation,
+                hold=hold,
+                workspace_observation=submit_obs,
+            )
 
     def activate_proposal(
         self,

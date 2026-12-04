@@ -37,6 +37,7 @@ from __future__ import annotations
 import contextvars
 import heapq
 import json
+import secrets
 import shlex
 from collections import deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -317,6 +318,7 @@ class _RepinPlanner:
         request: RepinRequest,
         proposal_id: str | None = None,
         allow_same_request_token: str | None = None,
+        request_id: str | None = None,
     ) -> None:
         self.instance = instance
         self.head = head
@@ -326,6 +328,7 @@ class _RepinPlanner:
         self.request = request
         self._proposal_id = proposal_id
         self._allow_same_request_token = allow_same_request_token
+        self._request_id = request_id
         self.read_context = ClaimVerdictReadContext(instance, head)
         self.head_tree = self.read_context.tree
         self.vocabulary: QueryVocabulary = load_query_vocabulary(instance, head)
@@ -881,6 +884,7 @@ class _RepinPlanner:
                                 required_commitments=required_by_source,
                                 proposal_id=self._proposal_id,
                                 allow_same_request_token=self._allow_same_request_token,
+                                request_id=self._request_id,
                             )
                             if not ok:
                                 if self._stale_workspace_observation_reason is None:
@@ -2190,8 +2194,8 @@ _ACTIVE_REPIN_PLANNER: contextvars.ContextVar[_RepinPlanner | None] = contextvar
     "cruxible_active_repin_planner", default=None
 )
 _REPIN_WORKSPACE_OBSERVATION: contextvars.ContextVar[
-    tuple[dict[str, Any] | None, str | None, str | None]
-] = contextvars.ContextVar("cruxible_repin_workspace_observation", default=(None, None, None))
+    tuple[dict[str, Any] | None, str | None, str | None, str | None]
+] = contextvars.ContextVar("cruxible_repin_workspace_observation", default=(None, None, None, None))
 
 
 def observation_receipt_from_payload(workspace_observation: Mapping[str, Any] | None) -> str | None:
@@ -2218,11 +2222,12 @@ def active_repin_workspace_observation(
     *,
     proposal_id: str | None = None,
     allow_same_request_token: str | None = None,
+    request_id: str | None = None,
 ) -> Iterator[None]:
     """Bind a caller-supplied workspace observation across repin recompilation lowering."""
 
     token = _REPIN_WORKSPACE_OBSERVATION.set(
-        (workspace_observation, proposal_id, allow_same_request_token)
+        (workspace_observation, proposal_id, allow_same_request_token, request_id)
     )
     try:
         yield
@@ -2270,7 +2275,9 @@ def validate_inherited_backing_lowering(
     if active is not None and active.instance is instance and active.head.git_oid == base.git_oid:
         planner = active
     else:
-        bound_obs, bound_proposal_id, bound_same_req = _REPIN_WORKSPACE_OBSERVATION.get()
+        bound_obs, bound_proposal_id, bound_same_req, bound_request_id = (
+            _REPIN_WORKSPACE_OBSERVATION.get()
+        )
         planner = _RepinPlanner(
             instance,
             head=base,
@@ -2283,6 +2290,7 @@ def validate_inherited_backing_lowering(
             ),
             proposal_id=bound_proposal_id,
             allow_same_request_token=bound_same_req,
+            request_id=bound_request_id,
         )
 
     for expected_pin in expected_upstream_pins:
@@ -2520,6 +2528,7 @@ def validate_repin_settlement_eligibility(
     evaluation_time: datetime | None = None,
     workspace_observation: dict[str, Any] | None = None,
     allow_same_request_token: str | None = None,
+    request_id: str | None = None,
 ) -> None:
     """Re-verify operational evidence, freshness, and workspace citations for repin settlement.
 
@@ -2552,6 +2561,7 @@ def validate_repin_settlement_eligibility(
         ),
         proposal_id=proposal_id,
         allow_same_request_token=allow_same_request_token,
+        request_id=request_id,
     )
     if workspace_observation is not None:
         _obs, obs_invalid = planner._parse_workspace_observation()
@@ -3028,18 +3038,25 @@ def service_playbill_repin(
     instance.require_writable()
     require_authoring_principal(instance, caller.actor.actor_id)
     obs_token = observation_receipt_from_payload(request.workspace_observation)
+    request_id = secrets.token_hex(8)
     try:
         with (
             preview_guards(request.dry_run),
             read_request(instance) if request.dry_run else nullcontext(),
             instance.capture_verification_request(),
         ):
-            outcome = _service_repin(instance, request=request, caller=caller, obs_token=obs_token)
+            outcome = _service_repin(
+                instance,
+                request=request,
+                caller=caller,
+                obs_token=obs_token,
+                request_id=request_id,
+            )
             if request.full_coordinate and outcome.accepted_coordinate is None:
                 pinned = resolve_read_coordinate(instance, outcome.coordinate.git_oid)
                 outcome = outcome.model_copy(update={"accepted_coordinate": _full(pinned)})
     finally:
-        instance.consume_coverage_observation_receipt(obs_token)
+        instance.consume_coverage_observation_receipt(obs_token, request_id=request_id)
     if not request.full_ids:
         outcome = _shorten_repin_outcome(outcome)
     return outcome
@@ -3051,6 +3068,7 @@ def _service_repin(
     request: RepinRequest,
     caller: WriteCaller,
     obs_token: str | None = None,
+    request_id: str | None = None,
 ) -> RepinOutcome:
     head = instance.accepted_coordinate()
     evaluation_time = utc_now()
@@ -3081,6 +3099,7 @@ def _service_repin(
             read_at=read_at,
             evaluation_time=evaluation_time,
             request=request,
+            request_id=request_id,
         )
         plan = planner.build()
     except (WriteRefusalError, ReadRefusalError) as error:
@@ -3396,6 +3415,7 @@ def _service_repin(
                 handoff=handoff,
                 workspace_observation=request.workspace_observation,
                 _same_request_observation_receipt=obs_token,
+                _same_request_id=request_id,
             )
         except (SettlementIntegrityError, ProposalStale) as exc:
             detail = exc.detail if isinstance(exc, ProposalStale) and exc.detail else None

@@ -1286,3 +1286,521 @@ def test_finding5_late_signer_prepare_approval_enforces_workspace_observation_an
     )
     assert cli_ok.exit_code == 0, cli_ok.output
     assert instance.accepted_coordinate().git_oid != head_after_late
+
+
+def test_finding5_abbreviated_hold_approval_bumps_canonical_epoch_before_publish(
+    playbill_http: tuple[Any, str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding #5 P1: abbreviated hold approval advances canonical epoch before write_approval."""
+
+    import threading
+
+    from cruxible_client.authoring.signing import LocalEd25519ApprovalSigner
+    from cruxible_client.authoring.workspace import observe_next_workspace_with_coverage
+    from cruxible_client.contracts.attestations import ApprovalStatement
+    from cruxible_client.contracts.errors import ProposalStale
+    from cruxible_client.contracts.repin import RepinRequest
+    from cruxible_core.service.authoring import documents as docs_mod
+    from cruxible_core.service.authoring.documents import (
+        service_activate_playbill_proposal,
+        service_submit_playbill_approval,
+    )
+    from cruxible_core.service.evidence.evidence import BodyAccessContext
+    from cruxible_core.service.proposals.review import service_prepare_playbill_approval
+
+    http, instance_id, reviewer_key_path = playbill_http
+    cx, instance, workspace = _context(playbill_http, tmp_path)
+    _define_workspace_backed_field(instance, "ws_note")
+    cx.refresh()
+
+    policy_file = workspace / "docs" / "hold_race_policy.md"
+    policy_file.parent.mkdir(parents=True, exist_ok=True)
+    original_bytes = b"# Hold Race Policy\nRule: canonical epoch before publish.\n"
+    policy_file.write_bytes(original_bytes)
+
+    w_up = cx.set(f"{KIND}/wi-1", "status", "ready", because="Seed upstream.")
+    up_id = _full_claim_id(instance, w_up.changes[0].claim or "")
+    w_down = cx.set(
+        f"{KIND}/wi-2",
+        "ws_note",
+        "anchored",
+        evidence=FileEvidence.from_lines("docs/hold_race_policy.md", 1, 2),
+        based_on=[up_id],
+        because="Seed workspace-backed downstream.",
+    )
+    down_id = _full_claim_id(instance, w_down.changes[0].claim or "")
+    _revise_meaning_preserving(instance, up_id, note="meaning-preserving-v2")
+    cx.refresh()
+
+    transport = CruxibleClient(base_url="http://cruxible")
+    transport._client = http  # type: ignore[assignment]
+
+    probe = transport.repin(
+        instance_id,
+        request=RepinRequest(targets=(down_id,), because="Probe required sources.", dry_run=True),
+    )
+    required_sources = frozenset(probe.required_workspace_sources)
+    assert required_sources
+
+    plan_obs, _ = observe_next_workspace_with_coverage(
+        transport, instance_id, workspace, only_source_ids=required_sources
+    )
+    pending = transport.repin(
+        instance_id,
+        request=RepinRequest(
+            targets=(down_id,),
+            because="Plan pending workspace repin.",
+            accept="never",
+            workspace_observation=plan_obs,
+        ),
+    )
+    assert pending.status == "awaiting_approval" and pending.proposal is not None
+    canonical_pid = pending.proposal.proposal_id
+    abbreviated_pid = canonical_pid[:20]
+    assert abbreviated_pid != canonical_pid
+
+    reviewer_record = next(
+        p for p in instance.trust_root.principals if p.principal_id == "reviewer"
+    )
+    reviewer_signer = LocalEd25519ApprovalSigner.open(
+        signer_id="reviewer",
+        private_key_path=reviewer_key_path,
+        expected_public_key=reviewer_record.public_key,
+        forbidden_roots=(workspace, instance.root),
+    )
+    challenge = service_prepare_playbill_approval(
+        instance,
+        proposal_id=canonical_pid,
+        signer_id="reviewer",
+        access=BodyAccessContext(principal_id="reviewer"),
+    )
+    attestation = reviewer_signer.sign(ApprovalStatement.model_validate(challenge.statement))
+    head_before = instance.accepted_coordinate().git_oid
+
+    # Mint two post-proposal receipts: one for the held approval, and one unused
+    # pre-hold receipt that a racing activator attempts to use immediately after
+    # write_approval publishes the signature.
+    hold_obs, _ = observe_next_workspace_with_coverage(
+        transport, instance_id, workspace, only_source_ids=required_sources
+    )
+    prefetched_pre_hold_obs, _ = observe_next_workspace_with_coverage(
+        transport, instance_id, workspace, only_source_ids=required_sources
+    )
+
+    wrote_approval = threading.Event()
+    release_after_write = threading.Event()
+    hold_thread_ref: list[threading.Thread] = []
+    orig_outstanding = docs_mod.outstanding_approvals
+
+    def _paused_outstanding(*args: Any, **kwargs: Any) -> Any:
+        # Runs immediately after write_approval + review_projection_lock release,
+        # before service_submit_playbill_approval returns or consumes receipts.
+        if hold_thread_ref and threading.current_thread() is hold_thread_ref[0]:
+            wrote_approval.set()
+            assert release_after_write.wait(timeout=10.0)
+        return orig_outstanding(*args, **kwargs)
+
+    monkeypatch.setattr(docs_mod, "outstanding_approvals", _paused_outstanding)
+
+    hold_out: dict[str, Any] = {}
+
+    def _run_hold_approval() -> None:
+        try:
+            hold_out["result"] = service_submit_playbill_approval(
+                instance,
+                proposal_id=abbreviated_pid,
+                attestation=attestation,
+                authenticated_submitter="reviewer",
+                activate_when_complete=False,
+                may_activate=True,
+                workspace_observation=hold_obs,
+            )
+        except BaseException as exc:
+            hold_out["error"] = exc
+
+    t_hold = threading.Thread(target=_run_hold_approval)
+    hold_thread_ref.append(t_hold)
+    t_hold.start()
+    try:
+        assert wrote_approval.wait(timeout=10.0)
+        # While service_submit_playbill_approval is STILL paused right after
+        # write_approval (and even though it was called with abbreviated_pid),
+        # the canonical proposal epoch must ALREADY be bumped so prefetched_pre_hold_obs
+        # cannot settle activation.
+        with pytest.raises(ProposalStale) as race_exc:
+            service_activate_playbill_proposal(
+                instance,
+                proposal_id=canonical_pid,
+                activated_by="reviewer",
+                workspace_observation=prefetched_pre_hold_obs,
+            )
+        assert race_exc.value.reason == "cruxible.repin.workspace_observation_stale"
+        assert instance.accepted_coordinate().git_oid == head_before
+    finally:
+        release_after_write.set()
+        t_hold.join(timeout=10.0)
+
+    assert "error" not in hold_out, hold_out.get("error")
+    assert getattr(hold_out["result"], "not_activated", None) == "held"
+
+    # A fresh post-hold observation still settles cleanly.
+    fresh_obs, _ = observe_next_workspace_with_coverage(
+        transport, instance_id, workspace, only_source_ids=required_sources
+    )
+    activated = service_activate_playbill_proposal(
+        instance,
+        proposal_id=canonical_pid,
+        activated_by="reviewer",
+        workspace_observation=fresh_obs,
+    )
+    assert getattr(activated, "status", None) == "accepted"
+    assert instance.accepted_coordinate().git_oid != head_before
+
+
+def test_finding5_concurrent_observation_receipt_reuse_is_atomically_rejected(
+    playbill_http: tuple[Any, str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding #5 P1: overlapping requests cannot share one coverage observation_receipt."""
+
+    import threading
+
+    from cruxible_client.authoring.signing import LocalEd25519ApprovalSigner
+    from cruxible_client.authoring.workspace import observe_next_workspace_with_coverage
+    from cruxible_client.contracts.attestations import ApprovalStatement
+    from cruxible_client.contracts.errors import ProposalStale
+    from cruxible_client.contracts.repin import RepinRequest
+    from cruxible_core.service.authoring import documents as docs_mod
+    from cruxible_core.service.authoring.documents import (
+        service_activate_playbill_proposal,
+        service_submit_playbill_approval,
+    )
+    from cruxible_core.service.evidence.evidence import BodyAccessContext
+    from cruxible_core.service.proposals.review import service_prepare_playbill_approval
+
+    http, instance_id, reviewer_key_path = playbill_http
+    cx, instance, workspace = _context(playbill_http, tmp_path)
+    _define_workspace_backed_field(instance, "ws_note")
+    cx.refresh()
+
+    policy_file = workspace / "docs" / "concurrent_receipt.md"
+    policy_file.parent.mkdir(parents=True, exist_ok=True)
+    policy_file.write_bytes(b"# Concurrent Receipt\nRule: single request reservation.\n")
+
+    w_up1 = cx.set(f"{KIND}/wi-1", "status", "ready", because="Seed upstream 1.")
+    w_up2 = cx.set(f"{KIND}/wi-2", "status", "ready", because="Seed upstream 2.")
+    up1_id = _full_claim_id(instance, w_up1.changes[0].claim or "")
+    up2_id = _full_claim_id(instance, w_up2.changes[0].claim or "")
+    w_down1 = cx.set(
+        f"{KIND}/wi-3",
+        "ws_note",
+        "dep1",
+        evidence=FileEvidence.from_lines("docs/concurrent_receipt.md", 1, 2),
+        based_on=[up1_id],
+        because="Seed downstream 1.",
+    )
+    w_down2 = cx.set(
+        f"{KIND}/wi-4",
+        "ws_note",
+        "dep2",
+        evidence=FileEvidence.from_lines("docs/concurrent_receipt.md", 1, 2),
+        based_on=[up2_id],
+        because="Seed downstream 2.",
+    )
+    down1_id = _full_claim_id(instance, w_down1.changes[0].claim or "")
+    down2_id = _full_claim_id(instance, w_down2.changes[0].claim or "")
+    _revise_meaning_preserving(instance, up1_id, note="up1-v2")
+    _revise_meaning_preserving(instance, up2_id, note="up2-v2")
+    cx.refresh()
+
+    transport = CruxibleClient(base_url="http://cruxible")
+    transport._client = http  # type: ignore[assignment]
+    probe = transport.repin(
+        instance_id,
+        request=RepinRequest(targets=(down1_id,), because="Probe required sources.", dry_run=True),
+    )
+    required_sources = frozenset(probe.required_workspace_sources)
+    assert required_sources
+
+    obs1, _ = observe_next_workspace_with_coverage(
+        transport, instance_id, workspace, only_source_ids=required_sources
+    )
+    p1 = transport.repin(
+        instance_id,
+        request=RepinRequest(
+            targets=(down1_id,),
+            because="Plan p1.",
+            accept="never",
+            workspace_observation=obs1,
+        ),
+    )
+    obs2, _ = observe_next_workspace_with_coverage(
+        transport, instance_id, workspace, only_source_ids=required_sources
+    )
+    p2 = transport.repin(
+        instance_id,
+        request=RepinRequest(
+            targets=(down2_id,),
+            because="Plan p2.",
+            accept="never",
+            workspace_observation=obs2,
+        ),
+    )
+    assert p1.proposal is not None and p2.proposal is not None
+    pid1, pid2 = p1.proposal.proposal_id, p2.proposal.proposal_id
+
+    reviewer_record = next(
+        p for p in instance.trust_root.principals if p.principal_id == "reviewer"
+    )
+    reviewer_signer = LocalEd25519ApprovalSigner.open(
+        signer_id="reviewer",
+        private_key_path=reviewer_key_path,
+        expected_public_key=reviewer_record.public_key,
+        forbidden_roots=(workspace, instance.root),
+    )
+    # Hold approval on pid2 so it is ready to activate; prepare signature for pid1
+    # so request A approves+activates pid1 while request B concurrently tries to
+    # activate pid2 with the exact same observation_receipt token.
+    ch1 = service_prepare_playbill_approval(
+        instance,
+        proposal_id=pid1,
+        signer_id="reviewer",
+        access=BodyAccessContext(principal_id="reviewer"),
+    )
+    att1 = reviewer_signer.sign(ApprovalStatement.model_validate(ch1.statement))
+    ch2 = service_prepare_playbill_approval(
+        instance,
+        proposal_id=pid2,
+        signer_id="reviewer",
+        access=BodyAccessContext(principal_id="reviewer"),
+    )
+    att2 = reviewer_signer.sign(ApprovalStatement.model_validate(ch2.statement))
+    hold2_obs, _ = observe_next_workspace_with_coverage(
+        transport, instance_id, workspace, only_source_ids=required_sources
+    )
+    res2 = service_submit_playbill_approval(
+        instance,
+        proposal_id=pid2,
+        attestation=att2,
+        authenticated_submitter="reviewer",
+        activate_when_complete=False,
+        may_activate=True,
+        workspace_observation=hold2_obs,
+    )
+    assert getattr(res2, "not_activated", None) == "held"
+
+    # Mint ONE shared observation receipt. Pause request A in write_approval
+    # AFTER validate_repin_settlement_eligibility reserved the token (and released
+    # _state_lock) and BEFORE request A auto-activates and consumes the token in
+    # finally:. Concurrently invoke request B (activate pid2) with the exact same
+    # token: request B must be rejected as already in use, must NOT consume
+    # request A's active reservation, and request A must finish activating pid1.
+    shared_obs, _ = observe_next_workspace_with_coverage(
+        transport, instance_id, workspace, only_source_ids=required_sources
+    )
+    token = shared_obs["observation_receipt"]
+    assert isinstance(token, str) and token
+
+    req_a_paused = threading.Event()
+    release_req_a = threading.Event()
+    req_a_thread_ref: list[threading.Thread] = []
+    req_a_paused_once = False
+    orig_outstanding = docs_mod.outstanding_approvals
+
+    def _paused_outstanding(*args: Any, **kwargs: Any) -> Any:
+        nonlocal req_a_paused_once
+        # Pause ONLY request A's first outstanding_approvals call (right after
+        # validate_repin_settlement_eligibility reserved shared_obs and after
+        # write_approval released review_projection_lock, before auto-activate).
+        if (
+            not req_a_paused_once
+            and req_a_thread_ref
+            and threading.current_thread() is req_a_thread_ref[0]
+        ):
+            req_a_paused_once = True
+            req_a_paused.set()
+            assert release_req_a.wait(timeout=10.0)
+        return orig_outstanding(*args, **kwargs)
+
+    monkeypatch.setattr(docs_mod, "outstanding_approvals", _paused_outstanding)
+
+    out_a: dict[str, Any] = {}
+    out_b: dict[str, Any] = {}
+
+    def _run_a() -> None:
+        try:
+            out_a["result"] = service_submit_playbill_approval(
+                instance,
+                proposal_id=pid1,
+                attestation=att1,
+                authenticated_submitter="reviewer",
+                activate_when_complete=True,
+                may_activate=True,
+                workspace_observation=shared_obs,
+            )
+        except BaseException as exc:
+            out_a["error"] = exc
+
+    def _run_b() -> None:
+        try:
+            out_b["result"] = service_activate_playbill_proposal(
+                instance,
+                proposal_id=pid2,
+                activated_by="reviewer",
+                workspace_observation=shared_obs,
+            )
+        except BaseException as exc:
+            out_b["error"] = exc
+
+    t_a = threading.Thread(target=_run_a)
+    req_a_thread_ref.append(t_a)
+    t_b = threading.Thread(target=_run_b)
+    t_a.start()
+    try:
+        assert req_a_paused.wait(timeout=10.0)
+        t_b.start()
+        t_b.join(timeout=10.0)
+        assert not t_b.is_alive()
+        assert isinstance(out_b.get("error"), ProposalStale), out_b
+        assert out_b["error"].reason == "cruxible.repin.workspace_observation_stale"
+        assert "in use" in (out_b["error"].detail or "")
+    finally:
+        release_req_a.set()
+        t_a.join(timeout=10.0)
+
+    assert not t_a.is_alive()
+    assert "error" not in out_a, out_a.get("error")
+    act_a = getattr(out_a["result"], "activation", out_a["result"])
+    assert getattr(act_a, "status", None) == "accepted"
+
+    # Once request A finishes, its finally block has consumed the token so even a
+    # subsequent non-overlapping request cannot replay it.
+    with pytest.raises(ProposalStale) as replay_exc:
+        service_activate_playbill_proposal(
+            instance,
+            proposal_id=pid2,
+            activated_by="reviewer",
+            workspace_observation=shared_obs,
+        )
+    assert replay_exc.value.reason == "cruxible.repin.workspace_observation_stale"
+
+
+def test_finding5_transport_approve_proposal_lands_late_signer_workspace_repin(
+    playbill_http: tuple[Any, str, Path],
+    tmp_path: Path,
+) -> None:
+    """Finding #5 P2: CruxibleClient.approve_proposal lands late signers with per-phase obs."""
+
+    from cruxible_client.authoring.signing import LocalEd25519ApprovalSigner
+    from cruxible_client.authoring.workspace import observe_next_workspace_with_coverage
+    from cruxible_client.contracts.attestations import ApprovalStatement
+    from cruxible_client.contracts.errors import ProposalStale
+    from cruxible_core.governance.keys import generate_client_principal_key
+    from cruxible_core.runtime import playbill_api
+    from tests.test_server.test_late_signer_landing import sign_and_submit
+
+    http, instance_id, _reviewer_key_path = playbill_http
+    cx, instance, workspace = _context(playbill_http, tmp_path)
+    _define_workspace_backed_field(instance, "ws_note")
+    cx.refresh()
+
+    policy_file = workspace / "docs" / "transport_late.md"
+    policy_file.parent.mkdir(parents=True, exist_ok=True)
+    policy_file.write_bytes(b"# Transport Late Signer\nRule: fresh per-phase observations.\n")
+
+    w_up1 = cx.set(f"{KIND}/wi-1", "status", "ready", because="Seed up1.")
+    w_up2 = cx.set(f"{KIND}/wi-2", "status", "ready", because="Seed up2.")
+    up1_id = _full_claim_id(instance, w_up1.changes[0].claim or "")
+    up2_id = _full_claim_id(instance, w_up2.changes[0].claim or "")
+    w_down1 = cx.set(
+        f"{KIND}/wi-3",
+        "ws_note",
+        "dep1",
+        evidence=FileEvidence.from_lines("docs/transport_late.md", 1, 2),
+        based_on=[up1_id],
+        because="Seed down1.",
+    )
+    w_down2 = cx.set(
+        f"{KIND}/wi-4",
+        "ws_note",
+        "dep2",
+        evidence=FileEvidence.from_lines("docs/transport_late.md", 1, 2),
+        based_on=[up2_id],
+        because="Seed down2.",
+    )
+    down1_id = _full_claim_id(instance, w_down1.changes[0].claim or "")
+    down2_id = _full_claim_id(instance, w_down2.changes[0].claim or "")
+    _revise_meaning_preserving(instance, up1_id, note="up1-v2")
+    _revise_meaning_preserving(instance, up2_id, note="up2-v2")
+    cx.refresh()
+
+    pending1 = cx.repin(targets=[down1_id], accept="never", because="Plan repin 1.")
+    pending2 = cx.repin(targets=[down2_id], accept="never", because="Plan repin 2.")
+    assert pending1.proposal is not None and pending2.proposal is not None
+    pid1, pid2 = pending1.proposal.proposal_id, pending2.proposal.proposal_id
+
+    # Register principal `late` AFTER both repin proposals were created.
+    owner_key_path = tmp_path / "owner-custody" / "operator.ed25519"
+    late = generate_client_principal_key(
+        tmp_path / "late-custody",
+        principal_id="late",
+        kind="ordinary",
+        forbidden_roots=(workspace, instance.root),
+    )
+    proposed_late = playbill_api.playbill_propose_principal_change(
+        instance_id,
+        principal=late.principal,
+        proposal_name="register-late-transport",
+    )
+    late_pid = proposed_late.proposal["admission"]["proposal_id"]
+    reg_receipt = sign_and_submit(
+        http, instance_id, late_pid, signer="operator", key=owner_key_path
+    )
+    assert reg_receipt["activation"]["status"] == "accepted", reg_receipt  # type: ignore[index]
+    late_signer = LocalEd25519ApprovalSigner.open(
+        signer_id="late",
+        private_key_path=late.private_key_path,
+        expected_public_key=late.principal.public_key,
+        forbidden_roots=(workspace, instance.root),
+    )
+
+    transport = CruxibleClient(base_url="http://cruxible")
+    transport._client = http  # type: ignore[assignment]
+
+    def _sign_stmt(stmt: dict[str, Any]) -> dict[str, Any]:
+        return late_signer.sign(ApprovalStatement.model_validate(stmt)).model_dump(mode="json")
+
+    # 1. With workspace=workspace, approve_proposal obtains independent fresh
+    # observations for prepare_approval (landing) and submit_approval, submits to
+    # challenge.proposal_id (the landed successor), and activates cleanly.
+    head_before_1 = instance.accepted_coordinate().git_oid
+    receipt1 = transport.approve_proposal(
+        instance_id,
+        pid1,
+        signer_id="late",
+        signer=_sign_stmt,
+        workspace=workspace,
+    )
+    assert getattr(receipt1, "status", None) == "accepted" or (
+        getattr(receipt1, "activation", None) is not None
+        and receipt1.activation.status == "accepted"  # type: ignore[union-attr]
+    )
+    assert getattr(receipt1, "proposal_id", None) != pid1
+    assert instance.accepted_coordinate().git_oid != head_before_1
+
+    # 2. With ONLY one static workspace_observation (no workspace / observe_workspace),
+    # prepare_approval consumes it to land the successor and submit_approval does NOT
+    # replay the consumed receipt; it fails cleanly with workspace_observation_required.
+    single_obs, _ = observe_next_workspace_with_coverage(transport, instance_id, workspace)
+    with pytest.raises(ProposalStale) as second_phase_exc:
+        transport.approve_proposal(
+            instance_id,
+            pid2,
+            signer_id="late",
+            signer=_sign_stmt,
+            workspace_observation=single_obs,
+        )
+    assert second_phase_exc.value.reason == "cruxible.repin.workspace_observation_required"
