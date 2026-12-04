@@ -40,6 +40,9 @@ from cruxible_client.authoring.world import (
 )
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.shapes import (
+    EnumType,
+    FieldType,
+    ListType,
     claim_value_kind,
     ordered_enum,
     subject_value_kinds,
@@ -353,21 +356,34 @@ def _enum_aliases(world: World) -> list[str]:
     return lines
 
 
-def _write_annotation(claim_type: WorldClaimType) -> str:
-    """The value one write keyword takes: an enum member is its ``Literal`` alias."""
+def _field_type_write_annotation(field_type: FieldType, *, enum_alias: str | None = None) -> str:
+    """Recursively render a FieldType as the Python write-value annotation."""
 
-    object_kind = claim_value_kind(claim_type.value_type)
+    if isinstance(field_type, ListType):
+        item = _field_type_write_annotation(field_type.item)
+        return f"list[{item}] | tuple[{item}, ...]"
+    object_kind = claim_value_kind(field_type)
     if object_kind == "subject":
         return "_SubjVal"
-    if claim_type.members:
-        return _enum_alias_name(claim_type.predicate)
-    temporal = _TEMPORAL_ANNOTATIONS.get(claim_type.value_type.kind)
+    if isinstance(field_type, EnumType):
+        if enum_alias is not None:
+            return enum_alias
+        spelled = ", ".join(repr(member) for member in field_type.members)
+        return f"Literal[{spelled}]"
+    temporal = _TEMPORAL_ANNOTATIONS.get(field_type.kind)
     if temporal is not None:
         return temporal
-    declared = value_type_name(claim_type.value_type)
+    declared = value_type_name(field_type)
     return {"string": "str", "integer": "int", "number": "int", "boolean": "bool"}.get(
         str(declared), "str | int | bool"
     )
+
+
+def _write_annotation(claim_type: WorldClaimType) -> str:
+    """The value one write keyword takes: an enum member is its ``Literal`` alias."""
+
+    alias = _enum_alias_name(claim_type.predicate) if claim_type.members else None
+    return _field_type_write_annotation(claim_type.value_type, enum_alias=alias)
 
 
 def _many_annotation(claim_type: WorldClaimType) -> str:
@@ -756,6 +772,8 @@ def _value_annotation(claim_type: WorldClaimType) -> tuple[str, tuple[str, ...]]
                 "contains",
             )
         return alias, ("eq", "ne", "in", "exists", "contains")
+    if isinstance(claim_type.value_type, ListType):
+        return _field_type_write_annotation(claim_type.value_type), ("eq", "ne", "in", "exists")
     declared = value_type_name(claim_type.value_type)
     if declared == "string":
         annotation = _TEMPORAL_ANNOTATIONS.get(claim_type.value_type.kind, "str")

@@ -145,6 +145,7 @@ from cruxible_client.contracts.recompilation import ProposalRecompiled
 from cruxible_client.contracts.repairs import hand_edit_repair
 from cruxible_client.contracts.semantic import SemanticAddress
 from cruxible_client.contracts.shapes import (
+    ListType,
     claim_literal_detail,
     claim_literal_problem,
     claim_value_kind,
@@ -192,6 +193,7 @@ from cruxible_client.contracts.write import (
     Change,
     ChangeOutcome,
     CitationsRetainedWarning,
+    ClaimValue,
     ContractEvidence,
     CreateChange,
     CreatedSubject,
@@ -1125,7 +1127,7 @@ class _Planner:
     def expected_keys(
         self,
         info: PredicateInfo,
-        expect: ExpectedValue,
+        expect: ExpectedValue | ClaimValue,
         *,
         index: int,
         field_name: str,
@@ -1134,7 +1136,18 @@ class _Planner:
         """The values ``expect`` names, checked like values and keyed for comparison."""
 
         path = path or f"changes[{index}].expect"
-        items = expect if isinstance(expect, tuple) else (expect,)
+        items: tuple[object, ...]
+        if isinstance(expect, tuple):
+            if (
+                isinstance(info.claim_type.value, ListType)
+                and expect
+                and not all(isinstance(item, list) for item in expect)
+            ):
+                items = (list(expect),)
+            else:
+                items = expect
+        else:
+            items = (expect,)
         found: dict[str, object] = {}
         for item in items:
             shown: object
@@ -1219,7 +1232,13 @@ class _Planner:
         )
         expected = [summary_value(value) for value in wanted.values()]
         spelled = expected[0] if isinstance(expect, str | int | float | bool) else expected
-        repair_value: object = None if not current else current[0] if len(current) == 1 else current
+        repair_value: object = (
+            None
+            if not current
+            else ([[]] if current[0] == [] else current[0])
+            if len(current) == 1
+            else current
+        )
         # A preview or a marker is never a value to expect: name the whole read.
         cut = [
             item.claim_id for item, shown in zip(live, current, strict=True) if _not_whole(shown)
@@ -2228,6 +2247,28 @@ class _Planner:
         path: str | None = None,
     ) -> LiteralClaimObject:
         path = path or f"changes[{index}].value"
+        is_list_field = isinstance(info.claim_type.value, ListType)
+        if is_list_field and isinstance(value, str) and self.request.surface == "cli":
+            # Schema-aware JSON array parsing for CLI set/add/expect: ONLY when the
+            # target ClaimType is a collection, so ordinary string fields preserve
+            # values starting with "[" verbatim.
+            try:
+                parsed = json.loads(value)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, list):
+                value = parsed
+        if isinstance(value, list) and not is_list_field:
+            scalar_expected = info.value_type if info.value_type != "json" else "value"
+            scalar_violated = claim_literal_detail(value, info.claim_type.value, "type_mismatch")
+            raise _refuse(
+                "cruxible.write.value_type_mismatch",
+                f"{_brief(value)} is not a valid {scalar_expected} for {field_name}: "
+                f"{scalar_violated}",
+                change=index,
+                repair=f"Pass a single {scalar_expected} value, not a list ({scalar_violated})",
+                field_path=path,
+            )
         value = coerce_text_spelling(value, info.value_type)
         fractional = isinstance(value, float) and not value.is_integer()
         if fractional or (
@@ -2292,12 +2333,24 @@ class _Planner:
         violated = claim_literal_problem(value, info.claim_type.value, keys=self.key_rules)
         if violated is not None:
             violated = claim_literal_detail(value, info.claim_type.value, violated)
-            expected = info.value_type if info.value_type != "json" else "value"
+            expected = (
+                "list"
+                if is_list_field
+                else info.value_type
+                if info.value_type != "json"
+                else "value"
+            )
+            repair = (
+                f'Pass a JSON array (for example \'["a", "b"]\') that the field\'s schema admits '
+                f"({violated})"
+                if is_list_field and self.request.surface == "cli" and isinstance(value, str)
+                else f"Pass a {expected} that the field's schema admits ({violated})"
+            )
             raise _refuse(
                 "cruxible.write.value_type_mismatch",
                 f"{_brief(value)} is not a valid {expected} for {field_name}: {violated}",
                 change=index,
-                repair=f"Pass a {expected} that the field's schema admits ({violated})",
+                repair=repair,
                 field_path=path,
             )
         try:
@@ -3331,7 +3384,10 @@ class _Planner:
                 if remaining:
                     revises = remaining[0].claim_id
                     before = remaining[0].value
-                    if remaining[0].value == shown_after and remaining[0].role == role:
+                    if (
+                        _value_key(remaining[0].value) == _value_key(shown_after)
+                        and remaining[0].role == role
+                    ):
                         # S2: setting the value a slot already holds restates
                         # its Claim; lowering's re-observation comparison
                         # decides whether anything changed.
@@ -3358,7 +3414,7 @@ class _Planner:
                 (
                     item
                     for item in live
-                    if item.value == shown_after
+                    if _value_key(item.value) == _value_key(shown_after)
                     and item.role == role
                     and item.claim_id not in retiring
                 ),

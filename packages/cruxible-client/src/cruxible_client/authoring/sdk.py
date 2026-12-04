@@ -2049,27 +2049,70 @@ def _write_field(field_name: str | ClaimTypeRef) -> str:
     return field_name.address if isinstance(field_name, ClaimTypeRef) else field_name
 
 
+def _write_collection_item(value: object) -> ClaimValue:
+    if isinstance(value, SubjectRef):
+        return value.address
+    if isinstance(value, LiteralValue):
+        return _write_literal_value(value.value)
+    temporal = temporal_value_text(value)
+    if temporal is not None:
+        return temporal
+    if isinstance(value, (set, frozenset)):
+        raise WriteRefusalError(
+            "cruxible.write.value_type_mismatch",
+            f"a set has no order; got {type(value).__name__}",
+            repair_line="Pass a list or a tuple instead of a set",
+        )
+    if isinstance(value, (list, tuple)):
+        return [_write_collection_item(item) for item in value]
+    if isinstance(value, bool | int | str):
+        return value
+    raise WriteRefusalError(
+        "cruxible.write.value_type_mismatch",
+        f"a write value is text, a whole number, true/false, a date, a datetime, "
+        f"or a list of them; got {type(value).__name__}",
+        repair_line=(
+            "Pass a date field a datetime.date or 'YYYY-MM-DD', a datetime field a "
+            "datetime.datetime or an ISO-8601 instant, a decimal as text"
+        ),
+    )
+
+
+def _write_literal_value(value: object) -> ClaimValue:
+    if isinstance(value, bool | int | str):
+        return value
+    if isinstance(value, list):
+        return [_write_literal_value(item) for item in value]
+    raise ValueError("the write verbs take a scalar or list value; this literal is structured")
+
+
 def _write_value(
-    value: ClaimValue | date | SubjectRef | LiteralValue | NoneValue,
+    value: ClaimValue | date | SubjectRef | LiteralValue | NoneValue | tuple[Any, ...],
 ) -> WriteValue:
     if isinstance(value, NoneValue):
         return value
     if isinstance(value, SubjectRef):
         return value.address
     if isinstance(value, LiteralValue):
-        if not isinstance(value.value, bool | int | float | str):
-            raise ValueError("the write verbs take a scalar value; this literal is structured")
-        return value.value
+        return _write_literal_value(value.value)
     # A date or datetime field holds its canonical text: YYYY-MM-DD, or an
     # ISO-8601 instant in UTC (a naive datetime reads as UTC, as query filters do).
     temporal = temporal_value_text(value)
     if temporal is not None:
         return temporal
+    if isinstance(value, (set, frozenset)):
+        raise WriteRefusalError(
+            "cruxible.write.value_type_mismatch",
+            f"a set has no order; got {type(value).__name__}",
+            repair_line="Pass a list or a tuple instead of a set",
+        )
+    if isinstance(value, (list, tuple)):
+        return [_write_collection_item(item) for item in value]
     if not isinstance(value, bool | int | str):
         raise WriteRefusalError(
             "cruxible.write.value_type_mismatch",
-            f"a write value is text, a whole number, true/false, a date or a datetime; "
-            f"got {type(value).__name__}",
+            f"a write value is text, a whole number, true/false, a date, a datetime, "
+            f"or a list of them; got {type(value).__name__}",
             repair_line=(
                 "Pass a date field a datetime.date or 'YYYY-MM-DD', a datetime field a "
                 "datetime.datetime or an ISO-8601 instant, a decimal as text"
@@ -2099,7 +2142,10 @@ def _write_expect(expect: WriteExpect | None) -> ExpectedValue | None:
     if expect is None:
         return None
     if isinstance(expect, bool | int | float | str | date | SubjectRef | LiteralValue):
-        return _expected_value(expect)
+        written = _expected_value(expect)
+        if isinstance(written, list):
+            return (written,)
+        return written
     return tuple(_expected_value(item) for item in expect)
 
 

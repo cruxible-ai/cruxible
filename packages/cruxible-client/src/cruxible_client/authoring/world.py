@@ -68,6 +68,7 @@ from cruxible_client.contracts.shapes import (
     ContractRef,
     ContractResolver,
     FieldType,
+    ListType,
     NestedType,
     SubjectType,
     claim_literal_problem,
@@ -157,6 +158,8 @@ def _write_value(value: object) -> Any:
         return value.address
     if isinstance(value, LiteralValue):
         return value.value
+    if isinstance(value, list | tuple):
+        return [_write_value(item) for item in value]
     # A date or datetime field holds its canonical text.
     temporal = temporal_value_text(value)
     return value if temporal is None else temporal
@@ -214,11 +217,25 @@ def _refuse_positional_fields(method: str, positional: tuple[object, ...]) -> No
     )
 
 
-def _refuse_collection_value(field_name: str, value: object, *, many: bool) -> None:
-    """One keyword is one value; a list is not a value of any field.
+def _check_collection_literal(field_name: str, value: object) -> None:
+    """Refuse unordered sets anywhere in a list-typed field's value."""
 
-    Only ``define()`` and ``add()`` on a many-valued field expand a list or a
-    tuple (``_many_values``); everywhere else a collection refuses here.
+    if isinstance(value, (set, frozenset)):
+        raise WorldFieldValueRefused(
+            f"{field_name} was given a {type(value).__name__}; a set has no order, so pass "
+            "a list or a tuple"
+        )
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            _check_collection_literal(field_name, item)
+
+
+def _refuse_collection_value(field_name: str, value: object, *, many: bool) -> None:
+    """One keyword is one value; a list is not a value of a scalar field.
+
+    ``define()`` and ``add()`` on a many-valued field expand a list or a tuple
+    (``_many_values``), and a single-valued ``list<T>`` field takes a list or
+    tuple as its one value; everywhere else a collection refuses here.
     """
 
     if not isinstance(value, _COLLECTIONS):
@@ -241,7 +258,9 @@ def _refuse_collection_value(field_name: str, value: object, *, many: bool) -> N
     )
 
 
-def _many_values(field_name: str, value: object) -> tuple[object, ...]:
+def _many_values(
+    field_name: str, value: object, *, value_type: FieldType | None = None
+) -> tuple[object, ...]:
     """The values one keyword adds to a many-valued field, in the order given.
 
     A list or a tuple is one value per item; a string (or bytes) is one value,
@@ -249,6 +268,17 @@ def _many_values(field_name: str, value: object) -> tuple[object, ...]:
     An empty list adds nothing, so it refuses rather than write nothing.
     """
 
+    if isinstance(value_type, ListType):
+        _check_collection_literal(field_name, value)
+        if isinstance(value, (list, tuple)):
+            if (
+                value
+                and not isinstance(value_type.item, ListType)
+                and all(isinstance(item, (list, tuple)) for item in value)
+            ):
+                return tuple(value)
+            return (value,)
+        return (value,)
     if isinstance(value, (list, tuple)):
         if not value:
             raise WorldFieldValueRefused(
@@ -1612,6 +1642,11 @@ class World:
                 if raw._landing.ref is not None:
                     return (yield landed(raw))
                 return CreatedSubject(created=(yield label(raw)))
+            if isinstance(raw, list | tuple):
+                resolved_items: list[Any] = []
+                for entry in raw:
+                    resolved_items.append((yield value(entry)))
+                return resolved_items
             return _write_value(raw)
 
         pending_drafts: deque[WorldNewSubject] = deque()
@@ -2021,10 +2056,16 @@ class World:
             node = self._node_at(predicate)
             assert node is not None and node.structure is not None
             many = node.structure.cardinality == "many"
-            # A many-valued field takes one value or a list of them: one add each.
-            items = _many_values(name, raw) if many else (raw,)
-            if not many:
+            collection = isinstance(node.structure.value, ListType)
+            if many:
+                # A many-valued field takes one value or a list of them: one add each.
+                items = _many_values(name, raw, value_type=node.structure.value)
+            elif collection:
+                _check_collection_literal(name, raw)
+                items = (raw,)
+            else:
                 _refuse_collection_value(name, raw, many=False)
+                items = (raw,)
             changes.extend(
                 _FieldChange(
                     op="add" if many else "set",
@@ -2074,9 +2115,15 @@ class World:
                 node = self._node_at(predicate)
                 structure = None if node is None else node.structure
                 many = structure is not None and structure.cardinality == "many"
+                collection = structure is not None and isinstance(structure.value, ListType)
                 if many and op == "add":
                     # add(<many field>=[a, b]): one added value per item, in order.
-                    items = _many_values(name, value)
+                    items = _many_values(
+                        name, value, value_type=None if structure is None else structure.value
+                    )
+                elif not many and collection and op == "set":
+                    _check_collection_literal(name, value)
+                    items = (value,)
                 else:
                     _refuse_collection_value(name, value, many=many)
             changes.extend(

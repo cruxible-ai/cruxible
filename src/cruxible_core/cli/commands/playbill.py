@@ -8011,8 +8011,9 @@ def set_value(
     The Claim it replaces is found for you. SUBJECT may also be kind/<key
     value> as written (kind/CVE-2021-44228): a one-key kind's Subject that does
     not exist yet is added by that key. VALUE is text: an enum member, a number or true/false
-    for such fields, a Subject as kind/id, or bounded text. --none
-    instead states that FIELD holds nothing (a none), replacing the live value.
+    for such fields, a JSON array (e.g. '["a", "b"]') for a list<T> collection field, a Subject
+    as kind/id, or bounded text (ordinary string fields keep text starting with '[' verbatim).
+    --none instead states that FIELD holds nothing (a none), replacing the live value.
     --based-on CLM-... pins a Claim the value was judged from: a later revision
     or retirement of it flags this value in next (claim_dependency_stale).
     --section FILE#Heading/Path cites that section; with --section-body the

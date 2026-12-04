@@ -420,3 +420,25 @@ def test_a_key_field_named_created_is_a_field_not_a_handle() -> None:
     ).changes[0]
     assert isinstance(change, CreateChange)
     assert change.key == (CreateKeyPart(predicate="dev.stamp.created", value="a"),)
+
+
+def test_collection_literals_round_trip_and_refuse_unordered_or_structured_items() -> None:
+    """F2.1: ClaimValue carries typed list literals while refusing floats, dicts, and sets."""
+
+    assert SetChange(subject="a/b", field="tags", value=["x", "y"]).value == ["x", "y"]
+    assert SetChange(subject="a/b", field="nums", value=(1, 2)).value == [1, 2]
+    assert SetChange(subject="a/b", field="flags", value=[True, False]).value == [True, False]
+    assert SetChange(subject="a/b", field="empty", value=[]).value == []
+    assert SetChange(subject="a/b", field="nested", value=[["a"], ["b"]]).value == [["a"], ["b"]]
+    # Ordinary strings starting with "[" remain plain strings on the wire.
+    assert SetChange(subject="a/b", field="note", value="[draft] keep").value == "[draft] keep"
+    assert SetChange(subject="a/b", field="note", value='["a", "b"]').value == '["a", "b"]'
+    # Unordered sets, floats, and dicts are rejected at the schema.
+    for bad in ({"a", "b"}, [{"a"}], [1.5], [{"nested": 1}], [None]):
+        with pytest.raises(ValidationError):
+            SetChange(subject="a/b", field="tags", value=bad)  # type: ignore[arg-type]
+    # ExpectedValue preserves list-of-values tuple shape while admitting nested collection values.
+    list_expect = SetChange(subject="a/b", field="tags", value=["b"], expect=[["a"]])
+    assert list_expect.expect == (["a"],)
+    with pytest.raises(ValidationError):
+        SetChange(subject="a/b", field="tags", value=["b"], expect={"a"})  # type: ignore[arg-type]

@@ -45,6 +45,7 @@ from pydantic import (
     model_validator,
 )
 from pydantic_core import PydanticCustomError
+from typing_extensions import TypeAliasType
 
 from cruxible_client.contracts import AcceptedCoordinate
 from cruxible_client.contracts.authoring.models import (
@@ -148,14 +149,34 @@ FieldName = Annotated[
         description="A field as orient names it, or its predicate.",
     ),
 ]
-ClaimValue = bool | int | str
-"""A scalar value. A Subject-valued field takes the Subject as kind/id (or
-``@kind/id``). Prose lives in Document sections. Accepted values
-hold integers only (canonical JSON has no fractions): a number field counts in
-a scaled unit, or takes a decimal as text when its schema is a string."""
 
-ExpectedValue = ClaimValue | tuple[ClaimValue, ...]
-"""What a field must hold for a write to go ahead: one value, or every live
+
+def _reject_unordered_set(value: object) -> object:
+    """Refuse unordered Python sets before Pydantic coerces them into lists or tuples."""
+
+    if isinstance(value, (set, frozenset)):
+        raise ValueError("a set has no order; pass a list or a tuple")
+    return value
+
+
+ClaimScalar: TypeAlias = bool | int | str
+"""A scalar Claim value: boolean, integer, or string."""
+
+ClaimValue = TypeAliasType(
+    "ClaimValue",
+    "Annotated[ClaimScalar | list[ClaimValue], BeforeValidator(_reject_unordered_set)]",
+)
+"""A scalar value or a typed collection literal (list of values). A Subject-valued
+field takes the Subject as kind/id (or ``@kind/id``). Prose lives in Document
+sections. Accepted values hold integers only (canonical JSON has no fractions):
+a number field counts in a scaled unit, or takes a decimal as text when its
+schema is a string."""
+
+ExpectedValue: TypeAlias = Annotated[
+    ClaimScalar | tuple[ClaimValue, ...],
+    BeforeValidator(_reject_unordered_set),
+]
+"""What a field must hold for a write to go ahead: one scalar value, or every live
 value of the field as a list (``[]`` when it must hold none)."""
 
 _EXPECT_DESCRIPTION = "Compare-and-set: the value(s) you read, [] for none; else slot_changed."
@@ -1727,6 +1748,7 @@ __all__ = [
     "NEW_SUBJECT_LABEL_PATTERN",
     "NewSubjectLabel",
     "ClaimId",
+    "ClaimScalar",
     "ClaimValue",
     "Evidence",
     "ExpectedValue",

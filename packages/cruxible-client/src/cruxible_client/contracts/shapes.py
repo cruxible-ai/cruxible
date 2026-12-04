@@ -954,6 +954,8 @@ def claim_literal_detail(value: object, field_type: FieldType, problem: str) -> 
     if len(shown) > 80:
         shown = shown[:77] + "…"
     if problem == "out_of_range":
+        if isinstance(field_type, ListType) and isinstance(value, (list, tuple)):
+            return f"max_items {field_type.max_items}, got {len(value)}"
         if isinstance(field_type, StringType) and isinstance(value, str):
             size = len(value)
             if field_type.min_len is not None and size < field_type.min_len:
