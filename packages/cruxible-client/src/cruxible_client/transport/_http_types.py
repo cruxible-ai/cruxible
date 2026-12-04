@@ -104,6 +104,8 @@ if TYPE_CHECKING:
     from cruxible_client.contracts.provider_installation import (
         ProviderRetireResult as ProviderRetireResult,
     )
+    from cruxible_client.contracts.repin import RepinOutcome as RepinOutcome
+    from cruxible_client.contracts.repin import RepinRequest as RepinRequest
     from cruxible_client.contracts.runbooks import (
         RunbookPreview as RunbookPreview,
     )
@@ -218,6 +220,8 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "cruxible_client.contracts.provider_installation",
         "ProviderRetireResult",
     ),
+    "RepinOutcome": ("cruxible_client.contracts.repin", "RepinOutcome"),
+    "RepinRequest": ("cruxible_client.contracts.repin", "RepinRequest"),
     "RetireRequest": ("cruxible_client.contracts.write", "RetireRequest"),
     "RunbookPreview": ("cruxible_client.contracts.runbooks", "RunbookPreview"),
     "RunbookRunResult": ("cruxible_client.contracts.runbooks", "RunbookRunResult"),

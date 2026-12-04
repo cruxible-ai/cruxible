@@ -58,6 +58,7 @@ from cruxible_client.contracts.provider_installation import (
     ProviderRetireRequest,
     ProviderRetireResult,
 )
+from cruxible_client.contracts.repin import RepinOutcome, RepinRequest
 from cruxible_client.contracts.runbooks import RunbookPreview, RunbookRunResult
 from cruxible_client.contracts.sources import SourceClass, SourceListResponse
 from cruxible_client.contracts.uploads import (
@@ -1103,6 +1104,12 @@ def retire(instance_id: str, req: RetireRequest) -> WriteOutcome:
 def write(instance_id: str, req: WriteRequest) -> WriteOutcome:
     """Apply create, set, add and retire changes as one change set."""
     return playbill_api.playbill_write(resolve_server_instance_id(instance_id), request=req)
+
+
+@router.post("/{instance_id}/repin", response_model=RepinOutcome)
+def repin(instance_id: str, req: RepinRequest) -> RepinOutcome:
+    """Re-pin stale based-on Claims onto current upstream versions."""
+    return playbill_api.playbill_repin(resolve_server_instance_id(instance_id), request=req)
 
 
 @router.post("/{instance_id}/claims/backings", response_model=ClaimBackingsResult)

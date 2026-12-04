@@ -251,6 +251,7 @@ from cruxible_client.contracts.query.definitions import QueryDefinitionSpec
 from cruxible_client.contracts.query.grammar import QueryBudgets
 from cruxible_client.contracts.read_values import TruncatedText
 from cruxible_client.contracts.records import Record, RecordConstructor
+from cruxible_client.contracts.repin import RepinOutcome, RepinRequest
 from cruxible_client.contracts.resolution_contracts import (
     ClaimVersionReference,
     ResolutionContract,
@@ -2168,6 +2169,18 @@ def _write_target(target: str | ClaimRef | SubjectRef | SlotRef) -> str | SlotRe
         return target.address
     if isinstance(target, SubjectRef):
         return _write_subject(target)
+    return target
+
+
+def _repin_target(target: str | ClaimRef | SubjectRef | SlotRef) -> str:
+    if isinstance(target, ClaimRef):
+        return target.address
+    if isinstance(target, SubjectRef):
+        return _write_subject(target)
+    if isinstance(target, SlotRef):
+        if not target.subject:
+            raise ValueError("SlotRef target for repin requires subject")
+        return f"{target.subject}#{target.field}"
     return target
 
 
@@ -4731,6 +4744,92 @@ class Cruxible:
                 surface="sdk",
                 full_coordinate=True,
             )
+        )
+
+    def repin(
+        self,
+        targets: str
+        | ClaimRef
+        | SubjectRef
+        | SlotRef
+        | Sequence[str | ClaimRef | SubjectRef | SlotRef]
+        | None = None,
+        *,
+        all_stale: bool = False,
+        from_upstream: str | ClaimRef | SlotRef | None = None,
+        allow_value_changed: bool = False,
+        because: str,
+        dry_run: bool = False,
+        accept: WriteAccept = "if_allowed",
+        at: WriteAt | _Unset = _UNSET,
+    ) -> RepinOutcome:
+        """Re-pin stale ``based-on`` Claims onto current upstream versions in one atomic closure.
+
+        Pass explicit ``targets`` (Claim IDs, ``kind/id#field`` slots, or whole
+        Subject refs), ``all_stale=True`` for bulk meaning-preserving repins, or
+        ``from_upstream=`` to repin stale dependents of one upstream Claim.
+        Preserves each repinned Claim's complete statement, backing, citations,
+        and non-``based-on`` pins without manufacturing a re-observation or
+        re-bind, and traverses reverse ``based-on`` edges so affected
+        grandchildren settle in one atomic write (at most 500 revisions).
+
+        Edges whose upstream canonical value or governed meaning changed
+        (including enum member descriptions, ordered enum rank, role, qualifier,
+        or effective interval) classify as ``value_changed`` and require
+        ``allow_value_changed=True`` with unambiguous Claim targets (never
+        whole-Subject expansion, ``all_stale=True``, or ``from_upstream=``).
+        Retired, contested, non-supported, or historically unverified upstreams
+        classify as ``retired_or_unverified`` and are always refused. Claims
+        whose own evidence is stale, drifted, contested, or loses version-bound
+        attestations on an authored successor are blocked and left untouched.
+        A refusal raises ``WriteRefusalError`` with the ``RepinOutcome`` attached.
+
+        Next: ``outcome.next``; ``cx.next(reason="claim_dependency_stale")`` confirms
+        repaired ``based-on`` edges cleared.
+        """
+
+        normalized_targets: tuple[str, ...]
+        if targets is None:
+            normalized_targets = ()
+        elif isinstance(targets, (str, ClaimRef, SubjectRef, SlotRef)):
+            normalized_targets = (_repin_target(targets),)
+        else:
+            normalized_targets = tuple(_repin_target(item) for item in targets)
+
+        upstream_ref = None if from_upstream is None else _repin_target(from_upstream)
+        request = RepinRequest(
+            targets=normalized_targets,
+            all_stale=all_stale,
+            from_upstream=upstream_ref,
+            allow_value_changed=allow_value_changed,
+            because=because,
+            dry_run=dry_run,
+            accept=write_accept(accept),
+            at=self._write_at(at),
+            surface="sdk",
+            full_coordinate=True,
+        )
+        outcome = self._client.repin(self._instance_id, request=request)
+        pinned = outcome.accepted_coordinate
+        if outcome.status == "accepted" and pinned is not None:
+            self._observe_read(_coordinate(pinned), expected=None)
+        if not outcome.refused:
+            return outcome
+        refusal = outcome.refusal
+        if (
+            refusal is not None
+            and normalize_code(refusal.code) == "cruxible.repin.inputs_moved"
+            and pinned is not None
+        ):
+            self._observe_read(_coordinate(pinned), expected=None)
+        raise WriteRefusalError(
+            "cruxible.repin.refused" if refusal is None else refusal.code,
+            "the repin refused" if refusal is None else refusal.message,
+            change=None if refusal is None else refusal.change,
+            candidates=() if refusal is None else refusal.candidates,
+            repair_line=None if refusal is None else refusal.repair,
+            field_path=None if refusal is None else refusal.field_path,
+            outcome=outcome,
         )
 
     def retire(

@@ -1764,6 +1764,16 @@ class CruxibleClient:
         )
         return self._parse_model(response, WriteOutcome)
 
+    def repin(self, instance_id: str, *, request: _t.RepinRequest) -> _t.RepinOutcome:
+        """Re-pin stale based-on Claims onto current upstream versions."""
+        from cruxible_client.contracts.repin import RepinOutcome
+
+        response = self._client.post(
+            f"/api/v1/{instance_id}/repin",
+            json=request.model_dump(mode="json", exclude_none=True),
+        )
+        return self._parse_model(response, RepinOutcome)
+
     def get_claim_backings(
         self,
         instance_id: str,

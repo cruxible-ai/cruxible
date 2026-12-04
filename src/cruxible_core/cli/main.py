@@ -66,6 +66,7 @@ MUTATING_COMMAND_TARGETS: dict[tuple[str, ...], str] = {
     ("add",): "active",
     ("retire",): "active",
     ("rebind",): "active",
+    ("repin",): "active",
     ("write",): "active",
     ("claim", "attest"): "active",
     ("action", "run"): "active",
@@ -1091,6 +1092,11 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
     ),
     "rebind": _command(
         "playbill", "rebind", "Re-cite a drifted Claim on the text it rests on now."
+    ),
+    "repin": _command(
+        "repin",
+        "repin",
+        "Re-pin stale based-on Claims onto current upstream versions.",
     ),
     "write": _command(
         "playbill",

@@ -690,6 +690,48 @@ re-binds every live Claim citing that Capture onto `capture=` (at most 500).
 
 **Conditions and effects:** As `Cruxible.set`; a refusal raises `WriteRefusalError`.
 
+<a id="api-cruxible-repin"></a>
+
+### `Cruxible.repin`
+
+[Source](src/cruxible_client/authoring/sdk.py)
+
+```text
+repin(
+    targets: str | ClaimRef | SubjectRef | SlotRef | Sequence[str | ClaimRef | SubjectRef | SlotRef] | None = None,
+    *,
+    all_stale: bool = False,
+    from_upstream: str | ClaimRef | SlotRef | None = None,
+    allow_value_changed: bool = False,
+    because: str,
+    dry_run: bool = False,
+    accept: Literal['if_allowed', 'never'] = 'if_allowed',
+    at: AcceptedCoordinate | str | None = <this context's coordinate>,
+) -> RepinOutcome
+```
+
+Re-pins stale `based-on` Claims onto current upstream versions in one atomic
+closure (up to 500 Claim revisions) while preserving complete statement,
+backing, citations, and non-`based-on` pins without manufacturing a
+re-observation or re-bind. Traverses indexed reverse `based-on` edges so
+affected grandchildren settle in the same atomic write, deduplicating diamonds
+and refusing cycles.
+
+Pass explicit `targets` (Claim IDs, `kind/id#field` slots, or whole Subject
+refs), `all_stale=True` for bulk meaning-preserving repins, or `from_upstream=`
+for stale dependents of one upstream Claim. Upstreams whose canonical value or
+governed meaning changed (including enum member descriptions, ordered enum
+rank, role, qualifier, or effective interval) classify as `value_changed` and
+require `allow_value_changed=True` with unambiguous Claim targets (never
+whole-Subject expansion, `all_stale=True`, or `from_upstream=`). Retired,
+contested, non-supported, or historically unverified upstreams classify as
+`retired_or_unverified` and are always refused. Claims whose own evidence is
+stale, drifted, contested, or loses version-bound attestations on an authored
+successor are blocked and left untouched.
+
+**Conditions and effects:** Subject to normal governance and approval policy; a
+refusal raises `WriteRefusalError` with the `RepinOutcome` attached.
+
 <a id="api-cruxible-new-subject"></a>
 
 ### `Cruxible.new_subject`

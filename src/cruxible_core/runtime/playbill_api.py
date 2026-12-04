@@ -100,6 +100,7 @@ from cruxible_client.contracts.provider_installation import (
 )
 from cruxible_client.contracts.query.definitions import query_definition_path
 from cruxible_client.contracts.repairs import RepairOperation
+from cruxible_client.contracts.repin import RepinOutcome, RepinRequest
 from cruxible_client.contracts.runbooks import RunbookPreview, RunbookRunRequest, RunbookRunResult
 from cruxible_client.contracts.sources import SourceClass, SourceListResponse
 from cruxible_client.contracts.temporal import format_datetime, utc_now
@@ -196,6 +197,7 @@ from cruxible_core.service.authoring.lints import lint_authoring_payload
 from cruxible_core.service.authoring.projection_sync import (
     service_read_playbill_block_sync_backing,
 )
+from cruxible_core.service.authoring.repin import service_playbill_repin
 from cruxible_core.service.authoring.write_verbs import WriteCaller, service_playbill_write
 from cruxible_core.service.change_preview import (
     change_entry,
@@ -1934,6 +1936,21 @@ def playbill_write(instance_id: str, *, request: WriteRequest) -> WriteOutcome:
 
     check_permission("cruxible_write", instance_id=instance_id)
     return _write_outcome(instance_id, request)
+
+
+def playbill_repin(instance_id: str, *, request: RepinRequest) -> RepinOutcome:
+    """Re-pin stale based-on Claims onto current upstream versions."""
+
+    check_permission("cruxible_repin", instance_id=instance_id)
+    with change_entry(request.dry_run, "direct"):
+        caller = WriteCaller(
+            actor=AuthenticatedActor(actor_id=_attributed_actor_id(instance_id)),
+            may_activate=_permits("cruxible_proposal_activate", instance_id=instance_id),
+            may_approve=_permits("cruxible_proposal_approve", instance_id=instance_id),
+        )
+        return service_playbill_repin(
+            get_playbill_manager().get(instance_id), request=request, caller=caller
+        )
 
 
 def playbill_prepare_claim_attestation_evidence(

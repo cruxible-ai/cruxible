@@ -45,6 +45,7 @@ def _command_modules() -> list[ModuleType]:
         "playbill",
         "python_runner",
         "read_commands",
+        "repin",
         "secret",
         "server",
         "skills",
@@ -159,9 +160,9 @@ def test_every_command_defined_in_the_commands_package_is_reachable() -> None:
     # `kit adopt` and `kit run`; `skills list|install` add two; `hook
     # session-start|install` add two; `secret set|list|remove` add three;
     # `source ingest|add|remove|list|show|export|plan|apply` add eight while
-    # `files add|remove` leave (+6 net).
-    assert len(leaf_claims) == 135, (
-        f"expected 135 Cruxible/host leaf commands, found {len(leaf_claims)}"
+    # `files add|remove` leave (+6 net); `repin` adds one.
+    assert len(leaf_claims) == 136, (
+        f"expected 136 Cruxible/host leaf commands, found {len(leaf_claims)}"
     )
 
     reachable = set(leaf_claims)

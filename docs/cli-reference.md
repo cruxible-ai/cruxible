@@ -4276,7 +4276,7 @@ Audit reads do not create qualifying consumption touches or change governed
 state. Follow `next_cursor` only while its accepted coordinate, evaluation time,
 scope, and operational input head remain unchanged.
 
-## set, add, retire, rebind and write
+## set, add, retire, rebind, repin and write
 
 ~~~text
 cruxible set SUBJECT FIELD (VALUE | --none) --because TEXT
@@ -4295,11 +4295,27 @@ cruxible retire TARGET [FIELD [VALUE]] --because TEXT
   [--dry-run] [--no-accept] [--at GIT_OID] [--json]
 cruxible rebind CLAIM (--file FILE#ANCHOR | --section FILE#Heading/Path | --capture CAP) --because TEXT
   [--citation HEX] [--workspace-root DIR] [--dry-run] [--no-accept] [--at GIT_OID] [--json]
+cruxible repin [TARGET...] [--all-unchanged] [--from-upstream REF] [--allow-value-changed] --because TEXT
+  [--dry-run] [--no-accept] [--at GIT_OID] [--full-ids] [--json]
 cruxible write FILE [--because TEXT] [--based-on CLAIM_ID]... [--workspace-root DIR]
   [--dry-run] [--no-accept] [--at GIT_OID] [--json]
 cruxible write --example
 cruxible write --schema
 ~~~
+
+`repin` updates stale `based-on` pins onto current upstream versions in one
+atomic closure (up to 500 Claim revisions) without restating values,
+re-specifying evidence, manufacturing re-observations, or re-binding citations.
+`TARGET` accepts Claim IDs (`CLM-...`), `kind/id#field` slots, or whole Subject
+refs. `--all-unchanged` repins only proven meaning-preserving upstream changes
+(same canonical value and unchanged enum member description, ordered enum rank,
+role, qualifier, and effective interval); `--from-upstream REF` selects stale
+dependents of one upstream Claim. Any semantic or value change classifies as
+`value_changed` and requires `--allow-value-changed` with unambiguous Claim
+targets (never whole-Subject expansion, `--all-unchanged`, or
+`--from-upstream`). Retired, contested, non-supported, or historically
+unverified upstreams are always refused, and Claims with stale, drifted,
+contested, or version-bound-only evidence are left untouched.
 
 `set` and `add` take `--section FILE#Heading/Path` to cite a section (with
 `--own-words` when its text is yours), as `rebind` and `claim attest` do. With
