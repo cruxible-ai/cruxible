@@ -2880,20 +2880,99 @@ def test_finding4_concurrent_approval_and_activation_never_deadlock(
     )
     att1 = reviewer_signer.sign(ApprovalStatement.model_validate(challenge1.statement))
 
-    # Pause p2 inside settle_and_activate AFTER acquiring _state_lock (during prepare_generation)
-    # and BEFORE acquiring attestation serialization_lock inside commit_guard.
-    # Under the old inverted lock order, concurrent approval on p1 acquired serialization_lock
-    # first and deadlocked waiting for _state_lock while p2 waited for serialization_lock.
-    in_prepare_gen = threading.Event()
-    release_prepare_gen = threading.Event()
-    orig_prepare_gen = PlaybillInstance.prepare_generation
+    # Coordinate approval and activation with events and verify lock hierarchy
+    # directly: wrap _state_lock to track per-thread hold depth, park approval
+    # immediately after claim_attestation_evidence_store() returns (BEFORE it
+    # enters serialization_lock()), and start activation concurrently.
+    # Under the old inverted order, approval did NOT hold _state_lock when the
+    # store getter returned, so activation entered settle_and_activate and
+    # acquired _state_lock before approval grabbed serialization_lock -> deadlock.
+    from contextlib import contextmanager
 
-    def _paused_prepare_gen(self: Any, *args: Any, **kwargs: Any) -> Any:
-        in_prepare_gen.set()
-        assert release_prepare_gen.wait(timeout=10.0)
+    from cruxible_core.evidence.claim_attestation_store import ClaimAttestationEvidenceStore
+
+    # Pre-initialize the cached store before either thread runs.
+    store = inst.claim_attestation_evidence_store()
+    store_lock_path = store.lock_path
+
+    class _TrackedRLock:
+        def __init__(self, inner: threading.RLock) -> None:
+            self._inner = inner
+            self._meta = threading.Lock()
+            self.depth: dict[int, int] = {}
+
+        def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+            ok = (
+                self._inner.acquire(blocking=blocking)
+                if timeout == -1
+                else self._inner.acquire(blocking=blocking, timeout=timeout)
+            )
+            if ok:
+                tid = threading.get_ident()
+                with self._meta:
+                    self.depth[tid] = self.depth.get(tid, 0) + 1
+            return ok
+
+        def release(self) -> None:
+            tid = threading.get_ident()
+            with self._meta:
+                self.depth[tid] = max(0, self.depth.get(tid, 0) - 1)
+            self._inner.release()
+
+        def __enter__(self) -> bool:
+            return self.acquire()
+
+        def __exit__(self, *args: object) -> None:
+            self.release()
+
+    tracked_state_lock = _TrackedRLock(inst._state_lock)
+    inst._state_lock = tracked_state_lock  # type: ignore[assignment]
+
+    app_obtained_store = threading.Event()
+    release_app_store = threading.Event()
+    act_entered_prepare = threading.Event()
+    app_thread_ref: list[threading.Thread] = []
+    act_thread_ref: list[threading.Thread] = []
+    hold_lock_state_depths: dict[str, list[int]] = {"approve": [], "activate": []}
+    orig_get_store = PlaybillInstance.claim_attestation_evidence_store
+    orig_hold_lock = ClaimAttestationEvidenceStore._hold_lock
+    orig_prepare_gen = PlaybillInstance.prepare_generation
+    paused_app_once = False
+
+    def _instrumented_get_store(self: Any) -> Any:
+        nonlocal paused_app_once
+        result = orig_get_store(self)
+        if (
+            not paused_app_once
+            and app_thread_ref
+            and threading.current_thread() is app_thread_ref[0]
+        ):
+            paused_app_once = True
+            app_obtained_store.set()
+            assert release_app_store.wait(timeout=10.0)
+        return result
+
+    @contextmanager
+    def _instrumented_hold_lock(self: Any) -> Any:
+        tid = threading.get_ident()
+        cur_depth = tracked_state_lock.depth.get(tid, 0)
+        if app_thread_ref and threading.current_thread() is app_thread_ref[0]:
+            hold_lock_state_depths["approve"].append(cur_depth)
+        elif act_thread_ref and threading.current_thread() is act_thread_ref[0]:
+            hold_lock_state_depths["activate"].append(cur_depth)
+        with orig_hold_lock(self):
+            yield
+
+    def _spy_prepare_gen(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if act_thread_ref and threading.current_thread() is act_thread_ref[0]:
+            act_entered_prepare.set()
         return orig_prepare_gen(self, *args, **kwargs)
 
-    monkeypatch.setattr(PlaybillInstance, "prepare_generation", _paused_prepare_gen)
+    monkeypatch.setattr(
+        PlaybillInstance, "claim_attestation_evidence_store", _instrumented_get_store
+    )
+    monkeypatch.setattr(ClaimAttestationEvidenceStore, "_hold_lock", _instrumented_hold_lock)
+    monkeypatch.setattr(PlaybillInstance, "prepare_generation", _spy_prepare_gen)
 
     act_out: dict[str, Any] = {}
     app_out: dict[str, Any] = {}
@@ -2919,35 +2998,44 @@ def test_finding4_concurrent_approval_and_activation_never_deadlock(
         except BaseException as exc:
             app_out["error"] = exc
 
-    # Capture lock_path before t_act acquires instance._state_lock.
-    store_lock_path = inst.claim_attestation_evidence_store().lock_path
-
-    t_act = threading.Thread(target=_run_activate)
     t_app = threading.Thread(target=_run_approve)
-    t_act.start()
+    t_act = threading.Thread(target=_run_activate)
+    app_thread_ref.append(t_app)
+    act_thread_ref.append(t_act)
+    t_app.start()
     try:
-        assert in_prepare_gen.wait(timeout=10.0)
-        t_app.start()
-        # Give t_app time to reach the _state_lock gate before releasing t_act.
-        t_app.join(timeout=0.15)
-        # Under unified lock order (_state_lock -> serialization_lock), t_app must NOT
-        # hold the attestation flock while t_act holds _state_lock!
+        assert app_obtained_store.wait(timeout=10.0)
+        # Immediately after obtaining the store reference (and BEFORE entering
+        # serialization_lock()), approval MUST already hold _state_lock (which
+        # distinguishes unified order from the old inverted order where approval
+        # released _state_lock inside the store getter before locking flock).
+        assert not tracked_state_lock.acquire(blocking=False)
+        # The attestation flock is not yet held while parked before serialization_lock.
         probe_fd = os.open(store_lock_path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
             fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             fcntl.flock(probe_fd, fcntl.LOCK_UN)
         finally:
             os.close(probe_fd)
+        # Start concurrent activation while approval is parked holding _state_lock.
+        t_act.start()
+        assert not act_entered_prepare.wait(timeout=0.05)
     finally:
-        release_prepare_gen.set()
-        t_act.join(timeout=10.0)
-        if t_app.is_alive():
-            t_app.join(timeout=10.0)
+        release_app_store.set()
+        t_app.join(timeout=10.0)
+        if t_act.is_alive():
+            t_act.join(timeout=10.0)
     assert not t_act.is_alive(), "activation deadlocked"
     assert not t_app.is_alive(), "approval deadlocked"
     assert "error" not in act_out, act_out.get("error")
     assert getattr(act_out["result"], "status", None) == "accepted"
     assert "error" not in app_out, app_out.get("error")
+    # Both approval and activation entered the attestation lock strictly while
+    # already holding _state_lock (depth >= 1).
+    assert hold_lock_state_depths["approve"]
+    assert all(d >= 1 for d in hold_lock_state_depths["approve"])
+    assert hold_lock_state_depths["activate"]
+    assert all(d >= 1 for d in hold_lock_state_depths["activate"])
 
 
 def test_finding4_missing_origin_intent_fails_closed_on_approval_activation_and_moved_head(
