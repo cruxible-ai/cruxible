@@ -63,17 +63,37 @@ the project's own state instance.
   no-follow NFA traversal with `MAX_GLOB_DEPTH = 32`, global scan bounds,
   protected-path exclusions, per-file invocation receipts, and root-binding
   containment checks across runs.
+- **Safe classified batch-repin (`cx.repin` / `cruxible repin`):** added a
+  governed batch-repin verb across service, HTTP route, SDK, and CLI that
+  classifies upstream changes against exact pinned historical Claim revisions
+  (meaning and value, including enum member semantics, role, qualifier, and
+  effective intervals), enforces per-Claim eligibility and `based-on`-only pin
+  updates, checks each repinned Claim's own evidence and version-bound
+  attestation support without silent rebinds, and traverses indexed reverse
+  `based-on` edges in topological order with diamond deduplication, cycle
+  refusal, and a 500-change atomic limit.
+- **Typed `FileEvidence` selector factories and multi-citation writes:** added
+  `FileEvidence.from_lines(path, start, end)` and
+  `FileEvidence.from_anchor(path, quote)` with static constructor overloads so
+  bare `FileEvidence(file=...)` fails type checking, and allowed passing a
+  sequence of independent primary citations (`evidence=[...]`) in one write.
+- **End-to-end single-valued `list<T>` collection Claims:** extended
+  `ClaimValue`, `.cruxible/world.pyi`, `World` writes, batched `WriteChange`,
+  and schema-aware CLI `set` to carry typed collection literals while refusing
+  lists on scalar `cardinality="one"` fields, preserving `cardinality="many"`
+  expansion, and keeping ordinary strings starting with `[` as strings.
 
 ### Changed
 
-- **Compact `cruxible proposal review --json` by default:** default JSON
+- **Compact `cruxible proposal review --json` and `readmit --json` by default:** default JSON
   reviews now omit full change lists, summary groups, and expanded blast
   radius (cutting typical multi-ClaimType succession reviews by >90%) while
   preserving counts, `change_counts`, `definitions`, `candidate_digest`, and
   governance requirements; added `--include-changes`, `--include-groups`,
   `--include-blast-radius`, and `--expand changes|groups|blast-radius|all`
   (and additive `include_changes`/`include_blast_radius` service/HTTP/MCP
-  flags).
+  flags). `cruxible proposal readmit --json` likewise emits a compact summary
+  by default with `--full` for complete wire payloads.
 - **Slimmer, schema-independent core skills:** slimmed all five core `SKILL.md`
   files and shared references into command-minimal, schema-independent
   governance pointers built around `cruxible orient`, `cruxible next`,
@@ -148,6 +168,29 @@ the project's own state instance.
   head; capture-input derive outputs now enforce `epistemic_grade == "derived"`
   at Line binding, settlement, and direct-run admission with distinct effect vs
   grade diagnostics.
+- **Provider publish structured row-Contract discovery and complete offline
+  closure diagnostics:** `provider publish` now parses both string and
+  structured `ContractRef`/dict `LayoutRecordSet.row` references and traverses
+  row Contracts transitively for both accepted and partial `--declares`
+  CaptureKinds; offline publish and daemon materialization report the complete
+  knowable target-compatible locked closure of missing wheels in one refusal,
+  and CI provisions the full locked wheelhouse via
+  `scripts/provision_provider_wheelhouse.py`.
+- **Canonical Subject handle round-trips and blank-workspace notes:** accepted
+  `WorldSubjectEdit` symmetrically with `WorldNewSubject` and `SubjectRef` in
+  setters, composite keys, and `w.note(about=[...])`, canonicalized Subject
+  reference lookups and equality across handle spellings, and enabled explicit
+  root-heading scaffolding on missing or empty Markdown files for `w.note` /
+  `w.section` while preserving misspelled-heading typo refusals on populated
+  documents.
+- **CLI and authoring parity fixes:** resolved unique abbreviated `AIT-`
+  intent prefixes in `authoring submit`, preflighted `--signer-key` custody and
+  principal match before side effects in `principal add`, accepted
+  `capture_contract` members in generic `ChangeSetInput`, fixed `authoring
+  example capability` and `procedure_mandate`, replaced bare `ValueError` on
+  protected `.cruxible/` paths with typed refusals, fixed generic cross-origin
+  rebind repair hints in `preflight.py`, and tightened CLI discovery repair
+  hints.
 
 ## [0.6.5] - 2026-12-01
 
