@@ -1039,11 +1039,31 @@ def _claim_identity(claim: str | ClaimRef) -> ArtifactIdentity:
 
 
 @dataclass(frozen=True)
+class DraftPreview:
+    """Single-pass preflight preview across staged + accepted shapes and daemon preparation.
+
+    No proposal is admitted and no accepted state is modified.
+    Next: fix any ``local_diagnostics`` or ``diagnostics``, or call ``preview.intent.submit()``.
+    """
+
+    ready: bool
+    intent: Intent
+    diagnostics: tuple[Diagnostic, ...] = ()
+    local_diagnostics: tuple[Any, ...] = ()
+    coordinate: AcceptedCoordinate | None = None
+
+    @property
+    def refused(self) -> bool:
+        return not self.ready
+
+
+@dataclass(frozen=True)
 class _ChangeSetMember:
     payload: AuthoringChangeSetMember
     expectations: tuple[AuthoringReferenceExpectation, ...]
     source_map: DiagnosticSourceMap
     decisions: dict[str, object]
+    procedure_spec: Any = None
 
 
 @dataclass
@@ -1424,12 +1444,18 @@ class ChangeSetDraft:
         """
         draft = self._playbill.procedure(definition=definition)
         assert isinstance(draft.payload, ProcedureAuthoringPayload)
+        authored_spec = (
+            definition.spec()
+            if isinstance(definition, ProcedureSequence)
+            else getattr(definition, "spec", None)
+        )
         self._members.append(
             _ChangeSetMember(
                 payload=draft.payload,
                 expectations=draft.reference_expectations,
                 source_map=draft.source_map,
                 decisions={"kind": "procedure", "payload": draft.payload.model_dump(mode="json")},
+                procedure_spec=authored_spec,
             )
         )
         return self
@@ -1933,6 +1959,225 @@ class ChangeSetDraft:
         """
 
         return self._compiled().prepare()
+
+    def preview(self) -> DraftPreview:
+        """Run unified single-pass local shape checks plus daemon preflight without submitting.
+
+        Threads staged shapes from this changeset merged over referenced accepted shapes
+        into ``preview_procedure_spec(...)`` for every staged ``ProcedureSpec`` so graph,
+        layout, protected-path, implicit-key duplicate, bounded-string/enum, derive-grade,
+        and ClaimType evidence admission diagnostics return together alongside daemon
+        preflight diagnostics.
+        """
+
+        from pydantic import TypeAdapter
+
+        from cruxible_client.authoring.procedures import (
+            CompositionDiagnostic,
+            preview_procedure_spec,
+        )
+        from cruxible_client.contracts.authoring.models import (
+            CapabilityAuthoringPayload,
+            CaptureContractAuthoringPayload,
+            ClaimTypeAuthoringPayload,
+            ContractAuthoringPayload,
+            SubjectKindAuthoringPayload,
+        )
+        from cruxible_client.contracts.capabilities import Capability
+        from cruxible_client.contracts.capture_contract_inputs import (
+            CaptureContractInputRecord,
+            lower_capture_contract_input,
+        )
+        from cruxible_client.contracts.captures import CaptureContractAny
+        from cruxible_client.contracts.claim_types import ClaimType
+        from cruxible_client.contracts.procedures.authored import (
+            CallStep,
+            ClaimsStep,
+            ProcedureSpec,
+        )
+        from cruxible_client.contracts.shapes import Contract
+        from cruxible_client.contracts.subject_kinds import (
+            SubjectKind,
+            SubjectKindKeys,
+            SubjectKindMinted,
+        )
+
+        intent = self.prepare()
+        coord = (
+            None if intent._preflight is None else intent._preflight.certificate.accepted_coordinate
+        )
+        if coord is not None:
+            reader = self._playbill.at(coord)
+        else:
+            try:
+                head_resp = self._playbill._client.head(self._playbill._instance_id)
+                reader = (
+                    self._playbill.at(_coordinate(head_resp.coordinate))
+                    if head_resp.coordinate is not None
+                    else self._playbill
+                )
+            except Exception:
+                reader = self._playbill
+
+        staged_contracts: dict[str, Contract] = {}
+        staged_caps: dict[str, Capability] = {}
+        staged_cc: dict[str, Any] = {}
+        staged_kinds: dict[str, Any] = {}
+        staged_cts: dict[str, Any] = {}
+        staged_specs: list[ProcedureSpec] = []
+
+        for member in self._members:
+            p = member.payload
+            if isinstance(p, ContractAuthoringPayload):
+                try:
+                    c_obj = Contract(
+                        name=p.name,
+                        version=p.version,
+                        description=p.description,
+                        fields=p.fields,
+                    )
+                    staged_contracts[f"{c_obj.name}@{c_obj.version}"] = c_obj
+                except Exception:
+                    pass
+            elif isinstance(p, CapabilityAuthoringPayload):
+                try:
+                    cap_obj = Capability.model_validate(
+                        {
+                            "name": p.name,
+                            "version": p.version,
+                            "description": p.description,
+                            "effect": p.effect,
+                            "in": p.in_,
+                            "out": p.out,
+                        }
+                    )
+                    staged_caps[cap_obj.ref.spelling] = cap_obj
+                except Exception:
+                    pass
+            elif isinstance(p, CaptureContractAuthoringPayload):
+                cc_in = p.capture_contract
+                try:
+                    if isinstance(cc_in, CaptureContractInputRecord):
+                        cc_obj = lower_capture_contract_input(cc_in, predecessor=None)
+                    else:
+                        cc_obj = cc_in
+                    staged_cc[cc_obj.identity.name] = cc_obj
+                except Exception:
+                    pass
+            elif isinstance(p, SubjectKindAuthoringPayload):
+                try:
+                    staged_kinds[p.name] = SubjectKind(
+                        identity=ArtifactIdentity(kind="SubjectKind", name=p.name),
+                        identity_rule=(
+                            SubjectKindKeys(
+                                parts=p.key_rules(),
+                                uniqueness=p.uniqueness or "unique",
+                            )
+                            if p.keys
+                            else SubjectKindMinted()
+                        ),
+                        description=p.description,
+                    )
+                except Exception:
+                    pass
+            elif isinstance(p, ClaimTypeAuthoringPayload):
+                staged_cts[p.claim_type.predicate] = p.claim_type
+            elif isinstance(p, ProcedureAuthoringPayload) and member.procedure_spec is not None:
+                try:
+                    staged_specs.append(ProcedureSpec.model_validate(member.procedure_spec))
+                except Exception:
+                    pass
+
+        # Fetch only the accepted shapes referenced by staged Procedures at the same
+        # accepted coordinate as daemon preflight (O(staged members)).
+        cc_adapter: TypeAdapter[Any] = TypeAdapter(CaptureContractAny)
+
+        def _fetch_proof(ref: str) -> Any:
+            try:
+                result = reader._get(ref, "proof", None, None)
+            except Exception:
+                return None
+            return result.proof
+
+        local_diags: list[CompositionDiagnostic] = []
+        if staged_specs:
+            contracts_pool = dict(staged_contracts)
+            caps_pool = dict(staged_caps)
+            cc_pool = dict(staged_cc)
+            kinds_pool = dict(staged_kinds)
+            cts_pool = dict(staged_cts)
+
+            for spec in staged_specs:
+                for slot in spec.slots.values():
+                    sp = slot.capability.spelling
+                    if sp not in caps_pool:
+                        proof = _fetch_proof(f"Capability:{sp}")
+                        env = proof.get("envelope") if isinstance(proof, Mapping) else None
+                        if isinstance(env, Mapping):
+                            try:
+                                caps_pool[sp] = Capability.model_validate(env)
+                            except Exception:
+                                pass
+                    cap = caps_pool.get(sp)
+                    if cap is not None:
+                        for cref in (cap.in_, cap.out):
+                            if cref.spelling not in contracts_pool:
+                                proof = _fetch_proof(f"Contract:{cref.spelling}")
+                                env = proof.get("envelope") if isinstance(proof, Mapping) else None
+                                if isinstance(env, Mapping):
+                                    try:
+                                        contracts_pool[cref.spelling] = Contract.model_validate(env)
+                                    except Exception:
+                                        pass
+                for step in spec.steps:
+                    if isinstance(step, CallStep):
+                        for cc_name in step.captures.values():
+                            clean = cc_name.removeprefix("CaptureContract:")
+                            if clean not in cc_pool:
+                                proof = _fetch_proof(f"CaptureContract:{clean}")
+                                env = proof.get("envelope") if isinstance(proof, Mapping) else None
+                                if isinstance(env, Mapping):
+                                    try:
+                                        cc_pool[clean] = cc_adapter.validate_python(env)
+                                    except Exception:
+                                        pass
+                    elif isinstance(step, ClaimsStep):
+                        sk_name = step.subject.kind
+                        if sk_name not in kinds_pool:
+                            proof = _fetch_proof(f"SubjectKind:{sk_name}")
+                            env = proof.get("envelope") if isinstance(proof, Mapping) else None
+                            if isinstance(env, Mapping):
+                                try:
+                                    kinds_pool[sk_name] = SubjectKind.model_validate(env)
+                                except Exception:
+                                    pass
+                        for mapping in step.claims:
+                            pred = mapping.type.removeprefix("ClaimType:")
+                            if pred not in cts_pool:
+                                proof = _fetch_proof(f"ClaimType:{pred}")
+                                env = proof.get("envelope") if isinstance(proof, Mapping) else None
+                                if isinstance(env, Mapping):
+                                    try:
+                                        cts_pool[pred] = ClaimType.model_validate(env)
+                                    except Exception:
+                                        pass
+                proc_preview = preview_procedure_spec(
+                    spec,
+                    capabilities=caps_pool,
+                    contracts=contracts_pool,
+                    capture_contracts=cc_pool,
+                    subject_kinds=kinds_pool,
+                    claim_types=cts_pool,
+                )
+                local_diags.extend(proc_preview.errors)
+
+        return DraftPreview(
+            ready=(not intent.refused and not local_diags),
+            intent=intent,
+            diagnostics=intent.diagnostics,
+            local_diagnostics=tuple(local_diags),
+            coordinate=coord,
+        )
 
     def submit(self, *, accept: WriteAccept = "if_allowed") -> Intent:
         """Compile and submit the whole changeset as one intent in one request.
@@ -2873,6 +3118,18 @@ class Intent:
         return tuple(cast(dict[str, object], item) for item in status.path_to_acceptance)
 
     @property
+    def proposal_id(self) -> str | None:
+        """Last observed proposal ID from submit/status/outcome, without a server read."""
+
+        status = self._candidate_status
+        if status is not None and status.proposal_id is not None:
+            return status.proposal_id
+        outcome_pid = getattr(self.outcome, "proposal_id", None)
+        if isinstance(outcome_pid, str):
+            return outcome_pid
+        return None
+
+    @property
     def proposal(self) -> Proposal | None:
         """Last observed proposal identity, without a server read.
 
@@ -2883,10 +3140,49 @@ class Intent:
         Next: ``proposal.review()``.
         """
 
-        status = self._candidate_status
-        if status is None or status.proposal_id is None:
+        pid = self.proposal_id
+        if pid is None:
             return None
-        return self._playbill.proposal(status.proposal_id)
+        return self._playbill.proposal(pid)
+
+    def review(self) -> ReviewedProposal:
+        """Review the proposal admitted by this intent."""
+
+        prop = self.proposal
+        if prop is None:
+            raise ValueError(
+                "this intent has no admitted proposal to review; check intent.outcome or "
+                "call intent.submit(accept='never') first"
+            )
+        return prop.review()
+
+    def approve(
+        self,
+        *,
+        signer: ApprovalSigner,
+        reviewed: ReviewedProposal,
+        hold: bool = False,
+    ) -> api.ProposalApprovalResult:
+        """Approve the proposal admitted by this intent."""
+
+        prop = self.proposal
+        if prop is None:
+            raise ValueError(
+                "this intent has no admitted proposal to approve; check intent.outcome or "
+                "call intent.submit(accept='never') first"
+            )
+        return prop.approve(signer=signer, reviewed=reviewed, hold=hold)
+
+    def activate(self) -> api.ProposalActivationResult:
+        """Activate the proposal admitted by this intent."""
+
+        prop = self.proposal
+        if prop is None:
+            raise ValueError(
+                "this intent has no admitted proposal to activate; check intent.outcome or "
+                "call intent.submit(accept='never') first"
+            )
+        return prop.activate()
 
     def prepare(self) -> Intent:
         """Preflight this intent again, without changing its draft.
@@ -7404,6 +7700,7 @@ __all__ = [
     "ClaimDraft",
     "ClaimTypeDraft",
     "ClaimTypeProposal",
+    "DraftPreview",
     "Intent",
     "KnowledgeCard",
     "Line",

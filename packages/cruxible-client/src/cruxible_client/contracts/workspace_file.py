@@ -485,6 +485,7 @@ def workspace_read_shape(contract: CaptureContractAny) -> WorkspaceReadShape:
 WORKSPACE_REQUEST_FIELD_UNREAD: Final = "workspace_request_field_unread"
 WORKSPACE_RESULT_FIELD_UNSERVED: Final = "workspace_result_field_unserved"
 WORKSPACE_READ_KIND_UNSUPPORTED: Final = "workspace_read_kind_unsupported"
+WORKSPACE_PROTECTED_PATH: Final = "workspace_protected_path"
 
 
 class WorkspaceReadProblem(_StrictWorkspaceFileModel):
@@ -499,6 +500,7 @@ class WorkspaceReadProblem(_StrictWorkspaceFileModel):
         "workspace_request_field_unread",
         "workspace_result_field_unserved",
         "workspace_read_kind_unsupported",
+        "workspace_protected_path",
     ]
     message: str
     element: str
@@ -590,6 +592,96 @@ def workspace_read_problem(
                 message=str(exc),
                 element="captures" if capture_field is None else f"captures.{capture_field}",
             )
+    return None
+
+
+def _is_template_expression(value: str) -> bool:
+    return value.startswith(("$input", "$params", "$steps", "$item"))
+
+
+def _fold_workspace_component(component: str) -> str:
+    import unicodedata
+
+    return unicodedata.normalize("NFC", component).casefold()
+
+
+def workspace_static_path_problem(
+    operation: WorkspaceReadOperation,
+    raw_input: object,
+) -> WorkspaceReadProblem | None:
+    """Statically refuse literal protected or escaping workspace paths during preflight.
+
+    Dynamic template expressions (``$input.*``, ``$params.*``, ``$steps.*``,
+    ``$item.*``) pass static preflight and continue to be enforced at runtime by
+    the daemon's workspace reader.
+    """
+
+    if not isinstance(raw_input, Mapping):
+        return None
+    if operation == WORKSPACE_FILE_OPERATION:
+        if "relative_path" in raw_input:
+            field_name = "relative_path"
+        else:
+            field_name = "path"
+    else:
+        field_name = "glob"
+    raw_value = raw_input.get(field_name)
+    if not isinstance(raw_value, str) or not raw_value or _is_template_expression(raw_value):
+        return None
+    element = f"input.{field_name}"
+    if raw_value.startswith("/") or "\\" in raw_value or "\x00" in raw_value:
+        return WorkspaceReadProblem(
+            code=WORKSPACE_PROTECTED_PATH,
+            message=(
+                f"{operation} call {field_name}={raw_value!r} must be a workspace-relative "
+                "POSIX path without leading '/', backslashes, or null bytes."
+            ),
+            element=element,
+        )
+    parts = tuple(part for part in raw_value.split("/") if part != "")
+    if not parts or any(part in {".", ".."} for part in raw_value.split("/")):
+        return WorkspaceReadProblem(
+            code=WORKSPACE_PROTECTED_PATH,
+            message=(
+                f"{operation} call {field_name}={raw_value!r} contains disallowed traversal or "
+                "empty path segments."
+            ),
+            element=element,
+        )
+    folded = tuple(_fold_workspace_component(part) for part in parts)
+    if any(part == ".cruxible" for part in folded):
+        return WorkspaceReadProblem(
+            code=WORKSPACE_PROTECTED_PATH,
+            message=(
+                f"{operation} call {field_name}={raw_value!r} targets protected Cruxible "
+                "control directory '.cruxible/', which is never readable by workspace file reads."
+            ),
+            element=element,
+        )
+    if any(part == ".git" for part in folded):
+        return WorkspaceReadProblem(
+            code=WORKSPACE_PROTECTED_PATH,
+            message=(
+                f"{operation} call {field_name}={raw_value!r} targets protected Git metadata "
+                "directory '.git/', which is never readable by workspace file reads."
+            ),
+            element=element,
+        )
+    leaf = folded[-1]
+    if (
+        leaf.endswith(".ed25519")
+        or leaf.endswith(".ed25519.pub")
+        or leaf in {"daemon_ed25519", "daemon_ed25519.pub", "allowed_signers"}
+        or (leaf.startswith(".cruxible-init-resume-") and leaf.endswith(".json"))
+    ):
+        return WorkspaceReadProblem(
+            code=WORKSPACE_PROTECTED_PATH,
+            message=(
+                f"{operation} call {field_name}={raw_value!r} targets protected client custody "
+                "or key material, which is never readable by workspace file reads."
+            ),
+            element=element,
+        )
     return None
 
 
@@ -905,6 +997,7 @@ __all__ = [
     "WORKSPACE_FILE_REFUSAL_MISMATCHED_LENGTHS_CONTRACT",
     "WORKSPACE_FILE_REFUSAL_PROVIDER_DECLINED_CONTRACT",
     "WORKSPACE_FILE_RESULT_CONTRACT",
+    "WORKSPACE_PROTECTED_PATH",
     "WORKSPACE_READ_FIELDS",
     "WORKSPACE_READ_KIND_UNSUPPORTED",
     "WORKSPACE_REQUEST_FIELD_UNREAD",
@@ -934,4 +1027,5 @@ __all__ = [
     "workspace_read_problem",
     "workspace_read_shape",
     "workspace_read_signature_digest",
+    "workspace_static_path_problem",
 ]

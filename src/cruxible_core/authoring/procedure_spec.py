@@ -22,6 +22,7 @@ from cruxible_client.contracts.shapes import Contract, ContractRef, contract_dig
 from cruxible_client.contracts.workspace_file import (
     workspace_read_operation,
     workspace_read_problem,
+    workspace_static_path_problem,
 )
 from cruxible_core.capabilities.artifact import BUILTIN_CAPABILITY_NAMES
 from cruxible_core.indexes.evaluated_state import EvaluationRows
@@ -272,6 +273,7 @@ def resolve_procedure_spec(
                     capture,
                     path=authored_path,
                     captures=step.captures,
+                    step_input=step.input,
                 )
             if acquiring:
                 from cruxible_client.contracts.shapes import (
@@ -363,6 +365,7 @@ def resolve_procedure_spec(
                 f"Procedure {spec.procedure}: {exc}",
                 repair=exc.repair,
             ) from exc
+        _check_claims_implicit_key_duplicates(spec, definition, maybe_source=maybe_source)
         try:
             validate_claims_templates(definition, maybe_source_identity)
         except (ClaimsTypingRefused, ValueError) as exc:
@@ -371,7 +374,107 @@ def resolve_procedure_spec(
                 _claims_refusal_path(spec, exc),
                 f"Procedure {spec.procedure}: {exc}",
             ) from exc
+        _check_authored_claims_and_derive_preflight(
+            spec,
+            definition,
+            capability_at=capability_at,
+            resolve_contract=resolve_ref,
+            maybe_source=maybe_source,
+        )
         return lowered
+
+
+def _check_claims_implicit_key_duplicates(
+    spec: ProcedureSpec,
+    definition: Any,
+    *,
+    maybe_source: Any,
+) -> None:
+    """Refuse explicit key ClaimType writes when subject.create implicitly writes keys."""
+
+    from cruxible_client.contracts.procedures.authored import authored_step_path
+    from cruxible_client.contracts.procedures.claims import ClaimsNode
+
+    for node in definition.nodes:
+        if not isinstance(node, ClaimsNode) or node.subject.create == "never":
+            continue
+        kind = maybe_source("SubjectKind:" + node.subject.kind.removeprefix("SubjectKind:"))
+        if kind is None:
+            continue
+        key_predicates = set(getattr(kind, "keys", ()))
+        for position, mapping in enumerate(node.claims):
+            pred = mapping.claim_type.target.name
+            if pred in key_predicates:
+                step_path = authored_step_path(spec, node.node_id)
+                raise ProcedureSpecError(
+                    "claims_implicit_key_duplicate",
+                    f"{step_path}.claims[{position}].claim_type",
+                    f"Procedure {spec.procedure}: claims[{position}] explicitly writes key "
+                    f"ClaimType {pred!r} while subject.create is {node.subject.create!r}; "
+                    "Subject creation already writes every SubjectKind key ClaimType from "
+                    "subject.key.",
+                    repair=(
+                        f"Remove {pred!r} from claims[{position}] (subject.key already writes "
+                        "it on Subject creation), or set subject.create='never'."
+                    ),
+                )
+
+
+def _check_authored_claims_and_derive_preflight(
+    spec: ProcedureSpec,
+    definition: Any,
+    *,
+    capability_at: Any,
+    resolve_contract: Any,
+    maybe_source: Any,
+) -> None:
+    """Unified single-pass authoring preflight checks on lowered Procedure definitions."""
+
+    from cruxible_client.contracts.procedures.authored import authored_step_path
+    from cruxible_client.contracts.procedures.line_specs import (
+        claims_evidence_admission_problems,
+        procedure_derive_output_grade_problem,
+    )
+
+    def _capture_contract(name: str) -> Any:
+        return maybe_source("CaptureContract:" + name.removeprefix("CaptureContract:"))
+
+    def _claim_type(name: str) -> Any:
+        return maybe_source("ClaimType:" + name.removeprefix("ClaimType:"))
+
+    grade_problem = procedure_derive_output_grade_problem(
+        definition,
+        capabilities=lambda ref: capability_at(ref.model_copy(update={"digest": None})),
+        contracts=resolve_contract,
+        capture_contracts=_capture_contract,
+    )
+    if grade_problem is not None:
+        code, node_id, message, repair = grade_problem
+        raise ProcedureSpecError(
+            code.rsplit(".", 1)[-1],
+            authored_step_path(spec, node_id),
+            message,
+            repair=repair,
+        )
+
+    admission_problems = claims_evidence_admission_problems(
+        definition,
+        claim_types=_claim_type,
+        capture_contracts=_capture_contract,
+        contracts=resolve_contract,
+    )
+    if admission_problems:
+        code, node_id, element, message = admission_problems[0]
+        step_path = authored_step_path(spec, node_id)
+        raise ProcedureSpecError(
+            code.rsplit(".", 1)[-1],
+            f"{step_path}.{element}",
+            message,
+            repair=(
+                "Add the produced CaptureContract to the target ClaimType's evidence "
+                "admission rules, or extract from an admitted CaptureContract."
+            ),
+        )
 
 
 def _check_workspace_read(
@@ -383,13 +486,13 @@ def _check_workspace_read(
     *,
     path: str,
     captures: Mapping[str, str],
+    step_input: object = None,
 ) -> None:
     """Refuse a call core's builtin could not serve as authored (section 7.4).
 
     The same check the Procedure acceptance law makes
-    (:func:`workspace_read_problem`): a request field the builtin does not
-    read, a result field it does not return, or a kind core cannot derive the
-    read's coordinate and selector from, each named.
+    (:func:`workspace_read_problem`), plus static refusal of protected workspace
+    paths (``.cruxible/``, ``.git/``, client custody files) when input is literal.
     """
 
     problem = workspace_read_problem(
@@ -401,6 +504,11 @@ def _check_workspace_read(
         capture_field=next(iter(captures), None) if len(captures) == 1 else None,
     )
     if problem is None:
+        problem = workspace_static_path_problem(
+            builtin,  # type: ignore[arg-type]
+            step_input,
+        )
+    if problem is None:
         return
     repairs = {
         "workspace_request_field_unread": "Remove the field from the request Contract in a new "
@@ -410,6 +518,8 @@ def _check_workspace_read(
         f"returns in a new version of {capability.name}, or pin a version that does.",
         "workspace_read_kind_unsupported": "Land the read under a CaptureKind with one "
         "coordinate and one selector schema (an http_response kind).",
+        "workspace_protected_path": "Read a regular file outside protected paths (.cruxible/, "
+        ".git/, client custody files) or read governed state via a Query/Claim read step.",
     }
     raise ProcedureSpecError(
         problem.code, f"{path}.{problem.element}", problem.message, repair=repairs[problem.code]

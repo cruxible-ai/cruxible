@@ -296,6 +296,9 @@ class Sequence:
         slots: Mapping[str, ProcedureSlot | Mapping[str, object]] | None = None,
         capabilities: Mapping[str, Capability] | None = None,
         contracts: Mapping[str, Contract] | None = None,
+        capture_contracts: Mapping[str, Any] | None = None,
+        subject_kinds: Mapping[str, Any] | None = None,
+        claim_types: Mapping[str, Any] | None = None,
         description: str | None = None,
         activation: Literal["drain", "abort", "snapshot", "epoch-check"] = "snapshot",
         hard_caps: ProcedureLimits | None = None,
@@ -309,6 +312,9 @@ class Sequence:
         }
         self._capabilities = dict(capabilities or {})
         self._contracts = dict(contracts or {})
+        self._capture_contracts = dict(capture_contracts or {})
+        self._subject_kinds = dict(subject_kinds or {})
+        self._claim_types = dict(claim_types or {})
         self._description = description
         self._activation = activation
         self._hard_caps = hard_caps
@@ -527,54 +533,37 @@ class Sequence:
             data["hard_caps"] = self._hard_caps
         return ProcedureSpec.model_validate(data)
 
-    def preview(self) -> ProcedurePreview:
-        """Lower the spec locally (the shared lowering) and inspect its graph."""
+    def preview(
+        self,
+        *,
+        capabilities: Mapping[str, Capability] | None = None,
+        contracts: Mapping[str, Contract] | None = None,
+        capture_contracts: Mapping[str, Any] | None = None,
+        subject_kinds: Mapping[str, Any] | None = None,
+        claim_types: Mapping[str, Any] | None = None,
+    ) -> ProcedurePreview:
+        """Lower the spec locally (the shared lowering) and inspect its graph in one pass.
+
+        Optional staged + accepted shape maps (``capabilities``, ``contracts``,
+        ``capture_contracts``, ``subject_kinds``, ``claim_types``) merge over any
+        shapes given at construction time so layout, workspace protected-path,
+        implicit-key duplicate, bounded-string/enum, derive-grade, and target
+        ClaimType evidence admission checks all run together in one pass.
+        """
 
         spec = self.spec()
-        errors: list[CompositionDiagnostic] = []
-        nodes: tuple[dict[str, Any], ...] = ()
-        edges: dict[str, dict[str, str]] = {}
-        returns: str | None = None
-        authority: AuthorityVerb | None = None
-        try:
-            refuse_closed_steps(spec)
-            lowered = lower_procedure_spec(spec)
-            definition = dict(lowered.definition)
-            nodes = tuple(definition["nodes"])
-            returns = definition.get("returns")
-            authority = RUNG_AUTHORITY[derived_terminal_capability(nodes)]
-            checked = ProcedureDefinition.model_validate(definition)
-            edges = analyze_procedure(checked).edges
-        except ProcedureSpecError as exc:
-            index = exc.field_path.partition("$.steps[")[2].partition("]")[0]
-            step = (
-                spec.steps[int(index)] if index.isdigit() and int(index) < len(spec.steps) else None
-            )
-            errors.append(
-                CompositionDiagnostic(
-                    step=getattr(step, "id", None),
-                    code=exc.code.removeprefix("cruxible.authoring."),
-                    message=str(exc),
-                )
-            )
-        except (ValueError, ProcedureGraphFormatError) as exc:
-            errors.append(CompositionDiagnostic(code="graph_invalid", message=str(exc)))
-        return ProcedurePreview(
-            name=self.procedure,
-            ready_for_prepare=not errors,
-            spec=spec,
-            authority=authority,
-            nodes=nodes,
-            edges=edges,
-            terminals=tuple(
-                str(node["node_id"])
-                for node in nodes
-                if node["kind"] in TERMINAL_NODE_KINDS
-                or node.get("leaf") is True
-                or not edges.get(str(node["node_id"]))
-            ),
-            returns=returns,
-            errors=tuple(errors),
+        merged_caps = {**self._capabilities, **(capabilities or {})}
+        merged_contracts = {**self._contracts, **(contracts or {})}
+        merged_cc = {**self._capture_contracts, **(capture_contracts or {})}
+        merged_kinds = {**self._subject_kinds, **(subject_kinds or {})}
+        merged_types = {**self._claim_types, **(claim_types or {})}
+        return preview_procedure_spec(
+            spec,
+            capabilities=merged_caps,
+            contracts=merged_contracts,
+            capture_contracts=merged_cc,
+            subject_kinds=merged_kinds,
+            claim_types=merged_types,
         )
 
     def build(self) -> ProcedureInput:
@@ -584,6 +573,233 @@ class Sequence:
         if preview.errors:
             raise ProcedureCompositionError(preview)
         return ProcedureInput(kind="procedure", spec=preview.spec)
+
+
+def preview_procedure_spec(
+    spec: ProcedureSpec,
+    *,
+    capabilities: Mapping[str, Capability] | None = None,
+    contracts: Mapping[str, Contract] | None = None,
+    capture_contracts: Mapping[str, Any] | None = None,
+    subject_kinds: Mapping[str, Any] | None = None,
+    claim_types: Mapping[str, Any] | None = None,
+) -> ProcedurePreview:
+    """Validate one ``ProcedureSpec`` locally across staged and accepted shapes in one pass."""
+
+    from cruxible_client.contracts.procedures.layout_extract import (
+        LayoutExtractNode,
+        LayoutExtractRefused,
+        resolve_layout_extract,
+    )
+    from cruxible_client.contracts.procedures.line_specs import (
+        claims_evidence_admission_problems,
+        procedure_derive_output_grade_problem,
+    )
+    from cruxible_client.contracts.shapes import (
+        FieldInvalid,
+        SubjectType,
+        check_value,
+    )
+    from cruxible_client.contracts.subject_kinds import key_predicate
+    from cruxible_client.contracts.workspace_file import (
+        workspace_read_operation,
+        workspace_static_path_problem,
+    )
+
+    cap_map = dict(capabilities or {})
+    contract_map = dict(contracts or {})
+    cc_map = {k.removeprefix("CaptureContract:"): v for k, v in (capture_contracts or {}).items()}
+    kind_map = {k.removeprefix("SubjectKind:"): v for k, v in (subject_kinds or {}).items()}
+    ct_map = {k.removeprefix("ClaimType:"): v for k, v in (claim_types or {}).items()}
+
+    errors: list[CompositionDiagnostic] = []
+    seen_errors: set[tuple[str | None, str, str]] = set()
+
+    def add_error(step_label: str | None, code: str, message: str) -> None:
+        key = (step_label, code, message)
+        if key not in seen_errors:
+            seen_errors.add(key)
+            errors.append(CompositionDiagnostic(step=step_label, code=code, message=message))
+
+    # 1. Closed steps and static per-step workspace / layout / Claims checks (never short-circuit).
+    try:
+        refuse_closed_steps(spec)
+    except ProcedureSpecError as exc:
+        add_error(None, exc.code.removeprefix("cruxible.authoring."), str(exc))
+
+    calls_by_alias: dict[str, CallStep] = {
+        step.call: step for step in spec.steps if isinstance(step, CallStep)
+    }
+
+    for step in spec.steps:
+        step_label = getattr(step, "id", None) or getattr(
+            step, "call", getattr(step, "extract", getattr(step, "transform", None))
+        )
+        if isinstance(step, CallStep):
+            slot = spec.slots.get(step.slot)
+            if slot is not None:
+                builtin = workspace_read_operation(slot.capability.name)
+                if builtin is not None:
+                    raw_input = (
+                        step.input.model_dump(mode="json")
+                        if isinstance(step.input, BaseModel)
+                        else step.input
+                    )
+                    ws_problem = workspace_static_path_problem(builtin, raw_input)
+                    if ws_problem is not None:
+                        add_error(step_label, ws_problem.code, ws_problem.message)
+        elif isinstance(step, LayoutExtractStep) and cc_map:
+            alias = step.capture.step
+            capture_field = step.capture.path[0] if step.capture.path else None
+            call = calls_by_alias.get(alias) if alias is not None else None
+            cc_name = (
+                None if call is None or capture_field is None else call.captures.get(capture_field)
+            )
+            if cc_name is not None:
+                cc_obj = cc_map.get(cc_name.removeprefix("CaptureContract:"))
+                if cc_obj is not None:
+                    node = LayoutExtractNode.model_validate(
+                        {
+                            "node_id": step.id or step.extract,
+                            "capture": f"$steps.{alias}.{capture_field}",
+                            "records": step.records,
+                            "header": step.header,
+                            "key": {part: rule.model_dump() for part, rule in step.key.items()},
+                            "duplicates": step.duplicates,
+                            "only_keys": None if step.only_keys is None else [],
+                            "as": step.extract,
+                        }
+                    )
+                    try:
+                        resolve_layout_extract(node, getattr(cc_obj, "layout", None))
+                    except LayoutExtractRefused as refused:
+                        add_error(
+                            step_label,
+                            refused.code.rsplit(".", 1)[-1],
+                            refused.message,
+                        )
+        elif isinstance(step, ClaimsStep):
+            kind = kind_map.get(step.subject.kind)
+            if kind is not None:
+                parts = [key_predicate(kind, name) for name in step.subject.key]
+                if None in parts or set(parts) != set(kind.keys) or len(parts) != len(kind.keys):
+                    add_error(
+                        step_label,
+                        "claims_key_mismatch",
+                        f"subject.key for {step.subject.kind!r} must name every SubjectKind "
+                        f"key part ({', '.join(kind.keys)}) exactly once.",
+                    )
+                if step.subject.create != "never":
+                    key_predicates = set(getattr(kind, "keys", ()))
+                    for position, mapping in enumerate(step.claims):
+                        pred = mapping.type.removeprefix("ClaimType:")
+                        if pred in key_predicates:
+                            add_error(
+                                step_label,
+                                "claims_implicit_key_duplicate",
+                                f"claims[{position}] explicitly writes key ClaimType {pred!r} "
+                                f"while subject.create is {step.subject.create!r}; Subject "
+                                "creation already writes key ClaimTypes from subject.key.",
+                            )
+            if ct_map:
+                for position, mapping in enumerate(step.claims):
+                    pred = mapping.type.removeprefix("ClaimType:")
+                    ct = ct_map.get(pred)
+                    if ct is None:
+                        continue
+                    if step.subject.kind not in ct.allowed_subject_kinds:
+                        add_error(
+                            step_label,
+                            "claims_subject_kind_forbidden",
+                            f"claims[{position}] ClaimType {pred!r} does not permit SubjectKind "
+                            f"{step.subject.kind!r}.",
+                        )
+                    role = mapping.role or ct.default_role
+                    if role not in ct.permitted_roles:
+                        add_error(
+                            step_label,
+                            "claims_role_forbidden",
+                            f"claims[{position}] role {role!r} is not permitted on {pred!r} "
+                            f"(permitted: {', '.join(ct.permitted_roles)}).",
+                        )
+                    raw_val = mapping.value
+                    is_ref = isinstance(raw_val, Ref) or (
+                        isinstance(raw_val, str)
+                        and raw_val.startswith(("$item", "$steps.", "$input", "$params."))
+                    )
+                    if not is_ref and not isinstance(ct.value, SubjectType):
+                        checked_val = check_value(raw_val, ct.value, at=f"claims[{position}].value")
+                        if isinstance(checked_val, FieldInvalid):
+                            add_error(
+                                step_label,
+                                "claims_literal_invalid",
+                                f"claims[{position}] value {raw_val!r} is invalid for {pred!r}: "
+                                f"{checked_val.problem.code}",
+                            )
+
+    # 2. Lowering + graph reachability/cycle/terminal checks + derive grade + evidence admission.
+    nodes: tuple[dict[str, Any], ...] = ()
+    edges: dict[str, dict[str, str]] = {}
+    returns: str | None = None
+    authority: AuthorityVerb | None = None
+    try:
+        lowered = lower_procedure_spec(spec)
+        definition = dict(lowered.definition)
+        nodes = tuple(definition["nodes"])
+        returns = definition.get("returns")
+        authority = RUNG_AUTHORITY[derived_terminal_capability(nodes)]
+        checked = ProcedureDefinition.model_validate(definition)
+        edges = analyze_procedure(checked).edges
+
+        if cap_map and contract_map and cc_map:
+            grade_problem = procedure_derive_output_grade_problem(
+                checked,
+                capabilities=lambda ref: cap_map.get(ref.spelling),
+                contracts=lambda ref: contract_map.get(ref.spelling),
+                capture_contracts=lambda name: cc_map.get(name),
+            )
+            if grade_problem is not None:
+                code, node_id, message, _repair = grade_problem
+                add_error(node_id, code.rsplit(".", 1)[-1], message)
+
+        if ct_map and cc_map:
+            for code, node_id, _element, message in claims_evidence_admission_problems(
+                checked,
+                claim_types=lambda name: ct_map.get(name),
+                capture_contracts=lambda name: cc_map.get(name),
+                contracts=(lambda ref: contract_map.get(ref.spelling)) if contract_map else None,
+            ):
+                add_error(node_id, code.rsplit(".", 1)[-1], message)
+    except ProcedureSpecError as exc:
+        index = exc.field_path.partition("$.steps[")[2].partition("]")[0]
+        failed_step = (
+            spec.steps[int(index)] if index.isdigit() and int(index) < len(spec.steps) else None
+        )
+        add_error(
+            getattr(failed_step, "id", None),
+            exc.code.removeprefix("cruxible.authoring."),
+            str(exc),
+        )
+    except (ValueError, ProcedureGraphFormatError) as exc:
+        add_error(None, "graph_invalid", str(exc))
+
+    return ProcedurePreview(
+        name=spec.procedure,
+        ready_for_prepare=not errors,
+        spec=spec,
+        authority=authority,
+        nodes=nodes,
+        edges=edges,
+        terminals=tuple(
+            str(node["node_id"])
+            for node in nodes
+            if node["kind"] in TERMINAL_NODE_KINDS
+            or node.get("leaf") is True
+            or not edges.get(str(node["node_id"]))
+        ),
+        returns=returns,
+        errors=tuple(errors),
+    )
 
 
 __all__ = [
@@ -616,4 +832,5 @@ __all__ = [
     "not_",
     "not_in",
     "present",
+    "preview_procedure_spec",
 ]

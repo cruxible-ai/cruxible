@@ -4183,6 +4183,87 @@ def _render_line_member(
             repair_kind="upgrade_compiler",
             repair_description="Author the Line through an instance.",
         )
+    if not payload.retire:
+        from cruxible_client.contracts.capabilities import tree_capability_resolver
+        from cruxible_client.contracts.procedures.line_specs import (
+            claims_evidence_admission_problems,
+            procedure_derive_output_grade_problem,
+            with_repair,
+        )
+        from cruxible_client.contracts.shapes import contract_path_for_identity, parse_contract
+
+        parsed_cc_pre: dict[str, Any] = {}
+        parsed_ct_pre: dict[str, Any] = {}
+        parsed_contract_pre: dict[str, Any] = {}
+
+        def _pre_capture_contract(name: str) -> Any:
+            if name not in parsed_cc_pre:
+                cc_path = capture_contract_path(name)
+                cc_content = tree.get(cc_path)
+                parsed_cc_pre[name] = (
+                    None if cc_content is None else parse_capture_contract(cc_content, path=cc_path)
+                )
+            return parsed_cc_pre[name]
+
+        def _pre_claim_type(name: str) -> Any:
+            if name not in parsed_ct_pre:
+                ct_path = claim_type_path(name)
+                ct_content = tree.get(ct_path)
+                parsed_ct_pre[name] = (
+                    None if ct_content is None else parse_claim_type(ct_content, path=ct_path)
+                )
+            return parsed_ct_pre[name]
+
+        def _pre_contract(ref: Any) -> Any:
+            key = ref.spelling
+            if key not in parsed_contract_pre:
+                c_path = contract_path_for_identity(f"{ref.name}/v{ref.version}")
+                c_content = tree.get(c_path)
+                parsed_contract_pre[key] = (
+                    None if c_content is None else parse_contract(c_content, path=c_path)
+                )
+            return parsed_contract_pre[key]
+
+        cap_resolver = tree_capability_resolver(tree)
+        static_grade_problem = procedure_derive_output_grade_problem(
+            procedure.definition,
+            capabilities=lambda ref: cap_resolver(ref.model_copy(update={"digest": None})),
+            contracts=_pre_contract,
+            capture_contracts=_pre_capture_contract,
+        )
+        if static_grade_problem is not None:
+            code, _node_id, message, required_change = static_grade_problem
+            raise RequestRefusedError(
+                code,
+                with_repair(message, required_change),
+                repair=HandEditRepair(
+                    hand_edit=HandEditInstruction(
+                        target="procedure", required_change=required_change
+                    )
+                ),
+            )
+        admission_problems = claims_evidence_admission_problems(
+            procedure.definition,
+            claim_types=_pre_claim_type,
+            capture_contracts=_pre_capture_contract,
+            contracts=_pre_contract,
+        )
+        if admission_problems:
+            code, _node_id, _element, message = admission_problems[0]
+            required_change = (
+                "Add the produced CaptureContract to the target ClaimType's evidence "
+                "admission rules, or update the Procedure to extract from an admitted "
+                "CaptureContract."
+            )
+            raise RequestRefusedError(
+                code,
+                message,
+                repair=HandEditRepair(
+                    hand_edit=HandEditInstruction(
+                        target="procedure", required_change=required_change
+                    )
+                ),
+            )
     bindings = (
         {}
         if not slots
