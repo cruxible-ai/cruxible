@@ -774,3 +774,60 @@ def test_principal_add_rollback_uses_held_dir_fd_when_custody_directory_is_repla
     # Generated keypair inside the original (moved-aside) dir_fd must have been cleaned up!
     assert not (moved_aside / "reviewer.ed25519").exists()
     assert not (moved_aside / "reviewer.ed25519.pub").exists()
+
+
+def test_principal_add_rollback_preserves_in_place_replaced_keypair_in_same_dir(
+    tmp_path: Path,
+) -> None:
+    """Finding #1 P1: if a key file is replaced in-place inside custody, rollback preserves both."""
+
+    import os
+
+    from cruxible_client.errors import DataValidationError
+    from cruxible_core.cli.commands import playbill
+    from cruxible_core.governance.keys import generate_client_principal_key
+
+    custody = tmp_path / "custody"
+    other_dir = tmp_path / "other"
+    other = generate_client_principal_key(
+        other_dir,
+        principal_id="reviewer",
+        kind="ordinary",
+        forbidden_roots=(),
+    )
+    other_priv_bytes = other.private_key_path.read_bytes()
+    captured_pub_bytes: list[bytes] = []
+
+    class ReplaceInPlaceOnProposeClient:
+        def propose_principal_change(
+            self,
+            instance_id: str,
+            *,
+            principal: dict[str, Any],
+            proposal_name: str,
+            **_: object,
+        ) -> contracts.ProposalInspection:
+            captured_pub_bytes.append((custody / "reviewer.ed25519.pub").read_bytes())
+            # Atomically replace reviewer.ed25519 INSIDE THE SAME custody directory
+            # with a distinct regular file (new inode).
+            os.replace(other.private_key_path, custody / "reviewer.ed25519")
+            raise DataValidationError("simulated definite non-admission")
+
+    with pytest.raises(DataValidationError, match="definite non-admission"):
+        playbill._principal_add_locked_custody_and_proposal(
+            ReplaceInPlaceOnProposeClient(),  # type: ignore[arg-type]
+            "inst_replace",
+            custody=custody,
+            custody_existed=False,
+            principal_id="reviewer",
+            principal_kind="ordinary",
+            forbidden=(),
+            ref_name="add-reviewer",
+            dry_run=None,
+            at=None,
+        )
+
+    # Because reviewer.ed25519's file identity changed inside custody, rollback must
+    # preserve BOTH files intact instead of deleting either one.
+    assert (custody / "reviewer.ed25519").read_bytes() == other_priv_bytes
+    assert (custody / "reviewer.ed25519.pub").read_bytes() == captured_pub_bytes[0]

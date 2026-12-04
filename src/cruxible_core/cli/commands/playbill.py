@@ -6519,6 +6519,9 @@ def _principal_add_locked_custody_and_proposal(
             forbidden_roots=forbidden,
             dir_fd=dir_fd,
         )
+        created_identities = {
+            name: (dev, ino) for name, dev, ino in material.created_file_identities
+        }
         proposed = _submit_principal_add_with_custody(
             client,
             instance_id,
@@ -6529,6 +6532,7 @@ def _principal_add_locked_custody_and_proposal(
             dry_run=dry_run,
             at=at,
             created_filenames=(material.private_key_path.name, material.public_key_path.name),
+            created_identities=created_identities,
             lock_path=lock_path,
             dir_fd=dir_fd,
         )
@@ -6803,6 +6807,7 @@ def _submit_principal_add_with_custody(
     dry_run: bool | None,
     at: str | None,
     created_filenames: Sequence[str],
+    created_identities: Mapping[str, tuple[int, int]] | None = None,
     lock_path: Path | None = None,
     dir_fd: int | None = None,
 ) -> contracts.ProposalInspection:
@@ -6823,16 +6828,18 @@ def _submit_principal_add_with_custody(
             if created_filenames:
                 from cruxible_core.governance.keys import remove_client_principal_key_files
 
-                remove_client_principal_key_files(
+                removed = remove_client_principal_key_files(
                     custody,
                     created_filenames,
                     dir_fd=dir_fd,
+                    expected_identities=created_identities,
                 )
-                _clear_principal_add_pending_marker(
-                    custody, material.principal.principal_id, dir_fd=dir_fd
-                )
-                if not custody_existed:
-                    _remove_lock_and_empty_custody_dir(custody, lock_path, dir_fd=dir_fd)
+                if removed:
+                    _clear_principal_add_pending_marker(
+                        custody, material.principal.principal_id, dir_fd=dir_fd
+                    )
+                    if not custody_existed:
+                        _remove_lock_and_empty_custody_dir(custody, lock_path, dir_fd=dir_fd)
             raise
         _write_principal_add_pending_marker(
             custody,
@@ -6987,20 +6994,23 @@ def _principal_successor(
         if target is None:
             raise click.ClickException(f"Unknown Cruxible principal: {target_id}")
         require_authoring_compatibility(client)
-        material = generate_client_principal_key(
-            Path(key_dir).expanduser(),
-            principal_id=target_id,
-            kind=target.kind,
-            forbidden_roots=_custody_forbidden_roots(),
-        )
-        generated.append((instance_id, material))
-        return client.propose_principal_change(
-            instance_id,
-            principal=material.principal.model_dump(mode="json"),
-            proposal_name=proposal_name,
-            dry_run=dry_run,
-            at=at,
-        )
+        successor_custody = Path(key_dir).expanduser()
+        with _principal_add_custody_lock(successor_custody, target_id) as (_lock_path, dir_fd):
+            material = generate_client_principal_key(
+                successor_custody,
+                principal_id=target_id,
+                kind=target.kind,
+                forbidden_roots=_custody_forbidden_roots(),
+                dir_fd=dir_fd,
+            )
+            generated.append((instance_id, material))
+            return client.propose_principal_change(
+                instance_id,
+                principal=material.principal.model_dump(mode="json"),
+                proposal_name=proposal_name,
+                dry_run=dry_run,
+                at=at,
+            )
 
     result = (
         _preview_principal_change(

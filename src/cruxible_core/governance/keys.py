@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import stat
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,6 +30,7 @@ class GeneratedKeyMaterial:
     principal: PrincipalRecord
     private_key_path: Path
     public_key_path: Path
+    created_file_identities: tuple[tuple[str, int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -108,17 +109,25 @@ def _secure_directory(path: Path) -> None:
         pass
 
 
-def _unlink_at(dir_fd: int, filename: str) -> None:
+def _unlink_at(
+    dir_fd: int,
+    filename: str,
+    *,
+    expected_identity: tuple[int, int] | None = None,
+) -> bool:
     try:
         st = os.lstat(filename, dir_fd=dir_fd)
     except FileNotFoundError:
-        return
+        return True
     if not stat.S_ISREG(st.st_mode):
-        return
+        return False
+    if expected_identity is not None and (st.st_dev, st.st_ino) != expected_identity:
+        return False
     try:
         os.unlink(filename, dir_fd=dir_fd)
     except FileNotFoundError:
-        return
+        return True
+    return True
 
 
 def _exists_or_symlink_at(dir_fd: int, filename: str) -> bool:
@@ -135,16 +144,18 @@ def _exclusive_write(
     mode: int,
     *,
     dir_fd: int | None = None,
-) -> None:
+) -> tuple[int, int]:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     if dir_fd is None:
         with _open_secure_directory(path.parent, create=False) as verified_dir_fd:
-            _exclusive_write(path, content, mode, dir_fd=verified_dir_fd)
-        return
+            return _exclusive_write(path, content, mode, dir_fd=verified_dir_fd)
     filename = path.name
     descriptor = os.open(filename, flags, mode, dir_fd=dir_fd)
+    identity: tuple[int, int] | None = None
     try:
         try:
+            st = os.fstat(descriptor)
+            identity = (st.st_dev, st.st_ino)
             os.fchmod(descriptor, mode)
             view = memoryview(content)
             while view:
@@ -154,8 +165,10 @@ def _exclusive_write(
         finally:
             os.close(descriptor)
     except BaseException:
-        _unlink_at(dir_fd, filename)
+        _unlink_at(dir_fd, filename, expected_identity=identity)
         raise
+    assert identity is not None
+    return identity
 
 
 def _read_regular_file_at(
@@ -199,30 +212,57 @@ def remove_client_principal_key_files(
     filenames: Sequence[str],
     *,
     dir_fd: int | None = None,
-) -> None:
-    """Remove generated regular key files strictly through a verified ``dir_fd``."""
+    expected_identities: Mapping[str, tuple[int, int]] | None = None,
+) -> bool:
+    """Remove generated regular key files strictly through a verified ``dir_fd``.
+
+    When ``expected_identities`` is provided, every present file in ``filenames``
+    must still match its created ``(st_dev, st_ino)`` regular-file identity; if
+    either file was replaced inside the same directory, custody is preserved
+    untouched and ``False`` is returned.
+    """
 
     if dir_fd is None:
         if directory.is_symlink():
-            return
+            return False
         dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
         try:
             opened_fd = os.open(directory, dir_flags)
         except OSError:
-            return
+            return False
         try:
             if not stat.S_ISDIR(os.fstat(opened_fd).st_mode):
-                return
-            remove_client_principal_key_files(directory, filenames, dir_fd=opened_fd)
+                return False
+            return remove_client_principal_key_files(
+                directory,
+                filenames,
+                dir_fd=opened_fd,
+                expected_identities=expected_identities,
+            )
         finally:
             os.close(opened_fd)
-        return
     if not stat.S_ISDIR(os.fstat(dir_fd).st_mode):
-        return
-    for name in filenames:
-        if not name or "/" in name or name in {".", ".."}:
-            continue
-        _unlink_at(dir_fd, name)
+        return False
+    valid_names = [
+        name for name in filenames if name and "/" not in name and name not in {".", ".."}
+    ]
+    if expected_identities is not None:
+        for name in valid_names:
+            expected = expected_identities.get(name)
+            if expected is None:
+                return False
+            try:
+                st = os.lstat(name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != expected:
+                return False
+    removed_all = True
+    for name in valid_names:
+        expected = None if expected_identities is None else expected_identities.get(name)
+        if not _unlink_at(dir_fd, name, expected_identity=expected):
+            removed_all = False
+    return removed_all
 
 
 def _serialize_private(private_key: Ed25519PrivateKey) -> bytes:
@@ -274,25 +314,29 @@ def _generate_key_material(
         raise SigningKeyError(f"refusing to overwrite existing key material for {principal_id}")
     private_key = Ed25519PrivateKey.generate()
     public_bytes = _serialize_public(private_key, principal_id)
-    created: list[str] = []
+    created: list[tuple[str, tuple[int, int]]] = []
     try:
-        _exclusive_write(private_path, _serialize_private(private_key), 0o600, dir_fd=dir_fd)
-        created.append(private_filename)
-        _exclusive_write(public_path, public_bytes, 0o644, dir_fd=dir_fd)
-        created.append(public_filename)
+        priv_id = _exclusive_write(
+            private_path, _serialize_private(private_key), 0o600, dir_fd=dir_fd
+        )
+        created.append((private_filename, priv_id))
+        pub_id = _exclusive_write(public_path, public_bytes, 0o644, dir_fd=dir_fd)
+        created.append((public_filename, pub_id))
         if extra_files is not None:
             for extra_name, extra_bytes, extra_mode in extra_files(public_bytes):
-                _exclusive_write(directory / extra_name, extra_bytes, extra_mode, dir_fd=dir_fd)
-                created.append(extra_name)
+                extra_id = _exclusive_write(
+                    directory / extra_name, extra_bytes, extra_mode, dir_fd=dir_fd
+                )
+                created.append((extra_name, extra_id))
     except FileExistsError as exc:
-        for filename in reversed(created):
-            _unlink_at(dir_fd, filename)
+        for filename, identity in reversed(created):
+            _unlink_at(dir_fd, filename, expected_identity=identity)
         raise SigningKeyError(
             f"refusing to overwrite existing key material for {principal_id}"
         ) from exc
     except BaseException:
-        for filename in reversed(created):
-            _unlink_at(dir_fd, filename)
+        for filename, identity in reversed(created):
+            _unlink_at(dir_fd, filename, expected_identity=identity)
         raise
     return GeneratedKeyMaterial(
         principal=PrincipalRecord(
@@ -302,6 +346,7 @@ def _generate_key_material(
         ),
         private_key_path=private_path,
         public_key_path=public_path,
+        created_file_identities=tuple((name, dev, ino) for name, (dev, ino) in created),
     )
 
 
