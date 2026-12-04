@@ -181,7 +181,7 @@ def _raise_held_workspace_refusal(
 
 #: Top-level commands that run without resolving any daemon, workspace or
 #: remembered context: the root callback returns before resolution for them.
-LOCAL_COMMANDS: frozenset[str] = frozenset({"skills", "hook", "secret"})
+LOCAL_COMMANDS: frozenset[str] = frozenset({"skills", "docs", "hook", "secret"})
 
 
 #: The change control a re-run sets afresh: its own dry run, pin and consent.
@@ -1279,6 +1279,23 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
         },
         module="skills",
         attr="skills_group",
+    ),
+    "docs": _group(
+        "Browse and search the user documentation bundled with this release.",
+        {
+            "list": _command("docs", "docs_list", "List the bundled user documentation."),
+            "show": _command(
+                "docs", "docs_show", "Show a bundled doc, its heading outline, or one section."
+            ),
+            "search": _command(
+                "docs", "docs_search", "Search bundled documentation with ranked, bounded excerpts."
+            ),
+            "path": _command(
+                "docs", "docs_path", "Print the local filesystem path to bundled documentation."
+            ),
+        },
+        module="docs",
+        attr="docs_group",
     ),
     "secret": _group(
         "Manage local operator-custody Provider secrets.",

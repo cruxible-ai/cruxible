@@ -79,6 +79,10 @@ def test_a_built_wheel_carries_and_serves_the_console_bundle(tmp_path: Path) -> 
         shutil.copy2(REPO_ROOT / name, project / name)
     shutil.copytree(REPO_ROOT / "src", project / "src", ignore=_IGNORE)
     shutil.copytree(REPO_ROOT / "skills", project / "skills", ignore=_IGNORE)
+    docs_dir = project / "docs"
+    docs_dir.mkdir()
+    for doc_path in sorted((REPO_ROOT / "docs").glob("*.md")):
+        shutil.copy2(doc_path, docs_dir / doc_path.name)
     shutil.copytree(
         REPO_ROOT / "packages" / "cruxible-client",
         project / "packages" / "cruxible-client",
