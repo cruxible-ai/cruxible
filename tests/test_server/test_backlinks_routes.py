@@ -136,6 +136,7 @@ def test_same_write_subject_and_note_via_world_sdk_and_cli_json(
     dry_m = w.write(finding, finding_note, because="Preview minted + note.", dry_run=True)
     assert dry_m.status == "would_accept"
     assert finding.address is None
+    assert dry_m.changes[-1].about is None
     assert not (workspace / "triage.md").exists()
 
     live_m = w.write(finding, finding_note, because="Create minted + note.")
@@ -231,7 +232,7 @@ def test_same_write_subject_and_note_via_world_sdk_and_cli_json(
     cli_dry = run_cli_write(cli_payload, dry_run=True)
     assert cli_dry["status"] == "would_accept"
     assert not (workspace / "cli_notes.md").exists()
-    assert cli_dry["changes"][3]["about"] == [f"{KIND}/wi-1", f"{KIND}/wi-cli"]
+    assert cli_dry["changes"][3].get("about") is None
 
     cli_live = run_cli_write(cli_payload, dry_run=False)
     assert cli_live["status"] == "accepted"

@@ -54,10 +54,12 @@ from cruxible_core.claims.claim_type_inputs import (
 from cruxible_core.claims.closure import (
     ArtifactDependencyStateV1,
     SelectedReverseNeighbors,
+    is_provenance_pin,
     parse_dependency_artifact,
     reverse_pin_closure,
     selected_reverse_neighbors,
 )
+from cruxible_core.derived.derived_state import CandidateTree, fork_tree
 from cruxible_core.indexes.projection import AcceptedCoordinate
 from cruxible_core.proposals.proposals import (
     AuthenticatedActor,
@@ -421,11 +423,13 @@ def _canonical_successor_bytes(
                     f"{ClaimTypeMigrationDependentInvalid.code}: claim_effective_until "
                     "produces an invalid Claim effective interval"
                 ) from exc
-            # A capture-contract pin is provenance: the exact version the Claim's
-            # evidence used, which a contract successor never rewrites.
+            # Provenance pins (capture-contract, based-on, line, procedure, provider)
+            # record exact historical referents and are never rewritten when a Claim
+            # retires (a retirement may update a Claim-target pin only when that
+            # target itself retires in the same ChangeSet, e.g. derived-from).
             pins = tuple(
                 pin
-                if pin.role == "capture-contract"
+                if is_provenance_pin("claim", pin.role)
                 else pin.model_copy(
                     update={
                         "artifact_digest": replacements.get(
@@ -572,7 +576,12 @@ def _dependency_order(
             )
         current[identity] = state
     waiting = {
-        identity: {pin.target.qualified for pin in state.pins} & by_identity.keys()
+        identity: {
+            pin.target.qualified
+            for pin in state.pins
+            if not is_provenance_pin(state.artifact_kind, pin.role)
+        }
+        & by_identity.keys()
         for identity, state in current.items()
     }
     pinned_by: dict[str, list[str]] = {}
@@ -630,7 +639,7 @@ def build_claim_type_migration_candidate(
     authored_successors: Mapping[str, bytes] | None = None,
     historical_procedure_provider: Callable[[str], tuple[str, bytes] | None] | None = None,
 ) -> tuple[
-    dict[str, bytes],
+    CandidateTree,
     tuple[ClaimTypeMigrationDisposition, ...],
     tuple[ClaimTypeMigrationWarningV1, ...],
 ]:
@@ -656,7 +665,7 @@ def build_claim_type_migration_candidate(
         authored_successors=authored_successors,
         historical_procedure_provider=historical_procedure_provider,
     )
-    candidate_tree = dict(tree)
+    candidate_tree = fork_tree(tree)
     candidate_tree.update(changed)
     candidate_tree.update(writes)
     return candidate_tree, normalized, ()

@@ -191,6 +191,7 @@ class WorkspaceFileReader:
         instance_id: str,
         operating_profile: Literal["local", "cloud"],
         attached_roots: Sequence[Path],
+        attached_roots_bound: bool = False,
         operational_allowed_roots: Sequence[Path] = (),
         managed_roots: Sequence[Path] = (),
         daemon_owned: bool = False,
@@ -201,16 +202,33 @@ class WorkspaceFileReader:
         #: ``uploads`` workspace), never a client mount, so a cloud profile
         #: reads it too.
         self.daemon_owned = daemon_owned
-        self._attached = self._canonical_roots(attached_roots)
-        self._roots = self._canonical_roots((*attached_roots, *operational_allowed_roots))
+        self._attached = self._canonical_roots(attached_roots, preserve_bound=attached_roots_bound)
+        self._roots = tuple(
+            sorted(
+                {
+                    *self._attached,
+                    *self._canonical_roots(operational_allowed_roots),
+                },
+                key=lambda item: str(item).encode("utf-8"),
+            )
+        )
         self._managed_roots = self._canonical_roots(managed_roots, require_directory=False)
 
     @staticmethod
     def _canonical_roots(
-        roots: Sequence[Path], *, require_directory: bool = True
+        roots: Sequence[Path],
+        *,
+        require_directory: bool = True,
+        preserve_bound: bool = False,
     ) -> tuple[Path, ...]:
         resolved: set[Path] = set()
         for raw in roots:
+            if preserve_bound:
+                bound = raw.expanduser()
+                if not bound.is_absolute():
+                    raise WorkspaceFileReadRefused("binding", "authorized root is unavailable")
+                resolved.add(bound)
+                continue
             try:
                 root = raw.expanduser().resolve(strict=require_directory)
             except OSError as exc:

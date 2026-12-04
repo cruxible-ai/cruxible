@@ -5135,10 +5135,10 @@ def _bind_pending(
                     unresolved = True
                 else:
                     known.add(ref)
-            if known:
-                item.outcome["about"] = tuple(sorted(known, key=lambda s: s.encode("utf-8")))
-            elif unresolved:
+            if unresolved:
                 item.outcome["about"] = None
+            elif known:
+                item.outcome["about"] = tuple(sorted(known, key=lambda s: s.encode("utf-8")))
             else:
                 item.outcome["about"] = ()
 

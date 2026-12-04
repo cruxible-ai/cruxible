@@ -1253,3 +1253,234 @@ def test_changed_line_cannot_silently_keep_settle_across_claimtype_succession(
         "cruxible.procedure_mandate.line_mismatch",
         "cruxible.procedure_mandate.successor_pair_required",
     }, codes
+
+
+def test_multi_succession_carry_a_and_retire_b_based_on_a_preserves_based_on_pin(
+    tmp_path: Path,
+) -> None:
+    """Retiring Claim B while carrying Claim A preserves B's based-on provenance pin."""
+
+    pred_a = "project.work_item.alpha"
+    pred_b = "project.work_item.beta"
+    ct_a = _make_claim_type(pred_a)
+    ct_b = _make_claim_type(pred_b)
+    instance, owner, coordinator, _line, _proc, _query = _seed_world(
+        tmp_path, claim_types=(ct_a, ct_b), mandates=()
+    )
+    actor = AuthenticatedActor(actor_id="owner")
+
+    def _claim_payload(
+        pred: str, val: str, *, based_on: tuple[str, ...] | None = None
+    ) -> ClaimAuthoringPayload:
+        return ClaimAuthoringPayload(
+            statement=AuthoringClaimStatement(
+                subject=SemanticAddress.whole_artifact(subject_path(SUBJECT_KIND, "wi-1")),
+                predicate=pred,
+                object=LiteralClaimObject(value=val),
+                role="observation",
+            ),
+            rationale="Recorded value.",
+            source=SelfSourceBody(
+                content_base64=base64.b64encode(f"{pred}: {val}\n".encode()).decode()
+            ),
+            based_on=based_on,
+        )
+
+    c_a = _claim_payload(pred_a, "a")
+    seed_a = coordinator.create(
+        actor=actor, payload=_change_set(c_a), canonical_timestamp=TIMESTAMP
+    ).intent
+    _accept(instance, owner, coordinator, seed_a.intent_id, actor)
+    id_a = {item.member_identity: item.claim_id for item in seed_a.change_set_claim_identities}[
+        authoring_member_identity(c_a)
+    ]
+
+    c_b = _claim_payload(pred_b, "b", based_on=(id_a,))
+    seed_b = coordinator.create(
+        actor=actor,
+        payload=_change_set(c_b),
+        canonical_timestamp="2026-08-22T12:01:00.000000Z",
+    ).intent
+    _accept(instance, owner, coordinator, seed_b.intent_id, actor)
+    id_b = {item.member_identity: item.claim_id for item in seed_b.change_set_claim_identities}[
+        authoring_member_identity(c_b)
+    ]
+
+    tree_before = instance.tree_at(instance.accepted_coordinate().git_oid)
+    claim_a_before = parse_claim(tree_before[claim_path(id_a)], path=claim_path(id_a))
+    digest_a_before = claim_artifact_digest(claim_a_before).tagged
+
+    succ_a = ct_a.model_copy(
+        update={
+            "description": "Carried type A.",
+            "lifecycle": ArtifactLifecycle(predecessor_digest=claim_type_digest(ct_a).tagged),
+        }
+    )
+    retired_b = ct_b.model_copy(
+        update={
+            "lifecycle": ArtifactLifecycle(
+                state="retired", predecessor_digest=claim_type_digest(ct_b).tagged
+            )
+        }
+    )
+    intent = coordinator.create(
+        actor=actor,
+        payload=_change_set(
+            ClaimTypeSuccessionMember(successor=succ_a, carry_all=True),
+            ClaimTypeSuccessionMember(successor=retired_b, retire_dependents="superseded"),
+        ),
+        canonical_timestamp="2026-08-22T12:02:00.000000Z",
+    ).intent
+    _accept(instance, owner, coordinator, intent.intent_id, actor)
+
+    tree_after = instance.tree_at(instance.accepted_coordinate().git_oid)
+    claim_a_after = parse_claim(tree_after[claim_path(id_a)], path=claim_path(id_a))
+    claim_b_after = parse_claim(tree_after[claim_path(id_b)], path=claim_path(id_b))
+    assert claim_a_after.lifecycle.state == "live"
+    assert claim_b_after.lifecycle.state == "retired"
+    assert any(
+        pin.role == "based-on"
+        and pin.target.name == id_a
+        and pin.artifact_digest == digest_a_before
+        for pin in claim_b_after.pins
+    )
+
+
+def test_multi_succession_cross_based_on_history_does_not_create_false_cycle(
+    tmp_path: Path,
+) -> None:
+    """B based-on A1 and later A2 based-on B carries both ClaimTypes without a false cycle."""
+
+    pred_a = "project.work_item.alpha"
+    pred_b = "project.work_item.beta"
+    ct_a = _make_claim_type(pred_a)
+    ct_b = _make_claim_type(pred_b)
+    instance, owner, coordinator, _line, _proc, _query = _seed_world(
+        tmp_path, claim_types=(ct_a, ct_b), mandates=()
+    )
+    actor = AuthenticatedActor(actor_id="owner")
+
+    def _claim_payload(
+        pred: str,
+        val: str,
+        *,
+        revises: str | None = None,
+        based_on: tuple[str, ...] | None = None,
+    ) -> ClaimAuthoringPayload:
+        return ClaimAuthoringPayload(
+            statement=AuthoringClaimStatement(
+                subject=SemanticAddress.whole_artifact(subject_path(SUBJECT_KIND, "wi-1")),
+                predicate=pred,
+                object=LiteralClaimObject(value=val),
+                role="observation",
+            ),
+            rationale="Recorded value.",
+            source=SelfSourceBody(
+                content_base64=base64.b64encode(f"{pred}: {val}\n".encode()).decode()
+            ),
+            revises=revises,
+            based_on=based_on,
+        )
+
+    c_a1 = _claim_payload(pred_a, "a")
+    i1 = coordinator.create(
+        actor=actor, payload=_change_set(c_a1), canonical_timestamp=TIMESTAMP
+    ).intent
+    _accept(instance, owner, coordinator, i1.intent_id, actor)
+    id_a = {item.member_identity: item.claim_id for item in i1.change_set_claim_identities}[
+        authoring_member_identity(c_a1)
+    ]
+
+    c_b1 = _claim_payload(pred_b, "b", based_on=(id_a,))
+    i2 = coordinator.create(
+        actor=actor,
+        payload=_change_set(c_b1),
+        canonical_timestamp="2026-08-22T12:01:00.000000Z",
+    ).intent
+    _accept(instance, owner, coordinator, i2.intent_id, actor)
+    id_b = {item.member_identity: item.claim_id for item in i2.change_set_claim_identities}[
+        authoring_member_identity(c_b1)
+    ]
+
+    c_a2 = _claim_payload(pred_a, "c", revises=id_a, based_on=(id_b,))
+    i3 = coordinator.create(
+        actor=actor,
+        payload=_change_set(c_a2),
+        canonical_timestamp="2026-08-22T12:02:00.000000Z",
+    ).intent
+    _accept(instance, owner, coordinator, i3.intent_id, actor)
+
+    succ_a = ct_a.model_copy(
+        update={
+            "description": "Carried A.",
+            "lifecycle": ArtifactLifecycle(predecessor_digest=claim_type_digest(ct_a).tagged),
+        }
+    )
+    succ_b = ct_b.model_copy(
+        update={
+            "description": "Carried B.",
+            "lifecycle": ArtifactLifecycle(predecessor_digest=claim_type_digest(ct_b).tagged),
+        }
+    )
+    intent = coordinator.create(
+        actor=actor,
+        payload=_change_set(
+            ClaimTypeSuccessionMember(successor=succ_a, carry_all=True),
+            ClaimTypeSuccessionMember(successor=succ_b, carry_all=True),
+        ),
+        canonical_timestamp="2026-08-22T12:03:00.000000Z",
+    ).intent
+    _accept(instance, owner, coordinator, intent.intent_id, actor)
+
+    tree_after = instance.tree_at(instance.accepted_coordinate().git_oid)
+    assert (
+        parse_claim(tree_after[claim_path(id_a)], path=claim_path(id_a)).statement.claim_type_digest
+        == claim_type_digest(succ_a).tagged
+    )
+    assert (
+        parse_claim(tree_after[claim_path(id_b)], path=claim_path(id_b)).statement.claim_type_digest
+        == claim_type_digest(succ_b).tagged
+    )
+
+
+def test_standalone_migration_builder_forks_snapshot_tree_without_materializing_all_paths(
+    tmp_path: Path,
+) -> None:
+    """build_claim_type_migration_candidate uses fork_tree rather than dict(tree)."""
+
+    from cruxible_core.claims.claim_type_migrations import (
+        build_claim_type_migration_candidate,
+        claim_type_migration_inventory,
+    )
+    from cruxible_core.derived.derived_state import CandidateTree
+
+    pred_a = "project.work_item.alpha"
+    ct_a = _make_claim_type(pred_a)
+    instance, _owner, _coordinator, _line, _proc, _query = _seed_world(
+        tmp_path,
+        claim_types=(ct_a,),
+        mandates=(("shared", (pred_a,), None, None, False),),
+    )
+    snapshot = instance.immutable_tree_at(instance.accepted_coordinate().git_oid)
+    succ_a = ct_a.model_copy(
+        update={
+            "description": "Updated without full tree scan.",
+            "lifecycle": ArtifactLifecycle(predecessor_digest=claim_type_digest(ct_a).tagged),
+        }
+    )
+    inventory = claim_type_migration_inventory(snapshot, root=ct_a.identity, by_name=True)
+    candidate, normalized, warnings = build_claim_type_migration_candidate(
+        tree=snapshot,
+        type_path=claim_type_path(pred_a),
+        successor=succ_a,
+        inventory=inventory,
+        dispositions=tuple(
+            ClaimTypeDependentDisposition(identity=item.identity, disposition="successor")
+            for item in inventory
+        ),
+    )
+    assert isinstance(candidate, CandidateTree)
+    assert candidate._parent is snapshot
+    assert warnings == ()
+    assert len(normalized) == len(inventory)
+    assert set(candidate._edits) == {claim_type_path(pred_a), *(item.path for item in inventory)}

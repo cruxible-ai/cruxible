@@ -700,6 +700,42 @@ def test_workspace_reader_refuses_when_root_ancestor_is_swapped_for_symlink(
         )
     assert read_refused.value.path_class == "symlink"
 
+    # A fresh per-run reader bound to the canonical path recorded at attachment
+    # must also refuse after the ancestor symlink swap (never re-resolving it).
+    bound_root = (relocated / "workspace").resolve()
+    recorded_path = parent.resolve(strict=False)
+    assert recorded_path == (outside).resolve()
+    bound_workspace = tmp_path.resolve() / "parent" / "workspace"
+    assert bound_workspace != bound_root
+    fresh_reader = WorkspaceFileReader(
+        instance_id="inst_test",
+        operating_profile="local",
+        attached_roots=(bound_workspace,),
+        attached_roots_bound=True,
+    )
+    with pytest.raises(WorkspaceFileReadRefused) as fresh_expand:
+        fresh_reader.expand(_request("**/*.py"))
+    assert fresh_expand.value.path_class == "symlink"
+    assert fresh_reader.presence("secret.py") == ("refused", "symlink")
+    fresh_req = fresh_reader.resolve(_request("**/*.py").member("secret.py"))
+    with pytest.raises(WorkspaceFileReadRefused) as fresh_read:
+        fresh_reader.read(
+            fresh_req,
+            run_id="run-fresh-ancestor-symlink",
+            admission_binding_digest="sha256:" + "0" * 64,
+            occurrence_path="node",
+            policy_coordinate=AcceptedCoordinate(
+                git_oid="a" * 64,
+                semantic_root="sha256:" + "b" * 64,
+                generation_root="sha256:" + "c" * 64,
+                compiler_digest="sha256:" + "d" * 64,
+            ),
+            resolved_max_bytes=1024,
+            derived_request_digest="sha256:" + "0" * 64,
+            read_at=datetime(2026, 12, 3, tzinfo=UTC),
+        )
+    assert fresh_read.value.path_class == "symlink"
+
 
 def test_recursive_glob_refuses_unexpected_open_oserror_fail_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

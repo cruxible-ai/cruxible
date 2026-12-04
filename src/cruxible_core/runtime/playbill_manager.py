@@ -93,11 +93,7 @@ class PlaybillInstanceManager:
         trust_root = registry.state_root / "trust" / f"{instance_id}.json"
         if managed_root.exists() != trust_root.exists():
             raise ReseedRequired()
-        workspaces = (
-            (Path(record.workspace_root).resolve(strict=False),)
-            if record.workspace_root is not None
-            else ()
-        )
+        workspaces = (Path(record.workspace_root),) if record.workspace_root is not None else ()
         return managed_root, trust_root, workspaces
 
     @staticmethod
@@ -365,6 +361,7 @@ class PlaybillInstanceManager:
             instance_id=instance_id,
             operating_profile=instance.descriptor.operating_profile,
             attached_roots=attached_roots,
+            attached_roots_bound=True,
             operational_allowed_roots=tuple(
                 Path(item) for item in operator.config.workspace_allowed_roots
             ),
