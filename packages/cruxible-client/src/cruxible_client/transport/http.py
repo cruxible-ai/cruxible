@@ -1142,27 +1142,34 @@ class CruxibleClient:
         changes_from: int = 0,
         definitions_from: int = 0,
         groups: bool = True,
+        include_changes: bool = True,
+        include_blast_radius: bool = True,
     ) -> contracts.ProposalReviewResponse:
+        payload: dict[str, Any] = {
+            "detail": detail,
+            "changes_from": changes_from,
+            "definitions_from": definitions_from,
+            "groups": groups,
+            "summary_after": summary_after,
+            "summary_group": summary_group,
+            "rows_after": rows_after,
+            "rows_limit": rows_limit,
+            "groups_limit": groups_limit,
+            "findings_after": findings_after,
+            "include_body": include_body,
+            "workspace_observation": (
+                None if workspace_observation is None else dict(workspace_observation)
+            ),
+            "item_reasons_after": item_reasons_after,
+            "item_reasons_limit": item_reasons_limit,
+        }
+        if not include_changes:
+            payload["include_changes"] = False
+        if not include_blast_radius:
+            payload["include_blast_radius"] = False
         response = self._client.post(
             f"/api/v1/{instance_id}/proposals/{proposal_id}/review",
-            json={
-                "detail": detail,
-                "changes_from": changes_from,
-                "definitions_from": definitions_from,
-                "groups": groups,
-                "summary_after": summary_after,
-                "summary_group": summary_group,
-                "rows_after": rows_after,
-                "rows_limit": rows_limit,
-                "groups_limit": groups_limit,
-                "findings_after": findings_after,
-                "include_body": include_body,
-                "workspace_observation": (
-                    None if workspace_observation is None else dict(workspace_observation)
-                ),
-                "item_reasons_after": item_reasons_after,
-                "item_reasons_limit": item_reasons_limit,
-            },
+            json=payload,
         )
         self._check_error(response)
         return _proposal_review_response_adapter().validate_json(response.content)

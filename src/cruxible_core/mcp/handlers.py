@@ -571,9 +571,29 @@ def handle_playbill_review(
     changes_from: int = 0,
     definitions_from: int = 0,
     groups: bool = False,
+    include_changes: bool = True,
+    include_blast_radius: bool = True,
 ) -> contracts.ProposalReviewResponse:
-    return _daemon_call(
-        lambda client: client.review_proposal(
+    def _review(client: CruxibleClient) -> contracts.ProposalReviewResponse:
+        if include_changes and include_blast_radius:
+            return client.review_proposal(
+                instance_id,
+                proposal_id,
+                include_body=include_body,
+                detail=detail,
+                changes_from=changes_from,
+                definitions_from=definitions_from,
+                groups=groups,
+                summary_after=summary_after,
+                summary_group=summary_group,
+                rows_after=rows_after,
+                rows_limit=rows_limit,
+                groups_limit=groups_limit,
+                findings_after=findings_after,
+                item_reasons_after=item_reasons_after,
+                item_reasons_limit=item_reasons_limit,
+            )
+        return client.review_proposal(
             instance_id,
             proposal_id,
             include_body=include_body,
@@ -581,6 +601,8 @@ def handle_playbill_review(
             changes_from=changes_from,
             definitions_from=definitions_from,
             groups=groups,
+            include_changes=include_changes,
+            include_blast_radius=include_blast_radius,
             summary_after=summary_after,
             summary_group=summary_group,
             rows_after=rows_after,
@@ -589,7 +611,10 @@ def handle_playbill_review(
             findings_after=findings_after,
             item_reasons_after=item_reasons_after,
             item_reasons_limit=item_reasons_limit,
-        ),
+        )
+
+    return _daemon_call(
+        _review,
         operation_name="cruxible_proposal_review",
     )
 

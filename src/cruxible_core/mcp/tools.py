@@ -714,11 +714,14 @@ def register_tools(
         changes_from: int = 0,
         definitions_from: int = 0,
         groups: bool = False,
+        include_changes: bool = True,
+        include_blast_radius: bool = True,
     ) -> contracts.ProposalReviewResponse:
         """A proposal as a reviewer reads it: value changes with cited text, definitions.
 
         Page with changes_from / definitions_from (the *_next a page returns);
-        groups=true adds stored fields grouped by kind; detail=true the full review.
+        groups=true adds stored fields grouped by kind; include_changes=false or
+        include_blast_radius=false trims those lists to counts; detail=true is the full review.
         """
         return handlers.handle_playbill_review(
             require_instance_id(instance_id),
@@ -728,6 +731,8 @@ def register_tools(
             changes_from=changes_from,
             definitions_from=definitions_from,
             groups=groups,
+            include_changes=include_changes,
+            include_blast_radius=include_blast_radius,
             summary_after=summary_after,
             summary_group=summary_group,
             rows_after=rows_after,

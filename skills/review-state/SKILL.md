@@ -69,8 +69,8 @@ cites and their text (an erased or unavailable body says so), then one block
 per definition (a Line's bindings and parameters, a mandate's ClaimType table,
 a Runbook's steps, a Trigger's schedule, a provider build's package and
 each operation's effect, capability, Contracts and endpoints; a `--move`
-proposal says which observation settle grants and Line enablements it keeps); `--json` adds the stored fields
-grouped by kind, `--detail` every member. The [governance reference](references/governance-flow.md)
+proposal says which observation settle grants and Line enablements it keeps); `--json` emits a compact summary
+(counts, candidate digest, governance, definitions, and blast-radius counts; expand with `--include-changes`, `--include-groups`, `--include-blast-radius`, or `--expand all`), and `--detail` prints every member. The [governance reference](references/governance-flow.md)
 covers acceptance and changed candidates. Authorized repairs use
 [guarded edits](references/concurrent-edits.md). Report findings with
 references, evidence, repair and limits of what was checked; do not turn

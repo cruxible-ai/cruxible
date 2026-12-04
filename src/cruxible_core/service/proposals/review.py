@@ -512,6 +512,8 @@ def service_review_playbill_proposal(
     changes_from: int = 0,
     definitions_from: int = 0,
     groups: bool = True,
+    include_changes: bool = True,
+    include_blast_radius: bool = True,
 ) -> ProposalReview | ProposalReviewSummary:
     """Return bounded summary pages, or the full immutable review with detail=True.
 
@@ -546,6 +548,8 @@ def service_review_playbill_proposal(
             changes_from=changes_from,
             definitions_from=definitions_from,
             groups=groups,
+            include_changes=include_changes,
+            include_blast_radius=include_blast_radius,
         )
     inspection = service_inspect_playbill_proposal(instance, proposal_id=proposal_id)
     proposal = inspection.proposal

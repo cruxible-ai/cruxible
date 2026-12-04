@@ -165,6 +165,10 @@ class ReviewRequest(_StrictPlaybillRequest):
     definitions_from: int = Field(default=0, ge=0)
     #: Include the grouped rows (stored fields by kind); a group cursor implies it.
     groups: bool = True
+    #: Include the value changes page; changes_from > 0 implies it.
+    include_changes: bool = True
+    #: Include full blast_radius root/dependent/subject lists (False keeps summary counts only).
+    include_blast_radius: bool = True
     include_body: bool | None = None
     workspace_observation: ReviewWorkspaceObservation | None = None
     # A Procedure proposal's item reasons are paged: the page after this cursor.

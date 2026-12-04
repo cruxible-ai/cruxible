@@ -4433,9 +4433,12 @@ def reject_proposal(
 )
 @click.option(
     "--changes-from",
-    default=0,
+    default=None,
     type=click.IntRange(0),
-    help="Show value changes from this position (the last page's More values:).",
+    help=(
+        "Show value changes from this position "
+        "(the last page's More values:; implies --include-changes)."
+    ),
 )
 @click.option(
     "--definitions-from",
@@ -4449,6 +4452,32 @@ def reject_proposal(
 @click.option("--rows-limit", default=5, type=click.IntRange(1, 10))
 @click.option("--groups-limit", default=5, type=click.IntRange(1, 10))
 @click.option("--findings-after", default=None, help="Next findings page cursor.")
+@click.option(
+    "--include-changes",
+    is_flag=True,
+    default=False,
+    help="Include the value changes page (changes and citations) in --json output.",
+)
+@click.option(
+    "--include-groups",
+    is_flag=True,
+    default=False,
+    help="Include stored fields grouped by kind (groups) in the review summary.",
+)
+@click.option(
+    "--include-blast-radius",
+    is_flag=True,
+    default=False,
+    help="Include full blast_radius root/dependent/subject lists in --json output.",
+)
+@click.option(
+    "--expand",
+    multiple=True,
+    type=click.Choice(["changes", "groups", "blast-radius", "all"]),
+    help=(
+        "Expand omitted sections in --json output (repeatable: changes, groups, blast-radius, all)."
+    ),
+)
 @full_ids_option
 @json_option
 @handle_errors
@@ -4466,12 +4495,18 @@ def review_proposal(
     rows_limit: int,
     groups_limit: int,
     findings_after: str | None,
-    changes_from: int,
+    changes_from: int | None,
     definitions_from: int,
+    include_changes: bool,
+    include_groups: bool,
+    include_blast_radius: bool,
+    expand: tuple[str, ...],
 ) -> None:
     """Read a proposal before approving it: its value changes and what each cites, and its
-    definitions. ``--json`` adds the stored fields grouped by kind; ``--detail`` is the
-    full candidate review."""
+    definitions. ``--json`` emits a compact summary (counts, candidate digest, definitions,
+    governance, and blast-radius counts); add ``--include-changes``, ``--include-groups``,
+    ``--include-blast-radius``, or ``--expand all`` to expand omitted lists, or ``--detail``
+    for the full candidate review."""
     _ensure(
         "ProposalReview",
         "observe_next_workspace",
@@ -4481,7 +4516,25 @@ def review_proposal(
     )
 
     workspace = Path(workspace_root)
-    grouped = output_json or any(item is not None for item in (summary_after, summary_group))
+    expanded = set(expand)
+    expand_all = "all" in expanded
+    grouped = (
+        include_groups
+        or expand_all
+        or "groups" in expanded
+        or any(item is not None for item in (summary_after, summary_group))
+    )
+    want_changes = (
+        (not output_json)
+        or include_changes
+        or expand_all
+        or "changes" in expanded
+        or changes_from is not None
+    )
+    want_blast_radius = (
+        (not output_json) or include_blast_radius or expand_all or "blast-radius" in expanded
+    )
+    effective_changes_from = 0 if changes_from is None else changes_from
 
     def _review_at_observed_coordinate(
         client: CruxibleClient, instance_id: str
@@ -4521,9 +4574,11 @@ def review_proposal(
             workspace_observation=observation,
             item_reasons_after=item_reasons_after,
             item_reasons_limit=item_reasons_limit,
-            changes_from=changes_from,
+            changes_from=effective_changes_from,
             definitions_from=definitions_from,
             groups=grouped,
+            **({} if (detail or want_changes) else {"include_changes": False}),
+            **({} if (detail or want_blast_radius) else {"include_blast_radius": False}),
         )
 
     result = _server_call(

@@ -632,6 +632,8 @@ def review_proposal(
         changes_from=req.changes_from,
         definitions_from=req.definitions_from,
         groups=req.groups,
+        include_changes=req.include_changes,
+        include_blast_radius=req.include_blast_radius,
         workspace_observation=(
             None
             if req.workspace_observation is None

@@ -1075,7 +1075,7 @@ def render_review_summary(
     if review.next_cursor:
         lines.append(f"More groups: {run}--summary-after {review.next_cursor}")
     lines.append(
-        f"Stored fields grouped by kind: {run}--json. "
+        f"Stored fields grouped by kind: {run}--json --include-groups. "
         f"Every member's artifact and delta: {run}--detail"
     )
     return "\n".join(lines)

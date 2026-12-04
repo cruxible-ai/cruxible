@@ -912,7 +912,8 @@ def blast_radius_lines(
         "scan_limit": "scan limit",
     }
     total = len(blast_radius.dependents)
-    if total == 0:
+    count_total = blast_radius.direct_count + blast_radius.transitive_count
+    if total == 0 and count_total == 0:
         if not blast_radius.truncated:
             return []
         reason = reason_labels.get(blast_radius.truncated_reason, "limit")
@@ -920,16 +921,19 @@ def blast_radius_lines(
             f"{header}: incomplete (stopped at {reason}; live dependents may exist — "
             "inspect a Claim with cruxible get <CLM-...> --detail dependents)"
         ]
+    shown_total = total if total else count_total
     subjects = blast_radius.affected_subject_count
-    claim_word = "Claim" if total == 1 else "Claims"
+    claim_word = "Claim" if shown_total == 1 else "Claims"
     subject_word = "Subject" if subjects == 1 else "Subjects"
     parts = [f"{blast_radius.direct_count} direct"]
     if blast_radius.transitive_count:
         parts.append(f"{blast_radius.transitive_count} transitive")
     if blast_radius.max_depth_reached > 1:
         parts.append(f"max depth {blast_radius.max_depth_reached}")
+    if total == 0:
+        parts.append("--include-blast-radius for details")
     lines = [
-        f"{header}: {total} downstream {claim_word} across {subjects} {subject_word} "
+        f"{header}: {shown_total} downstream {claim_word} across {subjects} {subject_word} "
         f"({', '.join(parts)})"
     ]
     for dep in blast_radius.dependents:

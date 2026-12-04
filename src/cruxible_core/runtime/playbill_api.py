@@ -1517,6 +1517,8 @@ def playbill_review_proposal(
     changes_from: int = 0,
     definitions_from: int = 0,
     groups: bool = True,
+    include_changes: bool = True,
+    include_blast_radius: bool = True,
 ) -> contracts.ProposalReviewResponse:
     check_permission("cruxible_proposal_review", instance_id=instance_id)
     access = _access(instance_id, include_body=bool(include_body))
@@ -1550,6 +1552,8 @@ def playbill_review_proposal(
         changes_from=changes_from,
         definitions_from=definitions_from,
         groups=groups,
+        include_changes=include_changes,
+        include_blast_radius=include_blast_radius,
         **({} if item_reasons_limit is None else {"item_reasons_limit": item_reasons_limit}),
     )
     if isinstance(result, contracts.ProposalReviewSummary):

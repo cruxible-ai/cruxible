@@ -618,7 +618,8 @@ def test_cli_approval_prompt_shows_the_reviewers_view_before_asking(
     assert "  Document signing-test: created" in lines
     handle = proposal_id[7:19]
     assert (
-        f"Stored fields grouped by kind: cruxible proposal review {handle} --json. "
+        f"Stored fields grouped by kind: cruxible proposal review {handle} "
+        "--json --include-groups. "
         f"Every member's artifact and delta: cruxible proposal review {handle} --detail"
     ) in lines
     assert any(line.startswith("Required approvals: ") for line in lines)

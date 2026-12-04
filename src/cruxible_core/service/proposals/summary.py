@@ -18,6 +18,7 @@ from contextlib import closing
 from functools import partial
 from typing import Any
 
+from cruxible_client.contracts.blast_radius import BlastRadius
 from cruxible_client.contracts.candidates import CandidateRecord
 from cruxible_client.contracts.capture_reads import BodyRestricted
 from cruxible_client.contracts.cas_contracts import BodyAccessContext
@@ -633,15 +634,21 @@ def service_review_summary(
     changes_from: int = 0,
     definitions_from: int = 0,
     groups: bool = True,
+    include_changes: bool = True,
+    include_blast_radius: bool = True,
 ) -> ProposalReviewSummary:
     """Read bounded groups/rows; ``access`` decides restricted-derived values (C14).
 
     The reviewer's view pages by position: ``changes_from`` and
     ``definitions_from`` (the previous page's ``changes_next`` and
     ``definitions_next``). ``groups=False`` leaves out the grouped rows; any
-    group or row cursor asks for them. Cold reconstruction is atomic and
-    candidate-local; a page reads its own rows and the text its shown changes
-    cite (one body read per cited Capture body), never the instance."""
+    group or row cursor asks for them. ``include_changes=False`` omits the
+    ``changes`` page unless ``changes_from > 0`` while preserving ``change_count``,
+    ``changes_next`` and ``change_counts``. ``include_blast_radius=False`` keeps
+    only ``blast_radius`` summary counts without its root/dependent lists. Cold
+    reconstruction is atomic and candidate-local; a page reads its own rows and
+    the text its shown changes cite (one body read per cited Capture body), never
+    the instance."""
     evidence = instance.proposal_evidence()
     admission = evidence.read_admission(proposal_id)
     evaluation = evidence.read_evaluation(admission.proposal_id)
@@ -768,11 +775,16 @@ def service_review_summary(
             raise ProposalIntegrityError(
                 "changes_from and definitions_from are positions: 0 or a page's *_next"
             )
-        change_records = connection.execute(
-            "SELECT position,data FROM review_changes WHERE candidate=? AND position>=? "
-            "ORDER BY position LIMIT ?",
-            (cache_key, changes_from, REVIEW_CHANGES_PAGE + 1),
-        ).fetchall()
+        want_changes = include_changes or changes_from > 0
+        change_records = (
+            connection.execute(
+                "SELECT position,data FROM review_changes WHERE candidate=? AND position>=? "
+                "ORDER BY position LIMIT ?",
+                (cache_key, changes_from, REVIEW_CHANGES_PAGE + 1),
+            ).fetchall()
+            if want_changes
+            else []
+        )
         definition_records = connection.execute(
             "SELECT position,data FROM review_definitions WHERE candidate=? AND position>=? "
             "ORDER BY position LIMIT ?",
@@ -871,7 +883,17 @@ def service_review_summary(
         from cruxible_core.service.claims.shorten_payloads import shorten_blast_radius
 
         if blast_radius is not None:
-            blast_radius = shorten_blast_radius(blast_radius)
+            if include_blast_radius:
+                blast_radius = shorten_blast_radius(blast_radius)
+            else:
+                blast_radius = BlastRadius(
+                    direct_count=blast_radius.direct_count,
+                    transitive_count=blast_radius.transitive_count,
+                    affected_subject_count=blast_radius.affected_subject_count,
+                    max_depth_reached=blast_radius.max_depth_reached,
+                    truncated=blast_radius.truncated,
+                    truncated_reason=blast_radius.truncated_reason,
+                )
         summary = ProposalReviewSummary(
             proposal_id=admission.proposal_id,
             candidate_digest=digest,
@@ -904,9 +926,13 @@ def service_review_summary(
             ),
             change_count=change_count,
             changes_next=(
-                change_records[REVIEW_CHANGES_PAGE][0]
-                if len(change_records) > REVIEW_CHANGES_PAGE
-                else None
+                (
+                    change_records[REVIEW_CHANGES_PAGE][0]
+                    if len(change_records) > REVIEW_CHANGES_PAGE
+                    else None
+                )
+                if want_changes
+                else (0 if change_count > 0 else None)
             ),
             change_counts=tuple(
                 ReviewChangeCount(subject_kind=kind, field=field or None, op=op, count=count)

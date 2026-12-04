@@ -5706,13 +5706,22 @@ without values, verdicts, cited text, reasons or definition fields. The text
 is the same from the SDK (`str()` of the summary) and in the `proposal
 approve` prompt.
 
-`--json` adds the stored fields grouped by kind: per exact claims-template
-group (Procedure digest, node and template index), shared fields once and the
-varying columns of the first five rows, revisions and retirements before
-creations, each row with its before/after values. Large field values are
-marked `truncated`; use `--detail --json` for the complete artifacts. MCP
-`cruxible_proposal_review` adds the groups with `groups=true`; HTTP includes
-them unless the request sets `groups: false`.
+`--json` emits a compact summary by default: counts, `candidate_digest`,
+governance requirements, definitions, `change_counts`, and `blast_radius`
+summary counts, leaving out the bulky `changes`, `groups`, and `blast_radius`
+root/dependent lists unless requested. Pass `--include-changes` (or
+`--changes-from N`), `--include-groups` (or `--summary-after` / `--summary-group`),
+`--include-blast-radius`, or `--expand changes|groups|blast-radius|all` to expand
+the sections you need. `--include-groups` adds the stored fields grouped by kind:
+per exact claims-template group (Procedure digest, node and template index),
+shared fields once and the varying columns of the first five rows, revisions and
+retirements before creations, each row with its before/after values. Large field
+values are marked `truncated`; use `--detail --json` for the complete artifacts.
+MCP `cruxible_proposal_review` adds the groups with `groups=true` and trims
+changes or blast-radius lists with `include_changes=false` /
+`include_blast_radius=false`; HTTP keeps full sections by default unless the
+request sets `groups: false`, `include_changes: false`, or
+`include_blast_radius: false`.
 
 `--summary-after` pages groups; `--summary-group` with `--rows-after` pages rows
 of one group. `--rows-limit` and `--groups-limit` default to five and allow at
