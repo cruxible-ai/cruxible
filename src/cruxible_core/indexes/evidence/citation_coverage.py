@@ -24,7 +24,7 @@ from cruxible_client.contracts.claims import (
 )
 from cruxible_client.contracts.errors import CasError, ProjectionFormatError
 from cruxible_client.contracts.semantic import SemanticAddress
-from cruxible_core.coverage.contracts import CoverageClaimCitationV2
+from cruxible_core.coverage.contracts import CoverageClaimCitationV2, LogicalSourceIdentity
 from cruxible_core.coverage.indexes import (
     EvidenceCitationIndexV1,
     EvidenceCitationIndexV2,
@@ -62,6 +62,7 @@ def coverage_rows(
     at: AcceptedCoordinate,
     version: Literal[1],
     access: CitationAccess | None = None,
+    only_logical_sources: Sequence[LogicalSourceIdentity] | None = None,
 ) -> tuple[EvidenceCitationIndexV1, dict[str, CaptureEnvelopeAny]]: ...
 
 
@@ -73,6 +74,7 @@ def coverage_rows(
     at: AcceptedCoordinate,
     version: Literal[2] = 2,
     access: CitationAccess | None = None,
+    only_logical_sources: Sequence[LogicalSourceIdentity] | None = None,
 ) -> tuple[EvidenceCitationIndexV2, dict[str, CaptureEnvelopeAny]]: ...
 
 
@@ -83,6 +85,7 @@ def coverage_rows(
     at: AcceptedCoordinate,
     version: Literal[1, 2] = 2,
     access: CitationAccess | None = None,
+    only_logical_sources: Sequence[LogicalSourceIdentity] | None = None,
 ) -> tuple[EvidenceCitationIndexV1 | EvidenceCitationIndexV2, dict[str, CaptureEnvelopeAny]]:
     """Reproduce retained V1/V2 bytes using indexed joins and exact CAS envelopes.
 
@@ -92,16 +95,44 @@ def coverage_rows(
     access class is its Captures' kinds' (restricted if any is), and a Capture
     withheld from the reader contributes from the index without being read.
     Without it (index-level tests) every row is ``instance`` and trust reads
-    the current contract.
+    the current contract. When ``only_logical_sources`` is given, the query
+    uses ``captures_by_logical_source`` to load only citations belonging to
+    those sources in O(affected).
     """
     group_column = "evidence_commitment_digest" if version == 1 else "observed_content_digest"
-    groups = reader._rows(
-        f"SELECT DISTINCT p.{group_column} AS group_digest,s.kind,p.logical_source_id "
-        "FROM captures p JOIN source_references s USING(source_ref_key) WHERE EXISTS "
-        "(SELECT 1 FROM citation_uses u WHERE u.capture_digest=p.capture_digest "
-        "AND u.owner_kind='Claim') "
-        f"ORDER BY p.{group_column},s.kind,p.logical_source_id"
-    )
+    if only_logical_sources is None:
+        groups = reader._rows(
+            f"SELECT DISTINCT p.{group_column} AS group_digest,s.kind,p.logical_source_id "
+            "FROM captures p JOIN source_references s USING(source_ref_key) WHERE EXISTS "
+            "(SELECT 1 FROM citation_uses u WHERE u.capture_digest=p.capture_digest "
+            "AND u.owner_kind='Claim') "
+            f"ORDER BY p.{group_column},s.kind,p.logical_source_id"
+        )
+    else:
+        wanted_pairs = {(src.plane, src.identity) for src in only_logical_sources}
+        source_ids = sorted(
+            {src.identity for src in only_logical_sources},
+            key=lambda item: item.encode("utf-8"),
+        )
+        seen_groups: dict[tuple[str, str, str], dict[str, object]] = {}
+        for offset in range(0, len(source_ids), 500):
+            chunk = source_ids[offset : offset + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            chunk_rows = reader._rows(
+                f"SELECT DISTINCT p.{group_column} AS group_digest,s.kind,p.logical_source_id "
+                "FROM captures p INDEXED BY captures_by_logical_source "
+                "JOIN source_references s USING(source_ref_key) "
+                f"WHERE p.logical_source_id IN ({placeholders}) AND EXISTS "
+                "(SELECT 1 FROM citation_uses u WHERE u.capture_digest=p.capture_digest "
+                "AND u.owner_kind='Claim')",
+                tuple(chunk),
+            )
+            for row in chunk_rows:
+                plane = str(row["kind"])
+                logical_id = row["logical_source_id"]
+                if isinstance(logical_id, str) and (plane, logical_id) in wanted_pairs:
+                    seen_groups[(str(row["group_digest"]), plane, logical_id)] = row
+        groups = tuple(seen_groups[key] for key in sorted(seen_groups))
     body_access = BodyAccessContext(principal_id="playbill-coverage", can_read_body=True)
     envelopes: dict[str, CaptureEnvelopeAny] = {}
     trust_by_contract: dict[str, ObservationTrustGrade] = {}
@@ -128,16 +159,29 @@ def coverage_rows(
         return known_trust
 
     for group in groups:
-        captures = reader._rows(
-            "SELECT p.capture_digest,p.contract_digest,p.evidence_commitment_digest,"
-            "p.commitment_byte_length_decimal,p.commitment_digest_kind,"
-            "s.kind AS source_kind,s.source_identity,s.ledger_path FROM captures p "
-            "JOIN source_references s USING(source_ref_key) "
-            f"WHERE p.{group_column}=? AND s.kind=? AND p.logical_source_id IS ? "
-            "AND EXISTS (SELECT 1 FROM citation_uses u WHERE u.capture_digest=p.capture_digest "
-            "AND u.owner_kind='Claim') ORDER BY p.capture_digest",
-            (group["group_digest"], group["kind"], group["logical_source_id"]),
-        )
+        if only_logical_sources is not None and group["logical_source_id"] is not None:
+            captures = reader._rows(
+                "SELECT p.capture_digest,p.contract_digest,p.evidence_commitment_digest,"
+                "p.commitment_byte_length_decimal,p.commitment_digest_kind,"
+                "s.kind AS source_kind,s.source_identity,s.ledger_path "
+                "FROM captures p INDEXED BY captures_by_logical_source "
+                "JOIN source_references s USING(source_ref_key) "
+                f"WHERE p.logical_source_id=? AND p.{group_column}=? AND s.kind=? "
+                "AND EXISTS (SELECT 1 FROM citation_uses u WHERE u.capture_digest=p.capture_digest "
+                "AND u.owner_kind='Claim') ORDER BY p.capture_digest",
+                (group["logical_source_id"], group["group_digest"], group["kind"]),
+            )
+        else:
+            captures = reader._rows(
+                "SELECT p.capture_digest,p.contract_digest,p.evidence_commitment_digest,"
+                "p.commitment_byte_length_decimal,p.commitment_digest_kind,"
+                "s.kind AS source_kind,s.source_identity,s.ledger_path FROM captures p "
+                "JOIN source_references s USING(source_ref_key) "
+                f"WHERE p.{group_column}=? AND s.kind=? AND p.logical_source_id IS ? "
+                "AND EXISTS (SELECT 1 FROM citation_uses u WHERE u.capture_digest=p.capture_digest "
+                "AND u.owner_kind='Claim') ORDER BY p.capture_digest",
+                (group["group_digest"], group["kind"], group["logical_source_id"]),
+            )
         digests = [str(capture["capture_digest"]) for capture in captures]
         restricted = set() if access is None else access.restricted(digests)
         withheld = restricted if access is not None and access.withhold else set()

@@ -2568,19 +2568,34 @@ def observe_next_workspace_with_coverage(
         base["source_observations"] = []
         return base, None
 
-    coverage = client.resolve_coverage(
-        instance_id,
-        observations=payloads,
-        at=coordinate,
-        budget={
+    resolve_kwargs: dict[str, Any] = {
+        "observations": payloads,
+        "at": coordinate,
+        "budget": {
             "tag": "playbill-coverage-card-budget-v1",
             "max_cards_per_span": MAX_PROJECTION_CARDS_PER_SOURCE,
             "max_candidate_cards_per_span": MAX_PROJECTION_CARDS_PER_SOURCE,
         },
-        scan_budget={
+        "scan_budget": {
             "tag": "playbill-coverage-scan-budget-v1",
             "max_scanned_bytes": projection_processing_policy().max_bytes,
         },
+    }
+    if only_set is not None:
+        import inspect
+
+        params: Mapping[str, inspect.Parameter]
+        try:
+            params = inspect.signature(client.resolve_coverage).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "only_observed_sources" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            resolve_kwargs["only_observed_sources"] = True
+    coverage = client.resolve_coverage(
+        instance_id,
+        **resolve_kwargs,
     )
     returned_at = coverage.coordinate.model_dump(mode="json")
     expected_at = (

@@ -3,7 +3,7 @@
   "succession": {
     "ratified_by": "maintainer",
     "register_entry": "2026-12-04:dd-070-mk4-r2-ranks-1-to-6-and-repin-cut:wave1-review-fixes",
-    "surface_digest": "sha256:c53da0fc045a504a029765c2258705dae03a1100c589a0422ddfe56e01477201"
+    "surface_digest": "sha256:9e62176d145589739bd00bce74186905ab1f98fa611e28409ca5fe9a5a6e5275"
   },
   "surface": {
     "cli_leaves": [
@@ -1352,7 +1352,7 @@
         "method": "POST",
         "path": "/api/v1/{instance_id}/coverage/resolve",
         "request_model": "cruxible_core.server.playbill_request_models.ResolveCoverageRequest",
-        "request_schema_digest": "sha256:a4df313f752b2b95e1f5de954e4820e61491bf5a1fd3c70f63aba1a690c92a41",
+        "request_schema_digest": "sha256:1434a23d575608fc9ea866fdf42633b7d2f285bda683aec810bbbd56a7c8b3b0",
         "response_model": "cruxible_client.contracts.CoverageResult",
         "response_schema_digest": "sha256:8cef20e0f8e8574145528f36a1d06a833667cf5488fa97bdfb09ad53f93333e5"
       },

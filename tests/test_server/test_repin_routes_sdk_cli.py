@@ -778,6 +778,7 @@ def test_finding6_targeted_repin_observes_only_affected_workspace_sources_across
     """Residual #6: targeted SDK repin reads O(affected) workspace sources at N=2 vs N=20."""
 
     from cruxible_client.authoring import workspace as workspace_mod
+    from cruxible_core.service.discovery import coverage as coverage_service_mod
 
     cx, instance, workspace = _context(playbill_http, tmp_path)
     _define_workspace_backed_field(instance, "ws_note")
@@ -861,11 +862,14 @@ def test_finding6_targeted_repin_observes_only_affected_workspace_sources_across
         coverage_obs = 0
         catalog_inits = 0
         policy_calls = 0
+        daemon_citations = 0
+        daemon_envelopes = 0
         orig_list = cx._client.list_sources
         orig_read = workspace_mod.read_projection_source
         orig_cov = cx._client.resolve_coverage
         orig_ws_init = workspace_mod.WorkspaceFiles.__init__
         orig_policy = workspace_mod._observe_presentation_policy
+        orig_cov_rows = coverage_service_mod.coverage_rows
 
         def _count_list(*args: Any, **kwargs: Any) -> Any:
             nonlocal list_calls
@@ -894,21 +898,32 @@ def test_finding6_targeted_repin_observes_only_affected_workspace_sources_across
             policy_calls += 1
             return orig_policy(*args, **kwargs)
 
+        def _count_cov_rows(*args: Any, **kwargs: Any) -> Any:
+            nonlocal daemon_citations, daemon_envelopes
+            idx, envs = orig_cov_rows(*args, **kwargs)
+            daemon_citations += len(idx.citations)
+            daemon_envelopes += len(envs)
+            return idx, envs
+
         monkeypatch.setattr(cx._client, "list_sources", _count_list)
         monkeypatch.setattr(workspace_mod, "read_projection_source", _count_read)
         monkeypatch.setattr(cx._client, "resolve_coverage", _count_cov)
         monkeypatch.setattr(workspace_mod.WorkspaceFiles, "__init__", _count_ws_init)
         monkeypatch.setattr(workspace_mod, "_observe_presentation_policy", _count_policy)
+        monkeypatch.setattr(coverage_service_mod, "coverage_rows", _count_cov_rows)
 
         # 1. Targeted non-workspace repin dry-run: zero workspace I/O.
         plain_out = cx.repin(targets=[down_plain], because="Plain dry-run.", dry_run=True)
         assert plain_out.status == "would_accept"
         plain_list, plain_reads, plain_cov = list_calls, file_reads, coverage_obs
         plain_cat, plain_pol = catalog_inits, policy_calls
+        plain_daemon_cit, plain_daemon_env = daemon_citations, daemon_envelopes
 
-        # 2. Targeted workspace-backed repin dry-run: strictly O(1) affected source,
-        # zero WorkspaceFiles parses and zero presentation-policy scans on files.yaml.
+        # 2. Targeted workspace-backed repin dry-run: strictly O(1) affected source
+        # on BOTH client (files read / observations sent) AND daemon (citation rows /
+        # Capture envelopes loaded), zero WorkspaceFiles parses and zero policy scans.
         list_calls = file_reads = coverage_obs = catalog_inits = policy_calls = 0
+        daemon_citations = daemon_envelopes = 0
         ws_out = cx.repin(targets=[down_ws], because="Workspace dry-run.", dry_run=True)
         assert ws_out.status == "would_accept"
         monkeypatch.undo()
@@ -918,11 +933,15 @@ def test_finding6_targeted_repin_observes_only_affected_workspace_sources_across
             "plain_cov": plain_cov,
             "plain_cat": plain_cat,
             "plain_pol": plain_pol,
+            "plain_daemon_citations": plain_daemon_cit,
+            "plain_daemon_envelopes": plain_daemon_env,
             "ws_list": list_calls,
             "ws_reads": file_reads,
             "ws_cov": coverage_obs,
             "ws_cat": catalog_inits,
             "ws_pol": policy_calls,
+            "ws_daemon_citations": daemon_citations,
+            "ws_daemon_envelopes": daemon_envelopes,
         }
 
     # Size N=2 unrelated workspace-cited files.
@@ -942,11 +961,15 @@ def test_finding6_targeted_repin_observes_only_affected_workspace_sources_across
     assert small["plain_cov"] == 0
     assert small["plain_cat"] == 0
     assert small["plain_pol"] == 0
+    assert small["plain_daemon_citations"] == 0
+    assert small["plain_daemon_envelopes"] == 0
     assert small["ws_list"] == 1
     assert small["ws_reads"] == 1
     assert small["ws_cov"] == 1
     assert small["ws_cat"] == 0
     assert small["ws_pol"] == 0
+    assert small["ws_daemon_citations"] == 1
+    assert small["ws_daemon_envelopes"] == 1
 
 
 def test_finding5_repin_rejects_raw_drift_observations_and_replayed_or_forged_receipts(

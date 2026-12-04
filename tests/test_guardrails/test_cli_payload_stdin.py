@@ -42,6 +42,7 @@ ARTIFACT_FILES: dict[tuple[tuple[str, ...], str], str] = {
     (("provider", "publish"), "file"): "provider Python source file",
     (("provider", "publish"), "runtime_wheel"): "provider runtime wheel file",
     (("provider", "publish"), "dependencies"): "provider wheel files",
+    (("provider", "publish"), "build_dependencies"): "local build dependency packages",
     (("provider", "publish"), "declares"): "provider declares block file",
     (("principal", "add"), "signer_key"): "private key",
     (("proposal", "approve"), "private_key_path"): "private key",

@@ -3181,6 +3181,7 @@ def playbill_resolve_coverage(
     at: AcceptedCoordinate | None = None,
     budget: CoverageCardBudget | None = None,
     scan_budget: CoverageScanBudget | None = None,
+    only_observed_sources: bool = False,
 ) -> contracts.CoverageResult:
     """Resolve one batch of working-set observations into the current coverage result.
 
@@ -3211,6 +3212,7 @@ def playbill_resolve_coverage(
         budget=budget,
         scan_budget=scan_budget,
         access=_access(instance_id, include_body=True),
+        only_observed_sources=only_observed_sources,
     )
     claim_paths = tuple(
         address.artifact_path

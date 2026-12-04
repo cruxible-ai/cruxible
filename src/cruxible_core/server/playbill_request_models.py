@@ -396,6 +396,7 @@ class ResolveCoverageRequest(_StrictPlaybillRequest):
     observations: tuple[WorkingSourceObservation, ...]
     budget: CoverageCardBudget | None = None
     scan_budget: CoverageScanBudget | None = None
+    only_observed_sources: bool = False
 
 
 class FloorDeltaRequest(_StrictPlaybillRequest):

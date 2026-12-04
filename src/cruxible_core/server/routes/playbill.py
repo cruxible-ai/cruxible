@@ -1444,6 +1444,7 @@ def resolve_coverage(
         at=req.at,
         budget=req.budget,
         scan_budget=req.scan_budget,
+        only_observed_sources=req.only_observed_sources,
     )
 
 
