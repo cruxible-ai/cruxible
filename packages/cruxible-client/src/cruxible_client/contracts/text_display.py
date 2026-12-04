@@ -754,6 +754,7 @@ def review_definition_lines(
         ReviewLineDefinition,
         ReviewMandateDefinition,
         ReviewNoteDefinition,
+        ReviewProcedureDefinition,
         ReviewProviderDefinition,
         ReviewRunbookDefinition,
         ReviewSourceDefinition,
@@ -789,6 +790,24 @@ def review_definition_lines(
             rows.append(("inbox", ", ".join(detail.inbox)))
         if detail.trigger_input:
             rows.append(("trigger input", detail.trigger_input))
+    elif isinstance(detail, ReviewProcedureDefinition):
+        if detail.description:
+            lines.append(f"    {printable(detail.description)}")
+        rows.append(("authority", detail.authority))
+        for slot in detail.slots:
+            rows.append(("slot", slot))
+        for emission in detail.emissions:
+            parts = [f"create={emission.create}"]
+            if emission.keys:
+                parts.append("keys=" + ",".join(emission.keys))
+            if emission.fields:
+                parts.append("fields=" + ",".join(emission.fields))
+            if emission.evidence_captures:
+                grade = f" [{emission.evidence_grade}]" if emission.evidence_grade else ""
+                parts.append("evidence=" + ",".join(emission.evidence_captures) + grade)
+            elif emission.evidence_grade:
+                parts.append(f"grade={emission.evidence_grade}")
+            rows.append(("emit", f"{emission.subject_kind} ({'; '.join(parts)})"))
     elif isinstance(detail, ReviewMandateDefinition):
         rows.append(("line", detail.line))
         rows.append(("grants", detail.grants))

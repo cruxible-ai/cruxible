@@ -60,7 +60,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 STUB_HEADER_TAG = "playbill-world-stub-v2"
 
-_NAMESPACE_MEMBERS = frozenset({"define", "select", "subject_ids", "subject_kind", "where"})
+_NAMESPACE_MEMBERS = frozenset({"define", "emit", "select", "subject_ids", "subject_kind", "where"})
 _WORLD_MEMBERS = frozenset(
     {
         "claim_type",

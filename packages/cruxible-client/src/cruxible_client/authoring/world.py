@@ -1266,6 +1266,143 @@ class KindNamespace:
             role=role,
         )
 
+    def emit(
+        self,
+        *,
+        fields: Sequence[str] | Mapping[str, str],
+        create: Literal["never", "if_absent"] = "if_absent",
+        role: ClaimRole
+        | Literal["normative", "observation", "environment_binding", "derivation"]
+        | None = None,
+        replaces: Sequence[
+            ClaimRole | Literal["normative", "observation", "environment_binding", "derivation"]
+        ]
+        | None = None,
+        key: Mapping[str, str] | None = None,
+        records: str | None = None,
+    ) -> Any:
+        """Declare a typed ``cx.pipeline(...)`` target anchored on this accepted SubjectKind.
+
+        ``fields`` lists non-key field leaves (or maps row field name -> leaf/predicate)
+        to emit on each Subject of this kind. Key ClaimTypes are derived automatically
+        from the SubjectKind's key definition and must not be repeated in ``fields`` when
+        ``create != "never"``.
+
+        Next: pass the returned ``PipelineTarget`` to ``cx.pipeline(..., outputs=...)``.
+        """
+
+        from cruxible_client.authoring.pipeline import (
+            ClaimRoleName,
+            PipelineFieldSpec,
+            PipelineKeyPartSpec,
+            build_pipeline_target,
+        )
+
+        kind = self._require_kind()
+        self._world._assert_current()
+        identity = self._node.identity
+        if identity is None:
+            raise WorldStructureError(
+                f"no accepted SubjectKind declares {kind}, so no pipeline target can emit {kind}; "
+                "author a SubjectKind first, then read a new World"
+            )
+        if not identity.keys:
+            raise WorldStructureError(
+                f"SubjectKind {kind!r} is minted (no key ClaimTypes); pipeline emit() requires "
+                "a keyed SubjectKind"
+            )
+
+        key_map = {} if key is None else dict(key)
+        key_specs: list[PipelineKeyPartSpec] = []
+        for pred in identity.keys:
+            leaf = pred.rsplit(".", 1)[-1]
+            key_ct = self._world.claim_type(pred)
+            source_field = key_map.get(leaf, leaf)
+            key_specs.append(
+                PipelineKeyPartSpec(
+                    name=leaf,
+                    predicate=pred,
+                    value_type=render_type(key_ct.value_type),
+                    source_field=source_field,
+                )
+            )
+
+        if isinstance(fields, Mapping):
+            field_pairs = [
+                (str(row_field), str(target_field)) for row_field, target_field in fields.items()
+            ]
+        else:
+            field_pairs = []
+            for entry in fields:
+                text = str(entry)
+                row_field = text.rsplit(".", 1)[-1]
+                field_pairs.append((row_field, text))
+
+        def _role_str(raw: object) -> ClaimRoleName:
+            val = raw.value if isinstance(raw, ClaimRole) else str(raw)
+            if val not in ("normative", "observation", "environment_binding", "derivation"):
+                raise WorldStructureError(f"unsupported claim role {raw!r}")
+            return cast(ClaimRoleName, val)
+
+        replaces_tuple: tuple[ClaimRoleName, ...] | None = (
+            None if replaces is None else tuple(_role_str(item) for item in replaces)
+        )
+
+        field_specs: list[PipelineFieldSpec] = []
+        for row_field, target_field in field_pairs:
+            if "." in target_field:
+                ct = self._world.claim_type(target_field)
+                if kind not in ct.allowed_subject_kinds:
+                    raise WorldStructureError(
+                        f"ClaimType {target_field!r} is not allowed on SubjectKind {kind!r}"
+                    )
+            else:
+                try:
+                    ct = self._world._predicate_for(kind, target_field)
+                except AttributeError as exc:
+                    raise WorldStructureError(str(exc)) from exc
+            permitted_strs = tuple(_role_str(r) for r in ct.permitted_roles)
+            if role is not None:
+                chosen_role = _role_str(role)
+                if chosen_role not in permitted_strs:
+                    raise WorldStructureError(
+                        f"ClaimType {ct.predicate!r} does not permit role {chosen_role!r}; "
+                        f"permitted roles: {', '.join(permitted_strs)}"
+                    )
+            elif ct.default_role is not None:
+                chosen_role = _role_str(ct.default_role)
+            elif "observation" in permitted_strs:
+                chosen_role = "observation"
+            elif len(permitted_strs) == 1:
+                chosen_role = permitted_strs[0]
+            else:
+                raise WorldStructureError(
+                    f"ClaimType {ct.predicate!r} has no default_role and permits multiple roles "
+                    f"({', '.join(permitted_strs)}); pass role= to emit()"
+                )
+            card_str: Literal["one", "many"] = "many" if str(ct.cardinality) == "many" else "one"
+            field_specs.append(
+                PipelineFieldSpec(
+                    row_field=row_field,
+                    predicate=ct.predicate,
+                    value_type=render_type(ct.value_type),
+                    role=chosen_role,
+                    evidence_requirement=ct.evidence_requirement,
+                    cardinality=card_str,
+                    replaces=replaces_tuple,
+                )
+            )
+
+        return build_pipeline_target(
+            subject_kind=kind,
+            coordinate=self._world.coordinate,
+            instance_id=self._world._playbill._instance_id,
+            key_specs=key_specs,
+            field_specs=field_specs,
+            create=create,
+            records_name=records,
+        )
+
     def where(self, /, **filters: object) -> CompactQuery:
         """Start a compact query over this kind, filtered all-of by keyword.
 

@@ -2,6 +2,7 @@ from collections.abc import Iterator, Sequence
 from typing import Literal, Self, TypeAlias, TypedDict, Unpack, overload
 
 from cruxible_client.authoring.compact_query import QueryResult
+from cruxible_client.authoring.pipeline import PipelineTarget
 from cruxible_client.authoring.sdk import ClaimView as ClaimView
 from cruxible_client.authoring.sdk_types import (
     Cardinality,
@@ -155,6 +156,19 @@ class QueryBase:
 class KindBase:
     subject_kind: str
     subject_ids: tuple[str, ...]
+    def emit(
+        self,
+        *,
+        fields: Sequence[str] | Mapping[str, str],
+        create: Literal["never", "if_absent"] = ...,
+        role: Literal["normative", "observation", "environment_binding", "derivation"] | None = ...,
+        replaces: Sequence[
+            Literal["normative", "observation", "environment_binding", "derivation"]
+        ]
+        | None = ...,
+        key: Mapping[str, str] | None = ...,
+        records: str | None = ...,
+    ) -> PipelineTarget: ...
     def __contains__(self, subject_id: object) -> bool: ...
     def __len__(self) -> int: ...
 

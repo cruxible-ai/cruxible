@@ -251,9 +251,16 @@ def _build(
     change_rows: list[tuple[tuple[str, ...], dict[str, Any]]] = []
     change_counts: dict[tuple[str, str, str], int] = {}
     definition_rows: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-    cardinality = claim_type_cardinality(
-        lambda path: instance.proposal_blobs(tree_oid, (path,), proposal_id=proposal_id).get(path)
-    )
+    _candidate_blobs: dict[str, bytes | None] = {}
+
+    def read_candidate(path: str) -> bytes | None:
+        if path not in _candidate_blobs:
+            _candidate_blobs[path] = instance.proposal_blobs(
+                tree_oid, (path,), proposal_id=proposal_id
+            ).get(path)
+        return _candidate_blobs[path]
+
+    cardinality = claim_type_cardinality(read_candidate)
 
     def read_claims(paths: tuple[str, ...]) -> Mapping[str, bytes]:
         # The Claims a member's based_on pins name, in the candidate's tree.
@@ -390,6 +397,7 @@ def _build(
                             and new is not None
                             else None
                         ),
+                        read_candidate=read_candidate,
                     )
                 )
             if row is not None:
@@ -555,9 +563,16 @@ def _fallback_blast_radius_targets(
         for member in candidate.members
         if member.artifact_kind == "subject" and member.disposition == "create"
     }
-    cardinality = claim_type_cardinality(
-        lambda path: instance.proposal_blobs(tree_oid, (path,), proposal_id=proposal_id).get(path)
-    )
+    _candidate_blobs: dict[str, bytes | None] = {}
+
+    def read_candidate(path: str) -> bytes | None:
+        if path not in _candidate_blobs:
+            _candidate_blobs[path] = instance.proposal_blobs(
+                tree_oid, (path,), proposal_id=proposal_id
+            ).get(path)
+        return _candidate_blobs[path]
+
+    cardinality = claim_type_cardinality(read_candidate)
     targets: list[dict[str, Any]] = []
     claim_members = [m for m in candidate.members if m.artifact_kind == "claim"]
     for start in range(0, len(claim_members), BATCH_SIZE):

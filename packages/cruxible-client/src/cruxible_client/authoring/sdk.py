@@ -37,6 +37,19 @@ from cruxible_client.authoring.context import (
 )
 from cruxible_client.authoring.doc_writes import write_workspace
 from cruxible_client.authoring.env_file import merge_env_file, resolve_env_file_path
+from cruxible_client.authoring.pipeline import (
+    FilePipelineInput,
+    PipelineDraft,
+    PipelineError,
+    PipelineInput,
+    PipelinePlan,
+    PipelinePreview,
+    PipelineRefusalSpec,
+    PipelineStalePreviewError,
+    PipelineTarget,
+    SourcePipelineInput,
+    StatePipelineInput,
+)
 from cruxible_client.authoring.principal_settings import (
     principal_key,
     principal_key_missing,
@@ -311,6 +324,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from cruxible_client.authoring.source_file import Sources
     from cruxible_client.authoring.vocabulary_file import Vocabulary
     from cruxible_client.authoring.world import World
+    from cruxible_client.contracts.procedures.authored import ProcedureLimits
 
 SDK_CONTRACT_SNAPSHOT_DIGEST = AUTHORING_SDK_CONTRACT_SNAPSHOT_DIGEST
 
@@ -1861,6 +1875,7 @@ class ChangeSetDraft:
         successor: ClaimTypeDraft | ClaimType,
         *,
         dependents: Sequence[ClaimTypeSuccessionDependent] = (),
+        carry_all: bool = False,
     ) -> ChangeSetDraft:
         """Succeed one accepted ClaimType, and settle its closure, in this set.
 
@@ -1869,7 +1884,8 @@ class ChangeSetDraft:
         generation as the Claims that speak the new vocabulary. Write the
         dependents with `carry`, `rescind`, `retire` and `re_author`; the
         closure must be exact, and preflight names every member of it that is
-        still missing.
+        still missing. Pass ``carry_all=True`` for compatible additive updates
+        so the daemon carries every dependent not listed in ``dependents``.
 
         Next: ``.prepare()``; its diagnostics name any dependent still missing.
         """
@@ -1885,6 +1901,7 @@ class ChangeSetDraft:
                             key=lambda item: item.identity.qualified.encode("utf-8"),
                         )
                     ),
+                    carry_all=carry_all,
                 ),
                 expectations=(),
                 source_map=DiagnosticSourceMap(()),
@@ -2082,6 +2099,8 @@ class ChangeSetDraft:
                     pass
             elif isinstance(p, ClaimTypeAuthoringPayload):
                 staged_cts[p.claim_type.predicate] = p.claim_type
+            elif isinstance(p, ClaimTypeSuccessionMember):
+                staged_cts[p.successor.predicate] = p.successor
             elif isinstance(p, ProcedureAuthoringPayload) and member.procedure_spec is not None:
                 try:
                     staged_specs.append(ProcedureSpec.model_validate(member.procedure_spec))
@@ -4565,6 +4584,114 @@ class Cruxible:
         """
 
         return ChangeSetDraft(self.at(self.coordinate), rationale)
+
+    # -- declarative pipelines -------------------------------------------------
+
+    @staticmethod
+    def file_input(
+        name: str = "source",
+        *,
+        capture_contract: str,
+        logical_source: str,
+        path_param: str = "path",
+        path: str | None = None,
+        description: str | None = None,
+    ) -> FilePipelineInput:
+        """Declare one workspace file input acquired via ``workspace.file@1`` for a pipeline."""
+
+        return FilePipelineInput(
+            name=name,
+            capture_contract=capture_contract,
+            logical_source=logical_source,
+            path_param=path_param,
+            path=path,
+            description=description,
+        )
+
+    @staticmethod
+    def source_input(
+        name: str = "source",
+        *,
+        capture_contract: str,
+        source_id: str | None = None,
+        param: str | None = None,
+        logical_source: str | None = None,
+        description: str | None = None,
+    ) -> SourcePipelineInput:
+        """Declare one governed Capture input (direct or workspace Source) for a pipeline."""
+
+        return SourcePipelineInput(
+            name=name,
+            capture_contract=capture_contract,
+            source_id=source_id,
+            param=param,
+            logical_source=logical_source,
+            description=description,
+        )
+
+    @staticmethod
+    def state_input(
+        name: str = "state",
+        *,
+        query: str | None = None,
+        claim_type: str | None = None,
+        subject_kind: str | None = None,
+        subject_param: str | None = None,
+        params: Mapping[str, str] | None = None,
+        all: int | None = None,
+        description: str | None = None,
+    ) -> StatePipelineInput:
+        """Declare one accepted-state query or Claim read input for a pipeline."""
+
+        return StatePipelineInput(
+            name=name,
+            query=query,
+            claim_type=claim_type,
+            subject_kind=subject_kind,
+            subject_param=subject_param,
+            params=tuple(sorted((params or {}).items())),
+            all=all,
+            description=description,
+        )
+
+    def pipeline(
+        self,
+        name: str,
+        *,
+        inputs: PipelineInput | Sequence[PipelineInput] | Mapping[str, PipelineInput],
+        outputs: PipelineTarget | Mapping[str, PipelineTarget],
+        refusals: Sequence[str | PipelineRefusalSpec] | Mapping[str, str | Mapping[str, Any]] = (),
+        description: str | None = None,
+        rationale: str | None = None,
+        capture_contract: str | None = None,
+        update_claim_type_evidence: bool = True,
+        hard_caps: ProcedureLimits | None = None,
+        decoding_limits: Mapping[str, int] | None = None,
+    ) -> PipelineDraft:
+        """Build a declarative pipeline anchored on ``World`` targets and typed inputs.
+
+        Deterministically synthesizes row Contracts, derived CaptureContract,
+        wrapper Contracts, pure Capability, optional refusal Contract, additive
+        ClaimType evidence admission rules, and Procedure graph at one accepted
+        coordinate.
+
+        Next: ``pipe.preview()``, ``pipe.submit()``, ``pipe.publish_provider(file)``,
+        then ``pipe.bind_line(...).submit()``.
+        """
+
+        return PipelineDraft(
+            self,
+            name=name,
+            inputs=inputs,
+            outputs=outputs,
+            refusals=refusals,
+            description=description,
+            rationale=rationale,
+            capture_contract=capture_contract,
+            update_claim_type_evidence=update_claim_type_evidence,
+            hard_caps=hard_caps,
+            decoding_limits=decoding_limits,
+        )
 
     # -- the write verbs -------------------------------------------------------
 
@@ -7701,6 +7828,7 @@ __all__ = [
     "ClaimTypeDraft",
     "ClaimTypeProposal",
     "DraftPreview",
+    "FilePipelineInput",
     "Intent",
     "KnowledgeCard",
     "Line",
@@ -7708,6 +7836,13 @@ __all__ = [
     "MeasurementOutcome",
     "NextPage",
     "Cruxible",
+    "PipelineDraft",
+    "PipelineError",
+    "PipelinePlan",
+    "PipelinePreview",
+    "PipelineRefusalSpec",
+    "PipelineStalePreviewError",
+    "PipelineTarget",
     "Prediction",
     "PredictionSettlement",
     "Procedure",
@@ -7716,6 +7851,8 @@ __all__ = [
     "Proposal",
     "QueryDraft",
     "SDK_CONTRACT_SNAPSHOT_DIGEST",
+    "SourcePipelineInput",
+    "StatePipelineInput",
     "SubjectCreationDraft",
     "SubjectDraft",
     "carry",

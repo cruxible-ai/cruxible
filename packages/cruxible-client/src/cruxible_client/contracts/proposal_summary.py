@@ -159,6 +159,27 @@ class ReviewChangeCount(_SummaryModel):
     count: int = Field(ge=1)
 
 
+class ReviewProcedureEmission(_SummaryModel):
+    """One target SubjectKind a Procedure's Claims terminal emits."""
+
+    subject_kind: str
+    create: str
+    keys: tuple[str, ...] = ()
+    fields: tuple[str, ...] = ()
+    evidence_captures: tuple[str, ...] = Field(default=(), exclude_if=_omit_empty)
+    evidence_grade: str | None = Field(default=None, exclude_if=_omit_none)
+
+
+class ReviewProcedureDefinition(_SummaryModel):
+    """A Procedure as it would stand: its authority, slots, and emitted Claims."""
+
+    kind: Literal["procedure"] = "procedure"
+    description: str | None = Field(default=None, exclude_if=_omit_none)
+    authority: str
+    slots: tuple[str, ...] = Field(default=(), exclude_if=_omit_empty)
+    emissions: tuple[ReviewProcedureEmission, ...] = Field(default=(), exclude_if=_omit_empty)
+
+
 class ReviewLineBinding(_SummaryModel):
     """One Line slot: the provider build (``name/<12 hex>``), operation, and secret bindings."""
 
@@ -321,6 +342,7 @@ class ReviewProviderDefinition(_SummaryModel):
 
 ReviewDefinitionDetail = Annotated[
     ReviewLineDefinition
+    | ReviewProcedureDefinition
     | ReviewMandateDefinition
     | ReviewRunbookDefinition
     | ReviewSourceDefinition

@@ -83281,6 +83281,7 @@
                         "document": "#/$defs/ReviewDocumentDefinition",
                         "line": "#/$defs/ReviewLineDefinition",
                         "note": "#/$defs/ReviewNoteDefinition",
+                        "procedure": "#/$defs/ReviewProcedureDefinition",
                         "procedure-mandate": "#/$defs/ReviewMandateDefinition",
                         "provider": "#/$defs/ReviewProviderDefinition",
                         "runbook": "#/$defs/ReviewRunbookDefinition",
@@ -83292,6 +83293,9 @@
                     "oneOf": [
                       {
                         "$ref": "#/$defs/ReviewLineDefinition"
+                      },
+                      {
+                        "$ref": "#/$defs/ReviewProcedureDefinition"
                       },
                       {
                         "$ref": "#/$defs/ReviewMandateDefinition"
@@ -83716,6 +83720,111 @@
               "about"
             ],
             "title": "ReviewNoteDefinition",
+            "type": "object"
+          },
+          "ReviewProcedureDefinition": {
+            "additionalProperties": false,
+            "description": "A Procedure as it would stand: its authority, slots, and emitted Claims.",
+            "properties": {
+              "authority": {
+                "title": "Authority",
+                "type": "string"
+              },
+              "description": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Description"
+              },
+              "emissions": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/ReviewProcedureEmission"
+                },
+                "title": "Emissions",
+                "type": "array"
+              },
+              "kind": {
+                "const": "procedure",
+                "default": "procedure",
+                "title": "Kind",
+                "type": "string"
+              },
+              "slots": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Slots",
+                "type": "array"
+              }
+            },
+            "required": [
+              "authority"
+            ],
+            "title": "ReviewProcedureDefinition",
+            "type": "object"
+          },
+          "ReviewProcedureEmission": {
+            "additionalProperties": false,
+            "description": "One target SubjectKind a Procedure's Claims terminal emits.",
+            "properties": {
+              "create": {
+                "title": "Create",
+                "type": "string"
+              },
+              "evidence_captures": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Evidence Captures",
+                "type": "array"
+              },
+              "evidence_grade": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Evidence Grade"
+              },
+              "fields": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Fields",
+                "type": "array"
+              },
+              "keys": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Keys",
+                "type": "array"
+              },
+              "subject_kind": {
+                "title": "Subject Kind",
+                "type": "string"
+              }
+            },
+            "required": [
+              "subject_kind",
+              "create"
+            ],
+            "title": "ReviewProcedureEmission",
             "type": "object"
           },
           "ReviewProviderDefinition": {

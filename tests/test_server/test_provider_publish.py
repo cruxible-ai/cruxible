@@ -1196,3 +1196,209 @@ def test_offline_publish_and_daemon_report_complete_missing_closure_in_one_refus
     for expected_pkg in ("packaging==", "pydantic-core==", "pyyaml=="):
         assert expected_pkg in mixed_msg, (expected_pkg, mixed_msg)
     assert "non-target-os-only" not in mixed_msg
+
+
+@pytest.mark.parametrize("installer_http", [True], indirect=True)
+def test_pipeline_plain_reducer_publish_bind_line_and_run_end_to_end(
+    publisher: tuple[Any, CruxibleClient, str, Any, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wave 2 F5.1 end-to-end: cx.pipeline + plain reducer --pipeline publish + bind_line + run."""
+
+    import hashlib
+    from datetime import UTC, datetime
+
+    from cruxible_client import CaptureContractInputRecord, Cruxible
+    from cruxible_core.runtime import host_api
+    from tests.test_server.test_playbill_sdk_demo_world import _approve_and_activate
+
+    http, client, instance_id, reviewer, runtime = publisher
+    workspace = tmp_path / "workspace"
+    (workspace / "feeds").mkdir(parents=True)
+    feed_file = workspace / "feeds" / "advisories.json"
+    feed_file.write_text(
+        json.dumps(
+            {
+                "items": [
+                    {"id": "ADV-1", "raw_status": "bad"},
+                    {"id": "ADV-2", "raw_status": "clean"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Attach workspace and allow it in daemon operational config so workspace.file@1 reads it.
+    host_api.attach_workspace(instance_id, str(workspace))
+    manager = get_playbill_manager()
+    operator = manager.provider_runtime_operator()
+    monkeypatch.setattr(
+        operator,
+        "config",
+        operator.config.model_copy(update={"workspace_allowed_roots": (str(workspace.resolve()),)}),
+    )
+
+    cx = Cruxible._from_client(  # noqa: SLF001
+        client,
+        instance_id=instance_id,
+        workspace=workspace,
+        clock=lambda: datetime.now(UTC),
+    )
+
+    # Under independent approval, approve & activate any pending genesis seed proposal first
+    # (which installs workspace.file@1 and its builtin Contracts).
+    for pending in client.list_proposals(instance_id).entries:
+        if pending.status not in {"activated", "accepted", "superseded", "withdrawn", "rejected"}:
+            _approve_and_activate(http, instance_id, reviewer, pending.proposal_id)
+
+    # 1. Seed world vocabulary.
+    vocab = cx.change_set(rationale="seed advisory world")
+    vocab.capture_contract(
+        CaptureContractInputRecord(
+            name="sec.raw_feed",
+            shape="http_response",
+            grade="observed",
+        )
+    )
+    vocab.field("sec.advisory", "slug", "string{max_len: 32}", key=True)
+    vocab.field(
+        "sec.advisory",
+        "status",
+        "enum[affected, not_affected]",
+        default_role="observation",
+        evidence=("sec.raw_feed",),
+    )
+    vocab.subject_kind(name="sec.advisory", description="Advisory under pipeline triage.")
+    vocab_intent = vocab.submit(accept="never")
+    assert vocab_intent.proposal_id is not None
+    _approve_and_activate(http, instance_id, reviewer, vocab_intent.proposal_id)
+
+    # 2. Author declarative pipeline via cx.pipeline(...) + w.sec.advisory.emit(...).
+    w: Any = cx.world()
+    pipe = cx.pipeline(
+        "sec.triage",
+        inputs=cx.file_input(
+            "source",
+            capture_contract="sec.raw_feed",
+            logical_source="advisory.feed",
+            path="feeds/advisories.json",
+        ),
+        outputs=w.sec.advisory.emit(fields=("status",), create="if_absent"),
+        description="Reduce raw advisory feed into advisory status claims.",
+        rationale="Author declarative sec.triage pipeline.",
+    )
+    assert pipe.preview().ready
+    pipe_intent = pipe.submit(accept="never")
+    assert pipe_intent.proposal_id is not None
+    _approve_and_activate(http, instance_id, reviewer, pipe_intent.proposal_id)
+    plan_before = pipe.plan()
+
+    # 3. Publish a plain Python reducer (ZERO @derive, ZERO runtime imports!) via --pipeline.
+    reducer = tmp_path / "triage_reducer.py"
+    v1_text = (
+        "def reduce(source):\n"
+        "    data = source.json()\n"
+        "    return [\n"
+        "        {\n"
+        "            'slug': row['id'],\n"
+        "            'status': 'affected' if row['raw_status'] == 'bad' else 'not_affected',\n"
+        "        }\n"
+        "        for row in data['items']\n"
+        "    ]\n"
+    )
+    reducer.write_text(v1_text, encoding="utf-8")
+    v1_digest = "sha256:" + hashlib.sha256(v1_text.encode("utf-8")).hexdigest()
+
+    pub1 = pipe.publish_provider(reducer, runtime_wheel=runtime)
+    assert pub1.package.pipeline == "sec.triage"
+    assert pub1.package.source_digest == v1_digest
+    assert pub1.package.operations == ("sec.triage.reduce",)
+    assert pub1.install.status == "awaiting_approval", pub1.install
+    _approve_and_activate(http, instance_id, reviewer, pub1.install.proposal_id)
+
+    # Repeat publish unchanged -> exact same version and build key (idempotent).
+    pub1_repeat = pipe.publish_provider(reducer, runtime_wheel=runtime)
+    assert pub1_repeat.package.version == pub1.package.version
+    assert pub1_repeat.install.build == pub1.install.build
+    assert pub1_repeat.install.status == "ready"
+
+    # 4. Bind Line + settle Mandate via pipe.bind_line(...), independently approve, and run.
+    line_intent = pipe.bind_line(
+        max_authority="settle",
+        mandate="settle",
+        allow_create=True,
+        expires="P30D",
+    ).submit(accept="never")
+    assert line_intent.proposal_id is not None
+    _approve_and_activate(http, instance_id, reviewer, line_intent.proposal_id)
+
+    run1 = cx.line("sec.triage").run()
+    assert run1.succeeded, run1
+    w_after1: Any = cx.world()
+    adv1_claims = w_after1.sec.advisory["ADV-1"].status
+    adv2_claims = w_after1.sec.advisory["ADV-2"].status
+    assert [c.value for c in adv1_claims] == ["affected"]
+    assert adv1_claims[0].verdict == "supported"
+    assert [c.value for c in adv2_claims] == ["not_affected"]
+
+    # 5. Edit plain reducer logic and republish --move: distinct build, unchanged schemas!
+    v2_text = (
+        "def reduce(source):\n"
+        "    data = source.json()\n"
+        "    return [\n"
+        "        {\n"
+        "            'slug': row['id'],\n"
+        "            'status': 'not_affected' if row['raw_status'] == 'bad' else 'affected',\n"
+        "        }\n"
+        "        for row in data['items']\n"
+        "    ]\n"
+    )
+    reducer.write_text(v2_text, encoding="utf-8")
+    v2_digest = "sha256:" + hashlib.sha256(v2_text.encode("utf-8")).hexdigest()
+
+    pub2 = pipe.publish_provider(reducer, runtime_wheel=runtime, move=True)
+    assert pub2.package.version != pub1.package.version
+    assert pub2.install.build != pub1.install.build
+    assert pub2.package.source_digest == v2_digest
+    assert pub2.install.status == "awaiting_approval", pub2.install
+    _approve_and_activate(http, instance_id, reviewer, pub2.install.proposal_id)
+
+    # Underlying schema identities did not change at all.
+    w_recheck: Any = cx.world()
+    pipe_recheck = cx.pipeline(
+        "sec.triage",
+        inputs=cx.file_input(
+            "source",
+            capture_contract="sec.raw_feed",
+            logical_source="advisory.feed",
+            path="feeds/advisories.json",
+        ),
+        outputs=w_recheck.sec.advisory.emit(fields=("status",), create="if_absent"),
+        description="Reduce raw advisory feed into advisory status claims.",
+    )
+    plan_after = pipe_recheck.plan()
+    assert plan_after.input_contract == plan_before.input_contract
+    assert plan_after.output_contract == plan_before.output_contract
+    assert plan_after.derived_capture_contract == plan_before.derived_capture_contract
+    assert plan_after.capability_ref == plan_before.capability_ref
+    assert plan_after.created_artifacts == ()
+
+    # Run 2 uses the new reducer build! Notice that because the Line moved to a new build
+    # with subject_creation, governance C3 demoted the carried Mandate from settle -> propose
+    # (until renewed via F5.3 renew_mandate), so Run 2 submits a proposal with the new values.
+    run2 = cx.line("sec.triage").run()
+    assert run2.succeeded, run2
+    # If settled directly, read back immediately; if demoted to propose, approve the run proposal.
+    w_check: Any = cx.world()
+    if [c.value for c in w_check.sec.advisory["ADV-1"].status] != ["not_affected"]:
+        pending_after_run2 = [
+            entry
+            for entry in client.list_proposals(instance_id, status="open").entries
+            if entry.accepted_generation is None
+        ]
+        assert len(pending_after_run2) == 1, pending_after_run2
+        _approve_and_activate(http, instance_id, reviewer, pending_after_run2[0].proposal_id)
+    w_after2: Any = cx.world()
+    assert [c.value for c in w_after2.sec.advisory["ADV-1"].status] == ["not_affected"]
+    assert [c.value for c in w_after2.sec.advisory["ADV-2"].status] == ["affected"]

@@ -215,8 +215,19 @@ __all__ = [
     "PendingClaimTypeRef",
     "PendingSubjectRef",
     "Cruxible",
+    "DraftPreview",
+    "FilePipelineInput",
+    "PipelineDraft",
+    "PipelineError",
+    "PipelinePlan",
+    "PipelinePreview",
+    "PipelineRefusalSpec",
+    "PipelineStalePreviewError",
+    "PipelineTarget",
     "Prediction",
     "PredictionSettlement",
+    "SourcePipelineInput",
+    "StatePipelineInput",
     "WorkspaceError",
     "observe_next_workspace",
     "ProcedureRef",
@@ -338,10 +349,25 @@ def __getattr__(name: str) -> Any:
         from cruxible_client.transport.http import CruxibleClient
 
         return CruxibleClient
-    if name in {"Cruxible", "Prediction", "PredictionSettlement"}:
+    if name in {"Cruxible", "DraftPreview", "Prediction", "PredictionSettlement"}:
         from cruxible_client.authoring import sdk
 
         return getattr(sdk, name)
+    if name in {
+        "FilePipelineInput",
+        "PipelineDraft",
+        "PipelineError",
+        "PipelinePlan",
+        "PipelinePreview",
+        "PipelineRefusalSpec",
+        "PipelineStalePreviewError",
+        "PipelineTarget",
+        "SourcePipelineInput",
+        "StatePipelineInput",
+    }:
+        from cruxible_client.authoring import pipeline
+
+        return getattr(pipeline, name)
     if name in {"CompactQuery", "QueryNameError", "QueryResult"}:
         from cruxible_client.authoring import compact_query
 
