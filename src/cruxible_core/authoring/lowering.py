@@ -319,10 +319,12 @@ from cruxible_core.claims.claim_retirement import (
 from cruxible_core.claims.claim_type_migrations import (
     ClaimTypeDependentDisposition,
     ClaimTypeMigrationError,
-    build_claim_type_migration_candidate,
+    ClaimTypeMigrationInventoryItemV1,
+    build_dependent_closure_candidate,
     claim_type_migration_inventory,
     resolve_claim_type_succession,
 )
+from cruxible_core.claims.closure import selected_reverse_neighbors
 from cruxible_core.claims.enum_resolution import tree_enum_resolver
 from cruxible_core.compiler.compiler import (
     admits_revision_74,
@@ -6095,15 +6097,6 @@ def claim_staging_order(
     return staged
 
 
-class _PreStagedMemberError(Exception):
-    """An ordinary sibling Claim refused while pre-staged for a succession."""
-
-    def __init__(self, index: int, error: AuthoringLoweringError) -> None:
-        super().__init__(error.message)
-        self.index = index
-        self.error = error
-
-
 def _succession_staging_order(
     stage_indices: list[int],
     members: tuple[AuthoringChangeSetMember, ...],
@@ -6529,13 +6522,53 @@ def _lower_change_set(
                         ].layer
                     )
                 )
+            if stage == "claim_type_succession":
+                if not stage_indices:
+                    continue
+                staging = _succession_staging_order(
+                    stage_indices, payload.members, claim_identities, re_author_siblings
+                )
+                (
+                    staged_tree,
+                    succession_resolved,
+                    extra_owners,
+                    staged_siblings,
+                ) = _stage_claim_type_successions(
+                    instance,
+                    staging=staging,
+                    intent=intent,
+                    actor_id=actor_id,
+                    base=base,
+                    staged_tree=staged_tree,
+                    members=payload.members,
+                    owner_by_path=owner_by_path,
+                    claim_identities=claim_identities,
+                    sibling_member_by_claim_id=sibling_member_by_claim_id,
+                    re_author_siblings=re_author_siblings,
+                    all_re_authored=frozenset(consumed),
+                    already_staged_claims=frozenset(sibling_resolved),
+                    derivation_procedure=derivation_procedure,
+                    creations=creations,
+                    captures=captures,
+                    key_paths=key_paths,
+                )
+                sibling_resolved.update(staged_siblings)
+                root_paths = {primary_paths[index] for index in staging}
+                claim_index.advance(staged_tree, root_paths | set(extra_owners))
+                member_paths.update(root_paths)
+                member_paths.update(extra_owners)
+                for extra_path, owners in extra_owners.items():
+                    installed_by.setdefault(extra_path, set()).update(owners)
+                for index in staging:
+                    member_resolved = succession_resolved[index]
+                    member_resolved["identity"] = authoring_member_identity(payload.members[index])
+                    member_resolved["member"] = index
+                    member_resolved["path"] = primary_paths[index]
+                    resolved.append(member_resolved)
+                continue
             staging = (
                 claim_staging_order(payload.members, stage_indices, claim_identities)
                 if stage == "claim"
-                else _succession_staging_order(
-                    stage_indices, payload.members, claim_identities, re_author_siblings
-                )
-                if stage == "claim_type_succession"
                 else _stage_member_order(stage_indices, payload.members)
             )
             for index in staging:
@@ -6565,25 +6598,15 @@ def _lower_change_set(
                             staged_tree=staged_tree,
                             claim_index=claim_index,
                             path=path,
-                            members=payload.members,
                             claim_identities=claim_identities,
                             candidate_identities=candidate_identities,
                             candidate_paths=candidate_paths,
-                            re_author_siblings=re_author_siblings.get(index, {}),
-                            all_re_authored=frozenset(consumed),
-                            already_staged_claims=frozenset(sibling_resolved),
                             derivation_procedure=derivation_procedure,
                             captures=captures,
                             creations=creations,
                             key_paths=key_paths,
                             retirement_closures=retirement_closures,
                         )
-                    except _PreStagedMemberError as pre_error:
-                        raise _rescope_member_error(
-                            pre_error.error,
-                            index=pre_error.index,
-                            sibling_member_by_claim_id=sibling_member_by_claim_id,
-                        ) from pre_error.error
                     except AuthoringLoweringError as error:
                         raise _rescope_member_error(
                             error,
@@ -6606,14 +6629,6 @@ def _lower_change_set(
                             ),
                             offending_element=f"members[{index}].{base_target.removeprefix('$.')}",
                         ) from refused
-                    if isinstance(member, ClaimTypeSuccessionMember):
-                        _refuse_contended_succession_paths(
-                            index=index,
-                            changed_paths=extra_paths,
-                            owner_by_path=owner_by_path,
-                            re_authored=frozenset(staged_siblings),
-                            members=payload.members,
-                        )
                     sibling_resolved.update(staged_siblings)
                     claim_index.advance(staged_tree, {path, *extra_paths})
                     member_paths.update(extra_paths)
@@ -6684,13 +6699,9 @@ def _stage_change_set_member(
     staged_tree: Mapping[str, bytes],
     claim_index: _ClaimPredicateIndex,
     path: str,
-    members: tuple[AuthoringChangeSetMember, ...],
     claim_identities: Mapping[str, str],
     candidate_identities: frozenset[str],
     candidate_paths: tuple[str, ...],
-    re_author_siblings: Mapping[str, int],
-    all_re_authored: frozenset[int] = frozenset(),
-    already_staged_claims: frozenset[int] = frozenset(),
     derivation_procedure: ArtifactPin | None = None,
     captures: ProducerReceiptResolverProtocol,
     creations: Mapping[str, _Creation] | None = None,
@@ -6751,24 +6762,7 @@ def _stage_change_set_member(
             path=path,
         )
     if isinstance(member, ClaimTypeSuccessionMember):
-        return _stage_claim_type_succession(
-            instance,
-            member=member,
-            intent=intent,
-            actor_id=actor_id,
-            base=base,
-            staged_tree=staged_tree,
-            path=path,
-            members=members,
-            claim_identities=claim_identities,
-            re_author_siblings=re_author_siblings,
-            all_re_authored=all_re_authored,
-            already_staged_claims=already_staged_claims,
-            derivation_procedure=derivation_procedure,
-            creations=creations,
-            captures=captures,
-            key_paths=key_paths or {},
-        )
+        raise AssertionError("ClaimTypeSuccessionMember is staged as a coalesced batch")
     if isinstance(member, ClaimRetirementMember):
         tree, resolved, extra = _stage_claim_retirement(
             member=member,
@@ -7153,239 +7147,414 @@ def _resolve_re_author_siblings(
 
 def _refuse_contended_succession_paths(
     *,
-    index: int,
+    owners_by_path: Mapping[str, Sequence[int]],
+    default_index: int,
     changed_paths: set[str],
     owner_by_path: Mapping[str, int],
     re_authored: frozenset[int],
+    succession_indices: frozenset[int],
     members: tuple[AuthoringChangeSetMember, ...],
 ) -> None:
     """Refuse a set that settles one artifact twice: in a succession and as a member.
 
     A succession rewrites every dependent of the ClaimType it succeeds. Another
     member that authors one of those same paths -- a `ClaimRetirementMember`
-    withdrawing a carried Claim, say -- chains off a version this generation
-    never accepts, and the compiler answers with a raw `stale_predecessor`
-    diagnostic rather than a refusal an author can act on. Both members are
-    named here instead, before the tree is compiled.
+    withdrawing a carried Claim, or an explicit `ProcedureMandate` member
+    simultaneously edited -- would chain off a version this generation never
+    accepts, and the compiler would answer with a raw `stale_predecessor` or
+    `predecessor_mismatch` diagnostic rather than a refusal an author can act
+    on. Both members are named here instead, before the tree is compiled.
 
-    Two overlaps are legitimate and exempt: the re-authoring siblings this
-    succession lowered itself, and the definition-stage members it re-pins --
-    re-pinning what the same set just defined is what the staged tree is for.
+    Two overlaps are legitimate and exempt: the re-authoring siblings these
+    successions lowered themselves, and the definition-stage members they
+    re-pin -- re-pinning what the same set just defined is what the staged tree
+    is for.
     """
 
     for path in sorted(changed_paths, key=lambda item: item.encode("utf-8")):
         other = owner_by_path.get(path)
-        if other is None or other == index or other in re_authored:
+        if other is None or other in succession_indices or other in re_authored:
             continue
         if _member_stage(members[other]) == "definition":
             continue
-        _refuse(
-            "cruxible.authoring.change_set_member_path_collision",
-            f"members[{index}].dependents",
-            f"Members {index} and {other} both change {path!r}: this succession already "
-            "dispositions it.",
-            repair_kind="drop_or_merge_member",
-            repair_description=(
+        owners = tuple(sorted(set(owners_by_path.get(path) or (default_index,))))
+        primary = owners[0]
+        colliding = sorted((*owners, other))
+        if len(owners) == 1:
+            message = (
+                f"Members {primary} and {other} both change {path!r}: this succession already "
+                "dispositions it."
+            )
+        else:
+            joined = ", ".join(str(idx) for idx in owners)
+            message = (
+                f"Members {joined} and {other} all change {path!r}: these successions already "
+                "disposition it."
+            )
+        if path.startswith("claims/"):
+            repair_kind = "drop_or_merge_member"
+            repair_description = (
                 "Drop the sibling member and say what it says through this dependent's "
                 "disposition instead."
-            ),
-            replacement={"members": sorted((index, other)), "path": path},
+            )
+        elif path.startswith("procedure-mandates/"):
+            repair_kind = "drop_member"
+            repair_description = (
+                "Drop the explicit ProcedureMandate member from this change set so the "
+                "ClaimType succession carries its pins automatically, then revise Mandate "
+                "terms in a follow-up change set (or update the Mandate first in its own "
+                "change set if the new ClaimType breaks its terms)."
+            )
+        else:
+            repair_kind = "drop_member"
+            repair_description = (
+                "Drop the explicit sibling member from this change set so the ClaimType "
+                "succession carries its pins automatically, then apply separate edits to it "
+                "in a follow-up change set."
+            )
+        _refuse(
+            "cruxible.authoring.change_set_member_path_collision",
+            f"members[{primary}].dependents",
+            message,
+            repair_kind=repair_kind,
+            repair_description=repair_description,
+            replacement={"members": colliding, "path": path},
         )
 
 
-def _stage_claim_type_succession(
+def _stage_claim_type_successions(
     instance: PlaybillInstance,
     *,
-    member: ClaimTypeSuccessionMember,
+    staging: list[int],
     intent: AuthoringIntent,
     actor_id: str,
     base: AcceptedProjectionCoordinate,
     staged_tree: Mapping[str, bytes],
-    path: str,
     members: tuple[AuthoringChangeSetMember, ...],
+    owner_by_path: Mapping[str, int],
     claim_identities: Mapping[str, str],
-    re_author_siblings: Mapping[str, int],
+    sibling_member_by_claim_id: Mapping[str, int],
+    re_author_siblings: Mapping[int, Mapping[str, int]],
     all_re_authored: frozenset[int] = frozenset(),
     already_staged_claims: frozenset[int] = frozenset(),
     derivation_procedure: ArtifactPin | None = None,
     creations: Mapping[str, _Creation] | None = None,
     captures: ProducerReceiptResolverProtocol,
     key_paths: Mapping[tuple[str, str], str] | None = None,
-) -> StagedMember:
-    """Succeed one ClaimType and settle its whole closure inside this change set.
+) -> tuple[
+    MutableMapping[str, bytes],
+    dict[int, dict[str, object]],
+    dict[str, set[int]],
+    dict[int, dict[str, object]],
+]:
+    """Succeed all ClaimTypes in this change set and settle their unioned closure once.
 
-    The closure is computed over the STAGED tree -- the accepted tree as this
-    set's definition members left it -- so a definition this set writes is read
-    at its staged bytes. A sibling Claim member is never in it: successions
-    stage before Claims, so a Claim of the succeeded predicate authored in this
-    same set lowers under the SUCCESSOR and lands as an ordinary member. The
-    candidate itself is built by the same function the standalone
-    `/claim-types/proposals` migration builds it with: what a succession does to
-    its dependents is one law, and this road only supplies one more way to
-    answer it -- `re_author`, where a sibling Claim member of this intent is the
-    dependent's successor.
+    Coalescing the `claim_type_succession` stage through the multi-root closure
+    builder ensures a dependent shared by several changed ClaimTypes (such as a
+    `ProcedureMandate` scoping several fields) is read once at its accepted
+    bytes, updated with every new ClaimType digest in one pass, and emitted
+    once with `predecessor_digest` anchored to the accepted parent.
     """
 
-    try:
-        type_path, predecessor, successor = resolve_claim_type_succession(
-            staged_tree,
-            member.successor,
+    def _rescope(error: AuthoringLoweringError, index: int) -> AuthoringLoweringError:
+        return _rescope_member_error(
+            error,
+            index=index,
+            sibling_member_by_claim_id=sibling_member_by_claim_id,
         )
-    except ClaimTypeMigrationError as error:
-        _refuse(
-            "cruxible.authoring.claim_type_succession_invalid",
-            "successor",
-            str(error),
-            repair_kind="replace_successor",
-            repair_description=(
-                "Name the ClaimType this set succeeds and pin its exact current digest."
-            ),
+
+    def _rescope_refused(refused: RequestRefusedError, index: int) -> RequestRefusedError:
+        if isinstance(refused, ChangeRefusedError):
+            return refused
+        base_target = (
+            refused.offending_element
+            if isinstance(refused, LoweringRequestRefusedError)
+            else _request_refused_target(refused)
         )
-    _refuse_ordered_enum_before_revision_74(
-        (successor.value,), base=base, element="successor.value"
-    )
-    try:
-        inventory = claim_type_migration_inventory(
-            staged_tree, root=successor.identity, by_name=True
+        return LoweringRequestRefusedError(
+            refused.source if isinstance(refused, LoweringRequestRefusedError) else refused,
+            offending_element=f"members[{index}].{base_target.removeprefix('$.')}",
         )
-    except ClaimTypeMigrationError as error:
-        _refuse(
-            "cruxible.authoring.claim_type_succession_closure_unsupported",
-            "dependents",
-            str(error),
-            repair_kind="split_change_set",
-            repair_description=(
-                "Settle the dependents this succession cannot reach through their own "
-                "governed change first."
-            ),
-        )
-    required = {item.identity.qualified: item for item in inventory}
-    if member.carry_all:
-        # The server fills the closure: every member the author did not name is
-        # carried to the successor as it stands, retired Claims included, so a
-        # closure too large to list in a repair is still one member to write.
-        named = {item.identity.qualified for item in member.dependents}
-        member = member.model_copy(
-            update={
-                "dependents": tuple(
-                    sorted(
-                        (
-                            *member.dependents,
-                            *(
-                                ClaimTypeSuccessionDependent(
-                                    identity=item.identity, disposition="successor"
-                                )
-                                for item in inventory
-                                if item.identity.qualified not in named
-                            ),
-                        ),
-                        key=lambda item: item.identity.qualified.encode("utf-8"),
-                    )
+
+    type_paths: dict[int, str] = {}
+    predecessors: dict[int, ClaimType] = {}
+    successors: dict[int, ClaimType] = {}
+    changed: dict[str, bytes] = {}
+    for index in staging:
+        member = members[index]
+        assert isinstance(member, ClaimTypeSuccessionMember)
+        try:
+            try:
+                type_path, predecessor, successor = resolve_claim_type_succession(
+                    staged_tree,
+                    member.successor,
                 )
-            }
-        )
-    elif member.retire_dependents is not None:
-        # Retiring the ClaimType: every live Claim the author did not name
-        # retires with the given reason, and what can only be carried (retired
-        # Claims, Documents) is carried -- the dispositions `claim-type migrate`
-        # takes, filled from the same closure. Work grows with this closure only.
-        named = {item.identity.qualified for item in member.dependents}
-        reason = member.retire_dependents
-        member = member.model_copy(
-            update={
-                "dependents": tuple(
-                    sorted(
-                        (
-                            *member.dependents,
-                            *(
-                                ClaimTypeSuccessionDependent(
-                                    identity=item.identity,
-                                    disposition="retire",
-                                    claim_retirement_reason=reason,
-                                )
-                                if "retire" in item.permitted_dispositions
-                                else ClaimTypeSuccessionDependent(
-                                    identity=item.identity, disposition="successor"
-                                )
-                                for item in inventory
-                                if item.identity.qualified not in named
-                            ),
-                        ),
-                        key=lambda item: item.identity.qualified.encode("utf-8"),
-                    )
-                )
-            }
-        )
-    supplied = {item.identity.qualified: item for item in member.dependents}
-    if set(required) != set(supplied):
-        _refuse(
-            "cruxible.authoring.claim_type_succession_closure_incomplete",
-            "dependents",
-            "A ClaimType succession must disposition its exact reverse-pin closure.",
-            repair_kind="replace_dependents",
-            repair_description=(
-                # A succession dependent has no digest field: it is named by
-                # identity alone and the succession re-reads the bytes itself.
-                # `current_artifact_digest` rides in `required_dependents` as an
-                # informational read, never as something to copy back.
-                "Disposition exactly the listed dependents, each named by the exact identity "
-                "given; `missing` names the ones this member omits and `unexpected` the ones it "
-                "names outside the closure. Or set carry_all: true to carry every dependent "
-                "this member does not name to the successor. A truncated list is continued "
-                "by `cruxible claim-type migrate` in preflight mode."
-            ),
-            replacement={
-                **_closure_difference(required, supplied),
-                "required_dependents": [item.model_dump(mode="json") for item in inventory],
-                "supplied_dependents": sorted(supplied, key=lambda item: item.encode("utf-8")),
-            },
-        )
-    if claim_value_kind(successor.value) != claim_value_kind(predecessor.value):
-        for position, dependent in enumerate(member.dependents):
-            row = required[dependent.identity.qualified]
-            live_claim = row.artifact_kind == "claim" and "retire" in row.permitted_dispositions
-            if dependent.disposition == "successor" and live_claim:
+            except ClaimTypeMigrationError as error:
                 _refuse(
-                    "cruxible.authoring.claim_type_succession_object_kind_change",
-                    f"dependents[{position}].disposition",
-                    "A successor that changes object_kind cannot carry a live Claim "
-                    "dependent unchanged: its object no longer says what the ClaimType "
-                    "now means.",
-                    repair_kind="replace_disposition",
+                    "cruxible.authoring.claim_type_succession_invalid",
+                    "successor",
+                    str(error),
+                    repair_kind="replace_successor",
                     repair_description=(
-                        "Retire this dependent, or re-author it as a sibling Claim member "
-                        "under the successor."
+                        "Name the ClaimType this set succeeds and pin its exact current digest."
+                    ),
+                )
+            _refuse_ordered_enum_before_revision_74(
+                (successor.value,), base=base, element="successor.value"
+            )
+            successor = _pin_claim_type_value(successor, staged_tree)
+        except AuthoringLoweringError as error:
+            raise _rescope(error, index) from error
+        except RequestRefusedError as refused:
+            raise _rescope_refused(refused, index) from refused
+        type_paths[index] = type_path
+        predecessors[index] = predecessor
+        successors[index] = successor
+        changed[type_path] = render_claim_type(successor)
+
+    root_paths = frozenset(changed)
+    member_inventories: dict[int, tuple[ClaimTypeMigrationInventoryItemV1, ...]] = {}
+    union_by_path: dict[str, ClaimTypeMigrationInventoryItemV1] = {}
+    owners_by_path: dict[str, list[int]] = {}
+    owners_by_identity: dict[str, list[int]] = {}
+    selected = selected_reverse_neighbors(staged_tree)
+    try:
+        for index in staging:
+            try:
+                try:
+                    raw_inventory = claim_type_migration_inventory(
+                        staged_tree,
+                        root=successors[index].identity,
+                        by_name=True,
+                        selected=selected,
+                    )
+                except ClaimTypeMigrationError as error:
+                    _refuse(
+                        "cruxible.authoring.claim_type_succession_closure_unsupported",
+                        "dependents",
+                        str(error),
+                        repair_kind="split_change_set",
+                        repair_description=(
+                            "Settle the dependents this succession cannot reach through their own "
+                            "governed change first."
+                        ),
+                    )
+            except AuthoringLoweringError as error:
+                raise _rescope(error, index) from error
+            inventory = tuple(item for item in raw_inventory if item.path not in root_paths)
+            member_inventories[index] = inventory
+            for item in inventory:
+                union_by_path.setdefault(item.path, item)
+                owners_by_path.setdefault(item.path, []).append(index)
+                owners_by_identity.setdefault(item.identity.qualified, []).append(index)
+    finally:
+        if selected is not None:
+            selected.close()
+
+    union_inventory = tuple(union_by_path[item_path] for item_path in sorted(union_by_path))
+    union_by_identity = {item.identity.qualified: item for item in union_inventory}
+
+    expanded_members: dict[int, ClaimTypeSuccessionMember] = {}
+    original_positions: dict[tuple[int, str], int] = {}
+    for index in staging:
+        member = members[index]
+        assert isinstance(member, ClaimTypeSuccessionMember)
+        for pos, dep in enumerate(member.dependents):
+            original_positions[(index, dep.identity.qualified)] = pos
+        inventory = member_inventories[index]
+        required = {item.identity.qualified: item for item in inventory}
+        try:
+            if member.carry_all:
+                # The server fills the closure: every member the author did not name is
+                # carried to the successor as it stands, retired Claims included, so a
+                # closure too large to list in a repair is still one member to write.
+                named = {item.identity.qualified for item in member.dependents}
+                member = member.model_copy(
+                    update={
+                        "dependents": tuple(
+                            sorted(
+                                (
+                                    *member.dependents,
+                                    *(
+                                        ClaimTypeSuccessionDependent(
+                                            identity=item.identity, disposition="successor"
+                                        )
+                                        for item in inventory
+                                        if item.identity.qualified not in named
+                                    ),
+                                ),
+                                key=lambda item: item.identity.qualified.encode("utf-8"),
+                            )
+                        )
+                    }
+                )
+            elif member.retire_dependents is not None:
+                # Retiring the ClaimType: every live Claim the author did not name
+                # retires with the given reason, non-Claim live dependents retire
+                # without Claim-only attribution, and what can only be carried
+                # (retired Claims, Documents) is carried.
+                named = {item.identity.qualified for item in member.dependents}
+                reason = member.retire_dependents
+                member = member.model_copy(
+                    update={
+                        "dependents": tuple(
+                            sorted(
+                                (
+                                    *member.dependents,
+                                    *(
+                                        ClaimTypeSuccessionDependent(
+                                            identity=item.identity,
+                                            disposition="retire",
+                                            claim_retirement_reason=(
+                                                reason if item.artifact_kind == "claim" else None
+                                            ),
+                                        )
+                                        if "retire" in item.permitted_dispositions
+                                        else ClaimTypeSuccessionDependent(
+                                            identity=item.identity, disposition="successor"
+                                        )
+                                        for item in inventory
+                                        if item.identity.qualified not in named
+                                    ),
+                                ),
+                                key=lambda item: item.identity.qualified.encode("utf-8"),
+                            )
+                        )
+                    }
+                )
+            supplied = {item.identity.qualified: item for item in member.dependents}
+            if set(required) != set(supplied):
+                _refuse(
+                    "cruxible.authoring.claim_type_succession_closure_incomplete",
+                    "dependents",
+                    "A ClaimType succession must disposition its exact reverse-pin closure.",
+                    repair_kind="replace_dependents",
+                    repair_description=(
+                        # A succession dependent has no digest field: it is named by
+                        # identity alone and the succession re-reads the bytes itself.
+                        # `current_artifact_digest` rides in `required_dependents` as an
+                        # informational read, never as something to copy back.
+                        "Disposition exactly the listed dependents, each named by the exact "
+                        "identity given; `missing` names the ones this member omits and "
+                        "`unexpected` the ones it names outside the closure. Or set carry_all: "
+                        "true to carry every dependent this member does not name to the "
+                        "successor. A truncated list is continued by `cruxible claim-type "
+                        "migrate` in preflight mode."
                     ),
                     replacement={
-                        "identity": dependent.identity.qualified,
-                        "permitted_dispositions": ["retire", "re_author"],
-                        "predecessor_object_kind": claim_value_kind(predecessor.value),
-                        "successor_object_kind": claim_value_kind(successor.value),
+                        **_closure_difference(required, supplied),
+                        "required_dependents": [item.model_dump(mode="json") for item in inventory],
+                        "supplied_dependents": sorted(
+                            supplied, key=lambda item: item.encode("utf-8")
+                        ),
                     },
                 )
-    # Two trees, deliberately. A re-authoring sibling is lowered against the
-    # SUCCESSOR vocabulary, or its own object-kind and schema laws would be
-    # judged by the ClaimType this set is replacing. The builder, meanwhile,
-    # takes the tree with the PREDECESSOR still installed: what it migrates
-    # every dependent away from is exactly the digest it reads there.
+            if claim_value_kind(successors[index].value) != claim_value_kind(
+                predecessors[index].value
+            ):
+                for position, dependent in enumerate(member.dependents):
+                    row = required[dependent.identity.qualified]
+                    live_claim = (
+                        row.artifact_kind == "claim" and "retire" in row.permitted_dispositions
+                    )
+                    if dependent.disposition == "successor" and live_claim:
+                        _refuse(
+                            "cruxible.authoring.claim_type_succession_object_kind_change",
+                            f"dependents[{position}].disposition",
+                            "A successor that changes object_kind cannot carry a live Claim "
+                            "dependent unchanged: its object no longer says what the ClaimType "
+                            "now means.",
+                            repair_kind="replace_disposition",
+                            repair_description=(
+                                "Retire this dependent, or re-author it as a sibling Claim member "
+                                "under the successor."
+                            ),
+                            replacement={
+                                "identity": dependent.identity.qualified,
+                                "permitted_dispositions": ["retire", "re_author"],
+                                "predecessor_object_kind": claim_value_kind(
+                                    predecessors[index].value
+                                ),
+                                "successor_object_kind": claim_value_kind(successors[index].value),
+                            },
+                        )
+        except AuthoringLoweringError as error:
+            raise _rescope(error, index) from error
+        expanded_members[index] = member
+
+    def _disposition_summary(dep: ClaimTypeSuccessionDependent) -> str:
+        parts: list[str] = [dep.disposition]
+        if dep.successor_claim_id is not None:
+            parts.append(f"successor_claim_id={dep.successor_claim_id}")
+        if dep.claim_retirement_reason is not None:
+            parts.append(f"reason={dep.claim_retirement_reason}")
+        if dep.claim_effective_until is not None:
+            parts.append(f"effective_until={dep.claim_effective_until.isoformat()}")
+        return ", ".join(parts)
+
+    merged_entries: dict[str, tuple[int, ClaimTypeSuccessionDependent]] = {}
+    for index in staging:
+        for dependent in expanded_members[index].dependents:
+            dep_id = dependent.identity.qualified
+            existing = merged_entries.get(dep_id)
+            if existing is None:
+                merged_entries[dep_id] = (index, dependent)
+                continue
+            first_index, first_dep = existing
+            if (
+                first_dep.disposition,
+                first_dep.successor_claim_id,
+                first_dep.claim_retirement_reason,
+                first_dep.claim_effective_until,
+            ) != (
+                dependent.disposition,
+                dependent.successor_claim_id,
+                dependent.claim_retirement_reason,
+                dependent.claim_effective_until,
+            ):
+                row = union_by_identity[dep_id]
+                _refuse(
+                    "cruxible.authoring.claim_type_succession_dependent_invalid",
+                    f"members[{index}].dependents",
+                    f"Members {first_index} and {index} disagree on the disposition for shared "
+                    f"dependent {dep_id} ({_disposition_summary(first_dep)!r} vs "
+                    f"{_disposition_summary(dependent)!r}).",
+                    repair_kind="replace_dependents",
+                    repair_description=(
+                        "Give both successions the same disposition for this shared dependent, "
+                        "or split them into separate change sets."
+                    ),
+                    replacement={
+                        "identity": dep_id,
+                        "members": sorted((first_index, index)),
+                        "path": row.path,
+                    },
+                )
+
+    # Two trees, deliberately. Every re-authoring sibling (and any ordinary
+    # sibling Claim it pins via based_on) lowers against the SUCCESSOR
+    # vocabulary of all ClaimTypes this set succeeds, or its own object-kind
+    # and schema laws would be judged by the ClaimTypes being replaced. The
+    # closure builder, meanwhile, takes `working` with the PREDECESSOR
+    # ClaimTypes still installed: what it migrates every dependent away from is
+    # exactly the accepted digest it reads there.
     lowering_tree = fork_tree(staged_tree)
-    successor = _pin_claim_type_value(successor, lowering_tree)
-    lowering_tree[type_path] = render_claim_type(successor)
+    for root_path, root_bytes in changed.items():
+        lowering_tree[root_path] = root_bytes
     working = fork_tree(staged_tree)
     authored: dict[str, bytes] = {}
     sibling_resolved: dict[int, dict[str, object]] = {}
-    extra: set[str] = set()
-    # Re-authored siblings lower in the order Claims stage, together with any
-    # ordinary sibling Claims they transitively pin via based_on (not already
-    # staged and not in this succession's own closure). Each lowered Claim's
-    # bytes are laid on the lowering tree so every dependent pin reads the
-    # version this change set writes.
-    re_authored = {
-        re_author_siblings[dependent.identity.qualified]: position
-        for position, dependent in enumerate(member.dependents)
-        if dependent.disposition == "re_author"
-    }
-    inventory_paths = {row.path for row in inventory}
+    prereq_extra_owners: dict[str, set[int]] = {}
+    re_authored: dict[int, tuple[int, int, ClaimTypeSuccessionDependent]] = {}
+    for index in staging:
+        bound = re_author_siblings.get(index, {})
+        for dependent in expanded_members[index].dependents:
+            if dependent.disposition == "re_author":
+                dep_id = dependent.identity.qualified
+                sibling_idx = bound[dep_id]
+                orig_pos = original_positions[index, dep_id]
+                re_authored[sibling_idx] = (index, orig_pos, dependent)
+    inventory_paths = frozenset(union_by_path)
     ordinary_by_claim_id: dict[str, int] = {}
     for sibling_idx, candidate_member in enumerate(members):
         if (
@@ -7415,8 +7584,7 @@ def _stage_claim_type_succession(
         claim_id = claim_identities[authoring_member_identity(sibling)]
         sibling_path = claim_path(claim_id)
         if sibling_index in re_authored:
-            position = re_authored[sibling_index]
-            dependent = member.dependents[position]
+            owner_index, position, dependent = re_authored[sibling_index]
             try:
                 lowered = _lower_claim(
                     instance,
@@ -7430,23 +7598,28 @@ def _stage_claim_type_succession(
                     key_paths=key_paths or {},
                 )
             except AuthoringLoweringError as error:
-                _refuse(
-                    "cruxible.authoring.claim_type_succession_re_author_refused",
-                    f"dependents[{position}].successor_claim_id",
-                    error.message,
-                    repair_kind="edit_re_author_member",
-                    repair_description=(
-                        "Repair the sibling Claim member this dependent is re-authored as."
-                    ),
-                    replacement={
-                        "code": error.code,
-                        "offending_element": (
-                            f"members[{sibling_index}].{error.offending_element}"
+                try:
+                    _refuse(
+                        "cruxible.authoring.claim_type_succession_re_author_refused",
+                        f"dependents[{position}].successor_claim_id",
+                        error.message,
+                        repair_kind="edit_re_author_member",
+                        repair_description=(
+                            "Repair the sibling Claim member this dependent is re-authored as."
                         ),
-                        "sibling_member": sibling_index,
-                        "successor_claim_id": dependent.identity.name,
-                    },
-                )
+                        replacement={
+                            "code": error.code,
+                            "offending_element": (
+                                f"members[{sibling_index}].{error.offending_element}"
+                            ),
+                            "sibling_member": sibling_index,
+                            "successor_claim_id": dependent.identity.name,
+                        },
+                    )
+                except AuthoringLoweringError as rescoped:
+                    raise _rescope(rescoped, owner_index) from rescoped
+            except RequestRefusedError as refused:
+                raise _rescope_refused(refused, owner_index) from refused
             authored[dependent.identity.qualified] = lowered.proposed_tree[sibling_path]
             lowering_tree[sibling_path] = lowered.proposed_tree[sibling_path]
             for extra_path, content in lowered.changed_members:
@@ -7454,7 +7627,7 @@ def _stage_claim_type_succession(
                     continue
                 lowering_tree[extra_path] = content
                 working[extra_path] = content
-                extra.add(extra_path)
+                prereq_extra_owners.setdefault(extra_path, set()).add(owner_index)
             if prereq_claim_index is not None:
                 prereq_claim_index.advance(lowering_tree, {sibling_path})
         else:
@@ -7473,65 +7646,129 @@ def _stage_claim_type_succession(
                     key_paths=key_paths or {},
                 )
             except AuthoringLoweringError as error:
-                raise _PreStagedMemberError(sibling_index, error) from error
+                raise _rescope(error, sibling_index) from error
+            except RequestRefusedError as refused:
+                raise _rescope_refused(refused, sibling_index) from refused
             lowered_bytes = lowered.proposed_tree[sibling_path]
             lowering_tree[sibling_path] = lowered_bytes
             working[sibling_path] = lowered_bytes
-            extra.add(sibling_path)
+            prereq_extra_owners.setdefault(sibling_path, set()).add(sibling_index)
             for extra_path, content in lowered.changed_members:
                 if extra_path == sibling_path:
                     continue
                 lowering_tree[extra_path] = content
                 working[extra_path] = content
-                extra.add(extra_path)
+                prereq_extra_owners.setdefault(extra_path, set()).add(sibling_index)
             if prereq_claim_index is not None:
                 prereq_claim_index.advance(lowering_tree, {sibling_path})
         member_resolved = dict(lowered.resolved_authoring)
         member_resolved["claim_id"] = claim_id
         sibling_resolved[sibling_index] = member_resolved
+
+    succession_set = frozenset(staging)
+    re_authored_set = frozenset(sibling_resolved)
+    _refuse_contended_succession_paths(
+        owners_by_path=owners_by_path,
+        default_index=staging[0],
+        changed_paths=set(union_by_path),
+        owner_by_path=owner_by_path,
+        re_authored=re_authored_set,
+        succession_indices=succession_set,
+        members=members,
+    )
+
     dispositions = tuple(
         ClaimTypeDependentDisposition(
-            identity=item.identity,
-            disposition="successor" if item.disposition == "re_author" else item.disposition,
-            claim_retirement_reason=item.claim_retirement_reason,
-            claim_effective_until=item.claim_effective_until,
+            identity=entry.identity,
+            disposition="successor" if entry.disposition == "re_author" else entry.disposition,
+            claim_retirement_reason=entry.claim_retirement_reason,
+            claim_effective_until=entry.claim_effective_until,
         )
-        for item in member.dependents
+        for _owner, entry in (merged_entries[item.identity.qualified] for item in union_inventory)
     )
+    base_coordinate = AcceptedCoordinate.from_internal(base)
     try:
-        candidate_tree, normalized, _warnings = build_claim_type_migration_candidate(
+        writes, normalized = build_dependent_closure_candidate(
             tree=working,
-            type_path=type_path,
-            successor=successor,
-            inventory=inventory,
+            changed=changed,
+            inventory=union_inventory,
             dispositions=dispositions,
             authored_successors=authored,
+            historical_procedure_provider=lambda digest: instance.accepted_artifact_version(
+                base_coordinate, digest, family="procedures/"
+            ),
         )
     except ClaimTypeMigrationError as error:
+        dep_identity = getattr(error, "dependent_identity", None)
+        dep_path = getattr(error, "dependent_path", None)
+        law_code = getattr(error, "law_code", None)
+        owner_indices = (
+            owners_by_identity.get(dep_identity) if isinstance(dep_identity, str) else None
+        ) or [staging[0]]
+        owner_index = owner_indices[0]
+        if isinstance(law_code, str) and law_code.startswith("cruxible.procedure_mandate."):
+            replacement: dict[str, object] = {}
+            if isinstance(dep_identity, str):
+                replacement["identity"] = dep_identity
+            if isinstance(dep_path, str):
+                replacement["path"] = dep_path
+            _refuse(
+                law_code,
+                f"members[{owner_index}].dependents",
+                str(error).removeprefix(f"{law_code}: "),
+                repair_kind="split_change_set",
+                repair_description=(
+                    "Update or retire the affected ProcedureMandate before this ClaimType "
+                    "change, or adjust the ClaimType successor so the Mandate remains valid."
+                ),
+                replacement=replacement or None,
+            )
         _refuse(
             "cruxible.authoring.claim_type_succession_dependent_invalid",
-            "dependents",
+            f"members[{owner_index}].dependents",
             str(error),
             repair_kind="replace_dependents",
             repair_description=(
                 "Re-read the closure this succession owes and disposition it exactly."
             ),
         )
-    # The migration builder still materializes its closure result. Reattach
-    # only its changed members to the shared parent, preserving unaffected
-    # contender memberships for the following ordinary Claim members.
     shared_candidate = fork_tree(working)
-    for changed_path, content in candidate_tree.items():
-        if working.get(changed_path) != content:
-            shared_candidate[changed_path] = content
-            if changed_path != path:
-                extra.add(changed_path)
-    resolved: dict[str, object] = {
-        "artifact_digest": claim_type_digest(successor).tagged,
-        "predecessor_digest": claim_type_digest(predecessor).tagged,
-        "dependents": [item.model_dump(mode="json") for item in normalized],
+    for root_path, root_bytes in changed.items():
+        shared_candidate[root_path] = root_bytes
+    extra_owners: dict[str, set[int]] = {
+        extra_path: set(owners) for extra_path, owners in prereq_extra_owners.items()
     }
-    return shared_candidate, resolved, extra, sibling_resolved
+    for dep_path, content in writes.items():
+        if working.get(dep_path) != content:
+            shared_candidate[dep_path] = content
+            extra_owners.setdefault(dep_path, set()).update(
+                owners_by_path.get(dep_path, [staging[0]])
+            )
+    _refuse_contended_succession_paths(
+        owners_by_path={key: sorted(val) for key, val in extra_owners.items()},
+        default_index=staging[0],
+        changed_paths=set(extra_owners) - set(union_by_path),
+        owner_by_path=owner_by_path,
+        re_authored=re_authored_set,
+        succession_indices=succession_set,
+        members=members,
+    )
+    normalized_by_id = {item.identity.qualified: item for item in normalized}
+    per_member_resolved: dict[int, dict[str, object]] = {}
+    for index in staging:
+        member_norm = tuple(
+            normalized_by_id[item.identity.qualified]
+            for item in sorted(
+                member_inventories[index],
+                key=lambda item: item.identity.qualified.encode("utf-8"),
+            )
+        )
+        per_member_resolved[index] = {
+            "artifact_digest": claim_type_digest(successors[index]).tagged,
+            "predecessor_digest": claim_type_digest(predecessors[index]).tagged,
+            "dependents": [item.model_dump(mode="json") for item in member_norm],
+        }
+    return shared_candidate, per_member_resolved, extra_owners, sibling_resolved
 
 
 def _stage_claim_retirement(

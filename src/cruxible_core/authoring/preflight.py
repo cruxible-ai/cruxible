@@ -916,7 +916,15 @@ def _projected_record_entries(payload: AuthoringPayload) -> int:
     """Project the record entries this intent writes, before anything is lowered."""
 
     if isinstance(payload, ChangeSetAuthoringPayload):
-        return sum(_member_record_entries(member) for member in payload.members)
+        total = 0
+        succession_dependents: set[str] = set()
+        for member in payload.members:
+            if isinstance(member, ClaimTypeSuccessionMember):
+                total += 1
+                succession_dependents.update(dep.identity.qualified for dep in member.dependents)
+            else:
+                total += _member_record_entries(member)
+        return total + len(succession_dependents)
     return 1
 
 

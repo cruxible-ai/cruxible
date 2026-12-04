@@ -822,3 +822,169 @@ def test_plan_prints_each_lint_with_what_it_means(world) -> None:  # type: ignor
         "lint cruxible.claim_type.string_holds_prose (ClaimType:dev.item.notes): "
         "a long free string holds prose"
     ) in text
+
+
+def test_vocabulary_plan_and_apply_eleven_fields_under_two_shared_mandates(
+    playbill_http: tuple[TestClient, str, Path],
+    tmp_path: Path,
+) -> None:
+    """Exact Track 2 T04 scenario: 11 fields edited in vocabulary.yaml under two shared Mandates."""
+
+    from datetime import UTC, datetime
+
+    from cruxible_client.contracts.authoring.inputs import ProcedureInput, ProcedureMandateInput
+    from cruxible_client.contracts.authoring.models import MandateScopeAuthoring
+    from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
+    from cruxible_client.contracts.procedure_mandates import (
+        ProcedureMandate,
+        procedure_mandate_digest,
+    )
+    from cruxible_client.contracts.procedures.authored import (
+        ClaimsStep,
+        ProcedureSpec,
+        ReadStep,
+    )
+    from tests.support.mandates import scope_changes
+    from tests.support.procedures import ref
+
+    http, instance_id, _ = playbill_http
+    workspace = tmp_path / "workspace"
+    cx = _cx(http, instance_id, workspace)
+
+    field_names = tuple(f"f{idx:02d}" for idx in range(1, 12))
+    predicates = tuple(f"dev.item.{name}" for name in field_names)
+
+    # 1. Seed two CaptureContracts, SubjectKind, key field, and 11 mandated fields.
+    setup = cx.changes(rationale="Seed 11 fields and two capture contracts.")
+    setup.capture_contract(
+        CaptureContractInputRecord(name="acme.scan-v1", shape="foreign_span", replay="attested")
+    )
+    setup.capture_contract(
+        CaptureContractInputRecord(name="acme.scan-v2", shape="foreign_span", replay="attested")
+    )
+    setup.field("dev.item", "slug", SLUG, description="Short item key.", key=True)
+    for name in field_names:
+        setup.field(
+            "dev.item",
+            name,
+            EnumType(members=("open", "done")),
+            description=f"Mandated field {name}.",
+            default_role="observation",
+            evidence=("acme.scan-v1",),
+        )
+    setup.subject_kind(name="dev.item", description="Tracked item.")
+    intent = setup.prepare()
+    assert not intent.refused, intent.diagnostics
+    assert intent.submit().outcome.status == "landed"
+    cx.refresh()
+
+    # 2. Author a claims-writing Procedure, a Line, and two shared settle Mandates
+    # covering all 11 ClaimTypes (with f06 shared across both Mandates).
+    spec = ProcedureSpec(
+        procedure="dev.sync",
+        steps=(
+            ReadStep(
+                read="items",
+                claim_type="dev.item.slug",
+                subject="item-1",
+                subject_kind="dev.item",
+                all=1,
+            ),
+            ClaimsStep(
+                id="write_claims",
+                for_each=ref("$steps.items"),
+                subject={"kind": "dev.item", "key": {"slug": "item-1"}},
+                claims=tuple(
+                    {"type": predicate, "value": "open", "role": "observation"}
+                    for predicate in predicates
+                ),
+            ),
+        ),
+    )
+    proc_draft = cx.changes(rationale="Add sync Procedure and Line.")
+    proc_draft.procedure(definition=ProcedureInput(kind="procedure", spec=spec))
+    proc_draft.line(name="dev.sync-line", procedure="dev.sync", max_authority="settle")
+    proc_intent = proc_draft.prepare()
+    assert not proc_intent.refused, proc_intent.diagnostics
+    assert proc_intent.submit().outcome.status == "landed"
+    cx.refresh()
+
+    mandates_draft = cx.changes(
+        rationale="Grant two overlapping settle Mandates over all 11 fields."
+    )
+    for m_name, scoped_preds in (("mandate-a", predicates[:6]), ("mandate-b", predicates[5:])):
+        mandates_draft.procedure_mandate(
+            ProcedureMandateInput(
+                kind="procedure_mandate",
+                name=m_name,
+                line_name="dev.sync-line",
+                grants="settle",
+                namespace=("claims",),
+                valid_from=datetime(2026, 1, 1, tzinfo=UTC),
+                expires_at=datetime(2028, 1, 1, tzinfo=UTC),
+                scope=tuple(
+                    MandateScopeAuthoring(
+                        claim_type=predicate,
+                        changes=scope_changes("create", "revise"),
+                    )
+                    for predicate in scoped_preds
+                ),
+            )
+        )
+    mandates_intent = mandates_draft.prepare()
+    assert not mandates_intent.refused, mandates_intent.diagnostics
+    assert mandates_intent.submit().outcome.status == "landed"
+    cx.refresh()
+
+    def _mandate(name: str) -> ProcedureMandate:
+        return ProcedureMandate.model_validate(
+            cx.get(f"ProcedureMandate:{name}", detail="proof").value["envelope"]
+        )
+
+    before_mandate_digests = {
+        name: procedure_mandate_digest(_mandate(name)).tagged for name in ("mandate-a", "mandate-b")
+    }
+
+    # 3. Export vocabulary.yaml, edit evidence_admission_policy on all 11 fields, plan & apply!
+    assert cx.vocabulary.export().status == "written"
+
+    def _update_evidence(data: dict) -> None:  # type: ignore[type-arg]
+        fields = data["kinds"]["dev.item"]["fields"]
+        for name in field_names:
+            fields[name]["evidence"] = ["acme.scan-v1", "acme.scan-v2"]
+
+    _edit(workspace, _update_evidence)
+    plan = cx.vocabulary.plan()
+    assert plan.preflight.verdict == "passed", plan.preflight
+    assert {entry.definition for entry in plan.changes} == {
+        f"ClaimType:{predicate}" for predicate in predicates
+    }
+    assert all(entry.action == "replace" for entry in plan.changes)
+    assert all("evidence_admission_policy" in entry.changed for entry in plan.changes)
+
+    applied = cx.vocabulary.apply(rationale="Admit acme.scan-v2 across all 11 mandated fields.")
+    assert applied.status == "landed", applied
+    cx.refresh()
+
+    # 4. Verify all 11 ClaimTypes updated and both Mandates carried once from accepted parent.
+    after_type_digests = {}
+    for predicate in predicates:
+        ct = _accepted(cx, predicate)
+        admitted = {
+            item.target.name
+            for rule in ct.evidence_admission_policy.rules
+            for item in rule.capture_contracts
+        }
+        assert admitted == {"acme.scan-v1", "acme.scan-v2"}, predicate
+        after_type_digests[predicate] = claim_type_digest(ct).tagged
+
+    for m_name, scoped_preds in (("mandate-a", predicates[:6]), ("mandate-b", predicates[5:])):
+        mandate = _mandate(m_name)
+        assert mandate.lifecycle.predecessor_digest == before_mandate_digests[m_name]
+        assert mandate.grants == "settle"
+        assert {
+            item.claim_type.target.name: item.claim_type.artifact_digest for item in mandate.scope
+        } == {predicate: after_type_digests[predicate] for predicate in scoped_preds}
+
+    assert cx.vocabulary.export().status == "written"
+    assert cx.vocabulary.plan().changes == ()

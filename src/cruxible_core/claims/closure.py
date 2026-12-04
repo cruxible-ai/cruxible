@@ -984,6 +984,7 @@ def reverse_pin_closure(
     claim_identity_by_digest: Mapping[str, ArtifactIdentity] | None = None,
     resolve_claim_digest: Callable[[str], ArtifactIdentity | None] | None = None,
     by_name: bool = False,
+    selected: SelectedReverseNeighbors | None = None,
 ) -> tuple[ReversePinClosureItem, ...]:
     """Return the complete included reverse-dependency closure of ``root``.
 
@@ -1000,12 +1001,15 @@ def reverse_pin_closure(
     silently discover dependencies beyond an excluded member.
     """
 
-    selected = selected_reverse_neighbors(tree)
     if selected is not None:
+        return _walk_reverse_pin_closure(root, include, selected, by_name=by_name)
+
+    owned = selected_reverse_neighbors(tree)
+    if owned is not None:
         try:
-            return _walk_reverse_pin_closure(root, include, selected, by_name=by_name)
+            return _walk_reverse_pin_closure(root, include, owned, by_name=by_name)
         finally:
-            selected.close()
+            owned.close()
 
     index = build_dependency_index(tree)
     digest_identities = dict(claim_identity_by_digest or {})
