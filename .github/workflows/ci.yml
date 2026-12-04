@@ -41,6 +41,7 @@ jobs:
       # (tests/support/shard_durations.json).
       CRUXIBLE_TEST_DURATIONS_OUT: ${{ github.workspace }}/test-durations.json
       CRUXIBLE_PROVIDERS_CHECKOUT: ${{ github.workspace }}/cruxible-providers
+      CRUXIBLE_OFFLINE_WHEELHOUSE: ${{ github.workspace }}/offline-provider-wheelhouse
       # The checkout is mandatory here: its tests fail rather than skip.
       CRUXIBLE_PROVIDERS_REQUIRED: "1"
       # Later `uv run` steps must not re-sync to the lock, which would replace the
@@ -78,6 +79,11 @@ jobs:
       # toolchain beside it. uv run keeps it (its sync is not exact).
       - name: Install the provider runtime from the providers checkout
         run: uv pip install "$CRUXIBLE_PROVIDERS_CHECKOUT/packages/cruxible-provider-runtime"
+
+      # Provision the complete target-compatible locked runtime and build-backend
+      # wheelhouse once per runner so offline publish tests verify the full closure.
+      - name: Provision offline provider wheelhouse
+        run: uv run python scripts/provision_provider_wheelhouse.py --out "$CRUXIBLE_OFFLINE_WHEELHOUSE" --providers-checkout "$CRUXIBLE_PROVIDERS_CHECKOUT"
 
       # Lint, format and type checks do not depend on the shard: run them once per Python.
       - name: Lint
@@ -145,8 +151,19 @@ jobs:
   wheel-install-test:
     runs-on: ubuntu-latest
 
+    env:
+      CRUXIBLE_PROVIDERS_CHECKOUT: ${{ github.workspace }}/cruxible-providers
+      CRUXIBLE_OFFLINE_WHEELHOUSE: ${{ github.workspace }}/offline-provider-wheelhouse
+      UV_NO_SYNC: "1"
+
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: cruxible-ai/cruxible-providers
+          ref: ${{ env.CRUXIBLE_PROVIDERS_COMMIT }}
+          path: cruxible-providers
 
       - uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4.2.0
 
@@ -155,6 +172,12 @@ jobs:
 
       - name: Install dependencies
         run: uv sync --all-packages --all-extras
+
+      - name: Install the provider runtime from the providers checkout
+        run: uv pip install "$CRUXIBLE_PROVIDERS_CHECKOUT/packages/cruxible-provider-runtime"
+
+      - name: Provision offline provider wheelhouse
+        run: uv run python scripts/provision_provider_wheelhouse.py --out "$CRUXIBLE_OFFLINE_WHEELHOUSE" --providers-checkout "$CRUXIBLE_PROVIDERS_CHECKOUT"
 
       - name: Build and verify installed wheel console scripts
         env:

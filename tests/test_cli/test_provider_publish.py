@@ -203,6 +203,253 @@ def test_collect_local_wheels_deduplicates_identical_and_refuses_conflicts(tmp_p
         )
 
 
+def test_offline_missing_wheel_diagnostics_collect_complete_knowable_closure(
+    tmp_path: Path,
+) -> None:
+    import zipfile
+
+    def write_wheel(name: str, version: str, tag: str, requires: tuple[str, ...] = ()) -> Path:
+        dist = name.replace("-", "_")
+        path = tmp_path / f"{dist}-{version}-{tag}.whl"
+        dist_info = f"{dist}-{version}.dist-info"
+        meta_lines = ["Metadata-Version: 2.1", f"Name: {name}", f"Version: {version}"]
+        meta_lines.extend(f"Requires-Dist: {req}" for req in requires)
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr(f"{dist}/__init__.py", "")
+            archive.writestr(f"{dist_info}/METADATA", "\n".join(meta_lines) + "\n")
+            archive.writestr(f"{dist_info}/WHEEL", f"Wheel-Version: 1.0\nTag: {tag}\n")
+        return path
+
+    rt = write_wheel(
+        "cruxible-provider-runtime",
+        "0.6.0",
+        "py3-none-any",
+        requires=(
+            "alpha-pkg>=1.0",
+            "beta-pkg>=2.0",
+            "gamma-pkg>=3.0",
+            'win-only-pkg>=1.0; sys_platform == "nonexistent-os"',
+            'extra-only-pkg>=1.0; extra == "dev"',
+        ),
+    )
+    beta = write_wheel(
+        "beta-pkg",
+        "2.1.0",
+        "py3-none-any",
+        requires=("delta-pkg==0.5.0",),
+    )
+    bad_gamma = write_wheel(
+        "gamma-pkg",
+        "3.0.0",
+        "cp39-cp39-win32",
+    )
+    missing = publish._knowable_offline_missing_distributions(
+        runtime_requirements=("cruxible-provider-runtime>=0.6.0",),
+        local_by_name={
+            "cruxible-provider-runtime": rt,
+            "beta-pkg": beta,
+            "gamma-pkg": bad_gamma,
+        },
+        include_build_backend=False,
+        host_tags={"py3-none-any"},
+    )
+    joined = "; ".join(missing)
+    assert "alpha-pkg>=1.0" in joined
+    assert "delta-pkg==0.5.0" in joined
+    assert "gamma-pkg>=3.0" in joined and "incompatible with host" in joined
+    assert "beta-pkg" not in joined
+    assert "win-only-pkg" not in joined
+    assert "extra-only-pkg" not in joined
+
+    lock_path = tmp_path / "uv.lock"
+    lock_path.write_text(
+        """version = 1
+
+[[package]]
+name = "demo-provider"
+version = "0.0.0.dev1"
+source = { virtual = "." }
+dependencies = [{ name = "cruxible-provider-runtime" }]
+
+[[package]]
+name = "cruxible-provider-runtime"
+version = "0.6.0"
+source = { path = "wheels/cruxible_provider_runtime-0.6.0-py3-none-any.whl" }
+dependencies = [
+    { name = "alpha-pkg" },
+    { name = "beta-pkg" },
+    { name = "win-only-pkg", marker = "sys_platform == 'nonexistent-os'" },
+]
+
+[[package]]
+name = "alpha-pkg"
+version = "1.2.3"
+source = { registry = "https://pypi.org/simple" }
+wheels = [{ url = "https://files.pythonhosted.org/packages/alpha_pkg-1.2.3-py3-none-any.whl" }]
+
+[[package]]
+name = "beta-pkg"
+version = "2.1.0"
+source = { path = "wheels/beta_pkg-2.1.0-py3-none-any.whl" }
+dependencies = [{ name = "delta-pkg" }]
+
+[[package]]
+name = "delta-pkg"
+version = "0.5.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [{ url = "https://files.pythonhosted.org/packages/delta_pkg-0.5.0-py3-none-any.whl" }]
+
+[[package]]
+name = "win-only-pkg"
+version = "1.0.0"
+source = { registry = "https://pypi.org/simple" }
+""",
+        encoding="utf-8",
+    )
+    locked_missing = publish._locked_closure_missing_distributions(
+        lock_path,
+        distribution="demo-provider",
+        local_by_name={"cruxible-provider-runtime": rt, "beta-pkg": beta},
+        host_tags={"py3-none-any"},
+    )
+    assert locked_missing == (
+        "alpha-pkg==1.2.3 (expected wheel alpha_pkg-1.2.3-py3-none-any.whl)",
+        "delta-pkg==0.5.0 (expected wheel delta_pkg-0.5.0-py3-none-any.whl)",
+    )
+
+
+def test_publish_offline_warm_cache_registry_lock_refuses_all_missing_wheels_before_build(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When uv lock --offline resolves registry rows from warm cache, publish refuses all gaps."""
+
+    import zipfile
+
+    def write_wheel(name: str, version: str) -> Path:
+        dist = name.replace("-", "_")
+        path = tmp_path / f"{dist}-{version}-py3-none-any.whl"
+        dist_info = f"{dist}-{version}.dist-info"
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr(f"{dist}/__init__.py", "")
+            archive.writestr(
+                f"{dist_info}/METADATA",
+                f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n",
+            )
+            archive.writestr(f"{dist_info}/WHEEL", "Wheel-Version: 1.0\nTag: py3-none-any\n")
+        return path
+
+    rt = write_wheel("cruxible-provider-runtime", "0.6.0")
+    source = tmp_path / "demo_warm.py"
+    source.write_text("x = 1\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        publish,
+        "packager_command",
+        lambda **_kw: ("fake-packager",),
+    )
+
+    def fake_run_packager(
+        _command: Any, arguments: Any, *, file: Path, cwd: Path
+    ) -> dict[str, Any]:
+        if arguments[0] == "describe":
+            return {
+                "operations": [
+                    {
+                        "name": "demo.op",
+                        "in": "local.increment.value@1",
+                        "out": "local.increment.value@1",
+                    }
+                ]
+            }
+        out_dir = Path(arguments[arguments.index("--out") + 1])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "registration.json").write_text(json.dumps({"declares": {}}), encoding="utf-8")
+        (out_dir / "manifest.json").write_text("{}", encoding="utf-8")
+        return {
+            "runtime_requirement": "cruxible-provider-runtime>=0.6.0",
+            "entry_points": {"demo.op": "demo_warm:op"},
+        }
+
+    def fake_uv_step(arguments: Any, *, cwd: Path, what: str) -> None:
+        if arguments[0] != "lock":
+            raise AssertionError(f"unexpected uv step after lock refusal: {what}")
+        (cwd / "uv.lock").write_text(
+            """version = 1
+
+[[package]]
+name = "demo-warm"
+version = "0.0.0.dev1"
+source = { virtual = "." }
+dependencies = [{ name = "cruxible-provider-runtime" }]
+
+[[package]]
+name = "cruxible-provider-runtime"
+version = "0.6.0"
+source = { path = "wheels/cruxible_provider_runtime-0.6.0-py3-none-any.whl" }
+dependencies = [
+    { name = "packaging" },
+    { name = "pydantic" },
+    { name = "pyyaml" },
+]
+
+[[package]]
+name = "packaging"
+version = "26.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [{ url = "https://files.pythonhosted.org/packages/packaging-26.0-py3-none-any.whl" }]
+
+[[package]]
+name = "pydantic"
+version = "2.12.5"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [{ name = "annotated-types" }]
+wheels = [{ url = "https://files.pythonhosted.org/packages/pydantic-2.12.5-py3-none-any.whl" }]
+
+[[package]]
+name = "annotated-types"
+version = "0.7.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/annotated_types-0.7.0-py3-none-any.whl" },
+]
+
+[[package]]
+name = "pyyaml"
+version = "6.0.3"
+source = { registry = "https://pypi.org/simple" }
+wheels = [{ url = "https://files.pythonhosted.org/packages/pyyaml-6.0.3-py3-none-any.whl" }]
+""",
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr(publish, "run_packager", fake_run_packager)
+    monkeypatch.setattr(publish, "_uv_step", fake_uv_step)
+    monkeypatch.setattr(
+        publish,
+        "install_provider_wheel",
+        lambda *a, **kw: pytest.fail("daemon install should not run with missing locked wheels"),
+    )
+    client = _Client({"Contract:local.increment.value@1": INC})
+    with pytest.raises(ConfigError) as refused:
+        publish.publish_provider_file(
+            client,  # type: ignore[arg-type]
+            "inst",
+            source,
+            runtime_wheel=rt,
+            offline=True,
+        )
+    message = str(refused.value)
+    for expected in (
+        "annotated-types==0.7.0",
+        "packaging==26.0",
+        "pydantic==2.12.5",
+        "pyyaml==6.0.3",
+    ):
+        assert expected in message, (expected, message)
+    assert "cruxible-provider-runtime==" not in message
+
+
 class _Client:
     """Accepted envelopes by reference; anything else is not found, as ``get`` says."""
 

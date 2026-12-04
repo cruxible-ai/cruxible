@@ -11,8 +11,7 @@ runtime wheel the publish transfers.
 from __future__ import annotations
 
 import json
-import platform
-import subprocess
+import os
 import sys
 import tomllib
 import zipfile
@@ -21,23 +20,24 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from packaging.markers import default_environment
-from packaging.tags import sys_tags
 from packaging.utils import canonicalize_name, parse_wheel_filename
+from scripts.provision_provider_wheelhouse import (
+    WHEELHOUSE_ENV,
+    load_provisioned_wheelhouse,
+    provision_wheelhouse,
+)
 
 from cruxible_client._error_base import CoreError
 from cruxible_client.contracts.cas_contracts import BodyAccessContext
 from cruxible_client.contracts.provider_installation import ProviderInstallRequest
 from cruxible_client.transport.http import CruxibleClient
 from cruxible_core.cli.provider_publish import (
-    BUILD_BACKEND,
     RUNTIME_PYTHON_ENV,
     publish_provider_file,
 )
 from cruxible_core.cli.provider_wheels import install_provider_wheel
 from cruxible_core.errors import ConfigError
 from cruxible_core.providers import package_materialization
-from cruxible_core.providers.package_materialization import ArtifactTransport, uv_executable
 from cruxible_core.runtime.playbill_manager import get_playbill_manager
 from cruxible_core.runtime.provider_runtime import PROVIDER_RUNTIME_CONFIG_PATH
 from tests.support.provider_checkout import provider_checkout_path
@@ -55,15 +55,6 @@ from tests.test_server.test_provider_installation import (  # noqa: F401 (fixtur
 pytestmark = pytest.mark.executor_only
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-RUNTIME_CLOSURE_PACKAGES = (
-    "annotated-types",
-    "packaging",
-    "pydantic",
-    "pydantic-core",
-    "pyyaml",
-    "typing-extensions",
-    "typing-inspection",
-)
 
 SOURCE = '''"""Adds {step} to n."""
 
@@ -119,135 +110,66 @@ class _OfflineWheelhouse:
     runtime_deps: tuple[Path, ...]
     build_deps: tuple[Path, ...]
     unrelated_wheel: Path
-    registry_pyyaml_package: dict[str, Any]
+    registry_packages: dict[str, dict[str, Any]]
+
+    @property
+    def registry_pyyaml_package(self) -> dict[str, Any]:
+        return self.registry_packages["pyyaml"]
 
     @property
     def all_wheels(self) -> tuple[Path, ...]:
         return (self.runtime_wheel, *self.runtime_deps, *self.build_deps, self.unrelated_wheel)
 
-    @property
-    def runtime_deps_without_pyyaml(self) -> tuple[Path, ...]:
+    def runtime_deps_without(self, *excluded: str) -> tuple[Path, ...]:
+        excluded_names = {canonicalize_name(name) for name in excluded}
         return tuple(
             path
             for path in self.runtime_deps
-            if canonicalize_name(parse_wheel_filename(path.name)[0]) != "pyyaml"
+            if canonicalize_name(parse_wheel_filename(path.name)[0]) not in excluded_names
         )
+
+    @property
+    def runtime_deps_without_pyyaml(self) -> tuple[Path, ...]:
+        return self.runtime_deps_without("pyyaml")
 
 
 @pytest.fixture(scope="session")
 def offline_wheelhouse(tmp_path_factory: pytest.TempPathFactory) -> _OfflineWheelhouse:
-    """Real runtime, transitive (pyyaml/pydantic/etc.), and build-only wheels for offline tests.
+    """Complete target-compatible runtime and build-backend wheels for offline tests.
 
-    Populated once per session before offline tests deny network access and clear
-    ``UV_CACHE_DIR``. Uses ``CRUXIBLE_PROVIDERS_CHECKOUT`` when set (as in CI)
-    and falls back to the repo's pinned ``uv.lock`` otherwise, so the offline
-    publish integration tests run unconditionally whenever the runtime is present.
+    Reuses ``CRUXIBLE_OFFLINE_WHEELHOUSE`` when provisioned by CI (via
+    ``scripts/provision_provider_wheelhouse.py``), or resolves and provisions
+    the complete target-compatible locked closure once per session from
+    ``CRUXIBLE_PROVIDERS_CHECKOUT`` / ``uv.lock`` before offline tests deny
+    network access and clear ``UV_CACHE_DIR``.
     """
 
     _require_packager()
-    from cruxible_provider_runtime import index, resolution
-    from cruxible_provider_runtime import wheels as rt_wheels
-
-    env = resolution.MarkerEnvironment(
-        id=f"{sys.platform}-{platform.machine().lower()}-cp{sys.version_info.major}{sys.version_info.minor}",
-        markers=default_environment(),
-        tags=tuple(str(tag) for tag in sys_tags()),
-    )
-    fetcher = index.ArtifactFetcher(
-        index.IndexConfig(index_urls=("https://files.pythonhosted.org/",)),
-        ArtifactTransport(),
-    )
-    uv = uv_executable()
-    directory = tmp_path_factory.mktemp("offline-publish-wheelhouse")
-    runtime_dir = directory / "runtime"
-    deps_dir = directory / "deps"
-    build_dir = directory / "build"
-    extra_dir = directory / "extra"
-    for folder in (runtime_dir, deps_dir, build_dir, extra_dir):
-        folder.mkdir()
-
-    checkout = provider_checkout_path()
-    if checkout is not None:
-        subprocess.run(
-            [
-                uv,
-                "build",
-                "--wheel",
-                "--out-dir",
-                str(runtime_dir),
-                str(checkout / "packages/cruxible-provider-runtime"),
-            ],
-            check=True,
-            capture_output=True,
+    provisioned = None
+    env_root = os.environ.get(WHEELHOUSE_ENV)
+    if env_root:
+        provisioned = load_provisioned_wheelhouse(Path(env_root))
+        assert provisioned is not None, (
+            f"{WHEELHOUSE_ENV}={env_root} is incomplete or targets another environment"
         )
-        runtime_wheel = next(runtime_dir.glob("cruxible_provider_runtime-*.whl"))
-        runtime_lock = resolution.load_uv_lock(checkout / "packages/cruxible-provider-noop/uv.lock")
-        resolved_runtime = resolution.resolve(
-            runtime_lock,
-            "cruxible-provider-noop",
-            env,
-            local_wheels={"cruxible-provider-runtime": rt_wheels.wheel_pin(runtime_wheel)},
+    if provisioned is None:
+        directory = tmp_path_factory.mktemp("offline-publish-wheelhouse")
+        provisioned = provision_wheelhouse(
+            directory,
+            providers_checkout=provider_checkout_path(),
+            repo_root=REPO_ROOT,
         )
-        runtime_deps: list[Path] = []
-        for dist in resolved_runtime.distributions:
-            if dist.name == "cruxible-provider-runtime":
-                continue
-            target = deps_dir / dist.filename
-            target.write_bytes(fetcher.fetch(dist))
-            runtime_deps.append(target)
-        source_lock = runtime_lock
-    else:
-        repo_lock = resolution.load_uv_lock(REPO_ROOT / "uv.lock")
-        runtime_pkg = next(
-            row for row in repo_lock.packages if row["name"] == "cruxible-provider-runtime"
-        )
-        runtime_dist = resolution._pick_artifact(runtime_pkg, env)
-        assert runtime_dist is not None
-        runtime_wheel = runtime_dir / runtime_dist.filename
-        runtime_wheel.write_bytes(fetcher.fetch(runtime_dist))
-        runtime_deps = []
-        for name in RUNTIME_CLOSURE_PACKAGES:
-            pkg = next(row for row in repo_lock.packages if row["name"] == name)
-            dist = resolution._pick_artifact(pkg, env)
-            assert dist is not None, f"no compatible wheel for {name} in uv.lock"
-            target = deps_dir / dist.filename
-            target.write_bytes(fetcher.fetch(dist))
-            runtime_deps.append(target)
-        source_lock = repo_lock
-
-    pyyaml_rows = [row for row in source_lock.packages if row["name"] == "pyyaml"]
-    assert pyyaml_rows, "source lock must declare a registry pyyaml entry"
-    registry_pyyaml_package = dict(pyyaml_rows[0])
-
-    # Lock the exact build backend once so cold-cache `uv build --wheel --offline`
-    # has all build-only wheels available via `--dependency`.
-    build_project = directory / "build-backend-lock"
-    build_project.mkdir()
-    (build_project / "pyproject.toml").write_text(
-        '[project]\nname = "build-backend-probe"\nversion = "0.1.0"\n'
-        f'requires-python = ">=3.11"\ndependencies = [{json.dumps(BUILD_BACKEND)}]\n'
+    assert "pyyaml" in provisioned.registry_packages, (
+        "provisioned wheelhouse must retain locked registry package metadata for pyyaml"
     )
-    subprocess.run([uv, "lock"], cwd=build_project, check=True, capture_output=True)
-    build_lock = resolution.load_uv_lock(build_project / "uv.lock")
-    resolved_build = resolution.resolve(build_lock, "build-backend-probe", env)
-    runtime_dep_names = {
-        canonicalize_name(parse_wheel_filename(path.name)[0]) for path in runtime_deps
-    }
-    build_deps: list[Path] = []
-    for dist in resolved_build.distributions:
-        if canonicalize_name(dist.name) in runtime_dep_names:
-            continue
-        target = build_dir / dist.filename
-        target.write_bytes(fetcher.fetch(dist))
-        build_deps.append(target)
-
+    extra_dir = tmp_path_factory.mktemp("offline-publish-extra")
     unrelated_wheel = _make_unrelated_wheel(extra_dir)
     return _OfflineWheelhouse(
-        runtime_wheel=runtime_wheel,
-        runtime_deps=tuple(sorted(runtime_deps, key=lambda p: p.name)),
-        build_deps=tuple(sorted(build_deps, key=lambda p: p.name)),
+        runtime_wheel=provisioned.runtime_wheel,
+        runtime_deps=provisioned.runtime_deps,
+        build_deps=provisioned.build_deps,
         unrelated_wheel=unrelated_wheel,
-        registry_pyyaml_package=registry_pyyaml_package,
+        registry_packages=provisioned.registry_packages,
     )
 
 
@@ -714,6 +636,8 @@ def _render_registry_package_toml(package: dict[str, Any]) -> str:
     for key in ("name", "version", "source"):
         if key in package:
             lines.append(f"{key} = {_format_toml_value(package[key])}")
+    if "dependencies" in package:
+        lines.append(f"dependencies = {_format_toml_value(package['dependencies'])}")
     if "sdist" in package:
         lines.append(f"sdist = {_format_toml_value(package['sdist'])}")
     if "wheels" in package:
@@ -1026,3 +950,249 @@ def test_offline_publish_missing_wheel_returns_actionable_refusal(
     assert "no supplied wheel for pyyaml" in path_msg
     assert offline_wheelhouse.runtime_wheel.name in path_msg
     assert "--dependency" in path_msg
+
+
+@pytest.mark.parametrize("offline_installer_http", [False], indirect=True)
+def test_offline_publish_and_daemon_report_complete_missing_closure_in_one_refusal(
+    offline_installer_http: tuple[Any, str, Any],
+    offline_wheelhouse: _OfflineWheelhouse,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multiple missing offline wheels are reported together in one CLI or daemon refusal."""
+
+    http, instance_id, reviewer = offline_installer_http
+    client = CruxibleClient(base_url="http://cruxible")
+    client._client = http
+    _accept(
+        http,
+        instance_id,
+        reviewer,
+        {**local_call_contract_files(), **local_call_capability_files()},
+        name="offline-closure-capability",
+    )
+
+    monkeypatch.setenv(RUNTIME_PYTHON_ENV, sys.executable)
+    cold_cache = tmp_path / "cold-uv-cache"
+    _deny_network(monkeypatch, cold_cache)
+
+    source = tmp_path / "offline_closure_missing.py"
+    source.write_text(SOURCE.format(step=7))
+
+    # 1. Cold CLI `provider publish --offline` missing multiple runtime deps AND build backend
+    # reports all knowable missing distributions in ONE ConfigError.
+    with pytest.raises(ConfigError) as refused_cli_cold:
+        publish_provider_file(
+            client,
+            instance_id,
+            source,
+            runtime_wheel=offline_wheelhouse.runtime_wheel,
+            dependency_wheels=(
+                offline_wheelhouse.runtime_deps_without(
+                    "packaging",
+                    "pydantic",
+                    "pydantic-core",
+                    "pyyaml",
+                    "typing-extensions",
+                    "typing-inspection",
+                )
+            ),
+            offline=True,
+        )
+    cli_cold_msg = str(refused_cli_cold.value)
+    assert "uv lock failed" in cli_cold_msg
+    for expected_pkg in (
+        "packaging",
+        "pydantic",
+        "pydantic-core",
+        "pyyaml",
+        "typing-extensions",
+        "typing-inspection",
+        "hatchling",
+    ):
+        assert expected_pkg in cli_cold_msg, (expected_pkg, cli_cold_msg)
+    assert "annotated-types" not in cli_cold_msg.split("Supplied wheels:")[0]
+
+    # 2. Cold CLI packager path (CRUXIBLE_PROVIDER_RUNTIME_PYTHON unset, uv run --offline)
+    # also reports all knowable missing distributions in ONE ConfigError.
+    monkeypatch.delenv(RUNTIME_PYTHON_ENV, raising=False)
+    with pytest.raises(ConfigError) as refused_packager:
+        publish_provider_file(
+            client,
+            instance_id,
+            source,
+            runtime_wheel=offline_wheelhouse.runtime_wheel,
+            dependency_wheels=offline_wheelhouse.runtime_deps_without("pyyaml", "packaging"),
+            offline=True,
+        )
+    packager_msg = str(refused_packager.value)
+    assert "pyyaml" in packager_msg
+    assert "packaging" in packager_msg
+    assert "hatchling" in packager_msg
+    monkeypatch.setenv(RUNTIME_PYTHON_ENV, sys.executable)
+
+    # 3. Cold `uv build --wheel --offline` missing multiple build-backend wheels (hatchling
+    # supplied without its transitive build deps, or build deps omitted) reports them together.
+    hatchling_only = tuple(
+        path
+        for path in offline_wheelhouse.build_deps
+        if canonicalize_name(parse_wheel_filename(path.name)[0]) == "hatchling"
+    )
+    assert hatchling_only
+    with pytest.raises(ConfigError) as refused_build:
+        publish_provider_file(
+            client,
+            instance_id,
+            source,
+            runtime_wheel=offline_wheelhouse.runtime_wheel,
+            dependency_wheels=(*offline_wheelhouse.runtime_deps, *hatchling_only),
+            offline=True,
+        )
+    build_msg = str(refused_build.value)
+    assert "uv build --wheel failed" in build_msg
+    for expected_build_dep in ("pathspec", "pluggy", "trove-classifiers"):
+        assert expected_build_dep in build_msg, (expected_build_dep, build_msg)
+
+    # Produce a valid baseline offline wheel and lock to test daemon materialization refusals.
+    captured_requests: list[ProviderInstallRequest] = []
+    original_install = client.install_provider
+
+    def record_install(inst: str, req: ProviderInstallRequest) -> Any:
+        captured_requests.append(req)
+        return original_install(inst, req)
+
+    monkeypatch.setattr(client, "install_provider", record_install)
+    baseline = publish_provider_file(
+        client,
+        instance_id,
+        source,
+        runtime_wheel=offline_wheelhouse.runtime_wheel,
+        dependency_wheels=offline_wheelhouse.all_wheels,
+        offline=True,
+    )
+    assert baseline.install.status == "ready"
+    install_req = captured_requests[-1]
+    assert install_req.wheel is not None and install_req.lock_digest is not None
+
+    instance = get_playbill_manager().get(instance_id)
+    access = BodyAccessContext(principal_id="test", can_read_body=True)
+    wheel_file = tmp_path / install_req.wheel.filename
+    wheel_file.write_bytes(instance.body_store().read(install_req.wheel.digest, access=access))
+    local_lock_text = (
+        instance.body_store().read(install_req.lock_digest, access=access).decode("utf-8")
+    )
+
+    # 4. Daemon offline resolution with MULTIPLE path-locked wheels omitted lists ALL of them
+    # in ONE cruxible.provider.offline_artifact_missing refusal.
+    only_runtime_and_annotated = (
+        offline_wheelhouse.runtime_wheel,
+        *offline_wheelhouse.runtime_deps_without(
+            "packaging",
+            "pydantic",
+            "pydantic-core",
+            "pyyaml",
+            "typing-extensions",
+            "typing-inspection",
+        ),
+    )
+    path_lock = tmp_path / "multi-path.uv.lock"
+    path_lock.write_text(local_lock_text, encoding="utf-8")
+    with pytest.raises(CoreError) as refused_daemon_path:
+        install_provider_wheel(
+            client,
+            instance_id,
+            wheel=wheel_file,
+            lock=path_lock,
+            dependency_wheels=only_runtime_and_annotated,
+            offline=True,
+        )
+    assert getattr(refused_daemon_path.value, "error_code", None) == (
+        "cruxible.provider.offline_artifact_missing"
+    )
+    daemon_path_msg = str(refused_daemon_path.value)
+    for expected_pkg in (
+        "packaging==",
+        "pydantic==",
+        "pydantic-core==",
+        "pyyaml==",
+        "typing-extensions==",
+        "typing-inspection==",
+    ):
+        assert expected_pkg in daemon_path_msg, (expected_pkg, daemon_path_msg)
+    assert "annotated-types==" not in daemon_path_msg
+
+    # 5. Daemon offline materialization with MULTIPLE registry-locked wheels omitted lists ALL
+    # of them in ONE cruxible.provider.offline_artifact_missing refusal.
+    multi_registry_text = local_lock_text
+    for pkg_name in ("annotated-types", "packaging", "pyyaml"):
+        multi_registry_text = _replace_package_in_lock(
+            multi_registry_text,
+            pkg_name,
+            _render_registry_package_toml(offline_wheelhouse.registry_packages[pkg_name]),
+        )
+    registry_lock = tmp_path / "multi-registry.uv.lock"
+    registry_lock.write_text(multi_registry_text, encoding="utf-8")
+    with pytest.raises(CoreError) as refused_daemon_registry:
+        install_provider_wheel(
+            client,
+            instance_id,
+            wheel=wheel_file,
+            lock=registry_lock,
+            dependency_wheels=(
+                offline_wheelhouse.runtime_wheel,
+                *offline_wheelhouse.runtime_deps_without("annotated-types", "packaging", "pyyaml"),
+            ),
+            offline=True,
+        )
+    assert getattr(refused_daemon_registry.value, "error_code", None) == (
+        "cruxible.provider.offline_artifact_missing"
+    )
+    daemon_registry_msg = str(refused_daemon_registry.value)
+    for expected_pkg in ("annotated-types==", "packaging==", "pyyaml=="):
+        assert expected_pkg in daemon_registry_msg, (expected_pkg, daemon_registry_msg)
+    assert "pydantic==" not in daemon_registry_msg
+
+    # 6. Mixed lock (missing path-locked pydantic-core + missing registry-locked packaging/pyyaml
+    # + non-target-compatible marker dependency) reports all target-compatible gaps together
+    # and excludes non-target-compatible dependencies.
+    mixed_text = local_lock_text
+    for pkg_name in ("packaging", "pyyaml"):
+        mixed_text = _replace_package_in_lock(
+            mixed_text,
+            pkg_name,
+            _render_registry_package_toml(offline_wheelhouse.registry_packages[pkg_name]),
+        )
+    # Inject a non-target-compatible marker dependency onto cruxible-provider-runtime.
+    mixed_text = mixed_text.replace(
+        '{ name = "pyyaml" },',
+        (
+            '{ name = "pyyaml" },\n'
+            '    { name = "non-target-os-only", marker = "sys_platform == \'nonexistent-os\'" },'
+        ),
+        1,
+    )
+    mixed_text += (
+        '\n[[package]]\nname = "non-target-os-only"\nversion = "1.0.0"\n'
+        'source = { path = "wheels/non_target_os_only-1.0.0-py3-none-any.whl" }\n'
+    )
+    mixed_lock = tmp_path / "mixed-marker.uv.lock"
+    mixed_lock.write_text(mixed_text, encoding="utf-8")
+    with pytest.raises(CoreError) as refused_mixed:
+        install_provider_wheel(
+            client,
+            instance_id,
+            wheel=wheel_file,
+            lock=mixed_lock,
+            dependency_wheels=(
+                offline_wheelhouse.runtime_wheel,
+                *offline_wheelhouse.runtime_deps_without("packaging", "pydantic-core", "pyyaml"),
+            ),
+            offline=True,
+        )
+    assert getattr(refused_mixed.value, "error_code", None) == (
+        "cruxible.provider.offline_artifact_missing"
+    )
+    mixed_msg = str(refused_mixed.value)
+    for expected_pkg in ("packaging==", "pydantic-core==", "pyyaml=="):
+        assert expected_pkg in mixed_msg, (expected_pkg, mixed_msg)
+    assert "non-target-os-only" not in mixed_msg

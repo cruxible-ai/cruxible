@@ -198,6 +198,28 @@ def test_offline_artifact_transport_blocks_network_and_allows_local_custody(
     assert "cruxible_provider_runtime-0.6.0-py3-none-any.whl" in detail
     assert "--dependency" in detail
 
+    multi_refusal = materialization._offline_artifact_refusal(
+        contexts=(
+            materialization.OfflineArtifactContext(
+                package="pyyaml",
+                version="6.0.3",
+                lock_entry="source=registry=https://pypi.org/simple",
+            ),
+            materialization.OfflineArtifactContext(
+                package="packaging",
+                version="26.0",
+                lock_entry="source=path=wheels/packaging-26.0-py3-none-any.whl",
+            ),
+        ),
+        supplied_wheels=("cruxible_provider_runtime-0.6.0-py3-none-any.whl",),
+    )
+    assert multi_refusal.error_code == "cruxible.provider.offline_artifact_missing"
+    multi_detail = str(multi_refusal)
+    assert "2 missing or incompatible locked distributions" in multi_detail
+    assert "packaging==26.0" in multi_detail
+    assert "pyyaml==6.0.3" in multi_detail
+    assert "cruxible_provider_runtime-0.6.0-py3-none-any.whl" in multi_detail
+
 
 def test_offline_install_by_name_skips_remote_index_when_local_file_index_is_configured(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

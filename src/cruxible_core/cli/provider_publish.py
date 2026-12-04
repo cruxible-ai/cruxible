@@ -23,8 +23,10 @@ file the same one.
 
 from __future__ import annotations
 
+import email.parser
 import hashlib
 import importlib
+import importlib.metadata
 import importlib.util
 import json
 import os
@@ -33,11 +35,16 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import zipfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from packaging.markers import InvalidMarker, Marker, default_environment
+from packaging.requirements import InvalidRequirement, Requirement
+from packaging.specifiers import SpecifierSet
+from packaging.tags import sys_tags
 from packaging.utils import InvalidWheelFilename, canonicalize_name, parse_wheel_filename
 from packaging.version import InvalidVersion, Version
 
@@ -604,6 +611,311 @@ def _locked_runtime_packages(
     return packages
 
 
+def _wheel_metadata_info(
+    path: Path, *, host_tags: set[str]
+) -> tuple[Version | None, bool, tuple[str, ...]]:
+    """Read version, host tag compatibility, and Requires-Dist headers from one wheel."""
+
+    try:
+        _, version, _, wheel_tags = parse_wheel_filename(path.name)
+    except InvalidWheelFilename:
+        return None, False, ()
+    compatible = any(str(tag) in host_tags for tag in wheel_tags)
+    requires: tuple[str, ...] = ()
+    try:
+        with zipfile.ZipFile(path) as archive:
+            metadata_members = [
+                name for name in archive.namelist() if name.endswith(".dist-info/METADATA")
+            ]
+            if metadata_members:
+                parsed = email.parser.Parser().parsestr(
+                    archive.read(metadata_members[0]).decode("utf-8", "replace")
+                )
+                requires = tuple(parsed.get_all("Requires-Dist") or ())
+    except (OSError, zipfile.BadZipFile, KeyError):
+        pass
+    return version, compatible, requires
+
+
+def _marker_matches(
+    marker_text: str | None,
+    env_markers: Mapping[str, str],
+    *,
+    extras: Sequence[str] = ("",),
+) -> bool:
+    if not marker_text:
+        return True
+    try:
+        marker = Marker(marker_text)
+    except InvalidMarker:
+        return True
+    return any(marker.evaluate({**env_markers, "extra": extra}) for extra in extras)
+
+
+def _installed_requires_for_specifier(
+    pkg_name: str, specifier: SpecifierSet
+) -> tuple[str, ...] | None:
+    """Return installed Requires-Dist for ``pkg_name`` when its version satisfies ``specifier``."""
+
+    try:
+        dist = importlib.metadata.distribution(pkg_name)
+        installed_version = Version(dist.version)
+    except (importlib.metadata.PackageNotFoundError, InvalidVersion):
+        return None
+    if specifier and installed_version not in specifier:
+        return None
+    return tuple(dist.requires or ())
+
+
+def _default_marker_env(env_markers: Mapping[str, str] | None) -> dict[str, str]:
+    if env_markers is not None:
+        return dict(env_markers)
+    return {str(key): str(value) for key, value in default_environment().items()}
+
+
+def _knowable_missing_for_roots(
+    *,
+    root_requirements: Sequence[str],
+    local_by_name: Mapping[str, Path],
+    env_markers: Mapping[str, str] | None = None,
+    host_tags: set[str] | None = None,
+) -> dict[str, str]:
+    """Collect every knowable target-compatible missing or incompatible wheel from requirements."""
+
+    markers = _default_marker_env(env_markers)
+    tags = {str(tag) for tag in sys_tags()} if host_tags is None else host_tags
+    wheel_cache: dict[str, tuple[Version | None, bool, tuple[str, ...]]] = {}
+    queue: list[tuple[str, SpecifierSet, frozenset[str]]] = []
+    for raw in root_requirements:
+        try:
+            req = Requirement(raw)
+        except InvalidRequirement:
+            continue
+        if req.marker is not None and not req.marker.evaluate({**markers, "extra": ""}):
+            continue
+        queue.append((canonicalize_name(req.name), req.specifier, frozenset(req.extras)))
+
+    expanded: set[tuple[str, frozenset[str]]] = set()
+    specifiers: dict[str, SpecifierSet] = {}
+    problems: dict[str, str] = {}
+
+    while queue:
+        pkg_name, specifier, extras = queue.pop()
+        if specifier:
+            specifiers[pkg_name] = (
+                specifiers[pkg_name] & specifier if pkg_name in specifiers else specifier
+            )
+        else:
+            specifiers.setdefault(pkg_name, SpecifierSet())
+        local_path = local_by_name.get(pkg_name)
+        requires_dist: tuple[str, ...] = ()
+        if local_path is not None:
+            info = wheel_cache.get(pkg_name)
+            if info is None:
+                info = _wheel_metadata_info(local_path, host_tags=tags)
+                wheel_cache[pkg_name] = info
+            wheel_version, compatible, requires_dist = info
+            if not compatible:
+                problems[pkg_name] = f"supplied wheel {local_path.name} is incompatible with host"
+            elif wheel_version is not None and specifier and wheel_version not in specifier:
+                problems[pkg_name] = (
+                    f"supplied wheel {local_path.name} ({wheel_version}) does not satisfy "
+                    f"{specifier}"
+                )
+        else:
+            problems.setdefault(pkg_name, "missing local wheel")
+            installed_requires = _installed_requires_for_specifier(pkg_name, specifiers[pkg_name])
+            if installed_requires is not None:
+                requires_dist = installed_requires
+
+        if (pkg_name, extras) in expanded:
+            continue
+        expanded.add((pkg_name, extras))
+        active_extras = ("",) if not extras else ("", *sorted(extras))
+        for raw_req in requires_dist:
+            try:
+                child = Requirement(raw_req)
+            except InvalidRequirement:
+                continue
+            if child.marker is not None and not any(
+                child.marker.evaluate({**markers, "extra": extra}) for extra in active_extras
+            ):
+                continue
+            queue.append((canonicalize_name(child.name), child.specifier, frozenset(child.extras)))
+
+    formatted: dict[str, str] = {}
+    for pkg_name in sorted(problems):
+        spec = str(specifiers.get(pkg_name, ""))
+        label = f"{pkg_name}{spec}" if spec else pkg_name
+        reason = problems[pkg_name]
+        formatted[pkg_name] = label if reason == "missing local wheel" else f"{label} ({reason})"
+    return formatted
+
+
+def _knowable_offline_missing_distributions(
+    *,
+    runtime_requirements: Sequence[str],
+    local_by_name: Mapping[str, Path],
+    include_build_backend: bool = False,
+    env_markers: Mapping[str, str] | None = None,
+    host_tags: set[str] | None = None,
+) -> tuple[str, ...]:
+    """Return every knowable missing/incompatible distribution for an offline publish failure."""
+
+    markers = _default_marker_env(env_markers)
+    tags = {str(tag) for tag in sys_tags()} if host_tags is None else host_tags
+    runtime_missing = _knowable_missing_for_roots(
+        root_requirements=runtime_requirements,
+        local_by_name=local_by_name,
+        env_markers=markers,
+        host_tags=tags,
+    )
+    if not include_build_backend:
+        return tuple(runtime_missing[name] for name in sorted(runtime_missing))
+    build_missing = _knowable_missing_for_roots(
+        root_requirements=(BUILD_BACKEND,),
+        local_by_name=local_by_name,
+        env_markers=markers,
+        host_tags=tags,
+    )
+    combined: dict[str, str] = dict(runtime_missing)
+    for pkg_name, entry in build_missing.items():
+        if pkg_name not in combined:
+            combined[pkg_name] = f"{entry} [build backend]"
+    return tuple(combined[name] for name in sorted(combined))
+
+
+def _pick_lock_wheel_filename(row: Mapping[str, Any], *, host_tags: set[str]) -> str | None:
+    for wheel in row.get("wheels") or ():
+        if not isinstance(wheel, Mapping):
+            continue
+        url = str(wheel.get("url", ""))
+        filename = url.rsplit("/", 1)[-1]
+        try:
+            _, _, _, wheel_tags = parse_wheel_filename(filename)
+        except InvalidWheelFilename:
+            continue
+        if any(str(tag) in host_tags for tag in wheel_tags):
+            return filename
+    return None
+
+
+def _locked_closure_missing_distributions(
+    lock_path: Path,
+    *,
+    distribution: str,
+    local_by_name: Mapping[str, Path],
+    env_markers: Mapping[str, str] | None = None,
+    host_tags: set[str] | None = None,
+) -> tuple[str, ...]:
+    """Walk the target-compatible locked closure of ``uv.lock`` for unsatisfied offline wheels."""
+
+    markers = _default_marker_env(env_markers)
+    tags = {str(tag) for tag in sys_tags()} if host_tags is None else host_tags
+    document = tomllib.loads(lock_path.read_text(encoding="utf-8"))
+    entries: dict[str, list[dict[str, Any]]] = {}
+    for row in document.get("package", []):
+        if isinstance(row, dict) and "name" in row:
+            entries.setdefault(canonicalize_name(str(row["name"])), []).append(row)
+    root_key = canonicalize_name(distribution)
+    if root_key not in entries:
+        return ()
+
+    queue: list[tuple[str, frozenset[str]]] = [(root_key, frozenset())]
+    seen: set[tuple[str, frozenset[str]]] = set()
+    checked: set[str] = set()
+    missing: dict[str, str] = {}
+
+    while queue:
+        pkg_name, selected = queue.pop()
+        if (pkg_name, selected) in seen:
+            continue
+        seen.add((pkg_name, selected))
+        candidates = entries.get(pkg_name)
+        if not candidates:
+            missing.setdefault(pkg_name, f"{pkg_name} (absent from uv.lock)")
+            continue
+        if len(candidates) == 1:
+            package = candidates[0]
+        else:
+            matching = [
+                candidate
+                for candidate in candidates
+                if any(
+                    _marker_matches(str(marker), markers)
+                    for marker in candidate.get("resolution-markers", ())
+                )
+            ]
+            if len(matching) != 1:
+                continue
+            package = matching[0]
+        optional = package.get("optional-dependencies") or {}
+        dep_rows: list[Mapping[str, Any]] = list(package.get("dependencies") or ())
+        for extra in sorted(selected):
+            dep_rows.extend(optional.get(extra) or ())
+        for dependency in dep_rows:
+            if not _marker_matches(dependency.get("marker"), markers):
+                continue
+            queue.append(
+                (
+                    canonicalize_name(str(dependency["name"])),
+                    frozenset(dependency.get("extra") or ()),
+                )
+            )
+        if pkg_name == root_key or pkg_name in checked:
+            continue
+        checked.add(pkg_name)
+        version = str(package.get("version") or "")
+        label = f"{pkg_name}=={version}" if version else pkg_name
+        local_path = local_by_name.get(pkg_name)
+        locked_source = package.get("source")
+        if local_path is None:
+            expected_filename = _pick_lock_wheel_filename(package, host_tags=tags)
+            missing[pkg_name] = (
+                f"{label} (expected wheel {expected_filename})" if expected_filename else label
+            )
+            continue
+        if (
+            not isinstance(locked_source, dict)
+            or "registry" in locked_source
+            or "path" not in locked_source
+        ):
+            missing[pkg_name] = (
+                f"{label} (uv lock did not bind local wheel {local_path.name} as a local path "
+                f"source: {locked_source!r})"
+            )
+            continue
+        wheel_version, compatible, _ = _wheel_metadata_info(local_path, host_tags=tags)
+        if not compatible:
+            missing[pkg_name] = (
+                f"{label} (supplied wheel {local_path.name} is incompatible with host)"
+            )
+        elif version and wheel_version is not None and str(wheel_version) != version:
+            missing[pkg_name] = (
+                f"{label} (supplied wheel {local_path.name} has version {wheel_version})"
+            )
+    return tuple(missing[name] for name in sorted(missing))
+
+
+def _offline_missing_wheels_error(
+    *,
+    what: str,
+    missing: Sequence[str],
+    local_by_name: Mapping[str, Path],
+    detail: str = "",
+) -> ConfigError:
+    supplied = ", ".join(sorted(path.name for path in local_by_name.values())) or "none"
+    base = (
+        f"{what} failed: offline publish is missing {len(missing)} required local wheel(s): "
+        f"{', '.join(missing)}. Supplied wheels: {supplied}. "
+        "Supply compatible local wheels for all missing distributions via --dependency "
+        "(or --runtime-wheel for cruxible-provider-runtime), or retry without --offline."
+    )
+    if detail:
+        return ConfigError(f"{base} Detail: {detail}")
+    return ConfigError(base)
+
+
 def publish_provider_file(  # noqa: PLR0913
     client: CruxibleClient,
     instance_id: str,
@@ -653,12 +965,33 @@ def publish_provider_file(  # noqa: PLR0913
             offline=offline,
             find_links=staged_wheels,
         )
-        described = run_packager(
-            command,
-            ("describe", str(file), "--module-name", module_name),
-            file=file,
-            cwd=root,
-        )
+        try:
+            described = run_packager(
+                command,
+                ("describe", str(file), "--module-name", module_name),
+                file=file,
+                cwd=root,
+            )
+        except ConfigError as exc:
+            if (
+                offline
+                and len(command) >= 2
+                and command[1] == "run"
+                and str(exc).startswith("the provider runtime's packager failed")
+            ):
+                missing = _knowable_offline_missing_distributions(
+                    runtime_requirements=(RUNTIME_REQUIREMENT,),
+                    local_by_name=local_by_name,
+                    include_build_backend=True,
+                )
+                if missing:
+                    raise _offline_missing_wheels_error(
+                        what="provider runtime packager",
+                        missing=missing,
+                        local_by_name=local_by_name,
+                        detail=str(exc),
+                    ) from exc
+            raise
         operations = described.get("operations") or ()
         pool = instance_pool(client, instance_id, operations, given).document()
         chosen = (
@@ -715,7 +1048,27 @@ def publish_provider_file(  # noqa: PLR0913
             )
         )
         offline_flag = ("--offline",) if offline else ()
-        _uv_step(("lock", *offline_flag), cwd=project, what="uv lock")
+
+        def _lock_project() -> None:
+            try:
+                _uv_step(("lock", *offline_flag), cwd=project, what="uv lock")
+            except ConfigError as exc:
+                if offline:
+                    missing = _knowable_offline_missing_distributions(
+                        runtime_requirements=(requirement,),
+                        local_by_name=local_by_name,
+                        include_build_backend=True,
+                    )
+                    if missing:
+                        raise _offline_missing_wheels_error(
+                            what="uv lock",
+                            missing=missing,
+                            local_by_name=local_by_name,
+                            detail=str(exc),
+                        ) from exc
+                raise
+
+        _lock_project()
         lock_path = project / "uv.lock"
         locked_packages = _locked_runtime_packages(lock_path, distribution=distribution)
         used_constraints = {
@@ -737,8 +1090,20 @@ def publish_provider_file(  # noqa: PLR0913
                     constraint_wheels=used_constraints,
                 )
             )
-            _uv_step(("lock", *offline_flag), cwd=project, what="uv lock")
+            _lock_project()
             locked_packages = _locked_runtime_packages(lock_path, distribution=distribution)
+        if offline:
+            locked_missing = _locked_closure_missing_distributions(
+                lock_path,
+                distribution=distribution,
+                local_by_name=local_by_name,
+            )
+            if locked_missing:
+                raise _offline_missing_wheels_error(
+                    what="uv lock",
+                    missing=locked_missing,
+                    local_by_name=local_by_name,
+                )
         transferred: list[Path] = []
         for pkg_name, path in local_by_name.items():
             rows = locked_packages.get(pkg_name)
@@ -757,11 +1122,27 @@ def publish_provider_file(  # noqa: PLR0913
                     )
             transferred.append(path)
         build_links = ("--find-links", str(wheels)) if local_by_name else ()
-        _uv_step(
-            ("build", "--wheel", *offline_flag, *build_links, "--out-dir", str(root / "dist")),
-            cwd=project,
-            what="uv build --wheel",
-        )
+        try:
+            _uv_step(
+                ("build", "--wheel", *offline_flag, *build_links, "--out-dir", str(root / "dist")),
+                cwd=project,
+                what="uv build --wheel",
+            )
+        except ConfigError as exc:
+            if offline:
+                missing_build = _knowable_offline_missing_distributions(
+                    runtime_requirements=(BUILD_BACKEND,),
+                    local_by_name=local_by_name,
+                    include_build_backend=False,
+                )
+                if missing_build:
+                    raise _offline_missing_wheels_error(
+                        what="uv build --wheel",
+                        missing=missing_build,
+                        local_by_name=local_by_name,
+                        detail=str(exc),
+                    ) from exc
+            raise
         (wheel,) = tuple((root / "dist").glob("*.whl")) or (None,)
         if wheel is None:
             raise ConfigError("uv build --wheel produced no wheel")
