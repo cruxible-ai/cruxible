@@ -4783,8 +4783,9 @@ class ProcedureExecutor:
             # A derive is pure computation: the provider's declared word (D-R37 b5).
             raise _RunRefusal(
                 "provider_effect_declaration_mismatch",
-                f"call {node.node_id!r} produces a derived Capture, so its operation must "
-                "declare effect: pure.",
+                f"call {node.node_id!r} produces a derived Capture, so its operation "
+                f"{occurrence.operation.name!r} must declare effect: pure "
+                f"(declares effect: {occurrence.operation.effect}).",
                 node_id=node.node_id,
             )
         derivation = (
@@ -7581,16 +7582,47 @@ class ProcedureExecutor:
         slots = _capture_input_fields(contract)
         if not slots:
             return payload
-        if occurrence.operation.effect != "pure" or not any(
-            _is_derived_contract(self.capture_contracts.get(digest))
-            for digest in occurrence.capture_contracts.values()
-        ):
+        if occurrence.operation.effect != "pure":
             raise _RunRefusal(
                 "provider_effect_declaration_mismatch",
-                "Only a derive receives Capture inputs: an operation declaring effect: pure "
-                "whose call takes a derived CaptureKind.",
+                f"call {node_id!r} receives Capture inputs, so its operation "
+                f"{occurrence.operation.name!r} must declare effect: pure "
+                f"(declares effect: {occurrence.operation.effect}).",
                 node_id=node_id,
             )
+        if not occurrence.capture_contracts:
+            listed_inputs = ", ".join(sorted(slots))
+            raise _RunRefusal(
+                "provider_effect_declaration_mismatch",
+                f"call {node_id!r} receives Capture inputs ({listed_inputs}), so it must "
+                "produce at least one Capture output whose CaptureContract declares "
+                "epistemic_grade 'derived', but this call declares no capture outputs.",
+                node_id=node_id,
+                details={
+                    "capture_inputs": sorted(slots),
+                    "expected_grade": "derived",
+                },
+            )
+        for field, digest in sorted(occurrence.capture_contracts.items()):
+            out_contract = self.capture_contracts.get(digest)
+            if not _is_derived_contract(out_contract):
+                contract_name = out_contract.identity.name if out_contract is not None else digest
+                actual_grade = (
+                    out_contract.epistemic_grade if out_contract is not None else "unknown"
+                )
+                raise _RunRefusal(
+                    "provider_effect_declaration_mismatch",
+                    f"call {node_id!r} receives Capture inputs, so capture output field "
+                    f"{field!r} (CaptureContract {contract_name!r}) must declare "
+                    f"epistemic_grade 'derived', but declares {actual_grade!r}.",
+                    node_id=node_id,
+                    details={
+                        "field": field,
+                        "capture_contract": contract_name,
+                        "actual_grade": actual_grade,
+                        "expected_grade": "derived",
+                    },
+                )
         resolved = dict(payload)
         for field, (kind, listed) in slots.items():
             value = payload.get(field)

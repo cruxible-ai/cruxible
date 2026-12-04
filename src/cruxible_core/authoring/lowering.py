@@ -237,7 +237,7 @@ from cruxible_client.contracts.query.definitions import (
     query_enum_comparison_problem,
     render_query_definition,
 )
-from cruxible_client.contracts.repairs import HandEditRepair
+from cruxible_client.contracts.repairs import HandEditInstruction, HandEditRepair
 from cruxible_client.contracts.runbooks import runbook_path
 from cruxible_client.contracts.semantic import ContentSpan, SemanticAddress, SourceMapping
 from cruxible_client.contracts.shapes import (
@@ -3562,6 +3562,45 @@ def _render_line_member(
         if not slots
         else cast(Any, resolve_provider)(slots, dict(payload.bindings), dict(payload.secrets))
     )
+    if bindings and not payload.retire:
+        from cruxible_client.contracts.procedures.line_specs import (
+            line_derive_output_grade_problem,
+            with_repair,
+        )
+        from cruxible_core.providers.operation_index import (
+            line_child_definitions,
+            tree_build_reader,
+        )
+
+        parsed_capture_contracts: dict[str, Any] = {}
+
+        def _capture_contract(name: str) -> Any:
+            if name not in parsed_capture_contracts:
+                cc_path = capture_contract_path(name)
+                cc_content = tree.get(cc_path)
+                parsed_capture_contracts[name] = (
+                    None if cc_content is None else parse_capture_contract(cc_content, path=cc_path)
+                )
+            return parsed_capture_contracts[name]
+
+        grade_problem = line_derive_output_grade_problem(
+            procedure.definition,
+            bindings,
+            builds=tree_build_reader(tree),
+            capture_contracts=_capture_contract,
+            child=line_child_definitions(procedure.definition, child),
+        )
+        if grade_problem is not None:
+            code, message, required_change = grade_problem
+            raise RequestRefusedError(
+                code,
+                with_repair(message, required_change),
+                repair=HandEditRepair(
+                    hand_edit=HandEditInstruction(
+                        target="bindings", required_change=required_change
+                    )
+                ),
+            )
     if any(getattr(item, "secrets", None) for item in bindings.values()) and not admits_v9:
         _refuse(
             "cruxible.authoring.line_secrets_requires_compiler_upgrade",

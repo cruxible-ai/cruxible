@@ -977,9 +977,15 @@ def _accepted_procedure(
 
         selected = dict(bindings or {})
         if bindings is None:
-            from cruxible_client.contracts.procedures.line_specs import slot_needs
+            from cruxible_client.contracts.procedures.line_specs import (
+                line_derive_output_grade_problem,
+                slot_needs,
+                with_repair,
+            )
+            from cruxible_client.contracts.repairs import HandEditInstruction, HandEditRepair
             from cruxible_core.capabilities.artifact import BUILTIN_CAPABILITY_NAMES
             from cruxible_core.capabilities.lookup import capability_in_projection
+            from cruxible_core.errors import RequestRefusedError
             from cruxible_core.providers.operation_index import (
                 memoized_slot_fitter,
                 projection_build_reader,
@@ -987,6 +993,7 @@ def _accepted_procedure(
                 resolve_slot_bindings,
             )
 
+            builds = projection_build_reader(projection.typed)
             selected = resolve_slot_bindings(
                 projection.typed.connection,
                 slot_needs(
@@ -996,8 +1003,28 @@ def _accepted_procedure(
                 ),
                 dict(requested_bindings or {}),
                 fitter=memoized_slot_fitter(projection_capability_side(projection.typed)),
-                builds=projection_build_reader(projection.typed),
+                builds=builds,
             )
+            if selected:
+                grade_problem = line_derive_output_grade_problem(
+                    procedure.definition,
+                    selected,
+                    builds=builds,
+                    capture_contracts=lambda cc_name: projection.typed.source(
+                        f"CaptureContract:{cc_name}"
+                    ),
+                )
+                if grade_problem is not None:
+                    code, message, required_change = grade_problem
+                    raise RequestRefusedError(
+                        code,
+                        with_repair(message, required_change),
+                        repair=HandEditRepair(
+                            hand_edit=HandEditInstruction(
+                                target="bindings", required_change=required_change
+                            )
+                        ),
+                    )
         return bind_procedure_references(accepted, lookup=lookup, bindings=selected)
 
 
@@ -1011,8 +1038,15 @@ def direct_run_slot_bindings(
 ) -> dict[str, LineBinding]:
     """A direct run's ephemeral bindings for every slot, its invoked children's included."""
 
+    from cruxible_client.contracts.procedures.line_specs import (
+        line_derive_output_grade_problem,
+        with_repair,
+    )
+    from cruxible_client.contracts.repairs import HandEditInstruction, HandEditRepair
     from cruxible_core.capabilities.lookup import capability_in_projection
+    from cruxible_core.errors import RequestRefusedError
     from cruxible_core.providers.operation_index import (
+        line_child_definitions,
         line_slot_map,
         memoized_slot_fitter,
         projection_build_reader,
@@ -1029,7 +1063,9 @@ def direct_run_slot_bindings(
             source = projection.typed.source(identity.qualified)
             return None if source is None else source.definition
 
-        return resolve_slot_bindings(
+        builds = projection_build_reader(projection.typed)
+        children = line_child_definitions(procedure.definition, child)
+        resolved = resolve_slot_bindings(
             projection.typed.connection,
             line_slot_map(
                 procedure.definition,
@@ -1038,9 +1074,31 @@ def direct_run_slot_bindings(
             ),
             requested,
             fitter=memoized_slot_fitter(projection_capability_side(projection.typed)),
-            builds=projection_build_reader(projection.typed),
+            builds=builds,
             requested_secrets=requested_secrets,
         )
+        if resolved:
+            grade_problem = line_derive_output_grade_problem(
+                procedure.definition,
+                resolved,
+                builds=builds,
+                capture_contracts=lambda cc_name: projection.typed.source(
+                    f"CaptureContract:{cc_name}"
+                ),
+                child=children,
+            )
+            if grade_problem is not None:
+                code, message, required_change = grade_problem
+                raise RequestRefusedError(
+                    code,
+                    with_repair(message, required_change),
+                    repair=HandEditRepair(
+                        hand_edit=HandEditInstruction(
+                            target="bindings", required_change=required_change
+                        )
+                    ),
+                )
+        return resolved
 
 
 def _line_shape_at(

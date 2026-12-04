@@ -55,6 +55,7 @@ from cruxible_client.contracts.capability_fit import (
 from cruxible_client.contracts.capture_layouts import DeclaredCaptureKind
 from cruxible_client.contracts.captures import (
     CaptureContract,
+    CaptureContractAny,
     CaptureContractV1,
     NamedCaptureContract,
 )
@@ -82,7 +83,12 @@ from cruxible_client.contracts.procedures.trigger_rules import (
 from cruxible_client.contracts.procedures.windows import (
     CaptureEventNameSelector,
 )
-from cruxible_client.contracts.provider_operations import ContractLookup, LineBinding
+from cruxible_client.contracts.provider_operations import (
+    ContractLookup,
+    LineBinding,
+    capture_fields,
+    capture_list_fields,
+)
 from cruxible_client.contracts.provider_registration import DeclaredOperation, ProviderDeclares
 from cruxible_client.contracts.providers import AcceptedProvider, ProviderV2
 from cruxible_client.contracts.semantic import SemanticAddress
@@ -433,6 +439,11 @@ class SlotNeed(_StrictLineModel):
 #: A binding across the builtin boundary (ruling B1): a builtin capability slot bound
 #: to another build, or core's builtin bound to a slot naming any other capability.
 LINE_BINDING_BUILTIN_MISMATCH = "cruxible.line.binding_builtin_mismatch"
+
+#: A call whose bound operation receives Capture inputs (``capture<K>`` or
+#: ``list<capture<K>>``) must commit every capture output under a CaptureContract
+#: declaring ``epistemic_grade == "derived"``.
+LINE_DERIVE_OUTPUT_GRADE_MISMATCH = "cruxible.line.derive_output_grade_mismatch"
 
 
 def builtin_binding_problem(
@@ -875,6 +886,8 @@ def evaluate_line_spec_law(
     capture_outputs: frozenset[str] | None = None,
     contracts: Callable[[ContractRef], Contract | None] | None = None,
     enum_members: EnumResolver | None = None,
+    capture_contracts: Callable[[str], CaptureContractAny | None] | None = None,
+    child_definitions: Mapping[str, ProcedureDefinition] | None = None,
     by_name: bool = True,
 ) -> LineSpecLawResult:
     """The Line law.
@@ -937,6 +950,29 @@ def evaluate_line_spec_law(
     )
     if binding_problem is not None:
         return _refusal(binding_problem[0], binding_problem[1], path=path)
+    if capture_contracts is not None and line.lifecycle.state == "live":
+        providers_map = providers or {}
+
+        def _law_build(qualified: str, digest: str) -> ProviderV2 | None:
+            found = providers_map.get(qualified)
+            if (
+                found is None
+                or found.artifact_digest != digest
+                or not isinstance(found.provider, ProviderV2)
+            ):
+                return None
+            return found.provider
+
+        grade_problem = line_derive_output_grade_problem(
+            definition,
+            line.bindings,
+            builds=_law_build,
+            capture_contracts=capture_contracts,
+            child=child_definitions,
+        )
+        if grade_problem is not None:
+            code, message, required_change = grade_problem
+            return _refusal(code, with_repair(message, required_change), path=path)
     known = line_capture_outputs(definition) if capture_outputs is None else capture_outputs
     unknown_keys = sorted(set(line.acquisition) - known)
     if unknown_keys:
@@ -1128,6 +1164,97 @@ def binding_secret_problem(
     return None
 
 
+def line_derive_output_grade_problem(
+    definition: ProcedureDefinition,
+    bindings: Mapping[str, LineBinding],
+    *,
+    builds: Callable[[str, str], ProviderV2 | None],
+    capture_contracts: Callable[[str], CaptureContractAny | None],
+    child: Mapping[str, ProcedureDefinition] | None = None,
+) -> tuple[str, str, str] | None:
+    """Refuse any call taking Capture inputs whose capture outputs lack ``grade: derived``.
+
+    Returns ``(code, message, required_change)`` for the first violation, or ``None``.
+
+    Only calls whose bound operation's ``in`` Contract declares top-level
+    ``capture<K>`` or ``list<capture<K>>`` inputs are derive calls; ordinary
+    operations with scalar inputs/results, pure computations without Capture
+    inputs, workspace builtins, and external fetches are unaffected.
+    """
+
+    from cruxible_client.contracts.procedures.nodes import CallNode, RepeatNode
+
+    graphs: list[tuple[str, ProcedureDefinition]] = [("", definition)]
+    for invoke_path, nested in sorted((child or {}).items()):
+        graphs.append((f"{invoke_path}.", nested))
+    for prefix, graph in graphs:
+        for node in graph.nodes:
+            usages: list[tuple[str, str, Mapping[str, object]]] = []
+            if isinstance(node, CallNode):
+                usages.append((prefix + node.slot, prefix + node.node_id, node.captures))
+            elif isinstance(node, RepeatNode):
+                for body in node.body:
+                    if body.operation == "call" and body.slot is not None:
+                        usages.append(
+                            (prefix + body.slot, f"{prefix}{node.node_id}.{body.node_id}", {})
+                        )
+            for slot_key, node_label, captures in usages:
+                binding = bindings.get(slot_key)
+                if binding is None:
+                    continue
+                provider = builds(binding.build.target.qualified, binding.build.artifact_digest)
+                if provider is None or provider.declares is None:
+                    continue
+                operation = next(
+                    (item for item in provider.operations if item.name == binding.operation),
+                    None,
+                )
+                if operation is None:
+                    continue
+                in_contract = provider.declares.lookup()(operation.in_)
+                if in_contract is None:
+                    continue
+                input_fields = tuple(name for name, _kind in capture_fields(in_contract)) + tuple(
+                    name for name, _kind, _cap in capture_list_fields(in_contract)
+                )
+                if not input_fields:
+                    continue
+                spelling = operation_spelling(binding.build.target.name, binding.operation)
+                if not captures:
+                    listed_inputs = ", ".join(sorted(input_fields))
+                    return (
+                        LINE_DERIVE_OUTPUT_GRADE_MISMATCH,
+                        f"Slot `{slot_key}` ({spelling}) receives Capture input(s) "
+                        f"({listed_inputs}) at call {node_label!r}, so the call must produce at "
+                        "least one Capture output whose CaptureContract declares "
+                        "epistemic_grade 'derived', but this call declares no capture outputs.",
+                        f"Declare a capture<K> (or list<capture<K>>) output on call "
+                        f"{node_label!r} pinned to a CaptureContract with grade: derived, or bind "
+                        f"`{slot_key}` to an operation that does not take Capture inputs.",
+                    )
+                for field, ref in sorted(captures.items()):
+                    target_name = getattr(getattr(ref, "target", None), "name", None)
+                    if not isinstance(target_name, str):
+                        continue
+                    contract = capture_contracts(target_name)
+                    if contract is None:
+                        continue
+                    actual_grade = contract.epistemic_grade
+                    if actual_grade != "derived":
+                        return (
+                            LINE_DERIVE_OUTPUT_GRADE_MISMATCH,
+                            f"Slot `{slot_key}` ({spelling}) receives Capture inputs at call "
+                            f"{node_label!r}, so capture output field {field!r} "
+                            f"(CaptureContract {target_name!r}) must declare epistemic_grade "
+                            f"'derived', but declares {actual_grade!r}.",
+                            f"Author a CaptureContract with grade: derived (epistemic_grade is "
+                            f"immutable on {target_name!r}) and point call {node_label!r} "
+                            f"captures.{field} at it, or bind `{slot_key}` to an operation that "
+                            "does not take Capture inputs.",
+                        )
+    return None
+
+
 _binding_secret_problem = binding_secret_problem
 
 
@@ -1150,6 +1277,7 @@ __all__ = [
     "bound_operation_of",
     "ephemeral_line_spec_digest",
     "LINE_BINDING_BUILTIN_MISMATCH",
+    "LINE_DERIVE_OUTPUT_GRADE_MISMATCH",
     "BindingSide",
     "CaptureKindLookup",
     "SlotBindingVerdict",
@@ -1161,6 +1289,7 @@ __all__ = [
     "declared_kind",
     "judge_slot_binding",
     "line_binding_problem",
+    "line_derive_output_grade_problem",
     "line_slot_needs",
     "line_slots",
     "operation_spelling",

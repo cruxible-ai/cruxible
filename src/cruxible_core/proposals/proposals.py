@@ -2283,6 +2283,7 @@ def _line_member(context: _MemberContext) -> _MemberVerdict:
     from cruxible_core.errors import RequestRefusedError
     from cruxible_core.providers.operation_index import (
         line_capture_output_map,
+        line_child_definitions,
         line_slot_map,
         memoized_slot_fitter,
         tree_capability_side,
@@ -2292,10 +2293,15 @@ def _line_member(context: _MemberContext) -> _MemberVerdict:
         accepted = context.resolved.procedures.get(identity.qualified)
         return None if accepted is None else accepted.procedure.definition
 
+    def _candidate_capture_contract(name: str) -> Any:
+        accepted = context.resolved.capture_contracts.get(f"CaptureContract:{name}")
+        return None if accepted is None else accepted.contract
+
     from cruxible_client.contracts.capabilities import tree_capability_resolver
     from cruxible_client.contracts.procedures.line_specs import SlotCapabilityUnresolved
 
     try:
+        children = line_child_definitions(accepted_procedure.procedure.definition, child)
         slots = line_slot_map(
             accepted_procedure.procedure.definition,
             child,
@@ -2322,6 +2328,12 @@ def _line_member(context: _MemberContext) -> _MemberVerdict:
         capture_outputs=capture_outputs,
         contracts=_candidate_contract_resolver(context.candidate_tree),
         enum_members=tree_enum_resolver(context.candidate_tree),
+        capture_contracts=(
+            _candidate_capture_contract
+            if context.historical_law_coordinate is None and not context.rechecking
+            else None
+        ),
+        child_definitions=children,
         by_name=True,
     )
     if law.verdict == "refused":
