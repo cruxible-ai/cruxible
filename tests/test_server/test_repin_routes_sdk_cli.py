@@ -778,6 +778,7 @@ def test_finding6_targeted_repin_observes_only_affected_workspace_sources_across
     """Residual #6: targeted SDK repin reads O(affected) workspace sources at N=2 vs N=20."""
 
     from cruxible_client.authoring import workspace as workspace_mod
+    from cruxible_core.indexes.evidence.citation_sql import CitationReader
     from cruxible_core.service.discovery import coverage as coverage_service_mod
 
     cx, instance, workspace = _context(playbill_http, tmp_path)
@@ -864,12 +865,16 @@ def test_finding6_targeted_repin_observes_only_affected_workspace_sources_across
         policy_calls = 0
         daemon_citations = 0
         daemon_envelopes = 0
+        daemon_cov_sql_queries = 0
+        daemon_cov_sql_rows = 0
+        in_coverage_rows = False
         orig_list = cx._client.list_sources
         orig_read = workspace_mod.read_projection_source
         orig_cov = cx._client.resolve_coverage
         orig_ws_init = workspace_mod.WorkspaceFiles.__init__
         orig_policy = workspace_mod._observe_presentation_policy
         orig_cov_rows = coverage_service_mod.coverage_rows
+        orig_reader_rows = CitationReader._rows
 
         def _count_list(*args: Any, **kwargs: Any) -> Any:
             nonlocal list_calls
@@ -898,9 +903,21 @@ def test_finding6_targeted_repin_observes_only_affected_workspace_sources_across
             policy_calls += 1
             return orig_policy(*args, **kwargs)
 
+        def _count_reader_rows(self: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal daemon_cov_sql_queries, daemon_cov_sql_rows
+            rows = orig_reader_rows(self, *args, **kwargs)
+            if in_coverage_rows:
+                daemon_cov_sql_queries += 1
+                daemon_cov_sql_rows += len(rows)
+            return rows
+
         def _count_cov_rows(*args: Any, **kwargs: Any) -> Any:
-            nonlocal daemon_citations, daemon_envelopes
-            idx, envs = orig_cov_rows(*args, **kwargs)
+            nonlocal daemon_citations, daemon_envelopes, in_coverage_rows
+            in_coverage_rows = True
+            try:
+                idx, envs = orig_cov_rows(*args, **kwargs)
+            finally:
+                in_coverage_rows = False
             daemon_citations += len(idx.citations)
             daemon_envelopes += len(envs)
             return idx, envs
@@ -910,6 +927,7 @@ def test_finding6_targeted_repin_observes_only_affected_workspace_sources_across
         monkeypatch.setattr(cx._client, "resolve_coverage", _count_cov)
         monkeypatch.setattr(workspace_mod.WorkspaceFiles, "__init__", _count_ws_init)
         monkeypatch.setattr(workspace_mod, "_observe_presentation_policy", _count_policy)
+        monkeypatch.setattr(CitationReader, "_rows", _count_reader_rows)
         monkeypatch.setattr(coverage_service_mod, "coverage_rows", _count_cov_rows)
 
         # 1. Targeted non-workspace repin dry-run: zero workspace I/O.
@@ -918,12 +936,14 @@ def test_finding6_targeted_repin_observes_only_affected_workspace_sources_across
         plain_list, plain_reads, plain_cov = list_calls, file_reads, coverage_obs
         plain_cat, plain_pol = catalog_inits, policy_calls
         plain_daemon_cit, plain_daemon_env = daemon_citations, daemon_envelopes
+        plain_sql_q, plain_sql_r = daemon_cov_sql_queries, daemon_cov_sql_rows
 
         # 2. Targeted workspace-backed repin dry-run: strictly O(1) affected source
         # on BOTH client (files read / observations sent) AND daemon (citation rows /
-        # Capture envelopes loaded), zero WorkspaceFiles parses and zero policy scans.
+        # Capture envelopes / SQLite queries & rows), zero WorkspaceFiles parses.
         list_calls = file_reads = coverage_obs = catalog_inits = policy_calls = 0
         daemon_citations = daemon_envelopes = 0
+        daemon_cov_sql_queries = daemon_cov_sql_rows = 0
         ws_out = cx.repin(targets=[down_ws], because="Workspace dry-run.", dry_run=True)
         assert ws_out.status == "would_accept"
         monkeypatch.undo()
@@ -935,6 +955,8 @@ def test_finding6_targeted_repin_observes_only_affected_workspace_sources_across
             "plain_pol": plain_pol,
             "plain_daemon_citations": plain_daemon_cit,
             "plain_daemon_envelopes": plain_daemon_env,
+            "plain_sql_queries": plain_sql_q,
+            "plain_sql_rows": plain_sql_r,
             "ws_list": list_calls,
             "ws_reads": file_reads,
             "ws_cov": coverage_obs,
@@ -942,6 +964,8 @@ def test_finding6_targeted_repin_observes_only_affected_workspace_sources_across
             "ws_pol": policy_calls,
             "ws_daemon_citations": daemon_citations,
             "ws_daemon_envelopes": daemon_envelopes,
+            "ws_sql_queries": daemon_cov_sql_queries,
+            "ws_sql_rows": daemon_cov_sql_rows,
         }
 
     # Size N=2 unrelated workspace-cited files.
@@ -963,6 +987,8 @@ def test_finding6_targeted_repin_observes_only_affected_workspace_sources_across
     assert small["plain_pol"] == 0
     assert small["plain_daemon_citations"] == 0
     assert small["plain_daemon_envelopes"] == 0
+    assert small["plain_sql_queries"] == 0
+    assert small["plain_sql_rows"] == 0
     assert small["ws_list"] == 1
     assert small["ws_reads"] == 1
     assert small["ws_cov"] == 1
@@ -970,6 +996,9 @@ def test_finding6_targeted_repin_observes_only_affected_workspace_sources_across
     assert small["ws_pol"] == 0
     assert small["ws_daemon_citations"] == 1
     assert small["ws_daemon_envelopes"] == 1
+    # Single-pass scoped captures fetch + one citation_uses lookup = 2 queries total.
+    assert small["ws_sql_queries"] == 2
+    assert small["ws_sql_rows"] == 2
 
 
 def test_finding5_repin_rejects_raw_drift_observations_and_replayed_or_forged_receipts(
