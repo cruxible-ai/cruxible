@@ -2177,8 +2177,40 @@ def validate_inherited_backing_lowering(
                     "inspect_upstream",
                     "Cannot repin onto a retired upstream Claim.",
                 )
-            if staged_claim.statement != head_claim.statement:
-                effective_class = "value_changed"
+            non_based_on_head = tuple(
+                p for p in head_claim.pins if p.role != BASED_ON_CLAIM_PIN_ROLE
+            )
+            non_based_on_staged = tuple(
+                p for p in staged_claim.pins if p.role != BASED_ON_CLAIM_PIN_ROLE
+            )
+            if (
+                staged_claim.statement != head_claim.statement
+                or staged_claim.backing != head_claim.backing
+                or staged_claim.lifecycle.predecessor_digest
+                != claim_artifact_digest(head_claim).tagged
+                or non_based_on_staged != non_based_on_head
+            ):
+                return (
+                    "cruxible.repin.retired_or_unverified",
+                    "source.expected_upstream_pins",
+                    f"Staged upstream Claim {short_claim_id(u_id)} was revised outside "
+                    "inherited-backing repin; accept the upstream revision first before "
+                    "repinning dependents onto it.",
+                    "inspect_upstream",
+                    "Accept the upstream Claim revision first, then run repin against the "
+                    "accepted head.",
+                )
+            staged_own_failure = planner._check_own_evidence(head_claim, successor=staged_claim)
+            if staged_own_failure is not None:
+                _s_reason, s_msg, _s_repair = staged_own_failure
+                return (
+                    "cruxible.repin.retired_or_unverified",
+                    "source.expected_upstream_pins",
+                    f"Staged upstream Claim {short_claim_id(u_id)} cannot serve as a repin "
+                    f"intermediate: {s_msg}",
+                    "inspect_upstream",
+                    "Resolve the upstream Claim's own evidence or attestation issue first.",
+                )
 
         if effective_class == "value_changed" and expected_pin.classification != "value_changed":
             return (

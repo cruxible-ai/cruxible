@@ -1890,6 +1890,78 @@ def test_generic_authoring_refuses_crafted_inherited_backing_payloads(tmp_path: 
     )
     assert isinstance(pair_claim.statement.object, LiteralClaimObject)
 
+    # 10. Mixed changeset revising upstream's backing (preserving statement) beside an
+    # InheritedBackingSource child pinning that staged upstream MUST be refused.
+    u1_head = _read_claim(instance, u1)
+    rev_body = b"Unaccepted mixed-changeset upstream backing revision."
+    rev_u1 = ClaimAuthoringPayload(
+        statement=AuthoringClaimStatement(
+            subject=u1_head.statement.subject,
+            predicate=u1_head.statement.predicate,
+            qualifier=u1_head.statement.qualifier,
+            object=u1_head.statement.object,
+            role=u1_head.statement.role,
+        ),
+        rationale="Mixed changeset backing revision of upstream.",
+        source=SelfSourceBody(content_base64=base64.b64encode(rev_body).decode("ascii")),
+        revises=u1,
+    )
+    # Preview the standalone upstream revision first to obtain its exact staged digest.
+    ts_mixed = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    _pi, pre_u1 = coord.preview(
+        actor=OWNER,
+        payload=ChangeSetAuthoringPayload(members=(rev_u1,), rationale="Get staged digest."),
+        canonical_timestamp=ts_mixed,
+    )
+    assert pre_u1.lowered is not None
+    staged_u1_bytes = pre_u1.lowered.proposed_tree[claim_path(u1)]
+    staged_u1_digest = claim_artifact_digest(
+        parse_claim(staged_u1_bytes, path=claim_path(u1))
+    ).tagged
+    mixed_pins = tuple(
+        sorted(
+            (
+                InheritedBackingPin(claim_id=u1, artifact_digest=staged_u1_digest),
+                InheritedBackingPin(claim_id=u2, artifact_digest=u2_digest),
+            ),
+            key=lambda item: item.claim_id.encode("ascii"),
+        )
+    )
+    child_pinning_staged = ClaimAuthoringPayload(
+        statement=AuthoringClaimStatement(
+            subject=pair_claim.statement.subject,
+            predicate=pair_claim.statement.predicate,
+            qualifier=pair_claim.statement.qualifier,
+            object=pair_claim.statement.object,
+            role=pair_claim.statement.role,
+        ),
+        rationale="Attempt to pin non-inherited staged upstream in mixed changeset.",
+        source=InheritedBackingSource(
+            expected_predecessor_digest=pair_digest,
+            expected_upstream_pins=mixed_pins,
+        ),
+        revises=child_pair,
+        based_on=tuple(pin.claim_id for pin in mixed_pins),
+    )
+    from cruxible_client.contracts.authoring.models import authoring_member_identity
+
+    mixed_members = tuple(
+        sorted(
+            (rev_u1, child_pinning_staged),
+            key=lambda m: authoring_member_identity(m).encode("utf-8"),
+        )
+    )
+    _pi2, mixed_res = coord.preview(
+        actor=OWNER,
+        payload=ChangeSetAuthoringPayload(
+            members=mixed_members,
+            rationale="Mixed upstream revision + inherited child repin.",
+        ),
+        canonical_timestamp=ts_mixed,
+    )
+    mixed_codes = [d.code for d in mixed_res.result.frontier.diagnostics]
+    assert "cruxible.repin.retired_or_unverified" in mixed_codes
+
 
 def test_finding6_repin_work_scales_with_affected_not_unrelated_population(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
