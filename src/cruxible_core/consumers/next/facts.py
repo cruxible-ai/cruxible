@@ -2614,6 +2614,55 @@ def _serving(
     return result, heads
 
 
+def served_stale_based_on_claims(
+    instance: Any,
+    *,
+    coordinate: AcceptedProjectionCoordinate | None,
+    door_head: str | None,
+    evaluation_time: datetime,
+) -> tuple[str, ...] | None:
+    """Stale ``based-on`` dependent Claim identities served from Layer 2, or None if cold.
+
+    Reads only the ``dependency`` row family (seeking ``claim_rows`` on its
+    primary-key prefix ``family='dependency'``), never scanning unrelated
+    finding families or computing full-queue holds.
+    """
+
+    from cruxible_client.contracts.claims import BASED_ON_CLAIM_PIN_ROLE
+
+    def _read_based_on_seeds(
+        connection: sqlite3.Connection, _at_coordinate: AcceptedProjectionCoordinate
+    ) -> tuple[str, ...]:
+        seeds: set[str] = set()
+        for key, raw_json in connection.execute(
+            "SELECT key, row_json FROM claim_rows WHERE family=? ORDER BY key, ordinal",
+            (rows.DEPENDENCY,),
+        ):
+            payload = json.loads(str(raw_json))
+            detail = payload.get("detail") if isinstance(payload, Mapping) else None
+            stale_inputs = detail.get("stale_inputs") if isinstance(detail, Mapping) else None
+            if not isinstance(stale_inputs, list):
+                continue
+            if any(
+                isinstance(entry, Mapping) and entry.get("pin_role") == BASED_ON_CLAIM_PIN_ROLE
+                for entry in stale_inputs
+            ):
+                seeds.add(str(key).removeprefix("Claim:"))
+        return tuple(sorted(seeds, key=lambda item: item.encode("ascii")))
+
+    served = _serving(
+        instance,
+        coordinate=coordinate,
+        door_head=door_head,
+        evaluation_time=evaluation_time,
+        read=_read_based_on_seeds,
+    )
+    if served is None:
+        return None
+    found, _heads = served
+    return found
+
+
 def served_claim_rows(
     instance: Any,
     *,

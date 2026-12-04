@@ -567,6 +567,13 @@ def schema_sql() -> str:
             "CREATE UNIQUE INDEX pins_required_target_unique ON pins(source_identity,target_identity,target_digest) WHERE edge_kind='required_pin'",
             "CREATE INDEX pins_by_target ON pins(target_identity,edge_kind,source_identity,ordinal) WHERE target_identity IS NOT NULL",
             "CREATE INDEX pins_by_target_digest ON pins(target_digest,edge_kind,source_identity,ordinal)",
+            # Stale based-on pins maintained incrementally at accept: bulk repin
+            # seeds directly from this table without scanning the full pins table.
+            """CREATE TABLE stale_based_on_pins (
+            source_identity TEXT NOT NULL, target_identity TEXT NOT NULL,
+            PRIMARY KEY(source_identity,target_identity)
+        ) STRICT, WITHOUT ROWID""",
+            "CREATE INDEX stale_based_on_pins_by_target ON stale_based_on_pins(target_identity,source_identity)",
             # The capability index: one row per live build operation and capability
             # name it serves, so binding a slot seeks only that name's rows
             # (providers.operation_index). Maintained at accept: a changed build's
@@ -613,6 +620,7 @@ def schema_sql() -> str:
             "CREATE INDEX claims_by_subject_predicate ON claims(subject_path,predicate,subject_selector_scheme,subject_selector_value,identity)",
             "CREATE INDEX resolution_contracts_by_hypothesis_version ON resolution_contracts(hypothesis_identity,hypothesis_artifact_digest,identity)",
             "CREATE INDEX attestations_by_claim_version ON attestations(claim_identity,claim_artifact_digest,attested_at_us,envelope_digest)",
+            "CREATE INDEX attestations_contradicting ON attestations(claim_identity) WHERE stance='contradict'",
             "CREATE INDEX claims_by_lifecycle ON claims(lifecycle,identity)",
             # Predicate-scoped reads (a served query's referenced predicates): every
             # keyed Subject holds a key Claim, so the claims table grows with every

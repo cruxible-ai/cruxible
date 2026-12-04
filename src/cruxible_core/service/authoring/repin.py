@@ -61,7 +61,6 @@ from cruxible_client.contracts.authoring.models import (
 )
 from cruxible_client.contracts.candidates import CandidateRecord, canonical_candidate_timestamp
 from cruxible_client.contracts.canonical import canonical_bytes
-from cruxible_client.contracts.captures import CanonicalDuration
 from cruxible_client.contracts.claim_handles import (
     CLAIM_FULL_RE,
     CLAIM_PREFIX_RE,
@@ -157,7 +156,6 @@ from cruxible_core.service.claims.claims import _claim_law_evidence_by_artifact_
 from cruxible_core.service.discovery.claim_status import ClaimStatus, claim_resolution_statuses
 from cruxible_core.service.discovery.field_names import resolve_field_in
 from cruxible_core.service.discovery.next import (
-    DEFAULT_EXPIRING_WITHIN_MICROSECONDS,
     _claim_threshold_rows,
     _DoorFold,
     _historical_claim,
@@ -297,8 +295,6 @@ class _RepinPlanner:
         self._evidence_checks: dict[tuple[str, str | None], _ClaimEvidenceCheck | None] = {}
         self._slot_statuses: dict[tuple[str, str, str | None], dict[str, ClaimStatus]] = {}
         self._slot_live_ids: dict[tuple[str, str, str | None], tuple[str, ...]] = {}
-        self._door_events: tuple[Any, ...] | None = None
-        self._accepted_new_capture_attestations: tuple[Any, ...] | None = None
         self._door_fold: _DoorFold | None = None
         self._door_contradictions: dict[str, bool] = {}
         self._snapshot_drift_cache: dict[str, bool] = {}
@@ -551,24 +547,15 @@ class _RepinPlanner:
         cid = claim.identity.name
         if cid in self._door_contradictions:
             return self._door_contradictions[cid]
-        if self._door_events is None:
-            self._door_events = self.instance.claim_attestation_evidence_store().fold_events()
-        if self._accepted_new_capture_attestations is None:
-            with self.instance.bind_accepted_projection(self.head) as projection:
-                self._accepted_new_capture_attestations = projection.typed.claim_attestations(
-                    basis="new_capture"
-                )
         claim_qualified = claim.identity.qualified
-        claim_door = tuple(
-            pair
-            for pair in self._door_events
-            if pair[1].attestation.statement.claim_identity == claim.identity
+        claim_door = self.instance.claim_attestation_evidence_store().fold_events_for_claim(
+            claim_qualified
         )
-        claim_accepted_new = tuple(
-            env
-            for env in self._accepted_new_capture_attestations
-            if env.statement.claim_identity == claim.identity
-        )
+        with self.instance.bind_accepted_projection(self.head) as projection:
+            claim_accepted_new = projection.typed.claim_attestations(
+                claim_identities=(claim_qualified,),
+                basis="new_capture",
+            )
         blocked = False
         # 1. Check threshold / examined_existing contradicting door attestations.
         ct = self._claim_type(claim.statement.predicate)
@@ -875,51 +862,27 @@ class _RepinPlanner:
         return [_bare_claim_id(str(row[0])) for row in rows]
 
     def _seed_all_stale_from_next(self) -> list[str]:
-        """Seed stale based-on Claims from next rows, or O(stale-pins) cold fallback."""
+        """Seed stale based-on Claims from indexed dependency rows or stale_based_on_pins."""
 
-        from cruxible_core.consumers.next.facts import served_claim_rows
+        from cruxible_core.consumers.next.facts import served_stale_based_on_claims
 
-        served = served_claim_rows(
+        served = served_stale_based_on_claims(
             self.instance,
             coordinate=self.head,
             door_head=None,
             evaluation_time=self.evaluation_time,
-            expiring_within=CanonicalDuration(microseconds=DEFAULT_EXPIRING_WITHIN_MICROSECONDS),
         )
         if served is not None:
-            seeds: list[str] = []
-            for row in served.rows:
-                if row.reason != "claim_dependency_stale":
-                    continue
-                detail = row.detail if isinstance(row.detail, Mapping) else {}
-                stale_inputs = detail.get("stale_inputs")
-                if not isinstance(stale_inputs, list):
-                    continue
-                if any(
-                    isinstance(entry, Mapping) and entry.get("pin_role") == BASED_ON_CLAIM_PIN_ROLE
-                    for entry in stale_inputs
-                ):
-                    seeds.append(_bare_claim_id(row.subject_identity))
-            return sorted(set(seeds), key=lambda item: item.encode("ascii"))
+            return list(served)
 
         # Cold fallback when the next worker has not materialized facts yet:
-        # query only stale/retired based-on pins directly via SQLite without parsing
-        # the healthy Claim population.
+        # read the maintained stale_based_on_pins table directly in O(stale)
+        # without joining the healthy pins population.
         seed_set: set[str] = set()
         with self.instance.bind_accepted_projection(self.head) as projection:
             conn = projection.typed.connection
             rows = conn.execute(
-                "SELECT DISTINCT p.source_identity "
-                "FROM pins p "
-                "JOIN claims src ON src.identity = p.source_identity "
-                "LEFT JOIN claims tgt ON tgt.identity = p.target_identity "
-                "WHERE p.edge_kind = 'required_pin' "
-                "  AND p.pin_role = ? "
-                "  AND src.lifecycle = 'live' "
-                "  AND (tgt.identity IS NULL OR tgt.lifecycle != 'live' "
-                "       OR tgt.artifact_digest != p.target_digest) "
-                "ORDER BY p.source_identity",
-                (BASED_ON_CLAIM_PIN_ROLE,),
+                "SELECT DISTINCT source_identity FROM stale_based_on_pins ORDER BY source_identity"
             ).fetchall()
             seed_set.update(_bare_claim_id(str(row[0])) for row in rows)
             # Also include based-on dependents whose pinned target received a contradicting
@@ -927,14 +890,14 @@ class _RepinPlanner:
             contradicted_targets = {
                 str(row[0])
                 for row in conn.execute(
-                    "SELECT DISTINCT claim_identity FROM attestations WHERE stance = 'contradict'"
+                    "SELECT DISTINCT claim_identity "
+                    "FROM attestations INDEXED BY attestations_contradicting "
+                    "WHERE stance = 'contradict'"
                 ).fetchall()
             }
-            if self._door_events is None:
-                self._door_events = self.instance.claim_attestation_evidence_store().fold_events()
-            for _event, payload in self._door_events:
-                if payload.attestation.statement.stance == "contradict":
-                    contradicted_targets.add(payload.attestation.statement.claim_identity.qualified)
+            contradicted_targets.update(
+                self.instance.claim_attestation_evidence_store().contradicted_claim_identities()
+            )
             for target_q in sorted(contradicted_targets):
                 for dep_id, _digest in self._reverse_based_on_dependents(target_q):
                     seed_set.add(dep_id)
@@ -2072,7 +2035,10 @@ def validate_inherited_backing_lowering(
                 "replan_repin",
                 "Review the upstream change and repin explicitly with allow_value_changed=True.",
             )
-        if effective_class == "value_unchanged" and expected_pin.classification != "value_unchanged":
+        if (
+            effective_class == "value_unchanged"
+            and expected_pin.classification != "value_unchanged"
+        ):
             return (
                 "cruxible.authoring.repin_classification_mismatch",
                 "source.expected_upstream_pins",

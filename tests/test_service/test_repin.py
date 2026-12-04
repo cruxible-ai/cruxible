@@ -1889,3 +1889,128 @@ def test_generic_authoring_refuses_crafted_inherited_backing_payloads(tmp_path: 
         == []
     )
     assert isinstance(pair_claim.statement.object, LiteralClaimObject)
+
+
+def test_finding6_repin_work_scales_with_affected_not_unrelated_population(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review finding #6: targeted and bulk repin work stays O(affected) across 10x growth."""
+
+    from cruxible_core.evidence.claim_attestation_store import ClaimAttestationEvidenceStore
+    from cruxible_core.indexes.typed_state import TypedStateReader
+    from tests.test_consumers.test_next_queue import _drain
+
+    def _measure(label: str, unrelated_count: int) -> dict[str, int]:
+        case_dir = tmp_path / label
+        case_dir.mkdir()
+        instance, keys = _repin_world(case_dir)
+        owner_key = keys["owner"]
+        assert owner_key is not None
+        # One stale target pair to repin.
+        u_subj = _create_item(instance, "target-up")
+        d_subj = _create_item(instance, "target-down")
+        u_id = _set_claim(instance, u_subj, "status", "active")
+        d_id = _set_claim(instance, d_subj, "note", "depends-on-target", based_on=[u_id])
+        _revise_claim_meaning_preserving(instance, u_id, because="Fresh target upstream")
+
+        # N unrelated healthy based-on pairs + N unrelated door attestations + N unrelated findings.
+        for idx in range(unrelated_count):
+            uu = _create_item(instance, f"unrelated-up-{idx}")
+            ud = _create_item(instance, f"unrelated-down-{idx}")
+            uu_id = _set_claim(instance, uu, "status", "active")
+            _set_claim(instance, ud, "note", f"healthy-{idx}", based_on=[uu_id])
+            # Unrelated door attestation on uu_id (never touches u_id or d_id).
+            signed = _sign_claim_attestation(instance, owner_key, uu_id, case_dir, stance="support")
+            service_append_claim_attestation(
+                instance,
+                request=ClaimAttestationAppendRequest(attestation=signed),
+                actor_id="owner",
+            )
+            # Unrelated contested slot creating unrelated next findings.
+            uc = _create_item(instance, f"unrelated-conflict-{idx}")
+            _set_claim(instance, uc, "status", "active")
+            _set_claim(instance, uc, "status", "closed", contend=True)
+
+        # Warm the door frontier cache before measuring steady-state repin work.
+        instance.claim_attestation_evidence_store().fold_events_for_claim(f"Claim:{u_id}")
+
+        # Verify stale_based_on_pins contains strictly the 1 stale edge (O(stale), not O(all pins)).
+        with instance.bind_accepted_projection(instance.accepted_coordinate()) as proj:
+            stale_rows = proj.typed.connection.execute(
+                "SELECT COUNT(*) FROM stale_based_on_pins"
+            ).fetchone()[0]
+            assert stale_rows == 1
+
+        event_pair_reads = 0
+        orig_event_pair = ClaimAttestationEvidenceStore._event_pair
+
+        def _counting_event_pair(self: Any, digest: str) -> Any:
+            nonlocal event_pair_reads
+            event_pair_reads += 1
+            return orig_event_pair(self, digest)
+
+        att_rows_returned = 0
+        orig_claim_att = TypedStateReader.claim_attestations
+
+        def _counting_claim_att(self: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal att_rows_returned
+            rows = orig_claim_att(self, *args, **kwargs)
+            att_rows_returned += len(rows)
+            return rows
+
+        from cruxible_core.consumers.next import facts as next_facts
+
+        monkeypatch.setattr(ClaimAttestationEvidenceStore, "_event_pair", _counting_event_pair)
+        monkeypatch.setattr(TypedStateReader, "claim_attestations", _counting_claim_att)
+        monkeypatch.setattr(
+            next_facts,
+            "served_claim_rows",
+            lambda *_a, **_kw: pytest.fail("bulk repin must not scan full served_claim_rows"),
+        )
+
+        # 1. Targeted repin preview.
+        targeted = _repin(instance, targets=(d_id,), dry_run=True)
+        assert targeted.status == "would_accept"
+        assert targeted.summary.repinned == 1
+        targeted_events = event_pair_reads
+        targeted_atts = att_rows_returned
+
+        # 2. Cold-next bulk repin preview (seeds from stale_based_on_pins, not full pins join).
+        event_pair_reads = 0
+        att_rows_returned = 0
+        bulk_cold = _repin(instance, all_stale=True, dry_run=True)
+        assert bulk_cold.status == "would_accept"
+        assert bulk_cold.summary.repinned == 1
+        bulk_cold_events = event_pair_reads
+        bulk_cold_atts = att_rows_returned
+
+        # 3. Warm-next bulk repin preview (seeds from family='dependency' only).
+        _drain(instance, datetime.now(UTC))
+        event_pair_reads = 0
+        att_rows_returned = 0
+        bulk_warm = _repin(instance, all_stale=True, dry_run=True)
+        assert bulk_warm.status == "would_accept"
+        assert bulk_warm.summary.repinned == 1
+        return {
+            "targeted_events": targeted_events,
+            "targeted_atts": targeted_atts,
+            "bulk_cold_events": bulk_cold_events,
+            "bulk_cold_atts": bulk_cold_atts,
+            "bulk_warm_events": event_pair_reads,
+            "bulk_warm_atts": att_rows_returned,
+        }
+
+    small = _measure("scale-small", 2)
+    large = _measure("scale-large", 20)
+    assert (
+        small
+        == large
+        == {
+            "targeted_events": 0,
+            "targeted_atts": 0,
+            "bulk_cold_events": 0,
+            "bulk_cold_atts": 0,
+            "bulk_warm_events": 0,
+            "bulk_warm_atts": 0,
+        }
+    )

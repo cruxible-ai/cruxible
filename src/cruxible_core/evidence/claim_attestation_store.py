@@ -181,21 +181,53 @@ class _Frontier:
     idempotency: dict[tuple[str, str, str], str] = field(default_factory=dict)
     #: new-capture events citing a Capture: every one stays outstanding
     outstanding: set[str] = field(default_factory=set)
+    #: claim_identity.qualified -> {(partition, basis, principal) -> latest event digest}
+    claim_latest: dict[str, dict[tuple[str, str, str], str]] = field(default_factory=dict)
+    #: claim_identity.qualified -> outstanding new-capture event digests
+    claim_outstanding: dict[str, set[str]] = field(default_factory=dict)
+    #: claim_identity.qualified -> contradicting frontier event digests
+    claim_contradictions: dict[str, set[str]] = field(default_factory=dict)
 
     def add(self, event: ClaimAttestationEvent, payload: ClaimAttestationEventPayload) -> None:
         statement = payload.attestation.statement
-        self.latest[
-            (event.partition_digest, statement.attestation_basis, statement.attesting_principal_id)
-        ] = event.event_digest
+        key = (
+            event.partition_digest,
+            statement.attestation_basis,
+            statement.attesting_principal_id,
+        )
+        claim_q = statement.claim_identity.qualified
+        per_claim_latest = self.claim_latest.setdefault(claim_q, {})
+        previous = per_claim_latest.get(key)
+        self.latest[key] = event.event_digest
+        per_claim_latest[key] = event.event_digest
         self.idempotency.setdefault(
             (event.partition_digest, statement.attesting_principal_id, payload.statement_digest),
             event.event_digest,
         )
         if statement.attestation_basis == "new_capture" and statement.cited_capture_digests:
             self.outstanding.add(event.event_digest)
+            self.claim_outstanding.setdefault(claim_q, set()).add(event.event_digest)
+        if previous is not None and previous not in self.outstanding:
+            contradicting = self.claim_contradictions.get(claim_q)
+            if contradicting is not None:
+                contradicting.discard(previous)
+                if not contradicting:
+                    self.claim_contradictions.pop(claim_q, None)
+        if statement.stance == "contradict":
+            self.claim_contradictions.setdefault(claim_q, set()).add(event.event_digest)
 
     def selected(self) -> set[str]:
         return set(self.latest.values()) | self.outstanding
+
+    def selected_for_claim(self, claim_identity: str) -> set[str]:
+        latest_map = self.claim_latest.get(claim_identity)
+        outstanding_set = self.claim_outstanding.get(claim_identity)
+        if not latest_map and not outstanding_set:
+            return set()
+        found = set(latest_map.values()) if latest_map else set()
+        if outstanding_set:
+            found |= outstanding_set
+        return found
 
 
 class ClaimAttestationEvidenceStore:
@@ -1182,6 +1214,64 @@ class ClaimAttestationEvidenceStore:
             )
             selected = sorted(frontier.selected(), key=chain.position)
             return tuple(self._event_pair(digest) for digest in selected)
+
+    def fold_events_for_claim(
+        self, claim_identity: str, *, at_head: str | None = None
+    ) -> tuple[tuple[ClaimAttestationEvent, ClaimAttestationEventPayload], ...]:
+        """Return only frontier events for one Claim identity, in chain order.
+
+        Reads only the selected event pairs for ``claim_identity``, avoiding
+        population-wide frontier walks on targeted lookups.
+        """
+
+        with self._locked():
+            if not self.root.exists():
+                if at_head is not None and at_head != self._empty_root().root_digest:
+                    raise _error("attestation_head_unknown", "attestation head is unknown")
+                return ()
+            self._load_manifest()
+            current = self._ready()
+            chain = self._validated_chain(current.root_digest)
+            position = chain.index.get(at_head or current.root_digest)
+            if position is None:
+                raise _error(
+                    "attestation_head_unknown",
+                    "attestation head is not a replay-valid ancestor",
+                )
+            frontier = (
+                self._current_frontier(chain)
+                if position == len(chain.roots) - 1
+                else self._frontier_through(chain, position)
+            )
+            digests = frontier.selected_for_claim(claim_identity)
+            if not digests:
+                return ()
+            selected = sorted(digests, key=chain.position)
+            return tuple(self._event_pair(digest) for digest in selected)
+
+    def contradicted_claim_identities(self, *, at_head: str | None = None) -> frozenset[str]:
+        """Return qualified Claim identities with active contradicting door events."""
+
+        with self._locked():
+            if not self.root.exists():
+                if at_head is not None and at_head != self._empty_root().root_digest:
+                    raise _error("attestation_head_unknown", "attestation head is unknown")
+                return frozenset()
+            self._load_manifest()
+            current = self._ready()
+            chain = self._validated_chain(current.root_digest)
+            position = chain.index.get(at_head or current.root_digest)
+            if position is None:
+                raise _error(
+                    "attestation_head_unknown",
+                    "attestation head is not a replay-valid ancestor",
+                )
+            frontier = (
+                self._current_frontier(chain)
+                if position == len(chain.roots) - 1
+                else self._frontier_through(chain, position)
+            )
+            return frozenset(frontier.claim_contradictions)
 
 
 __all__ = [

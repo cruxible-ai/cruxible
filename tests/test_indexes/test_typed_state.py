@@ -318,7 +318,7 @@ def test_claim_type_name_overlay_and_delta_match_cold_reconstruction(tmp_path):
 #: The one current physical schema pin. A schema change must deliberately
 #: move its version and this expected digest; no historical reader matrix.
 STORAGE_SCHEMA_DIGESTS = {
-    42: "1337facffff16a7ae0bf7b2390122e99f19bc60b40cbf1d066ab2948f94de1a9",
+    43: "17c4c8ec1cd400883a530c9289044da5d6cede2468c9b032eaeba100b22c15a3",
 }
 
 
