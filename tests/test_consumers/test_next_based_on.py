@@ -548,3 +548,385 @@ def test_the_write_contract_refuses_other_based_on_names(bad: str) -> None:
 
     with pytest.raises(ValidationError, match="kind/id#field or CLM-<12\\+ hex>"):
         SetChange(field="f", value=1, based_on=(bad,))
+
+
+def _hub_world(tmp_path: Path, count: int) -> tuple[Any, str, str, list[tuple[str, str]]]:
+    """One observation hub with ``count`` direct ``based_on`` dependent judgments."""
+
+    from cruxible_core.service.claims.claim_refs import resolve_claim_ref
+
+    instance = pair_world(tmp_path)
+    setup_changes: list[dict[str, Any]] = [
+        create("c", COMPONENT, "pkg:maven/log4j-core@2.14.1"),
+        create("i", INVENTORY, "web"),
+        create("o", OCCURRENCE, {"inventory": {"created": "i"}, "component": {"created": "c"}}),
+        {"op": "set", "subject": {"created": "o"}, "field": "scope", "value": "required"},
+    ]
+    for idx in range(count):
+        v_ref = f"v{idx}"
+        a_ref = f"a{idx}"
+        setup_changes.append(create(v_ref, VULN, f"CVE-2026-{idx:05d}"))
+        setup_changes.append(
+            create(
+                a_ref,
+                APP_EXPOSURE,
+                {"occurrence": {"created": "o"}, "vulnerability": {"created": v_ref}},
+            )
+        )
+    built = accepted(write(instance, *setup_changes))
+    scope = _claim(built, "scope")
+    occurrence = next(
+        item.subject
+        for item in built.changes
+        if item.op == "create" and item.subject and item.subject.startswith(OCCURRENCE)
+    )
+    exposures = [
+        item.subject
+        for item in built.changes
+        if item.op == "create" and item.subject and item.subject.startswith(APP_EXPOSURE)
+    ]
+    assert len(exposures) == count
+
+    dep_outcome = accepted(
+        write(
+            instance,
+            *[
+                {
+                    "op": "set",
+                    "subject": exposure,
+                    "field": "justification",
+                    "value": "vulnerable_code_not_in_execute_path",
+                    "based_on": [scope],
+                }
+                for exposure in exposures
+            ],
+        )
+    )
+    coord = instance.accepted_coordinate()
+    scope_full = resolve_claim_ref(instance, coord, scope, require_live=False).claim_id
+    dependents: list[tuple[str, str]] = []
+    for item in dep_outcome.changes:
+        if item.op == "set" and item.field == "justification":
+            assert item.subject is not None and item.claim is not None
+            full_id = resolve_claim_ref(instance, coord, item.claim, require_live=False).claim_id
+            dependents.append((full_id, item.subject))
+    assert len(dependents) == count
+    return instance, occurrence, scope_full, dependents
+
+
+def test_unbounded_based_on_stale_tail_past_count_and_byte_caps_with_pagination(
+    tmp_path: Path,
+) -> None:
+    """65 based-on dependents: stale tail behind 55 fresh low-hex IDs surfaces in worker & oracle.
+
+    Also pins that the public dependency-impact read endpoint keeps its
+    DependencyImpactBudgetV1(50, 32 KiB) count/byte caps and truncation metadata,
+    that ``next`` pagination walks all stale dependents cleanly, and that a
+    single-leaf refresh dirties only that one (source, leaf) edge key.
+    """
+
+    from unittest.mock import patch
+
+    from cruxible_core.consumers.next import rows as next_rows
+    from cruxible_core.coverage.contracts import CoverageAccessProfile
+    from cruxible_core.indexes.projection import AcceptedCoordinate
+    from cruxible_core.query.impact import (
+        DependencyImpactBudgetV1,
+        DependencyImpactRequestV1,
+        build_dependency_impact,
+    )
+    from cruxible_core.service.discovery.next import (
+        NextRequest,
+        _bounded_claim_lineages,
+        service_playbill_next,
+    )
+    from cruxible_core.service.discovery.query import build_accepted_query_facts
+
+    count = 65
+    instance, occurrence, scope_full, dependents = _hub_world(tmp_path, count)
+    assert _stale(instance) == []
+    _check(instance)
+
+    # Revise the hub: all 65 dependents become stale.
+    accepted(
+        write(instance, {"op": "set", "subject": occurrence, "field": "scope", "value": "optional"})
+    )
+
+    # Public dependency-impact endpoint keeps its default (50, 32 KiB) budget and truncation.
+    coord = instance.accepted_coordinate()
+    query_facts = build_accepted_query_facts(instance, coordinate=coord, include_retired=True)
+    current_claims = {row.accepted.path: row.accepted.claim for row in query_facts.claims}
+    lineages, _ = _bounded_claim_lineages(instance, coordinate=coord, current_claims=current_claims)
+    public_impact = build_dependency_impact(
+        DependencyImpactRequestV1(
+            at=AcceptedCoordinate.from_internal(coord),
+            address=next(
+                row.accepted.claim.statement.subject.__class__.claim_statement(row.accepted.path)
+                for row in query_facts.claims
+                if row.accepted.claim.identity.name == scope_full
+            ),
+            evaluation_time=AT,
+        ),
+        facts=query_facts,
+        source_lineages=lineages,
+        include_retired_sources=True,
+    )
+    assert public_impact.candidate_dependent_count == count
+    assert len(public_impact.dependents) < DependencyImpactBudgetV1().max_dependents
+    assert public_impact.coverage.truncated_facets == ("Claim",)
+    assert set(public_impact.coverage.reason_codes) == {
+        "byte_budget_exceeded",
+        "dependent_budget_exceeded",
+    }
+
+    # Internal next stale detection surfaces ALL 65 dependents (behind, caught up, and oracle).
+    _assert_equivalent(instance, AT)
+    stale_all = _stale(instance)
+    assert {row.subject_identity for row in stale_all} == {
+        f"Claim:{claim_id}" for claim_id, _ in dependents
+    }
+    _check(instance)
+
+    # Paginate all 65 stale items through service_playbill_next (with other queue items present).
+    profile = CoverageAccessProfile(
+        profile_id="test", permitted_access_classes=("instance", "public")
+    )
+    seen_all: list[str] = []
+    cursor: str | None = None
+    pages = 0
+    expected_total: int | None = None
+    while True:
+        page = service_playbill_next(
+            instance,
+            request=NextRequest(
+                evaluation_time=AT,
+                access_profile=profile,
+                full_ids=True,
+                limit=50,
+                cursor=cursor,
+            ),
+            caller_rung=3,
+        )
+        if expected_total is None:
+            expected_total = page.total_items
+            assert expected_total >= count
+        else:
+            assert page.total_items == expected_total
+        seen_all.extend(
+            item.subject_identity for item in page.items if item.reason == "claim_dependency_stale"
+        )
+        pages += 1
+        cursor = page.next_cursor
+        if cursor is None:
+            break
+    assert pages >= 2
+    assert len(seen_all) == count
+    assert set(seen_all) == {f"Claim:{claim_id}" for claim_id, _ in dependents}
+
+    # Refresh the lowest-sorting 55 CLM-... hex IDs so fresh dependents fill >50 items and >32 KiB
+    # ahead of the 10 highest-sorting stale tail dependents.
+    ordered = sorted(dependents, key=lambda pair: pair[0].encode("utf-8"))
+    fresh_prefix = ordered[:55]
+    stale_tail = ordered[55:]
+    accepted(
+        write(
+            instance,
+            *[
+                {
+                    "op": "set",
+                    "subject": exposure,
+                    "field": "justification",
+                    "value": "vulnerable_code_not_in_execute_path",
+                    "based_on": [scope_full],
+                }
+                for _, exposure in fresh_prefix
+            ],
+        )
+    )
+    _assert_equivalent(instance, AT)
+    tail_rows = _stale(instance)
+    assert {row.subject_identity for row in tail_rows} == {
+        f"Claim:{claim_id}" for claim_id, _ in stale_tail
+    }
+    _check(instance)
+
+    # Paginate the queue with the 10 tail items.
+    seen_tail: list[str] = []
+    cursor = None
+    tail_pages = 0
+    while True:
+        page = service_playbill_next(
+            instance,
+            request=NextRequest(
+                evaluation_time=AT,
+                access_profile=profile,
+                full_ids=True,
+                limit=50,
+                cursor=cursor,
+            ),
+            caller_rung=3,
+        )
+        assert page.total_items >= len(stale_tail)
+        seen_tail.extend(
+            item.subject_identity for item in page.items if item.reason == "claim_dependency_stale"
+        )
+        tail_pages += 1
+        cursor = page.next_cursor
+        if cursor is None:
+            break
+    assert tail_pages >= 2
+    assert len(seen_tail) == len(stale_tail)
+    assert set(seen_tail) == {f"Claim:{claim_id}" for claim_id, _ in stale_tail}
+
+    # Refreshing ONE single leaf dirties ONLY that single (source, leaf) SOURCE key.
+    leaf_id, leaf_exposure = stale_tail[0]
+    accepted(
+        write(
+            instance,
+            {
+                "op": "set",
+                "subject": leaf_exposure,
+                "field": "justification",
+                "value": "vulnerable_code_not_in_execute_path",
+                "based_on": [scope_full],
+            },
+        )
+    )
+    derived_source_keys: list[set[str]] = []
+    original_derive = next_rows.derive
+
+    def recording_derive(context: Any, keys: Any, delta: Any) -> None:
+        key_set = set(keys)
+        derived_source_keys.append({k for fam, k in key_set if fam == next_rows.SOURCE})
+        return original_derive(context, key_set, delta)
+
+    with patch.object(next_rows, "derive", recording_derive):
+        _drain(instance, AT)
+    assert derived_source_keys == [
+        {next_rows.source_edge_key(f"Claim:{scope_full}", f"Claim:{leaf_id}")}
+    ]
+    assert {row.subject_identity for row in _stale(instance)} == {
+        f"Claim:{claim_id}" for claim_id, _ in stale_tail[1:]
+    }
+    _check(instance)
+
+
+def test_based_on_stale_parity_past_lineage_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A based-on pin older than MAX_DEPENDENCY_LINEAGE_NODES stays stale in worker and oracle."""
+
+    from cruxible_core.service.discovery import next as next_module
+
+    orig_lineages = next_module._bounded_claim_lineages
+
+    def short_lineages(*args: Any, **kwargs: Any) -> Any:
+        kwargs["max_nodes"] = 2
+        return orig_lineages(*args, **kwargs)
+
+    monkeypatch.setattr(next_module, "_bounded_claim_lineages", short_lineages)
+
+    instance, scope, judgment, occurrence = _world(tmp_path)
+    pinned_digest = claim_artifact_digest(_read(instance, scope)).tagged
+    _drain(instance, AT)
+    assert _stale(instance) == []
+
+    # Revise the hub three times so the pinned v1 digest falls outside the 2-node bounded lineage.
+    for value in ("optional", "excluded", "required"):
+        accepted(
+            write(instance, {"op": "set", "subject": occurrence, "field": "scope", "value": value})
+        )
+    current_digest = claim_artifact_digest(_read(instance, scope)).tagged
+    assert current_digest != pinned_digest
+
+    # Worker (behind and caught up) and oracle fold agree byte for byte.
+    _assert_equivalent(instance, AT)
+    (row,) = _stale(instance)
+    (entry,) = row.detail["stale_inputs"]
+    assert entry["pin_role"] == BASED_ON_CLAIM_PIN_ROLE
+    assert entry["used_artifact_digest"] == pinned_digest
+    assert entry["current_artifact_digest"] == current_digest
+    assert entry["lineage_complete"] is False
+    _check(instance)
+
+
+def test_format_21_state_with_truncated_stale_tail_rebuilds_on_upgrade(tmp_path: Path) -> None:
+    """An already-caught-up FORMAT 21 state missing a truncated stale tail rebuilds on upgrade."""
+
+    import sqlite3
+
+    from cruxible_core.consumers.next import rows as next_rows
+    from cruxible_core.consumers.next.facts import _SCHEMA, _STATE, FORMAT
+
+    assert FORMAT >= 22
+    count = 60
+    instance, occurrence, scope_full, dependents = _hub_world(tmp_path, count)
+    accepted(
+        write(instance, {"op": "set", "subject": occurrence, "field": "scope", "value": "optional"})
+    )
+    assert len(_stale(instance)) == count
+
+    # Rewrite the stored DB into a caught-up FORMAT 21 state that truncated the last 20 dependents
+    # under the old single-hub SOURCE key.
+    path = _STATE.path(instance)
+    current = path.with_suffix(".current")
+    path.rename(current)
+    prior_schema = _SCHEMA.replace(f"v={FORMAT}", "v=21").replace(
+        f"VALUES ({FORMAT})", "VALUES (21)"
+    )
+    prior = sqlite3.connect(path)
+    prior.executescript(prior_schema)
+    prior.execute("ATTACH DATABASE ? AS cur", (str(current),))
+    tables = [
+        str(name)
+        for (name,) in prior.execute(
+            "SELECT name FROM cur.sqlite_master WHERE type='table' AND name!='format'"
+        )
+    ]
+    for table in tables:
+        prior.execute(f"DELETE FROM main.{table}")
+        prior.execute(f"INSERT INTO main.{table} SELECT * FROM cur.{table}")
+    ordered_deps = sorted(f"Claim:{cid}" for cid, _ in dependents)
+    dropped_tail = ordered_deps[40:]
+    kept_entries = [
+        (str(dep), str(entry))
+        for dep, entry in prior.execute(
+            "SELECT dependent,entry_json FROM dependency_contributions ORDER BY dependent,ordinal"
+        )
+        if str(dep) not in set(dropped_tail)
+    ]
+    prior.execute("DELETE FROM dependency_contributions")
+    prior.executemany(
+        "INSERT INTO dependency_contributions VALUES (?,?,?,?)",
+        [(f"Claim:{scope_full}", dep, 0, entry) for dep, entry in kept_entries],
+    )
+    prior.execute("DELETE FROM row_keys WHERE family=?", (next_rows.SOURCE,))
+    prior.execute(
+        "INSERT INTO row_keys VALUES (?,?,NULL,NULL,NULL,NULL)",
+        (next_rows.SOURCE, f"Claim:{scope_full}"),
+    )
+    for dep in dropped_tail:
+        prior.execute(
+            "DELETE FROM claim_rows WHERE family=? AND key=?", (next_rows.DEPENDENCY, dep)
+        )
+        prior.execute("DELETE FROM row_keys WHERE family=? AND key=?", (next_rows.DEPENDENCY, dep))
+    prior.commit()
+    prior.execute("DETACH DATABASE cur")
+    prior.close()
+    current.unlink()
+
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("SELECT v FROM format").fetchone() == (21,)
+        assert connection.execute(
+            "SELECT count(*) FROM claim_rows WHERE family=?", (next_rows.DEPENDENCY,)
+        ).fetchone() == (40,)
+
+    # First read refuses the stale FORMAT 21 state (folds instead), then worker rebuilds with no
+    # new generation and recovers all 60 stale dependents.
+    assert _served(instance, AT) is None
+    _assert_equivalent(instance, AT, served=False)
+    recovered = _stale(instance)
+    assert {row.subject_identity for row in recovered} == set(ordered_deps)
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("SELECT v FROM format").fetchone() == (FORMAT,)
+    _check(instance)

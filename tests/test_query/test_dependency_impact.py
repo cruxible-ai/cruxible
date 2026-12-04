@@ -713,3 +713,89 @@ def test_impact_evaluation_time_is_explicit_and_carried_into_the_result() -> Non
 
     assert _impact(facts, v1).evaluated_at == NOW
     assert _impact(facts, v1, evaluation_time=later).evaluated_at == later
+
+
+@pytest.mark.parametrize("mode", ["superseded", "contradicted"])
+def test_next_backing_input_stale_detection_is_unbounded_while_public_impact_stays_budgeted(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """60 backing-input dependents surface in full in next while public impact stays capped."""
+
+    from cruxible_client.contracts import claim_verdicts
+    from cruxible_core.query.impact import SOURCE_CONTRADICTED
+
+    count = 60
+    source_v1 = _source_v1()
+    source_current = _source_v2() if mode == "superseded" else source_v1
+    dependents = tuple(
+        _claim(
+            100 + idx,
+            item="wi-2",
+            value=f"derived-{idx}",
+            input_digests=(source_v1.accepted.artifact_digest,),
+        )
+        for idx in range(count)
+    )
+    facts = _facts((source_current, *dependents), generation="77")
+    lineage = (
+        (source_v1.accepted.artifact_digest, source_current.accepted.artifact_digest)
+        if mode == "superseded"
+        else (source_v1.accepted.artifact_digest,)
+    )
+    lineages = {
+        source_current.accepted.path: lineage,
+        **{dep.accepted.path: (dep.accepted.artifact_digest,) for dep in dependents},
+    }
+
+    original_eval = claim_verdicts.evaluate_claim_verdict
+
+    def maybe_contradicted(*args: object, **kwargs: object) -> object:
+        res = original_eval(*args, **kwargs)  # type: ignore[arg-type]
+        if (
+            mode == "contradicted"
+            and kwargs.get("claim_statement_digest") == source_current.accepted.statement_digest
+        ):
+            return res.model_copy(update={"verdict": "contradicted"})
+        return res
+
+    monkeypatch.setattr("cruxible_core.query.impact.evaluate_claim_verdict", maybe_contradicted)
+    monkeypatch.setattr(
+        "cruxible_core.service.discovery.next.build_accepted_query_facts",
+        lambda *_args, **_kwargs: facts,
+    )
+    monkeypatch.setattr(
+        "cruxible_core.service.discovery.next._bounded_claim_lineages",
+        lambda *_args, **_kwargs: (lineages, frozenset()),
+    )
+
+    # Public dependency-impact endpoint keeps default (50, 32 KiB) budget & truncation metadata.
+    public_impact = build_dependency_impact(
+        _request(facts, address=SemanticAddress.claim_statement(source_current.accepted.path)),
+        facts=facts,
+        source_lineages=lineages,
+        include_retired_sources=True,
+    )
+    assert public_impact.candidate_dependent_count == count
+    assert len(public_impact.dependents) < DependencyImpactBudgetV1().max_dependents
+    assert public_impact.coverage.truncated_facets == ("Claim",)
+    assert set(public_impact.coverage.reason_codes) == {
+        "byte_budget_exceeded",
+        "dependent_budget_exceeded",
+    }
+
+    # Internal next stale detection returns all 60 dependents without truncation.
+    rows = _claim_dependency_items(
+        object(),  # type: ignore[arg-type]
+        coordinate=facts.coordinate,
+        evaluation_time=NOW,
+        access_profile=CoverageAccessProfile(
+            profile_id="dependency-unbounded-test",
+            permitted_access_classes=("instance", "public"),
+        ),
+    )
+    assert len(rows) == count
+    assert {row.subject_identity for row in rows} == {
+        dep.accepted.claim.identity.qualified for dep in dependents
+    }
+    expected_reason = SOURCE_SUPERSEDED if mode == "superseded" else SOURCE_CONTRADICTED
+    assert all(expected_reason in row.detail["stale_inputs"][0]["impact_reasons"] for row in rows)

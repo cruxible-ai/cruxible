@@ -462,6 +462,7 @@ def build_dependency_impact(
     facts: ClaimQueryFactsV1,
     source_lineages: Mapping[str, Sequence[str]] | None = None,
     include_retired_sources: bool = False,
+    apply_budget: bool = True,
 ) -> DependencyImpactV1:
     """Render the downstream impact of one Claim without writing or relabelling.
 
@@ -493,7 +494,9 @@ def build_dependency_impact(
         )
     ordered = tuple(sorted(found, key=_dependent_order))
     candidate_count = len(ordered)
-    kept, truncated, reasons = budgeted_dependents(ordered, request.budget)
+    kept, truncated, reasons = (
+        budgeted_dependents(ordered, request.budget) if apply_budget else (ordered, set(), set())
+    )
 
     coverage = CoverageDescriptor(
         requested_facets=byte_sorted(DEPENDENT_KINDS),

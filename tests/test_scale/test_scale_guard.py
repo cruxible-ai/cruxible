@@ -1420,3 +1420,160 @@ def test_scale_factories_author_named_procedures_and_lines():
     assert procedure.procedure.artifact_format == "cruxible-procedure-v4"
     assert procedure.procedure.definition.graph_format == 8
     assert line.artifact_format == "cruxible-line-v8"
+
+
+def test_based_on_hub_fanout_obeys_the_cost_model(session: Session) -> None:
+    """6 vs 65 direct based-on dependents: single-leaf refresh, unrelated write, and clean warm
+    read stay flat across fanout; hub change surfaces all dependents linearly (no 50/32 KiB cap)."""
+
+    world = session.small
+    fanouts = (("small", 6), ("large", 65))
+    hubs: dict[str, str] = {}
+    leaves: dict[str, list[str]] = {}
+
+    measured: dict[str, dict[str, dict[str, int]]] = {
+        "warm_read_clean": {},
+        "hub_change": {},
+        "single_leaf_refresh": {},
+        "unrelated_write": {},
+        "warm_read_stale": {},
+    }
+
+    def measure(fn: Callable[[], object]) -> dict[str, int]:
+        settle_advertisement(world.instance)
+        with counting(world.root) as window:
+            fn()
+            settle_advertisement(world.instance)
+        assert not window.unexplained, window.unexplained[:5]
+        return {counter: window.counts[counter] for counter in COUNTERS}
+
+    for tag, count in fanouts:
+        hub = f"{KIND}/basedon-hub-{tag}"
+        hubs[tag] = hub
+        hub_outcome = _worlds.write(
+            world,
+            [
+                {"op": "set", "subject": hub, "field": "title", "value": f"hub {tag}"},
+                {"op": "set", "subject": hub, "field": "status", "value": "ready"},
+            ],
+        )
+        assert hub_outcome.status == "accepted", hub_outcome
+        settle_advertisement(world.instance)
+        leaf_subjects = [f"{KIND}/basedon-dep-{tag}-{idx:03d}" for idx in range(count)]
+        leaves[tag] = leaf_subjects
+        dep_outcome = _worlds.write(
+            world,
+            [
+                {
+                    "op": "set",
+                    "subject": subj,
+                    "field": "status",
+                    "value": "ready",
+                    "based_on": [f"{hub}#status"],
+                }
+                for subj in leaf_subjects
+            ],
+        )
+        assert dep_outcome.status == "accepted", dep_outcome
+        settle_advertisement(world.instance)
+        _worlds.tick(world, "facts")
+
+        # 1. Warm read with clean hub (0 stale rows): flat between 6 and 65+ fresh dependents.
+        _next()(world)
+        measured["warm_read_clean"][tag] = measure(lambda: _next()(world))
+
+        # 2. Hub change (write + facts tick): surfaces all `count` stale dependents linearly.
+        def revise_hub(target: str = hub) -> object:
+            _worlds.write(
+                world,
+                [{"op": "set", "subject": target, "field": "status", "value": "blocked"}],
+            )
+            return _worlds.tick(world, "facts")
+
+        measured["hub_change"][tag] = measure(revise_hub)
+        stale_now = [
+            item
+            for item in _next()(world).items  # type: ignore[attr-defined]
+            if item.reason == "claim_dependency_stale"
+        ]
+        assert len(stale_now) == count, (tag, len(stale_now))
+
+        # 3. Single-leaf refresh (write 1 leaf + facts tick): strictly O(1) in hub fanout.
+        first_leaf = leaf_subjects[0]
+
+        def refresh_leaf(leaf: str = first_leaf, target: str = hub) -> object:
+            _worlds.write(
+                world,
+                [
+                    {
+                        "op": "set",
+                        "subject": leaf,
+                        "field": "status",
+                        "value": "blocked",
+                        "based_on": [f"{target}#status"],
+                    }
+                ],
+            )
+            return _worlds.tick(world, "facts")
+
+        measured["single_leaf_refresh"][tag] = measure(refresh_leaf)
+
+        # 4. Unrelated write (write 1 unrelated Subject + facts tick): strictly O(1) in fanout.
+        unrelated = f"{KIND}/basedon-unrelated-{tag}"
+
+        def write_unrelated(subj: str = unrelated) -> object:
+            _worlds.write(
+                world,
+                [{"op": "set", "subject": subj, "field": "title", "value": "unrelated"}],
+            )
+            return _worlds.tick(world, "facts")
+
+        measured["unrelated_write"][tag] = measure(write_unrelated)
+
+        # 5. Warm read while (count - 1) dependents are stale.
+        measured["warm_read_stale"][tag] = measure(lambda: _next()(world))
+        stale_after = [
+            item
+            for item in _next()(world).items  # type: ignore[attr-defined]
+            if item.reason == "claim_dependency_stale"
+        ]
+        assert len(stale_after) == count - 1, (tag, len(stale_after))
+
+        # Clean up remaining stale leaves before measuring the next fanout.
+        _worlds.write(
+            world,
+            [
+                {
+                    "op": "set",
+                    "subject": subj,
+                    "field": "status",
+                    "value": "blocked",
+                    "based_on": [f"{hub}#status"],
+                }
+                for subj in leaf_subjects[1:]
+            ],
+        )
+        settle_advertisement(world.instance)
+        _worlds.tick(world, "facts")
+
+    for op in ("warm_read_clean", "single_leaf_refresh", "unrelated_write"):
+        for counter in COUNTERS:
+            small_val = measured[op]["small"][counter]
+            large_val = measured[op]["large"][counter]
+            assert large_val <= small_val * RATIO + SLACK[counter], (
+                f"{op} {counter}: 6-fanout {small_val}, 65-fanout {large_val} "
+                f"(allowed {small_val * RATIO + SLACK[counter]:g})"
+            )
+
+    # Hub change is proportional to fanout (65/6 ~= 10.8x), never quadratic.
+    hub_small_parses = measured["hub_change"]["small"]["claim_parses"]
+    hub_large_parses = measured["hub_change"]["large"]["claim_parses"]
+    assert hub_large_parses <= hub_small_parses * 15 + SLACK["claim_parses"], (
+        f"hub_change claim_parses grew superlinearly: "
+        f"6 -> {hub_small_parses}, 65 -> {hub_large_parses}"
+    )
+    hub_small_sql = measured["hub_change"]["small"]["sql_statements"]
+    hub_large_sql = measured["hub_change"]["large"]["sql_statements"]
+    assert hub_large_sql <= hub_small_sql * 15 + SLACK["sql_statements"], (
+        f"hub_change sql_statements grew superlinearly: 6 -> {hub_small_sql}, 65 -> {hub_large_sql}"
+    )

@@ -107,7 +107,10 @@ if TYPE_CHECKING:
 #: which no later record names: it must rebuild once.
 #: 21: governed snapshot SourceRegistration drift rows (``SNAPSHOT_SOURCE``) and
 #: ``source_kind``/``selector_json`` columns on ``citation_commitments``.
-FORMAT = 21
+#: 22: unbounded stale-dependency detection (no 50-item/32 KiB prefix budget) and
+#: per-edge ``SOURCE`` keys so single-leaf refreshes stay O(1) and upgraded states
+#: recover any omitted stale tails.
+FORMAT = 22
 #: (<TEXT>, <CLAIM_ID>), and a due dispatch names its Line. A state built at 15 stores
 #: rows with the old commands and ids, so it must rebuild once. (15: subject-end entries
 #: per (end, pair) key; live key-object index.)
@@ -1861,8 +1864,11 @@ def _dirty_keys(
     after = _stored_facts(connection, replaced)
     res_slots: set[str] = set()
     conflict_slots: set[str] = set()
-    digests: set[str] = set()
-    targets: set[str] = set()
+    source_digests: dict[str, set[str]] = defaultdict(set)
+    source_ids: set[str] = set()
+    dep_digests: dict[str, set[str]] = defaultdict(set)
+    old_source_digests: dict[str, set[str]] = defaultdict(set)
+    old_dep_digests: dict[str, set[str]] = defaultdict(set)
     for identity in replaced:
         old, new = delta.before.get(identity), after.get(identity)
         if _moved(old, new, _THRESHOLD_READS) or (
@@ -1874,7 +1880,14 @@ def _dirty_keys(
         if _moved(old, new, _DOOR_READS):
             keys.add((rows.DOOR, identity))
         if _moved(old, new, _SOURCE_READS):
-            keys.add((rows.SOURCE, identity))
+            source_ids.add(identity)
+            for side in (old, new):
+                if side is not None:
+                    for digest in _json_list(side["lineage_digests"]):
+                        source_digests[digest].add(identity)
+            if old is not None:
+                for digest in _json_list(old["lineage_digests"]):
+                    old_source_digests[digest].add(identity)
         if _moved(old, new, _SLOT_READS):
             for side in (old, new):
                 if side is not None and side["lifecycle"] == "live":
@@ -1883,8 +1896,14 @@ def _dirty_keys(
         if _moved(old, new, _DEPENDENT_READS):
             for side in (old, new):
                 if side is not None:
-                    digests.update(_json_list(side["input_digests"]))
-                    targets.update(_json_list(side["pin_targets"]))
+                    for digest in _json_list(side["input_digests"]):
+                        dep_digests[digest].add(identity)
+                    for target in _json_list(side["pin_targets"]):
+                        if target.startswith("Claim:") and target != identity:
+                            keys.add((rows.SOURCE, rows.source_edge_key(target, identity)))
+            if old is not None:
+                for digest in _json_list(old["input_digests"]):
+                    old_dep_digests[digest].add(identity)
     for row in _stored_facts(connection, moved - replaced).values():
         if row["lifecycle"] == "live":
             res_slots.add(str(row["res_slot"]))
@@ -1926,15 +1945,40 @@ def _dirty_keys(
             tuple(sorted(f"capture:{digest}" for digest in delta.landed)),
         )
     )
-    keys.update(
-        (rows.SOURCE, str(row[0]))
-        for row in _rows(
+    if source_digests:
+        for digest, dep_id in _rows(
             connection,
-            "SELECT DISTINCT claim_id FROM claim_lineage WHERE digest IN ({marks})",
-            tuple(sorted(digests)),
-        )
-    )
-    keys.update((rows.SOURCE, target) for target in targets if target.startswith("Claim:"))
+            "SELECT digest,claim_id FROM claim_inputs WHERE digest IN ({marks})",
+            tuple(sorted(source_digests)),
+        ):
+            dep = str(dep_id)
+            for src in source_digests[str(digest)]:
+                if src != dep:
+                    keys.add((rows.SOURCE, rows.source_edge_key(src, dep)))
+    if source_ids:
+        for target, dep_id in _rows(
+            connection,
+            "SELECT target,claim_id FROM claim_pins WHERE target IN ({marks})",
+            tuple(sorted(source_ids)),
+        ):
+            src, dep = str(target), str(dep_id)
+            if src != dep:
+                keys.add((rows.SOURCE, rows.source_edge_key(src, dep)))
+    if dep_digests:
+        for digest, src_id in _rows(
+            connection,
+            "SELECT digest,claim_id FROM claim_lineage WHERE digest IN ({marks})",
+            tuple(sorted(dep_digests)),
+        ):
+            src = str(src_id)
+            for dep in dep_digests[str(digest)]:
+                if src != dep:
+                    keys.add((rows.SOURCE, rows.source_edge_key(src, dep)))
+    for digest in set(old_source_digests) & set(old_dep_digests):
+        for src in old_source_digests[digest]:
+            for dep in old_dep_digests[digest]:
+                if src != dep:
+                    keys.add((rows.SOURCE, rows.source_edge_key(src, dep)))
     keys.update(
         _subject_end_keys(
             connection, [(delta.before.get(identity), after.get(identity)) for identity in replaced]
@@ -2057,9 +2101,18 @@ def _all_keys(
     for claim_id, lifecycle, conflict_slot in connection.execute(
         "SELECT claim_id,lifecycle,conflict_slot FROM claim_facts"
     ):
-        keys.add((rows.SOURCE, str(claim_id)))
         if lifecycle == "live":
             keys.update(((rows.THRESHOLD, str(claim_id)), (rows.SLOT, str(conflict_slot))))
+    keys.update(
+        (rows.SOURCE, rows.source_edge_key(str(row[0]), str(row[1])))
+        for row in connection.execute(
+            "SELECT DISTINCT l.claim_id,i.claim_id FROM claim_lineage AS l "
+            "JOIN claim_inputs AS i ON i.digest=l.digest WHERE l.claim_id!=i.claim_id "
+            "UNION "
+            "SELECT target,claim_id FROM claim_pins "
+            "WHERE target LIKE 'Claim:%' AND target!=claim_id"
+        )
+    )
     keys.update(
         (rows.DOOR, str(row[0]))
         for row in connection.execute(
@@ -2715,8 +2768,8 @@ def _refuse_errors(
             derived.keys[(rows.SLOT, key)] = rows.derive_one(context, rows.SLOT, key)
         for key, result in rows.door_keys(context, of(rows.DOOR)).items():
             derived.keys[(rows.DOOR, key)] = result
-        for key in of(rows.SOURCE):
-            derived.keys[(rows.SOURCE, key)] = rows.source_key(context, key)
+        for key, result in rows.source_keys(context, of(rows.SOURCE)).items():
+            derived.keys[(rows.SOURCE, key)] = result
         for key in of(rows.SNAPSHOT_SOURCE):
             derived.keys[(rows.SNAPSHOT_SOURCE, key)] = rows.snapshot_source_key(context, key)
         rows.apply_dependents(connection, rows.apply(connection, derived))

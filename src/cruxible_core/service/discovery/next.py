@@ -3600,17 +3600,20 @@ def _claim_dependency_items(
         current_claims=current_claims,
     )
     recorded_input_digests = frozenset(
-        digest
+        digest for row in visible_rows for digest in row.accepted.claim.backing.input_claim_digests
+    )
+    based_on_targets = frozenset(
+        target
         for row in visible_rows
-        for digest in (
-            *row.accepted.claim.backing.input_claim_digests,
-            *_based_on_digests(row.accepted.claim),
-        )
+        if row.accepted.claim.lifecycle.state == "live"
+        for target in _based_on_targets(row.accepted.claim)
+        if target != row.accepted.claim.identity.qualified
     )
     dependency_sources = tuple(
         row
         for row in visible_rows
-        if recorded_input_digests.intersection(lineages[row.accepted.path])
+        if row.accepted.claim.identity.qualified in based_on_targets
+        or recorded_input_digests.intersection(lineages[row.accepted.path])
     )
 
     by_dependent: dict[str, list[dict[str, object]]] = defaultdict(list)
@@ -3625,6 +3628,7 @@ def _claim_dependency_items(
             facts=visible_facts,
             source_lineages=lineages,
             include_retired_sources=True,
+            apply_budget=False,
         )
         for identity, entry in stale_input_entries(
             source.accepted.claim.identity.qualified,
@@ -3649,6 +3653,14 @@ def _based_on_digests(claim: ClaimArtifact) -> tuple[str, ...]:
     from cruxible_client.contracts.claims import BASED_ON_CLAIM_PIN_ROLE
 
     return tuple(pin.artifact_digest for pin in claim.pins if pin.role == BASED_ON_CLAIM_PIN_ROLE)
+
+
+def _based_on_targets(claim: ClaimArtifact) -> tuple[str, ...]:
+    """The Claim identities a Claim's ``based-on`` pins target."""
+
+    from cruxible_client.contracts.claims import BASED_ON_CLAIM_PIN_ROLE
+
+    return tuple(pin.target.qualified for pin in claim.pins if pin.role == BASED_ON_CLAIM_PIN_ROLE)
 
 
 def _any_unobserved_pair_end(
