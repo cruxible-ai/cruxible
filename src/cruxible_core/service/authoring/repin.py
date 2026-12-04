@@ -1100,7 +1100,7 @@ class _RepinPlanner:
         if hist_desc != curr_desc:
             return "value_changed", "enum_member_meaning_changed"
 
-        # 2. Compare ordered-enum semantics and relative rank among shared members.
+        # 2. Compare ordered-enum semantics, governed ordinal rank, and relative order.
         if hist_enum_type.ordered != curr_enum_type.ordered:
             return "value_changed", "enum_ordering_changed"
         if hist_enum_type.ordered and curr_enum_type.ordered:
@@ -1108,12 +1108,16 @@ class _RepinPlanner:
             curr_members = [canonical_bytes(m) for m in curr_enum_type.members]
             if member_key not in hist_members or member_key not in curr_members:
                 return "value_changed", "enum_member_changed"
-            shared = set(hist_members) & set(curr_members)
             hist_pos = hist_members.index(member_key)
             curr_pos = curr_members.index(member_key)
+            shared = set(hist_members) & set(curr_members)
             hist_before = {m for m in hist_members[:hist_pos] if m in shared}
             curr_before = {m for m in curr_members[:curr_pos] if m in shared}
-            if hist_before != curr_before:
+            if (
+                hist_pos != curr_pos
+                or hist_before != curr_before
+                or set(hist_members[:hist_pos]) != set(curr_members[:curr_pos])
+            ):
                 return "value_changed", "enum_member_order_changed"
 
         return "value_unchanged", None

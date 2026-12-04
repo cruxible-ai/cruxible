@@ -1488,3 +1488,82 @@ def test_rule1_ordered_enum_reordering_and_rule3_at_moved_refusal(tmp_path: Path
     ok = _repin(instance, targets=(down_id,), allow_value_changed=True)
     assert ok.status == "accepted"
     assert [item.claim for item in ok.repinned] == [down_id]
+
+
+def test_rule1_ordered_enum_insertion_and_removal_before_selected_member(
+    tmp_path: Path,
+) -> None:
+    """Inserting or removing a member before the selected member shifts rank to value_changed."""
+
+    from cruxible_client.contracts.claim_types import claim_type_digest
+    from cruxible_client.contracts.shapes import EnumType
+
+    instance, _keys = _repin_world(tmp_path)
+    up_sub = _create_item(instance, "lvl-rank-up")
+    down_sub = _create_item(instance, "lvl-rank-down")
+    up_id = _set_claim(instance, up_sub, "level", "medium")
+    down_id = _set_claim(instance, down_sub, "note", "uses medium rank", based_on=[up_id])
+
+    def _succeed_level(members: tuple[str, ...], rationale: str) -> None:
+        old_ct = parse_claim_type(
+            head_tree(instance)[claim_type_path(LEVEL)], path=claim_type_path(LEVEL)
+        )
+        new_ct = old_ct.model_copy(
+            update={
+                "value": EnumType(members=members, ordered=True),
+                "lifecycle": old_ct.lifecycle.model_copy(
+                    update={"predecessor_digest": claim_type_digest(old_ct).tagged}
+                ),
+            }
+        )
+        _commit_authoring(
+            instance,
+            ChangeSetAuthoringPayload(
+                members=(
+                    ClaimTypeSuccessionMember(
+                        successor=new_ct,
+                        dependents=(
+                            ClaimTypeSuccessionDependent(
+                                identity=_read_claim(instance, up_id).identity,
+                                disposition="successor",
+                            ),
+                        ),
+                    ),
+                ),
+                rationale=rationale,
+            ),
+        )
+
+    # 1. Insert a member ahead of "medium": rank changes from 1 -> 2.
+    _succeed_level(("minimal", "low", "medium", "high"), "Insert minimal ahead of low.")
+    bulk_insert = _repin(instance, all_stale=True)
+    assert bulk_insert.status == "unchanged"
+    assert bulk_insert.repinned == ()
+    assert len(bulk_insert.blocked) == 1
+    assert bulk_insert.blocked[0].claim == down_id
+    assert bulk_insert.blocked[0].classification == "value_changed"
+    assert bulk_insert.blocked[0].edges[0].reason == "enum_member_order_changed"
+
+    # Explicitly repin with allow_value_changed=True so we can test removal next.
+    accepted_insert = _repin(instance, targets=(down_id,), allow_value_changed=True)
+    assert accepted_insert.status == "accepted"
+
+    # 2. Remove a member ahead of "medium": rank changes from 2 -> 1.
+    _succeed_level(("low", "medium", "high"), "Remove minimal ahead of low.")
+    bulk_remove = _repin(instance, all_stale=True)
+    assert bulk_remove.status == "unchanged"
+    assert bulk_remove.repinned == ()
+    assert len(bulk_remove.blocked) == 1
+    assert bulk_remove.blocked[0].claim == down_id
+    assert bulk_remove.blocked[0].classification == "value_changed"
+    assert bulk_remove.blocked[0].edges[0].reason == "enum_member_order_changed"
+
+    accepted_remove = _repin(instance, targets=(down_id,), allow_value_changed=True)
+    assert accepted_remove.status == "accepted"
+
+    # 3. Appending a member AFTER "medium" preserves rank (still index 1, same predecessors).
+    _succeed_level(("low", "medium", "high", "critical"), "Append critical after high.")
+    bulk_append = _repin(instance, all_stale=True)
+    assert bulk_append.status == "accepted"
+    assert [item.claim for item in bulk_append.repinned] == [down_id]
+    assert bulk_append.repinned[0].repinned_edges[0].classification == "value_unchanged"
