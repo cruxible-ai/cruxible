@@ -62,11 +62,16 @@ def test_mcp_doc_write_observes_and_applies_through_shared_seam(monkeypatch, tmp
 
 def _object_properties(schema: dict[str, Any], defs: dict[str, Any]) -> list[dict[str, Any]]:
     found: list[dict[str, Any]] = []
+    seen_refs: set[str] = set()
     stack = [schema]
     while stack:
         option = stack.pop()
         if "$ref" in option:
-            option = defs[option["$ref"].rsplit("/", 1)[1]]
+            ref = option["$ref"]
+            if ref in seen_refs:
+                continue
+            seen_refs.add(ref)
+            option = defs[ref.rsplit("/", 1)[1]]
         stack.extend(option.get("anyOf", []))
         stack.extend(option.get("oneOf", []))
         if option.get("type") == "array" and isinstance(option.get("items"), dict):

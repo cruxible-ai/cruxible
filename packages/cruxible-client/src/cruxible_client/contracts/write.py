@@ -198,10 +198,17 @@ def _reject_unordered_set(value: object) -> object:
 ClaimScalar: TypeAlias = bool | int | str
 """A scalar Claim value: boolean, integer, or string."""
 
-ClaimValue = TypeAliasType(
-    "ClaimValue",
-    "Annotated[ClaimScalar | list[ClaimValue], BeforeValidator(_reject_unordered_set)]",
+_ClaimValue = TypeAliasType(
+    "_ClaimValue",
+    "Annotated[ClaimScalar | list[_ClaimValue], BeforeValidator(_reject_unordered_set)]",
 )
+
+# Keep recursive validation for nested list<T> ClaimTypes while advertising a flat,
+# non-cyclic Draft 2020-12 JSON Schema so MCP tool catalogs stay within token budget
+# and schema walkers never hit self-referential $defs cycles.
+_CLAIM_VALUE_JSON_SCHEMA: dict[str, Any] = {"type": ["boolean", "integer", "string", "array"]}
+
+ClaimValue: TypeAlias = Annotated[_ClaimValue, WithJsonSchema(_CLAIM_VALUE_JSON_SCHEMA)]
 """A scalar value or a typed collection literal (list of values). A Subject-valued
 field takes the Subject as kind/id (or ``@kind/id``). Prose lives in Document
 sections. Accepted values hold integers only (canonical JSON has no fractions):
@@ -211,6 +218,7 @@ schema is a string."""
 ExpectedValue: TypeAlias = Annotated[
     ClaimScalar | tuple[ClaimValue, ...],
     BeforeValidator(_reject_unordered_set),
+    WithJsonSchema(_CLAIM_VALUE_JSON_SCHEMA),
 ]
 """What a field must hold for a write to go ahead: one scalar value, or every live
 value of the field as a list (``[]`` when it must hold none)."""
