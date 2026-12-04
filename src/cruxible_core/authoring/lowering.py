@@ -1825,6 +1825,7 @@ def build_inherited_backing_successor(
 
 
 def _lower_inherited_backing_claim(
+    instance: PlaybillInstance,
     *,
     payload: ClaimAuthoringPayload,
     base: AcceptedProjectionCoordinate,
@@ -1912,16 +1913,27 @@ def _lower_inherited_backing_claim(
         )
     assert isinstance(payload.source, InheritedBackingSource)
     predecessor_digest = claim_artifact_digest(predecessor).tagged
-    if (
-        payload.source.expected_predecessor_digest is not None
-        and payload.source.expected_predecessor_digest != predecessor_digest
-    ):
+    if payload.source.expected_predecessor_digest != predecessor_digest:
         _refuse(
             "cruxible.authoring.repin_inputs_moved",
             "source.expected_predecessor_digest",
             "The Claim being repinned moved since this repin was planned.",
             repair_kind="replan_repin",
             repair_description="Re-run repin against the current accepted head.",
+        )
+    prev_based_on_ids = {pin.target.name for pin in _based_on_of(predecessor)}
+    if (
+        not prev_based_on_ids
+        or not payload.based_on
+        or set(payload.based_on) != prev_based_on_ids
+    ):
+        _refuse(
+            "cruxible.authoring.repin_targets_changed",
+            "based_on",
+            "A backing-preserving repin must preserve the predecessor's exact based-on "
+            "target Claim identities (non-empty, with no added, dropped, or swapped targets).",
+            repair_kind="replace_based_on",
+            repair_description="Bind every based-on Claim currently pinned by the predecessor.",
         )
     based_on = _based_on_pins(
         payload,
@@ -1930,17 +1942,25 @@ def _lower_inherited_backing_claim(
         claim_id=predecessor.identity.name,
         predecessor=predecessor,
     )
-    if payload.source.expected_upstream_pins:
-        lowered_by_id = {pin.target.name: pin.artifact_digest for pin in based_on}
-        for expected_pin in payload.source.expected_upstream_pins:
-            if lowered_by_id.get(expected_pin.claim_id) != expected_pin.artifact_digest:
-                _refuse(
-                    "cruxible.authoring.repin_inputs_moved",
-                    "source.expected_upstream_pins",
-                    f"Upstream Claim {expected_pin.claim_id} moved since this repin was planned.",
-                    repair_kind="replan_repin",
-                    repair_description="Re-run repin against the current accepted head.",
-                )
+    lowered_by_id = {pin.target.name: pin.artifact_digest for pin in based_on}
+    expected_ids = {item.claim_id for item in payload.source.expected_upstream_pins}
+    if not payload.source.expected_upstream_pins or expected_ids != set(lowered_by_id):
+        _refuse(
+            "cruxible.authoring.repin_targets_changed",
+            "source.expected_upstream_pins",
+            "expected_upstream_pins must bind every based-on target Claim exactly.",
+            repair_kind="replan_repin",
+            repair_description="Re-run repin against the current accepted head.",
+        )
+    for expected_pin in payload.source.expected_upstream_pins:
+        if lowered_by_id.get(expected_pin.claim_id) != expected_pin.artifact_digest:
+            _refuse(
+                "cruxible.authoring.repin_inputs_moved",
+                "source.expected_upstream_pins",
+                f"Upstream Claim {expected_pin.claim_id} moved since this repin was planned.",
+                repair_kind="replan_repin",
+                repair_description="Re-run repin against the current accepted head.",
+            )
     claim = build_inherited_backing_successor(predecessor, based_on)
     claim_bytes = render_claim(claim)
     final: ClaimArtifact = claim
@@ -1950,6 +1970,25 @@ def _lower_inherited_backing_claim(
         final = sealed_claim_member(claim_bytes, path=path).claim
     except ClaimFormatError:
         pass
+    from cruxible_core.service.authoring.repin import validate_inherited_backing_lowering
+
+    safety_refusal = validate_inherited_backing_lowering(
+        instance,
+        base=base,
+        candidate_base_tree=candidate_base_tree,
+        predecessor=predecessor,
+        successor=final,
+        expected_upstream_pins=payload.source.expected_upstream_pins,
+    )
+    if safety_refusal is not None:
+        code, element, message, repair_kind, repair_description = safety_refusal
+        _refuse(
+            code,
+            element,
+            message,
+            repair_kind=repair_kind,
+            repair_description=repair_description,
+        )
     idempotent = _based_on_of(final) == _based_on_of(predecessor) and all(
         item.disposition == "not_tested" for item in payload.existing_claim_dispositions
     )
@@ -2284,6 +2323,7 @@ def _lower_claim(
 
     if isinstance(payload.source, InheritedBackingSource):
         return _lower_inherited_backing_claim(
+            instance,
             payload=payload,
             base=base,
             base_tree=base_tree,

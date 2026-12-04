@@ -34,15 +34,16 @@ Implements all four Astra Run 4 rules:
 
 from __future__ import annotations
 
+import contextvars
 import heapq
 import json
 import shlex
 from collections import deque
-from collections.abc import Iterable, Mapping, Sequence
-from contextlib import nullcontext
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from cruxible_client.contracts.artifacts import ArtifactPin
 from cruxible_client.contracts.authoring.models import (
@@ -254,7 +255,7 @@ class _PlannedRepin:
     propagated: bool
     slot_live_claims: tuple[str, ...]
     upstream_slots: tuple[tuple[str, str, str, str | None, tuple[str, ...]], ...] = ()
-    external_upstream_pins: tuple[InheritedBackingPin, ...] = ()
+    expected_upstream_pins: tuple[InheritedBackingPin, ...] = ()
 
 
 @dataclass
@@ -1892,8 +1893,9 @@ class _RepinPlanner:
                 claim.statement.predicate,
                 claim.statement.qualifier,
             )
+            edge_by_upstream = {edge.upstream_claim: edge for edge in edges}
             upstream_slots: list[tuple[str, str, str, str | None, tuple[str, ...]]] = []
-            external_pins: list[InheritedBackingPin] = []
+            expected_pins: list[InheritedBackingPin] = []
             for u_id in new_based_on:
                 u_claim = self._claim(u_id)
                 if u_claim is not None:
@@ -1911,13 +1913,24 @@ class _RepinPlanner:
                             ),
                         )
                     )
-                    if u_id not in plan.eligible:
-                        external_pins.append(
-                            InheritedBackingPin(
-                                claim_id=u_id,
-                                artifact_digest=claim_artifact_digest(u_claim).tagged,
-                            )
+                    u_target_digest = (
+                        plan.eligible[u_id].after_digest
+                        if u_id in plan.eligible
+                        else claim_artifact_digest(u_claim).tagged
+                    )
+                    edge_report = edge_by_upstream.get(u_id)
+                    pin_classification: Literal["value_unchanged", "value_changed"] = (
+                        "value_changed"
+                        if edge_report is not None and edge_report.classification == "value_changed"
+                        else "value_unchanged"
+                    )
+                    expected_pins.append(
+                        InheritedBackingPin(
+                            claim_id=u_id,
+                            artifact_digest=u_target_digest,
+                            classification=pin_classification,
                         )
+                    )
             plan.eligible[cid] = _PlannedRepin(
                 claim_id=cid,
                 claim=claim,
@@ -1931,10 +1944,155 @@ class _RepinPlanner:
                 propagated=propagated_from_parent,
                 slot_live_claims=slot_live,
                 upstream_slots=tuple(upstream_slots),
-                external_upstream_pins=tuple(external_pins),
+                expected_upstream_pins=tuple(expected_pins),
             )
 
         return plan
+
+
+_ACTIVE_REPIN_PLANNER: contextvars.ContextVar[_RepinPlanner | None] = contextvars.ContextVar(
+    "cruxible_active_repin_planner", default=None
+)
+
+
+@contextmanager
+def _active_repin_planner(planner: _RepinPlanner) -> Iterator[None]:
+    token = _ACTIVE_REPIN_PLANNER.set(planner)
+    try:
+        yield
+    finally:
+        _ACTIVE_REPIN_PLANNER.reset(token)
+
+
+def validate_inherited_backing_lowering(
+    instance: PlaybillInstance,
+    *,
+    base: AcceptedProjectionCoordinate,
+    candidate_base_tree: Mapping[str, bytes],
+    predecessor: ClaimArtifact,
+    successor: ClaimArtifact,
+    expected_upstream_pins: tuple[InheritedBackingPin, ...],
+    evaluation_time: datetime | None = None,
+) -> tuple[str, str, str, str, str] | None:
+    """Enforce full repin classification and eligibility checks during generic lowering.
+
+    Returns ``(code, element, message, repair_kind, repair_description)`` on refusal,
+    or ``None`` when every upstream edge and own-evidence check passes.
+    """
+
+    prev_pins = {pin.target.name: pin.artifact_digest for pin in _based_on_of(predecessor)}
+    if not prev_pins:
+        return (
+            "cruxible.authoring.repin_targets_changed",
+            "based_on",
+            "A backing-preserving repin requires a predecessor with at least one based-on pin.",
+            "replace_based_on",
+            "Use set instead of repin on Claims without based-on pins.",
+        )
+    supplied_ids = {item.claim_id for item in expected_upstream_pins}
+    if supplied_ids != set(prev_pins):
+        return (
+            "cruxible.authoring.repin_targets_changed",
+            "based_on",
+            "A backing-preserving repin must preserve the predecessor's exact based-on "
+            "target Claim identities (no added, dropped, or swapped targets).",
+            "replace_based_on",
+            "Bind every based-on target Claim currently pinned by the predecessor.",
+        )
+
+    active = _ACTIVE_REPIN_PLANNER.get()
+    if active is not None and active.instance is instance and active.head.git_oid == base.git_oid:
+        planner = active
+    else:
+        planner = _RepinPlanner(
+            instance,
+            head=base,
+            read_at=base,
+            evaluation_time=evaluation_time if evaluation_time is not None else utc_now(),
+            request=RepinRequest(
+                all_stale=True,
+                because="Validate inherited-backing repin lowering.",
+            ),
+        )
+
+    for expected_pin in expected_upstream_pins:
+        u_id = expected_pin.claim_id
+        prev_digest = prev_pins[u_id]
+        u_path = claim_path(u_id)
+        head_raw = planner.head_tree.get(u_path)
+        staged_raw = candidate_base_tree.get(u_path)
+        propagated = staged_raw is not None and head_raw != staged_raw
+
+        edge = planner._classify_edge(
+            upstream_id=u_id,
+            used_digest=prev_digest,
+            propagated=propagated,
+        )
+        if edge.classification == "retired_or_unverified":
+            return (
+                "cruxible.repin.retired_or_unverified",
+                "source.expected_upstream_pins",
+                f"Upstream Claim {short_claim_id(u_id)} is retired, contested, non-supported, "
+                f"or historically unverified ({edge.reason or 'unverified'}).",
+                "inspect_upstream",
+                "Inspect the upstream Claim, then revise or retire the dependent manually.",
+            )
+
+        effective_class: Literal["value_unchanged", "value_changed"] = (
+            "value_changed" if edge.classification == "value_changed" else "value_unchanged"
+        )
+        if propagated:
+            if head_raw is None or staged_raw is None:
+                return (
+                    "cruxible.repin.retired_or_unverified",
+                    "source.expected_upstream_pins",
+                    f"Upstream Claim {short_claim_id(u_id)} is not live at the accepted base.",
+                    "inspect_upstream",
+                    "Repin only against live accepted upstream Claims.",
+                )
+            head_claim = parse_claim(head_raw, path=u_path)
+            staged_claim = parse_claim(staged_raw, path=u_path)
+            if staged_claim.lifecycle.state != "live" or staged_claim.retirement is not None:
+                return (
+                    "cruxible.repin.retired_or_unverified",
+                    "source.expected_upstream_pins",
+                    f"Staged upstream Claim {short_claim_id(u_id)} is retired.",
+                    "inspect_upstream",
+                    "Cannot repin onto a retired upstream Claim.",
+                )
+            if staged_claim.statement != head_claim.statement:
+                effective_class = "value_changed"
+
+        if effective_class == "value_changed" and expected_pin.classification != "value_changed":
+            return (
+                "cruxible.repin.value_changed",
+                "source.expected_upstream_pins",
+                f"Upstream Claim {short_claim_id(u_id)} had a semantic or value change "
+                f"({edge.reason or 'changed'}) and requires explicit classification.",
+                "replan_repin",
+                "Review the upstream change and repin explicitly with allow_value_changed=True.",
+            )
+        if effective_class == "value_unchanged" and expected_pin.classification != "value_unchanged":
+            return (
+                "cruxible.authoring.repin_classification_mismatch",
+                "source.expected_upstream_pins",
+                f"Upstream Claim {short_claim_id(u_id)} classified as value_unchanged, "
+                f"not {expected_pin.classification}.",
+                "replan_repin",
+                "Re-run repin against the current accepted head.",
+            )
+
+    own_failure = planner._check_own_evidence(predecessor, successor=successor)
+    if own_failure is not None:
+        own_reason, own_msg, own_repair = own_failure
+        return (
+            f"cruxible.repin.{own_reason}",
+            "revises",
+            own_msg,
+            "replan_repin",
+            own_repair or "Inspect the Claim and resolve its evidence issue before repinning.",
+        )
+    return None
 
 
 # -- Lowering, expectations, summary, and shortening ------------------------------------
@@ -1980,7 +2138,7 @@ def _build_repin_change_set(
             rationale=because,
             source=InheritedBackingSource(
                 expected_predecessor_digest=item.before_digest,
-                expected_upstream_pins=item.external_upstream_pins,
+                expected_upstream_pins=item.expected_upstream_pins,
             ),
             revises=item.claim_id,
             existing_claim_dispositions=dispositions,
@@ -2453,13 +2611,14 @@ def _service_repin(
     # Dry run: preview everything through lowering, preflight, and candidate evaluation,
     # writing nothing to disk.
     if request.dry_run:
-        _intent, computed = coordinator.preview(
-            actor=caller.actor,
-            payload=payload,
-            canonical_timestamp=timestamp,
-            reference_expectations=expectations,
-            intent_id=operation,
-        )
+        with _active_repin_planner(planner):
+            _intent, computed = coordinator.preview(
+                actor=caller.actor,
+                payload=payload,
+                canonical_timestamp=timestamp,
+                reference_expectations=expectations,
+                intent_id=operation,
+            )
         if computed.result.verdict != "passed":
             return make_refusal(
                 _preflight_refusal(computed.result),
@@ -2520,15 +2679,18 @@ def _service_repin(
         )
 
     # Live submit + govern + optional activation.
-    view = coordinator.create(
-        actor=caller.actor,
-        payload=payload,
-        canonical_timestamp=timestamp,
-        reference_expectations=expectations,
-        intent_id=operation,
-    )
-    handoff = SettlementHandoff(instance.prepared_evaluations)
-    submitted = coordinator.submit(view.intent.intent_id, actor=caller.actor, settlement=handoff)
+    with _active_repin_planner(planner):
+        view = coordinator.create(
+            actor=caller.actor,
+            payload=payload,
+            canonical_timestamp=timestamp,
+            reference_expectations=expectations,
+            intent_id=operation,
+        )
+        handoff = SettlementHandoff(instance.prepared_evaluations)
+        submitted = coordinator.submit(
+            view.intent.intent_id, actor=caller.actor, settlement=handoff
+        )
     intent = submitted.intent
     status = submitted.status
 
@@ -2705,4 +2867,4 @@ def _service_repin(
     )
 
 
-__all__ = ["service_playbill_repin"]
+__all__ = ["service_playbill_repin", "validate_inherited_backing_lowering"]

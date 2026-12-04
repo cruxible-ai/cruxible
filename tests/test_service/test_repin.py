@@ -1691,3 +1691,201 @@ def test_rule3_blocks_parent_supported_only_by_version_bound_claim_reobservation
     assert explicit.refused
     assert explicit.refusal is not None
     assert explicit.refusal.code == "cruxible.repin.successor_loses_support"
+
+
+def test_generic_authoring_refuses_crafted_inherited_backing_payloads(tmp_path: Path) -> None:
+    """Direct generic authoring cannot bypass repin bindings, target equality, or safety rules."""
+
+    from cruxible_client.contracts.authoring.models import (
+        InheritedBackingPin,
+        InheritedBackingSource,
+    )
+    from cruxible_client.contracts.claims import LiteralClaimObject
+    from cruxible_client.contracts.temporal import utc_now
+
+    instance, keys = _repin_world(tmp_path)
+    owner_key = keys["owner"]
+    assert owner_key is not None
+
+    s_u1 = _create_item(instance, "craft-u1")
+    s_u2 = _create_item(instance, "craft-u2")
+    s_extra = _create_item(instance, "craft-extra")
+    s_retired = _create_item(instance, "craft-retired")
+    s_contested = _create_item(instance, "craft-contested")
+    s_valchg = _create_item(instance, "craft-valchg")
+    s_child = _create_item(instance, "craft-child")
+    s_child_ret = _create_item(instance, "craft-child-ret")
+    s_child_cont = _create_item(instance, "craft-child-cont")
+    s_child_val = _create_item(instance, "craft-child-val")
+
+    u1 = _set_claim(instance, s_u1, "status", "active")
+    u2 = _set_claim(instance, s_u2, "status", "active")
+    u_extra = _set_claim(instance, s_extra, "status", "active")
+    u_ret = _set_claim(instance, s_retired, "status", "active")
+    u_cont = _set_claim(instance, s_contested, "status", "active")
+    u_val = _set_claim(instance, s_valchg, "status", "draft")
+
+    child_pair = _set_claim(instance, s_child, "note", "two-pins", based_on=[u1, u2])
+    child_ret = _set_claim(instance, s_child_ret, "note", "on-retired", based_on=[u_ret])
+    child_cont = _set_claim(instance, s_child_cont, "note", "on-contested", based_on=[u_cont])
+    child_val = _set_claim(instance, s_child_val, "note", "on-valchg", based_on=[u_val])
+
+    # Move u1 (meaning-preserving), retire u_ret, contradict u_cont via door, change u_val value.
+    _revise_claim_meaning_preserving(instance, u1)
+    _w(instance, {"op": "retire", "target": u_ret, "reason": "was-rescinded"})
+    signed_contradict = _sign_claim_attestation(
+        instance, owner_key, u_cont, tmp_path, stance="contradict"
+    )
+    service_append_claim_attestation(
+        instance,
+        request=ClaimAttestationAppendRequest(attestation=signed_contradict),
+        actor_id="owner",
+    )
+    _set_claim(instance, s_valchg, "status", "closed")
+
+    coord = AuthoringIntentCoordinator.for_instance(instance)
+
+    def _preflight_crafted(
+        target_id: str,
+        *,
+        predecessor_digest: str,
+        pins: tuple[InheritedBackingPin, ...],
+    ) -> list[str]:
+        claim = _read_claim(instance, target_id)
+        based_on = tuple(sorted((p.claim_id for p in pins), key=lambda item: item.encode("ascii")))
+        sorted_pins = tuple(sorted(pins, key=lambda item: item.claim_id.encode("ascii")))
+        payload = ClaimAuthoringPayload(
+            statement=AuthoringClaimStatement(
+                subject=claim.statement.subject,
+                predicate=claim.statement.predicate,
+                qualifier=claim.statement.qualifier,
+                object=claim.statement.object,
+                role=claim.statement.role,
+                effective_from=claim.statement.effective_from,
+                effective_until=claim.statement.effective_until,
+            ),
+            rationale="Crafted generic authoring repin attempt.",
+            source=InheritedBackingSource(
+                expected_predecessor_digest=predecessor_digest,
+                expected_upstream_pins=sorted_pins,
+            ),
+            revises=target_id,
+            based_on=based_on,
+        )
+        ts = utc_now().strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        _intent, computed = coord.preview(actor=OWNER, payload=payload, canonical_timestamp=ts)
+        if computed.result.verdict == "passed":
+            return []
+        return [d.code for d in computed.result.frontier.diagnostics]
+
+    pair_claim = _read_claim(instance, child_pair)
+    pair_digest = claim_artifact_digest(pair_claim).tagged
+    u1_digest = claim_artifact_digest(_read_claim(instance, u1)).tagged
+    u2_digest = claim_artifact_digest(_read_claim(instance, u2)).tagged
+    u_extra_digest = claim_artifact_digest(_read_claim(instance, u_extra)).tagged
+
+    # 1. Wrong predecessor digest -> refused.
+    codes = _preflight_crafted(
+        child_pair,
+        predecessor_digest="sha256:" + "9" * 64,
+        pins=(
+            InheritedBackingPin(claim_id=u1, artifact_digest=u1_digest),
+            InheritedBackingPin(claim_id=u2, artifact_digest=u2_digest),
+        ),
+    )
+    assert "cruxible.authoring.repin_inputs_moved" in codes
+
+    # 2. Wrong upstream digest -> refused.
+    codes = _preflight_crafted(
+        child_pair,
+        predecessor_digest=pair_digest,
+        pins=(
+            InheritedBackingPin(claim_id=u1, artifact_digest="sha256:" + "8" * 64),
+            InheritedBackingPin(claim_id=u2, artifact_digest=u2_digest),
+        ),
+    )
+    assert "cruxible.authoring.repin_inputs_moved" in codes
+
+    # 3. Dropped target (only u1 instead of {u1, u2}) -> refused.
+    codes = _preflight_crafted(
+        child_pair,
+        predecessor_digest=pair_digest,
+        pins=(InheritedBackingPin(claim_id=u1, artifact_digest=u1_digest),),
+    )
+    assert "cruxible.authoring.repin_targets_changed" in codes
+
+    # 4. Swapped target ({u1, u_extra} instead of {u1, u2}) -> refused.
+    codes = _preflight_crafted(
+        child_pair,
+        predecessor_digest=pair_digest,
+        pins=(
+            InheritedBackingPin(claim_id=u1, artifact_digest=u1_digest),
+            InheritedBackingPin(claim_id=u_extra, artifact_digest=u_extra_digest),
+        ),
+    )
+    assert "cruxible.authoring.repin_targets_changed" in codes
+
+    # 5. Added target ({u1, u2, u_extra}) -> refused.
+    codes = _preflight_crafted(
+        child_pair,
+        predecessor_digest=pair_digest,
+        pins=(
+            InheritedBackingPin(claim_id=u1, artifact_digest=u1_digest),
+            InheritedBackingPin(claim_id=u2, artifact_digest=u2_digest),
+            InheritedBackingPin(claim_id=u_extra, artifact_digest=u_extra_digest),
+        ),
+    )
+    assert "cruxible.authoring.repin_targets_changed" in codes
+
+    # 6. Retired upstream -> refused.
+    ret_claim = _read_claim(instance, child_ret)
+    u_ret_digest = claim_artifact_digest(_read_claim(instance, u_ret)).tagged
+    codes = _preflight_crafted(
+        child_ret,
+        predecessor_digest=claim_artifact_digest(ret_claim).tagged,
+        pins=(InheritedBackingPin(claim_id=u_ret, artifact_digest=u_ret_digest),),
+    )
+    assert codes and any(
+        c in {"cruxible.authoring.based_on_retired", "cruxible.repin.retired_or_unverified"}
+        for c in codes
+    )
+
+    # 7. Contradicted/blocked upstream -> refused even though upstream is still live.
+    cont_claim = _read_claim(instance, child_cont)
+    u_cont_digest = claim_artifact_digest(_read_claim(instance, u_cont)).tagged
+    codes = _preflight_crafted(
+        child_cont,
+        predecessor_digest=claim_artifact_digest(cont_claim).tagged,
+        pins=(InheritedBackingPin(claim_id=u_cont, artifact_digest=u_cont_digest),),
+    )
+    assert "cruxible.repin.retired_or_unverified" in codes
+
+    # 8. Unclassified semantic/value change on upstream -> refused.
+    val_claim = _read_claim(instance, child_val)
+    u_val_digest = claim_artifact_digest(_read_claim(instance, u_val)).tagged
+    codes = _preflight_crafted(
+        child_val,
+        predecessor_digest=claim_artifact_digest(val_claim).tagged,
+        pins=(
+            InheritedBackingPin(
+                claim_id=u_val,
+                artifact_digest=u_val_digest,
+                classification="value_unchanged",
+            ),
+        ),
+    )
+    assert "cruxible.repin.value_changed" in codes
+
+    # 9. Valid meaning-preserving InheritedBackingSource with exact bindings passes.
+    assert (
+        _preflight_crafted(
+            child_pair,
+            predecessor_digest=pair_digest,
+            pins=(
+                InheritedBackingPin(claim_id=u1, artifact_digest=u1_digest),
+                InheritedBackingPin(claim_id=u2, artifact_digest=u2_digest),
+            ),
+        )
+        == []
+    )
+    assert isinstance(pair_claim.statement.object, LiteralClaimObject)

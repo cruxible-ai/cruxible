@@ -778,10 +778,14 @@ class ExistingCaptureCitationSource(_StrictAuthoringModel):
 
 
 class InheritedBackingPin(_StrictAuthoringModel):
-    """Exact upstream Claim digest bound to one backing-preserving repin candidate."""
+    """Exact upstream Claim digest and classification bound to a repin candidate."""
 
     claim_id: str
     artifact_digest: str
+    classification: Literal["value_unchanged", "value_changed"] = Field(
+        default="value_unchanged",
+        exclude_if=lambda value: value == "value_unchanged",
+    )
 
     @field_validator("claim_id")
     @classmethod
@@ -804,26 +808,21 @@ class InheritedBackingSource(_StrictAuthoringModel):
     existing live Claim without manufacturing a Capture, re-observation, or
     citation re-bind.
 
-    ``expected_predecessor_digest`` and ``expected_upstream_pins`` bind the
-    repin payload to the exact predecessor and external upstream Claim digests
-    that were classified, so replanning after an upstream moves produces a
-    distinct candidate rather than colliding with a stale intent, and lowering
-    refuses if any bound digest has moved.
+    ``expected_predecessor_digest`` and ``expected_upstream_pins`` are required
+    and bind the repin payload to the exact predecessor and every upstream Claim
+    digest and edge classification, so replanning after an upstream moves
+    produces a distinct candidate rather than colliding with a stale intent, and
+    lowering refuses if any bound digest, target set, or classification diverges.
     """
 
     tag: Literal["cruxible-inherited-backing-source-v1"] = "cruxible-inherited-backing-source-v1"
-    expected_predecessor_digest: str | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
-    expected_upstream_pins: tuple[InheritedBackingPin, ...] = Field(
-        default=(), exclude_if=lambda value: not value
-    )
+    expected_predecessor_digest: str
+    expected_upstream_pins: tuple[InheritedBackingPin, ...] = Field(min_length=1)
 
     @field_validator("expected_predecessor_digest")
     @classmethod
-    def _predecessor_digest(cls, value: str | None) -> str | None:
-        if value is not None:
-            ArtifactDigest.from_tagged(value)
+    def _predecessor_digest(cls, value: str) -> str:
+        ArtifactDigest.from_tagged(value)
         return value
 
     @field_validator("expected_upstream_pins")
@@ -831,6 +830,8 @@ class InheritedBackingSource(_StrictAuthoringModel):
     def _upstream_pins(
         cls, value: tuple[InheritedBackingPin, ...]
     ) -> tuple[InheritedBackingPin, ...]:
+        if not value:
+            raise ValueError("expected_upstream_pins must bind at least one upstream Claim")
         ids = tuple(item.claim_id for item in value)
         if ids != tuple(sorted(set(ids), key=lambda item: item.encode("ascii"))):
             raise ValueError("expected_upstream_pins must be sorted and unique by claim_id")
@@ -984,8 +985,12 @@ class ClaimAuthoringPayload(_StrictAuthoringModel):
                 raise ValueError("inherited backing cannot carry additional_sources")
             if self.revises is None:
                 raise ValueError("inherited backing requires revises naming the live Claim")
-            if self.based_on is None:
-                raise ValueError("inherited backing requires explicit based_on pins")
+            if self.based_on is None or not self.based_on:
+                raise ValueError("inherited backing requires non-empty explicit based_on pins")
+            if tuple(item.claim_id for item in self.source.expected_upstream_pins) != self.based_on:
+                raise ValueError(
+                    "expected_upstream_pins must bind every based_on target Claim exactly"
+                )
             if self.located_at is not None:
                 raise ValueError("inherited backing cannot carry located_at")
             if self.replaces_citations:

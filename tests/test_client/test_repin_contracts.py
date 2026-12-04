@@ -110,6 +110,12 @@ def test_repin_outcome_human_rendering_and_refused_property() -> None:
 def test_inherited_backing_source_validators() -> None:
     cid = new_claim_id()
     upstream = new_claim_id()
+    valid_source = InheritedBackingSource(
+        expected_predecessor_digest="sha256:" + "1" * 64,
+        expected_upstream_pins=(
+            InheritedBackingPin(claim_id=upstream, artifact_digest="sha256:" + "2" * 64),
+        ),
+    )
     stmt = AuthoringClaimStatement(
         subject=SemanticAddress.whole_artifact("subjects/acme.item/one.json"),
         predicate="acme.status",
@@ -119,50 +125,77 @@ def test_inherited_backing_source_validators() -> None:
     payload = ClaimAuthoringPayload(
         statement=stmt,
         rationale="Repin based-on edge.",
-        source=InheritedBackingSource(
-            expected_predecessor_digest="sha256:" + "1" * 64,
-            expected_upstream_pins=(
-                InheritedBackingPin(claim_id=upstream, artifact_digest="sha256:" + "2" * 64),
-            ),
-        ),
+        source=valid_source,
         revises=cid,
         based_on=(upstream,),
     )
     assert isinstance(payload.source, InheritedBackingSource)
     assert payload.source.expected_predecessor_digest == "sha256:" + "1" * 64
     assert len(payload.source.expected_upstream_pins) == 1
+    assert payload.source.expected_upstream_pins[0].classification == "value_unchanged"
+
+    # Missing expected_predecessor_digest or empty expected_upstream_pins must refuse.
+    with pytest.raises(ValidationError):
+        InheritedBackingSource.model_validate({})
+
+    with pytest.raises(ValidationError):
+        InheritedBackingSource.model_validate(
+            {
+                "expected_predecessor_digest": "sha256:" + "1" * 64,
+                "expected_upstream_pins": [],
+            }
+        )
 
     second_upstream = new_claim_id()
     unsorted = sorted((upstream, second_upstream), reverse=True)
     with pytest.raises(ValidationError, match="sorted and unique"):
         InheritedBackingSource(
+            expected_predecessor_digest="sha256:" + "1" * 64,
             expected_upstream_pins=tuple(
                 InheritedBackingPin(claim_id=item, artifact_digest="sha256:" + "3" * 64)
                 for item in unsorted
-            )
+            ),
         )
 
     with pytest.raises(ValidationError, match="requires revises"):
         ClaimAuthoringPayload(
             statement=stmt,
             rationale="Missing revises.",
-            source=InheritedBackingSource(),
+            source=valid_source,
             based_on=(upstream,),
         )
 
-    with pytest.raises(ValidationError, match="requires explicit based_on"):
+    with pytest.raises(ValidationError, match="requires non-empty explicit based_on"):
         ClaimAuthoringPayload(
             statement=stmt,
             rationale="Missing based_on.",
-            source=InheritedBackingSource(),
+            source=valid_source,
             revises=cid,
+        )
+
+    with pytest.raises(ValidationError, match="requires non-empty explicit based_on"):
+        ClaimAuthoringPayload(
+            statement=stmt,
+            rationale="Empty based_on attempting to strip pins.",
+            source=valid_source,
+            revises=cid,
+            based_on=(),
+        )
+
+    with pytest.raises(ValidationError, match="expected_upstream_pins must bind every based_on"):
+        ClaimAuthoringPayload(
+            statement=stmt,
+            rationale="Mismatched upstream pin binding.",
+            source=valid_source,
+            revises=cid,
+            based_on=(second_upstream,),
         )
 
     with pytest.raises(ValidationError, match="carries no citation_role"):
         ClaimAuthoringPayload(
             statement=stmt,
             rationale="Unexpected citation_role.",
-            source=InheritedBackingSource(),
+            source=valid_source,
             citation_role="evidence",
             revises=cid,
             based_on=(upstream,),
@@ -172,12 +205,7 @@ def test_inherited_backing_source_validators() -> None:
         ClaimAuthoringPayload(
             statement=stmt,
             rationale="Unexpected additional_sources.",
-            source=InheritedBackingSource(
-                expected_predecessor_digest="sha256:" + "1" * 64,
-                expected_upstream_pins=(
-                    InheritedBackingPin(claim_id=upstream, artifact_digest="sha256:" + "2" * 64),
-                ),
-            ),
+            source=valid_source,
             additional_sources=(ExistingCaptureCitationSource(capture_digest="sha256:" + "4" * 64),),
             revises=cid,
             based_on=(upstream,),
@@ -188,6 +216,6 @@ def test_inherited_backing_source_validators() -> None:
             subject_kind="acme.item",
             key_value="one",
             rationale="Cannot inherit on create.",
-            source=InheritedBackingSource(),
+            source=valid_source,
         )
     assert ClaimDependencyDrafts().empty
