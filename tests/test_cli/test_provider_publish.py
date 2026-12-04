@@ -1169,3 +1169,131 @@ wheels = [{ url = "https://files.pythonhosted.org/packages/pkg-1.0-py3-none-any.
         host_tags={"py3-none-any"},
     )
     assert knowable == ("build-only==3.0 [build backend]", "pkg==1.0")
+
+
+def test_scoped_local_wheels_preserve_distinct_runtime_and_build_versions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Residual #18: --dependency and --build-dependency isolate distinct wheel versions."""
+
+    from packaging.requirements import Requirement
+
+    rt = _write_minimal_wheel(
+        tmp_path,
+        "cruxible-provider-runtime",
+        "0.6.0",
+        requires=("pkg==1.0",),
+    )
+    hatchling_version = Requirement(publish.BUILD_BACKEND).specifier
+    hatchling_ver = str(hatchling_version).lstrip("=<>!~") or "1.27.0"
+    hatchling = _write_minimal_wheel(
+        tmp_path,
+        "hatchling",
+        hatchling_ver,
+        requires=("pkg==2.0",),
+    )
+    pkg_rt = _write_minimal_wheel(tmp_path, "pkg", "1.0")
+    pkg_build = _write_minimal_wheel(tmp_path, "pkg", "2.0")
+
+    effective, runtime_map, build_map = publish._collect_scoped_local_wheels(
+        distribution="local-inc",
+        runtime_wheel=rt,
+        dependency_wheels=(pkg_rt,),
+        build_dependency_wheels=(hatchling, pkg_build),
+    )
+    assert effective == rt.resolve()
+    assert runtime_map["pkg"] == pkg_rt.resolve()
+    assert build_map["pkg"] == pkg_build.resolve()
+    assert build_map["hatchling"] == hatchling.resolve()
+
+    # Offline knowable diagnostics see both scopes satisfied with zero missing wheels.
+    assert (
+        publish._knowable_offline_missing_distributions(
+            runtime_requirements=("cruxible-provider-runtime>=0.6.0",),
+            local_by_name=runtime_map,
+            build_local_by_name=build_map,
+            include_build_backend=True,
+            host_tags={"py3-none-any"},
+        )
+        == ()
+    )
+
+    # Conflicting wheels inside --build-dependency still refuse clearly.
+    pkg_build_alt = _write_minimal_wheel(tmp_path, "pkg", "2.1")
+    with pytest.raises(ConfigError, match="conflicting build-backend local wheels"):
+        publish._collect_scoped_local_wheels(
+            distribution="local-inc",
+            runtime_wheel=rt,
+            dependency_wheels=(pkg_rt,),
+            build_dependency_wheels=(pkg_build, pkg_build_alt),
+        )
+
+    # End-to-end publish_provider_file keeps wheels/ (runtime) and build-wheels/ (build) separate.
+    provider_file = tmp_path / "local_inc.py"
+    provider_file.write_text("# stub provider\n", encoding="utf-8")
+    lock_text = """
+version = 1
+requires-python = ">=3.11"
+
+[[package]]
+name = "local-inc"
+version = "0.0.0.dev1"
+source = { virtual = "." }
+dependencies = [{ name = "cruxible-provider-runtime" }]
+
+[[package]]
+name = "cruxible-provider-runtime"
+version = "0.6.0"
+source = { path = "wheels/cruxible_provider_runtime-0.6.0-py3-none-any.whl" }
+dependencies = [{ name = "pkg" }]
+
+[[package]]
+name = "pkg"
+version = "1.0"
+source = { path = "wheels/pkg-1.0-py3-none-any.whl" }
+"""
+    _setup_offline_publish_stubs(monkeypatch, lock_text=lock_text)
+    seen_build_wheels: list[str] = []
+    seen_runtime_wheels: list[str] = []
+    transferred_names: list[str] = []
+
+    def _fake_uv_step(arguments: tuple[str, ...], *, cwd: Path, what: str) -> None:
+        if arguments and arguments[0] == "lock":
+            seen_runtime_wheels[:] = sorted(p.name for p in (cwd / "wheels").iterdir())
+            (cwd / "uv.lock").write_text(lock_text.strip() + "\n", encoding="utf-8")
+            return
+        if arguments and arguments[0] == "build":
+            fl_idx = arguments.index("--find-links")
+            find_dir = Path(arguments[fl_idx + 1])
+            seen_build_wheels[:] = sorted(p.name for p in find_dir.iterdir())
+            out_dir = Path(arguments[arguments.index("--out-dir") + 1])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "local_inc-0.0.0.dev1-py3-none-any.whl").write_bytes(b"built")
+            return
+        raise AssertionError(f"Unexpected uv step: {arguments}")
+
+    def _fake_install(*_args: object, **kwargs: object) -> object:
+        dep_wheels = kwargs.get("dependency_wheels")
+        assert isinstance(dep_wheels, tuple)
+        transferred_names[:] = sorted(Path(p).name for p in dep_wheels)
+        return object()
+
+    monkeypatch.setattr(publish, "_uv_step", _fake_uv_step)
+    monkeypatch.setattr(publish, "install_provider_wheel", _fake_install)
+
+    publish.publish_provider_file(
+        object(),  # type: ignore[arg-type]
+        "inst_dual_scope",
+        provider_file,
+        runtime_wheel=rt,
+        dependency_wheels=(pkg_rt,),
+        build_dependency_wheels=(hatchling, pkg_build),
+        offline=True,
+    )
+    assert seen_runtime_wheels == [rt.name, pkg_rt.name]
+    assert pkg_build.name not in seen_runtime_wheels
+    assert pkg_build.name in seen_build_wheels
+    assert hatchling.name in seen_build_wheels
+    assert pkg_rt.name not in seen_build_wheels
+    assert transferred_names == [rt.name, pkg_rt.name]

@@ -594,6 +594,45 @@ def _collect_local_wheels(
     return effective_runtime, dict(sorted(local_by_name.items()))
 
 
+def _collect_scoped_local_wheels(
+    *,
+    distribution: str,
+    runtime_wheel: Path | None,
+    dependency_wheels: Sequence[Path],
+    build_dependency_wheels: Sequence[Path] = (),
+) -> tuple[Path | None, dict[str, Path], dict[str, Path]]:
+    """Collect separate runtime and build-backend wheel maps, keeping differing versions."""
+
+    effective_runtime, runtime_by_name = _collect_local_wheels(
+        distribution=distribution,
+        runtime_wheel=runtime_wheel,
+        dependency_wheels=dependency_wheels,
+    )
+    build_overrides: dict[str, Path] = {}
+    build_digests: dict[str, str] = {}
+    for path in build_dependency_wheels:
+        resolved = path.resolve()
+        pkg_name = _wheel_name(resolved, label="--build-dependency")
+        if pkg_name == distribution:
+            raise ConfigError(
+                f"--build-dependency {path} has the same distribution name as the provider "
+                f"({distribution!r})"
+            )
+        digest = hashlib.sha256(resolved.read_bytes()).hexdigest()
+        existing = build_overrides.get(pkg_name)
+        if existing is not None:
+            if existing.name == resolved.name and build_digests[pkg_name] == digest:
+                continue
+            raise ConfigError(
+                f"conflicting build-backend local wheels supplied for {pkg_name!r}: "
+                f"{existing.name} and {resolved.name}"
+            )
+        build_overrides[pkg_name] = resolved
+        build_digests[pkg_name] = digest
+    build_by_name = dict(sorted({**runtime_by_name, **build_overrides}.items()))
+    return effective_runtime, runtime_by_name, build_by_name
+
+
 def _locked_runtime_packages(
     lock_path: Path, *, distribution: str
 ) -> dict[str, list[dict[str, Any]]]:
@@ -786,6 +825,7 @@ def _knowable_offline_missing_distributions(
     *,
     runtime_requirements: Sequence[str],
     local_by_name: Mapping[str, Path],
+    build_local_by_name: Mapping[str, Path] | None = None,
     include_build_backend: bool = False,
     env_markers: Mapping[str, str] | None = None,
     host_tags: set[str] | None = None,
@@ -804,7 +844,7 @@ def _knowable_offline_missing_distributions(
         return tuple(runtime_missing[name] for name in sorted(runtime_missing))
     build_missing = _knowable_missing_for_roots(
         root_requirements=(BUILD_BACKEND,),
-        local_by_name=local_by_name,
+        local_by_name=local_by_name if build_local_by_name is None else build_local_by_name,
         env_markers=markers,
         host_tags=tags,
     )
@@ -931,14 +971,19 @@ def _offline_missing_wheels_error(
     what: str,
     missing: Sequence[str],
     local_by_name: Mapping[str, Path],
+    build_local_by_name: Mapping[str, Path] | None = None,
     detail: str = "",
 ) -> ConfigError:
-    supplied = ", ".join(sorted(path.name for path in local_by_name.values())) or "none"
+    supplied_names = {path.name for path in local_by_name.values()}
+    if build_local_by_name is not None:
+        supplied_names.update(path.name for path in build_local_by_name.values())
+    supplied = ", ".join(sorted(supplied_names)) or "none"
     base = (
         f"{what} failed: offline publish is missing {len(missing)} required local wheel(s): "
         f"{', '.join(missing)}. Supplied wheels: {supplied}. "
         "Supply compatible local wheels for all missing distributions via --dependency "
-        "(or --runtime-wheel for cruxible-provider-runtime), or retry without --offline."
+        "(or --build-dependency for build-backend wheels, --runtime-wheel for "
+        "cruxible-provider-runtime), or retry without --offline."
     )
     if detail:
         return ConfigError(f"{base} Detail: {detail}")
@@ -957,6 +1002,7 @@ def publish_provider_file(  # noqa: PLR0913
     control_domain: str = "operator",
     runtime_wheel: Path | None = None,
     dependency_wheels: tuple[Path, ...] = (),
+    build_dependency_wheels: tuple[Path, ...] = (),
     declares: Path | None = None,
     offline: bool = False,
     dry_run: bool | None = None,
@@ -969,10 +1015,11 @@ def publish_provider_file(  # noqa: PLR0913
         raise ConfigError(f"{file} is not a Python file")
     distribution = canonical_distribution_name(name) if name else default_distribution_name(file)
     module_name = file.stem
-    effective_runtime, local_by_name = _collect_local_wheels(
+    effective_runtime, local_by_name, build_local_by_name = _collect_scoped_local_wheels(
         distribution=distribution,
         runtime_wheel=runtime_wheel,
         dependency_wheels=dependency_wheels,
+        build_dependency_wheels=build_dependency_wheels,
     )
     dependency_by_name = {
         pkg_name: path
@@ -1011,6 +1058,7 @@ def publish_provider_file(  # noqa: PLR0913
                 missing = _knowable_offline_missing_distributions(
                     runtime_requirements=(RUNTIME_REQUIREMENT,),
                     local_by_name=local_by_name,
+                    build_local_by_name=build_local_by_name,
                     include_build_backend=True,
                 )
                 if missing:
@@ -1018,6 +1066,7 @@ def publish_provider_file(  # noqa: PLR0913
                         what="provider runtime packager",
                         missing=missing,
                         local_by_name=local_by_name,
+                        build_local_by_name=build_local_by_name,
                         detail=str(exc),
                     ) from exc
             raise
@@ -1061,6 +1110,10 @@ def publish_provider_file(  # noqa: PLR0913
         wheels.mkdir()
         for path in local_by_name.values():
             shutil.copyfile(path, wheels / path.name)
+        build_wheels = project / "build-wheels"
+        build_wheels.mkdir()
+        for path in build_local_by_name.values():
+            shutil.copyfile(path, build_wheels / path.name)
         requirement = str(built.get("runtime_requirement") or RUNTIME_REQUIREMENT)
         entry_points = built.get("entry_points") or {}
         runtime_filename = None if effective_runtime is None else effective_runtime.name
@@ -1086,6 +1139,7 @@ def publish_provider_file(  # noqa: PLR0913
                     missing = _knowable_offline_missing_distributions(
                         runtime_requirements=(requirement,),
                         local_by_name=local_by_name,
+                        build_local_by_name=build_local_by_name,
                         include_build_backend=True,
                     )
                     if missing:
@@ -1093,6 +1147,7 @@ def publish_provider_file(  # noqa: PLR0913
                             what="uv lock",
                             missing=missing,
                             local_by_name=local_by_name,
+                            build_local_by_name=build_local_by_name,
                             detail=str(exc),
                         ) from exc
                 raise
@@ -1130,7 +1185,7 @@ def publish_provider_file(  # noqa: PLR0913
             if locked_missing:
                 build_missing = _knowable_missing_for_roots(
                     root_requirements=(BUILD_BACKEND,),
-                    local_by_name=local_by_name,
+                    local_by_name=build_local_by_name,
                 )
                 combined_missing = _merge_runtime_and_build_missing(
                     locked_missing,
@@ -1140,6 +1195,7 @@ def publish_provider_file(  # noqa: PLR0913
                     what="uv lock",
                     missing=combined_missing,
                     local_by_name=local_by_name,
+                    build_local_by_name=build_local_by_name,
                 )
         transferred: list[Path] = []
         for pkg_name, path in local_by_name.items():
@@ -1158,7 +1214,7 @@ def publish_provider_file(  # noqa: PLR0913
                         f"local path source (locked source: {locked_source!r})"
                     )
             transferred.append(path)
-        build_links = ("--find-links", str(wheels)) if local_by_name else ()
+        build_links = ("--find-links", str(build_wheels)) if build_local_by_name else ()
         try:
             _uv_step(
                 ("build", "--wheel", *offline_flag, *build_links, "--out-dir", str(root / "dist")),
@@ -1169,7 +1225,7 @@ def publish_provider_file(  # noqa: PLR0913
             if offline:
                 missing_build = _knowable_offline_missing_distributions(
                     runtime_requirements=(BUILD_BACKEND,),
-                    local_by_name=local_by_name,
+                    local_by_name=build_local_by_name,
                     include_build_backend=False,
                 )
                 if missing_build:
@@ -1177,6 +1233,7 @@ def publish_provider_file(  # noqa: PLR0913
                         what="uv build --wheel",
                         missing=missing_build,
                         local_by_name=local_by_name,
+                        build_local_by_name=build_local_by_name,
                         detail=str(exc),
                     ) from exc
             raise

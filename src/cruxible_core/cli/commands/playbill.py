@@ -2674,6 +2674,16 @@ def _echo_provider_install(result: ProviderInstallResult) -> None:
     help="A dependency wheel to lock against and transfer (repeatable).",
 )
 @click.option(
+    "--build-dependency",
+    "build_dependencies",
+    multiple=True,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help=(
+        "A build-backend wheel for offline wheel building when its version differs from "
+        "runtime dependencies (repeatable)."
+    ),
+)
+@click.option(
     "--declares",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
     default=None,
@@ -2699,6 +2709,7 @@ def publish_provider(  # noqa: PLR0913
     control_domain: str,
     runtime_wheel: Path | None,
     dependencies: tuple[Path, ...],
+    build_dependencies: tuple[Path, ...],
     declares: Path | None,
     offline: bool,
     dry_run: bool | None,
@@ -2731,6 +2742,7 @@ def publish_provider(  # noqa: PLR0913
             control_domain=control_domain,
             runtime_wheel=runtime_wheel,
             dependency_wheels=dependencies,
+            build_dependency_wheels=build_dependencies,
             declares=declares,
             offline=offline,
             dry_run=dry_run,
