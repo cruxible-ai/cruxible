@@ -1922,11 +1922,7 @@ def _lower_inherited_backing_claim(
             repair_description="Re-run repin against the current accepted head.",
         )
     prev_based_on_ids = {pin.target.name for pin in _based_on_of(predecessor)}
-    if (
-        not prev_based_on_ids
-        or not payload.based_on
-        or set(payload.based_on) != prev_based_on_ids
-    ):
+    if not prev_based_on_ids or not payload.based_on or set(payload.based_on) != prev_based_on_ids:
         _refuse(
             "cruxible.authoring.repin_targets_changed",
             "based_on",
@@ -3255,14 +3251,23 @@ def _lower_claim(
     )
     reobserved = False
     idempotent = False
+    reobserved_capture_digests: list[str] = []
     if same_statement:
         held_assocs = _cited_associations(instance, original_predecessor_citations)
+        predecessor_capture_digests = frozenset(
+            item.capture_digest for item in original_predecessor_citations
+        ) | (
+            frozenset(predecessor.backing.capture_digests)
+            if predecessor is not None
+            else frozenset()
+        )
         all_idempotent = True
-        any_reobserved = False
+        reobserved_digests: set[str] = set()
         for entry, cit in all_entries:
             entry_recited = cit in original_predecessor_citations
             entry_reobserved = (
                 not entry_recited
+                and entry.capture_digest not in predecessor_capture_digests
                 and (
                     entry.envelope.capture_contract_digest,
                     observed_content(entry.envelope).digest,
@@ -3278,9 +3283,14 @@ def _lower_claim(
                 all_idempotent = False
                 break
             if entry_reobserved:
-                any_reobserved = True
+                reobserved_digests.add(entry.capture_digest)
         idempotent = all_idempotent
-        reobserved = any_reobserved
+        if idempotent and reobserved_digests:
+            reobserved = True
+            reobserved_capture_digests = sorted(
+                reobserved_digests,
+                key=lambda item: item.encode("ascii"),
+            )
     if idempotent and payload.located_at is not None:
         # Own words written again where they stand already are the same; the
         # same words located for the first time (or in another file) are not.
@@ -3289,6 +3299,9 @@ def _lower_claim(
             original_predecessor_citations,
             content=observed_content(capture_envelope).digest,
         )
+    if not idempotent:
+        reobserved = False
+        reobserved_capture_digests = []
     if idempotent:
         candidate_tree = fork_tree(candidate_base_tree)
         changed = ()
@@ -3309,6 +3322,11 @@ def _lower_claim(
                         "cruxible.authoring.content_already_cited"
                         if reobserved
                         else "cruxible.authoring.existing_capture_already_associated"
+                    ),
+                    **(
+                        {"reobserved_capture_digests": reobserved_capture_digests}
+                        if reobserved
+                        else {}
                     ),
                 }
                 if idempotent

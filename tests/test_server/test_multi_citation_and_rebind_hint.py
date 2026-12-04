@@ -6,7 +6,8 @@ import json
 import shutil
 import subprocess
 import sys
-from datetime import UTC, datetime
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -14,15 +15,35 @@ import pytest
 from fastapi.testclient import TestClient
 
 from cruxible_client.authoring.sdk import Cruxible
+from cruxible_client.contracts.captures import (
+    capture_contract_digest,
+    foreign_source_capture_contract,
+    parse_capture_envelope,
+)
+from cruxible_client.contracts.claim_types import ClaimEvidenceFreshness, ClaimFreshnessDuration
 from cruxible_client.contracts.claims import claim_path, parse_claim
 from cruxible_client.contracts.errors import WriteRefusalError
-from cruxible_client.contracts.write import FileEvidence, SnapshotEvidence
+from cruxible_client.contracts.policies import (
+    ClaimEvidenceAdmissionPolicy,
+    ClaimEvidenceAdmissionRule,
+)
+from cruxible_client.contracts.sources import default_workspace_source_id
+from cruxible_client.contracts.write import CaptureEvidence, FileEvidence, SnapshotEvidence
 from cruxible_client.transport.http import CruxibleClient
+from cruxible_core.evidence.claim_reobservations import ClaimReobservationStore
 from cruxible_core.runtime.playbill_manager import get_playbill_manager
-from tests.core_support._write_support import KIND, seed_write_vocabulary
+from cruxible_core.service.evidence.evidence import service_evaluate_playbill_claim_verdict
+from cruxible_core.storage.cas import BodyAccessContext
+from tests.core_support._write_support import CLAIM_TYPES, KIND, SELF_SOURCE, seed_write_vocabulary
 
 
-def _sdk(client: TestClient, instance_id: str, workspace: Path) -> Cruxible:
+def _sdk(
+    client: TestClient,
+    instance_id: str,
+    workspace: Path,
+    *,
+    clock: Callable[[], datetime] | None = None,
+) -> Cruxible:
     transport = CruxibleClient(base_url="http://testserver")
     transport._client._client = client  # type: ignore[attr-defined]  # noqa: SLF001
     workspace.mkdir(parents=True, exist_ok=True)
@@ -30,7 +51,7 @@ def _sdk(client: TestClient, instance_id: str, workspace: Path) -> Cruxible:
         transport,
         instance_id=instance_id,
         workspace=workspace,
-        clock=lambda: datetime(2026, 9, 29, 12, tzinfo=UTC),
+        clock=clock or (lambda: datetime(2026, 9, 29, 12, tzinfo=UTC)),
     )
 
 
@@ -233,7 +254,8 @@ def test_cross_origin_and_cross_file_rebind_refuse_with_actionable_repair_hint(
         AuthoringClaimStatement,
         ClaimAuthoringPayload,
     )
-    from cruxible_client.contracts.claims import LiteralClaimObject, SemanticAddress
+    from cruxible_client.contracts.claims import LiteralClaimObject
+    from cruxible_client.contracts.semantic import SemanticAddress
     from cruxible_client.contracts.sources import default_workspace_source_id
     from cruxible_client.contracts.subjects import subject_path
     from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
@@ -328,3 +350,489 @@ def test_world_stub_typechecks_multi_citation_and_file_evidence_factories_with_p
         diag for diag in payload.get("generalDiagnostics", []) if diag.get("severity") == "error"
     ]
     assert errors == [], proc.stdout
+
+
+_FRESH_HOUR = 3_600_000_000
+_T0 = datetime(2026, 9, 29, 12, 0, tzinfo=UTC)
+
+
+def _freshness_env(
+    playbill_http: tuple[TestClient, str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Cruxible, Any, Path, list[datetime], str, str]:
+    """Seed a freshness-governed ClaimType admitting both spec.md and notes.md."""
+
+    client, instance_id, _key = playbill_http
+    actor = client.get(f"/api/v1/{instance_id}/whoami").json()["actor_id"]
+    instance = get_playbill_manager().get(instance_id)
+
+    spec_contract = foreign_source_capture_contract(default_workspace_source_id("spec.md"))
+    notes_contract = foreign_source_capture_contract(default_workspace_source_id("notes.md"))
+    base_status = next(ct for ct in CLAIM_TYPES if ct.predicate == f"{KIND}.status")
+    fresh_status = base_status.model_copy(
+        update={
+            "evidence_admission_policy": ClaimEvidenceAdmissionPolicy(
+                rules=(
+                    ClaimEvidenceAdmissionRule(
+                        rule_id="workspace-files",
+                        claim_roles=("observation",),
+                        capture_contracts=tuple(
+                            sorted(
+                                (
+                                    SELF_SOURCE.identity.name,
+                                    spec_contract.identity.name,
+                                    notes_contract.identity.name,
+                                )
+                            )
+                        ),
+                        admission="direct",
+                        subject_binding="exact_claim_subject",
+                    ),
+                )
+            ),
+            "evidence_freshness": ClaimEvidenceFreshness(
+                stale_after=ClaimFreshnessDuration(microseconds=_FRESH_HOUR),
+            ),
+        }
+    )
+    claim_types = (fresh_status, *(ct for ct in CLAIM_TYPES if ct.predicate != f"{KIND}.status"))
+    seed_write_vocabulary(
+        instance,
+        actor_id=actor,
+        claim_types=claim_types,
+        capture_contracts=(spec_contract, notes_contract),
+    )
+
+    now = [_T0]
+    instance.recording_clock = lambda: now[0]
+    monkeypatch.setattr("cruxible_core.service.authoring.write_verbs.utc_now", lambda: now[0])
+
+    workspace = tmp_path / "fresh-workspace"
+    cx = _sdk(client, instance_id, workspace, clock=lambda: now[0])
+    (workspace / "spec.md").write_text(
+        "# Spec\n\nRule 1: every package requires verification.\n",
+        encoding="utf-8",
+    )
+    (workspace / "notes.md").write_text(
+        "# Notes\n\nCorroborating observation in notes.\nSecond corroborating line.\n",
+        encoding="utf-8",
+    )
+    return (
+        cx,
+        instance,
+        workspace,
+        now,
+        capture_contract_digest(spec_contract).tagged,
+        capture_contract_digest(notes_contract).tagged,
+    )
+
+
+def _captures_by_contract(instance: Any, claim: Any) -> dict[str, str]:
+    access = BodyAccessContext(principal_id="reobs-test", can_read_body=True)
+    by_contract: dict[str, str] = {}
+    for digest in claim.backing.capture_digests:
+        envelope = parse_capture_envelope(instance.body_store().read(digest, access=access))
+        by_contract[envelope.capture_contract_digest] = digest
+    return by_contract
+
+
+def test_multi_citation_reobservation_records_all_captures_and_refreshes_freshness(
+    playbill_http: tuple[TestClient, str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multiple independently reobserved citations in one restatement all record and refresh."""
+
+    from cruxible_client.authoring.selectors import FileSelector
+    from cruxible_client.contracts.authoring.models import (
+        AuthoringClaimStatement,
+        ChangeSetAuthoringPayload,
+        ClaimAuthoringPayload,
+    )
+    from cruxible_client.contracts.claims import LiteralClaimObject
+    from cruxible_client.contracts.semantic import SemanticAddress
+    from cruxible_client.contracts.subjects import subject_path
+    from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
+    from cruxible_core.proposals.proposals import AuthenticatedActor
+
+    cx, instance, workspace, now, spec_contract_digest, notes_contract_digest = _freshness_env(
+        playbill_http, tmp_path, monkeypatch
+    )
+    instance_id = instance.descriptor.instance_id
+    ev_spec = FileEvidence.from_anchor("spec.md", "Rule 1: every package requires verification.")
+    ev_notes = FileEvidence.from_lines("notes.md", 3, 4)
+
+    # 1. Create wi-1 status with two independent citations at T0.
+    created = cx.set(
+        f"{KIND}/wi-1",
+        "status",
+        "ready",
+        evidence=[ev_spec, ev_notes],
+        because="Initial dual-cited observation.",
+    )
+    assert created.status == "accepted"
+    claim_handle = created.changes[0].claim
+    assert claim_handle is not None
+    full_claim_id = cx.get(claim_handle).value.claim  # type: ignore[union-attr]
+    claim_before = _claim_artifact(cx, instance_id, claim_handle)
+    assert len(claim_before.backing.citations) == 2
+
+    cited = _captures_by_contract(instance, claim_before)
+    cap_spec_0 = cited[spec_contract_digest]
+    cap_notes_0 = cited[notes_contract_digest]
+
+    # At T0 + 90m (> 1h), both initial citations are stale and neither is reobserved yet.
+    t_eval_1 = _T0 + timedelta(minutes=90)
+    before_verdict = service_evaluate_playbill_claim_verdict(
+        instance, claim_identity=f"Claim:{full_claim_id}", evaluation_time=t_eval_1
+    ).verdict
+    assert (before_verdict.verdict, before_verdict.currency) == ("stale_evidence", "stale")
+    before_exp = {item.capture_digest: item for item in before_verdict.freshness_expirations}
+    assert set(before_exp) == {cap_spec_0, cap_notes_0}
+    assert before_exp[cap_spec_0].reobserved_by is None
+    assert before_exp[cap_notes_0].reobserved_by is None
+
+    # 2. Restate wi-1 via ChangeSetAuthoringPayload at T1 = T0 + 50m reobserving BOTH citations.
+    t1 = _T0 + timedelta(minutes=50)
+    now[0] = t1
+    t1_ts = t1.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+    spec_file = workspace / "spec.md"
+    notes_file = workspace / "notes.md"
+    obs_spec = (
+        FileSelector(spec_file, default_workspace_source_id("spec.md"), spec_file.read_bytes())
+        .anchor("Rule 1: every package requires verification.")
+        .observation()
+    )
+    obs_notes = (
+        FileSelector(notes_file, default_workspace_source_id("notes.md"), notes_file.read_bytes())
+        .lines(3, 4)
+        .observation()
+    )
+    member_payload = ClaimAuthoringPayload(
+        statement=AuthoringClaimStatement(
+            subject=SemanticAddress.whole_artifact(subject_path(KIND, "wi-1")),
+            predicate=f"{KIND}.status",
+            object=LiteralClaimObject(value="ready"),
+            role="observation",
+        ),
+        rationale="Reobserve both spec.md and notes.md citations together.",
+        source=obs_spec,
+        additional_sources=(obs_notes,),
+        citation_role="evidence",
+        revises=full_claim_id,
+    )
+    cs_payload = ChangeSetAuthoringPayload(
+        rationale="Multi-citation restatement change set.",
+        members=(member_payload,),
+    )
+    coordinator = AuthoringIntentCoordinator.for_instance(instance)
+    actor_id = cx.whoami().actor_id
+    assert actor_id is not None
+    actor = AuthenticatedActor(actor_id=actor_id)
+
+    _preview_intent, previewed = coordinator.preview(
+        actor=actor,
+        payload=cs_payload,
+        canonical_timestamp=t1_ts,
+    )
+    assert previewed.lowered is not None
+    assert previewed.lowered.idempotent is True
+    assert previewed.lowered.changed_members == ()
+    resolved_members = previewed.lowered.resolved_authoring["members"]
+    assert isinstance(resolved_members, list) and len(resolved_members) == 1
+    member_resolved = resolved_members[0]
+    assert member_resolved["outcome"] == "cruxible.authoring.content_already_cited"
+    preview_reobs = member_resolved["reobserved_capture_digests"]
+    assert isinstance(preview_reobs, list) and len(preview_reobs) == 2
+    assert preview_reobs == sorted(preview_reobs, key=lambda item: item.encode("ascii"))
+    assert set(preview_reobs).isdisjoint({cap_spec_0, cap_notes_0})
+
+    staged = coordinator.create(actor=actor, payload=cs_payload, canonical_timestamp=t1_ts)
+    submitted = coordinator.submit(staged.intent.intent_id, actor=actor)
+    assert submitted.status.state == "accepted"
+    assert submitted.status.proposal_id is None
+    assert _claim_artifact(cx, instance_id, claim_handle) == claim_before
+
+    store = ClaimReobservationStore(instance)
+    history = store.history(full_claim_id)
+    assert len(history) == 2
+    history_by_contract = {record.contract_digest: record for record in history}
+    assert set(history_by_contract) == {spec_contract_digest, notes_contract_digest}
+    assert {record.capture_digest for record in history} == set(preview_reobs)
+    assert all(record.observed_at == t1 for record in history)
+
+    # Freshness is refreshed for BOTH cited captures, not only the primary capture.
+    after_verdict = service_evaluate_playbill_claim_verdict(
+        instance, claim_identity=f"Claim:{full_claim_id}", evaluation_time=t_eval_1
+    ).verdict
+    assert (after_verdict.verdict, after_verdict.currency) == ("supported", "current")
+    after_exp = {item.capture_digest: item for item in after_verdict.freshness_expirations}
+    assert (
+        after_exp[cap_spec_0].reobserved_by
+        == history_by_contract[spec_contract_digest].capture_digest
+    )
+    assert after_exp[cap_spec_0].reobserved_at == t1
+    assert after_exp[cap_spec_0].expires_at == t1 + timedelta(hours=1)
+    assert (
+        after_exp[cap_notes_0].reobserved_by
+        == history_by_contract[notes_contract_digest].capture_digest
+    )
+    assert after_exp[cap_notes_0].reobserved_at == t1
+    assert after_exp[cap_notes_0].expires_at == t1 + timedelta(hours=1)
+
+    expired_again = service_evaluate_playbill_claim_verdict(
+        instance,
+        claim_identity=f"Claim:{full_claim_id}",
+        evaluation_time=t1 + timedelta(hours=1),
+    ).verdict
+    assert expired_again.verdict == "stale_evidence"
+
+    # 3. Also verify end-to-end HTTP write batch (mixed change set with multi-citation restatement).
+    t2 = _T0 + timedelta(minutes=100)
+    now[0] = t2
+    batch_out = (
+        cx.changes(because="HTTP multi-citation restatement alongside sibling title write.")
+        .set(f"{KIND}/wi-1", "status", "ready", evidence=[ev_spec, ev_notes])
+        .set(f"{KIND}/wi-2", "title", "Sibling change")
+        .write()
+    )
+    assert batch_out.status == "accepted"
+    assert batch_out.changes[0].already_live is True
+    assert _claim_artifact(cx, instance_id, claim_handle) == claim_before
+
+    history_after_t2 = store.history(full_claim_id)
+    assert len(history_after_t2) == 4
+    t2_records = [record for record in history_after_t2 if record.observed_at == t2]
+    assert len(t2_records) == 2
+    t2_by_contract = {record.contract_digest: record for record in t2_records}
+    assert set(t2_by_contract) == {spec_contract_digest, notes_contract_digest}
+
+    verdict_t2 = service_evaluate_playbill_claim_verdict(
+        instance,
+        claim_identity=f"Claim:{full_claim_id}",
+        evaluation_time=t2 + timedelta(minutes=40),
+    ).verdict
+    assert (verdict_t2.verdict, verdict_t2.currency) == ("supported", "current")
+    exp_t2 = {item.capture_digest: item for item in verdict_t2.freshness_expirations}
+    assert exp_t2[cap_spec_0].reobserved_by == t2_by_contract[spec_contract_digest].capture_digest
+    assert exp_t2[cap_spec_0].reobserved_at == t2
+    assert exp_t2[cap_spec_0].expires_at == t2 + timedelta(hours=1)
+    assert exp_t2[cap_notes_0].reobserved_by == t2_by_contract[notes_contract_digest].capture_digest
+    assert exp_t2[cap_notes_0].reobserved_at == t2
+    assert exp_t2[cap_notes_0].expires_at == t2 + timedelta(hours=1)
+
+    # 4. Also verify singular ClaimAuthoringPayload directly (top-level resolved_authoring).
+    now[0] = _T0
+    created_wi3 = cx.set(
+        f"{KIND}/wi-3",
+        "status",
+        "blocked",
+        evidence=[ev_spec, ev_notes],
+        because="Initial dual-cited observation on wi-3.",
+    )
+    assert created_wi3.status == "accepted"
+    wi3_handle = created_wi3.changes[0].claim
+    assert wi3_handle is not None
+    wi3_full_id = cx.get(wi3_handle).value.claim  # type: ignore[union-attr]
+    wi3_cited = _captures_by_contract(instance, _claim_artifact(cx, instance_id, wi3_handle))
+
+    t3 = _T0 + timedelta(minutes=110)
+    now[0] = t3
+    t3_ts = t3.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    singular_payload = ClaimAuthoringPayload(
+        statement=AuthoringClaimStatement(
+            subject=SemanticAddress.whole_artifact(subject_path(KIND, "wi-3")),
+            predicate=f"{KIND}.status",
+            object=LiteralClaimObject(value="blocked"),
+            role="observation",
+        ),
+        rationale="Singular ClaimAuthoringPayload dual reobservation.",
+        source=obs_spec,
+        additional_sources=(obs_notes,),
+        citation_role="evidence",
+        revises=wi3_full_id,
+    )
+    singular_staged = coordinator.create(
+        actor=actor, payload=singular_payload, canonical_timestamp=t3_ts
+    )
+    singular_submitted = coordinator.submit(singular_staged.intent.intent_id, actor=actor)
+    assert singular_submitted.status.state == "accepted"
+    assert singular_submitted.status.proposal_id is None
+    wi3_history = store.history(wi3_full_id)
+    assert len(wi3_history) == 2
+    assert {record.contract_digest for record in wi3_history} == {
+        spec_contract_digest,
+        notes_contract_digest,
+    }
+    wi3_verdict = service_evaluate_playbill_claim_verdict(
+        instance,
+        claim_identity=f"Claim:{wi3_full_id}",
+        evaluation_time=t3 + timedelta(minutes=30),
+    ).verdict
+    assert (wi3_verdict.verdict, wi3_verdict.currency) == ("supported", "current")
+    wi3_exp = {item.capture_digest: item for item in wi3_verdict.freshness_expirations}
+    assert wi3_exp[wi3_cited[spec_contract_digest]].reobserved_at == t3
+    assert wi3_exp[wi3_cited[notes_contract_digest]].reobserved_at == t3
+
+
+def test_primary_recited_and_secondary_reobserved_records_only_secondary_and_refreshes_freshness(
+    playbill_http: tuple[TestClient, str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Primary recited existing capture + secondary reobserved records only the secondary."""
+
+    from cruxible_client.authoring.selectors import FileSelector
+    from cruxible_client.contracts.authoring.models import (
+        AuthoringClaimStatement,
+        ClaimAuthoringPayload,
+        ExistingCaptureCitationSource,
+    )
+    from cruxible_client.contracts.claims import LiteralClaimObject
+    from cruxible_client.contracts.errors import ProposalIntegrityError
+    from cruxible_client.contracts.semantic import SemanticAddress
+    from cruxible_client.contracts.subjects import subject_path
+    from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
+    from cruxible_core.authoring.lowering import LoweredAuthoring
+    from cruxible_core.proposals.proposals import AuthenticatedActor
+
+    cx, instance, workspace, now, spec_contract_digest, notes_contract_digest = _freshness_env(
+        playbill_http, tmp_path, monkeypatch
+    )
+    instance_id = instance.descriptor.instance_id
+    ev_spec = FileEvidence.from_anchor("spec.md", "Rule 1: every package requires verification.")
+    ev_notes = FileEvidence.from_lines("notes.md", 3, 4)
+
+    # 1. Create wi-1 status with two independent citations at T0.
+    created = cx.set(
+        f"{KIND}/wi-1",
+        "status",
+        "ready",
+        evidence=[ev_spec, ev_notes],
+        because="Initial dual-cited observation.",
+    )
+    assert created.status == "accepted"
+    claim_handle = created.changes[0].claim
+    assert claim_handle is not None
+    full_claim_id = cx.get(claim_handle).value.claim  # type: ignore[union-attr]
+    claim_before = _claim_artifact(cx, instance_id, claim_handle)
+    cited = _captures_by_contract(instance, claim_before)
+    cap_spec_0 = cited[spec_contract_digest]
+    cap_notes_0 = cited[notes_contract_digest]
+
+    # At T0 + 90m (> 1h), both initial citations are stale.
+    t_eval = _T0 + timedelta(minutes=90)
+    before_verdict = service_evaluate_playbill_claim_verdict(
+        instance, claim_identity=f"Claim:{full_claim_id}", evaluation_time=t_eval
+    ).verdict
+    assert (before_verdict.verdict, before_verdict.currency) == ("stale_evidence", "stale")
+
+    # 2. Preview directly: primary is recited existing capture, secondary is new observation.
+    t1 = _T0 + timedelta(minutes=50)
+    now[0] = t1
+    t1_ts = t1.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+    notes_file = workspace / "notes.md"
+    obs_notes = (
+        FileSelector(notes_file, default_workspace_source_id("notes.md"), notes_file.read_bytes())
+        .lines(3, 4)
+        .observation()
+    )
+    coordinator = AuthoringIntentCoordinator.for_instance(instance)
+    actor_id = cx.whoami().actor_id
+    assert actor_id is not None
+    actor = AuthenticatedActor(actor_id=actor_id)
+    mixed_payload = ClaimAuthoringPayload(
+        statement=AuthoringClaimStatement(
+            subject=SemanticAddress.whole_artifact(subject_path(KIND, "wi-1")),
+            predicate=f"{KIND}.status",
+            object=LiteralClaimObject(value="ready"),
+            role="observation",
+        ),
+        rationale="Recite held primary capture while reobserving secondary notes citation.",
+        source=ExistingCaptureCitationSource(capture_digest=cap_spec_0),
+        additional_sources=(obs_notes,),
+        citation_role="evidence",
+        revises=full_claim_id,
+    )
+    _intent, previewed = coordinator.preview(
+        actor=actor, payload=mixed_payload, canonical_timestamp=t1_ts
+    )
+    assert previewed.lowered is not None
+    assert previewed.lowered.idempotent is True
+    assert previewed.lowered.changed_members == ()
+    assert (
+        previewed.lowered.resolved_authoring["outcome"]
+        == "cruxible.authoring.content_already_cited"
+    )
+    preview_reobs = previewed.lowered.resolved_authoring["reobserved_capture_digests"]
+    assert isinstance(preview_reobs, list) and len(preview_reobs) == 1
+    assert cap_spec_0 not in preview_reobs
+    assert cap_notes_0 not in preview_reobs
+
+    # 3. End-to-end HTTP SDK restatement: primary CaptureEvidence + secondary FileEvidence.
+    head_before = instance.accepted_coordinate().git_oid
+    repeat = cx.set(
+        f"{KIND}/wi-1",
+        "status",
+        "ready",
+        evidence=[CaptureEvidence(capture=cap_spec_0), ev_notes],
+        because="Recite held primary capture while reobserving secondary notes citation.",
+    )
+    assert repeat.status == "accepted"
+    assert repeat.proposal is None
+    assert repeat.changes[0].already_live is True
+    assert instance.accepted_coordinate().git_oid == head_before
+    assert _claim_artifact(cx, instance_id, claim_handle) == claim_before
+
+    store = ClaimReobservationStore(instance)
+    history = store.history(full_claim_id)
+    assert len(history) == 1
+    reobs_record = history[0]
+    assert reobs_record.capture_digest != cap_spec_0
+    assert reobs_record.capture_digest != cap_notes_0
+    assert reobs_record.contract_digest == notes_contract_digest
+    assert reobs_record.observed_at == t1
+
+    # Freshness refreshes for the secondary citation only; primary stays at its original T0 expiry.
+    after_verdict = service_evaluate_playbill_claim_verdict(
+        instance, claim_identity=f"Claim:{full_claim_id}", evaluation_time=t_eval
+    ).verdict
+    assert (after_verdict.verdict, after_verdict.currency) == ("supported", "current")
+    after_exp = {item.capture_digest: item for item in after_verdict.freshness_expirations}
+    assert after_exp[cap_notes_0].reobserved_by == reobs_record.capture_digest
+    assert after_exp[cap_notes_0].reobserved_at == t1
+    assert after_exp[cap_notes_0].expires_at == t1 + timedelta(hours=1)
+    assert after_exp[cap_spec_0].reobserved_by is None
+    assert after_exp[cap_spec_0].reobserved_at is None
+    assert after_exp[cap_spec_0].expires_at == _T0 + timedelta(hours=1)
+
+    # 4. Coordinator fallback and malformed-list rejection checks.
+    malformed = LoweredAuthoring(
+        proposed_tree={},
+        resolved_authoring={
+            "identity": {"kind": "Claim", "name": full_claim_id},
+            "outcome": "cruxible.authoring.content_already_cited",
+            "capture_digest": cap_spec_0,
+            "reobserved_capture_digests": [],
+        },
+        changed_members=(),
+        idempotent=True,
+    )
+    with pytest.raises(ProposalIntegrityError):
+        coordinator._record_reobservations(malformed, actor_id=actor_id)  # noqa: SLF001
+
+    legacy_fallback = LoweredAuthoring(
+        proposed_tree={},
+        resolved_authoring={
+            "identity": {"kind": "Claim", "name": full_claim_id},
+            "outcome": "cruxible.authoring.content_already_cited",
+            "capture_digest": reobs_record.capture_digest,
+        },
+        changed_members=(),
+        idempotent=True,
+    )
+    coordinator._record_reobservations(legacy_fallback, actor_id=actor_id)  # noqa: SLF001
+    assert len(store.history(full_claim_id)) == 1

@@ -878,8 +878,8 @@ class AuthoringIntentCoordinator:
     def _record_reobservations(self, lowered: LoweredAuthoring, *, actor_id: str) -> None:
         """Record each member that re-observed content its Claim already cites.
 
-        Such a member changes nothing (``content_already_cited``), but the newer
-        Capture is not discarded: the evidence plane keeps it so the cited
+        Such a member changes nothing (``content_already_cited``), but each
+        newer Capture is not discarded: the evidence plane keeps it so the cited
         content stays as fresh as its latest observation. A submit records; a
         preview never does.
         """
@@ -888,6 +888,8 @@ class AuthoringIntentCoordinator:
         members = resolved.get("members")
         items = members if isinstance(members, list) else [resolved]
         for item in items:
+            if not isinstance(item, dict):
+                continue
             if item.get("outcome") != "cruxible.authoring.content_already_cited":
                 continue
             path = item.get("path")
@@ -899,14 +901,34 @@ class AuthoringIntentCoordinator:
                 if isinstance(identity, dict)
                 else None
             )
-            capture_digest = item.get("capture_digest")
-            if not isinstance(claim_id, str) or not isinstance(capture_digest, str):
+            if not isinstance(claim_id, str):
                 raise ProposalIntegrityError("a re-observation names its Claim and its Capture")
-            ClaimReobservationStore(self.instance).record(
-                claim_id=claim_id,
-                capture_digest=capture_digest,
-                actor_id=actor_id,
-            )
+            if "reobserved_capture_digests" in item:
+                raw_digests = item["reobserved_capture_digests"]
+                if not isinstance(raw_digests, (list, tuple)) or not raw_digests:
+                    raise ProposalIntegrityError("a re-observation names its Claim and its Capture")
+                capture_digests: list[str] = []
+                seen: set[str] = set()
+                for digest in raw_digests:
+                    if not isinstance(digest, str) or not digest:
+                        raise ProposalIntegrityError(
+                            "a re-observation names its Claim and its Capture"
+                        )
+                    if digest not in seen:
+                        seen.add(digest)
+                        capture_digests.append(digest)
+            else:
+                fallback_digest = item.get("capture_digest")
+                if not isinstance(fallback_digest, str) or not fallback_digest:
+                    raise ProposalIntegrityError("a re-observation names its Claim and its Capture")
+                capture_digests = [fallback_digest]
+            store = ClaimReobservationStore(self.instance)
+            for capture_digest in capture_digests:
+                store.record(
+                    claim_id=claim_id,
+                    capture_digest=capture_digest,
+                    actor_id=actor_id,
+                )
 
     @unpositioned_operation
     def submit(
