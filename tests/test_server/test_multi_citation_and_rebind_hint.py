@@ -120,7 +120,10 @@ def test_multi_citation_write_lands_all_independent_citations_end_to_end(
     ev_card = cx.get(claim_id, detail="evidence").value
     assert len(ev_card.captures) == 2  # type: ignore[attr-defined]
 
-    # 2. Idempotent restatement with the exact same two citations is a no-op.
+    # 2. Idempotent restatement with the exact same two citations records both reobservations
+    # without creating a new Git commit or proposal.
+    instance = get_playbill_manager().get(instance_id)
+    head_before = instance.accepted_coordinate().git_oid
     repeat = (
         cx.world()
         .project.work_item["wi-1"]
@@ -130,8 +133,12 @@ def test_multi_citation_write_lands_all_independent_citations_end_to_end(
             because="Restated with the exact same two citations.",
         )
     )
-    assert repeat.status == "unchanged"
+    assert repeat.status == "accepted"
+    assert repeat.proposal is None
     assert repeat.changes[0].already_live is True
+    assert instance.accepted_coordinate().git_oid == head_before
+    full_claim_id = cx.get(claim_id).value.claim  # type: ignore[union-attr]
+    assert len(ClaimReobservationStore(instance).history(full_claim_id)) == 2
 
     # 3. Cross-file + SnapshotEvidence (3 independent citations) via cx.set(...) on wi-2.
     ev_notes = FileEvidence.from_lines("notes.md", 3, 4)
@@ -589,9 +596,29 @@ def test_multi_citation_reobservation_records_all_captures_and_refreshes_freshne
     ).verdict
     assert expired_again.verdict == "stale_evidence"
 
-    # 3. Also verify end-to-end HTTP write batch (mixed change set with multi-citation restatement).
+    # 3. Also verify standalone HTTP cx.set (no sibling write) AND mixed batch restatement.
     t2 = _T0 + timedelta(minutes=100)
     now[0] = t2
+    standalone_out = cx.set(
+        f"{KIND}/wi-1",
+        "status",
+        "ready",
+        evidence=[ev_spec, ev_notes],
+        because="Standalone HTTP multi-citation restatement.",
+    )
+    assert standalone_out.status == "accepted"
+    assert standalone_out.proposal is None
+    assert standalone_out.changes[0].already_live is True
+    assert _claim_artifact(cx, instance_id, claim_handle) == claim_before
+    history_after_t2 = store.history(full_claim_id)
+    assert len(history_after_t2) == 4
+    t2_records = [record for record in history_after_t2 if record.observed_at == t2]
+    assert len(t2_records) == 2
+    t2_by_contract = {record.contract_digest: record for record in t2_records}
+    assert set(t2_by_contract) == {spec_contract_digest, notes_contract_digest}
+
+    t2b = _T0 + timedelta(minutes=105)
+    now[0] = t2b
     batch_out = (
         cx.changes(because="HTTP multi-citation restatement alongside sibling title write.")
         .set(f"{KIND}/wi-1", "status", "ready", evidence=[ev_spec, ev_notes])
@@ -602,26 +629,28 @@ def test_multi_citation_reobservation_records_all_captures_and_refreshes_freshne
     assert batch_out.changes[0].already_live is True
     assert _claim_artifact(cx, instance_id, claim_handle) == claim_before
 
-    history_after_t2 = store.history(full_claim_id)
-    assert len(history_after_t2) == 4
-    t2_records = [record for record in history_after_t2 if record.observed_at == t2]
-    assert len(t2_records) == 2
-    t2_by_contract = {record.contract_digest: record for record in t2_records}
-    assert set(t2_by_contract) == {spec_contract_digest, notes_contract_digest}
+    history_after_t2b = store.history(full_claim_id)
+    assert len(history_after_t2b) == 6
+    t2b_records = [record for record in history_after_t2b if record.observed_at == t2b]
+    assert len(t2b_records) == 2
+    t2b_by_contract = {record.contract_digest: record for record in t2b_records}
+    assert set(t2b_by_contract) == {spec_contract_digest, notes_contract_digest}
 
     verdict_t2 = service_evaluate_playbill_claim_verdict(
         instance,
         claim_identity=f"Claim:{full_claim_id}",
-        evaluation_time=t2 + timedelta(minutes=40),
+        evaluation_time=t2b + timedelta(minutes=40),
     ).verdict
     assert (verdict_t2.verdict, verdict_t2.currency) == ("supported", "current")
     exp_t2 = {item.capture_digest: item for item in verdict_t2.freshness_expirations}
-    assert exp_t2[cap_spec_0].reobserved_by == t2_by_contract[spec_contract_digest].capture_digest
-    assert exp_t2[cap_spec_0].reobserved_at == t2
-    assert exp_t2[cap_spec_0].expires_at == t2 + timedelta(hours=1)
-    assert exp_t2[cap_notes_0].reobserved_by == t2_by_contract[notes_contract_digest].capture_digest
-    assert exp_t2[cap_notes_0].reobserved_at == t2
-    assert exp_t2[cap_notes_0].expires_at == t2 + timedelta(hours=1)
+    assert exp_t2[cap_spec_0].reobserved_by == t2b_by_contract[spec_contract_digest].capture_digest
+    assert exp_t2[cap_spec_0].reobserved_at == t2b
+    assert exp_t2[cap_spec_0].expires_at == t2b + timedelta(hours=1)
+    assert (
+        exp_t2[cap_notes_0].reobserved_by == t2b_by_contract[notes_contract_digest].capture_digest
+    )
+    assert exp_t2[cap_notes_0].reobserved_at == t2b
+    assert exp_t2[cap_notes_0].expires_at == t2b + timedelta(hours=1)
 
     # 4. Also verify singular ClaimAuthoringPayload directly (top-level resolved_authoring).
     now[0] = _T0

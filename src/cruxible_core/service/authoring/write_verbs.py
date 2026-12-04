@@ -6805,10 +6805,17 @@ def _already_done(
 def _restates_only(plan: _Plan, request: WriteRequest) -> bool:
     """Whether every change restates a live value in the writer's own words.
 
-    Such a write may change nothing. A change citing a Capture (file or
-    existing-Capture evidence) is left to submit: the same content under that
+    Such a write may change nothing. A change citing a Capture (file, snapshot,
+    or existing-Capture evidence) is left to submit: the same content under that
     Capture is a re-observation, recorded as before.
     """
+
+    def _own_words_only(member: AuthoringChangeSetMember) -> bool:
+        return (
+            isinstance(member, ClaimAuthoringPayload)
+            and isinstance(member.source, SelfSourceBody)
+            and not member.additional_sources
+        )
 
     return (
         not request.docs
@@ -6816,7 +6823,12 @@ def _restates_only(plan: _Plan, request: WriteRequest) -> bool:
         and not plan.source_members
         and bool(plan.changes)
         and all(
-            item.member is None or (item.unchanged_outcome is not None and item.capture is None)
+            item.member is None
+            or (
+                item.unchanged_outcome is not None
+                and item.capture is None
+                and _own_words_only(item.member)
+            )
             for item in plan.changes
         )
     )
