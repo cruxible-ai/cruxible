@@ -201,7 +201,11 @@ def _decompress_authoring_payload(compressed_base64: str) -> dict[str, object]:
     try:
         decompressor = zlib.decompressobj()
         raw = decompressor.decompress(compressed, _MAX_FINISHED_PAYLOAD_BYTES + 1)
-        if not decompressor.eof or decompressor.unconsumed_tail or len(raw) > _MAX_FINISHED_PAYLOAD_BYTES:
+        if (
+            not decompressor.eof
+            or decompressor.unconsumed_tail
+            or len(raw) > _MAX_FINISHED_PAYLOAD_BYTES
+        ):
             raise ValueError("finished AuthoringIntent receipt payload exceeds size limit")
         decoded = json.loads(raw)
     except (zlib.error, ValueError) as exc:

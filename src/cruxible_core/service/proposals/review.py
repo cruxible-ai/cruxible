@@ -1297,9 +1297,7 @@ def render_playbill_proposal_review(review: ProposalReview) -> str:
                 and member.candidate_semantic_artifact is None
                 and bool(review.redactions)
             ):
-                lines.append(
-                    f"  ({disposition}; semantic field detail withheld due to redaction)"
-                )
+                lines.append(f"  ({disposition}; semantic field detail withheld due to redaction)")
             elif disposition in {"create", "delete"}:
                 lines.append(f"  ({disposition}; no semantic fields)")
             else:

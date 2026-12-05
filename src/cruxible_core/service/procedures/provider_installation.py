@@ -9,18 +9,18 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import tomllib
+import weakref
 from collections import OrderedDict
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-import threading
 from typing import Any, cast
 from urllib.parse import unquote, urlsplit
-import weakref
 
 from pydantic import TypeAdapter
 
@@ -1895,7 +1895,9 @@ def _installation_matches_candidates(
 ) -> bool:
     """Return True if *saved* ``prepared.json`` belongs to the bounded candidate keys."""
 
-    if lock_hashes and any(lock_hex in lock_hashes for lock_hex in _installation_lock_hashes(saved)):
+    if lock_hashes and any(
+        lock_hex in lock_hashes for lock_hex in _installation_lock_hashes(saved)
+    ):
         return True
     if build_names:
         provider = saved.get("provider")
@@ -1930,9 +1932,8 @@ def _sweep_instance_installations(
     if batch is not None:
         excluded.update(item.prepared_path.parent.resolve(strict=False) for item in batch.items)
 
-    bounded_by_keys = (
-        candidate_installation_ids is None
-        and (candidate_lock_hashes is not None or candidate_build_names is not None)
+    bounded_by_keys = candidate_installation_ids is None and (
+        candidate_lock_hashes is not None or candidate_build_names is not None
     )
     allowed_locks = (
         frozenset(item.removeprefix("sha256:") for item in candidate_lock_hashes)
@@ -2210,9 +2211,7 @@ def _affected_retired_provider_keys(
 
     coord = instance.accepted_coordinate()
     paths: set[str] = {
-        provider_path(build.removeprefix("Provider:"))
-        for build in moved_from_builds
-        if build
+        provider_path(build.removeprefix("Provider:")) for build in moved_from_builds if build
     }
     if provider_name:
         with instance.bind_accepted_projection(coord) as projection:

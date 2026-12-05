@@ -3665,9 +3665,9 @@ class Cruxible:
         # Bounded LRU cache of exact ClaimType lookups at (predicate, git_oid).
         # An accepted ClaimType at an exact coordinate never changes; None records
         # a confirmed absence so repeated checks at that coordinate avoid extra reads.
-        self._claim_type_envelopes: OrderedDict[
-            tuple[str, str], Mapping[str, object] | None
-        ] = OrderedDict()
+        self._claim_type_envelopes: OrderedDict[tuple[str, str], Mapping[str, object] | None] = (
+            OrderedDict()
+        )
 
     @classmethod
     def connect(
@@ -6087,7 +6087,7 @@ class Cruxible:
             return envelope
         proof = self._get(f"ClaimType:{predicate_name}", "proof", None, coordinate).proof
         assert proof is not None
-        envelope = proof["envelope"]
+        envelope = cast(Mapping[str, object], proof["envelope"])
         self._cache_claim_type_envelope(key, envelope)
         return envelope
 

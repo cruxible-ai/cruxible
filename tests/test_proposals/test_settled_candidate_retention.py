@@ -288,8 +288,8 @@ def test_retire_closed_candidate_checks_index_under_review_lock_and_preserves_sh
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """B2: reference check and candidate deletion happen inside review_projection_lock."""
-    from contextlib import contextmanager
     import threading
+    from contextlib import contextmanager
 
     from cruxible_core.service.proposals.proposals import service_withdraw_playbill_proposal
 
