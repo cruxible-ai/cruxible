@@ -1402,3 +1402,149 @@ def test_pipeline_plain_reducer_publish_bind_line_and_run_end_to_end(
     w_after2: Any = cx.world()
     assert [c.value for c in w_after2.sec.advisory["ADV-1"].status] == ["not_affected"]
     assert [c.value for c in w_after2.sec.advisory["ADV-2"].status] == ["affected"]
+
+
+@pytest.mark.parametrize("installer_http", [True], indirect=True)
+def test_pipeline_state_only_plain_reducer_runs_end_to_end(
+    publisher: tuple[Any, CruxibleClient, str, Any, Path],
+    tmp_path: Path,
+) -> None:
+    """Wave 2 Review #1 P1 #5: state-only cx.pipeline(state_input(query=...)) with plain reducer
+    publishes and settles end to end on unmodified runtime 0.6.0 with deterministic observed_at."""
+
+    from datetime import UTC, datetime
+
+    from cruxible_client import Cruxible
+    from cruxible_client.contracts.artifacts import ArtifactIdentity
+    from cruxible_client.contracts.authoring.inputs import QueryDefinitionInput
+    from cruxible_client.contracts.query.definitions import QueryDefinitionSpec
+    from cruxible_client.contracts.query.grammar import (
+        QueryClaimValueRef,
+        QueryEntry,
+        QueryProjection,
+        QueryProjectionField,
+    )
+    from tests.test_server.test_playbill_sdk_demo_world import _approve_and_activate
+
+    http, client, instance_id, reviewer, runtime = publisher
+    workspace = tmp_path / "state_only_workspace"
+    workspace.mkdir()
+
+    cx = Cruxible._from_client(  # noqa: SLF001
+        client,
+        instance_id=instance_id,
+        workspace=workspace,
+        clock=lambda: datetime.now(UTC),
+    )
+
+    for entry in client.list_proposals(instance_id, status="open").entries:
+        if entry.accepted_generation is None:
+            _approve_and_activate(http, instance_id, reviewer, entry.proposal_id)
+
+    # 1. Seed vocabulary + row_contract + QueryDefinition + two baseline Subjects.
+    vocab = cx.change_set(rationale="Seed state-only advisory vocabulary and typed query.")
+    vocab.field("sec.advisory", "slug", "string{max_len: 32}", key=True)
+    vocab.field("sec.advisory", "raw_status", "string{max_len: 32}", default_role="normative")
+    vocab.field(
+        "sec.advisory",
+        "status",
+        "enum[affected, not_affected]",
+        default_role="normative",
+    )
+    vocab.subject_kind(name="sec.advisory", description="Advisory evaluated from state.")
+    vocab.contract(
+        "sec.raw_adv_row",
+        version=1,
+        fields={
+            "slug": "string{max_len: 32}",
+            "raw_status": "string{max_len: 32}",
+        },
+        description="Typed row contract for sec.raw_advisories query.",
+    )
+    vocab.query_definition(
+        QueryDefinitionInput(
+            kind="query_definition",
+            query_definition=QueryDefinitionSpec(
+                identity=ArtifactIdentity(kind="QueryDefinition", name="sec.raw_advisories"),
+                entry=QueryEntry(binding="a", subject_kinds=("sec.advisory",)),
+                result_binding="a",
+                projection=QueryProjection(
+                    fields=(
+                        QueryProjectionField(
+                            name="raw_status",
+                            value=QueryClaimValueRef(
+                                binding="a", predicate="sec.advisory.raw_status"
+                            ),
+                        ),
+                        QueryProjectionField(
+                            name="slug",
+                            value=QueryClaimValueRef(binding="a", predicate="sec.advisory.slug"),
+                        ),
+                    )
+                ),
+                row_contract="sec.raw_adv_row@1",
+            ),
+        )
+    )
+    vocab_intent = vocab.submit(accept="never")
+    assert vocab_intent.proposal_id is not None, vocab_intent.diagnostics
+    _approve_and_activate(http, instance_id, reviewer, vocab_intent.proposal_id)
+
+    w_seed: Any = cx.world()
+    seed_write = w_seed.write(
+        w_seed.sec.advisory.define(slug="ADV-1", raw_status="bad"),
+        w_seed.sec.advisory.define(slug="ADV-2", raw_status="ok"),
+        because="Seed two baseline advisories.",
+        accept="never",
+    )
+    assert seed_write.proposal is not None
+    _approve_and_activate(http, instance_id, reviewer, seed_write.proposal.proposal_id)
+
+    # 2. Author state-only pipeline (ZERO capture inputs!).
+    w: Any = cx.world()
+    pipe = cx.pipeline(
+        "sec.state_triage",
+        inputs=cx.state_input("baseline", query="sec.raw_advisories"),
+        outputs=w.sec.advisory.emit(fields=("status",), create="never"),
+        description="Derive advisory status from accepted raw_status state rows.",
+        rationale="Author state-only sec.state_triage pipeline.",
+    )
+    preview = pipe.preview()
+    assert preview.ready, (preview.local_diagnostics, preview.diagnostics)
+    pipe_intent = pipe.submit(accept="never")
+    assert pipe_intent.proposal_id is not None
+    _approve_and_activate(http, instance_id, reviewer, pipe_intent.proposal_id)
+
+    # 3. Publish plain Python reducer (no @derive, no Capture inputs!).
+    reducer = tmp_path / "state_triage.py"
+    reducer.write_text(
+        "def reduce(baseline):\n"
+        "    return [\n"
+        "        {\n"
+        "            'slug': row['slug'],\n"
+        "            'status': 'affected' if row['raw_status'] == 'bad' else 'not_affected',\n"
+        "        }\n"
+        "        for row in baseline\n"
+        "    ]\n",
+        encoding="utf-8",
+    )
+    pub = pipe.publish_provider(reducer, runtime_wheel=runtime)
+    assert pub.install.status == "awaiting_approval", pub.install
+    _approve_and_activate(http, instance_id, reviewer, pub.install.proposal_id)
+
+    # 4. Bind Line + settle Mandate, independently approve, and run state-only pipeline!
+    line_intent = pipe.bind_line(
+        max_authority="settle",
+        mandate="settle",
+        expires="P30D",
+    ).submit(accept="never")
+    assert line_intent.proposal_id is not None, line_intent.diagnostics
+    _approve_and_activate(http, instance_id, reviewer, line_intent.proposal_id)
+
+    run = cx.line("sec.state_triage").run()
+    assert run.succeeded, (run.status, run.outcome.terminal)
+    w_after: Any = cx.world()
+    assert [c.value for c in w_after.sec.advisory["ADV-1"].status] == ["affected"]
+    assert [c.value for c in w_after.sec.advisory["ADV-2"].status] == ["not_affected"]
+    assert w_after.sec.advisory["ADV-1"].status[0].verdict == "supported"
+    assert w_after.sec.advisory["ADV-2"].status[0].verdict == "supported"

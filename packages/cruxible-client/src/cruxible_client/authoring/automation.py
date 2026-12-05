@@ -77,9 +77,29 @@ def _query_rows(
     where: Mapping[str, Any],
     select: Sequence[str] | None = None,
 ) -> tuple[dict[str, Any], ...]:
+    from cruxible_client.contracts.compact_query import QUERY_MAX_LIMIT
+
     filters = [{"field": k, "eq": v} for k, v in where.items()]
-    q = reader.query(kind, where=filters, select=list(select) if select else None)
-    return tuple(dict(row) for row in q.rows)
+    first_page = reader.query(
+        kind,
+        where=filters,
+        select=list(select) if select else None,
+        limit=QUERY_MAX_LIMIT,
+    )
+    rows: list[dict[str, Any]] = []
+    for page in first_page.pages():
+        if page.page.capped:
+            raise PipelineError(
+                f"complete {kind} closure discovery hit server cap "
+                f"({', '.join(page.page.capped)}); refusing incomplete preview or submission"
+            )
+        rows.extend(dict(row) for row in page.rows)
+        if page.truncated and page.next_cursor is None:
+            raise PipelineError(
+                f"complete {kind} closure discovery was truncated without a continuation cursor; "
+                "refusing incomplete preview or submission"
+            )
+    return tuple(rows)
 
 
 def _mandate_scope_to_authoring(
@@ -134,10 +154,17 @@ def _line_bindings_for_carry(
     return carried
 
 
-def _line_secrets_for_carry(line: LineSpec, *, new_slots: set[str]) -> dict[str, dict[str, object]]:
+def _line_secrets_for_carry(
+    line: LineSpec,
+    *,
+    old_slot_caps: Mapping[str, str],
+    new_slot_caps: Mapping[str, str],
+) -> dict[str, dict[str, object]]:
     secrets: dict[str, dict[str, object]] = {}
     for slot_name, binding in line.bindings.items():
-        if slot_name not in new_slots or not binding.secrets:
+        if slot_name not in new_slot_caps or not binding.secrets:
+            continue
+        if old_slot_caps.get(slot_name) != new_slot_caps.get(slot_name):
             continue
         secrets[slot_name] = {
             k: v.model_dump(mode="json", exclude_none=True) for k, v in binding.secrets.items()
@@ -321,9 +348,72 @@ class _SuccessionClosure:
     affected_triggers: tuple[AffectedTriggerSummary, ...]
 
 
-def _extract_new_slot_caps(
+def _procedure_target_name(
     procedure: PipelineDraft | ProcedureSequence | ProcedureInput | ProcedureSpec,
+) -> str:
+    if isinstance(procedure, PipelineDraft):
+        return procedure.name
+    if isinstance(procedure, ProcedureSequence):
+        return procedure.procedure.removeprefix("Procedure:")
+    if isinstance(procedure, ProcedureSpec):
+        return procedure.procedure.removeprefix("Procedure:")
+    assert isinstance(procedure, ProcedureInput)
+    return procedure.spec.procedure.removeprefix("Procedure:")
+
+
+def _resolve_definition_slot_caps(
+    cx: Cruxible,
+    coord: AcceptedCoordinate,
+    definition: Any,
+    *,
+    prefix: str = "",
+    depth: int = 0,
+    cache: dict[str, Any] | None = None,
 ) -> dict[str, str]:
+    """Resolve top-level and invoked-child qualified slot capability spellings."""
+
+    if depth > 16:
+        raise PipelineError("invoked Procedures nest too deeply to resolve slot bindings")
+    resolved_cache = {} if cache is None else cache
+    found: dict[str, str] = {
+        prefix + slot_name: slot.capability.spelling for slot_name, slot in definition.slots.items()
+    }
+    for node in definition.nodes:
+        if getattr(node, "kind", None) != "invoke":
+            continue
+        child_name = node.procedure.target.name
+        if child_name not in resolved_cache:
+            try:
+                child_readiness = cx._client.procedure_readiness(
+                    cx._instance_id, child_name, at=coord
+                )
+                resolved_cache[child_name] = child_readiness.artifact.definition
+            except Exception:
+                resolved_cache[child_name] = None
+        child_def = resolved_cache[child_name]
+        if child_def is not None:
+            found.update(
+                _resolve_definition_slot_caps(
+                    cx,
+                    coord,
+                    child_def,
+                    prefix=f"{prefix}{node.node_id}.",
+                    depth=depth + 1,
+                    cache=resolved_cache,
+                )
+            )
+    return found
+
+
+def _extract_new_slot_caps(
+    cx: Cruxible,
+    coord: AcceptedCoordinate,
+    procedure: PipelineDraft | ProcedureSequence | ProcedureInput | ProcedureSpec,
+    *,
+    cache: dict[str, Any] | None = None,
+) -> dict[str, str]:
+    from cruxible_client.contracts.procedures.authored import InvokeStep
+
     if isinstance(procedure, PipelineDraft):
         spec = procedure._synthesize().procedure_sequence.spec()
     elif isinstance(procedure, ProcedureSequence):
@@ -333,7 +423,34 @@ def _extract_new_slot_caps(
     else:
         assert isinstance(procedure, ProcedureInput)
         spec = procedure.spec
-    return {name: slot.capability.spelling for name, slot in spec.slots.items()}
+    resolved_cache = {} if cache is None else cache
+    found: dict[str, str] = {name: slot.capability.spelling for name, slot in spec.slots.items()}
+    for index, step in enumerate(spec.steps):
+        if not isinstance(step, InvokeStep):
+            continue
+        node_id = step.id if step.id is not None else (step.as_ or f"step_{index + 1}")
+        child_name = step.invoke.removeprefix("Procedure:")
+        if child_name not in resolved_cache:
+            try:
+                child_readiness = cx._client.procedure_readiness(
+                    cx._instance_id, child_name, at=coord
+                )
+                resolved_cache[child_name] = child_readiness.artifact.definition
+            except Exception:
+                resolved_cache[child_name] = None
+        child_def = resolved_cache[child_name]
+        if child_def is not None:
+            found.update(
+                _resolve_definition_slot_caps(
+                    cx,
+                    coord,
+                    child_def,
+                    prefix=f"{node_id}.",
+                    depth=1,
+                    cache=resolved_cache,
+                )
+            )
+    return found
 
 
 class AutomationSuccessionDraft:
@@ -352,6 +469,12 @@ class AutomationSuccessionDraft:
     ) -> None:
         self._cx = cx
         self.name = name.removeprefix("Procedure:")
+        replacement_name = _procedure_target_name(procedure)
+        if replacement_name != self.name:
+            raise PipelineError(
+                f"automation succession handle {self.name!r} does not match replacement "
+                f"Procedure {replacement_name!r}; pass a replacement for {self.name!r}"
+            )
         self._procedure = procedure
         self.carry_lines = carry_lines
         self._bindings = None if bindings is None else dict(bindings)
@@ -377,25 +500,30 @@ class AutomationSuccessionDraft:
         now = datetime.fromisoformat(self._cx._evaluation_time())
         old_proc_digest: str | None = None
         old_slot_caps: dict[str, str] = {}
+        child_cache: dict[str, Any] = {}
         try:
             readiness = self._cx._client.procedure_readiness(
                 self._cx._instance_id, self.name, at=self._coordinate
             )
             old_proc_digest = readiness.artifact_digest
-            old_slot_caps = {
-                slot_name: slot.capability.spelling
-                for slot_name, slot in readiness.artifact.definition.slots.items()
-            }
+            old_slot_caps = _resolve_definition_slot_caps(
+                self._cx,
+                self._coordinate,
+                readiness.artifact.definition,
+                cache=child_cache,
+            )
         except Exception:
             old_proc_digest = None
 
-        new_slot_caps = _extract_new_slot_caps(self._procedure)
+        new_slot_caps = _extract_new_slot_caps(
+            self._cx, self._coordinate, self._procedure, cache=child_cache
+        )
 
-        # Indexed query: ONLY live Lines pinning this Procedure.
+        # Indexed query (default live predicate matches partial index lines_by_procedure).
         line_rows = _query_rows(
             reader,
             "Line",
-            where={"procedure": f"Procedure:{self.name}", "lifecycle": "live"},
+            where={"procedure": f"Procedure:{self.name}"},
             select=("name", "authority", "enabled"),
         )
         affected_lines: list[AffectedLineSummary] = []
@@ -417,11 +545,12 @@ class AutomationSuccessionDraft:
             line_specs[line_name] = spec
             enabled = bool(row.get("enabled", False))
 
-            # Indexed query: ONLY live Triggers aimed at this Line.
+            # Indexed query: (target_kind, target) + default live predicate matches
+            # triggers_by_target(target_kind, target, identity) WHERE lifecycle='live'.
             trig_rows = _query_rows(
                 reader,
                 "Trigger",
-                where={"target": f"Line:{line_name}", "lifecycle": "live"},
+                where={"target_kind": "line", "target": f"Line:{line_name}"},
                 select=("name", "schedule"),
             )
             trig_names: list[str] = []
@@ -527,7 +656,6 @@ class AutomationSuccessionDraft:
                 draft.procedure(definition=self._procedure)
 
         if self.carry_lines:
-            new_slot_names = set(closure.new_slot_caps)
             for line_summary in closure.affected_lines:
                 line_name = line_summary.name
                 spec = closure.line_specs[line_name]
@@ -546,7 +674,11 @@ class AutomationSuccessionDraft:
                     new_slot_caps=closure.new_slot_caps,
                     override_bindings=merged_override or None,
                 )
-                carried_secrets = _line_secrets_for_carry(spec, new_slots=new_slot_names)
+                carried_secrets = _line_secrets_for_carry(
+                    spec,
+                    old_slot_caps=closure.old_slot_caps,
+                    new_slot_caps=closure.new_slot_caps,
+                )
                 carried_acq = _line_acquisition_for_carry(spec)
                 carried_budgets = _line_budgets_for_carry(spec)
                 draft.line(
@@ -580,22 +712,35 @@ class AutomationSuccessionDraft:
 
         return draft
 
-    def _assert_preview_fresh(self) -> None:
-        if self._last_preview is None or self._last_preview.coordinate is None:
-            return
+    def _assert_coordinate_current(self) -> None:
+        expected = (
+            self._last_preview.coordinate
+            if self._last_preview is not None and self._last_preview.coordinate is not None
+            else self._coordinate
+        )
         current = _head_coordinate(self._cx)
-        if current.git_oid != self._last_preview.coordinate.git_oid:
+        if current.git_oid != expected.git_oid:
             raise PipelineStalePreviewError(
                 self.name,
-                previewed=self._last_preview.coordinate,
+                previewed=expected,
                 current=current,
             )
 
     def preview(self) -> AutomationSuccessionPreview:
         """Compute full dependent closure + unified preflight in one pass without submitting."""
 
+        self._assert_coordinate_current()
         closure = self._compute_closure()
         draft_preview = self.change_set().preview()
+        if (
+            draft_preview.coordinate is not None
+            and draft_preview.coordinate.git_oid != self._coordinate.git_oid
+        ):
+            raise PipelineStalePreviewError(
+                self.name,
+                previewed=self._coordinate,
+                current=draft_preview.coordinate,
+            )
         result = AutomationSuccessionPreview(
             procedure_name=self.name,
             old_procedure_digest=closure.old_procedure_digest,
@@ -604,22 +749,34 @@ class AutomationSuccessionDraft:
             affected_mandates=closure.affected_mandates,
             affected_triggers=closure.affected_triggers,
             draft_preview=draft_preview,
-            coordinate=draft_preview.coordinate or self._coordinate,
+            coordinate=self._coordinate,
         )
         self._last_preview = result
         return result
 
     def prepare(self) -> Intent:
-        """Compile and preflight the atomic succession changeset, refusing a stale preview."""
+        """Compile and preflight the atomic succession changeset, refusing a stale coordinate."""
 
-        self._assert_preview_fresh()
-        return self.change_set().prepare()
+        self._assert_coordinate_current()
+        intent = self.change_set().prepare()
+        coord = (
+            None if intent._preflight is None else intent._preflight.certificate.accepted_coordinate
+        )
+        if coord is not None and coord.git_oid != self._coordinate.git_oid:
+            raise PipelineStalePreviewError(
+                self.name,
+                previewed=self._coordinate,
+                current=coord,
+            )
+        return intent
 
     def submit(self, *, accept: WriteAccept = "if_allowed") -> Intent:
-        """Submit the atomic succession changeset, refusing a stale preview."""
+        """Submit the atomic succession changeset, refusing a stale coordinate."""
 
-        self._assert_preview_fresh()
-        return self.change_set().submit(accept=accept)
+        intent = self.prepare()
+        if intent.refused:
+            return intent
+        return intent.submit(accept=accept)
 
 
 class Automation:
@@ -704,7 +861,13 @@ class MandateRenewalDraft:
         reader: Cruxible,
         current: ProcedureMandate,
     ) -> tuple[ProcedureMandate, str] | None:
-        """Walk bounded revision history of this Mandate to recover a just-demoted settle grant."""
+        """Walk bounded revision history verifying an actual Line-move settle->propose demotion.
+
+        Only restores ``settle`` when every transition back to the settle
+        predecessor crossed a Line artifact-digest change (automatic Line-move
+        demotion). An explicit downgrade on an unchanged Line, or an unreadable
+        intermediate revision, preserves ``propose``.
+        """
 
         try:
             hist_res = reader._get(f"ProcedureMandate:{self.mandate_name}", "history", None, None)
@@ -713,6 +876,7 @@ class MandateRenewalDraft:
         history = hist_res.history
         if not isinstance(history, GetHistory) or len(history.revisions) < 2:
             return None
+        later = current
         # Bounded walk over this Mandate's own recent revisions (at most 8).
         for rev in history.revisions[1:9]:
             try:
@@ -725,22 +889,29 @@ class MandateRenewalDraft:
                 )
                 rev_proof = rev_res.proof if isinstance(rev_res.proof, Mapping) else None
             except Exception:
-                rev_proof = None
+                return None
             env = rev_proof.get("envelope") if isinstance(rev_proof, Mapping) else None
             if not isinstance(env, Mapping):
-                continue
+                return None
             try:
                 prev = ProcedureMandate.model_validate(env)
             except Exception:
-                continue
+                return None
             if prev.line.target != current.line.target:
-                break
+                return None
+            if prev.line.artifact_digest == later.line.artifact_digest:
+                # Transition occurred on an unchanged Line (e.g., explicit operator
+                # downgrade or edit on the same Line): never treat as Line-move demotion.
+                return None
             if prev.grants == "settle" and prev.scope:
                 prev_digest = str(
                     (rev_proof or {}).get("artifact_digest")
                     or procedure_mandate_digest(prev).tagged
                 )
                 return prev, prev_digest
+            if prev.grants != "propose":
+                return None
+            later = prev
         return None
 
     def _plan(self) -> dict[str, Any]:
@@ -891,7 +1062,7 @@ class MandateRenewalDraft:
         trig_rows = _query_rows(
             reader,
             "Trigger",
-            where={"target": f"Line:{self.line_name}", "lifecycle": "live"},
+            where={"target_kind": "line", "target": f"Line:{self.line_name}"},
             select=("name",),
         )
         affected_triggers = tuple(
@@ -928,22 +1099,35 @@ class MandateRenewalDraft:
         draft.procedure_mandate(plan["mandate_input"])
         return draft
 
-    def _assert_preview_fresh(self) -> None:
-        if self._last_preview is None or self._last_preview.coordinate is None:
-            return
+    def _assert_coordinate_current(self) -> None:
+        expected = (
+            self._last_preview.coordinate
+            if self._last_preview is not None and self._last_preview.coordinate is not None
+            else self._coordinate
+        )
         current = _head_coordinate(self._cx)
-        if current.git_oid != self._last_preview.coordinate.git_oid:
+        if current.git_oid != expected.git_oid:
             raise PipelineStalePreviewError(
                 self.mandate_name,
-                previewed=self._last_preview.coordinate,
+                previewed=expected,
                 current=current,
             )
 
     def preview(self) -> MandateRenewalPreview:
         """Preview the Mandate renewal candidate (duration, Line digest, demotions, Triggers)."""
 
+        self._assert_coordinate_current()
         plan = self._plan()
         draft_preview = self.change_set().preview()
+        if (
+            draft_preview.coordinate is not None
+            and draft_preview.coordinate.git_oid != self._coordinate.git_oid
+        ):
+            raise PipelineStalePreviewError(
+                self.mandate_name,
+                previewed=self._coordinate,
+                current=draft_preview.coordinate,
+            )
         result = MandateRenewalPreview(
             mandate_name=self.mandate_name,
             line_name=self.line_name,
@@ -965,22 +1149,34 @@ class MandateRenewalDraft:
             subject_creation=plan["subject_creation"],
             affected_triggers=plan["affected_triggers"],
             draft_preview=draft_preview,
-            coordinate=draft_preview.coordinate or self._coordinate,
+            coordinate=self._coordinate,
         )
         self._last_preview = result
         return result
 
     def prepare(self) -> Intent:
-        """Compile and preflight the Mandate renewal candidate, refusing a stale preview."""
+        """Compile and preflight the Mandate renewal candidate, refusing a stale coordinate."""
 
-        self._assert_preview_fresh()
-        return self.change_set().prepare()
+        self._assert_coordinate_current()
+        intent = self.change_set().prepare()
+        coord = (
+            None if intent._preflight is None else intent._preflight.certificate.accepted_coordinate
+        )
+        if coord is not None and coord.git_oid != self._coordinate.git_oid:
+            raise PipelineStalePreviewError(
+                self.mandate_name,
+                previewed=self._coordinate,
+                current=coord,
+            )
+        return intent
 
     def submit(self, *, accept: WriteAccept = "never") -> Intent:
         """Submit the Mandate renewal candidate (defaults to ``accept='never'`` for review)."""
 
-        self._assert_preview_fresh()
-        return self.change_set().submit(accept=accept)
+        intent = self.prepare()
+        if intent.refused:
+            return intent
+        return intent.submit(accept=accept)
 
 
 __all__ = [

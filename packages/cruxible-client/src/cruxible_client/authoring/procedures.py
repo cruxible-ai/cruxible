@@ -302,6 +302,7 @@ class Sequence:
         description: str | None = None,
         activation: Literal["drain", "abort", "snapshot", "epoch-check"] = "snapshot",
         hard_caps: ProcedureLimits | None = None,
+        annotations: Mapping[str, object] | None = None,
     ) -> None:
         self.procedure = procedure
         self._input = dict(input or {})
@@ -318,6 +319,7 @@ class Sequence:
         self._description = description
         self._activation = activation
         self._hard_caps = hard_caps
+        self._annotations = dict(annotations or {})
         self._steps: list[Step] = []
         self._returns: str | ReturnFrom | ReturnFields | None = None
         self.input = Handle("input", fields=tuple(self._input))
@@ -531,6 +533,8 @@ class Sequence:
         )
         if self._hard_caps is not None:
             data["hard_caps"] = self._hard_caps
+        if self._annotations:
+            data["annotations"] = dict(self._annotations)
         return ProcedureSpec.model_validate(data)
 
     def preview(

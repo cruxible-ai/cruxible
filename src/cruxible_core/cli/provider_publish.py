@@ -516,6 +516,7 @@ class _PipelineBinding:
     out_capture_field: str | None
     record_sets: tuple[str, ...]
     refusals: dict[str, dict[str, Any]]
+    observed_at_field: str | None = None
 
 
 def _resolve_pipeline_binding(
@@ -618,27 +619,61 @@ def _resolve_pipeline_binding(
                 if isinstance(records, Mapping):
                     record_sets = tuple(str(key) for key in records)
 
-    # Discover optional pipeline refusal Contract `<pipeline>.refusal@<latest>` at `coord`.
+    # Read exact governed refusal declarations and state-only metadata from the
+    # accepted Procedure's annotations (`cruxible_pipeline_v1`), never guessing
+    # historical `<pipeline>.refusal@N` versions or hardcoding `absorbable`.
     refusals: dict[str, dict[str, Any]] = {}
-    refusal_name = f"{proc_name}.refusal"
-    latest_refusal_ver = 0
-    latest_refusal_contract: Contract | None = None
-    probe_ver = 1
-    while True:
-        ref_env = _accepted_envelope(
-            client, instance_id, f"Contract:{refusal_name}@{probe_ver}", at=coord
-        )
-        if not isinstance(ref_env, Mapping):
-            break
-        latest_refusal_ver = probe_ver
-        latest_refusal_contract = Contract.model_validate(ref_env)
-        probe_ver += 1
-    if latest_refusal_contract is not None:
-        code_field = latest_refusal_contract.fields.get("code")
-        if code_field is not None and isinstance(code_field.type, EnumType):
-            ref_spelling = f"{refusal_name}@{latest_refusal_ver}"
-            for code in code_field.type.members:
-                refusals[str(code)] = {"contract": ref_spelling, "absorbable": False}
+    observed_at_field: str | None = None
+    pipeline_meta = (
+        defn.annotations.get("cruxible_pipeline_v1")
+        if isinstance(defn.annotations, Mapping)
+        else None
+    )
+    if isinstance(pipeline_meta, Mapping):
+        raw_obs = pipeline_meta.get("observed_at_field")
+        if isinstance(raw_obs, str) and raw_obs:
+            observed_at_field = raw_obs
+        raw_refusals = pipeline_meta.get("refusals")
+        if isinstance(raw_refusals, list):
+            verified_contracts: dict[str, Contract] = {}
+            for item in raw_refusals:
+                if not isinstance(item, Mapping):
+                    continue
+                code_val = item.get("code")
+                contract_ref = item.get("contract")
+                absorbable_val = bool(item.get("absorbable", False))
+                if not isinstance(code_val, str) or not code_val:
+                    continue
+                if not isinstance(contract_ref, str) or not contract_ref:
+                    raise ConfigError(
+                        f"--pipeline {proc_name!r}: refusal {code_val!r} is missing its "
+                        "governed detail Contract reference"
+                    )
+                if contract_ref not in verified_contracts:
+                    ref_env = _accepted_envelope(
+                        client, instance_id, f"Contract:{contract_ref}", at=coord
+                    )
+                    if not isinstance(ref_env, Mapping):
+                        raise ConfigError(
+                            f"--pipeline {proc_name!r}: refusal detail Contract "
+                            f"{contract_ref!r} is not accepted at the Procedure's coordinate"
+                        )
+                    verified_contracts[contract_ref] = Contract.model_validate(ref_env)
+                ref_contract = verified_contracts[contract_ref]
+                code_field = ref_contract.fields.get("code")
+                if (
+                    code_field is not None
+                    and isinstance(code_field.type, EnumType)
+                    and code_val not in code_field.type.members
+                ):
+                    raise ConfigError(
+                        f"--pipeline {proc_name!r}: refusal code {code_val!r} is absent from "
+                        f"Contract {contract_ref!r}"
+                    )
+                refusals[code_val] = {
+                    "contract": contract_ref,
+                    "absorbable": absorbable_val,
+                }
 
     return _PipelineBinding(
         pipeline=proc_name,
@@ -653,6 +688,7 @@ def _resolve_pipeline_binding(
         out_capture_field=out_capture_field,
         record_sets=record_sets,
         refusals=refusals,
+        observed_at_field=observed_at_field,
     )
 
 
@@ -748,6 +784,7 @@ def _stage_pipeline_source(
         "\n\n# --- cruxible pipeline binding (generated) ---\n"
         "import inspect as _cruxible_inspect\n"
         "from collections.abc import Mapping as _cruxible_Mapping\n"
+        "from datetime import datetime as _cruxible_datetime, timezone as _cruxible_timezone\n"
         "from cruxible_provider_runtime import (\n"
         "    CaptureView as _cruxible_CaptureView,\n"
         "    ProviderResult as _cruxible_ProviderResult,\n"
@@ -765,15 +802,21 @@ def _stage_pipeline_source(
         "    return []\n\n"
         "def __cruxible_pipeline_entry__(**kwargs):\n"
         f"    _fn = {chosen.name}\n"
+        f"    _obs_field = {binding.observed_at_field!r}\n"
+        "    _user_kwargs = (\n"
+        "        {_k: _v for _k, _v in kwargs.items() if _k != _obs_field}\n"
+        "        if _obs_field is not None\n"
+        "        else kwargs\n"
+        "    )\n"
         "    _sig = _cruxible_inspect.signature(_fn)\n"
         "    _has_var_kw = any(\n"
         "        _p.kind is _cruxible_inspect.Parameter.VAR_KEYWORD\n"
         "        for _p in _sig.parameters.values()\n"
         "    )\n"
         "    _call_args = (\n"
-        "        kwargs\n"
+        "        _user_kwargs\n"
         "        if _has_var_kw\n"
-        "        else {_k: _v for _k, _v in kwargs.items() if _k in _sig.parameters}\n"
+        "        else {_k: _v for _k, _v in _user_kwargs.items() if _k in _sig.parameters}\n"
         "    )\n"
         "    _returned = _fn(**_call_args)\n"
         "    if isinstance(_returned, _cruxible_ProviderResult):\n"
@@ -804,7 +847,16 @@ def _stage_pipeline_source(
         f"    for _cap_name in {binding.capture_inputs!r}:\n"
         "        if _cap_name in kwargs:\n"
         "            _sources.extend(__cruxible_pipeline_collect_captures__(kwargs[_cap_name]))\n"
-        "    return {_out_field: _cruxible_derived_capture(_doc, derived_from=_sources)}\n\n"
+        "    if _sources:\n"
+        "        return {_out_field: _cruxible_derived_capture(_doc, derived_from=_sources)}\n"
+        "    _obs_raw = kwargs.get(_obs_field) if _obs_field is not None else None\n"
+        "    if isinstance(_obs_raw, str) and _obs_raw:\n"
+        "        _obs_dt = _cruxible_datetime.fromisoformat(_obs_raw.replace('Z', '+00:00'))\n"
+        "        if _obs_dt.tzinfo is None:\n"
+        "            _obs_dt = _obs_dt.replace(tzinfo=_cruxible_timezone.utc)\n"
+        "    else:\n"
+        "        _obs_dt = _cruxible_datetime(1970, 1, 1, tzinfo=_cruxible_timezone.utc)\n"
+        "    return {_out_field: _cruxible_derived_capture(_doc, observed_at=_obs_dt)}\n\n"
         "__cruxible_pipeline_op__ = _cruxible_derive(\n"
         f"    {binding.operation_name!r},\n"
         f"    serves={binding.serves!r},\n"

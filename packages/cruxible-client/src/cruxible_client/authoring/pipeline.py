@@ -39,7 +39,6 @@ from cruxible_client.contracts.claim_types import (
     ClaimType,
     EvidenceRequirement,
     claim_type_digest,
-    effective_evidence_requirement,
 )
 from cruxible_client.contracts.policies import (
     CaptureContractAdmission,
@@ -52,8 +51,13 @@ from cruxible_client.contracts.procedures.authored import (
 )
 from cruxible_client.contracts.procedures.line_specs import LineFindings
 from cruxible_client.contracts.projection import AcceptedCoordinate
-from cruxible_client.contracts.shapes import Contract
-from cruxible_client.contracts.sources import SourceRegistration, WorkspaceSourceSpec
+from cruxible_client.contracts.query.definitions import QueryDefinition
+from cruxible_client.contracts.shapes import Contract, render_type
+from cruxible_client.contracts.sources import (
+    WORKSPACE_ROOT_DEFAULT,
+    SourceRegistration,
+    WorkspaceSourceSpec,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from cruxible_client.authoring.automation import AutomationSuccessionDraft
@@ -138,6 +142,7 @@ class FilePipelineInput:
     logical_source: str
     path_param: str = "path"
     path: str | None = None
+    workspace: str | None = None
     description: str | None = None
 
     def __post_init__(self) -> None:
@@ -159,6 +164,7 @@ class SourcePipelineInput:
     source_id: str | None = None
     param: str | None = None
     logical_source: str | None = None
+    workspace: str | None = None
     description: str | None = None
 
     def __post_init__(self) -> None:
@@ -176,6 +182,7 @@ class StatePipelineInput:
     name: str
     query: str | None = None
     claim_type: str | None = None
+    subject: str | None = None
     subject_kind: str | None = None
     subject_param: str | None = None
     params: tuple[tuple[str, str], ...] = ()
@@ -190,6 +197,8 @@ class StatePipelineInput:
             )
         if self.claim_type is not None and self.subject_param is not None:
             _check_field_identifier(self.subject_param, label="state_input subject_param")
+        if self.all is not None and self.all < 1:
+            raise PipelineError(f"state_input {self.name!r}: all= must be a positive integer")
 
 
 PipelineInput: TypeAlias = FilePipelineInput | SourcePipelineInput | StatePipelineInput
@@ -667,10 +676,16 @@ class PipelineDraft:
         reduce_in_fields: dict[str, str] = {}
         slots: dict[str, dict[str, str]] = {}
         needs_workspace_file = False
-        file_step_specs: list[tuple[str, str, str | None, str | None, str, str]] = []
-        # (step_name, input_field_name, path_param, literal_path, logical_source, capture_contract)
+        file_step_specs: list[tuple[str, str, str | None, str | None, str, str, str | None]] = []
+        # (step_name, input_field_name, path_param, literal_path, logical_source, cc, workspace)
         direct_capture_inputs: list[tuple[str, str]] = []  # (input_field_name, proc_param)
-        state_step_specs: list[tuple[StatePipelineInput, str | None]] = []
+        state_step_specs: list[tuple[StatePipelineInput, str | None, str | None]] = []
+        first_query_state_name: str | None = None
+        max_read_rows = (
+            self._hard_caps.read_rows
+            if self._hard_caps is not None and self._hard_caps.read_rows is not None
+            else 10_000
+        )
 
         used_path_params: set[str] = set()
         for inp in self.inputs:
@@ -692,6 +707,7 @@ class PipelineDraft:
                             None,
                             inp.logical_source,
                             cc_clean,
+                            inp.workspace,
                         )
                     )
                 else:
@@ -703,6 +719,7 @@ class PipelineDraft:
                             inp.path,
                             inp.logical_source,
                             cc_clean,
+                            inp.workspace,
                         )
                     )
             elif isinstance(inp, SourcePipelineInput):
@@ -723,6 +740,25 @@ class PipelineDraft:
                             f"has source_class={src_reg.source_class!r}; pass a workspace Source "
                             "or omit source_id= to supply the Capture directly at run time"
                         )
+                    workspace_selector = inp.workspace
+                    if workspace_selector is None and src_reg.spec.root != WORKSPACE_ROOT_DEFAULT:
+                        from cruxible_client.authoring.source_file import load_local_root_aliases
+
+                        aliases = (
+                            load_local_root_aliases(self._cx._workspace)
+                            if self._cx._workspace is not None
+                            else {}
+                        )
+                        mapped_dir = aliases.get(src_reg.spec.root)
+                        if mapped_dir is None or not mapped_dir.name:
+                            raise PipelineError(
+                                f"pipeline {self.name!r}: SourceRegistration {inp.source_id!r} "
+                                f"targets non-default workspace root {src_reg.spec.root!r}, "
+                                "which cannot be resolved faithfully; map that root alias "
+                                "locally or pass workspace='<authorized_root_name>' on "
+                                "source_input(...)"
+                            )
+                        workspace_selector = mapped_dir.name
                     needs_workspace_file = True
                     logical = inp.logical_source or inp.source_id
                     file_step_specs.append(
@@ -733,6 +769,7 @@ class PipelineDraft:
                             src_reg.spec.path,
                             logical,
                             cc_clean,
+                            workspace_selector,
                         )
                     )
                 else:
@@ -745,15 +782,109 @@ class PipelineDraft:
                     direct_capture_inputs.append((inp.name, param_name))
             else:
                 assert isinstance(inp, StatePipelineInput)
-                reduce_in_fields[inp.name] = "json"
-                subj_param: str | None = None
-                if inp.claim_type is not None:
-                    subj_param = inp.subject_param or f"{inp.name}_subject"
-                    if subj_param not in proc_input_fields:
-                        proc_input_fields[subj_param] = (
-                            f"subject<{inp.subject_kind}>" if inp.subject_kind else "string"
+                if inp.query is not None:
+                    q_name = inp.query.removeprefix("QueryDefinition:")
+                    q_proof = self._fetch_proof(reader, f"QueryDefinition:{q_name}")
+                    q_env = q_proof.get("envelope") if isinstance(q_proof, Mapping) else None
+                    if not isinstance(q_env, Mapping):
+                        raise PipelineError(
+                            f"pipeline {self.name!r}: QueryDefinition {q_name!r} "
+                            "is not accepted at this coordinate"
                         )
-                state_step_specs.append((inp, subj_param))
+                    qdef = QueryDefinition.model_validate(q_env)
+                    if qdef.row_contract is None:
+                        raise PipelineError(
+                            f"pipeline {self.name!r}: QueryDefinition {q_name!r} pins no "
+                            "row_contract; pin a row_contract on the QueryDefinition so its "
+                            "rows have a governed Contract shape for the reducer"
+                        )
+                    reduce_in_fields[inp.name] = (
+                        f"list<{qdef.row_contract.spelling}>{{max_items: {max_read_rows}}}"
+                    )
+                    if first_query_state_name is None:
+                        first_query_state_name = inp.name
+                    state_step_specs.append((inp, None, None))
+                else:
+                    assert inp.claim_type is not None
+                    ct_name = inp.claim_type.removeprefix("ClaimType:")
+                    ct_proof = self._fetch_proof(reader, f"ClaimType:{ct_name}")
+                    ct_env = ct_proof.get("envelope") if isinstance(ct_proof, Mapping) else None
+                    if not isinstance(ct_env, Mapping):
+                        raise PipelineError(
+                            f"pipeline {self.name!r}: ClaimType {ct_name!r} "
+                            "is not accepted at this coordinate"
+                        )
+                    ct = ClaimType.model_validate(ct_env)
+                    resolved_sk = inp.subject_kind or (
+                        ct.allowed_subject_kinds[0] if len(ct.allowed_subject_kinds) == 1 else None
+                    )
+                    if resolved_sk is None or resolved_sk not in ct.allowed_subject_kinds:
+                        raise PipelineError(
+                            f"pipeline {self.name!r}: state_input {inp.name!r} requires "
+                            f"subject_kind in {ct.allowed_subject_kinds!r}"
+                        )
+                    val_spelling = render_type(ct.structure.value)
+                    subj_spelling = (
+                        f"subject<{', '.join(ct.structure.allowed_subject_kinds)}>"
+                        if ct.structure.allowed_subject_kinds
+                        else "subject"
+                    )
+                    claim_view_fields = {
+                        "value": f"{val_spelling}?",
+                        "claim_id": "string",
+                        "revision": "string",
+                        "subject": subj_spelling,
+                        "predicate": "string",
+                        "qualifier": "string?",
+                        "role": "string",
+                        "object_kind": "string",
+                        "lifecycle_state": "string",
+                        "captures": "list<string>{max_items: 1000000}",
+                        "verdict": "string",
+                        "currency": "string",
+                        "identity": "string",
+                        "artifact_digest": "string",
+                        "statement_digest": "string",
+                        "path": "string",
+                    }
+                    state_contract_name = f"{self.name}.state.{inp.name}"
+                    state_ver, state_author = self._resolve_contract_version(
+                        reader, state_contract_name, claim_view_fields
+                    )
+                    state_ref = f"{state_contract_name}@{state_ver}"
+                    if state_author:
+                        contracts_to_author.append(
+                            (
+                                state_contract_name,
+                                state_ver,
+                                claim_view_fields,
+                                f"Claim view contract for state_input {inp.name} of {self.name}.",
+                            )
+                        )
+                        created.append(f"Contract:{state_ref}")
+                    else:
+                        reused.append(f"Contract:{state_ref}")
+                    if inp.all is None:
+                        reduce_in_fields[inp.name] = state_ref
+                    else:
+                        reduce_in_fields[inp.name] = f"list<{state_ref}>{{max_items: {inp.all}}}"
+                    subj_param: str | None = None
+                    if inp.subject is None:
+                        subj_param = inp.subject_param or f"{inp.name}_subject"
+                        if subj_param not in proc_param_fields:
+                            proc_param_fields[subj_param] = "string{min_len: 1, max_len: 256}"
+                    state_step_specs.append((inp, subj_param, resolved_sk))
+
+        state_only = not file_step_specs and not direct_capture_inputs
+        observed_at_field: str | None = None
+        if state_only and first_query_state_name is not None:
+            candidate_obs = "cruxible_observed_at"
+            obs_suffix = 2
+            while candidate_obs in reduce_in_fields:
+                candidate_obs = f"cruxible_observed_at_{obs_suffix}"
+                obs_suffix += 1
+            observed_at_field = candidate_obs
+            reduce_in_fields[observed_at_field] = "string{min_len: 1, max_len: 64}"
 
         if needs_workspace_file:
             slots["read_file"] = {"capability": "workspace.file@1"}
@@ -823,75 +954,95 @@ class PipelineDraft:
             reused.append(f"Capability:{cap_ref}")
         slots["reduce"] = {"capability": cap_ref}
 
-        # 5. Additive ClaimType evidence admission rules (when target requires captured evidence).
+        # 5. Additive ClaimType evidence admission rules. Every pipeline-emitted Claim
+        # cites the derived Capture as evidentiary backing, so the target ClaimType must
+        # admit the derived CaptureContract for each emitted role regardless of its
+        # evidence_requirement.
         claim_type_successions: list[ClaimType] = []
         ct_evidence_updated: list[str] = []
         if self._update_claim_type_evidence:
-            checked_predicates: set[str] = set()
+            predicate_roles: dict[str, list[ClaimRoleName]] = {}
             for _, target in self.outputs:
                 for field_spec in target.fields:
-                    pred = field_spec.predicate
-                    if pred in checked_predicates:
-                        continue
-                    checked_predicates.add(pred)
-                    ct_proof = self._fetch_proof(reader, f"ClaimType:{pred}")
-                    ct_env = ct_proof.get("envelope") if isinstance(ct_proof, Mapping) else None
-                    if not isinstance(ct_env, Mapping):
-                        continue
-                    existing_ct = ClaimType.model_validate(ct_env)
-                    if effective_evidence_requirement(existing_ct) != "captured":
-                        continue
-                    admitted = any(
-                        field_spec.role in rule.claim_roles
+                    roles_for_pred = predicate_roles.setdefault(field_spec.predicate, [])
+                    if field_spec.role not in roles_for_pred:
+                        roles_for_pred.append(field_spec.role)
+            for pred, needed_roles in predicate_roles.items():
+                ct_proof = self._fetch_proof(reader, f"ClaimType:{pred}")
+                ct_env = ct_proof.get("envelope") if isinstance(ct_proof, Mapping) else None
+                if not isinstance(ct_env, Mapping):
+                    continue
+                existing_ct = ClaimType.model_validate(ct_env)
+                missing_roles = tuple(
+                    role
+                    for role in needed_roles
+                    if not any(
+                        role in rule.claim_roles
                         and rule.names_capture_contract(
                             identity=f"CaptureContract:{derived_cc_name}",
                             shape="procedure_output",
                         )
                         for rule in existing_ct.evidence_admission_policy.rules
                     )
-                    if admitted:
-                        continue
-                    existing_rule_ids = {
-                        r.rule_id for r in existing_ct.evidence_admission_policy.rules
-                    }
-                    base_rule_id = _sanitize_rule_id(f"pipeline-{self.name}-{derived_cc_name}")
-                    rule_id = base_rule_id
-                    suffix = 2
-                    while rule_id in existing_rule_ids:
-                        rule_id = f"{base_rule_id[:58]}-{suffix}"
-                        suffix += 1
-                    new_rule = ClaimEvidenceAdmissionRule(
-                        rule_id=rule_id,
-                        claim_roles=(field_spec.role,),
-                        admission="direct",
-                        subject_binding="exact_claim_subject",
-                        capture_contracts=(
-                            CaptureContractAdmission(
-                                role="capture-contract",
-                                target=ArtifactIdentity(
-                                    kind="CaptureContract", name=derived_cc_name
-                                ),
-                            ),
+                )
+                if not missing_roles:
+                    continue
+                existing_rule_ids = {r.rule_id for r in existing_ct.evidence_admission_policy.rules}
+                base_rule_id = _sanitize_rule_id(f"pipeline-{self.name}-{derived_cc_name}")
+                rule_id = base_rule_id
+                suffix = 2
+                while rule_id in existing_rule_ids:
+                    rule_id = f"{base_rule_id[:58]}-{suffix}"
+                    suffix += 1
+                new_rule = ClaimEvidenceAdmissionRule(
+                    rule_id=rule_id,
+                    claim_roles=tuple(sorted(missing_roles)),
+                    admission="direct",
+                    subject_binding="exact_claim_subject",
+                    capture_contracts=(
+                        CaptureContractAdmission(
+                            role="capture-contract",
+                            target=ArtifactIdentity(kind="CaptureContract", name=derived_cc_name),
                         ),
+                    ),
+                )
+                merged_rules = tuple(
+                    sorted(
+                        (*existing_ct.evidence_admission_policy.rules, new_rule),
+                        key=lambda rule: rule.rule_id,
                     )
-                    new_policy = existing_ct.evidence_admission_policy.model_copy(
-                        update={"rules": (*existing_ct.evidence_admission_policy.rules, new_rule)}
-                    )
-                    predecessor_digest = claim_type_digest(existing_ct).tagged
-                    successor_ct = existing_ct.model_copy(
-                        update={
-                            "evidence_admission_policy": new_policy,
-                            "lifecycle": ArtifactLifecycle(
-                                state="live",
-                                predecessor_digest=predecessor_digest,
-                            ),
-                        }
-                    )
-                    claim_type_successions.append(successor_ct)
-                    ct_evidence_updated.append(pred)
-                    revised.append(f"ClaimType:{pred}")
+                )
+                new_policy = existing_ct.evidence_admission_policy.model_copy(
+                    update={"rules": merged_rules}
+                )
+                predecessor_digest = claim_type_digest(existing_ct).tagged
+                successor_ct = existing_ct.model_copy(
+                    update={
+                        "evidence_admission_policy": new_policy,
+                        "lifecycle": ArtifactLifecycle(
+                            state="live",
+                            predecessor_digest=predecessor_digest,
+                        ),
+                    }
+                )
+                claim_type_successions.append(successor_ct)
+                ct_evidence_updated.append(pred)
+                revised.append(f"ClaimType:{pred}")
 
-        # 6. Build ProcedureSequence.
+        # 6. Build ProcedureSequence with governed pipeline binding metadata.
+        pipeline_binding_meta: dict[str, object] = {
+            "refusal_contract": refusal_ref,
+            "refusals": [
+                {
+                    "code": r.code,
+                    "contract": refusal_ref,
+                    "absorbable": bool(r.absorbable),
+                }
+                for r in self.refusals
+            ],
+            "state_only": state_only,
+            "observed_at_field": observed_at_field,
+        }
         seq = ProcedureSequence(
             self.name,
             input=proc_input_fields or None,
@@ -899,6 +1050,7 @@ class PipelineDraft:
             slots=slots,
             description=self.description,
             hard_caps=self._hard_caps,
+            annotations={"cruxible_pipeline_v1": pipeline_binding_meta},
         )
         reduce_call_inputs: dict[str, Any] = {}
         for (
@@ -908,12 +1060,19 @@ class PipelineDraft:
             literal_path,
             logical_source,
             cc_clean,
+            workspace_selector,
         ) in file_step_specs:
             rel_path: Any = seq.params[path_param] if path_param is not None else literal_path
+            ws_input: dict[str, Any] = {
+                "relative_path": rel_path,
+                "logical_source": logical_source,
+            }
+            if workspace_selector is not None:
+                ws_input["workspace"] = workspace_selector
             fetched = seq.call(
                 step_name,
                 slot="read_file",
-                input={"relative_path": rel_path, "logical_source": logical_source},
+                input=ws_input,
                 captures={"capture": cc_clean},
             )
             reduce_call_inputs[inp_name] = fetched["capture"]
@@ -921,7 +1080,7 @@ class PipelineDraft:
         for inp_name, param_name in direct_capture_inputs:
             reduce_call_inputs[inp_name] = seq.input[param_name]
 
-        for state_inp, subj_param in state_step_specs:
+        for state_inp, subj_param, resolved_sk in state_step_specs:
             if state_inp.query is not None:
                 read_handle = seq.read(
                     f"read_{state_inp.name}",
@@ -929,16 +1088,26 @@ class PipelineDraft:
                     params=dict(state_inp.params) or None,
                 )
                 reduce_call_inputs[state_inp.name] = read_handle["rows"]
+                if observed_at_field is not None and state_inp.name == first_query_state_name:
+                    reduce_call_inputs[observed_at_field] = read_handle.ref(
+                        "result", "evaluated_at"
+                    )
             else:
-                assert state_inp.claim_type is not None and subj_param is not None
+                assert state_inp.claim_type is not None
+                subj_ref: Any
+                if state_inp.subject is not None:
+                    subj_ref = state_inp.subject
+                else:
+                    assert subj_param is not None
+                    subj_ref = seq.params[subj_param]
                 read_handle = seq.read_claims(
                     f"read_{state_inp.name}",
                     claim_type=state_inp.claim_type,
-                    subject=seq.input[subj_param],
-                    subject_kind=state_inp.subject_kind,
+                    subject=subj_ref,
+                    subject_kind=resolved_sk,
                     all=state_inp.all,
                 )
-                reduce_call_inputs[state_inp.name] = read_handle["claims"]
+                reduce_call_inputs[state_inp.name] = read_handle.whole
 
         reduced = seq.call(
             "reduce",
@@ -1049,44 +1218,69 @@ class PipelineDraft:
         draft.procedure(definition=synth.procedure_sequence)
         return draft
 
-    def _assert_preview_fresh(self) -> None:
-        if self._last_preview is None or self._last_preview.coordinate is None:
-            return
+    def _assert_coordinate_current(self) -> None:
+        expected = (
+            self._last_preview.coordinate
+            if self._last_preview is not None and self._last_preview.coordinate is not None
+            else self._coordinate
+        )
         head = self._cx._client.head(self._cx._instance_id)
         if head.coordinate is None:
             return
         current = AcceptedCoordinate.model_validate(head.coordinate.model_dump(mode="json"))
-        if current.git_oid != self._last_preview.coordinate.git_oid:
+        if current.git_oid != expected.git_oid:
             raise PipelineStalePreviewError(
                 self.name,
-                previewed=self._last_preview.coordinate,
+                previewed=expected,
                 current=current,
             )
 
     def preview(self) -> PipelinePreview:
         """Run unified single-pass local + daemon preflight without submitting."""
 
+        self._assert_coordinate_current()
         synth = self._synthesize()
         draft_preview = self.change_set().preview()
+        if (
+            draft_preview.coordinate is not None
+            and draft_preview.coordinate.git_oid != self._coordinate.git_oid
+        ):
+            raise PipelineStalePreviewError(
+                self.name,
+                previewed=self._coordinate,
+                current=draft_preview.coordinate,
+            )
         result = PipelinePreview(
             plan=synth.plan,
             draft_preview=draft_preview,
-            coordinate=draft_preview.coordinate or self._coordinate,
+            coordinate=self._coordinate,
         )
         self._last_preview = result
         return result
 
     def prepare(self) -> Intent:
-        """Compile and preflight the pipeline changeset, refusing a stale preview."""
+        """Compile and preflight the pipeline changeset, refusing a stale coordinate or preview."""
 
-        self._assert_preview_fresh()
-        return self.change_set().prepare()
+        self._assert_coordinate_current()
+        intent = self.change_set().prepare()
+        coord = (
+            None if intent._preflight is None else intent._preflight.certificate.accepted_coordinate
+        )
+        if coord is not None and coord.git_oid != self._coordinate.git_oid:
+            raise PipelineStalePreviewError(
+                self.name,
+                previewed=self._coordinate,
+                current=coord,
+            )
+        return intent
 
     def submit(self, *, accept: WriteAccept = "if_allowed") -> Intent:
-        """Compile and submit the pipeline changeset atomically, refusing a stale preview."""
+        """Compile and submit the pipeline changeset atomically, refusing a stale coordinate."""
 
-        self._assert_preview_fresh()
-        return self.change_set().submit(accept=accept)
+        intent = self.prepare()
+        if intent.refused:
+            return intent
+        return intent.submit(accept=accept)
 
     def succeed(
         self,

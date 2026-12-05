@@ -1465,21 +1465,49 @@ class ChangeSetDraft:
     ) -> ChangeSetDraft:
         """Compose a Procedure with its Line and mandate in one existing changeset.
 
+        Stages the Procedure's spec directly without calling ``Sequence.build()``
+        eagerly so ``preview()`` and ``prepare()`` run combined graph, layout,
+        and staged/accepted shape checks in one pass.
+
         Next: ``.line(name=..., procedure=...)`` to run it, then ``.submit()``.
         """
-        draft = self._playbill.procedure(definition=definition)
-        assert isinstance(draft.payload, ProcedureAuthoringPayload)
-        authored_spec = (
-            definition.spec()
-            if isinstance(definition, ProcedureSequence)
-            else getattr(definition, "spec", None)
+        sites = capture_keyword_sites("procedure", stacklevel=1)
+        if isinstance(definition, ProcedureSequence):
+            authored_spec = definition.spec()
+            retire = False
+        elif isinstance(definition, ProcedureInput):
+            authored_spec = definition.spec
+            retire = definition.retire
+        else:
+            raise TypeError("procedure definition must be a ProcedureInput or a Sequence")
+        payload = ProcedureAuthoringPayload(
+            definition={
+                "name": authored_spec.procedure,
+                "procedure_spec": authored_spec.model_dump(mode="json", by_alias=True),
+            },
+            activation_policy=authored_spec.activation,
+            retire=retire,
+        )
+        source_map = DiagnosticSourceMap(
+            entries_for_keywords(
+                builder="procedure",
+                emitted={
+                    "definition": (
+                        "definition",
+                        "generated",
+                        "activation_policy",
+                        "retire",
+                    ),
+                },
+                sites=sites,
+            )
         )
         self._members.append(
             _ChangeSetMember(
-                payload=draft.payload,
-                expectations=draft.reference_expectations,
-                source_map=draft.source_map,
-                decisions={"kind": "procedure", "payload": draft.payload.model_dump(mode="json")},
+                payload=payload,
+                expectations=(),
+                source_map=source_map,
+                decisions={"kind": "procedure", "payload": payload.model_dump(mode="json")},
                 procedure_spec=authored_spec,
             )
         )
@@ -1980,23 +2008,11 @@ class ChangeSetDraft:
             )
         )
 
-    def prepare(self) -> Intent:
-        """Compile and preflight the whole changeset as one intent.
-
-        Next: ``intent.diagnostics`` if refused, else ``intent.submit()``.
-        """
-
-        return self._compiled().prepare()
-
-    def preview(self) -> DraftPreview:
-        """Run unified single-pass local shape checks plus daemon preflight without submitting.
-
-        Threads staged shapes from this changeset merged over referenced accepted shapes
-        into ``preview_procedure_spec(...)`` for every staged ``ProcedureSpec`` so graph,
-        layout, protected-path, implicit-key duplicate, bounded-string/enum, derive-grade,
-        and ClaimType evidence admission diagnostics return together alongside daemon
-        preflight diagnostics.
-        """
+    def _collect_local_procedure_diagnostics(
+        self,
+        coord: AcceptedCoordinate | None,
+    ) -> tuple[Any, ...]:
+        """Run single-pass local shape and graph validation across staged Procedures."""
 
         from pydantic import TypeAdapter
 
@@ -2030,10 +2046,6 @@ class ChangeSetDraft:
             SubjectKindMinted,
         )
 
-        intent = self.prepare()
-        coord = (
-            None if intent._preflight is None else intent._preflight.certificate.accepted_coordinate
-        )
         if coord is not None:
             reader = self._playbill.at(coord)
         else:
@@ -2118,6 +2130,9 @@ class ChangeSetDraft:
                 except Exception:
                     pass
 
+        if not staged_specs:
+            return ()
+
         # Fetch only the accepted shapes referenced by staged Procedures at the same
         # accepted coordinate as daemon preflight (O(staged members)).
         cc_adapter: TypeAdapter[Any] = TypeAdapter(CaptureContractAny)
@@ -2130,82 +2145,152 @@ class ChangeSetDraft:
             return result.proof
 
         local_diags: list[CompositionDiagnostic] = []
-        if staged_specs:
-            contracts_pool = dict(staged_contracts)
-            caps_pool = dict(staged_caps)
-            cc_pool = dict(staged_cc)
-            kinds_pool = dict(staged_kinds)
-            cts_pool = dict(staged_cts)
+        contracts_pool = dict(staged_contracts)
+        caps_pool = dict(staged_caps)
+        cc_pool = dict(staged_cc)
+        kinds_pool = dict(staged_kinds)
+        cts_pool = dict(staged_cts)
 
-            for spec in staged_specs:
-                for slot in spec.slots.values():
-                    sp = slot.capability.spelling
-                    if sp not in caps_pool:
-                        proof = _fetch_proof(f"Capability:{sp}")
-                        env = proof.get("envelope") if isinstance(proof, Mapping) else None
-                        if isinstance(env, Mapping):
-                            try:
-                                caps_pool[sp] = Capability.model_validate(env)
-                            except Exception:
-                                pass
-                    cap = caps_pool.get(sp)
-                    if cap is not None:
-                        for cref in (cap.in_, cap.out):
-                            if cref.spelling not in contracts_pool:
-                                proof = _fetch_proof(f"Contract:{cref.spelling}")
-                                env = proof.get("envelope") if isinstance(proof, Mapping) else None
-                                if isinstance(env, Mapping):
-                                    try:
-                                        contracts_pool[cref.spelling] = Contract.model_validate(env)
-                                    except Exception:
-                                        pass
-                for step in spec.steps:
-                    if isinstance(step, CallStep):
-                        for cc_name in step.captures.values():
-                            clean = cc_name.removeprefix("CaptureContract:")
-                            if clean not in cc_pool:
-                                proof = _fetch_proof(f"CaptureContract:{clean}")
-                                env = proof.get("envelope") if isinstance(proof, Mapping) else None
-                                if isinstance(env, Mapping):
-                                    try:
-                                        cc_pool[clean] = cc_adapter.validate_python(env)
-                                    except Exception:
-                                        pass
-                    elif isinstance(step, ClaimsStep):
-                        sk_name = step.subject.kind
-                        if sk_name not in kinds_pool:
-                            proof = _fetch_proof(f"SubjectKind:{sk_name}")
+        for spec in staged_specs:
+            for slot in spec.slots.values():
+                sp = slot.capability.spelling
+                if sp not in caps_pool:
+                    proof = _fetch_proof(f"Capability:{sp}")
+                    env = proof.get("envelope") if isinstance(proof, Mapping) else None
+                    if isinstance(env, Mapping):
+                        try:
+                            caps_pool[sp] = Capability.model_validate(env)
+                        except Exception:
+                            pass
+                cap = caps_pool.get(sp)
+                if cap is not None:
+                    for cref in (cap.in_, cap.out):
+                        if cref.spelling not in contracts_pool:
+                            proof = _fetch_proof(f"Contract:{cref.spelling}")
                             env = proof.get("envelope") if isinstance(proof, Mapping) else None
                             if isinstance(env, Mapping):
                                 try:
-                                    kinds_pool[sk_name] = SubjectKind.model_validate(env)
+                                    contracts_pool[cref.spelling] = Contract.model_validate(env)
                                 except Exception:
                                     pass
-                        for mapping in step.claims:
-                            pred = mapping.type.removeprefix("ClaimType:")
-                            if pred not in cts_pool:
-                                proof = _fetch_proof(f"ClaimType:{pred}")
-                                env = proof.get("envelope") if isinstance(proof, Mapping) else None
-                                if isinstance(env, Mapping):
-                                    try:
-                                        cts_pool[pred] = ClaimType.model_validate(env)
-                                    except Exception:
-                                        pass
-                proc_preview = preview_procedure_spec(
-                    spec,
-                    capabilities=caps_pool,
-                    contracts=contracts_pool,
-                    capture_contracts=cc_pool,
-                    subject_kinds=kinds_pool,
-                    claim_types=cts_pool,
+            for step in spec.steps:
+                if isinstance(step, CallStep):
+                    for cc_name in step.captures.values():
+                        clean = cc_name.removeprefix("CaptureContract:")
+                        if clean not in cc_pool:
+                            proof = _fetch_proof(f"CaptureContract:{clean}")
+                            env = proof.get("envelope") if isinstance(proof, Mapping) else None
+                            if isinstance(env, Mapping):
+                                try:
+                                    cc_pool[clean] = cc_adapter.validate_python(env)
+                                except Exception:
+                                    pass
+                elif isinstance(step, ClaimsStep):
+                    sk_name = step.subject.kind
+                    if sk_name not in kinds_pool:
+                        proof = _fetch_proof(f"SubjectKind:{sk_name}")
+                        env = proof.get("envelope") if isinstance(proof, Mapping) else None
+                        if isinstance(env, Mapping):
+                            try:
+                                kinds_pool[sk_name] = SubjectKind.model_validate(env)
+                            except Exception:
+                                pass
+                    for mapping in step.claims:
+                        pred = mapping.type.removeprefix("ClaimType:")
+                        if pred not in cts_pool:
+                            proof = _fetch_proof(f"ClaimType:{pred}")
+                            env = proof.get("envelope") if isinstance(proof, Mapping) else None
+                            if isinstance(env, Mapping):
+                                try:
+                                    cts_pool[pred] = ClaimType.model_validate(env)
+                                except Exception:
+                                    pass
+            proc_preview = preview_procedure_spec(
+                spec,
+                capabilities=caps_pool,
+                contracts=contracts_pool,
+                capture_contracts=cc_pool,
+                subject_kinds=kinds_pool,
+                claim_types=cts_pool,
+            )
+            local_diags.extend(proc_preview.errors)
+        return tuple(local_diags)
+
+    @staticmethod
+    def _merge_local_diagnostics_into_intent(
+        intent: Intent,
+        local_diags: Sequence[Any],
+    ) -> None:
+        """Attach uncovered local procedure diagnostics onto a prepared Intent."""
+
+        if not local_diags:
+            return
+        existing_codes = set()
+        for diag in intent.diagnostics:
+            existing_codes.add(diag.code)
+            existing_codes.add(diag.code.rsplit(".", 1)[-1])
+        extras: list[Diagnostic] = []
+        for item in local_diags:
+            code = str(item.code)
+            suffix = code.rsplit(".", 1)[-1]
+            if code in existing_codes or suffix in existing_codes:
+                continue
+            existing_codes.add(code)
+            existing_codes.add(suffix)
+            extras.append(
+                Diagnostic(
+                    code=code if "." in code else f"cruxible.procedure.{code}",
+                    stage="preflight",
+                    offending_element=item.step or "procedure",
+                    message=str(item.message),
+                    repair=(),
+                    owner="writer",
+                    disposition="edit_and_retry",
+                    call_site=None,
                 )
-                local_diags.extend(proc_preview.errors)
+            )
+        if extras:
+            intent._extra_diagnostics = (*intent._extra_diagnostics, *extras)
+
+    def prepare(self) -> Intent:
+        """Compile and preflight the whole changeset as one intent.
+
+        Runs daemon preflight together with local staged+accepted Procedure shape
+        and graph validation so multiple faults surface in one pass.
+
+        Next: ``intent.diagnostics`` if refused, else ``intent.submit()``.
+        """
+
+        intent = self._compiled().prepare()
+        coord = (
+            None if intent._preflight is None else intent._preflight.certificate.accepted_coordinate
+        )
+        local_diags = self._collect_local_procedure_diagnostics(coord)
+        self._merge_local_diagnostics_into_intent(intent, local_diags)
+        return intent
+
+    def preview(self) -> DraftPreview:
+        """Run unified single-pass local shape checks plus daemon preflight without submitting.
+
+        Threads staged shapes from this changeset merged over referenced accepted shapes
+        into ``preview_procedure_spec(...)`` for every staged ``ProcedureSpec`` so graph,
+        layout, protected-path, implicit-key duplicate, bounded-string/enum, derive-grade,
+        and ClaimType evidence admission diagnostics return together alongside daemon
+        preflight diagnostics.
+        """
+
+        intent = self._compiled().prepare()
+        coord = (
+            None if intent._preflight is None else intent._preflight.certificate.accepted_coordinate
+        )
+        local_diags = self._collect_local_procedure_diagnostics(coord)
+        self._merge_local_diagnostics_into_intent(intent, local_diags)
 
         return DraftPreview(
             ready=(not intent.refused and not local_diags),
             intent=intent,
             diagnostics=intent.diagnostics,
-            local_diagnostics=tuple(local_diags),
+            local_diagnostics=local_diags,
             coordinate=coord,
         )
 
@@ -3005,6 +3090,7 @@ class Intent:
         self.outcome = landing_for_surface(outcome, "sdk")
         #: Each kit-bundled definition the submitted change retires (S7).
         self.kit_warnings = warnings
+        self._extra_diagnostics: tuple[Diagnostic, ...] = ()
 
     @classmethod
     def from_preflight(
@@ -3083,7 +3169,9 @@ class Intent:
     def refused(self) -> bool:
         """Whether the last preflight refused. Next: ``intent.diagnostics`` for why."""
 
-        return self._preflight is not None and self._preflight.verdict == "refused"
+        return (self._preflight is not None and self._preflight.verdict == "refused") or bool(
+            self._extra_diagnostics
+        )
 
     @property
     def lint(self) -> api.ClaimTypeProposalLint | None:
@@ -3118,8 +3206,8 @@ class Intent:
         """
 
         if self._preflight is None:
-            return ()
-        return tuple(
+            return self._extra_diagnostics
+        base = tuple(
             Diagnostic(
                 code=item.code,
                 stage=item.stage,
@@ -3136,6 +3224,7 @@ class Intent:
             )
             for item in self._preflight.frontier.diagnostics
         )
+        return (*base, *self._extra_diagnostics)
 
     @property
     def path_to_acceptance(self) -> tuple[dict[str, object], ...]:
@@ -4606,6 +4695,7 @@ class Cruxible:
         logical_source: str,
         path_param: str = "path",
         path: str | None = None,
+        workspace: str | None = None,
         description: str | None = None,
     ) -> FilePipelineInput:
         """Declare one workspace file input acquired via ``workspace.file@1`` for a pipeline."""
@@ -4616,6 +4706,7 @@ class Cruxible:
             logical_source=logical_source,
             path_param=path_param,
             path=path,
+            workspace=workspace,
             description=description,
         )
 
@@ -4627,6 +4718,7 @@ class Cruxible:
         source_id: str | None = None,
         param: str | None = None,
         logical_source: str | None = None,
+        workspace: str | None = None,
         description: str | None = None,
     ) -> SourcePipelineInput:
         """Declare one governed Capture input (direct or workspace Source) for a pipeline."""
@@ -4637,6 +4729,7 @@ class Cruxible:
             source_id=source_id,
             param=param,
             logical_source=logical_source,
+            workspace=workspace,
             description=description,
         )
 
@@ -4646,6 +4739,7 @@ class Cruxible:
         *,
         query: str | None = None,
         claim_type: str | None = None,
+        subject: str | None = None,
         subject_kind: str | None = None,
         subject_param: str | None = None,
         params: Mapping[str, str] | None = None,
@@ -4658,6 +4752,7 @@ class Cruxible:
             name=name,
             query=query,
             claim_type=claim_type,
+            subject=subject,
             subject_kind=subject_kind,
             subject_param=subject_param,
             params=tuple(sorted((params or {}).items())),
