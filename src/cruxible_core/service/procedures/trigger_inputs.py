@@ -78,44 +78,78 @@ def bind_trigger_capture(
         raise TriggerCaptureRefused(
             "trigger_capture_invalid", "trigger_capture_input: event has no Capture digest"
         )
-    read = service_read_playbill_capture(
-        instance,
-        request=CaptureReadRequest(
-            capture_digest=digest,
-            at=record.accepted_coordinate,
-            max_bytes=max_bytes,
-        ),
-        # The daemon decodes a restricted kind's bytes for its own run; what the
-        # run derives from them is withheld when it is read (C14).
-        access=BodyAccessContext(
-            principal_id="line-trigger-input", can_read_body=True, can_read_restricted=True
-        ),
+    from cruxible_client.contracts.captures import CaptureEnvelopeAny
+    from cruxible_core.governance.actor_context import GovernedActorContext
+
+    envelope: CaptureEnvelopeAny
+    is_governed_source_event = (
+        record.partition_id.startswith("source:")
+        and isinstance(payload.get("source_id"), str)
+        and payload.get("source_id") == record.partition_id.removeprefix("source:")
     )
-    material = read.material
-    envelope = read.envelope
-    if material is not None and "resource_budget_exceeded" in material.coverage.reason_codes:
-        raise TriggerCaptureRefused(
-            "trigger_capture_over_budget",
-            "The exact triggering Capture exceeds its bound read budget.",
-            details={
-                "line_max_capture_bytes": max_bytes,
-                "capture_contract_max_bytes": contract.selection_budget.max_bytes,
-                "effective_max_bytes": min(max_bytes, contract.selection_budget.max_bytes),
-                "limiting_budget": "line"
-                if max_bytes < contract.selection_budget.max_bytes
-                else "capture_contract"
-                if max_bytes > contract.selection_budget.max_bytes
-                else "line_and_capture_contract",
-            },
+    if is_governed_source_event:
+        from cruxible_core.service.procedures.source_inputs import _read_verified_source_capture
+
+        effective_max_bytes = min(max_bytes, contract.selection_budget.max_bytes)
+        envelope = _read_verified_source_capture(
+            instance,
+            cap_digest=digest,
+            effective_max_bytes=effective_max_bytes,
+            actor_context=GovernedActorContext(
+                actor_type="system",
+                actor_id="line-trigger-input",
+                org_id=instance.descriptor.instance_id,
+                operation_id="line-trigger-input",
+                timestamp=evaluation_time,
+            ),
+            can_read_restricted=True,
+            source_id=str(payload["source_id"]),
         )
-    if (
-        read.status != "verified"
-        or envelope is None
-        or material is None
-        or material.status != "verified"
-    ):
-        raise TriggerCaptureRefused(
-            "trigger_capture_unavailable", "The exact retained Capture material is unavailable."
+        material_verified_bytes = True
+    else:
+        read = service_read_playbill_capture(
+            instance,
+            request=CaptureReadRequest(
+                capture_digest=digest,
+                at=record.accepted_coordinate,
+                max_bytes=max_bytes,
+            ),
+            # The daemon decodes a restricted kind's bytes for its own run; what the
+            # run derives from them is withheld when it is read (C14).
+            access=BodyAccessContext(
+                principal_id="line-trigger-input", can_read_body=True, can_read_restricted=True
+            ),
+        )
+        material = read.material
+        read_envelope = read.envelope
+        if material is not None and "resource_budget_exceeded" in material.coverage.reason_codes:
+            raise TriggerCaptureRefused(
+                "trigger_capture_over_budget",
+                "The exact triggering Capture exceeds its bound read budget.",
+                details={
+                    "line_max_capture_bytes": max_bytes,
+                    "capture_contract_max_bytes": contract.selection_budget.max_bytes,
+                    "effective_max_bytes": min(max_bytes, contract.selection_budget.max_bytes),
+                    "limiting_budget": "line"
+                    if max_bytes < contract.selection_budget.max_bytes
+                    else "capture_contract"
+                    if max_bytes > contract.selection_budget.max_bytes
+                    else "line_and_capture_contract",
+                },
+            )
+        if (
+            read.status != "verified"
+            or read_envelope is None
+            or material is None
+            or material.status != "verified"
+        ):
+            raise TriggerCaptureRefused(
+                "trigger_capture_unavailable",
+                "The exact retained Capture material is unavailable.",
+            )
+        envelope = read_envelope
+        material_verified_bytes = (
+            material.material_kind == "bytes" and material.body_access is not None
         )
     if envelope.capture_contract_digest != payload.get("capture_contract_digest"):
         raise TriggerCaptureRefused(
@@ -149,7 +183,7 @@ def bind_trigger_capture(
             if failure == ACQUISITION_STALE
             else "The acquisition rule forbids this Capture.",
         )
-    if material.material_kind != "bytes" or material.body_access is None:
+    if not material_verified_bytes:
         raise TriggerCaptureRefused(
             "trigger_capture_invalid", "trigger_capture_input: Capture bytes unavailable"
         )
