@@ -15,6 +15,7 @@ whose stored sums differ, so a successor never carries forward an unverified sum
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import sqlite3
@@ -144,6 +145,45 @@ def logical_digest_from_sums(connection: sqlite3.Connection, sums: TableSums) ->
     )
 
 
+@functools.cache
+def _reference_digest_schema() -> tuple[
+    tuple[tuple[object, ...], ...], tuple[tuple[str, str, tuple[str, ...]], ...]
+]:
+    """Canonical logical schema metadata cached once per process for MVCC digest parity."""
+    from cruxible_core.indexes.typed_sqlite import complete_schema_sql, schema_objects
+
+    ref = sqlite3.connect(":memory:")
+    try:
+        ref.executescript(complete_schema_sql())
+        return tuple(schema_objects(ref)), logical_tables(ref)
+    finally:
+        ref.close()
+
+
+def logical_digest_from_reference(sums: TableSums) -> LogicalDigest:
+    """Bind per-table row sums to the canonical logical schema (independent of storage layout)."""
+    schema, tables = _reference_digest_schema()
+    if set(sums) != {name for name, _sql, _columns in tables}:
+        raise ProjectionIntegrityError("projection logical sums do not cover its tables")
+    return typed_digest(
+        LogicalDigest,
+        LOGICAL_DIGEST_DOMAIN,
+        {
+            "storage_schema_version": PROJECTION_STORAGE_SCHEMA_VERSION,
+            "schema": [list(row) for row in schema],
+            "tables": [
+                {
+                    "name": name,
+                    "sql": sql,
+                    "rows": sums[name][0],
+                    "sum": sums[name][1].to_bytes(_BYTES, "little").hex(),
+                }
+                for name, sql, _columns in tables
+            ],
+        },
+    )
+
+
 def verify_logical_digest(connection: sqlite3.Connection, expected: str) -> None:
     """Recompute from rows; the stored sums and the recorded digest must both agree."""
 
@@ -230,6 +270,7 @@ __all__ = [
     "NON_LOGICAL_TABLES",
     "RowDeltaRecorder",
     "compute_table_sums",
+    "logical_digest_from_reference",
     "logical_digest_from_sums",
     "logical_tables",
     "row_term",

@@ -564,9 +564,22 @@ def test_served_predicate_reads_use_the_pinned_statements(tmp_path, monkeypatch)
         coordinate=instance.accepted_coordinate(),
         predicates=("project.work_item.status",),
     )
+    from cruxible_core.indexes.mvcc import rewrite_mvcc_read_sql
+
     assert facts.claims
     for statement in _PREDICATE_READS:
-        assert statement.replace("?", "'project.work_item.status'") in statements
+        expected_sql = rewrite_mvcc_read_sql(statement).replace("?", "'project.work_item.status'")
+        assert expected_sql in statements
+    with instance.bind_accepted_projection(instance.accepted_coordinate()) as projection:
+        for statement in _PREDICATE_READS:
+            plan = " ".join(
+                str(row[3])
+                for row in projection.typed.connection.execute(
+                    f"EXPLAIN QUERY PLAN {statement}",
+                    ("project.work_item.status",),
+                )
+            )
+            assert "SEARCH" in plan and "claims_by_predicate" in plan
 
 
 def _slot_reads() -> tuple[tuple[str, tuple[str, ...]], ...]:

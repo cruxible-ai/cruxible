@@ -37,6 +37,12 @@ from pathlib import Path
 from typing import Literal
 
 from cruxible_client.contracts.errors import ProjectionIntegrityError
+from cruxible_core.indexes.mvcc import (
+    compact_mvcc_retired_rows,
+    evict_mvcc_generation,
+    released_mvcc_manifests,
+)
+from cruxible_core.indexes.projection import MVCCProjectionPiece
 from cruxible_core.indexes.sqlite import (
     ProjectionEvicted,
     held_here,
@@ -85,6 +91,14 @@ def evict_projection(
         manifest = load_projection_manifest(manifest_path)
     except ProjectionIntegrityError:
         return None
+    first = manifest.pieces[0]
+    if isinstance(first, MVCCProjectionPiece):
+        outcome = evict_mvcc_generation(directory, manifest_name, 0, mvcc_gen=first.mvcc_gen)
+        if outcome == "evicted":
+            return True
+        if outcome in ("waiting", "held_elsewhere"):
+            return False
+        return None
     held: list[int] = []
     pieces = [directory / piece.name for piece in manifest.pieces]
     try:
@@ -127,6 +141,16 @@ def evict_or_wait(
     ``retention_lock``. ``freed`` receives the byte size of each piece deleted.
     """
 
+    manifest_path = directory / manifest_name
+    if manifest_path.exists():
+        try:
+            manifest = load_projection_manifest(manifest_path)
+        except ProjectionIntegrityError:
+            manifest = None
+        if manifest is not None and isinstance(manifest.pieces[0], MVCCProjectionPiece):
+            return evict_mvcc_generation(
+                directory, manifest_name, sequence, mvcc_gen=manifest.pieces[0].mvcc_gen
+            )
     outcome = evict_projection(directory, manifest_name, freed=freed)
     if outcome is False:
         with held_here(directory / manifest_name, sequence) as here:
@@ -144,10 +168,12 @@ __all__ = [
     "RETENTION_LOCK",
     "EvictionOutcome",
     "ProjectionEvicted",
+    "compact_mvcc_retired_rows",
     "evict_or_wait",
     "evict_projection",
     "held_here",
     "lock_piece_shared",
+    "released_mvcc_manifests",
     "released_pieces",
     "retention_lock",
 ]

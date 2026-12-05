@@ -9,6 +9,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import sqlite3
 import stat
 import sys
@@ -50,6 +51,7 @@ from cruxible_core.indexes.projection import (
     PROJECTION_STORAGE_SCHEMA_VERSION,
     AcceptedProjectionCoordinate,
     AssemblerRequest,
+    MVCCProjectionPiece,
     ProjectionManifest,
     ProjectionOrphan,
     projection_manifest_name,
@@ -121,11 +123,18 @@ _SOURCE_AUTHENTICATOR = "playbill-typed-source-authentication-v1"
 _SOURCE_AUTHENTICATION_STAMPS_RETAINED = 8
 
 
+def _piece_digest_token(manifest: ProjectionManifest) -> str:
+    piece = manifest.pieces[0]
+    if isinstance(piece, MVCCProjectionPiece):
+        return f"mvcc:v2:gen={piece.mvcc_gen}:{manifest.logical_digest}"
+    return piece.physical_digest
+
+
 def _authentication_stamp(accepted: Any, manifest: ProjectionManifest) -> dict[str, object]:
     return {
         "authenticator": _SOURCE_AUTHENTICATOR,
         "storage_schema_version": PROJECTION_STORAGE_SCHEMA_VERSION,
-        "physical_digest": manifest.pieces[0].physical_digest,
+        "physical_digest": _piece_digest_token(manifest),
         "logical_digest": manifest.logical_digest,
         # The coordinate fields a piece's verification identity binds, which
         # the assembler's and a reader's coordinate both carry.
@@ -357,7 +366,10 @@ def record_source_built_piece(
     serving publication.
     """
     after = path.stat()
-    digest = manifest.pieces[0].physical_digest
+    piece = manifest.pieces[0]
+    if isinstance(piece, MVCCProjectionPiece):
+        raise ProjectionIntegrityError("MVCC manifest must use record_source_built_mvcc")
+    digest = piece.physical_digest
     if piece_content_identity(hashed) != piece_content_identity(after):
         raise ProjectionIntegrityError(
             "source-built projection changed before readiness publication"
@@ -370,6 +382,25 @@ def record_source_built_piece(
     return _authentication_stamp(accepted, manifest)
 
 
+def record_source_built_mvcc(
+    directory: Path, *, accepted: Any, manifest: ProjectionManifest
+) -> dict[str, object]:
+    """Mark one freshly committed MVCC generation ready and source-authenticated."""
+    from cruxible_core.indexes.mvcc import mark_mvcc_generation_authenticated
+
+    piece = manifest.pieces[0]
+    if not isinstance(piece, MVCCProjectionPiece):
+        raise ProjectionIntegrityError("expected an MVCC projection manifest")
+    mark_mvcc_generation_authenticated(
+        directory,
+        mvcc_gen=piece.mvcc_gen,
+        expected=accepted,
+        logical_digest=manifest.logical_digest,
+    )
+    _record_authentication_stamp(directory, accepted, manifest)
+    return _authentication_stamp(accepted, manifest)
+
+
 def reset_projection_verification_memo() -> None:
     """Forget every in-process piece verification.
 
@@ -377,10 +408,12 @@ def reset_projection_verification_memo() -> None:
     corruption without writing to the piece (patching a digest function, say)
     needs an explicit reset to make the next bind pay the full check again.
     """
+    from cruxible_core.indexes.mvcc import reset_mvcc_verification_memo
 
     memo_clear(_VERIFIED_PIECES)
     with _TRUSTED_STAMPS_LOCK:
         _TRUSTED_STAMPS.clear()
+    reset_mvcc_verification_memo()
 
 
 _PIECE_RE = re.compile(r"^piece-[0-9a-f]{64}-[0-9]{4}\.sqlite$")
@@ -519,9 +552,29 @@ def _canonical_connection_export(connection: sqlite3.Connection) -> dict[str, ob
     return logical_export(connection)
 
 
-def canonical_logical_export(source: Path | sqlite3.Connection) -> dict[str, object]:
+def canonical_logical_export(source: Path | Any) -> dict[str, object]:
     """Export logical tables independent of page layout and binding metadata."""
+    from cruxible_core.indexes.mvcc import MVCCReadConnection, mvcc_schema_specs, verify_mvcc_schema
+
     try:
+        if isinstance(source, MVCCReadConnection):
+            verify_mvcc_schema(source.raw_connection)
+            specs, _by_name, _lookup, _names = mvcc_schema_specs()
+            from cruxible_core.indexes.typed_sqlite import _reference_schema_objects
+
+            tables = []
+            for spec in specs:
+                rows = source.execute(
+                    f"SELECT * FROM temp.{spec.name} ORDER BY {','.join(spec.pk_columns)}"
+                ).fetchall()
+                tables.append(
+                    {"name": spec.name, "sql": spec.logical_sql, "rows": [list(r) for r in rows]}
+                )
+            return {
+                "storage_schema_version": PROJECTION_STORAGE_SCHEMA_VERSION,
+                "schema": [list(row) for row in _reference_schema_objects()],
+                "tables": tables,
+            }
         if isinstance(source, sqlite3.Connection):
             return _canonical_connection_export(source)
         connection = sqlite3.connect(f"{source.as_uri()}?mode=ro&immutable=1", uri=True)
@@ -535,9 +588,7 @@ def canonical_logical_export(source: Path | sqlite3.Connection) -> dict[str, obj
         ) from exc
 
 
-def projection_logical_digest(
-    source: Path | sqlite3.Connection, *, recompute: bool = True
-) -> LogicalDigest:
+def projection_logical_digest(source: Path | Any, *, recompute: bool = True) -> LogicalDigest:
     """The combinable logical digest, recomputed from every row by default.
 
     ``recompute=False`` reads the sums the build maintained; only the builder
@@ -548,6 +599,13 @@ def projection_logical_digest(
         logical_digest_from_sums,
         stored_table_sums,
     )
+    from cruxible_core.indexes.mvcc import (
+        MVCCReadConnection,
+        compute_mvcc_table_sums,
+        mvcc_logical_digest_from_sums,
+        read_mvcc_accumulators,
+        verify_mvcc_schema,
+    )
 
     def digest(connection: sqlite3.Connection) -> LogicalDigest:
         _verify_projection_schema(connection)
@@ -555,6 +613,14 @@ def projection_logical_digest(
         return logical_digest_from_sums(connection, sums)
 
     try:
+        if isinstance(source, MVCCReadConnection):
+            verify_mvcc_schema(source.raw_connection)
+            sums = (
+                compute_mvcc_table_sums(source.raw_connection)
+                if recompute or not source.head_fast_path
+                else read_mvcc_accumulators(source.raw_connection)
+            )
+            return mvcc_logical_digest_from_sums(sums)
         if isinstance(source, sqlite3.Connection):
             return digest(source)
         connection = sqlite3.connect(f"{source.as_uri()}?mode=ro&immutable=1", uri=True)
@@ -842,6 +908,8 @@ class ProjectionHandle:
         # lives, and its entry in this process's hold registry.
         self._hold_descriptor = hold_descriptor
         self._hold_key: Path | None = None
+        self._mvcc_pin_key: tuple[str, int] | None = None
+        self._ephemeral_dir: Path | None = None
         self.manifest_path = manifest_path
         self.manifest = manifest
         self.piece_paths = piece_paths
@@ -896,12 +964,36 @@ class ProjectionHandle:
             raise ProjectionIntegrityError(
                 "source authentication requires a bound typed projection"
             )
+        from cruxible_core.indexes.mvcc import (
+            MVCCReadConnection,
+            mvcc_is_source_authenticated,
+            mvcc_stamp_check,
+            record_verified_mvcc_gen,
+        )
+
+        if isinstance(self._connection, MVCCReadConnection):
+            directory = self.index_path.parent
+            if not mvcc_stamp_check(directory, self.index_path):
+                raise ProjectionIntegrityError("bound typed projection file identity changed")
+            if mvcc_is_source_authenticated(self._verification_identity):
+                return
+            if _authentication_stamp(self.accepted, self.manifest) in _trusted_stamps(directory):
+                record_verified_mvcc_gen(self._verification_identity, source_authenticated=True)
+                return
+            from cruxible_core.indexes.typed_sqlite import authenticate_source_rows
+
+            authenticate_source_rows(self, repository=repository or self.typed.repository)
+            record_verified_mvcc_gen(self._verification_identity, source_authenticated=True)
+            _record_authentication_stamp(directory, self.accepted, self.manifest)
+            return
+        piece = self.manifest.pieces[0]
+        assert not isinstance(piece, MVCCProjectionPiece)
         current_identity = _verified_piece_identity(
             self.index_path,
             self.index_path.stat(),
             expected=self.accepted,
             manifest=self.manifest,
-            physical_digest=self.manifest.pieces[0].physical_digest,
+            physical_digest=piece.physical_digest,
         )
         if current_identity != self._verification_identity:
             raise ProjectionIntegrityError("bound typed projection file identity changed")
@@ -1102,6 +1194,14 @@ class ProjectionHandle:
                 if self._hold_key is not None:
                     _HOLDS.dropped(self._hold_key)
                     self._hold_key = None
+                if self._mvcc_pin_key is not None:
+                    from cruxible_core.indexes.mvcc import release_mvcc_pin
+
+                    release_mvcc_pin(self._mvcc_pin_key)
+                    self._mvcc_pin_key = None
+                if self._ephemeral_dir is not None:
+                    shutil.rmtree(self._ephemeral_dir, ignore_errors=True)
+                    self._ephemeral_dir = None
                 self._closed = True
 
     def __enter__(self) -> "ProjectionHandle":
@@ -1187,7 +1287,11 @@ class ProjectionPool:
                 return None
             handle = idle.pop()
             self._tracked[id(handle)] = (handle, key, True)
-            return handle
+        from cruxible_core.indexes.mvcc import MVCCReadConnection
+
+        if isinstance(handle._connection, MVCCReadConnection):
+            handle._connection.resume_snapshot()
+        return handle
 
     def adopt(self, key: object, handle: ProjectionHandle, *, owner: object) -> ProjectionHandle:
         """Track a freshly bound ``handle`` as checked out; closing returns it here."""
@@ -1211,14 +1315,22 @@ class ProjectionPool:
                 handle._release = None
                 return False
         try:
+            from cruxible_core.indexes.mvcc import MVCCReadConnection
+
             connection = handle._connection
-            clean = (
-                not connection.in_transaction
-                and connection.row_factory is sqlite3.Row
-                and connection.execute("SELECT count(*) FROM temp.sqlite_master").fetchone()[0] == 0
-                and {row[1] for row in connection.execute("PRAGMA database_list")}
-                <= {"main", "temp"}
-            )
+            if isinstance(connection, MVCCReadConnection):
+                clean = not connection.in_transaction and connection.is_pool_clean()
+                if clean:
+                    connection.pause_snapshot()
+            else:
+                clean = (
+                    not connection.in_transaction
+                    and connection.row_factory is sqlite3.Row
+                    and connection.execute("SELECT count(*) FROM temp.sqlite_master").fetchone()[0]
+                    == 0
+                    and {row[1] for row in connection.execute("PRAGMA database_list")}
+                    <= {"main", "temp"}
+                )
         except sqlite3.Error:
             clean = False
         with self._lock:
@@ -1281,7 +1393,54 @@ def bind_projection(
         raise
     if not manifest.pieces:
         raise ProjectionIntegrityError("PB-B supports one-piece serving only")
-    piece_name = manifest.pieces[0].name
+    first_piece = manifest.pieces[0]
+    if isinstance(first_piece, MVCCProjectionPiece):
+        if len(manifest.pieces) != 1:
+            raise ProjectionIntegrityError("PB-B supports one-piece serving only")
+        if not _manifest_matches_coordinate(manifest, expected):
+            raise ProjectionIntegrityError(
+                "projection manifest differs from the accepted coordinate"
+            )
+        from cruxible_core.indexes.mvcc import (
+            bind_mvcc_generation,
+            check_staged_mvcc_bind,
+            mvcc_database_path,
+        )
+
+        if first_piece.stage_digest is not None:
+            check_staged_mvcc_bind(manifest_path, manifest, expected)
+            staged_conn = sqlite3.connect(":memory:")
+            staged_conn.row_factory = sqlite3.Row
+            pub_dir = (
+                manifest_path.parent.parent
+                if manifest_path.parent.name.startswith(".stage-mvcc-")
+                else manifest_path.parent
+            )
+            return ProjectionHandle(
+                manifest_path=manifest_path.resolve(strict=True),
+                manifest=manifest,
+                piece_paths=(mvcc_database_path(pub_dir),),
+                connection=staged_conn,
+                accepted=expected,
+            )
+        wrapped, pin_key, vkey, db_path = bind_mvcc_generation(
+            manifest_path.parent,
+            manifest_path=manifest_path,
+            manifest=manifest,
+            expected=expected,
+            mvcc_gen=first_piece.mvcc_gen,
+        )
+        handle = ProjectionHandle(
+            manifest_path=manifest_path.resolve(strict=True),
+            manifest=manifest,
+            piece_paths=(db_path,),
+            connection=wrapped,  # type: ignore[arg-type]
+            accepted=expected,
+        )
+        handle._mvcc_pin_key = pin_key
+        handle._verification_identity = vkey
+        return handle
+    piece_name = first_piece.name
     key = _hold_key(manifest_path)
     # Counted before the flock and uncounted after it is released, so the
     # registry never shows zero while this process holds the piece.
@@ -1316,11 +1475,14 @@ def _bind_held_projection(
         raise ProjectionIntegrityError("projection manifest differs from the accepted coordinate")
     if len(manifest.pieces) != 1:
         raise ProjectionIntegrityError("PB-B supports one-piece serving only")
+    only_piece = manifest.pieces[0]
+    if isinstance(only_piece, MVCCProjectionPiece):
+        raise ProjectionIntegrityError("MVCC piece must bind through bind_mvcc_generation")
 
     pieces: list[Path] = []
     identities: list[tuple[object, ...]] = []
     already_verified = True
-    for piece in manifest.pieces:
+    for piece in (only_piece,):
         path = manifest_path.parent / piece.name
         if path.is_symlink() or not path.is_file():
             raise ProjectionIntegrityError(f"projection piece is missing: {piece.name}")
@@ -1360,7 +1522,7 @@ def _bind_held_projection(
                         os.fstat(descriptor),
                         expected=expected,
                         manifest=manifest,
-                        physical_digest=manifest.pieces[0].physical_digest,
+                        physical_digest=only_piece.physical_digest,
                     )
                     if opened_identity != identities[0]:
                         raise ProjectionIntegrityError(
@@ -1400,19 +1562,14 @@ def _bind_held_projection(
                     raise
                 pause_before_acquisition_retry(attempt)
         assert descriptor is not None and connection is not None
-        if (
-            not already_verified
-            and _descriptor_digest(descriptor) != manifest.pieces[0].physical_digest
-        ):
-            raise ProjectionIntegrityError(
-                f"projection piece digest mismatch: {manifest.pieces[0].name}"
-            )
+        if not already_verified and _descriptor_digest(descriptor) != only_piece.physical_digest:
+            raise ProjectionIntegrityError(f"projection piece digest mismatch: {only_piece.name}")
         if descriptor_uri is None:
             # Without a descriptor namespace there is no pathname-only proof of
             # which inode SQLite opened. This portable fallback charges a full
             # opened-snapshot hash per bind, never certifying it from a warm memo.
             actual = Sha256Value(hashlib.sha256(connection.serialize()).hexdigest()).tagged
-            if actual != manifest.pieces[0].physical_digest:
+            if actual != only_piece.physical_digest:
                 raise ProjectionIntegrityError("opened projection snapshot digest mismatch")
         connection.row_factory = sqlite3.Row
         _verify_projection_schema(connection)
@@ -1486,7 +1643,7 @@ def _bind_held_projection(
             os.fstat(descriptor),
             expected=expected,
             manifest=manifest,
-            physical_digest=manifest.pieces[0].physical_digest,
+            physical_digest=only_piece.physical_digest,
         )
         if final_identity != opened_identity:
             raise ProjectionIntegrityError("projection piece changed while binding")

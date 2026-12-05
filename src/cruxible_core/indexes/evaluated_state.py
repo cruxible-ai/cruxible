@@ -476,6 +476,10 @@ class EvaluationRows:
         # its pathname could bind a replacement inode between authentication and
         # ATTACH, even while the original verified connection remains sound.
         self.children.append(candidate)
+        from cruxible_core.indexes.mvcc import MVCCReadConnection
+
+        if isinstance(candidate.connection, MVCCReadConnection):
+            candidate.connection.prepare_overlay_base()
         candidate.connection.executescript(
             schema_sql()
             .replace("CREATE TABLE", "CREATE TEMP TABLE")

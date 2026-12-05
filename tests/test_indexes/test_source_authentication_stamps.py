@@ -56,12 +56,12 @@ def test_a_stamp_never_admits_a_changed_piece(tmp_path: Path) -> None:
     coordinate = instance.accepted_coordinate()
     with instance.bind_accepted_projection(coordinate) as handle:
         piece = handle.index_path
-    content = bytearray(piece.read_bytes())
-    content[-1] ^= 0xFF
-    mode = piece.stat().st_mode
-    piece.chmod(0o600)
-    piece.write_bytes(bytes(content))
-    piece.chmod(mode)
+    import sqlite3
+
+    # Mutate a live row directly in projection.sqlite3 without updating its
+    # logical digest so integrity checks refuse the changed database.
+    with sqlite3.connect(piece) as connection:
+        connection.execute("UPDATE _mvcc_subjects SET revision = revision + 1")
     playbill_projection.reset_projection_verification_memo()
     with pytest.raises(ProjectionIntegrityError):
         with instance.bind_accepted_projection(coordinate):
@@ -105,7 +105,6 @@ def test_a_piece_replaced_after_startup_is_authenticated_before_it_is_served(
     import hashlib
     import sqlite3
 
-    from cruxible_core.indexes.logical_digest import compute_table_sums, store_table_sums
     from cruxible_core.indexes.projection import render_projection_manifest
     from cruxible_core.indexes.serving import (
         SERVING_MANIFEST_FILE,
@@ -123,23 +122,32 @@ def test_a_piece_replaced_after_startup_is_authenticated_before_it_is_served(
     manifest = playbill_projection.load_projection_manifest(manifest_path)
     piece_path = directory / manifest.pieces[0].name
 
+    from cruxible_core.indexes.mvcc import (
+        _install_temp_views,
+        _row_counts_from_mvcc_sums,
+        compute_mvcc_table_sums,
+        mvcc_logical_digest_from_sums,
+        write_mvcc_accumulators,
+    )
+
+    mvcc_gen = manifest.pieces[0].mvcc_gen
     piece_path.chmod(0o600)
     with sqlite3.connect(piece_path) as connection:
-        connection.execute("UPDATE subjects SET revision = 100")
-        store_table_sums(connection, compute_table_sums(connection))
-        counts = typed_sqlite.row_counts(connection)
-    piece_path.chmod(0o400)
-    piece = manifest.pieces[0].model_copy(
-        update={
-            "physical_digest": playbill_projection.physical_file_digest(piece_path).tagged,
-            "byte_length": piece_path.stat().st_size,
-        }
-    )
+        connection.execute("UPDATE _mvcc_subjects SET revision = 100 WHERE until_gen IS NULL")
+        _install_temp_views(connection, mvcc_gen=mvcc_gen, head_fast_path=True)
+        sums = compute_mvcc_table_sums(connection)
+        write_mvcc_accumulators(connection, sums)
+        counts = _row_counts_from_mvcc_sums(sums)
+        new_digest = mvcc_logical_digest_from_sums(sums).tagged
+        connection.execute(
+            "UPDATE generations SET logical_digest = ?, row_counts_json = ? WHERE mvcc_gen = ?",
+            (new_digest, json.dumps(counts, sort_keys=True, separators=(",", ":")), mvcc_gen),
+        )
+        connection.commit()
     replaced = manifest.model_copy(
         update={
-            "pieces": (piece,),
             "row_counts": counts,
-            "logical_digest": playbill_projection.projection_logical_digest(piece_path).tagged,
+            "logical_digest": new_digest,
         }
     )
     manifest_path.chmod(0o600)
