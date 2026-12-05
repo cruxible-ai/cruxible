@@ -37,7 +37,7 @@ _LOCK = threading.RLock()
 _FENCE = "line-dispatch-local-v1"
 #: Disposable SQLite projection schema version; bumped whenever tables, indexes,
 #: or tally triggers change so older projections rebuild cleanly from the journal.
-_PROJECTION_VERSION = 2
+_PROJECTION_VERSION = 3
 OUTSTANDING_OBLIGATION_STATES: tuple[str, ...] = (
     "pending",
     "proposal_open",
@@ -108,8 +108,10 @@ CREATE TABLE IF NOT EXISTS obligation_tallies (
  PRIMARY KEY(line_id, obligation_state)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS line_names (
  line_id TEXT PRIMARY KEY, line_name TEXT NOT NULL) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS reconcile_watermarks (
- line_id TEXT PRIMARY KEY, watermark TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS reconcile_cursors (
+ line_id TEXT PRIMARY KEY,
+ accepted_sequence INTEGER NOT NULL,
+ withdrawals_stamp TEXT NOT NULL) WITHOUT ROWID;
 CREATE TRIGGER IF NOT EXISTS pending_tally_insert AFTER INSERT ON pending
  WHEN new.obligation_state IN ('pending','proposal_open','review_required','failed') BEGIN
  INSERT INTO obligation_tallies VALUES(new.line_id, new.obligation_state, 1)
@@ -191,6 +193,32 @@ def _line_state(conn: sqlite3.Connection, line_id: str) -> tuple[str | None, str
         "SELECT line,state FROM activity_lines WHERE line_id=?", (line_id,)
     ).fetchone()
     return (None, None) if row is None else (row[0], row[1])
+
+
+def _format_refusal_repair(refusal: object) -> str | None:
+    """Format a serialized ProcedureAdmissionRefusal's concrete repair instructions."""
+
+    if not isinstance(refusal, dict):
+        return None
+    repair = refusal.get("repair")
+    if isinstance(repair, str):
+        return repair.strip() or None
+    if not isinstance(repair, dict):
+        return None
+    command = repair.get("command")
+    if isinstance(command, str) and command.strip():
+        return command.strip()
+    operation = repair.get("operation")
+    if isinstance(operation, str) and operation.strip():
+        return operation.strip()
+    hand_edit = repair.get("hand_edit")
+    if isinstance(hand_edit, dict):
+        required = hand_edit.get("required_change")
+        target = hand_edit.get("target")
+        if isinstance(required, str) and required.strip():
+            cleaned = required.strip()
+            return f"{cleaned} ({target})" if isinstance(target, str) and target else cleaned
+    return None
 
 
 def _note_activity(
@@ -351,7 +379,8 @@ class LineDispatchStore:
                         "DROP TABLE IF EXISTS activity_progress; "
                         "DROP TABLE IF EXISTS obligation_tallies; "
                         "DROP TABLE IF EXISTS line_names; "
-                        "DROP TABLE IF EXISTS reconcile_watermarks;"
+                        "DROP TABLE IF EXISTS reconcile_watermarks; "
+                        "DROP TABLE IF EXISTS reconcile_cursors;"
                         + _SCHEMA
                         + f"PRAGMA user_version={_PROJECTION_VERSION}; COMMIT;"
                     )
@@ -594,9 +623,18 @@ class LineDispatchStore:
                     or (refusal.get("code") if isinstance(refusal, dict) else None)
                     or "dispatch_rejected"
                 )
-                repair_text = data.get("repair") or data.get("detail")
-                if not repair_text and isinstance(refusal, dict):
-                    repair_text = refusal.get("message")
+                formatted_refusal_repair = _format_refusal_repair(refusal)
+                raw_repair = data.get("repair")
+                raw_detail = data.get("detail")
+                if formatted_refusal_repair and (not raw_repair or raw_repair == raw_detail):
+                    repair_text = formatted_refusal_repair
+                else:
+                    repair_text = (
+                        raw_repair
+                        or formatted_refusal_repair
+                        or raw_detail
+                        or (refusal.get("message") if isinstance(refusal, dict) else None)
+                    )
                 conn.execute(
                     "UPDATE pending SET disposition='rejected',obligation_state='review_required',"
                     "gate_code=?,repair=? "

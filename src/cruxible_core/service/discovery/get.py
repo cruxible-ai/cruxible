@@ -4483,7 +4483,9 @@ def service_playbill_get_with_path(
         elif resolved.kind == "runbook":
             from cruxible_core.service.discovery.runbook_reads import runbook_card
 
-            card = runbook_card(instance, coordinate, resolved.identity, render=render)
+            card = runbook_card(
+                instance, coordinate, resolved.identity, render=render, access=access
+            )
         elif resolved.kind == "source":
             from cruxible_core.service.discovery.source_reads import source_card
 

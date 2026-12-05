@@ -100,7 +100,11 @@ def _step(projection: Any, index: int, target: Any) -> GetRunbookStep:
 
 
 def recent_runbook_runs(
-    instance: PlaybillInstance, name: str, *, limit: int
+    instance: PlaybillInstance,
+    name: str,
+    *,
+    limit: int,
+    access: Any | None = None,
 ) -> tuple[tuple[RunbookRunResult, ...], bool]:
     """The Runbook's newest retained runs (at most ``limit``) and whether older ones exist.
 
@@ -110,7 +114,7 @@ def recent_runbook_runs(
 
     import json
 
-    from cruxible_core.service.runbooks import RUNBOOK_STATE
+    from cruxible_core.service.runbooks import RUNBOOK_STATE, redact_runbook_run
 
     with RUNBOOK_STATE.open(instance, create=False) as connection:
         if connection is None:
@@ -120,7 +124,12 @@ def recent_runbook_runs(
             "ORDER BY finished_at DESC LIMIT ?",
             (name, limit + 1),
         ).fetchall()
-    runs = tuple(RunbookRunResult.model_validate(json.loads(row[0])) for row in rows[:limit])
+    runs = tuple(
+        redact_runbook_run(
+            instance, RunbookRunResult.model_validate(json.loads(row[0])), access=access
+        )
+        for row in rows[:limit]
+    )
     return runs, len(rows) > limit
 
 
@@ -130,6 +139,7 @@ def runbook_card(
     identity: str,
     *,
     render: RenderGet,
+    access: Any | None = None,
 ) -> GetRunbookCard:
     with instance.bind_accepted_projection(coordinate) as projection:
         runbook = cast(Runbook, projection.typed.source(identity))
@@ -147,7 +157,9 @@ def runbook_card(
             )
             for name in aimed.identities
         )
-    runs, more = recent_runbook_runs(instance, runbook.identity.name, limit=RUNBOOK_CARD_RUNS)
+    runs, more = recent_runbook_runs(
+        instance, runbook.identity.name, limit=RUNBOOK_CARD_RUNS, access=access
+    )
     next_steps = [
         render(line, None)
         for step in steps

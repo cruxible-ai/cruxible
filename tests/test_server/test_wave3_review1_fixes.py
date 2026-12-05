@@ -24,7 +24,9 @@ from typing import Any
 import pytest
 
 from cruxible_client.contracts import BodyRestricted, ProcedureRunState
+from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.authoring.inputs import SourceInput, lower_authoring_input
+from cruxible_client.contracts.captures import CanonicalDuration
 from cruxible_client.contracts.gate_outcome import gate_outcome_for_procedure_run
 from cruxible_client.contracts.line_dispatch import LineDispatchRequest, LineEvaluateRequest
 from cruxible_client.contracts.procedures.line_specs import line_identity_digest
@@ -1225,3 +1227,337 @@ def test_fix10_source_capture_landings_o1_index_across_tenfold_observations(
 
     assert large["sql_statements"] <= small["sql_statements"] + 2, (small, large)
     assert large["sql_vm_steps"] <= small["sql_vm_steps"] * 1.5 + 100, (small, large)
+
+
+def test_recheck2_residuals_runbook_read_redaction_rejected_repair_reconcile_cursor_and_selector_index(  # noqa: E501
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct regression proof for Re-Check #2 residuals (#2, #7, #9, #10)."""
+
+    from cruxible_client.contracts.artifacts import ArtifactNameRef
+    from cruxible_client.contracts.runbooks import (
+        LineTarget,
+        RunbookRunResult,
+        RunbookStepOutcome,
+    )
+    from cruxible_core.service.discovery.runbook_reads import recent_runbook_runs
+    from cruxible_core.service.runbooks import record_runbook_run
+
+    for sub in ("rb", "rej", "p9cursor", "j10"):
+        (tmp_path / sub).mkdir()
+
+    # --- Re-Check #2 Item #2: Retained Runbook runs redact per reader at read time ---
+    instance, line, _accepted = line_world(tmp_path / "rb", CaptureLandingSchedule(event=SELECTOR))
+    secret = "TOP-SECRET-RUNBOOK-LEAK"
+    stored_rb = RunbookRunResult(
+        run_id="rb-run-1",
+        runbook="demo.rb",
+        runbook_artifact_digest="sha256:" + "2" * 64,
+        mode="manual",
+        started_at=READ_TIME,
+        finished_at=READ_TIME + timedelta(seconds=1),
+        status="stopped",
+        stop_reason="step_failed",
+        stopped_at_step=1,
+        steps=(
+            RunbookStepOutcome(
+                step=1,
+                target=LineTarget(
+                    line=ArtifactNameRef(
+                        target=ArtifactIdentity(kind="Line", name=line.identity.name)
+                    )
+                ),
+                run_id="run-restricted-missing-prov",
+                run_status="node_refused",
+                status="failed",
+                code="ambiguous_waiver",
+                message=f"Provider saw {secret}",
+                affected_identities=(f"sec.advisory/{secret}",),
+                repair=f"Fix {secret} in source",
+            ),
+        ),
+    )
+    record_runbook_run(instance, stored_rb)
+    # Privileged reader sees canonical retained record.
+    priv_runs, _ = recent_runbook_runs(
+        instance,
+        "demo.rb",
+        limit=5,
+        access=BodyAccessContext(principal_id="priv", can_read_body=True, can_read_restricted=True),
+    )
+    assert len(priv_runs) == 1
+    assert secret in (priv_runs[0].steps[0].message or "")
+    assert secret in (priv_runs[0].gate_outcome.message or "")
+    # Unprivileged reader gets redacted step AND recomputed top-level gate_outcome!
+    unpriv_runs, _ = recent_runbook_runs(
+        instance,
+        "demo.rb",
+        limit=5,
+        access=BodyAccessContext(
+            principal_id="unpriv", can_read_body=True, can_read_restricted=False
+        ),
+    )
+    assert len(unpriv_runs) == 1
+    assert secret not in json.dumps(unpriv_runs[0].model_dump(mode="json"))
+    assert unpriv_runs[0].steps[0].affected_identities == ()
+    assert unpriv_runs[0].gate_outcome is not None
+    assert "body_restricted" in (unpriv_runs[0].gate_outcome.message or "")
+
+    # --- Re-Check #2 Item #7: Rejected missing-body dispatch persists concrete refusal.repair ---
+    t_inst, t_root, t_line = trigger_world(tmp_path / "rej")
+    t_actor = _actor(t_inst)
+    first, _ = trig_run(t_inst, t_root, evaluation_time=TRIG_NOW)
+    # Delete retained Capture body so dispatch rejects with concrete restore-and-retry repair.
+    ev = event_from(first)
+    from cruxible_core.service.procedures.resolution_contracts import read_capture_event
+
+    _rec, ev_payload = read_capture_event(t_inst, t_line.trigger_event, ev, now=TRIG_NOW)
+    bodies = t_inst.body_store()
+    from cruxible_client.contracts.captures import parse_capture_envelope
+
+    env = parse_capture_envelope(
+        bodies.read(
+            ev_payload["capture_digest"],
+            access=BodyAccessContext(principal_id="test", can_read_body=True),
+        )
+    )
+    bodies.erase(env.commitment.digest)
+    service_evaluate_line(
+        t_inst,
+        t_line.identity.name,
+        LineEvaluateRequest(since=TRIG_NOW, until=TRIG_NOW + timedelta(seconds=5)),
+        actor=t_actor,
+        now=TRIG_NOW + timedelta(seconds=5),
+    )
+    rej = service_dispatch_line(
+        t_inst,
+        t_line.identity.name,
+        LineDispatchRequest(limit=1),
+        actor=t_actor,
+        now=TRIG_NOW + timedelta(seconds=5),
+        caller_rung=2,
+    ).items[0]
+    assert rej.status == "rejected" and rej.refusal is not None
+    assert rej.gate_outcome is not None and rej.gate_outcome.repair is not None
+    assert rej.gate_outcome.repair != rej.detail
+    assert rej.refusal.repair.hand_edit.required_change in rej.gate_outcome.repair
+    # Rebuild SQLite and confirm concrete repair persists across journal replay!
+    LineDispatchStore(t_inst).path.unlink()
+    _gaps, pending_rej = line_attention(t_inst, now=TRIG_NOW + timedelta(seconds=6))
+    assert pending_rej[0].oldest_obligations[0].repair == rej.gate_outcome.repair
+
+    # --- Re-Check #2 Item #9: Unrelated head move fetches 0 rows from pending ---
+    p_inst, p_owner, p_root, p_line, _p_proc = proposal_world(tmp_path / "p9cursor")
+    p_run = run_line(p_inst, p_root, p_line)
+    assert p_run.run_id is not None and p_run.terminal_egress[0].proposal_id is not None
+    p_pid = p_run.terminal_egress[0].proposal_id
+    p_lid = line_identity_digest(p_line.identity)
+    p_actor = _actor(p_inst)
+    p_store = LineDispatchStore(p_inst)
+    p_t0 = PROP_NOW + timedelta(seconds=5)
+    with p_store.locked() as conn:
+        for idx in range(50):
+            occ_id = f"occ-shared-{idx}"
+            occ_at = p_t0 + timedelta(seconds=idx)
+            p_store.append(
+                conn,
+                "pending",
+                {
+                    "line": p_line.identity.qualified,
+                    "line_identity_digest": p_lid,
+                    "occurrence_epoch": p_line.occurrence_epoch,
+                    "occurrence": {
+                        "occurrence_id": occ_id,
+                        "eligible_at": occ_at.isoformat().replace("+00:00", "Z"),
+                    },
+                    "session_id": None,
+                    "trigger": "Trigger:p9cursor",
+                },
+                actor=p_actor,
+                now=occ_at,
+            )
+            p_store.append(
+                conn,
+                "admitted",
+                {
+                    "line_id": p_lid,
+                    "epoch": p_line.occurrence_epoch,
+                    "occurrence_id": occ_id,
+                    "run_id": p_run.run_id,
+                    "obligation_state": "proposal_open",
+                    "proposal_id": p_pid,
+                    "gate_code": "proposal_pending",
+                    "repair": f"cruxible proposal review {p_pid}",
+                },
+                actor=p_actor,
+                now=occ_at,
+            )
+    # Prime cursor once, then advance head with an unrelated accepted write (keeping p_pid open).
+    assert reconcile_line_obligations(p_inst, p_lid, actor=p_actor, now=p_t0) == 0
+    # Accept an unrelated proposal on p_inst to advance accepted_sequence while p_pid stays open.
+    from cruxible_client.contracts.subject_kinds import render_subject_kind, subject_kind_path
+    from tests.core_support._subject_kind_support import minted_subject_kind
+    from tests.test_procedures.test_procedure_source_runs import _accept_more
+
+    _accept_more(
+        p_inst,
+        p_owner,
+        {
+            subject_kind_path("demo.unrelated"): render_subject_kind(
+                minted_subject_kind("demo.unrelated")
+            )
+        },
+        name="unrelated-head-move",
+    )
+    import cruxible_core.service.procedures.line_dispatch as ld_mod
+
+    checked: list[str] = []
+    orig_check = ld_mod._proposal_terminal_obligation
+    monkeypatch.setattr(
+        ld_mod,
+        "_proposal_terminal_obligation",
+        lambda inst_arg, pid_arg: (checked.append(pid_arg), orig_check(inst_arg, pid_arg))[1],
+    )
+    assert (
+        reconcile_line_obligations(p_inst, p_lid, actor=p_actor, now=p_t0 + timedelta(seconds=60))
+        == 0
+    )
+    # Zero open-proposal checks performed for the 50 obligations sharing unchanged p_pid!
+    assert checked == []
+    monkeypatch.undo()
+
+    # --- Re-Check #2 Item #10: capture_selectors_stream_record avoids scanning trailing records ---
+    j_inst, _j_line, _j_acc = line_world(tmp_path / "j10", CaptureLandingSchedule(event=SELECTOR))
+    journal, _ = _journal(j_inst)
+    with journal.index.connection() as conn:
+        plan_rows = conn.execute(
+            "EXPLAIN QUERY PLAN "
+            "SELECT record_id, contract_digest FROM capture_selectors "
+            "INDEXED BY capture_selectors_stream_record "
+            "WHERE stream=? AND record_id>? ORDER BY record_id LIMIT 1025",
+            ("dummy", 0),
+        ).fetchall()
+    plan_text = " ".join(str(row["detail"]) for row in plan_rows)
+    assert "capture_selectors_stream_record" in plan_text
+    assert "records" not in plan_text
+
+
+@pytest.mark.executor_only
+@pytest.mark.parametrize("offline_installer_http", [True], indirect=True)
+def test_recheck2_items_5_and_6_snapshot_forged_observed_at_and_legacy_workspace_root_drift(
+    offline_installer_http: tuple[Any, str, Any],  # noqa: F811
+    offline_wheelhouse: _OfflineWheelhouse,  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression proof for Re-Check #2 items #5 (forged snapshot observed_at) and #6."""
+
+    http, _client, instance_id, reviewer, workspace, cx = _setup_world(
+        offline_installer_http, tmp_path, monkeypatch
+    )
+    inst = get_playbill_manager().get(instance_id)
+
+    # --- Re-Check #2 Item #5: Snapshot refuses caller-forged newer observed_at ---
+    snap_bytes = json.dumps({"items": []}).encode()
+    stored = inst.body_store().store(snap_bytes)
+    _submit_and_accept_source(
+        http,
+        instance_id,
+        reviewer,
+        cx,
+        source_id="snap-forged",
+        spec=SnapshotSourceSpec(body_digest=stored.digest, byte_length=len(snap_bytes), label="v1"),
+    )
+    future_eval = datetime.now(UTC) + timedelta(minutes=5)
+    with pytest.raises(RequestRefusedError) as forged_err:
+        service_admit_source_capture(
+            inst,
+            "snap-forged",
+            SourceCaptureAdmissionRequest(
+                capture_contract="sec.raw_feed",
+                observed_at=future_eval,
+                max_age=CanonicalDuration(microseconds=60_000_000),
+            ),
+            actor_context=_sys_actor(inst, now=future_eval),
+            evaluation_time=future_eval,
+            can_read_restricted=True,
+        )
+    assert forged_err.value.error_code == "cruxible.source.invalid_observed_at"
+
+    # --- Re-Check #2 Item #6: Legacy workspace binding without workspace_root detects drift ---
+    (workspace / "feeds" / "leg.json").write_text('{"items":[]}', encoding="utf-8")
+    ws_digest = _submit_and_accept_source(
+        http,
+        instance_id,
+        reviewer,
+        cx,
+        source_id="ws-legacy",
+        spec=WorkspaceSourceSpec(root="default", path="feeds/leg.json"),
+    )
+    w: Any = cx.world()
+    pipe = cx.pipeline(
+        "sec.p_ws_legacy",
+        inputs=cx.source_input(
+            "feed",
+            source_id="ws-legacy",
+            capture_contract="sec.raw_feed",
+            logical_source="ws-legacy",
+            workspace="explicit-root",
+        ),
+        outputs=w.sec.advisory.emit(fields=("status",), create="if_absent"),
+        rationale="Author workspace pipeline with explicit workspace selector.",
+    )
+    intent = pipe.submit(accept="never")
+    assert intent.proposal_id is not None
+    _approve_and_activate(http, instance_id, reviewer, intent.proposal_id)
+    reducer_file = tmp_path / "leg_reducer.py"
+    reducer_file.write_text("def reduce(feed):\n    return {'records': []}\n", encoding="utf-8")
+    _publish_offline(pipe, reducer_file, offline_wheelhouse, http, instance_id, reviewer)
+
+    # Revise ONLY the governed root from "default" to "second" (keeping path="feeds/leg.json").
+    _submit_and_accept_source(
+        http,
+        instance_id,
+        reviewer,
+        cx,
+        source_id="ws-legacy",
+        spec=WorkspaceSourceSpec(root="second", path="feeds/leg.json"),
+        predecessor_digest=ws_digest,
+    )
+    coord = inst.accepted_coordinate()
+    from cruxible_core.service.procedures.procedure_runs import _accepted_procedure
+
+    proc = _accepted_procedure(inst, name="sec.p_ws_legacy", coordinate=coord, bind_references=True)
+    # Strip workspace_root/workspace_path from annotations to simulate a pre-fix legacy Procedure!
+    ann = dict(proc.procedure.definition.annotations)
+    meta = dict(ann["cruxible_pipeline_v1"])
+    legacy_bindings = [
+        {k: v for k, v in b.items() if k not in {"workspace_root", "workspace_path"}}
+        for b in meta["source_bindings"]
+    ]
+    meta["source_bindings"] = legacy_bindings
+    ann["cruxible_pipeline_v1"] = meta
+    legacy_proc = proc.model_copy(
+        update={
+            "procedure": proc.procedure.model_copy(
+                update={
+                    "definition": proc.procedure.definition.model_copy(update={"annotations": ann})
+                }
+            )
+        }
+    )
+    contracts = _accepted_capture_contracts(inst, coord, legacy_proc.procedure.pins)
+    with pytest.raises(TriggerCaptureRefused) as legacy_root_err:
+        bind_governed_source_captures(
+            inst,
+            procedure=legacy_proc,
+            coordinate=coord,
+            contracts=contracts,
+            rules=None,
+            evaluation_time=datetime.now(UTC),
+            max_bytes=4096,
+            actor_context=_sys_actor(inst),
+        )
+    assert legacy_root_err.value.refusal_code == "trigger_capture_invalid"
+    assert "default" in str(legacy_root_err.value) and "second" in str(legacy_root_err.value)

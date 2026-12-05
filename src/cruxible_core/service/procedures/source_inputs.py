@@ -463,26 +463,34 @@ def service_admit_source_capture(
             )
         body_digest = source.spec.body_digest
         raw_len = len(raw)
-        if request.observed_at is not None:
-            observed_at = request.observed_at
-        else:
-            snap_observed = _snapshot_observed_at(
-                instance,
-                source=source,
-                src_digest=src_digest,
-                coordinate=coordinate,
+        snap_observed = _snapshot_observed_at(
+            instance,
+            source=source,
+            src_digest=src_digest,
+            coordinate=coordinate,
+        )
+        if snap_observed is None:
+            raise RequestRefusedError(
+                "cruxible.source.observation_time_unavailable",
+                f"Immutable observation timestamp for snapshot Source {source_id!r} "
+                f"({src_digest}) is unavailable.",
+                repair="Repair accepted history for the snapshot Source before admitting.",
             )
-            if snap_observed is None:
-                raise RequestRefusedError(
-                    "cruxible.source.observation_time_unavailable",
-                    f"Immutable observation timestamp for snapshot Source {source_id!r} "
-                    f"({src_digest}) is unavailable.",
-                    repair=(
-                        "Repair accepted history or supply an explicit observed_at timestamp "
-                        "for the snapshot Source."
-                    ),
-                )
-            observed_at = snap_observed
+        if request.observed_at is not None and ensure_utc(request.observed_at) > snap_observed:
+            raise RequestRefusedError(
+                "cruxible.source.invalid_observed_at",
+                f"Snapshot Source {source_id!r} cannot be stamped newer than its immutable "
+                f"acceptance timestamp {format_datetime(snap_observed)}.",
+                repair=(
+                    "Omit observed_at or supply a timestamp at or before the snapshot's "
+                    "acceptance timestamp."
+                ),
+            )
+        observed_at = (
+            min(ensure_utc(request.observed_at), snap_observed)
+            if request.observed_at is not None
+            else snap_observed
+        )
         if source.spec.label is not None:
             extra_coord["label"] = source.spec.label
 
@@ -978,6 +986,58 @@ def _verify_governed_source_identity(
         )
 
 
+_LEGACY_WORKSPACE_ROOT: OrderedDict[tuple[str, str, str], tuple[str, str]] = OrderedDict()
+_LEGACY_WORKSPACE_ROOT_CAPACITY = 1024
+
+
+def _legacy_workspace_source_spec(
+    instance: PlaybillInstance,
+    *,
+    procedure: AcceptedProcedure,
+    source_id: str,
+    coordinate: AcceptedProjectionCoordinate,
+) -> tuple[str, str] | None:
+    """Resolve ``(root, path)`` of a workspace Source as accepted when a legacy Procedure landed."""
+
+    key = (instance.descriptor.instance_id, procedure.artifact_digest, source_id)
+    cached = _LEGACY_WORKSPACE_ROOT.get(key)
+    if cached is not None:
+        _LEGACY_WORKSPACE_ROOT.move_to_end(key)
+        return cached
+    try:
+        from cruxible_client.contracts.sources import parse_source
+
+        with instance.accepted_history_reader(
+            at=AcceptedCoordinate.from_internal(coordinate)
+        ) as history:
+            proc_occ = history.artifact(
+                procedure.artifact_digest, identity=procedure.procedure.identity.qualified
+            )
+            if proc_occ is None:
+                return None
+            src_occs = history.occurrences(f"Source:{source_id}")
+            matching = [
+                occ for occ in src_occs if occ.occurrence_sequence <= proc_occ.occurrence_sequence
+            ]
+            if not matching:
+                return None
+            orig_occ = matching[-1]
+            orig_gen = history.generation(orig_occ.occurrence_sequence)
+        raw = instance.immutable_tree_at(orig_gen.git_oid).get(orig_occ.path)
+        if raw is None:
+            return None
+        orig_source = parse_source(raw, path=orig_occ.path)
+        if not isinstance(orig_source.spec, WorkspaceSourceSpec):
+            return None
+        resolved = (orig_source.spec.root, orig_source.spec.path)
+    except (CruxibleError, OSError, ValueError):
+        return None
+    _LEGACY_WORKSPACE_ROOT[key] = resolved
+    while len(_LEGACY_WORKSPACE_ROOT) > _LEGACY_WORKSPACE_ROOT_CAPACITY:
+        _LEGACY_WORKSPACE_ROOT.popitem(last=False)
+    return resolved
+
+
 def bind_governed_source_captures(
     instance: PlaybillInstance,
     *,
@@ -1059,16 +1119,36 @@ def bind_governed_source_captures(
                         f"Source:{source_id} workspace root changed from {bound_root!r} to "
                         f"{ws_source.spec.root!r}; re-author the pipeline for the revised Source.",
                     )
-            elif (
-                ws_node_input is not None
-                and ws_node_input.get("workspace") is None
-                and ws_source.spec.root != WORKSPACE_ROOT_DEFAULT
-            ):
-                raise TriggerCaptureRefused(
-                    "trigger_capture_invalid",
-                    f"Source:{source_id} workspace root changed from default to "
-                    f"{ws_source.spec.root!r}; re-author the pipeline for the revised Source.",
+            else:
+                # Legacy binding authored without workspace_root metadata: resolve the
+                # original governed root/path at the Procedure's acceptance generation
+                # or fail closed requiring re-authoring if it cannot be established.
+                legacy_spec = _legacy_workspace_source_spec(
+                    instance,
+                    procedure=procedure,
+                    source_id=source_id,
+                    coordinate=coordinate,
                 )
+                if legacy_spec is None:
+                    raise TriggerCaptureRefused(
+                        "trigger_capture_invalid",
+                        f"Legacy workspace Source:{source_id} binding does not record its "
+                        "authored workspace root and original root could not be resolved; "
+                        "re-author the pipeline.",
+                    )
+                legacy_root, legacy_path = legacy_spec
+                if legacy_root != ws_source.spec.root:
+                    raise TriggerCaptureRefused(
+                        "trigger_capture_invalid",
+                        f"Source:{source_id} workspace root changed from {legacy_root!r} to "
+                        f"{ws_source.spec.root!r}; re-author the pipeline for the revised Source.",
+                    )
+                if legacy_path != ws_source.spec.path:
+                    raise TriggerCaptureRefused(
+                        "trigger_capture_invalid",
+                        f"Source:{source_id} workspace path changed from {legacy_path!r} to "
+                        f"{ws_source.spec.path!r}; re-author the pipeline for the revised Source.",
+                    )
             if output_key in already:
                 already_env = already[output_key].material.envelope
                 _verify_governed_source_identity(
@@ -1141,6 +1221,7 @@ def bind_governed_source_captures(
             # snapshot body commitment, remote origin law, and binding acquisition rule.
             already_env = already[output_key].material.envelope
             _verify_governed_source_identity(already_env, source=source, output_key=output_key)
+            effective_already_env = already_env
             if isinstance(source.spec, SnapshotSourceSpec):
                 if (
                     already_env.commitment.digest != source.spec.body_digest
@@ -1152,6 +1233,28 @@ def bind_governed_source_captures(
                         f"governed body commitment {source.spec.body_digest} "
                         f"({source.spec.byte_length} bytes).",
                     )
+                snap_observed = _snapshot_observed_at(
+                    instance,
+                    source=source,
+                    src_digest=src_digest,
+                    coordinate=coordinate,
+                )
+                if snap_observed is None:
+                    raise TriggerCaptureRefused(
+                        "trigger_capture_unavailable",
+                        f"Immutable observation timestamp for snapshot Source {source_id!r} "
+                        f"({src_digest}) is unavailable.",
+                    )
+                effective_observed = min(ensure_utc(already_env.observed_at), snap_observed)
+                if effective_observed > evaluation_time:
+                    raise TriggerCaptureRefused(
+                        "trigger_capture_not_yet_observed",
+                        f"Snapshot Source {source_id!r} acceptance timestamp is in the future.",
+                        retryable=True,
+                    )
+                effective_already_env = already_env.model_copy(
+                    update={"observed_at": effective_observed}
+                )
             elif isinstance(source.spec, RemoteSourceSpec):
                 expected_origin = _uri_origin(source.spec.uri)
                 if rule.origins is not None and expected_origin not in rule.origins:
@@ -1166,7 +1269,7 @@ def bind_governed_source_captures(
                     expected_origin=expected_origin,
                 )
             trigger_failure = capture_selection_failure(
-                rule, already_env, evaluation_time=evaluation_time
+                rule, effective_already_env, evaluation_time=evaluation_time
             )
             if trigger_failure is not None:
                 raise TriggerCaptureRefused(

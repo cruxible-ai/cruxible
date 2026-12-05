@@ -54,7 +54,7 @@ _R = TypeVar("_R")
 #: Bumped whenever a table or index changes shape: an index file written under
 #: another version is migrated or rebuilt from the retained journal, which is
 #: the authority (this file is a disposable cache).
-_SCHEMA_VERSION = 11
+_SCHEMA_VERSION = 12
 _TABLES = (
     "source_capture_landings",
     "capture_source_tallies",
@@ -265,6 +265,8 @@ CREATE TABLE IF NOT EXISTS capture_name_progress
 CREATE INDEX IF NOT EXISTS capture_name
  ON capture_selectors(contract_identity,logical_source,record_id);
 CREATE INDEX IF NOT EXISTS capture_contract ON capture_selectors(contract_digest, record_id);
+CREATE INDEX IF NOT EXISTS capture_selectors_stream_record
+ ON capture_selectors(stream, record_id);
 CREATE INDEX IF NOT EXISTS capture_contract_source
  ON capture_selectors(contract_digest, logical_source, record_id) WHERE logical_source IS NOT NULL;
 CREATE INDEX IF NOT EXISTS records_kind_position ON records(stream,event_kind,id);
@@ -1635,9 +1637,9 @@ class JournalIndex:
             "SELECT record_id FROM capture_name_progress WHERE stream=?", (_key(stream),)
         ).fetchone()
         pending = conn.execute(
-            "SELECT c.record_id,c.contract_digest FROM capture_selectors c "
-            "JOIN records r ON r.id=c.record_id "
-            "WHERE r.stream=? AND c.record_id>? ORDER BY c.record_id LIMIT 1025",
+            "SELECT record_id, contract_digest FROM capture_selectors "
+            "INDEXED BY capture_selectors_stream_record "
+            "WHERE stream=? AND record_id>? ORDER BY record_id LIMIT 1025",
             (_key(stream), 0 if progress is None else progress[0]),
         ).fetchall()
         for record_id, digest in pending[:1024]:

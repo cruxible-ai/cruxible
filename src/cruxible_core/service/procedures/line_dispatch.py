@@ -30,6 +30,7 @@ from cruxible_client.contracts.canonical import canonical_bytes
 from cruxible_client.contracts.errors import CruxibleError, ExecutionError
 from cruxible_client.contracts.gate_outcome import (
     GateOutcome,
+    _format_served_repair,
     gate_outcome_for_procedure_run,
 )
 from cruxible_client.contracts.line_dispatch import (
@@ -248,19 +249,48 @@ def _obligation_from_run_id(
     return _obligation_from_run(instance, state)
 
 
-def _proposal_reconcile_watermark(instance: PlaybillInstance) -> str:
-    """Cheap O(1) stamp of accepted head and proposal evidence directory metadata."""
+def _withdrawals_dir_stamp(instance: PlaybillInstance) -> str:
+    """Cheap O(1) stat stamp of proposal withdrawals directory for crash-recovery detection."""
 
-    head_oid = instance.accepted_coordinate().git_oid
-    evidence = instance.proposal_evidence()
-    parts: list[str] = [head_oid]
-    for directory in (evidence.proposals, evidence.withdrawals):
-        try:
-            st = directory.stat()
-            parts.append(f"{st.st_dev}:{st.st_ino}:{st.st_mtime_ns}:{st.st_ctime_ns}")
-        except OSError:
-            parts.append("absent")
-    return "|".join(parts)
+    directory = instance.proposal_evidence().withdrawals
+    try:
+        st = directory.stat()
+        return f"{st.st_dev}:{st.st_ino}:{st.st_mtime_ns}:{st.st_ctime_ns}"
+    except OSError:
+        return "absent"
+
+
+def _current_accepted_sequence(instance: PlaybillInstance) -> int:
+    """O(1) lookup of the current accepted generation sequence."""
+
+    coord = AcceptedCoordinate.from_internal(instance.accepted_coordinate())
+    with instance.accepted_history_reader(at=coord) as history:
+        return int(history.sequence)
+
+
+def _settled_proposal_ids_in_range(
+    instance: PlaybillInstance,
+    *,
+    after_sequence: int,
+    through_sequence: int,
+) -> tuple[str, ...]:
+    """Return ONLY proposal_ids accepted in ``(after_sequence, through_sequence]`` via index."""
+
+    if through_sequence <= after_sequence:
+        return ()
+    from cruxible_core.service.proposals.proposals import _bound_inventory
+
+    coord = AcceptedCoordinate.from_internal(instance.accepted_coordinate())
+    with _bound_inventory(instance, coord) as bound:
+        if bound is None:
+            return ()
+        connection, _seq = bound
+        rows = connection.execute(
+            "SELECT proposal_id FROM proposals INDEXED BY proposals_by_acceptance "
+            "WHERE accepted_sequence>? AND accepted_sequence<=?",
+            (after_sequence, through_sequence),
+        ).fetchall()
+    return tuple(str(row[0]) for row in rows)
 
 
 def reconcile_proposal_obligations(
@@ -273,6 +303,7 @@ def reconcile_proposal_obligations(
     known_note: str | None = None,
     written_coordinate: str | None = None,
     replacement_proposal_id: str | None = None,
+    advance_withdrawals_cursor: bool = True,
 ) -> int:
     """Reconcile only the obligations linked to one changed ``proposal_id`` (O(1) lookup).
 
@@ -282,6 +313,7 @@ def reconcile_proposal_obligations(
 
     if is_previewing() or not dispatch_root(instance).exists():
         return 0
+    w_stamp = _withdrawals_dir_stamp(instance) if advance_withdrawals_cursor else None
     store = LineDispatchStore(instance)
     with store.locked() as conn:
         rows = conn.execute(
@@ -290,8 +322,10 @@ def reconcile_proposal_obligations(
             "WHERE obligation_state='proposal_open' AND proposal_id=?",
             (proposal_id,),
         ).fetchall()
-    if not rows:
-        return 0
+        if not rows:
+            if w_stamp is not None:
+                conn.execute("UPDATE reconcile_cursors SET withdrawals_stamp=?", (w_stamp,))
+            return 0
     ts = now if now is not None else datetime.now(UTC)
     effective_actor = (
         actor
@@ -344,6 +378,8 @@ def reconcile_proposal_obligations(
                 actor=effective_actor,
                 now=ts,
             )
+        if w_stamp is not None:
+            conn.execute("UPDATE reconcile_cursors SET withdrawals_stamp=?", (w_stamp,))
     return len(rows)
 
 
@@ -354,17 +390,20 @@ def reconcile_line_obligations(
     actor: GovernedActorContext,
     now: datetime,
 ) -> int:
-    """Persist durable closure for open-proposal obligations whose proposal is now terminal.
+    """Persist durable closure for open-proposal obligations in strictly O(delta) steady state.
 
-    Checks the Line's ``obligation_tallies`` and ``reconcile_watermarks`` in O(1) first so
-    unchanged listening ticks never re-read open-proposal obligations. Only when accepted
-    head or proposal evidence directories moved since the last reconciliation does it read
-    ``open_proposal_obligations`` (outside ``store.locked()`` for proposal status reads).
+    Normal ticks advance a per-Line ``(accepted_sequence, withdrawals_stamp)`` cursor:
+    - When neither moved: returns 0 without reading ``pending``.
+    - When only ``accepted_sequence`` advanced (e.g., unrelated Claim writes or direct
+      settlements): queries ``proposals_by_acceptance`` for ONLY the proposal IDs settled
+      in ``(prior_sequence, current_sequence]`` and probes ``pending_proposal_by_id`` for
+      those changed IDs, never scanning the Line's unchanged open-proposal obligations.
+    - Only on cold start / rebuild (no cursor yet) or an unhooked withdrawal crash window
+      does it perform one bounded repair scan of ``open_proposal_obligations``.
     """
 
     if not dispatch_root(instance).exists():
         return 0
-    watermark = _proposal_reconcile_watermark(instance)
     store = LineDispatchStore(instance)
     with store.locked() as conn:
         tally = conn.execute(
@@ -375,11 +414,38 @@ def reconcile_line_obligations(
         if tally is None or int(tally[0]) <= 0:
             return 0
         prior = conn.execute(
-            "SELECT watermark FROM reconcile_watermarks WHERE line_id=?",
+            "SELECT accepted_sequence, withdrawals_stamp FROM reconcile_cursors WHERE line_id=?",
             (line_id,),
         ).fetchone()
-        if prior is not None and str(prior[0]) == watermark:
+    current_seq = _current_accepted_sequence(instance)
+    w_stamp = _withdrawals_dir_stamp(instance)
+    if prior is not None:
+        prior_seq = int(prior[0])
+        prior_w = str(prior[1])
+        if prior_seq == current_seq and prior_w == w_stamp:
             return 0
+        if prior_w == w_stamp and current_seq > prior_seq:
+            settled_pids = _settled_proposal_ids_in_range(
+                instance, after_sequence=prior_seq, through_sequence=current_seq
+            )
+            updated_count = 0
+            for pid in settled_pids:
+                updated_count += reconcile_proposal_obligations(
+                    instance,
+                    pid,
+                    actor=actor,
+                    now=now,
+                    known_state="settled",
+                    advance_withdrawals_cursor=False,
+                )
+            with store.locked() as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO reconcile_cursors VALUES(?,?,?)",
+                    (line_id, current_seq, w_stamp),
+                )
+            return updated_count
+    # Cold start / projection rebuild / unhooked crash-window withdrawal repair pass.
+    with store.locked() as conn:
         rows = conn.execute(
             "SELECT epoch,occurrence_id,run_id,proposal_id FROM pending "
             "INDEXED BY open_proposal_obligations "
@@ -389,8 +455,8 @@ def reconcile_line_obligations(
     if not rows:
         with store.locked() as conn:
             conn.execute(
-                "INSERT OR REPLACE INTO reconcile_watermarks VALUES(?,?)",
-                (line_id, watermark),
+                "INSERT OR REPLACE INTO reconcile_cursors VALUES(?,?,?)",
+                (line_id, current_seq, w_stamp),
             )
         return 0
     cache: dict[str, tuple[LineObligationState, str | None, str | None]] = {}
@@ -421,8 +487,8 @@ def reconcile_line_obligations(
                 now=now,
             )
         conn.execute(
-            "INSERT OR REPLACE INTO reconcile_watermarks VALUES(?,?)",
-            (line_id, watermark),
+            "INSERT OR REPLACE INTO reconcile_cursors VALUES(?,?,?)",
+            (line_id, current_seq, w_stamp),
         )
     return len(updates)
 
@@ -2628,7 +2694,12 @@ def service_dispatch_line(
             elif status == "rejected":
                 obligation_state = "review_required"
                 gate_code = refusal.code if refusal is not None else "dispatch_rejected"
-                repair_text = detail or (refusal.message if refusal is not None else None)
+                served_repair = (
+                    _format_served_repair(refusal.repair) if refusal is not None else None
+                )
+                repair_text = (
+                    served_repair or detail or (refusal.message if refusal is not None else None)
+                )
                 gate_outcome = GateOutcome(
                     status="review_required",
                     cause="policy_refusal",

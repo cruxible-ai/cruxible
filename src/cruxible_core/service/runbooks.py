@@ -47,6 +47,7 @@ from cruxible_client.contracts.errors import CruxibleError
 from cruxible_client.contracts.gate_outcome import (
     GateOutcome,
     gate_outcome_for_procedure_run,
+    gate_outcome_for_runbook_run,
 )
 from cruxible_client.contracts.runbooks import (
     AcceptedRunbook,
@@ -544,6 +545,65 @@ class _DaemonClock:
         return datetime.now(UTC)
 
 
+def redact_runbook_run(
+    instance: PlaybillInstance,
+    result: RunbookRunResult,
+    *,
+    access: Any | None = None,
+) -> RunbookRunResult:
+    """Apply C14 restricted-body redaction to a RunbookRunResult for one reader.
+
+    Retained Runbook runs store canonical outcomes regardless of who executed them;
+    every read surface and manual return redacts restricted Line steps for the
+    current reader and recomputes the top-level ``GateOutcome`` from redacted steps.
+    """
+
+    if access is not None and getattr(access, "can_read_restricted", False):
+        return result
+    from cruxible_core.service.discovery.runs import procedure_run_status, run_values_withheld
+
+    withheld_cache: dict[str, bool] = {}
+    redacted_steps: list[RunbookStepOutcome] = []
+    any_redacted = False
+    for step in result.steps:
+        if step.run_id is None:
+            redacted_steps.append(step)
+            continue
+        rid = str(step.run_id)
+        if rid not in withheld_cache:
+            withheld_cache[rid] = run_values_withheld(instance, rid, access) is not None
+        if not withheld_cache[rid]:
+            redacted_steps.append(step)
+            continue
+        any_redacted = True
+        try:
+            redacted_run = procedure_run_status(instance, rid, viewer=None, access=access)
+            step_gate = redacted_run.gate_outcome
+        except (CruxibleError, OSError, ValueError):
+            step_gate = None
+        if step_gate is not None:
+            redacted_msg = step_gate.message
+            redacted_repair = step_gate.repair
+        else:
+            code_prefix = step.code or step.status
+            redacted_msg = f"{code_prefix}: details withheld (body_restricted)"
+            redacted_repair = None
+        redacted_steps.append(
+            step.model_copy(
+                update={
+                    "message": redacted_msg,
+                    "affected_identities": (),
+                    "repair": redacted_repair,
+                    "gate_outcome": step_gate,
+                }
+            )
+        )
+    if not any_redacted:
+        return result
+    updated = result.model_copy(update={"steps": tuple(redacted_steps), "gate_outcome": None})
+    return updated.model_copy(update={"gate_outcome": gate_outcome_for_runbook_run(updated)})
+
+
 def service_run_runbook(
     instance: PlaybillInstance,
     *,
@@ -577,8 +637,8 @@ def service_run_runbook(
     clock = _DaemonClock(daemon_clock)
     action_rung = RUNTIME_OPERATION_PERMISSIONS["cruxible_action_run"].value - 1
 
-    def run_line(line: str, _step: int, _procedure: str | None = None) -> Any:
-        state = service_run_playbill_line(
+    def run_line(line: str, _step: int, _procedure: str | None = None) -> ProcedureRunStateV2:
+        return service_run_playbill_line(
             instance,
             path_identity_digest=line,
             request=LineRunRequest(line=line),
@@ -589,24 +649,6 @@ def service_run_runbook(
             daemon_clock=daemon_clock,
             evaluation_instant_skew=evaluation_instant_skew,
         )
-        if body_access is not None and not body_access.can_read_restricted:
-            from cruxible_client.contracts import ProcedureRunState
-            from cruxible_core.service.discovery.runs import (
-                run_values_withheld,
-                withhold_run_values,
-            )
-
-            notice = run_values_withheld(
-                instance,
-                state.run_id,
-                body_access,
-                source_observations=state.source_observations,
-            )
-            if notice is not None:
-                return withhold_run_values(
-                    ProcedureRunState.model_validate(state.model_dump(mode="json")), notice
-                )
-        return state
 
     def fire_action(action: str, _step: int) -> int:
         if caller_rung < action_rung:
@@ -631,13 +673,14 @@ def service_run_runbook(
         expand_procedure=accepted_procedure_expander(instance),
     )
     record_runbook_run(instance, result)
-    return result
+    return redact_runbook_run(instance, result, access=body_access)
 
 
 __all__ = [
     "NO_LINES_BOUND",
     "RUNBOOK_STATE",
     "LineStepNotRun",
+    "redact_runbook_run",
     "LineStepRunner",
     "ProcedureExpander",
     "RunbookNotFoundError",
