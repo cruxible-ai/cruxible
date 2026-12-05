@@ -332,7 +332,7 @@ def _path_binding(root: Path, entries: tuple[tuple[str, Any], ...]) -> _PathBind
 # Live ledger compaction (repack, pack-refs, commit-graph) runs once per this
 # many accepted generations, on the advisory thread after a write; the daemon
 # also compacts and prunes each instance at start, before serving.
-LEDGER_COMPACTION_STRIDE = 64
+LEDGER_COMPACTION_STRIDE = 16
 # At start, a ledger with fewer loose objects than this is left as it is.
 LEDGER_START_COMPACTION_LOOSE_OBJECTS = 256
 
