@@ -3732,6 +3732,17 @@ def bind_mvcc_generation(
         )
         del manifest_path
         return wrapped, pin_key, vkey, db_path
+    except (OSError, sqlite3.DatabaseError) as exc:
+        if raw is not None:
+            try:
+                raw.rollback()
+            except sqlite3.Error:
+                pass
+            raw.close()
+        _MVCC_PINS.release(pin_key)
+        raise ProjectionIntegrityError(
+            "MVCC projection database is not a valid SQLite database"
+        ) from exc
     except BaseException:
         if raw is not None:
             try:
