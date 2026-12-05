@@ -326,3 +326,99 @@ def test_stage_pipeline_source_validation_and_explicit_derive_refusal(tmp_path: 
         _stage_pipeline_source(
             b"def reduce(source):\n    yield {}\n", file=py_file, fn=None, binding=binding
         )
+
+
+def test_state_input_accepts_compact_query_spec_envelope(
+    playbill_http: tuple[TestClient, str, Path],
+    tmp_path: Path,
+) -> None:
+    """cx.state_input(query=...) handles compact QuerySpecInput envelopes with and without row."""
+
+    from cruxible_client.contracts.authoring.inputs import QueryDefinitionInput
+    from cruxible_client.contracts.query.authored import QuerySpecInput
+
+    client, instance_id, _key = playbill_http
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    cx = _connect(client, instance_id, workspace)
+    _seed_advisory_world(cx)
+
+    seeded = (
+        cx.change_set(rationale="Seed compact saved queries with and without pinned row_contract.")
+        .contract(
+            "sec.compact_row",
+            version=1,
+            fields={"status": "enum[affected, not_affected]"},
+            description="Row contract for compact saved query.",
+        )
+        .query_definition(
+            QueryDefinitionInput(
+                kind="query_definition",
+                query_definition=QuerySpecInput.model_validate(
+                    {
+                        "query": "sec.compact_typed",
+                        "row": "sec.compact_row@1",
+                        "from": {"a": "sec.advisory"},
+                        "fields": [{"status": "a.status"}],
+                    }
+                ),
+            )
+        )
+        .query_definition(
+            QueryDefinitionInput(
+                kind="query_definition",
+                query_definition=QuerySpecInput.model_validate(
+                    {
+                        "query": "sec.compact_untyped",
+                        "from": {"a": "sec.advisory"},
+                        "fields": [{"status": "a.status"}],
+                    }
+                ),
+            )
+        )
+        .submit()
+    )
+    assert seeded.outcome is not None and getattr(seeded.outcome, "status", None) == "landed", (
+        seeded.diagnostics
+    )
+
+    # Confirm the daemon actually serves both envelopes in compact QuerySpecInput form.
+    typed_proof = cx._get("QueryDefinition:sec.compact_typed", "proof", None, None).proof  # noqa: SLF001
+    assert isinstance(typed_proof, dict)
+    typed_env = typed_proof["envelope"]
+    assert "query" in typed_env and "from" in typed_env and "artifact_format" not in typed_env
+    assert typed_env["row"] == "sec.compact_row@1"
+
+    untyped_proof = cx._get("QueryDefinition:sec.compact_untyped", "proof", None, None).proof  # noqa: SLF001
+    assert isinstance(untyped_proof, dict)
+    untyped_env = untyped_proof["envelope"]
+    assert "query" in untyped_env and "row" not in untyped_env
+
+    w: Any = cx.world()
+    target = w.sec.advisory.emit(fields=("status",), create="if_absent")
+
+    # Compact query without pinned row contract raises PipelineError (not ValidationError).
+    with pytest.raises(PipelineError, match="row_contract"):
+        cx.pipeline(
+            "sec.compact_missing_row",
+            inputs=[cx.state_input("baseline", query="sec.compact_untyped")],
+            outputs=target,
+        ).plan()
+
+    # Compact query with pinned row contract plans and previews cleanly.
+    pipe = cx.pipeline(
+        "sec.compact_ok",
+        inputs=[cx.state_input("baseline", query="sec.compact_typed")],
+        outputs=target,
+        description="Read compact saved query baseline into pipeline reducer.",
+        rationale="Verify compact QuerySpecInput envelope support in state_input.",
+    )
+    plan = pipe.plan()
+    assert plan.input_contract == "sec.compact_ok.in@1"
+    preview = pipe.preview()
+    assert preview.ready, (preview.local_diagnostics, preview.diagnostics)
+    synth = pipe._synthesize()
+    in_contract = next(
+        spec for name, _ver, spec, _desc in synth.contracts_to_author if name == "sec.compact_ok.in"
+    )
+    assert in_contract["baseline"].startswith("list<sec.compact_row@1>")

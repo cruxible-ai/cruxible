@@ -52,8 +52,9 @@ from cruxible_client.contracts.procedures.authored import (
 )
 from cruxible_client.contracts.procedures.line_specs import LineFindings
 from cruxible_client.contracts.projection import AcceptedCoordinate
-from cruxible_client.contracts.query.definitions import QueryDefinition
-from cruxible_client.contracts.shapes import Contract, render_type
+from cruxible_client.contracts.query.authored import AuthoredQueryDefinition, QuerySpecInput
+from cruxible_client.contracts.query.definitions import QueryDefinition, QueryDefinitionSpec
+from cruxible_client.contracts.shapes import Contract, ContractRef, parse_contract_ref, render_type
 from cruxible_client.contracts.sources import (
     WORKSPACE_ROOT_DEFAULT,
     RemoteSourceSpec,
@@ -82,6 +83,19 @@ _PIPELINE_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$")
 _IDENTIFIER_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 _REFUSAL_CODE_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,127}$")
 _CAPTURE_CONTRACT_ADAPTER: TypeAdapter[Any] = TypeAdapter(CaptureContractAny)
+_QUERY_DEFINITION_ADAPTER: TypeAdapter[QuerySpecInput | QueryDefinitionSpec | QueryDefinition] = (
+    TypeAdapter(AuthoredQueryDefinition)
+)
+
+
+def _query_row_contract(envelope: Mapping[str, Any]) -> ContractRef | None:
+    """Return the pinned row ContractRef from a compact or compiled query envelope."""
+
+    parsed = _QUERY_DEFINITION_ADAPTER.validate_python(envelope)
+    if isinstance(parsed, QuerySpecInput):
+        return None if parsed.row is None else parse_contract_ref(parsed.row)
+    return parsed.row_contract
+
 
 DEFAULT_DERIVED_DECODING_LIMITS: dict[str, int] = {
     "decoded_bytes": 1_048_576,
@@ -909,15 +923,15 @@ class PipelineDraft:
                             f"pipeline {self.name!r}: QueryDefinition {q_name!r} "
                             "is not accepted at this coordinate"
                         )
-                    qdef = QueryDefinition.model_validate(q_env)
-                    if qdef.row_contract is None:
+                    row_contract = _query_row_contract(q_env)
+                    if row_contract is None:
                         raise PipelineError(
                             f"pipeline {self.name!r}: QueryDefinition {q_name!r} pins no "
                             "row_contract; pin a row_contract on the QueryDefinition so its "
                             "rows have a governed Contract shape for the reducer"
                         )
                     reduce_in_fields[inp.name] = (
-                        f"list<{qdef.row_contract.spelling}>{{max_items: {max_read_rows}}}"
+                        f"list<{row_contract.spelling}>{{max_items: {max_read_rows}}}"
                     )
                     if first_query_state_name is None:
                         first_query_state_name = inp.name
