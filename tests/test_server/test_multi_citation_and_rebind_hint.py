@@ -865,3 +865,139 @@ def test_primary_recited_and_secondary_reobserved_records_only_secondary_and_ref
     )
     coordinator._record_reobservations(legacy_fallback, actor_id=actor_id)  # noqa: SLF001
     assert len(store.history(full_claim_id)) == 1
+
+
+def test_dry_run_multi_citation_snapshot_whole_and_span_and_rebind_key(
+    env: tuple[Cruxible, str, Path],
+    tmp_path: Path,
+) -> None:
+    """dry_run=True handles inline SnapshotEvidence (whole and lines span) inside evidence lists."""
+
+    import hashlib
+
+    from cruxible_client.contracts.write import CitationsRetainedWarning
+
+    cx, instance_id, workspace = env
+    instance = get_playbill_manager().get(instance_id)
+
+    policy_file = workspace / "policy.md"
+    policy_file.write_text("# Policy\n\nAll releases require dual evidence.\n", encoding="utf-8")
+    whole_report = tmp_path / "external_whole_report.txt"
+    whole_bytes = b"Line 1: Advisory overview.\nLine 2: Release gate passed.\nLine 3: Signoff ok.\n"
+    whole_report.write_bytes(whole_bytes)
+    span_report = tmp_path / "external_span_report.txt"
+    span_bytes = b"Header line.\nFinding alpha verified.\nFinding beta verified.\nFooter line.\n"
+    span_report.write_bytes(span_bytes)
+
+    whole_digest = "sha256:" + hashlib.sha256(whole_bytes).hexdigest()
+    span_digest = "sha256:" + hashlib.sha256(span_bytes).hexdigest()
+    ev_policy = FileEvidence.from_anchor("policy.md", "All releases require dual evidence.")
+
+    # 1. Whole-file inline SnapshotEvidence cited only inside a multi-item evidence list.
+    preview_whole = cx.set(
+        f"{KIND}/wi-dry-whole",
+        "status",
+        "ready",
+        evidence=[ev_policy, cx.snapshot(whole_report, source_id="ext-whole", whole=True)],
+        because="Dry-run with workspace file and whole inline snapshot.",
+        dry_run=True,
+    )
+    assert preview_whole.status == "would_accept", preview_whole
+    assert not instance.body_store().verify(whole_digest)
+
+    # 2. Line-span inline SnapshotEvidence cited only inside a multi-item evidence list.
+    preview_span = cx.set(
+        f"{KIND}/wi-dry-span",
+        "status",
+        "ready",
+        evidence=[ev_policy, cx.snapshot(span_report, source_id="ext-span", lines=(2, 3))],
+        because="Dry-run with workspace file and line-span inline snapshot.",
+        dry_run=True,
+    )
+    assert preview_span.status == "would_accept", preview_span
+    assert not instance.body_store().verify(span_digest)
+
+    # 3. Both whole and line-span inline snapshots together inside one evidence list.
+    preview_both = cx.set(
+        f"{KIND}/wi-dry-both",
+        "status",
+        "ready",
+        evidence=[
+            ev_policy,
+            cx.snapshot(whole_report, source_id="ext-whole", whole=True),
+            cx.snapshot(span_report, source_id="ext-span", lines=(2, 3)),
+        ],
+        because="Dry-run combining workspace file, whole snapshot, and line-span snapshot.",
+        dry_run=True,
+    )
+    assert preview_both.status == "would_accept", preview_both
+    assert not instance.body_store().verify(whole_digest)
+    assert not instance.body_store().verify(span_digest)
+
+    # 4. Dry-run same-value accumulation with multi-item evidence retains contract matching
+    #    for unambiguous ephemeral captures (two spans on the same replaced snapshot slot).
+    first = cx.set(
+        f"{KIND}/wi-dry-rebind",
+        "status",
+        "ready",
+        evidence=[ev_policy, cx.snapshot(whole_report, source_id="ext-whole", whole=True)],
+        because="Seed dual-cited claim before dry-run same-value update.",
+    )
+    assert first.status == "accepted", first
+    claim_id = first.changes[0].claim
+    assert claim_id is not None
+    claim_before = _claim_artifact(cx, instance_id, claim_id)
+    access = BodyAccessContext(principal_id="owner", can_read_body=True)
+    policy_contract = capture_contract_digest(
+        foreign_source_capture_contract(default_workspace_source_id("policy.md"))
+    ).tagged
+    snap_cit_short: str | None = None
+    for cit in claim_before.backing.citations:
+        raw_env = instance.body_store().read(cit.capture_digest, access=access)
+        env_art = parse_capture_envelope(raw_env)
+        if env_art.capture_contract_digest != policy_contract:
+            snap_cit_short = cit.citation_id.partition(":")[2][:12]
+    assert snap_cit_short is not None
+
+    whole_v2 = tmp_path / "external_whole_report_v2.txt"
+    whole_v2_bytes = b"Line 1: Advisory overview v2.\nLine 2: Release gate re-verified.\n"
+    whole_v2.write_bytes(whole_v2_bytes)
+    whole_v2_digest = "sha256:" + hashlib.sha256(whole_v2_bytes).hexdigest()
+
+    rebind_preview = cx.set(
+        f"{KIND}/wi-dry-rebind",
+        "status",
+        "ready",
+        evidence=[
+            cx.snapshot(whole_v2, source_id="ext-whole", lines=(1, 1), replace=True),
+            cx.snapshot(whole_v2, source_id="ext-whole", lines=(2, 2), replace=True),
+        ],
+        because="Dry-run replacing snapshot slot with two spans on the same contract.",
+        dry_run=True,
+    )
+    assert rebind_preview.status == "would_accept", rebind_preview
+    assert not instance.body_store().verify(whole_v2_digest)
+    (warn,) = [w for w in rebind_preview.warnings if isinstance(w, CitationsRetainedWarning)]
+    assert snap_cit_short in warn.repair
+    assert "capture=" in warn.repair
+    assert "<id>" not in warn.repair
+
+    # 5. Heterogeneous independent ephemeral items stay conservative (no cross-contract guess).
+    other_file = workspace / "other.md"
+    other_file.write_text("# Other\n\nIndependent secondary note.\n", encoding="utf-8")
+    ev_other = FileEvidence.from_anchor("other.md", "Independent secondary note.")
+    ambiguous_preview = cx.set(
+        f"{KIND}/wi-dry-rebind",
+        "status",
+        "ready",
+        evidence=[
+            ev_other,
+            cx.snapshot(whole_v2, source_id="ext-whole", whole=True, replace=True),
+        ],
+        because="Dry-run adding two different ephemeral contracts.",
+        dry_run=True,
+    )
+    assert ambiguous_preview.status == "would_accept", ambiguous_preview
+    (amb_warn,) = [w for w in ambiguous_preview.warnings if isinstance(w, CitationsRetainedWarning)]
+    assert snap_cit_short not in amb_warn.repair
+    assert "capture=" not in amb_warn.repair or "<" in amb_warn.repair

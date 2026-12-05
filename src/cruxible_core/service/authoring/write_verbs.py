@@ -5607,6 +5607,80 @@ def _citation_contract_identity(
     return contract_digest if historical is None else historical.contract.identity.qualified
 
 
+def _iter_evidence_items(evidence: object) -> tuple[object, ...]:
+    """Flatten scalar, tuple, or absent change evidence into a tuple of items."""
+
+    if evidence is None:
+        return ()
+    if isinstance(evidence, tuple):
+        return evidence
+    return (evidence,)
+
+
+def _evidence_item_rebind_key(
+    citation: ClaimCitation,
+    evidence: Evidence | None,
+    *,
+    used_contract: str | None = None,
+) -> tuple[str, str, str, str | None] | None:
+    """Derive a dry-run rebind key from one planned evidence item when known."""
+
+    if isinstance(evidence, FileEvidence):
+        contract = (
+            used_contract
+            if used_contract is not None
+            else (
+                foreign_source_capture_contract(evidence.observation.source_id).identity.name
+                if evidence.observation is not None
+                else None
+            )
+        )
+        if contract is not None:
+            return (citation.role, citation.origin, f"CaptureContract:{contract}", None)
+        return None
+    if isinstance(evidence, SnapshotEvidence):
+        source_id = (
+            evidence.observation.source_id
+            if evidence.observation is not None
+            else evidence.source_id
+        )
+        contract = (
+            used_contract
+            if used_contract is not None
+            else (
+                snapshot_source_capture_contract(source_id).identity.name
+                if source_id is not None
+                else None
+            )
+        )
+        if contract is not None:
+            return (citation.role, citation.origin, f"CaptureContract:{contract}", None)
+        return None
+    if isinstance(evidence, SectionEvidence):
+        if evidence.own_words:
+            source_id = None if evidence.observation is None else evidence.observation.source_id
+            return (
+                citation.role,
+                citation.origin,
+                f"CaptureContract:{COORDINATOR_SELF_SOURCE_CONTRACT_ID}",
+                source_id,
+            )
+        if evidence.observation is not None:
+            contract_name = foreign_source_capture_contract(
+                evidence.observation.source_id
+            ).identity.name
+            return (citation.role, citation.origin, f"CaptureContract:{contract_name}", None)
+        return None
+    if evidence is None or isinstance(evidence, SelfEvidence):
+        return (
+            citation.role,
+            citation.origin,
+            f"CaptureContract:{COORDINATOR_SELF_SOURCE_CONTRACT_ID}",
+            None,
+        )
+    return None
+
+
 def _citation_rebind_key(
     instance: PlaybillInstance,
     head: AcceptedProjectionCoordinate,
@@ -5639,33 +5713,22 @@ def _citation_rebind_key(
     # their contract and location directly from the planned change's evidence.
     evidence = planned.change.evidence
     if isinstance(evidence, tuple):
-        return None
-    if isinstance(evidence, FileEvidence) and planned.used_contract is not None:
-        return (citation.role, citation.origin, f"CaptureContract:{planned.used_contract}", None)
-    if isinstance(evidence, SnapshotEvidence) and planned.used_contract is not None:
-        return (citation.role, citation.origin, f"CaptureContract:{planned.used_contract}", None)
-    if isinstance(evidence, SectionEvidence):
-        if evidence.own_words:
-            source_id = None if evidence.observation is None else evidence.observation.source_id
-            return (
-                citation.role,
-                citation.origin,
-                f"CaptureContract:{COORDINATOR_SELF_SOURCE_CONTRACT_ID}",
-                source_id,
+        keys: set[tuple[str, str, str, str | None]] = set()
+        for item in evidence:
+            # Existing captures are already in disk CAS and handled above.
+            if isinstance(item, (CaptureEvidence, ContractEvidence)):
+                continue
+            is_self_source = isinstance(item, SelfEvidence) or (
+                isinstance(item, SectionEvidence) and bool(item.own_words)
             )
-        if evidence.observation is not None:
-            contract_name = foreign_source_capture_contract(
-                evidence.observation.source_id
-            ).identity.name
-            return (citation.role, citation.origin, f"CaptureContract:{contract_name}", None)
-    if evidence is None or isinstance(evidence, SelfEvidence):
-        return (
-            citation.role,
-            citation.origin,
-            f"CaptureContract:{COORDINATOR_SELF_SOURCE_CONTRACT_ID}",
-            None,
-        )
-    return None
+            if (citation.origin == "self_source") != is_self_source:
+                continue
+            key = _evidence_item_rebind_key(citation, item)
+            if key is None:
+                return None
+            keys.add(key)
+        return next(iter(keys)) if len(keys) == 1 else None
+    return _evidence_item_rebind_key(citation, evidence, used_contract=planned.used_contract)
 
 
 def _retained_citation_kind(
@@ -7097,7 +7160,7 @@ def _dry_run(
     inline_snapshot_digests = {
         ev.observation.source_content_digest
         for change_item in request.changes
-        for ev in (getattr(change_item, "evidence", None),)
+        for ev in _iter_evidence_items(getattr(change_item, "evidence", None))
         if isinstance(ev, SnapshotEvidence) and ev.observation is not None
     }
     dry_run_snapshot_sizes = {
@@ -7107,17 +7170,17 @@ def _dry_run(
         and reg.spec.body_digest in inline_snapshot_digests
     }
     for change_item in request.changes:
-        ev = getattr(change_item, "evidence", None)
-        if (
-            isinstance(ev, SnapshotEvidence)
-            and ev.observation is not None
-            and ev.observation.source_content_digest in dry_run_snapshot_sizes
-        ):
-            sel = ev.observation.selector
-            if sel.mode == "span" and sel.start_byte is not None and sel.end_byte is not None:
-                dry_run_snapshot_sizes[ev.observation.selected_bytes_digest] = (
-                    sel.end_byte - sel.start_byte
-                )
+        for ev in _iter_evidence_items(getattr(change_item, "evidence", None)):
+            if (
+                isinstance(ev, SnapshotEvidence)
+                and ev.observation is not None
+                and ev.observation.source_content_digest in dry_run_snapshot_sizes
+            ):
+                sel = ev.observation.selector
+                if sel.mode == "span" and sel.start_byte is not None and sel.end_byte is not None:
+                    dry_run_snapshot_sizes[ev.observation.selected_bytes_digest] = (
+                        sel.end_byte - sel.start_byte
+                    )
     intent, computed = coordinator.preview(
         actor=caller.actor,
         payload=lowered.payload,
