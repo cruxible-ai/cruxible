@@ -10,6 +10,17 @@ if TYPE_CHECKING:
         ClaimAttestationSigner,
         LocalEd25519ClaimAttestationSigner,
     )
+    from cruxible_client.authoring.automation import (
+        AffectedLineSummary,
+        AffectedMandateSummary,
+        AffectedTriggerSummary,
+        Automation,
+        AutomationSuccessionDraft,
+        AutomationSuccessionPreview,
+        MandateDemotionInfo,
+        MandateRenewalDraft,
+        MandateRenewalPreview,
+    )
     from cruxible_client.authoring.pipeline import (
         FilePipelineInput,
         PipelineDraft,
@@ -32,7 +43,16 @@ if TYPE_CHECKING:
     from cruxible_client.authoring.signing import ApprovalSigner, LocalEd25519ApprovalSigner
 
 __all__ = [
+    "AffectedLineSummary",
+    "AffectedMandateSummary",
+    "AffectedTriggerSummary",
     "ApprovalReviewMismatch",
+    "Automation",
+    "AutomationSuccessionDraft",
+    "AutomationSuccessionPreview",
+    "MandateDemotionInfo",
+    "MandateRenewalDraft",
+    "MandateRenewalPreview",
     "ReviewedProposal",
     "ApprovalSigner",
     "LocalEd25519ApprovalSigner",
@@ -69,6 +89,20 @@ def __getattr__(name: str) -> Any:
         from cruxible_client.authoring import signing
 
         return getattr(signing, name)
+    if name in {
+        "AffectedLineSummary",
+        "AffectedMandateSummary",
+        "AffectedTriggerSummary",
+        "Automation",
+        "AutomationSuccessionDraft",
+        "AutomationSuccessionPreview",
+        "MandateDemotionInfo",
+        "MandateRenewalDraft",
+        "MandateRenewalPreview",
+    }:
+        from cruxible_client.authoring import automation
+
+        return getattr(automation, name)
     if name in {
         "FilePipelineInput",
         "PipelineDraft",

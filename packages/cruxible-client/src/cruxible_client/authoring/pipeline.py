@@ -56,6 +56,7 @@ from cruxible_client.contracts.shapes import Contract
 from cruxible_client.contracts.sources import SourceRegistration, WorkspaceSourceSpec
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
+    from cruxible_client.authoring.automation import AutomationSuccessionDraft
     from cruxible_client.authoring.procedures import CompositionDiagnostic
     from cruxible_client.authoring.sdk import (
         ChangeSetDraft,
@@ -1086,6 +1087,28 @@ class PipelineDraft:
 
         self._assert_preview_fresh()
         return self.change_set().submit(accept=accept)
+
+    def succeed(
+        self,
+        *,
+        carry_lines: bool = True,
+        bindings: Mapping[str, str] | None = None,
+        line_overrides: Mapping[str, Mapping[str, Any]] | None = None,
+        rationale: str | None = None,
+    ) -> AutomationSuccessionDraft:
+        """Build an atomic succession draft carrying affected Lines and Mandates cleanly."""
+
+        from cruxible_client.authoring.automation import AutomationSuccessionDraft
+
+        return AutomationSuccessionDraft(
+            self._cx,
+            name=self.name,
+            procedure=self,
+            carry_lines=carry_lines,
+            bindings=bindings,
+            line_overrides=line_overrides,
+            rationale=rationale or self.rationale,
+        )
 
     def bind_line(
         self,

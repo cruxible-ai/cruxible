@@ -4039,12 +4039,15 @@ def _carried_line_mandates(
     tree: Mapping[str, bytes],
     line_path: str,
     content: bytes,
+    *,
+    skip_paths: frozenset[str] = frozenset(),
 ) -> dict[str, bytes]:
     """Propose-only successors of the live Mandates granting the Line this replaces.
 
     A grant never follows a changed Line (ruling C3): each Mandate pinning the
     accepted Line version takes a successor pinning the new one, propose-only,
-    in the same change. A Mandate the change already authors is left to it.
+    in the same change. A Mandate the change already authors (whether staged
+    earlier or listed in ``skip_paths`` for a later stage) is left to it.
     Found by Line digest in the base's Mandate index: O(Mandates of the Line).
     """
 
@@ -4066,7 +4069,7 @@ def _carried_line_mandates(
         accepted = {str(row[0]): projection.typed.member_bytes(str(row[0])) for row in rows}
     carried: dict[str, bytes] = {}
     for path, accepted_bytes in accepted.items():
-        if tree.get(path) != accepted_bytes:
+        if path in skip_paths or tree.get(path) != accepted_bytes:
             continue  # authored in this change; its own law judges it
         successor, _row = carry_mandate(path, accepted_bytes, {old_digest: new_digest})
         if successor is not None:
@@ -7410,11 +7413,17 @@ def _stage_change_set_member(
         )
         candidate_tree = fork_tree(staged_tree)
         candidate_tree[line_path] = content
-        for mandate_path, mandate in _carried_line_mandates(
-            instance, base, staged_tree, line_path, content
-        ).items():
+        carried_mandates = _carried_line_mandates(
+            instance,
+            base,
+            staged_tree,
+            line_path,
+            content,
+            skip_paths=frozenset(candidate_paths),
+        )
+        for mandate_path, mandate in carried_mandates.items():
             candidate_tree[mandate_path] = mandate
-        return candidate_tree, {"artifact_digest": digest}, set(), {}
+        return candidate_tree, {"artifact_digest": digest}, set(carried_mandates), {}
     if isinstance(member, TriggerAuthoringPayload):
         trigger_member_path, content, digest = _render_trigger_member(
             member,

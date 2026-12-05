@@ -214,9 +214,18 @@ __all__ = [
     "LocalEd25519ClaimAttestationSigner",
     "PendingClaimTypeRef",
     "PendingSubjectRef",
+    "AffectedLineSummary",
+    "AffectedMandateSummary",
+    "AffectedTriggerSummary",
+    "Automation",
+    "AutomationSuccessionDraft",
+    "AutomationSuccessionPreview",
     "Cruxible",
     "DraftPreview",
     "FilePipelineInput",
+    "MandateDemotionInfo",
+    "MandateRenewalDraft",
+    "MandateRenewalPreview",
     "PipelineDraft",
     "PipelineError",
     "PipelinePlan",
@@ -353,6 +362,20 @@ def __getattr__(name: str) -> Any:
         from cruxible_client.authoring import sdk
 
         return getattr(sdk, name)
+    if name in {
+        "AffectedLineSummary",
+        "AffectedMandateSummary",
+        "AffectedTriggerSummary",
+        "Automation",
+        "AutomationSuccessionDraft",
+        "AutomationSuccessionPreview",
+        "MandateDemotionInfo",
+        "MandateRenewalDraft",
+        "MandateRenewalPreview",
+    }:
+        from cruxible_client.authoring import automation
+
+        return getattr(automation, name)
     if name in {
         "FilePipelineInput",
         "PipelineDraft",

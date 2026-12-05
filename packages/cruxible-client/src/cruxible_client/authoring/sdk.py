@@ -11,7 +11,7 @@ import time
 import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar, cast, overload
@@ -24,6 +24,17 @@ from cruxible_client.authoring.approval import ReviewedProposal, approve_reviewe
 from cruxible_client.authoring.attestations import (
     ClaimAttestationSigner,
     prepare_claim_attestation,
+)
+from cruxible_client.authoring.automation import (
+    AffectedLineSummary,
+    AffectedMandateSummary,
+    AffectedTriggerSummary,
+    Automation,
+    AutomationSuccessionDraft,
+    AutomationSuccessionPreview,
+    MandateDemotionInfo,
+    MandateRenewalDraft,
+    MandateRenewalPreview,
 )
 from cruxible_client.authoring.blocks import (
     assert_independent_projection_evidence,
@@ -6067,6 +6078,14 @@ class Cruxible:
         )
         return Procedure(self, name, None if requested is None else _coordinate(requested))
 
+    def automation(self, name: str) -> Automation:
+        """A handle on one automation Procedure by name for governed succession.
+
+        Next: ``cx.automation(name).succeed(procedure=..., carry_lines=True).preview()``.
+        """
+
+        return Automation(self, name)
+
     def line(self, name: str) -> Line:
         """A handle on one accepted Line by name: enable, disable, run, evaluate, dispatch.
 
@@ -7322,6 +7341,44 @@ class Line:
         )
         return ProcedureRun(cx, result)
 
+    def renew_mandate(
+        self,
+        mandate_name: str,
+        *,
+        preserve_scope: bool = True,
+        expires: str | timedelta | datetime | None = "P30D",
+        valid_from: datetime | None = None,
+        grants: Literal["propose", "settle"] | None = None,
+        subject_creation: Sequence[str] | None = None,
+        subjects: Literal["expected"] | None = None,
+        suspended: bool | None = None,
+        rationale: str | None = None,
+    ) -> MandateRenewalDraft:
+        """Build a scope-preserving Mandate renewal candidate for this Line.
+
+        Previews changed duration, exact Line digest, settle -> propose demotions
+        (restoring settled scope from the immediately demoted predecessor when
+        ``preserve_scope=True``), and affected Triggers without manual microsecond
+        ``valid_from`` JSON patching. Independent approval remains enforced by
+        governance policy.
+
+        Next: ``renewal.preview()`` then ``renewal.submit(accept="never")``.
+        """
+
+        return MandateRenewalDraft(
+            self._playbill,
+            line_name=self.name,
+            mandate_name=mandate_name,
+            preserve_scope=preserve_scope,
+            expires=expires,
+            valid_from=valid_from,
+            grants=grants,
+            subject_creation=subject_creation,
+            subjects=subjects,
+            suspended=suspended,
+            rationale=rationale,
+        )
+
 
 class Runbook:
     """A handle on one accepted Runbook by name. Each call reaches the daemon.
@@ -7823,6 +7880,12 @@ class ProcedureRun:
 
 
 __all__ = [
+    "AffectedLineSummary",
+    "AffectedMandateSummary",
+    "AffectedTriggerSummary",
+    "Automation",
+    "AutomationSuccessionDraft",
+    "AutomationSuccessionPreview",
     "ChangeSetDraft",
     "ClaimDraft",
     "ClaimTypeDraft",
@@ -7832,6 +7895,9 @@ __all__ = [
     "Intent",
     "KnowledgeCard",
     "Line",
+    "MandateDemotionInfo",
+    "MandateRenewalDraft",
+    "MandateRenewalPreview",
     "MeasurementBatch",
     "MeasurementOutcome",
     "NextPage",
