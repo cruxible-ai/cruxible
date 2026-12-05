@@ -1290,6 +1290,10 @@ class ProjectionPool:
         from cruxible_core.indexes.mvcc import MVCCReadConnection
 
         if isinstance(handle._connection, MVCCReadConnection):
+            # A request-scoped ProjectionPool keeps head handles' WAL read
+            # snapshot open across checkouts within the same request; if a
+            # caller manually rolled it back, resume_snapshot() re-pins or
+            # upgrades to temporal views.
             handle._connection.resume_snapshot()
         return handle
 
@@ -1319,9 +1323,10 @@ class ProjectionPool:
 
             connection = handle._connection
             if isinstance(connection, MVCCReadConnection):
+                # Keep the WAL read snapshot open for the duration of this
+                # short-lived request-scoped pool; ProjectionPool.close() rolls
+                # it back when returning the raw connection to _READER_POOL.
                 clean = not connection.in_transaction and connection.is_pool_clean()
-                if clean:
-                    connection.pause_snapshot()
             else:
                 clean = (
                     not connection.in_transaction

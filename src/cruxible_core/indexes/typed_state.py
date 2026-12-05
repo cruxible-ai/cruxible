@@ -1666,21 +1666,23 @@ class TypedStateReader:
         if basis is not None:
             predicates.append("basis=?")
             parameters.append(basis)
-        if current_claims_only or claim_predicates is not None:
-            selected = ""
-            if claim_predicates is not None:
-                if not claim_predicates:
-                    return ()
-                selected = " WHERE predicate IN (" + ",".join("?" for _ in claim_predicates) + ")"
-                parameters.extend(claim_predicates)
+        if claim_predicates is not None:
+            if not claim_predicates:
+                return ()
+            selected = " WHERE predicate IN (" + ",".join("?" for _ in claim_predicates) + ")"
+            parameters.extend(claim_predicates)
             predicates.append(
                 "(claim_identity,claim_artifact_digest) IN "
                 "(SELECT identity,artifact_digest FROM claims"
                 # Literal indexes also start with predicate; keep this read on
                 # its dedicated predicate seek, independent of planner ties.
-                + (" INDEXED BY claims_by_predicate" if claim_predicates is not None else "")
-                + selected
-                + ")"
+                " INDEXED BY claims_by_predicate" + selected + ")"
+            )
+        elif current_claims_only:
+            predicates.append(
+                "EXISTS (SELECT 1 FROM claims "
+                "WHERE identity=attestations.claim_identity "
+                "AND artifact_digest=attestations.claim_artifact_digest)"
             )
         rows = self.connection.execute(
             "SELECT path,envelope_digest,artifact_digest FROM attestations "

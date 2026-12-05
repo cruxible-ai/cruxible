@@ -896,7 +896,6 @@ GROWS: dict[str, dict[str, str]] = {
             "settle's SQL work grows on the merged tree after perf B (statements 3,011 -> 4,523 at "
             "10x); attribution owed by dev.roadmap_item/settle-cost-after-batch-a",
             "sql_statements",
-            "sql_vm_steps",
         ),
     },
     "cold.write": _grows(_COLD_DERIVE, *_DIGESTS),

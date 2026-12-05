@@ -108,7 +108,6 @@ _DICT_INTERNED_COLUMNS: Mapping[str, frozenset[str]] = {
     "pins": frozenset({"target_identity", "target_digest", "pin_role"}),
     "captures": frozenset(
         {
-            "capture_digest",
             "contract_digest",
             "evidence_commitment_digest",
             "logical_source_id",
@@ -163,8 +162,8 @@ _DICT_INTERNED_COLUMNS: Mapping[str, frozenset[str]] = {
         }
     ),
     "predicate_subjects": frozenset({"predicate", "subject_path"}),
-    "pair_ends": frozenset({"part", "end_path"}),
-    "pair_units": frozenset({"end_path", "part", "predicate"}),
+    "pair_ends": frozenset({"part"}),
+    "pair_units": frozenset({"part", "predicate"}),
     "notes": frozenset({"format_tag", "source_id", "capture_digest", "section_digest"}),
     "provider_pinners": frozenset({"target_identity", "target_digest", "provider_name"}),
     "documents": frozenset({"body_digest", "format_tag", "document_kind", "media_type"}),
@@ -314,6 +313,42 @@ class TableSpec:
         return self._view_sql(
             view_name or self.name,
             f"t.since_gen <= {gen} AND (t.until_gen IS NULL OR t.until_gen > {gen})",
+        )
+
+    def scalar_head_view_sql(self, view_name: str) -> str:
+        return self._scalar_view_sql(view_name, "t.until_gen IS NULL")
+
+    def scalar_temporal_view_sql(self, mvcc_gen: int, view_name: str) -> str:
+        gen = int(mvcc_gen)
+        if gen < 0:
+            raise ValueError("mvcc_gen must be nonnegative")
+        return self._scalar_view_sql(
+            view_name,
+            f"t.since_gen <= {gen} AND (t.until_gen IS NULL OR t.until_gen > {gen})",
+        )
+
+    def _scalar_view_sql(self, view_name: str, predicate: str) -> str:
+        """Single-table view using scalar dict subqueries so SQLite flattens LEFT JOIN."""
+        selects: list[str] = []
+        for col in self.columns:
+            if col.encoding == "dict":
+                selects.append(
+                    f"(SELECT val FROM main._str_dict WHERE id = t.{col.name}) AS {col.name}"
+                )
+            elif col.encoding == "sha256_blob":
+                if col.notnull:
+                    selects.append(f"'sha256:' || lower(hex(t.{col.name})) AS {col.name}")
+                else:
+                    selects.append(
+                        f"CASE WHEN t.{col.name} IS NULL THEN NULL "
+                        f"ELSE 'sha256:' || lower(hex(t.{col.name})) END AS {col.name}"
+                    )
+            else:
+                selects.append(f"t.{col.name}")
+        return (
+            f"CREATE TEMP VIEW {view_name} AS "
+            f"SELECT {', '.join(selects)} FROM main.{self.backing} AS t "
+            f"WHERE {predicate}"
         )
 
     def _view_sql(self, view_name: str, predicate: str) -> str:
@@ -639,6 +674,14 @@ _SYNTHETIC_STAT1: tuple[tuple[str, str, str], ...] = (
     ("_mvcc_sources", "_mvcc_sources_by_document", "200 1 1"),
     ("_mvcc_notes", "_mvcc_notes_by_source_id", "200 5 1"),
     ("_mvcc_runbook_lines", "_mvcc_runbook_lines_by_line", "200 2 1"),
+    ("_mvcc_pair_ends", "_mvcc_pair_ends_live", "4000 2 1"),
+    ("_mvcc_pair_slot_live", "_mvcc_pair_slot_live_live", "4000 2 1"),
+    ("_mvcc_pair_units", "_mvcc_pair_units_live", "8000 4 2 1 1"),
+    ("_mvcc_pair_end_unobserved", "_mvcc_pair_end_unobserved_live", "1000 1"),
+    ("_mvcc_stale_based_on_pins", "_mvcc_stale_based_on_pins_by_target", "200 2 1"),
+    ("_mvcc_subject_observations", "_mvcc_subject_observations_live", "2000 1"),
+    ("_mvcc_provider_pinners", "_mvcc_provider_pinners_live", "200 2 1"),
+    ("_mvcc_provider_pinners", "_mvcc_provider_pinners_by_name", "200 4 2 1"),
     ("_mvcc_members", "_mvcc_members_live", "12000 1"),
     ("_mvcc_members", "_mvcc_members_retired", "500 20"),
 )
@@ -691,6 +734,7 @@ def _install_temp_views(
     mvcc_gen: int,
     head_fast_path: bool,
     prefix: str = "",
+    include_left_join: bool = False,
 ) -> int:
     """Create per-connection TEMP VIEWs pinning all logical table names to ``mvcc_gen``."""
     specs, _by_name, lookup_template, _names = mvcc_schema_specs()
@@ -701,6 +745,15 @@ def _install_temp_views(
         sql = spec.head_view_sql(vname) if head_fast_path else spec.temporal_view_sql(gen, vname)
         connection.execute(sql)
         count += 1
+        if include_left_join and spec.dict_columns:
+            lj_name = f"{prefix}_lj_{spec.name}"
+            lj_sql = (
+                spec.scalar_head_view_sql(lj_name)
+                if head_fast_path
+                else spec.scalar_temporal_view_sql(gen, lj_name)
+            )
+            connection.execute(lj_sql)
+            count += 1
     connection.execute(
         f"CREATE TEMP VIEW {prefix}artifact_lookup AS " + lookup_template.format(prefix=prefix)
     )
@@ -723,7 +776,47 @@ def _install_temp_views(
     return count + 3
 
 
+def _drop_temp_views(connection: sqlite3.Connection, *, prefix: str = "") -> None:
+    specs, _by_name, _lookup, _names = mvcc_schema_specs()
+    connection.execute(f"DROP VIEW IF EXISTS temp.{prefix}artifact_lookup")
+    for mname in _METADATA_VIEW_NAMES:
+        connection.execute(f"DROP VIEW IF EXISTS temp.{prefix}{mname}")
+    for spec in specs:
+        connection.execute(f"DROP VIEW IF EXISTS temp.{prefix}{spec.name}")
+        if spec.dict_columns:
+            connection.execute(f"DROP VIEW IF EXISTS temp.{prefix}_lj_{spec.name}")
+
+
 # -- String-literal-safe SQL rewriting for TEMP VIEW compatibility --------------------
+
+_SQL_CLAUSE_KEYWORDS = frozenset(
+    {
+        "ON",
+        "USING",
+        "WHERE",
+        "LEFT",
+        "RIGHT",
+        "FULL",
+        "INNER",
+        "OUTER",
+        "CROSS",
+        "NATURAL",
+        "JOIN",
+        "ORDER",
+        "GROUP",
+        "HAVING",
+        "LIMIT",
+        "OFFSET",
+        "UNION",
+        "INTERSECT",
+        "EXCEPT",
+        "SET",
+        "VALUES",
+        "INDEXED",
+        "NOT",
+    }
+)
+_DICT_TABLE_NAMES = frozenset(_DICT_INTERNED_COLUMNS)
 
 _SQL_TOKEN_RE = re.compile(
     r"'(?:''|[^'])*'"
@@ -732,20 +825,25 @@ _SQL_TOKEN_RE = re.compile(
     r"|/\*.*?\*/"
     r"|\bINDEXED\s+BY\s+[A-Za-z_][A-Za-z0-9_]*\b"
     r"|\bNOT\s+INDEXED\b"
+    r"|\bLEFT\s+(?:OUTER\s+)?JOIN\s+(?:(main|temp)\.)?([A-Za-z_][A-Za-z0-9_]*)\b"
     r"|\bmain\.([A-Za-z_][A-Za-z0-9_]*)\b",
     re.IGNORECASE | re.DOTALL,
 )
-_REWRITE_CACHE: "OrderedDict[tuple[str, str], str]" = OrderedDict()
+_NEXT_WORD_RE = re.compile(r"\s*([A-Za-z_][A-Za-z0-9_]*)?")
+_REWRITE_CACHE: OrderedDict[tuple[str, str, bool], str] = OrderedDict()
 _REWRITE_CACHE_CAPACITY = 1024
 _REWRITE_LOCK = threading.Lock()
 
 
-def rewrite_mvcc_read_sql(sql: str, *, base_prefix: str = "temp.") -> str:
-    """Strip ``INDEXED BY`` (disallowed on views) and route ``main.<logical>`` to TEMP VIEWs."""
+def rewrite_mvcc_read_sql(
+    sql: str, *, base_prefix: str = "temp.", rewrite_left_join: bool = False
+) -> str:
+    """Strip ``INDEXED BY``, route ``main.<logical>``, and flatten ``LEFT JOIN`` dict views."""
     upper = sql.upper()
-    if "INDEXED" not in upper and "MAIN." not in upper:
+    has_lj = rewrite_left_join and "LEFT" in upper and "JOIN" in upper
+    if "INDEXED" not in upper and "MAIN." not in upper and not has_lj:
         return sql
-    cache_key = (sql, base_prefix)
+    cache_key = (sql, base_prefix, rewrite_left_join)
     with _REWRITE_LOCK:
         cached = _REWRITE_CACHE.get(cache_key)
         if cached is not None:
@@ -758,7 +856,24 @@ def rewrite_mvcc_read_sql(sql: str, *, base_prefix: str = "temp.") -> str:
         first = text[0]
         if first in ("'", '"') or text.startswith("--") or text.startswith("/*"):
             return text
-        main_tbl = match.group(1)
+        lj_tbl = match.group(2)
+        if lj_tbl is not None:
+            lj_qual = (match.group(1) or "").lower()
+            is_overlay = base_prefix != "temp."
+            if (
+                rewrite_left_join
+                and lj_tbl in _DICT_TABLE_NAMES
+                and (not is_overlay or lj_qual == "main")
+            ):
+                nxt = _NEXT_WORD_RE.match(sql, match.end())
+                nxt_word = (nxt.group(1) or "").upper() if nxt is not None else ""
+                has_alias = bool(nxt_word) and nxt_word not in _SQL_CLAUSE_KEYWORDS
+                alias_suffix = "" if has_alias else f" AS {lj_tbl}"
+                return f"LEFT JOIN {base_prefix}_lj_{lj_tbl}{alias_suffix}"
+            if lj_qual == "main" and lj_tbl in logical_names:
+                return f"LEFT JOIN {base_prefix}{lj_tbl}"
+            return text
+        main_tbl = match.group(3)
         if main_tbl is not None:
             if main_tbl in logical_names:
                 return f"{base_prefix}{main_tbl}"
@@ -842,14 +957,22 @@ class _MVCCReadCursor:
         self._owner = owner
 
     def execute(self, sql: str, parameters: Any = (), /) -> _MVCCReadCursor:
+        self._owner._note_sql(sql)
         self._cursor.execute(
-            rewrite_mvcc_read_sql(sql, base_prefix=self._owner._base_prefix), parameters
+            rewrite_mvcc_read_sql(
+                sql, base_prefix=self._owner._base_prefix, rewrite_left_join=True
+            ),
+            parameters,
         )
         return self
 
     def executemany(self, sql: str, seq_of_parameters: Iterable[Any], /) -> _MVCCReadCursor:
+        self._owner._note_sql(sql)
         self._cursor.executemany(
-            rewrite_mvcc_read_sql(sql, base_prefix=self._owner._base_prefix), seq_of_parameters
+            rewrite_mvcc_read_sql(
+                sql, base_prefix=self._owner._base_prefix, rewrite_left_join=True
+            ),
+            seq_of_parameters,
         )
         return self
 
@@ -899,7 +1022,15 @@ class MVCCReadConnection:
         self._pool_key = pool_key
         self._base_prefix = "temp."
         self._overlay_active = False
+        self._dirty_temp = False
         self._closed = False
+
+    def _note_sql(self, sql: str) -> None:
+        if self._dirty_temp:
+            return
+        head = sql.lstrip()[:8].upper()
+        if not (head.startswith("SELECT") or head.startswith("WITH") or head.startswith("EXPLAIN")):
+            self._dirty_temp = True
 
     @property
     def raw_connection(self) -> sqlite3.Connection:
@@ -928,21 +1059,30 @@ class MVCCReadConnection:
         self._raw.row_factory = value
 
     def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
+        self._note_sql(sql)
         return self._raw.execute(
-            rewrite_mvcc_read_sql(sql, base_prefix=self._base_prefix), parameters
+            rewrite_mvcc_read_sql(sql, base_prefix=self._base_prefix, rewrite_left_join=True),
+            parameters,
         )
 
     def executemany(self, sql: str, seq_of_parameters: Iterable[Any], /) -> sqlite3.Cursor:
+        self._note_sql(sql)
         return self._raw.executemany(
-            rewrite_mvcc_read_sql(sql, base_prefix=self._base_prefix), seq_of_parameters
+            rewrite_mvcc_read_sql(sql, base_prefix=self._base_prefix, rewrite_left_join=True),
+            seq_of_parameters,
         )
 
     def executescript(self, sql_script: str, /) -> sqlite3.Cursor:
         # Execute statement by statement to preserve an open WAL read snapshot
         # (sqlite3.Connection.executescript issues an implicit COMMIT first).
+        self._dirty_temp = True
         cursor = self._raw.cursor()
         for statement in _split_sql_statements(sql_script):
-            cursor.execute(rewrite_mvcc_read_sql(statement, base_prefix=self._base_prefix))
+            cursor.execute(
+                rewrite_mvcc_read_sql(
+                    statement, base_prefix=self._base_prefix, rewrite_left_join=True
+                )
+            )
         return cursor
 
     def cursor(self) -> _MVCCReadCursor:
@@ -952,32 +1092,29 @@ class MVCCReadConnection:
         """Move base snapshot TEMP VIEWs to ``temp._base_*`` so overlay can create TEMP TABLEs."""
         if self._overlay_active:
             return
-        specs, _by_name, _lookup, _names = mvcc_schema_specs()
         _install_temp_views(
             self._raw,
             mvcc_gen=self._mvcc_gen,
             head_fast_path=self._head_fast_path,
             prefix="_base_",
+            include_left_join=True,
         )
-        self._raw.execute("DROP VIEW IF EXISTS temp.artifact_lookup")
-        for name in _METADATA_VIEW_NAMES:
-            self._raw.execute(f"DROP VIEW IF EXISTS temp.{name}")
-        for spec in specs:
-            self._raw.execute(f"DROP VIEW IF EXISTS temp.{spec.name}")
+        _drop_temp_views(self._raw)
         self._base_prefix = "temp._base_"
         self._overlay_active = True
 
     def is_pool_clean(self) -> bool:
-        if self._closed or self._overlay_active:
+        if self._closed or self._overlay_active or self._raw.row_factory is not sqlite3.Row:
             return False
+        if not self._dirty_temp:
+            return True
         try:
             temp_count = self._raw.execute("SELECT count(*) FROM temp.sqlite_master").fetchone()[0]
             dbs = {row[1] for row in self._raw.execute("PRAGMA database_list")}
-            return (
-                temp_count == self._expected_temp_count
-                and self._raw.row_factory is sqlite3.Row
-                and dbs <= {"main", "temp"}
-            )
+            clean = temp_count == self._expected_temp_count and dbs <= {"main", "temp"}
+            if clean:
+                self._dirty_temp = False
+            return clean
         except sqlite3.Error:
             return False
 
@@ -1005,14 +1142,12 @@ class MVCCReadConnection:
             return
         # Head moved while idle: switch to temporal views and drop WAL read mark.
         self._raw.rollback()
-        specs, _by_name, _lookup, _names = mvcc_schema_specs()
-        self._raw.execute("DROP VIEW IF EXISTS temp.artifact_lookup")
-        for name in _METADATA_VIEW_NAMES:
-            self._raw.execute(f"DROP VIEW IF EXISTS temp.{name}")
-        for spec in specs:
-            self._raw.execute(f"DROP VIEW IF EXISTS temp.{spec.name}")
+        _drop_temp_views(self._raw)
         self._expected_temp_count = _install_temp_views(
-            self._raw, mvcc_gen=self._mvcc_gen, head_fast_path=False
+            self._raw,
+            mvcc_gen=self._mvcc_gen,
+            head_fast_path=False,
+            include_left_join=True,
         )
         self._raw.commit()
         self._head_fast_path = False
@@ -1050,10 +1185,15 @@ class MVCCReadConnection:
     def is_pool_clean_for_reuse(self) -> bool:
         if self._overlay_active:
             return False
+        if not self._dirty_temp:
+            return True
         try:
             temp_count = self._raw.execute("SELECT count(*) FROM temp.sqlite_master").fetchone()[0]
             dbs = {row[1] for row in self._raw.execute("PRAGMA database_list")}
-            return temp_count == self._expected_temp_count and dbs <= {"main", "temp"}
+            clean = temp_count == self._expected_temp_count and dbs <= {"main", "temp"}
+            if clean:
+                self._dirty_temp = False
+            return clean
         except sqlite3.Error:
             return False
 
@@ -1986,8 +2126,8 @@ class _MVCCDeltaConnection:
             rows = execute_values(
                 self._raw,
                 f"WITH _w({kcols}) AS (VALUES {{}}) "
-                f"SELECT _b.* FROM temp._base_{spec.name} AS _b "
-                f"JOIN _w ON {match_w} "
+                f"SELECT _b.* FROM _w "
+                f"CROSS JOIN temp._base_{spec.name} AS _b ON {match_w} "
                 f"WHERE NOT EXISTS (SELECT 1 FROM temp._tomb_{spec.name} AS _d WHERE {match_d})",
                 unique_pks,
             )
@@ -2023,7 +2163,7 @@ class _MVCCDeltaConnection:
             found = execute_values(
                 self._raw,
                 f"WITH _w({kcols}) AS (VALUES {{}}) "
-                f"SELECT 1 FROM temp._base_{spec.name} AS _b JOIN _w ON {match_w} "
+                f"SELECT 1 FROM _w CROSS JOIN temp._base_{spec.name} AS _b ON {match_w} "
                 f"WHERE NOT EXISTS (SELECT 1 FROM temp._tomb_{spec.name} AS _d WHERE {match_d}) "
                 "LIMIT 1",
                 unique_pks,
@@ -2291,8 +2431,8 @@ class _MVCCDeltaConnection:
             old_rows = {
                 tuple(r[i] for i in spec.pk_indices): tuple(r)
                 for r in self._raw.execute(
-                    f"SELECT _b.* FROM temp._base_{table} AS _b "
-                    f"JOIN temp._tomb_{table} AS _d ON {tomb_match}"
+                    f"SELECT _b.* FROM temp._tomb_{table} AS _d "
+                    f"CROSS JOIN temp._base_{table} AS _b ON {tomb_match}"
                 )
             }
             new_rows = {
@@ -2380,7 +2520,7 @@ class _MVCCDeltaConnection:
                 self._raw,
                 f"WITH _w({kcols}) AS (VALUES {{}}) "
                 f"SELECT {', '.join(f'_b.{c.name}' for c in spec.columns)} "
-                f"FROM temp._base_{table} AS _b JOIN _w ON {match_w}",
+                f"FROM _w CROSS JOIN temp._base_{table} AS _b ON {match_w}",
                 list(moved.keys()),
             ):
                 pk = tuple(row[: len(spec.pk_columns)])
@@ -2440,8 +2580,8 @@ class _MVCCDeltaConnection:
                     self._raw,
                     "WITH _w(predicate, subject_path) AS (VALUES {}) "
                     "SELECT _b.predicate, _b.subject_path, _b.claims "
-                    "FROM temp._base_predicate_subjects AS _b "
-                    "JOIN _w ON _w.predicate = _b.predicate AND _w.subject_path = _b.subject_path",
+                    "FROM _w CROSS JOIN temp._base_predicate_subjects AS _b "
+                    "ON _w.predicate = _b.predicate AND _w.subject_path = _b.subject_path",
                     list(moved_ps.keys()),
                 ):
                     cur_ps[(str(pred), str(sp))] = int(cnt)
@@ -2475,8 +2615,8 @@ class _MVCCDeltaConnection:
                         self._raw,
                         "WITH _w(subject_kind, predicate) AS (VALUES {}) "
                         "SELECT _b.subject_kind, _b.predicate, _b.claims, _b.subjects "
-                        "FROM temp._base_predicate_counts AS _b "
-                        "JOIN _w ON _w.subject_kind = _b.subject_kind "
+                        "FROM _w CROSS JOIN temp._base_predicate_counts AS _b "
+                        "ON _w.subject_kind = _b.subject_kind "
                         "AND _w.predicate = _b.predicate",
                         list(moved_pc.keys()),
                     ):
@@ -3669,7 +3809,9 @@ def bind_mvcc_generation(
             # the per-connection views.
             raw.rollback()
             head_fast_path = want_fast_path
-            temp_count = _install_temp_views(raw, mvcc_gen=mvcc_gen, head_fast_path=head_fast_path)
+            temp_count = _install_temp_views(
+                raw, mvcc_gen=mvcc_gen, head_fast_path=head_fast_path, include_left_join=True
+            )
             raw.commit()
             if head_fast_path or not already_verified:
                 raw.execute("BEGIN DEFERRED")
@@ -3680,14 +3822,11 @@ def bind_mvcc_generation(
                     raise ProjectionEvicted(f"MVCC generation {mvcc_gen} was evicted while binding")
                 if head_fast_path and int(st_check[0]) != mvcc_gen:
                     raw.rollback()
-                    specs_drop, _b, _l, _n = mvcc_schema_specs()
-                    raw.execute("DROP VIEW IF EXISTS temp.artifact_lookup")
-                    for mname in _METADATA_VIEW_NAMES:
-                        raw.execute(f"DROP VIEW IF EXISTS temp.{mname}")
-                    for spec_drop in specs_drop:
-                        raw.execute(f"DROP VIEW IF EXISTS temp.{spec_drop.name}")
+                    _drop_temp_views(raw)
                     head_fast_path = False
-                    temp_count = _install_temp_views(raw, mvcc_gen=mvcc_gen, head_fast_path=False)
+                    temp_count = _install_temp_views(
+                        raw, mvcc_gen=mvcc_gen, head_fast_path=False, include_left_join=True
+                    )
                     raw.commit()
                     if not already_verified:
                         raw.execute("BEGIN DEFERRED")

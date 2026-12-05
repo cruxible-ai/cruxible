@@ -168,29 +168,65 @@ def _claim_file_citation_rows(
 ) -> list[tuple[object, ...]]:
     """Each live Claim's citations keyed by logical source, collapsed to one row per Capture."""
 
-    cited = select_in(
+    live_subjects = {
+        str(identity): str(subject_path)
+        for identity, subject_path in select_in(
+            connection,
+            "SELECT identity, subject_path FROM claims "
+            "WHERE lifecycle = 'live' AND identity IN ({})",
+            claims,
+        )
+    }
+    if not live_subjects:
+        return []
+    uses = select_in(
         connection,
-        "SELECT c.logical_source_id, u.capture_digest, u.owner_key, u.role, "
-        "k.subject_path, c.evidence_commitment_digest "
-        "FROM citation_uses u JOIN claims k ON k.identity = u.owner_key "
-        "JOIN captures c ON c.capture_digest = u.capture_digest "
-        "WHERE u.owner_kind = 'Claim' AND k.lifecycle = 'live' "
-        "AND c.logical_source_id IS NOT NULL "
-        "AND u.owner_key IN ({}) "
-        "ORDER BY c.logical_source_id, u.capture_digest, u.owner_key, u.use_key",
-        claims,
+        "SELECT owner_key, use_key, capture_digest, role FROM citation_uses "
+        "WHERE owner_kind = 'Claim' AND owner_key IN ({})",
+        list(live_subjects),
     )
+    if not uses:
+        return []
+    capture_digests = sorted({str(row[2]) for row in uses})
+    captures = {
+        str(digest): (str(logical_source_id), str(commitment_digest))
+        for digest, logical_source_id, commitment_digest in select_in(
+            connection,
+            "SELECT capture_digest, logical_source_id, evidence_commitment_digest "
+            "FROM captures WHERE logical_source_id IS NOT NULL AND capture_digest IN ({})",
+            capture_digests,
+        )
+    }
+    cited: list[tuple[str, str, str, str, str, str, str]] = []
+    for owner_key, use_key, capture_digest, role in uses:
+        cap = captures.get(str(capture_digest))
+        if cap is None:
+            continue
+        logical_source_id, commitment_digest = cap
+        owner_text = str(owner_key)
+        cited.append(
+            (
+                logical_source_id,
+                str(capture_digest),
+                owner_text,
+                str(use_key),
+                str(role),
+                live_subjects[owner_text],
+                commitment_digest,
+            )
+        )
+    cited.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
     deduped: dict[tuple[str, str, str], tuple[str, str, str, str, str, str]] = {}
     for (
         logical_source_id,
         capture_digest,
         owner_key,
-        role,
+        _use_key,
+        role_text,
         subject_path,
         commitment_digest,
     ) in cited:
-        key = (str(logical_source_id), str(capture_digest), str(owner_key))
-        role_text = str(role)
+        key = (logical_source_id, capture_digest, owner_key)
         existing = deduped.get(key)
         if existing is None or (role_text == "evidence" and existing[3] != "evidence"):
             deduped[key] = (
@@ -198,8 +234,8 @@ def _claim_file_citation_rows(
                 key[1],
                 key[2],
                 role_text,
-                str(subject_path),
-                str(commitment_digest),
+                subject_path,
+                commitment_digest,
             )
     return list(deduped.values())
 
@@ -209,23 +245,65 @@ def _claim_section_rows(
 ) -> list[tuple[object, ...]]:
     """Each live Claim's citations of a workspace section, from the citation index.
 
-    One batched join selects the citations of workspace Captures (the
+    Batched indexed lookups select the citations of workspace Captures (the
     foreign-source selector); only those envelopes are opened, for their
     heading-path label. A Procedure's Claims cite provider Captures, so their
     settle path opens none.
     """
 
-    cited = select_in(
+    live_subjects = {
+        str(identity): str(subject_path)
+        for identity, subject_path in select_in(
+            connection,
+            "SELECT identity, subject_path FROM claims "
+            "WHERE lifecycle = 'live' AND identity IN ({})",
+            claims,
+        )
+    }
+    if not live_subjects:
+        return []
+    uses = select_in(
         connection,
-        "SELECT u.owner_key,u.capture_digest,u.role,k.subject_path,c.observed_at_us "
-        "FROM citation_uses u JOIN claims k ON k.identity=u.owner_key "
-        "JOIN captures c ON c.capture_digest=u.capture_digest "
-        "JOIN source_references s ON s.source_ref_key=c.source_ref_key "
-        "WHERE u.owner_kind='Claim' AND k.lifecycle='live' AND s.selector_type=? "
-        "AND u.owner_key IN ({})",
-        claims,
-        prefix=(FOREIGN_SOURCE_SELECTOR_TYPE,),
+        "SELECT owner_key, capture_digest, role FROM citation_uses "
+        "WHERE owner_kind = 'Claim' AND owner_key IN ({})",
+        list(live_subjects),
     )
+    if not uses:
+        return []
+    capture_digests = sorted({str(row[1]) for row in uses})
+    captures = {
+        str(digest): (None if ref_key is None else str(ref_key), observed)
+        for digest, ref_key, observed in select_in(
+            connection,
+            "SELECT capture_digest, source_ref_key, observed_at_us "
+            "FROM captures WHERE capture_digest IN ({})",
+            capture_digests,
+        )
+    }
+    ref_keys = sorted({ref_key for ref_key, _obs in captures.values() if ref_key is not None})
+    if not ref_keys:
+        return []
+    foreign_refs = {
+        str(row[0])
+        for row in select_in(
+            connection,
+            "SELECT source_ref_key FROM source_references "
+            "WHERE selector_type = ? AND source_ref_key IN ({})",
+            ref_keys,
+            prefix=(FOREIGN_SOURCE_SELECTOR_TYPE,),
+        )
+    }
+    if not foreign_refs:
+        return []
+    cited: list[tuple[str, str, str, str, Any]] = []
+    for owner_key, capture_digest, role in uses:
+        cap = captures.get(str(capture_digest))
+        if cap is None or cap[0] not in foreign_refs:
+            continue
+        owner_text = str(owner_key)
+        cited.append(
+            (owner_text, str(capture_digest), str(role), live_subjects[owner_text], cap[1])
+        )
     sections: dict[str, tuple[str, tuple[str, ...], str] | None] = {}
     rows: list[tuple[object, ...]] = []
     for owner, capture, role, subject_path, observed in cited:

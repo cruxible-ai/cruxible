@@ -712,37 +712,62 @@ def refresh_stale_based_on_pins(
         ordered,
     )
     chunk_size = 500
+    candidate_pins: set[tuple[str, str, str | None]] = set()
     for start in range(0, len(ordered), chunk_size):
         chunk = ordered[start : start + chunk_size]
         placeholders = ",".join("?" for _ in chunk)
-        connection.execute(
-            "INSERT OR IGNORE INTO stale_based_on_pins(source_identity, target_identity) "
-            "SELECT DISTINCT p.source_identity, p.target_identity "
-            "FROM pins p "
-            "JOIN claims src ON src.identity = p.source_identity "
-            "LEFT JOIN claims tgt ON tgt.identity = p.target_identity "
-            f"WHERE p.source_identity IN ({placeholders}) "
-            "  AND p.edge_kind = 'required_pin' "
-            "  AND p.pin_role = ? "
-            "  AND p.target_identity IS NOT NULL "
-            "  AND src.lifecycle = 'live' "
-            "  AND (tgt.identity IS NULL OR tgt.lifecycle != 'live' "
-            "       OR tgt.artifact_digest != p.target_digest)",
+        for row in connection.execute(
+            "SELECT DISTINCT source_identity, target_identity, target_digest "
+            "FROM pins "
+            f"WHERE source_identity IN ({placeholders}) "
+            "  AND edge_kind = 'required_pin' "
+            "  AND pin_role = ? "
+            "  AND target_identity IS NOT NULL",
             (*chunk, BASED_ON_CLAIM_PIN_ROLE),
-        )
-        connection.execute(
-            "INSERT OR IGNORE INTO stale_based_on_pins(source_identity, target_identity) "
-            "SELECT DISTINCT p.source_identity, p.target_identity "
-            "FROM pins p INDEXED BY pins_by_target "
-            "JOIN claims src ON src.identity = p.source_identity "
-            "LEFT JOIN claims tgt ON tgt.identity = p.target_identity "
-            f"WHERE p.target_identity IN ({placeholders}) "
-            "  AND p.edge_kind = 'required_pin' "
-            "  AND p.pin_role = ? "
-            "  AND src.lifecycle = 'live' "
-            "  AND (tgt.identity IS NULL OR tgt.lifecycle != 'live' "
-            "       OR tgt.artifact_digest != p.target_digest)",
+        ):
+            candidate_pins.add((str(row[0]), str(row[1]), None if row[2] is None else str(row[2])))
+        for row in connection.execute(
+            "SELECT DISTINCT source_identity, target_identity, target_digest "
+            "FROM pins INDEXED BY pins_by_target "
+            f"WHERE target_identity IN ({placeholders}) "
+            "  AND edge_kind = 'required_pin' "
+            "  AND pin_role = ?",
             (*chunk, BASED_ON_CLAIM_PIN_ROLE),
+        ):
+            candidate_pins.add((str(row[0]), str(row[1]), None if row[2] is None else str(row[2])))
+    if not candidate_pins:
+        return
+    claim_ids = sorted(
+        {src for src, _t, _d in candidate_pins} | {tgt for _s, tgt, _d in candidate_pins}
+    )
+    claims_meta: dict[str, tuple[str, str]] = {}
+    for start in range(0, len(claim_ids), chunk_size):
+        chunk = claim_ids[start : start + chunk_size]
+        placeholders = ",".join("?" for _ in chunk)
+        for row in connection.execute(
+            f"SELECT identity, lifecycle, artifact_digest FROM claims WHERE identity IN ({placeholders})",
+            chunk,
+        ):
+            claims_meta[str(row[0])] = (str(row[1]), str(row[2]))
+    stale_pairs = sorted(
+        {
+            (src, tgt)
+            for src, tgt, digest in candidate_pins
+            if (src_meta := claims_meta.get(src)) is not None
+            and src_meta[0] == "live"
+            and (
+                (tgt_meta := claims_meta.get(tgt)) is None
+                or tgt_meta[0] != "live"
+                or tgt_meta[1] != digest
+            )
+        }
+    )
+    if stale_pairs:
+        insert_rows(
+            connection,
+            "stale_based_on_pins(source_identity, target_identity)",
+            stale_pairs,
+            verb="INSERT OR IGNORE",
         )
 
 
