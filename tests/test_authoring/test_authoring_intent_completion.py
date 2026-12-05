@@ -96,7 +96,7 @@ def test_finished_receipt_is_compact_and_omits_full_payload(tmp_path: Path) -> N
     assert receipt_path.is_file()
     raw = receipt_path.read_bytes()
     decoded = json.loads(raw)
-    assert decoded["tag"] == "cruxible-authoring-finished-receipt-v1"
+    assert decoded["tag"] == "cruxible-authoring-finished-receipt-v2"
     assert "payload" not in decoded
     assert "last_preflight" not in decoded
     assert decoded["payload_digest"].startswith("sha256:")
@@ -107,6 +107,49 @@ def test_finished_receipt_is_compact_and_omits_full_payload(tmp_path: Path) -> N
     assert receipt is not None
     assert receipt.intent_id == intent_id
     assert receipt.candidate_status.state == "accepted"
+
+    # Legacy pre-release v1 receipt (no compressed_payload_base64) verifies on direct
+    # read and treats GET/retry as expired (None) instead of raising store corruption.
+    from cruxible_client.contracts.canonical import Sha256Value, canonical_bytes, typed_digest
+    from cruxible_core.authoring.store import (
+        AUTHORING_FINISHED_RECEIPT_V1_DIGEST_DOMAIN,
+        FinishedAuthoringIntentReceiptV1,
+    )
+
+    v1_body = {
+        k: v
+        for k, v in decoded.items()
+        if k
+        not in {
+            "tag",
+            "receipt_digest",
+            "compressed_payload_base64",
+            "change_set_claim_identities",
+        }
+    }
+    v1_digest = typed_digest(
+        Sha256Value, AUTHORING_FINISHED_RECEIPT_V1_DIGEST_DOMAIN, v1_body
+    ).tagged
+    v1_receipt = FinishedAuthoringIntentReceiptV1.model_validate(
+        {**v1_body, "tag": "cruxible-authoring-finished-receipt-v1", "receipt_digest": v1_digest}
+    )
+    v1_id = "AIT-" + "9" * 32
+    v1_body["intent_id"] = v1_id
+    v1_digest = typed_digest(
+        Sha256Value, AUTHORING_FINISHED_RECEIPT_V1_DIGEST_DOMAIN, v1_body
+    ).tagged
+    v1_receipt = FinishedAuthoringIntentReceiptV1.model_validate(
+        {**v1_body, "tag": "cruxible-authoring-finished-receipt-v1", "receipt_digest": v1_digest}
+    )
+    v1_path = _exhaust(instance) / ".finished" / f"{v1_id}.json"
+    v1_path.write_bytes(canonical_bytes(v1_receipt.model_dump(mode="json")) + b"\n")
+    assert isinstance(
+        coordinator.store.read_finished_receipt(v1_id), FinishedAuthoringIntentReceiptV1
+    )
+    from cruxible_core.authoring.store import AuthoringIntentRefused
+
+    with pytest.raises(AuthoringIntentRefused, match="intent_not_found"):
+        coordinator.store.get(v1_id, actor_id=ACTOR.actor_id)
 
     # Rehydrated intent passes full wire validation on both get and retry submit.
     from cruxible_client.contracts.authoring.models import (

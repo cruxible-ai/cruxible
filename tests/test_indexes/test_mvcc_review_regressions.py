@@ -591,3 +591,59 @@ def test_a6_pragma_query_only_does_not_poison_pooled_connection(
         assert conn_b.execute("SELECT count(*) FROM overlay_probe_pool").fetchone()[0] == 0
     finally:
         pool.close()
+
+
+def test_recheck2a_retained_commit_cursor_cursor_executescript_and_scope_trust_epoch(
+    tmp_path: Path,
+) -> None:
+    """Re-Check 2A A1, A4, A6: retained COMMIT cursor, cursor.executescript, scope epoch."""
+    import os
+
+    from cruxible_client.contracts.errors import ProjectionIntegrityError
+    from cruxible_core.indexes.mvcc import mvcc_database_path
+
+    instance, _owner = seed_write_surface(tmp_path)
+    _write(instance, _set(WI1, "title", "before"))
+    gen1 = instance.accepted_coordinate()
+
+    # A1: retaining cursor returned by conn.execute("COMMIT") must still read "before".
+    with instance.bind_accepted_projection(gen1) as handle1:
+        conn1 = handle1.typed.connection
+        assert isinstance(conn1, MVCCReadConnection)
+        retained_cur = conn1.execute("COMMIT")
+        _write(instance, _set(WI1, "title", "after"))
+        sql = "SELECT literal_text FROM claims WHERE predicate = ?"
+        assert [row[0] for row in conn1.execute(sql, (f"{KIND}.title",)).fetchall()] == ["before"]
+        assert [row[0] for row in retained_cur.execute(sql, (f"{KIND}.title",)).fetchall()] == [
+            "before"
+        ]
+
+    # A6: conn.cursor().executescript("PRAGMA query_only=ON") must poison pool reuse.
+    gen2 = instance.accepted_coordinate()
+    with instance.bind_accepted_projection(gen2) as handle2:
+        conn2 = handle2.typed.connection
+        assert isinstance(conn2, MVCCReadConnection)
+        conn2.cursor().executescript("PRAGMA query_only=ON")
+        assert conn2.is_pool_clean_for_reuse() is False
+
+    # A4: within one projection_scope, same-inode stamp drift must not reuse an epoch-1 handle.
+    db_path = mvcc_database_path(instance.root / "projections")
+    with instance.projection_scope():
+        with instance.bind_accepted_projection(gen1) as hist1:
+            hist1_conn = hist1.typed.connection
+            assert isinstance(hist1_conn, MVCCReadConnection)
+            epoch_before = hist1_conn._trust_epoch  # noqa: SLF001
+        st = db_path.stat()
+        new_ns = st.st_mtime_ns + 5_000_000_000
+        os.utime(db_path, ns=(st.st_atime_ns, new_ns))
+        with instance.bind_accepted_projection(gen2) as head_h:
+            head_conn = head_h.typed.connection
+            assert isinstance(head_conn, MVCCReadConnection)
+            assert head_conn._trust_epoch > epoch_before  # noqa: SLF001
+        with instance.bind_accepted_projection(gen1) as hist2:
+            hist2_conn = hist2.typed.connection
+            assert isinstance(hist2_conn, MVCCReadConnection)
+            assert hist2_conn is not hist1_conn
+            assert hist2_conn._trust_epoch > epoch_before  # noqa: SLF001
+        with pytest.raises(ProjectionIntegrityError):
+            hist1.require_source_authentication()

@@ -3312,6 +3312,14 @@ class PlaybillInstance:
         )
         reused = pool.take(key)
         if reused is not None:
+            from cruxible_core.indexes.mvcc import MVCCReadConnection
+
+            if isinstance(reused.typed.connection, MVCCReadConnection) and (
+                not reused.typed.connection.is_trust_epoch_current()
+            ):
+                reused.close()
+                reused = None
+        if reused is not None:
             # Still one accepted generation: refused exactly as a fresh bind is.
             # Within one recovered epoch the answer cannot change, so a request
             # re-verifies a reused coordinate once per epoch, not once per lookup.
@@ -3550,8 +3558,11 @@ class PlaybillInstance:
             head_sequence = recovered.head.sequence
             cutoff = head_sequence - max(self.retention.generations, 2)
             first_pass = self._evicted_through is None
+            orphan_mvcc_gens: dict[str, int] = {}
             if self._evicted_through is None:
-                candidates = self._listed_beyond(directory, recovered, cutoff)
+                candidates = self._listed_beyond(
+                    directory, recovered, cutoff, orphan_mvcc_gens=orphan_mvcc_gens
+                )
             else:
                 candidates = {
                     self._manifest_name_for(_generation_at(recovered, sequence), directory): (
@@ -3587,7 +3598,13 @@ class PlaybillInstance:
                     # "held_elsewhere": gets one deferred retry on a later
                     # acceptance (clearing transient fork->exec holds), and if
                     # still held outside this process waits for the next open.
-                    outcome = evict_or_wait(directory, name, sequence, freed=freed)
+                    outcome = evict_or_wait(
+                        directory,
+                        name,
+                        sequence,
+                        freed=freed,
+                        mvcc_gen=orphan_mvcc_gens.get(name),
+                    )
                     if outcome == "evicted":
                         evicted.append(name)
                     elif outcome == "held_elsewhere" and name not in retried_elsewhere:
@@ -3619,7 +3636,12 @@ class PlaybillInstance:
             run()
 
     def _listed_beyond(
-        self, directory: Path, recovered: RecoveredInstanceState, cutoff: int
+        self,
+        directory: Path,
+        recovered: RecoveredInstanceState,
+        cutoff: int,
+        *,
+        orphan_mvcc_gens: dict[str, int] | None = None,
     ) -> dict[str, int]:
         """The first pass in a process: every accepted manifest at or before the cutoff."""
 
@@ -3636,12 +3658,14 @@ class PlaybillInstance:
             if sequence is not None and sequence <= cutoff:
                 found[name] = sequence
         if has_mvcc_database(directory):
-            from cruxible_core.indexes.mvcc import mvcc_generations_beyond
+            from cruxible_core.indexes.mvcc import mvcc_generations_beyond_with_gens
 
-            for name, sequence in mvcc_generations_beyond(
+            for name, (sequence, mvcc_gen) in mvcc_generations_beyond_with_gens(
                 directory, cutoff_sequence=cutoff, by_oid=by_oid
             ).items():
                 found.setdefault(name, sequence)
+                if orphan_mvcc_gens is not None:
+                    orphan_mvcc_gens[name] = mvcc_gen
         return found
 
     def _housekeeping(self, step: str, run: Callable[[], object]) -> None:

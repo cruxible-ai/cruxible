@@ -113,22 +113,33 @@ def _resolve_in_inventory(
     links: dict[str, str],
 ) -> str | None:
     dirs = _inventory_dirs(files, links)
-    current = _normalize_rel_path(start_dir, rel_expr, existing_dirs=dirs)
-    if current is None or not current:
-        return None
-    seen: set[str] = set()
+    stack = [part for part in start_dir.split("/") if part]
+    pending = list(rel_expr.split("/"))
     hops = 0
-    while current in links:
-        if current in seen or hops >= _MAX_SYMLINK_DEPTH:
-            return None
-        seen.add(current)
-        hops += 1
-        parent_dir = current.rsplit("/", 1)[0] if "/" in current else ""
-        next_path = _normalize_rel_path(parent_dir, links[current], existing_dirs=dirs)
-        if next_path is None or not next_path:
-            return None
-        current = next_path
-    return current if current in files else None
+    seen_targets: set[tuple[str, tuple[str, ...]]] = set()
+    while pending:
+        part = pending.pop(0)
+        if part in {"", "."}:
+            continue
+        if part == "..":
+            if not stack:
+                return None
+            if "/".join(stack) not in dirs:
+                return None
+            stack.pop()
+            continue
+        stack.append(part)
+        current = "/".join(stack)
+        if current in links:
+            state = (current, tuple(pending))
+            if state in seen_targets or hops >= _MAX_SYMLINK_DEPTH:
+                return None
+            seen_targets.add(state)
+            hops += 1
+            stack.pop()
+            pending = [*links[current].split("/"), *pending]
+    final = "/".join(stack)
+    return final if final in files else None
 
 
 def _extract_cstr(buf: bytes, offset: int, limit: int) -> str:

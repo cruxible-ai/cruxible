@@ -1267,6 +1267,7 @@ def _prepare_installation(
                 }
             ),
         )
+        record_installation_index(directory.parent, directory.name, provider)
     return _PreparedInstallation(document, provider, configured, deployment, rewrite_prepared)
 
 
@@ -1384,6 +1385,7 @@ def _install_locked(
                     }
                 ),
             )
+            record_installation_index(directory.parent, directory.name, provider)
         proposal_id = candidate_digest = None
         # ``registered``: the build is accepted; ``landed``: nothing this install
         # proposes (the build, and with ``move`` the Lines moved to it) is pending.
@@ -1909,6 +1911,84 @@ def _installation_matches_candidates(
     return False
 
 
+def _build_index_key(build_name: str) -> str:
+    return hashlib.sha256(build_name.removeprefix("Provider:").encode("utf-8")).hexdigest()
+
+
+def record_installation_index(install_root: Path, install_id: str, provider: ProviderAny) -> None:
+    """Write lightweight ``.by-lock`` and ``.by-build`` markers for bounded GC."""
+
+    if not _is_safe_dirname(install_id):
+        return
+    build_dir = install_root / ".by-build" / _build_index_key(provider.identity.name)
+    with suppress(OSError):
+        build_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        (build_dir / install_id).write_bytes(b"")
+    runtime = getattr(provider, "runtime_artifact", None)
+    local_env = getattr(runtime, "local_env", None)
+    if local_env is not None:
+        lock_hex = str(local_env.lock_sha256).removeprefix("sha256:")
+        if _is_safe_dirname(lock_hex):
+            lock_dir = install_root / ".by-lock" / lock_hex
+            with suppress(OSError):
+                lock_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                (lock_dir / install_id).write_bytes(b"")
+
+
+def _remove_installation_index(
+    install_root: Path, install_id: str, saved: Mapping[str, Any]
+) -> None:
+    provider_doc = saved.get("provider")
+    if isinstance(provider_doc, Mapping):
+        identity = provider_doc.get("identity")
+        if isinstance(identity, Mapping):
+            name = identity.get("name")
+            if isinstance(name, str) and name:
+                with suppress(OSError):
+                    (install_root / ".by-build" / _build_index_key(name) / install_id).unlink(
+                        missing_ok=True
+                    )
+    for lock_hex in _installation_lock_hashes(saved):
+        if _is_safe_dirname(lock_hex):
+            with suppress(OSError):
+                (install_root / ".by-lock" / lock_hex / install_id).unlink(missing_ok=True)
+
+
+def _indexed_candidate_install_dirs(
+    install_root: Path,
+    *,
+    lock_hashes: Collection[str],
+    build_names: Collection[str],
+) -> list[Path]:
+    ids: set[str] = set()
+    by_lock = install_root / ".by-lock"
+    if by_lock.is_dir() and not by_lock.is_symlink():
+        for lock_hex in lock_hashes:
+            if not _is_safe_dirname(lock_hex):
+                continue
+            bucket = by_lock / lock_hex
+            if bucket.is_dir() and not bucket.is_symlink():
+                with suppress(OSError):
+                    for item in bucket.iterdir():
+                        if _is_safe_dirname(item.name):
+                            ids.add(item.name)
+    by_build = install_root / ".by-build"
+    if by_build.is_dir() and not by_build.is_symlink():
+        for build_name in build_names:
+            bucket = by_build / _build_index_key(build_name)
+            if bucket.is_dir() and not bucket.is_symlink():
+                with suppress(OSError):
+                    for item in bucket.iterdir():
+                        if _is_safe_dirname(item.name):
+                            ids.add(item.name)
+    out: list[Path] = []
+    for install_id in sorted(ids):
+        candidate = install_root / install_id
+        if candidate.exists() or candidate.is_symlink():
+            out.append(candidate)
+    return out
+
+
 def _sweep_instance_installations(
     instance: PlaybillInstance,
     refs: _ProviderReferences,
@@ -1955,6 +2035,12 @@ def _sweep_instance_installations(
             candidate = install_root / raw_id
             if candidate.exists() or candidate.is_symlink():
                 entries.append(candidate)
+    elif bounded_by_keys:
+        entries = _indexed_candidate_install_dirs(
+            install_root,
+            lock_hashes=allowed_locks,
+            build_names=allowed_builds,
+        )
     else:
         entries = sorted(
             (item for item in install_root.iterdir() if not item.name.startswith(".")),
@@ -2049,6 +2135,7 @@ def _sweep_instance_installations(
             entry_locks = _installation_lock_hashes(saved)
             size = directory_size_bytes(entry)
             shutil.rmtree(entry)
+            _remove_installation_index(install_root, entry.name, saved)
             reclaimed += size
             removed.append(entry)
             removed_locks.extend(entry_locks)
@@ -2159,12 +2246,27 @@ def service_gc_provider_custody(
             skipped_reason="active_provider_leases",
         )
 
+    def _recheck_env_referenced(lock_hex: str, env_dirname: str) -> bool:
+        if _has_active_provider_leases(operator):
+            return True
+        fresh_shared = _resolve_shared_instances(instance, operator, extra_instances)
+        if fresh_shared is None:
+            return True
+        for inst in fresh_shared:
+            fresh_refs = _collect_instance_provider_refs(inst)
+            if fresh_refs is None:
+                return True
+            if lock_hex in fresh_refs.lock_hashes or (lock_hex, env_dirname) in fresh_refs.env_keys:
+                return True
+        return False
+
     env_report = sweep_unreferenced_provider_environments(
         operator.state_root / "provider-environments",
         retained_env_keys=shared_refs.env_keys,
         retained_lock_hashes=shared_refs.lock_hashes,
         candidate_lock_hashes=env_candidates,
         has_active_leases=False,
+        recheck_referenced=_recheck_env_referenced,
     )
     return ProviderCustodyGcReport(
         removed_installations=removed_installs,

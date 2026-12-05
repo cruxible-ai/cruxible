@@ -997,23 +997,47 @@ class _MVCCReadCursor:
     def execute(self, sql: str, parameters: Any = (), /) -> _MVCCReadCursor:
         self._owner._ensure_snapshot_pinned()
         self._owner._note_sql(sql)
-        self._cursor.execute(
-            rewrite_mvcc_read_sql(
-                sql, base_prefix=self._owner._base_prefix, rewrite_left_join=True
-            ),
-            parameters,
-        )
+        try:
+            self._cursor.execute(
+                rewrite_mvcc_read_sql(
+                    sql, base_prefix=self._owner._base_prefix, rewrite_left_join=True
+                ),
+                parameters,
+            )
+        finally:
+            self._owner._downgrade_if_transaction_ended()
         return self
 
     def executemany(self, sql: str, seq_of_parameters: Iterable[Any], /) -> _MVCCReadCursor:
         self._owner._ensure_snapshot_pinned()
         self._owner._note_sql(sql)
-        self._cursor.executemany(
-            rewrite_mvcc_read_sql(
-                sql, base_prefix=self._owner._base_prefix, rewrite_left_join=True
-            ),
-            seq_of_parameters,
-        )
+        try:
+            self._cursor.executemany(
+                rewrite_mvcc_read_sql(
+                    sql, base_prefix=self._owner._base_prefix, rewrite_left_join=True
+                ),
+                seq_of_parameters,
+            )
+        finally:
+            self._owner._downgrade_if_transaction_ended()
+        return self
+
+    def executescript(self, sql_script: str, /) -> _MVCCReadCursor:
+        self._owner._ensure_snapshot_pinned()
+        self._owner._dirty_temp = True
+        for statement in _split_sql_statements(sql_script):
+            self._owner._ensure_snapshot_pinned()
+            self._owner._note_sql(statement)
+            try:
+                self._cursor.execute(
+                    rewrite_mvcc_read_sql(
+                        statement,
+                        base_prefix=self._owner._base_prefix,
+                        rewrite_left_join=True,
+                    )
+                )
+            finally:
+                self._owner._downgrade_if_transaction_ended()
         return self
 
     def __iter__(self) -> Iterator[Any]:
@@ -1060,6 +1084,10 @@ class MVCCReadConnection:
         self._expected_temp_count = expected_temp_count
         self._snapshot_open = snapshot_open
         self._pool_key = pool_key
+        self._dir_key = pool_key[0] if pool_key is not None else _dir_key(db_path.parent)
+        self._trust_epoch = (
+            pool_key[3] if pool_key is not None else _current_trust_epoch_by_key(self._dir_key)
+        )
         self._base_prefix = "temp."
         self._overlay_active = False
         self._dirty_temp = False
@@ -1091,6 +1119,20 @@ class MVCCReadConnection:
             self._expected_temp_count = count
         self._head_fast_path = False
         self._pool_key = None
+
+    def _downgrade_if_transaction_ended(self) -> None:
+        if (
+            not self._closed
+            and self._head_fast_path
+            and self._snapshot_open
+            and not self._raw.in_transaction
+        ):
+            self._snapshot_open = False
+            self._downgrade_to_temporal_views()
+
+    def is_trust_epoch_current(self) -> bool:
+        """Return True iff this connection's directory trust epoch is still current."""
+        return not self._closed and self._trust_epoch == _current_trust_epoch_by_key(self._dir_key)
 
     def _ensure_snapshot_pinned(self) -> None:
         """Guarantee head-fast-path views never read without an open WAL snapshot."""
@@ -1127,23 +1169,31 @@ class MVCCReadConnection:
     def row_factory(self, value: Any) -> None:
         self._raw.row_factory = value
 
-    def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
+    def execute(self, sql: str, parameters: Any = (), /) -> _MVCCReadCursor:
         self._ensure_snapshot_pinned()
         self._note_sql(sql)
-        return self._raw.execute(
-            rewrite_mvcc_read_sql(sql, base_prefix=self._base_prefix, rewrite_left_join=True),
-            parameters,
-        )
+        try:
+            cursor = self._raw.execute(
+                rewrite_mvcc_read_sql(sql, base_prefix=self._base_prefix, rewrite_left_join=True),
+                parameters,
+            )
+        finally:
+            self._downgrade_if_transaction_ended()
+        return _MVCCReadCursor(cursor, self)
 
-    def executemany(self, sql: str, seq_of_parameters: Iterable[Any], /) -> sqlite3.Cursor:
+    def executemany(self, sql: str, seq_of_parameters: Iterable[Any], /) -> _MVCCReadCursor:
         self._ensure_snapshot_pinned()
         self._note_sql(sql)
-        return self._raw.executemany(
-            rewrite_mvcc_read_sql(sql, base_prefix=self._base_prefix, rewrite_left_join=True),
-            seq_of_parameters,
-        )
+        try:
+            cursor = self._raw.executemany(
+                rewrite_mvcc_read_sql(sql, base_prefix=self._base_prefix, rewrite_left_join=True),
+                seq_of_parameters,
+            )
+        finally:
+            self._downgrade_if_transaction_ended()
+        return _MVCCReadCursor(cursor, self)
 
-    def executescript(self, sql_script: str, /) -> sqlite3.Cursor:
+    def executescript(self, sql_script: str, /) -> _MVCCReadCursor:
         # Execute statement by statement to preserve an open WAL read snapshot
         # (sqlite3.Connection.executescript issues an implicit COMMIT first).
         self._ensure_snapshot_pinned()
@@ -1152,12 +1202,15 @@ class MVCCReadConnection:
         for statement in _split_sql_statements(sql_script):
             self._ensure_snapshot_pinned()
             self._note_sql(statement)
-            cursor.execute(
-                rewrite_mvcc_read_sql(
-                    statement, base_prefix=self._base_prefix, rewrite_left_join=True
+            try:
+                cursor.execute(
+                    rewrite_mvcc_read_sql(
+                        statement, base_prefix=self._base_prefix, rewrite_left_join=True
+                    )
                 )
-            )
-        return cursor
+            finally:
+                self._downgrade_if_transaction_ended()
+        return _MVCCReadCursor(cursor, self)
 
     def cursor(self) -> _MVCCReadCursor:
         return _MVCCReadCursor(self._raw.cursor(), self)
@@ -3889,13 +3942,13 @@ def _manifest_name_from_generation_row(
     return projection_manifest_name(req)
 
 
-def mvcc_generations_beyond(
+def mvcc_generations_beyond_with_gens(
     publication_directory: Path,
     *,
     cutoff_sequence: int,
     by_oid: Mapping[str, int] | None = None,
-) -> dict[str, int]:
-    """Return ``{manifest_name: sequence}`` for retained SQLite generations at or before cutoff.
+) -> dict[str, tuple[int, int]]:
+    """Return ``{manifest_name: (sequence, mvcc_gen)}`` for retained rows at or before cutoff.
 
     Allows cold retention passes to reconcile orphaned ``main.generations`` rows
     whose manifest file was already unlinked before a crash.
@@ -3917,9 +3970,9 @@ def mvcc_generations_beyond(
         return {}
     finally:
         raw.close()
-    found: dict[str, int] = {}
+    found: dict[str, tuple[int, int]] = {}
     for (
-        _gen,
+        gen,
         raw_seq,
         inst_id,
         fmt,
@@ -3945,8 +3998,23 @@ def mvcc_generations_beyond(
             compiler_digest=str(comp_digest),
             schema_version=int(schema_ver),
         )
-        found[mname] = seq
+        found[mname] = (seq, int(gen))
     return found
+
+
+def mvcc_generations_beyond(
+    publication_directory: Path,
+    *,
+    cutoff_sequence: int,
+    by_oid: Mapping[str, int] | None = None,
+) -> dict[str, int]:
+    """Return ``manifest_name -> sequence`` for retained MVCC rows at or before cutoff."""
+    return {
+        name: seq
+        for name, (seq, _gen) in mvcc_generations_beyond_with_gens(
+            publication_directory, cutoff_sequence=cutoff_sequence, by_oid=by_oid
+        ).items()
+    }
 
 
 def mvcc_generation_for_manifest_name(

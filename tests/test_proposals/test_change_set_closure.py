@@ -403,8 +403,6 @@ def test_detailed_review_render_with_body_redactions_and_withheld_creates_delete
     tmp_path: Path,
 ) -> None:
     """B5: body redactions do not suppress create/delete fields, and withheld detail is explicit."""
-    from types import SimpleNamespace
-
     instance, _owner = initialize_local(tmp_path)
     base = instance.accepted_coordinate()
     ct = claim_type("project.work_item.note")
@@ -442,7 +440,10 @@ def test_detailed_review_render_with_body_redactions_and_withheld_creates_delete
     assert '"project.work_item.note"' in rendered
 
     # 2. When detail is withheld due to redaction on a create or delete member,
-    #    render the actual create/delete disposition and state detail is withheld.
+    #    real ProposalReview.model_validate accepts `withheld` and renders disposition + notice.
+    from cruxible_client.contracts.capture_reads import BodyRestricted
+    from cruxible_core.service.proposals.review import ProposalReview
+
     deleted_member = created_member.model_copy(
         update={
             "path": "claim-types/project.work_item/deleted.json",
@@ -452,14 +453,21 @@ def test_detailed_review_render_with_body_redactions_and_withheld_creates_delete
             "semantic_delta": (),
         }
     )
-    withheld_review = SimpleNamespace(
-        **{
-            **{name: getattr(review, name) for name in type(review).model_fields},
-            "members": (created_member, deleted_member),
-            "withheld": {"kind": "restricted_captures", "captures": ["CAP-1"]},
-        }
+    notice = BodyRestricted(
+        capture_digests=("sha256:" + "a" * 64,),
+        capture_kinds=("CaptureKind:sec.restricted",),
     )
-    rendered_withheld = render_playbill_proposal_review(withheld_review)  # type: ignore[arg-type]
+    raw_withheld = {
+        **review.model_dump(mode="json"),
+        "members": [
+            created_member.model_dump(mode="json"),
+            deleted_member.model_dump(mode="json"),
+        ],
+        "withheld": notice.model_dump(mode="json"),
+    }
+    withheld_review = ProposalReview.model_validate(raw_withheld)
+    assert withheld_review.withheld is not None
+    rendered_withheld = render_playbill_proposal_review(withheld_review)
     assert "(no semantic field changes)" not in rendered_withheld
     assert "(create; semantic field detail withheld due to redaction)" in rendered_withheld
     assert "(delete; semantic field detail withheld due to redaction)" in rendered_withheld

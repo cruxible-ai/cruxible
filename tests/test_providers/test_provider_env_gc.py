@@ -129,6 +129,7 @@ def _materialize_fake_custody(
         },
     }
     (install_dir / "prepared.json").write_text(json.dumps(prepared_payload))
+    service.record_installation_index(install_dir.parent, install_id, build)
     return env_dir, install_dir
 
 
@@ -780,6 +781,15 @@ def test_settlement_gc_is_bounded_to_affected_provider_and_caches_non_provider_p
         tree[path] = render_provider(a_new)
         return tree, (path,), a_new
 
+    beta_prepared_reads: list[Path] = []
+    orig_read_bytes = Path.read_bytes
+
+    def spy_read_bytes(self: Path) -> bytes:
+        if self == b_old_inst / "prepared.json":
+            beta_prepared_reads.append(self)
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", spy_read_bytes)
     monkeypatch.setattr(service, "sweep_unreferenced_provider_environments", spy_sweep)
     monkeypatch.setattr(ProposalEvidenceStore, "read_candidate", spy_read_candidate)
     monkeypatch.setattr(service, "_definition_changes", definition_changes_a)
@@ -815,3 +825,44 @@ def test_settlement_gc_is_bounded_to_affected_provider_and_caches_non_provider_p
     assert b_old_inst.is_dir()
     # Non-provider open proposal did NOT trigger full read_candidate() parsing.
     assert non_prov_digest not in full_reads
+    # B4: unrelated beta/prepared.json was NEVER read during alpha's bounded GC.
+    assert beta_prepared_reads == []
+
+
+def test_recheck_under_use_lock_prevents_gc_deleting_newly_admitted_env(
+    tmp_path: Path,
+) -> None:
+    """B3: env admitted between ref collection and LOCK_EX acquisition is preserved."""
+    state_root = tmp_path / "state"
+    cache_root = state_root / "provider-environments"
+    instance = _init(tmp_path / "inst-recheck")
+    operator = _fake_operator(state_root)
+    build, lock_hex, mat_hex, dep = _distinct_build(
+        tag_char="8", version="1.0.0", provider_id="raced"
+    )
+    env_dir, _ = _materialize_fake_custody(
+        instance,
+        state_root,
+        build=build,
+        lock_hex=lock_hex,
+        mat_hex=mat_hex,
+        deployment_digest=dep,
+        install_id="8" * 64,
+    )
+
+    # Simulate GC pausing after collecting empty refs, then proposal being admitted before LOCK_EX.
+    def admit_and_recheck(lk: str, env_name: str) -> bool:
+        _propose_build(instance, build, suffix="raced", activate=False)
+        fresh = service._collect_instance_provider_refs(instance)  # noqa: SLF001
+        assert fresh is not None
+        return lk in fresh.lock_hashes or (lk, env_name) in fresh.env_keys
+
+    report = sweep_unreferenced_provider_environments(
+        cache_root,
+        retained_env_keys=(),
+        candidate_lock_hashes=(lock_hex,),
+        recheck_referenced=admit_and_recheck,
+    )
+    assert env_dir.is_dir()
+    assert env_dir not in report.removed_environments
+    assert operator is not None

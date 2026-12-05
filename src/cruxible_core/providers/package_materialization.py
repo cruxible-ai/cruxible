@@ -13,7 +13,7 @@ import platform
 import shutil
 import subprocess
 import sys
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -966,6 +966,7 @@ def sweep_unreferenced_provider_environments(
     retained_paths: Collection[Path] = (),
     candidate_lock_hashes: Collection[str] | None = None,
     has_active_leases: bool = False,
+    recheck_referenced: Callable[[str, str], bool] | None = None,
 ) -> ProviderEnvironmentGcReport:
     """Remove unreferenced environments under ``<cache_root>/raw-locks``.
 
@@ -1058,6 +1059,10 @@ def sweep_unreferenced_provider_environments(
                 except FileNotFoundError:
                     builder_fd = None
                 except OSError:
+                    kept += 1
+                    has_remaining_dirs = True
+                    continue
+                if recheck_referenced is not None and recheck_referenced(lock_dir.name, entry.name):
                     kept += 1
                     has_remaining_dirs = True
                     continue

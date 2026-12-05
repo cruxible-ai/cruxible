@@ -649,3 +649,23 @@ def test_v3_internal_alias_interpreter_preserves_v2_identity_digest(installation
     assert isinstance(verified, ProviderInstallationVerificationV2)
     assert verified.deployment_identity_digest == legacy_v2_digest
     assert bind(provider, replace(aliased, installation_verification=verified))
+
+
+def test_v4_loader_layout_follows_sealed_directory_symlink_alias(tmp_path: Path) -> None:
+    """R2: Mach-O dependency via sealed directory alias lib64 -> lib resolves inside runtime."""
+    from cruxible_core.providers.runtime_binary_layout import verify_shared_runtime_binary_layout
+
+    rt_root = tmp_path / "rt"
+    (rt_root / "bin").mkdir(parents=True)
+    (rt_root / "lib").mkdir()
+    interp = rt_root / "bin" / "python3.12"
+    lib = rt_root / "lib" / "libpython3.12.dylib"
+    interp.write_bytes(_minimal_macho64(dylibs=("@executable_path/../lib64/libpython3.12.dylib",)))
+    lib.write_bytes(_minimal_macho64())
+
+    verify_shared_runtime_binary_layout(
+        {"bin/python3.12": interp, "lib/libpython3.12.dylib": lib},
+        interpreter="bin/python3.12",
+        files={"bin/python3.12", "lib/libpython3.12.dylib"},
+        links={"lib64": "lib"},
+    )

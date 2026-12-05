@@ -973,7 +973,9 @@ class ProjectionHandle:
 
         if isinstance(self._connection, MVCCReadConnection):
             directory = self.index_path.parent
-            if not mvcc_stamp_check(directory, self.index_path):
+            if not self._connection.is_trust_epoch_current() or not mvcc_stamp_check(
+                directory, self.index_path
+            ):
                 raise ProjectionIntegrityError("bound typed projection file identity changed")
             if mvcc_is_source_authenticated(self._verification_identity):
                 return

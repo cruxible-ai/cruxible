@@ -23,6 +23,7 @@ from cruxible_client.contracts.candidates import (
     CandidateMemberLawEvidence,
     CandidateRecord,
 )
+from cruxible_client.contracts.capture_reads import BodyRestricted
 from cruxible_client.contracts.compiler_upgrade import (
     COMPILER_UPGRADE_PATH,
     CompilerUpgradeNotice,
@@ -195,6 +196,10 @@ class ProposalReview(_StrictReviewModel):
     prior_refusal_coverage: PriorRefusalCoverage | None = None
     # A compiler upgrade's one-way notice: what activating it means.
     compiler_upgrade: CompilerUpgradeNotice | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+    withheld: BodyRestricted | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
     )
