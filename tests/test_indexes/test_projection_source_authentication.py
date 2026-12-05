@@ -53,7 +53,8 @@ def _publication(tmp_path):
         "UPDATE subjects SET revision=100",
         "DELETE FROM subjects WHERE identity='Subject:test/dependent'",
         "UPDATE members SET byte_length=byte_length+1",
-        "DELETE FROM vocabulary_terms",
+        "INSERT INTO vocabulary_terms VALUES "
+        "('Claim:forged','subjects/test/anchor.json','alias','forged','forged')",
         "UPDATE tree_inventory SET file_count=0, byte_total=0",
     ],
 )

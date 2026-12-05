@@ -318,7 +318,7 @@ def test_claim_type_name_overlay_and_delta_match_cold_reconstruction(tmp_path):
 #: The one current physical schema pin. A schema change must deliberately
 #: move its version and this expected digest; no historical reader matrix.
 STORAGE_SCHEMA_DIGESTS = {
-    43: "17c4c8ec1cd400883a530c9289044da5d6cede2468c9b032eaeba100b22c15a3",
+    44: "7f320af04e8fc30403f0917dcae8aae0a471b995ed0d8f2ae2222a4ba527ed00",
 }
 
 
@@ -511,18 +511,23 @@ def test_predicate_scoped_claim_reads_seek_and_do_not_grow_with_other_key_claims
             )
             assert "claims_by_predicate" in plan, plan
             record_property("predicate_plan", plan)
-            for label, replacement in (
-                ("unhinted", ""),
-                ("literal", "INDEXED BY claims_by_literal_boolean"),
-            ):
-                alternative = statement.replace("INDEXED BY claims_by_predicate", replacement)
-                alternative_plan = " ".join(
-                    str(row[3])
-                    for row in connection.execute("EXPLAIN QUERY PLAN " + alternative, ("x",))
-                )
-                record_property(label + "_plan", alternative_plan)
-                if label == "literal":
-                    assert "SEARCH" in alternative_plan and "(predicate=?)" in alternative_plan
+            unhinted = statement.replace("INDEXED BY claims_by_predicate", "")
+            unhinted_plan = " ".join(
+                str(row[3]) for row in connection.execute("EXPLAIN QUERY PLAN " + unhinted, ("x",))
+            )
+            record_property("unhinted_plan", unhinted_plan)
+            assert "claims_by_predicate" in unhinted_plan and "(predicate=?" in unhinted_plan
+            # Literal indexes are partial (WHERE literal_* IS NOT NULL), so they
+            # cannot compete with unscoped predicate reads at all.
+            forced_literal = statement.replace(
+                "INDEXED BY claims_by_predicate", "INDEXED BY claims_by_literal_boolean"
+            )
+            try:
+                connection.execute("EXPLAIN QUERY PLAN " + forced_literal, ("x",))
+            except sqlite3.OperationalError:
+                pass
+            else:
+                raise AssertionError("partial boolean literal index matched an unscoped read")
     small, small_rows = _predicate_read_work(10, "claims_by_predicate")
     large, large_rows = _predicate_read_work(2000, "claims_by_predicate")
     record_property("predicate_vm_steps", str((small, large)))
@@ -533,18 +538,6 @@ def test_predicate_scoped_claim_reads_seek_and_do_not_grow_with_other_key_claims
         small,
         large,
     )
-
-    # The competing scalar index is a predicate seek too, but cannot use the
-    # lifecycle suffix without constraining its literal columns. Keep the
-    # dedicated index and its strict plan assertion rather than accepting ties.
-    literal_small, literal_small_rows = _predicate_read_work(10, "claims_by_literal_boolean")
-    literal_large, literal_large_rows = _predicate_read_work(2000, "claims_by_literal_boolean")
-    record_property("literal_vm_steps", str((literal_small, literal_large)))
-    record_property("literal_claim_rows", str((literal_small_rows, literal_large_rows)))
-    assert literal_small_rows == literal_large_rows == [2, 2, 2]
-    assert all(
-        after - before <= 16 for before, after in zip(literal_small, literal_large, strict=True)
-    ), (literal_small, literal_large)
 
 
 def test_served_predicate_reads_use_the_pinned_statements(tmp_path, monkeypatch):
@@ -719,3 +712,73 @@ def test_claim_revision_clears_old_object_columns_and_only_updates_changed_field
         assert warm._connection.execute("SELECT count(*) FROM recounted").fetchone()[0] == 0
     finally:
         warm.close()
+
+
+def test_schema_v44_compaction_invariants():
+    from cruxible_client.contracts.artifacts import ArtifactIdentity
+    from cruxible_client.contracts.claims import LiteralClaimObject
+    from cruxible_client.contracts.subjects import SubjectShell
+    from cruxible_core.indexes.typed_sqlite import complete_schema_sql
+    from cruxible_core.indexes.typed_state import vocabulary_terms
+    from tests.test_claims.test_claims import _claim, _claim_type
+
+    with sqlite3.connect(":memory:") as connection:
+        connection.executescript(complete_schema_sql())
+        ddl = {
+            str(name): str(sql)
+            for name, sql in connection.execute(
+                "SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"
+            )
+        }
+        for table in ("pins", "citation_uses", "citation_group_members"):
+            assert "WITHOUT ROWID" in ddl[table], table
+        assert "subjects_by_kind_path" not in ddl
+        for index_name, col in (
+            ("claims_by_literal_text", "literal_text"),
+            ("claims_by_literal_integer", "literal_integer_text"),
+            ("claims_by_literal_boolean", "literal_boolean"),
+        ):
+            assert f"WHERE {col} IS NOT NULL" in ddl[index_name], ddl[index_name]
+            plan = " ".join(
+                str(row[3])
+                for row in connection.execute(
+                    f"EXPLAIN QUERY PLAN SELECT subject_path FROM claims "
+                    f"WHERE predicate=? AND literal_type=? AND {col} IN (?,?) AND lifecycle='live'",
+                    ("p", "string", "a", "b"),
+                )
+            )
+            assert index_name in plan, plan
+
+    subject = SubjectShell(
+        identity=ArtifactIdentity(kind="Subject", name="project.work_item/one"),
+        subject_kind="project.work_item",
+        subject_id="one",
+    )
+    assert vocabulary_terms(subject, path="subjects/project.work_item/one.json") == ()
+    assert vocabulary_terms(_claim_type(), path="claim-types/project.work_item.status.json") == ()
+    base_claim = _claim(
+        claim_id="CLM-0123456789abcdef0123456789abcdef",
+        capture_digest="sha256:" + "1" * 64,
+        source_digest="sha256:" + "2" * 64,
+        source_length=1,
+    )
+    tag_claim = base_claim.model_copy(
+        update={
+            "statement": base_claim.statement.model_copy(
+                update={"predicate": "semantic.tag", "object": LiteralClaimObject(value="urgent")}
+            )
+        }
+    )
+    alias_claim = base_claim.model_copy(
+        update={
+            "statement": base_claim.statement.model_copy(
+                update={
+                    "predicate": "semantic.alias",
+                    "object": LiteralClaimObject(value="Alpha One"),
+                }
+            )
+        }
+    )
+    assert vocabulary_terms(tag_claim, path="claims/01/tag.json") == ()
+    rows = vocabulary_terms(alias_claim, path="claims/01/alias.json")
+    assert len(rows) == 1 and rows[0][2] == "alias" and rows[0][3] == "alpha one"

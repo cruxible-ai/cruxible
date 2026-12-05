@@ -96,13 +96,13 @@ CREATE TABLE citation_uses (
  PRIMARY KEY(owner_kind,owner_key,use_key),
  CHECK ((owner_kind='Claim' AND origin IS NOT NULL AND role IS NOT NULL) OR
         (owner_kind='attestation' AND origin IS NULL AND role IS NULL AND use_key=capture_digest))
-) STRICT;
+) STRICT, WITHOUT ROWID;
 CREATE INDEX citations_by_capture ON citation_uses(capture_digest,owner_kind,owner_key,use_key);
 CREATE TABLE citation_group_members (
  group_kind TEXT NOT NULL CHECK(group_kind IN ('capture','exact_external','same_version_span')),
  group_key TEXT NOT NULL, claim_identity TEXT NOT NULL, citation_id TEXT NOT NULL,
  PRIMARY KEY(group_kind,group_key,claim_identity,citation_id)
-) STRICT;
+) STRICT, WITHOUT ROWID;
 CREATE INDEX citation_groups_by_use ON citation_group_members
  (claim_identity,citation_id,group_kind,group_key);
 """

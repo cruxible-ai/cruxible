@@ -561,7 +561,7 @@ def schema_sql() -> str:
             CHECK((resolution_status='resolved' AND target_identity IS NOT NULL)
                OR (resolution_status IN ('unresolved','ambiguous') AND target_identity IS NULL)),
             CHECK(edge_kind!='required_pin' OR resolution_status='resolved')
-        ) STRICT""",
+        ) STRICT, WITHOUT ROWID""",
             # A Claim pins every contract version its evidence used, so a required
             # pin is unique by the exact version it names.
             "CREATE UNIQUE INDEX pins_required_target_unique ON pins(source_identity,target_identity,target_digest) WHERE edge_kind='required_pin'",
@@ -991,51 +991,27 @@ VOCABULARY_DESCRIPTOR_PREDICATES = frozenset(
 
 
 def vocabulary_terms(source: Any, *, path: str) -> tuple[tuple[str, str, str, str, str], ...]:
-    """Rows of the vocabulary index one live owner contributes.
+    """Alias rows of the vocabulary index one live owner contributes.
 
-    A live ClaimType or Subject contributes its identity, canonical tokens and
-    structural signature for its own whole-artifact interface; a live
-    descriptor Claim contributes the alias, tag or relation label it states
-    about a whole-artifact address. ``term`` is the match key under the
-    discovery normalizer (``normalize_discovery_term``); ``value`` is the raw
-    text an interface carries. It is maintained incrementally at accept: a
-    changed owner's rows are replaced (``replace_rows``), never the table.
-
-    One reader (maintainer ruling identity-design-1009, D3): the live alias
-    resolver (``indexes.subject_aliases``) reads the ``alias`` rows at every
-    Subject-reference entry point. The other rows had no reader once the
-    historical ClaimType law revisions were removed.
+    Only live ``semantic.alias`` Claims targeting a whole-artifact address
+    populate ``vocabulary_terms`` (basis ``alias``). ``term`` is the match key
+    under ``normalize_discovery_term``; ``value`` is the raw alias text.
+    Non-alias rows (ClaimType and Subject identity, structural signature,
+    canonical token, tag, and relation rows) had no live reader after
+    historical ClaimType law revisions were removed (Subject IDs are already
+    normalized lowercase ASCII under ``_SUBJECT_ID_RE``) and are omitted in
+    projection storage schema v44+.
     """
-    from cruxible_client.contracts.claim_type_structure import claim_type_structural_signature
-    from cruxible_client.contracts.claims import (
-        ClaimArtifact,
-    )
-    from cruxible_client.contracts.discovery import normalize_discovery_term as normal
-    from cruxible_client.contracts.subjects import SubjectShell, subject_reuse_signature
+    from cruxible_client.contracts.claims import ClaimArtifact
 
-    rows: set[tuple[str, str, str, str, str]] = set()
-    if isinstance(source, ClaimType):
-        if source.lifecycle.state != "live":
-            return ()
-        identity = source.identity.qualified
-        signature = claim_type_structural_signature(source.structure)
-        rows.add((identity, path, "identity", identity, identity))
-        rows.add((identity, path, "structural_signature", "claim-type:" + signature, signature))
-        for token in (source.predicate, source.predicate.rpartition(".")[2]):
-            rows.add((identity, path, "canonical_token", normal(token), token))
-    elif isinstance(source, SubjectShell):
-        if source.lifecycle.state != "live":
-            return ()
-        identity = source.identity.qualified
-        signature = subject_reuse_signature(source.identity)
-        rows.add((identity, path, "identity", identity, identity))
-        rows.add((identity, path, "structural_signature", "subject:" + signature, signature))
-        rows.add((identity, path, "canonical_token", normal(source.subject_id), source.subject_id))
-    elif isinstance(source, ClaimArtifact):
-        if source.lifecycle.state != "live":
-            return ()
-        rows.update(statement_vocabulary_terms(source.identity.qualified, source.statement))
-    return tuple(sorted(rows))
+    del path
+    if not isinstance(source, ClaimArtifact) or source.lifecycle.state != "live":
+        return ()
+    return tuple(
+        row
+        for row in statement_vocabulary_terms(source.identity.qualified, source.statement)
+        if row[2] == "alias"
+    )
 
 
 def statement_vocabulary_terms(

@@ -355,7 +355,7 @@ def candidate_creation_collisions(
             meets: set[str] = set()
             for identity, target in connection.execute(
                 "SELECT source_identity, target_path FROM vocabulary_terms "
-                "WHERE term=? AND basis IN ('canonical_token','alias') "
+                "WHERE term=? AND basis='alias' "
                 "AND target_path>=? AND target_path<?",
                 (term, low, high),
             ):
@@ -364,11 +364,7 @@ def candidate_creation_collisions(
                     continue  # the change re-states this owner's rows
                 meets.add(str(target))
             for _identity, target, basis, row_term, _value in fresh_rows:
-                if (
-                    row_term == term
-                    and basis in {"canonical_token", "alias"}
-                    and low <= target < high
-                ):
+                if row_term == term and basis == "alias" and low <= target < high:
                     meets.add(target)
             colliding = tuple(
                 sorted(
