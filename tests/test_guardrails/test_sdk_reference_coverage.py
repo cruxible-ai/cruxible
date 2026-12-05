@@ -1,4 +1,4 @@
-"""Every public ``Cruxible``, ``Tx``, ``Subject``, and ``ChangeSetDraft`` member has a reference entry.
+"""Every public ``Cruxible``, ``Tx``, ``Subject``, and ``ChangeSetDraft`` member is documented.
 
 The primary one-page guide (``packages/cruxible-client/README.md``) stays concise
 (<= 120 lines), while the exhaustive API reference lives in ``docs/advanced-sdk.md``.

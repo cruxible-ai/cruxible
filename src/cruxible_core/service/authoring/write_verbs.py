@@ -974,7 +974,7 @@ class _Planner:
         if self._head_tree is None:
             self._head_tree = self.instance.immutable_tree_at(self.head.git_oid)
         if self._definition_tree_overlay:
-            return ChainMap(self._definition_tree_overlay, self._head_tree)
+            return ChainMap(self._definition_tree_overlay, self._head_tree)  # type: ignore[arg-type]
         return self._head_tree
 
     def subject_exists(self, path: str) -> bool:

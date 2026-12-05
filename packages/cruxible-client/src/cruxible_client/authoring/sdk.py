@@ -4771,15 +4771,21 @@ class Cruxible:
         from cruxible_client.contracts.sql_read import SqlReadRequest
 
         requested_at = at if at is not None else self._read_at(None)
+        at_str = (
+            requested_at.git_oid if isinstance(requested_at, AcceptedCoordinate) else requested_at
+        )
         req = SqlReadRequest(
             sql=query,
             params=tuple(params),
             limit=limit,
-            at=requested_at,
+            at=at_str,
             timeout_ms=timeout_ms,
         )
         result = self._client.sql(self._instance_id, request=req)
-        self._observe_read(result.coordinate, expected=None if at is not None else requested_at)
+        expected_coord = (
+            requested_at if at is None and isinstance(requested_at, AcceptedCoordinate) else None
+        )
+        self._observe_read(result.coordinate, expected=expected_coord)
         return result
 
     @overload

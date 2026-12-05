@@ -186,9 +186,12 @@ def _inspect_gate_signature(
 ]:
     from cruxible_client.authoring.schema import _REGISTERED_MODELS_BY_NAME
 
+    fn_globals = getattr(fn, "__globals__", None)
     localns: dict[str, Any] = dict(_REGISTERED_MODELS_BY_NAME)
+    if isinstance(fn_globals, Mapping):
+        localns.update(fn_globals)
     try:
-        hints = get_type_hints(fn, localns=localns, include_extras=True)
+        hints = get_type_hints(fn, globalns=fn_globals, localns=localns, include_extras=True)
     except NameError as exc:
         raise PipelineError(f"gate {name!r}: unresolved type annotation: {exc}") from exc
 
@@ -299,13 +302,13 @@ def _fetch_kind_and_types(
             at=coordinate,
             surface="sdk",
         )
-        for row in page.claim_types or ():
-            if row.predicate in claim_types:
+        for ct_row in page.claim_types or ():
+            if ct_row.predicate in claim_types:
                 continue
-            if row.predicate.startswith(f"{kind}.") or (
-                sk_info is not None and row.predicate in sk_info.keys
+            if ct_row.predicate.startswith(f"{kind}.") or (
+                sk_info is not None and ct_row.predicate in sk_info.keys
             ):
-                predicates_to_read.append(row.predicate)
+                predicates_to_read.append(ct_row.predicate)
         if not page.truncated or page.next_cursor is None:
             break
         cursor = page.next_cursor
@@ -347,12 +350,13 @@ def build_subject_pipeline_target(
     """
     coord = _head_coord(cx)
     is_model = _is_subject_type(model_or_kind)
+    model: type[Subject] | None
     if is_model:
         model = cast(type[Subject], model_or_kind)
         kind = model.subject_kind()
         schema_fields = model.subject_fields()
     elif isinstance(model_or_kind, str):
-        model = None  # type: ignore[assignment]
+        model = None
         kind = model_or_kind
         schema_fields = {}
     else:
@@ -363,7 +367,7 @@ def build_subject_pipeline_target(
     )
 
     if sk_info is None:
-        if not is_model:
+        if model is None:
             raise PipelineError(
                 f"no accepted SubjectKind declares {kind!r}; "
                 "author it first or pass a Subject class"
@@ -665,7 +669,7 @@ class GateFunction(Generic[P, R]):
                 val = explicit_inputs[param.name]
                 used_input_keys.add(param.name)
                 if isinstance(val, str):
-                    resolved.append(cx.source_input(param.name, source=val))
+                    resolved.append(cx.source_input(param.name, capture_contract=val))
                 else:
                     resolved.append(val)
             elif param.name in explicit_reads:
@@ -700,7 +704,9 @@ class GateFunction(Generic[P, R]):
 
         for key, val in explicit_inputs.items():
             if key not in used_input_keys:
-                resolved.append(cx.source_input(key, source=val) if isinstance(val, str) else val)
+                resolved.append(
+                    cx.source_input(key, capture_contract=val) if isinstance(val, str) else val
+                )
         for key, val in explicit_reads.items():
             if key not in used_read_keys:
                 resolved.append(cx.state_input(key, query=val) if isinstance(val, str) else val)
@@ -840,7 +846,7 @@ def _synth_to_inputs(pipe: PipelineDraft) -> list[WriteDefinitionInput]:
                 name=c_name,
                 version=c_ver,
                 description=c_desc,
-                fields=field_inputs,
+                fields=cast(dict[str, str | ContractFieldInput], field_inputs),
             )
         )
     if synth.capture_contract_to_author is not None:
@@ -1003,13 +1009,13 @@ def compile_gate_definitions(
                         name=line_summary.name,
                         procedure_name=pipe.name,
                         bindings=carried_bindings,
-                        secrets=carried_secrets,
+                        secrets=cast(Any, carried_secrets),
                         findings=eff_findings or spec.findings,
-                        acquisition=carried_acq,
+                        acquisition=cast(Any, carried_acq),
                         max_authority=spec.max_authority,
                         trigger_input=spec.trigger_input,
-                        parameters=dict(spec.parameters),
-                        budgets=carried_budgets,
+                        parameters=dict(cast(Mapping[str, Any], spec.parameters)),
+                        budgets=cast(Any, carried_budgets),
                         occurrence_epoch=int(spec.occurrence_epoch),
                     )
                 )

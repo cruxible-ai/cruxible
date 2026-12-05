@@ -26,7 +26,6 @@ from cruxible_client.authoring.schema import (
     to_wire_claim_value,
 )
 from cruxible_client.contracts.claim_reads import MAX_CLAIM_READ_BATCH, ClaimReadBatchRequest
-from cruxible_client.contracts.claim_type_structure import ClaimRole
 from cruxible_client.contracts.claim_types import ClaimType
 from cruxible_client.contracts.errors import CruxibleError, WriteRefusalError
 from cruxible_client.contracts.get_reads import GetCoordinate
@@ -46,6 +45,7 @@ from cruxible_client.contracts.write import (
     WriteDefinitionInput,
     WriteOutcome,
     WriteRetireReason,
+    WriteRole,
     WriteSourceRegistration,
     WriteWarning,
     write_accept,
@@ -74,7 +74,7 @@ class TxRefusalError(WriteRefusalError):
     def message(self) -> str:
         """Human-readable refusal detail."""
         if self.outcome is not None and self.outcome.refusal is not None:
-            return self.outcome.refusal.message
+            return str(self.outcome.refusal.message)
         return str(self)
 
     @property
@@ -181,7 +181,7 @@ def _claim_view_from_record(record: Any) -> ClaimView:
     from cruxible_client.authoring.sdk import ClaimView
     from cruxible_client.authoring.sdk_types import CaptureRef
 
-    statement = next(
+    statement: Any = next(
         (
             fact.get("value")
             for fact in record.facts
@@ -249,9 +249,13 @@ def _claim_view_from_record(record: Any) -> ClaimView:
                 or ""
             )
             raw_role = getattr(acct, "citation_role", "evidence")
-            cit_role: Literal["evidence", "copy", "legacy"] = (
-                raw_role if raw_role in ("evidence", "copy", "legacy") else "evidence"
-            )
+            cit_role: Literal["evidence", "copy", "legacy"]
+            if raw_role == "copy":
+                cit_role = "copy"
+            elif raw_role == "legacy":
+                cit_role = "legacy"
+            else:
+                cit_role = "evidence"
             capture_refs.append(
                 CaptureRef(
                     capture_digest=digest,
@@ -390,9 +394,7 @@ def _resolve_read_at(
     at: AcceptedCoordinate | GetCoordinate | str | None,
 ) -> AcceptedCoordinate | str | None:
     if at is None:
-        return (
-            cx._pinned_coordinate if getattr(cx, "_pinned_coordinate", None) is not None else None
-        )
+        return cx._read_at(None)
     if isinstance(at, AcceptedCoordinate):
         return at
     if isinstance(at, GetCoordinate):
@@ -622,7 +624,7 @@ class Tx:
         return self._load_accepted_kinds().get(kind)
 
     def _resolve_evidence(self, cite_arg: Any) -> Evidence | tuple[Evidence, ...] | None:
-        from cruxible_client.authoring.sdk import AuthoredSection
+        from cruxible_client.authoring.section_evidence import AuthoredSection
 
         if cite_arg is None:
             return None
@@ -725,7 +727,7 @@ class Tx:
         items: list[Any],
         evidence: Evidence | tuple[Evidence, ...] | None,
         based_on: tuple[Any, ...] | None,
-        role: ClaimRole | None,
+        role: WriteRole | None,
         sync_removals: bool,
     ) -> None:
         desired_keys: set[str] = set()
@@ -761,7 +763,7 @@ class Tx:
         *,
         cite: CiteInput | Sequence[CiteInput] | None = None,
         based_on: Any = None,
-        role: ClaimRole | None = None,
+        role: WriteRole | None = None,
     ) -> Ref[S]:
         """Create or replace all fields of a typed ``Subject`` record; returns typed ``Ref[S]``."""
         self._ensure_open()
@@ -861,7 +863,8 @@ class Tx:
             if info.predicate in skip_key_preds:
                 continue
             val = getattr(record, name)
-            effective_role = role if role is not None else info.spec.role
+            raw_role = role if role is not None else info.spec.role
+            effective_role: WriteRole | None = None if raw_role == "derivation" else raw_role
             if info.cardinality == "many":
                 self._emit_many_field(
                     target=target,
@@ -904,7 +907,7 @@ class Tx:
         *,
         cite: CiteInput | Sequence[CiteInput] | None = None,
         based_on: Any = None,
-        role: ClaimRole | None = None,
+        role: WriteRole | None = None,
         **fields: Any,
     ) -> Ref[S]:
         """Partially patch only the supplied fields on an existing (or same-tx) Subject."""
@@ -945,7 +948,8 @@ class Tx:
         for name, raw_val in merged.items():
             info = schema_fields[name]
             coerced = _coerce_field_value(info, raw_val, owner=model)
-            effective_role = role if role is not None else info.spec.role
+            raw_role = role if role is not None else info.spec.role
+            effective_role: WriteRole | None = None if raw_role == "derivation" else raw_role
             if info.cardinality == "many":
                 self._emit_many_field(
                     target=target,
@@ -1033,7 +1037,7 @@ class Tx:
         *,
         cite: CiteInput | Sequence[CiteInput] | None,
         based_on: Any,
-        role: ClaimRole | None,
+        role: WriteRole | None,
         create_key: Mapping[str, Any] | None,
         create_if_absent: bool,
     ) -> Ref[Any]:
@@ -1146,7 +1150,7 @@ class Tx:
         *,
         cite: CiteInput | Sequence[CiteInput] | None = None,
         based_on: Any = None,
-        role: ClaimRole | None = None,
+        role: WriteRole | None = None,
         create_key: Mapping[str, Any] | None = None,
         **extra_fields: Any,
     ) -> Ref[Any]:
@@ -1171,7 +1175,7 @@ class Tx:
         *,
         cite: CiteInput | Sequence[CiteInput] | None = None,
         based_on: Any = None,
-        role: ClaimRole | None = None,
+        role: WriteRole | None = None,
         **extra_fields: Any,
     ) -> Ref[Any]:
         """Dynamic escape hatch for partially patching untyped/generic subjects."""

@@ -473,7 +473,14 @@ def _annotation_to_field_type(
             (),
         )
     if current is float or current is Decimal:
-        return NumberType(min=spec.min, max=spec.max), False, ()
+        return (
+            NumberType(
+                min=str(spec.min) if spec.min is not None else None,
+                max=str(spec.max) if spec.max is not None else None,
+            ),
+            False,
+            (),
+        )
     if current is datetime:
         return DateTimeType(), False, ()
     if current is date:
@@ -515,22 +522,33 @@ def _annotation_to_field_type(
 def _resolve_model_hints(
     cls: type[Subject], localns: Mapping[str, Any] | None = None
 ) -> dict[str, Any]:
-    merged_locals: dict[str, Any] = {
-        "Annotated": Annotated,
-        "Any": Any,
-        "ClassVar": ClassVar,
-        "Decimal": Decimal,
-        "Field": Field,
-        "Literal": Literal,
-        "Ref": Ref,
-        "Subject": Subject,
-        "date": date,
-        "datetime": datetime,
-    }
-    captured = getattr(cls, "__subject_defining_globals__", None)
-    if captured:
-        merged_locals.update(captured)
-    merged_locals.update(_REGISTERED_MODELS_BY_NAME)
+    # Precedence (lowest -> highest): global registry fallback, typing helpers,
+    # defining module globals, exec() globals, enclosing function Subject locals,
+    # explicit caller localns, and the model itself.
+    merged_locals: dict[str, Any] = dict(_REGISTERED_MODELS_BY_NAME)
+    merged_locals.update(
+        {
+            "Annotated": Annotated,
+            "Any": Any,
+            "ClassVar": ClassVar,
+            "Decimal": Decimal,
+            "Field": Field,
+            "Literal": Literal,
+            "Ref": Ref,
+            "Subject": Subject,
+            "date": date,
+            "datetime": datetime,
+        }
+    )
+    mod = sys.modules.get(cls.__module__)
+    if mod is not None and cls.__module__ != "builtins":
+        merged_locals.update(vars(mod))
+    captured_globals = getattr(cls, "__subject_defining_globals__", None)
+    if captured_globals:
+        merged_locals.update(captured_globals)
+    captured_locals = getattr(cls, "__subject_defining_locals__", None)
+    if captured_locals:
+        merged_locals.update(captured_locals)
     if localns:
         merged_locals.update(localns)
     merged_locals[cls.__name__] = cls
@@ -625,16 +643,25 @@ class Subject(metaclass=_SubjectMeta):
                     delattr(cls, attr_name)
         cls.__subject_raw_defaults__ = raw_defaults
         defining_globals: Mapping[str, Any] | None = None
-        if cls.__module__ not in sys.modules or cls.__module__ == "builtins":
-            try:
-                frame = sys._getframe(1)
-                while frame is not None and frame.f_globals is globals():
-                    frame = frame.f_back
-                if frame is not None:
+        defining_locals: dict[str, Any] | None = None
+        try:
+            frame: Any = sys._getframe(1)
+            while frame is not None and frame.f_globals is globals():
+                frame = frame.f_back
+            if frame is not None:
+                if cls.__module__ not in sys.modules or cls.__module__ == "builtins":
                     defining_globals = frame.f_globals
-            except ValueError:
-                defining_globals = None
+                if frame.f_locals is not frame.f_globals:
+                    defining_locals = {
+                        k: v
+                        for k, v in frame.f_locals.items()
+                        if isinstance(v, type) and issubclass(v, Subject)
+                    } or None
+        except ValueError:
+            defining_globals = None
+            defining_locals = None
         cls.__subject_defining_globals__ = defining_globals  # type: ignore[attr-defined]
+        cls.__subject_defining_locals__ = defining_locals  # type: ignore[attr-defined]
         _REGISTERED_MODELS_BY_NAME[cls.__name__] = cls
 
     @classmethod
@@ -915,9 +942,9 @@ class Subject(metaclass=_SubjectMeta):
         return f"{type(self).__name__}({', '.join(parts)})"
 
     def __eq__(self, other: object) -> bool:
-        if type(self) is not type(other):
+        if not isinstance(other, Subject) or type(self) is not type(other):
             return NotImplemented
-        return (
+        return bool(
             self.id == other.id
             and object.__getattribute__(self, "_cx_values")
             == object.__getattribute__(other, "_cx_values")
@@ -1024,9 +1051,9 @@ def to_wire_claim_value(info: SubjectFieldInfo, value: Any) -> ClaimValue:
     if isinstance(value, Decimal):
         return str(value)
     if isinstance(value, float):
-        return value
+        return value  # type: ignore[return-value]
     if isinstance(value, list):
-        return [to_wire_claim_value(info, item) for item in value]  # type: ignore[return-value]
+        return [to_wire_claim_value(info, item) for item in value]
     return value  # type: ignore[no-any-return]
 
 
@@ -1153,7 +1180,7 @@ def subject_schema_inputs(
                         predicate=id_predicate,
                         cardinality="one",
                         allowed_subject_kinds=(kind_name,),
-                        value=StringType(min_len=1).model_dump(mode="json"),
+                        value=StringType(min_len=1),
                         description=f"Identifier of {kind_name}",
                         evidence_requirement="none",
                         canonical_form=("nfc", "trim"),
