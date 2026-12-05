@@ -1,6 +1,7 @@
 """New installations verify once; historical V2 binding remains independent."""
 
 import hashlib
+import struct
 from dataclasses import replace
 from pathlib import Path
 
@@ -20,8 +21,10 @@ from cruxible_core.providers.provider_local_runtime import (
     LocalProviderExecutionDriver,
     ProviderInstallationVerificationV1,
     ProviderInstallationVerificationV2,
+    ProviderInstallationVerificationV3,
     ProviderLocalRuntimeRefused,
     _deployment_identity,
+    _portable_deployment_identity,
     verification_format_upgrade,
     verify_provider_installation,
 )
@@ -30,6 +33,27 @@ from tests.test_providers.test_provider_package_contracts import package_provide
 
 def digest(raw: bytes) -> str:
     return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
+def _minimal_macho64(dylibs: tuple[str, ...] = (), rpaths: tuple[str, ...] = ()) -> bytes:
+    """Build a minimal valid little-endian 64-bit Mach-O binary with LC_LOAD_DYLIB / LC_RPATH."""
+
+    cmds = bytearray()
+    for dylib in dylibs:
+        raw = dylib.encode("utf-8") + b"\x00"
+        size = 24 + len(raw)
+        size = (size + 7) & ~7
+        cmds += struct.pack("<IIIIII", 0x0C, size, 24, 0, 0, 0)
+        cmds += raw.ljust(size - 24, b"\x00")
+    for rpath in rpaths:
+        raw = rpath.encode("utf-8") + b"\x00"
+        size = 12 + len(raw)
+        size = (size + 7) & ~7
+        cmds += struct.pack("<III", 0x8000001C, size, 12)
+        cmds += raw.ljust(size - 12, b"\x00")
+    ncmds = len(dylibs) + len(rpaths)
+    header = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, ncmds, len(cmds), 0, 0)
+    return header + bytes(cmds)
 
 
 @pytest.fixture
@@ -241,8 +265,8 @@ def test_v4_shared_runtime_verification_operator_reload_and_tampering(tmp_path: 
     runtimes_dir.mkdir(parents=True, mode=0o700)
     os.chmod(runtimes_dir, 0o700)
 
-    interp_bytes = b"shared-python-binary"
-    lib_bytes = b"shared-libpython-bytes"
+    interp_bytes = _minimal_macho64(dylibs=("@executable_path/../lib/libpython3.12.dylib",))
+    lib_bytes = _minimal_macho64()
     rt_files = [
         {"path": "bin/python3.12", "sha256": digest(interp_bytes)},
         {"path": "lib/libpython3.12.dylib", "sha256": digest(lib_bytes)},
@@ -346,6 +370,7 @@ def test_v4_shared_runtime_verification_operator_reload_and_tampering(tmp_path: 
         verified = verify_provider_installation(
             provider, deployment, shared_runtime_dir=runtimes_dir
         )
+        assert isinstance(verified, ProviderInstallationVerificationV3)
 
         # Operator reload must preserve the .venv/bin/python symlink leaf (not resolve it).
         operator = ProviderRuntimeOperator(state_root)
@@ -462,3 +487,165 @@ def test_v4_reloaded_venv_symlink_preserves_pyvenv_sys_prefix(tmp_path: Path) ->
         assert Path(proc.stdout.strip()).resolve() == venv_root.resolve()
     finally:
         runtime_store.rmtree_readonly(rt_root)
+
+
+def test_internal_symlink_checks_intermediate_dir_symlink_before_dotdot(
+    installation, tmp_path: Path
+) -> None:
+    """R1: component-wise symlink resolution catches dir_link/sub/../outside escapes."""
+    provider, deployment = installation
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_secret = outside_dir / "secret.txt"
+    outside_secret.write_bytes(b"secret")
+
+    root = deployment.environment_path
+    # dir_link -> .. (escapes root as soon as dir_link is expanded, before sub/.. collapses)
+    dir_link = root / "dir_link"
+    dir_link.symlink_to("..")
+    escape_link = root / "escape_link"
+    escape_link.symlink_to("dir_link/sub/../outside/secret.txt")
+
+    with pytest.raises(ProviderLocalRuntimeRefused, match="escapes"):
+        verify_provider_installation(provider, deployment)
+
+
+@pytest.mark.parametrize(
+    ("interp_bytes", "match"),
+    [
+        (b"not-a-macho-or-elf", "unrecognized executable header"),
+        (
+            _minimal_macho64(dylibs=("/opt/evil/libpython3.12.dylib",)),
+            "outside the shared runtime",
+        ),
+    ],
+)
+def test_v4_shared_runtime_refuses_unverified_or_external_loader_deps(
+    tmp_path: Path, interp_bytes: bytes, match: str
+) -> None:
+    """R2: core v4 verification checks Mach-O/ELF binary format and libpython loader closure."""
+    import os
+
+    from cruxible_core.providers.provider_local_runtime import _runtime_domain_digest
+
+    state_root = tmp_path.resolve() / "state"
+    runtimes_dir = state_root / "provider-environments" / "runtimes"
+    runtimes_dir.mkdir(parents=True, mode=0o700)
+    os.chmod(runtimes_dir, 0o700)
+
+    lib_bytes = _minimal_macho64()
+    rt_files = [
+        {"path": "bin/python3.12", "sha256": digest(interp_bytes)},
+        {"path": "lib/libpython3.12.dylib", "sha256": digest(lib_bytes)},
+    ]
+    rt_digest = _runtime_domain_digest(
+        "cruxible.provider.runtime.v1",
+        {"interpreter": "bin/python3.12", "files": rt_files, "links": []},
+    )
+    rt_root = runtimes_dir / rt_digest.replace(":", "-")
+    (rt_root / "bin").mkdir(parents=True)
+    (rt_root / "lib").mkdir()
+    (rt_root / "bin" / "python3.12").write_bytes(interp_bytes)
+    (rt_root / "lib" / "libpython3.12.dylib").write_bytes(lib_bytes)
+    os.chmod(rt_root / "bin" / "python3.12", 0o500)
+    os.chmod(rt_root / "lib" / "libpython3.12.dylib", 0o400)
+    os.chmod(rt_root / "bin", 0o500)
+    os.chmod(rt_root / "lib", 0o500)
+    os.chmod(rt_root, 0o500)
+
+    env_root = state_root / "provider-environments" / "env"
+    (env_root / ".venv" / "bin").mkdir(parents=True)
+    wheel = env_root / "provider.whl"
+    wheel.write_bytes(b"retained wheel")
+    lock = env_root / "uv.lock"
+    lock.write_bytes(b"retained lock")
+    for module in ("demo/runtime.py", "cruxible_provider_runtime/child.py"):
+        mod_path = env_root / ".venv" / "lib" / "site-packages" / module
+        mod_path.parent.mkdir(parents=True, exist_ok=True)
+        mod_path.write_bytes(b"retained module")
+
+    interp_link = env_root / ".venv" / "bin" / "python"
+    rel_target = Path(
+        os.path.relpath(rt_root / "bin" / "python3.12", interp_link.parent)
+    ).as_posix()
+    interp_link.symlink_to(rel_target)
+
+    provider = package_provider()
+    document = provider.runtime_artifact.model_dump(mode="json")
+    document["distribution"]["sha256"] = digest(wheel.read_bytes())
+    document["local_env"]["lock_sha256"] = digest(lock.read_bytes())
+    payload = ProviderRuntimeArtifactPayload.model_validate(document)
+    provider = Provider.model_validate(
+        {
+            **provider.model_dump(mode="json"),
+            "runtime_artifact": payload,
+            "implementations": provider_expected_implementation_records(payload),
+        }
+    )
+    seal_path = env_root / "execution-seal.json"
+    seal_path.write_bytes(
+        canonical_bytes(
+            {
+                "tag": "cruxible.provider.seal.v4",
+                "materialization_digest": payload.local_env.materialization_digests[
+                    "linux-cp311+engine"
+                ],
+                "lock_sha256": payload.local_env.lock_sha256,
+                "installed_distributions": {
+                    payload.distribution.name: payload.distribution.version,
+                    "cruxible-provider-runtime": "0.2.0",
+                },
+                "files": [
+                    {"path": p.relative_to(env_root).as_posix(), "sha256": digest(p.read_bytes())}
+                    for p in sorted(
+                        env_root.rglob("*"),
+                        key=lambda p: p.relative_to(env_root).as_posix().encode(),
+                    )
+                    if p.is_file() and not p.is_symlink()
+                ],
+                "links": [],
+                "runtime": {
+                    "digest": rt_digest,
+                    "interpreter": "bin/python3.12",
+                    "link_path": ".venv/bin/python",
+                    "target": rel_target,
+                    "files": rt_files,
+                    "links": [],
+                },
+            }
+        )
+    )
+    deployment = LocalProviderDeploymentV1(
+        deployment_digest=digest(b"v4-bad-loader"),
+        distribution_path=wheel,
+        lock_path=lock,
+        environment_path=env_root,
+        environment_manifest_path=seal_path,
+        environment_pin_key="linux-cp311+engine",
+        interpreter_path=interp_link,
+        provider_runtime_version="0.2.0",
+    )
+    try:
+        with pytest.raises(ProviderLocalRuntimeRefused, match=match):
+            verify_provider_installation(provider, deployment, shared_runtime_dir=runtimes_dir)
+    finally:
+        for d in (rt_root / "bin", rt_root / "lib", rt_root):
+            if d.exists():
+                os.chmod(d, 0o700)
+
+
+def test_v3_internal_alias_interpreter_preserves_v2_identity_digest(installation) -> None:
+    """R3: unchanged v3 deployment with .venv/bin/python3 -> python alias keeps exact V2 digest."""
+    provider, deployment = installation
+    alias_interpreter = deployment.interpreter_path.with_name("python3")
+    assert alias_interpreter.is_symlink()
+    aliased = replace(deployment, interpreter_path=alias_interpreter)
+
+    # Pre-0.7.0 V2 identity hashed the resolved relative interpreter (.venv/bin/python).
+    legacy_v2_digest = _portable_deployment_identity(deployment)
+    assert _portable_deployment_identity(aliased) == legacy_v2_digest
+
+    verified = verify_provider_installation(provider, aliased)
+    assert isinstance(verified, ProviderInstallationVerificationV2)
+    assert verified.deployment_identity_digest == legacy_v2_digest
+    assert bind(provider, replace(aliased, installation_verification=verified))

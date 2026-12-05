@@ -73,6 +73,7 @@ from cruxible_core.providers.provider_runtime_contract import (
     parse_provider_runtime_result,
     require_supported_protocol,
 )
+from cruxible_core.providers.runtime_binary_layout import verify_shared_runtime_binary_layout
 from cruxible_core.runtime.execution_policy import (
     enforce_customer_code_execution_supported,
 )
@@ -307,30 +308,47 @@ class ProviderInstallationVerificationV1(BaseModel):
 
 
 class ProviderInstallationVerificationV2(ProviderInstallationVerificationV1):
-    """Portable verification: paths are relative to the installed environment."""
+    """Portable verification for v3 seals: resolved paths relative to the installed environment."""
 
     tag: Literal["cruxible-provider-installation-verification-v2"] = (
         "cruxible-provider-installation-verification-v2"  # type: ignore[assignment]
     )
 
 
+class ProviderInstallationVerificationV3(ProviderInstallationVerificationV1):
+    """Portable verification for v4 seals: leaf-preserving interpreter path in the environment."""
+
+    tag: Literal["cruxible-provider-installation-verification-v3"] = (
+        "cruxible-provider-installation-verification-v3"  # type: ignore[assignment]
+    )
+
+
 ProviderInstallationVerification = Annotated[
-    ProviderInstallationVerificationV1 | ProviderInstallationVerificationV2,
+    ProviderInstallationVerificationV1
+    | ProviderInstallationVerificationV2
+    | ProviderInstallationVerificationV3,
     Field(discriminator="tag"),
 ]
+
+_VERIFICATION_FORMAT_RANK: dict[type[ProviderInstallationVerificationV1], int] = {
+    ProviderInstallationVerificationV1: 1,
+    ProviderInstallationVerificationV2: 2,
+    ProviderInstallationVerificationV3: 3,
+}
 
 
 def verification_format_upgrade(
     before: ProviderInstallationVerification | None,
     after: ProviderInstallationVerification | None,
 ) -> bool:
-    """Only a full, content-identical re-verification can succeed a V1 record."""
-    return (
-        type(before) is ProviderInstallationVerificationV1
-        and isinstance(after, ProviderInstallationVerificationV2)
-        and before.model_dump(exclude={"tag", "deployment_identity_digest"})
-        == after.model_dump(exclude={"tag", "deployment_identity_digest"})
-    )
+    """Only a full, content-identical re-verification can succeed an older verification record."""
+    if before is None or after is None:
+        return False
+    before_rank = _VERIFICATION_FORMAT_RANK.get(type(before), 0)
+    after_rank = _VERIFICATION_FORMAT_RANK.get(type(after), 0)
+    return 0 < before_rank < after_rank and before.model_dump(
+        exclude={"tag", "deployment_identity_digest"}
+    ) == after.model_dump(exclude={"tag", "deployment_identity_digest"})
 
 
 def _relative_entry_in_env(root: Path, entry: Path) -> str:
@@ -371,7 +389,7 @@ def _verify_env_internal_symlink(
     runtime_link: str | None,
     resolved_runtime_interpreter: Path | None,
 ) -> str:
-    """Validate that a symlink stays inside ``root`` (or aliases the single v4 runtime link)."""
+    """Validate step-by-step that a symlink stays in ``root`` (or aliases ``runtime_link``)."""
 
     raw_target = os.readlink(entry)
     if (
@@ -381,33 +399,82 @@ def _verify_env_internal_symlink(
         or "\x00" in raw_target
     ):
         raise ValueError("installation links must be relative")
-    current = entry
-    seen: set[Path] = set()
-    for _ in range(_MAX_SYMLINK_HOPS):
-        if current in seen:
-            raise ValueError("installation link contains a symlink cycle")
-        seen.add(current)
-        hop = os.readlink(current)
-        if not hop or Path(hop).is_absolute() or "\\" in hop or "\x00" in hop:
-            raise ValueError("installation link escapes the environment")
-        next_path = Path(os.path.normpath(os.path.join(current.parent, hop)))
-        if not next_path.is_relative_to(root):
-            raise ValueError("installation link escapes the environment")
-        rel_next = next_path.relative_to(root).as_posix()
-        if runtime_link is not None and rel_next == runtime_link:
+
+    current_parts = list(entry.relative_to(root).parts)
+    seen: set[str] = set()
+    hops = 0
+
+    while True:
+        current_rel = "/".join(current_parts)
+        if runtime_link is not None and current_rel == runtime_link:
+            ext_path = root.joinpath(*current_parts)
+            if not ext_path.is_symlink():
+                raise ValueError("declared runtime link is not a symlink")
             if resolved_runtime_interpreter is None or (
-                next_path.resolve(strict=True) != resolved_runtime_interpreter
+                ext_path.resolve(strict=True) != resolved_runtime_interpreter
             ):
                 raise ValueError("installation alias link resolves outside pinned shared runtime")
             return raw_target
-        if next_path.is_symlink():
-            current = next_path
-            continue
-        resolved = next_path.resolve(strict=True)
-        if not resolved.is_relative_to(root):
+
+        current_path = root.joinpath(*current_parts)
+        if not current_path.is_symlink():
+            if not current_path.exists():
+                raise ValueError("installation link is dangling")
+            resolved = current_path.resolve(strict=True)
+            if not resolved.is_relative_to(root):
+                raise ValueError("installation link escapes the environment")
+            return raw_target
+
+        if current_rel in seen:
+            raise ValueError("installation link contains a symlink cycle")
+        if hops >= _MAX_SYMLINK_HOPS:
+            raise ValueError("installation link exceeds maximum symlink depth")
+        seen.add(current_rel)
+        hops += 1
+
+        hop = os.readlink(current_path)
+        if not hop or Path(hop).is_absolute() or "\\" in hop or "\x00" in hop:
             raise ValueError("installation link escapes the environment")
-        return raw_target
-    raise ValueError("installation link exceeds maximum symlink depth")
+
+        base = current_parts[:-1]
+        pending = list(hop.split("/"))
+        while pending:
+            part = pending.pop(0)
+            if part in {"", "."}:
+                continue
+            if part == "..":
+                if not base:
+                    raise ValueError("installation link escapes the environment")
+                if not root.joinpath(*base).is_dir():
+                    raise ValueError("installation link traverses a non-directory")
+                base.pop()
+                continue
+            base.append(part)
+            if pending:
+                intermediate = root.joinpath(*base)
+                if intermediate.is_symlink():
+                    inter_rel = "/".join(base)
+                    if runtime_link is not None and inter_rel == runtime_link:
+                        raise ValueError(
+                            "installation link cannot traverse through the runtime link"
+                        )
+                    if hops >= _MAX_SYMLINK_HOPS:
+                        raise ValueError("installation link exceeds maximum symlink depth")
+                    hops += 1
+                    inter_target = os.readlink(intermediate)
+                    if (
+                        not inter_target
+                        or Path(inter_target).is_absolute()
+                        or "\\" in inter_target
+                        or "\x00" in inter_target
+                    ):
+                        raise ValueError("installation link escapes the environment")
+                    base.pop()
+                    pending = [*inter_target.split("/"), *pending]
+
+        if not base:
+            return raw_target
+        current_parts = base
 
 
 def _verify_v4_shared_runtime(
@@ -511,10 +578,46 @@ def _verify_v4_shared_runtime(
         )
         if stat.S_IMODE(file_path.lstat().st_mode) != expected_mode:
             raise ValueError("shared runtime file permissions differ from read-only contract")
+    verify_shared_runtime_binary_layout(
+        {item.path: runtime_root / item.path for item in runtime.files},
+        interpreter=runtime.interpreter,
+        files={item.path for item in runtime.files},
+        links={item.path: item.target for item in runtime.links},
+    )
     return resolved_interpreter
 
 
 def _portable_deployment_identity(deployment: LocalProviderDeploymentV1) -> str:
+    root = deployment.environment_path.resolve()
+    try:
+        paths = {
+            "distribution_path": deployment.distribution_path.resolve()
+            .relative_to(root)
+            .as_posix(),
+            "lock_path": deployment.lock_path.resolve().relative_to(root).as_posix(),
+            "environment_manifest_path": deployment.environment_manifest_path.resolve()
+            .relative_to(root)
+            .as_posix(),
+            "interpreter_path": deployment.interpreter_path.resolve().relative_to(root).as_posix(),
+        }
+    except ValueError as exc:
+        raise ProviderLocalRuntimeRefused(
+            "environment_divergence", "installation paths escape the environment"
+        ) from exc
+    return _sha256(
+        canonical_bytes(
+            {
+                "tag": "cruxible-provider-deployment-identity-v2",
+                "deployment_digest": deployment.deployment_digest,
+                "paths": paths,
+                "environment_pin_key": deployment.environment_pin_key,
+                "provider_runtime_version": deployment.provider_runtime_version,
+            }
+        )
+    )
+
+
+def _portable_deployment_identity_v3(deployment: LocalProviderDeploymentV1) -> str:
     root = deployment.environment_path.resolve()
     try:
         paths = {
@@ -534,7 +637,7 @@ def _portable_deployment_identity(deployment: LocalProviderDeploymentV1) -> str:
     return _sha256(
         canonical_bytes(
             {
-                "tag": "cruxible-provider-deployment-identity-v2",
+                "tag": "cruxible-provider-deployment-identity-v3",
                 "deployment_digest": deployment.deployment_digest,
                 "paths": paths,
                 "environment_pin_key": deployment.environment_pin_key,
@@ -566,7 +669,7 @@ def verify_provider_installation(
     deployment: LocalProviderDeploymentV1,
     *,
     shared_runtime_dir: Path | None = None,
-) -> ProviderInstallationVerificationV2:
+) -> ProviderInstallationVerificationV2 | ProviderInstallationVerificationV3:
     """Explicit install/reverify operation. It is never invoked by the run binder."""
     payload = provider.runtime_artifact
     local = payload.local_env
@@ -704,6 +807,16 @@ def verify_provider_installation(
                 raise ValueError("installation entrypoint module is absent")
     except (OSError, ValueError) as exc:
         raise ProviderLocalRuntimeRefused("environment_divergence", str(exc)) from exc
+    if isinstance(seal, ProviderMaterializationSealV4):
+        return ProviderInstallationVerificationV3(
+            deployment_identity_digest=_portable_deployment_identity_v3(deployment),
+            distribution_digest=payload.distribution.sha256,
+            lock_digest=local.lock_sha256,
+            materialization_digest=seal.materialization_digest,
+            environment_manifest_digest=_sha256(raw),
+            provider_runtime_version=deployment.provider_runtime_version,
+            entrypoints=entrypoints,
+        )
     return ProviderInstallationVerificationV2(
         deployment_identity_digest=_portable_deployment_identity(deployment),
         distribution_digest=payload.distribution.sha256,
@@ -2801,11 +2914,12 @@ class LocalProviderExecutionDriver:
                 raise ProviderLocalRuntimeRefused(
                     "environment_divergence", "package installation has not been verified"
                 )
-            identity = (
-                _portable_deployment_identity(deployment)
-                if isinstance(verification, ProviderInstallationVerificationV2)
-                else _deployment_identity(deployment)
-            )
+            if type(verification) is ProviderInstallationVerificationV3:
+                identity = _portable_deployment_identity_v3(deployment)
+            elif type(verification) is ProviderInstallationVerificationV2:
+                identity = _portable_deployment_identity(deployment)
+            else:
+                identity = _deployment_identity(deployment)
             if (
                 verification.deployment_identity_digest != identity
                 or verification.distribution_digest != provider.runtime_artifact.distribution.sha256
