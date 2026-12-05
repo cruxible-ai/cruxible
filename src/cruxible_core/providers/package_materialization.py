@@ -14,7 +14,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Collection, Iterator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -637,6 +637,7 @@ def prepare_provider_package(
     control_domain: str,
     index_urls: tuple[str, ...],
     offline: bool = False,
+    env_pins: ExitStack | None = None,
 ) -> PreparedProviderPackage:
     enforce_customer_code_execution_supported()
     backend = toolchain("backends")
@@ -723,41 +724,54 @@ def prepare_provider_package(
         cache_root / "raw-locks" / lock.lock_sha256.removeprefix("sha256:"),
         **cache_kwargs,
     )
-    # Never repair an existing environment in place: an admitted run may still
-    # name it. Explicit re-verification reports drift rather than deleting it.
-    if cache.path_for(materialization).exists():
-        environment = cache.verify(materialization)
-    else:
-        if offline:
-            remote_items = [
-                item
-                for item in sorted(resolved.distributions, key=lambda dist: dist.name)
-                if urlsplit(item.url).scheme != "file"
-            ]
-            if remote_items:
-                missing_remote = tuple(
-                    offline_context[item.url]
-                    for item in remote_items
-                    if item.url in offline_context
-                )
-                if missing_remote:
-                    raise _offline_artifact_refusal(
-                        contexts=missing_remote,
-                        supplied_wheels=supplied_names,
-                    )
-                transport.get(remote_items[0].url)
-        environment = cache.get_or_materialize(
-            materialization,
-            lambda target: builder.build(
-                backend.MaterializationRequest(
-                    target=target,
-                    resolved=resolved,
-                    fetcher=fetcher,
-                    lock_path=lock_path,
-                    distribution=root_pin,
-                )
-            ),
+    # Pin this environment on a stable inode (never unlinked) before touching
+    # the materialization cache. When the caller supplies ``env_pins``, the
+    # shared pin stays held across verification, deployment registration, and
+    # proposal admission so concurrent GC cannot delete the in-flight env.
+    with ExitStack() as local_pins:
+        pin_owner = env_pins if env_pins is not None else local_pins
+        pin_owner.enter_context(
+            pin_provider_environment(cache_root, lock.lock_sha256, materialization)
         )
+        # Hold a shared parent-dir lock while MaterializationCache opens or
+        # waits on per-digest ``<env>.lock`` files so GC never unlinks them
+        # out from under a waiting builder.
+        with _pin_lock_dir(cache_root, lock.lock_sha256):
+            # Never repair an existing environment in place: an admitted run may still
+            # name it. Explicit re-verification reports drift rather than deleting it.
+            if cache.path_for(materialization).exists():
+                environment = cache.verify(materialization)
+            else:
+                if offline:
+                    remote_items = [
+                        item
+                        for item in sorted(resolved.distributions, key=lambda dist: dist.name)
+                        if urlsplit(item.url).scheme != "file"
+                    ]
+                    if remote_items:
+                        missing_remote = tuple(
+                            offline_context[item.url]
+                            for item in remote_items
+                            if item.url in offline_context
+                        )
+                        if missing_remote:
+                            raise _offline_artifact_refusal(
+                                contexts=missing_remote,
+                                supplied_wheels=supplied_names,
+                            )
+                        transport.get(remote_items[0].url)
+                environment = cache.get_or_materialize(
+                    materialization,
+                    lambda target: builder.build(
+                        backend.MaterializationRequest(
+                            target=target,
+                            resolved=resolved,
+                            fetcher=fetcher,
+                            lock_path=lock_path,
+                            distribution=root_pin,
+                        )
+                    ),
+                )
     deployment_digest = "sha256:" + canonical_digest(
         "playbill-provider-package-deployment-v2",
         {
@@ -818,6 +832,132 @@ def _normalize_env_dirname(materialization: str) -> str:
     return materialization.replace(":", "-")
 
 
+def _env_pins_dir(cache_root: Path) -> Path:
+    pins_dir = cache_root / ".env-pins"
+    pins_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return pins_dir
+
+
+def provider_environment_use_lock_path(
+    cache_root: Path,
+    lock_hash: str,
+    materialization: str,
+) -> Path:
+    """Stable per-environment lock file (never unlinked) shared by installers and GC."""
+
+    lock_hex = lock_hash.removeprefix("sha256:")
+    env_name = _normalize_env_dirname(materialization)
+    if not _is_safe_dirname(lock_hex) or not _is_safe_dirname(env_name):
+        raise ValueError("invalid provider environment pin key")
+    return _env_pins_dir(cache_root) / f"{lock_hex}--{env_name}.use.lock"
+
+
+def provider_lock_dir_lock_path(cache_root: Path, lock_hash: str) -> Path:
+    """Stable parent lock file (never unlinked) guarding ``raw-locks/<lock_hash>`` cleanup."""
+
+    lock_hex = lock_hash.removeprefix("sha256:")
+    if not _is_safe_dirname(lock_hex):
+        raise ValueError("invalid provider lock directory pin key")
+    return _env_pins_dir(cache_root) / f"{lock_hex}.dir.lock"
+
+
+@contextmanager
+def pin_provider_environment(
+    cache_root: Path,
+    lock_hash: str,
+    materialization: str,
+) -> Iterator[Path]:
+    """Hold a shared (LOCK_SH) use pin on one environment across install/admission."""
+
+    lock_path = provider_environment_use_lock_path(cache_root, lock_hash, materialization)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        yield lock_path
+    finally:
+        with suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        with suppress(OSError):
+            os.close(fd)
+
+
+@contextmanager
+def _pin_lock_dir(cache_root: Path, lock_hash: str) -> Iterator[Path]:
+    """Hold a shared (LOCK_SH) parent lock while builders open per-digest lock files."""
+
+    lock_path = provider_lock_dir_lock_path(cache_root, lock_hash)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        yield lock_path
+    finally:
+        with suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        with suppress(OSError):
+            os.close(fd)
+
+
+def _try_remove_empty_lock_dir(cache_root: Path, lock_dir: Path) -> bool:
+    """Remove an empty ``raw-locks/<lock_hex>`` dir under its stable parent lock.
+
+    Per-digest ``*.lock`` files inside *lock_dir* are only unlinked after
+    acquiring ``LOCK_EX | LOCK_NB`` on the parent ``.dir.lock`` (proving no
+    builder is opening or waiting in *lock_dir*), confirming no subdirectories
+    remain, and confirming every residual ``*.lock`` file itself is uncontended.
+    """
+
+    parent_lock = provider_lock_dir_lock_path(cache_root, lock_dir.name)
+    parent_fd: int | None = None
+    held_lock_fds: list[tuple[Path, int]] = []
+    try:
+        parent_fd = os.open(parent_lock, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(parent_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        if parent_fd is not None:
+            with suppress(OSError):
+                os.close(parent_fd)
+        return False
+    try:
+        if lock_dir.is_symlink() or not lock_dir.is_dir():
+            return False
+        remaining = list(lock_dir.iterdir())
+        lock_files: list[Path] = []
+        for item in remaining:
+            if item.is_symlink() or item.is_dir() or not item.name.endswith(".lock"):
+                return False
+            lock_files.append(item)
+        for item in lock_files:
+            fd: int | None = None
+            try:
+                fd = os.open(item, os.O_RDWR)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                if fd is not None:
+                    with suppress(OSError):
+                        os.close(fd)
+                return False
+            held_lock_fds.append((item, fd))
+        for item, _fd in held_lock_fds:
+            with suppress(FileNotFoundError):
+                item.unlink()
+        lock_dir.rmdir()
+        return True
+    except OSError:
+        return False
+    finally:
+        for _item, fd in held_lock_fds:
+            with suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            with suppress(OSError):
+                os.close(fd)
+        with suppress(OSError):
+            fcntl.flock(parent_fd, fcntl.LOCK_UN)
+        with suppress(OSError):
+            os.close(parent_fd)
+
+
 def sweep_unreferenced_provider_environments(
     cache_root: Path,
     *,
@@ -830,8 +970,10 @@ def sweep_unreferenced_provider_environments(
     """Remove unreferenced environments under ``<cache_root>/raw-locks``.
 
     Any active provider process lease skips the sweep entirely because process
-    lease records do not carry the environment path. Per-digest advisory locks
-    (``LOCK_EX | LOCK_NB``) prevent racing with concurrent materializations, and
+    lease records do not carry the environment path. Stable per-environment use
+    pins (``.env-pins/<lock>--<env>.use.lock``, never unlinked) and per-digest
+    builder locks (``LOCK_EX | LOCK_NB``) prevent racing with in-flight
+    preparations, batched kit registrations, and concurrent materializations.
     ``.staging-*`` directories are never touched.
     """
 
@@ -880,7 +1022,6 @@ def sweep_unreferenced_provider_environments(
             continue
 
         has_remaining_dirs = False
-        removed_lock_files: list[Path] = []
         for entry in entries:
             if entry.name.startswith(".staging-"):
                 has_remaining_dirs = True
@@ -896,42 +1037,52 @@ def sweep_unreferenced_provider_environments(
                 kept += 1
                 has_remaining_dirs = True
                 continue
-            lock_file = lock_dir / f"{entry.name}.lock"
-            fd: int | None = None
+            use_lock = provider_environment_use_lock_path(cache_root, lock_dir.name, entry.name)
+            use_fd: int | None = None
+            builder_fd: int | None = None
             try:
-                fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                use_fd = os.open(use_lock, os.O_CREAT | os.O_RDWR, 0o600)
+                fcntl.flock(use_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
                 kept += 1
                 has_remaining_dirs = True
-                if fd is not None:
+                if use_fd is not None:
                     with suppress(OSError):
-                        os.close(fd)
+                        os.close(use_fd)
                 continue
             try:
+                builder_lock = lock_dir / f"{entry.name}.lock"
+                try:
+                    builder_fd = os.open(builder_lock, os.O_RDWR)
+                    fcntl.flock(builder_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except FileNotFoundError:
+                    builder_fd = None
+                except OSError:
+                    kept += 1
+                    has_remaining_dirs = True
+                    continue
                 if entry.is_symlink() or not entry.is_dir():
                     continue
                 size = directory_size_bytes(entry)
                 shutil.rmtree(entry)
                 reclaimed += size
                 removed_envs.append(entry)
-                removed_lock_files.append(lock_file)
             except OSError:
                 kept += 1
                 has_remaining_dirs = True
             finally:
+                if builder_fd is not None:
+                    with suppress(OSError):
+                        fcntl.flock(builder_fd, fcntl.LOCK_UN)
+                    with suppress(OSError):
+                        os.close(builder_fd)
                 with suppress(OSError):
-                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    fcntl.flock(use_fd, fcntl.LOCK_UN)
                 with suppress(OSError):
-                    os.close(fd)
+                    os.close(use_fd)
 
-        if not has_remaining_dirs:
-            for lock_file in removed_lock_files:
-                with suppress(OSError):
-                    lock_file.unlink()
-            with suppress(OSError):
-                lock_dir.rmdir()
-                removed_lock_dirs.append(lock_dir)
+        if not has_remaining_dirs and _try_remove_empty_lock_dir(cache_root, lock_dir):
+            removed_lock_dirs.append(lock_dir)
 
     return ProviderEnvironmentGcReport(
         removed_environments=tuple(removed_envs),
