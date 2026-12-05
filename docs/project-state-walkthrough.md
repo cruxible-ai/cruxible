@@ -72,10 +72,10 @@ Artifacts: claim_types=42 documents=2 queries=1 operations=2 capture_contracts=2
 Queries:
   project.roadmap-membership()  All retained project roadmap Subjects; watch membership so newly added work cannot silently disap...
 Attention: next=0 open_proposals=0 (workspace rows not counted: next)
-SDK: cruxible python SCRIPT (types: .cruxible/world.pyi)
+SDK: cruxible python SCRIPT (types: .cruxible/schema.py)
 ~~~
 
-Cruxible also generated `.cruxible/world.pyi` from the installed vocabulary so
+Cruxible also generated `.cruxible/schema.py` from the installed vocabulary so
 `cruxible python --check` and your editor validate every kind name, field, and
 enum value statically.
 
@@ -103,27 +103,39 @@ Inside `demo_handoff.py`, `--seed` first writes `ARCHITECTURE.md` with a
 Excerpt from `demo_handoff.py` (with `track` defined just above):
 
 ~~~python
-db_section = SectionEvidence(file="ARCHITECTURE.md", section=("Architecture", "Database"))
+db_section = cite("ARCHITECTURE.md", section=("Architecture", "Database"))
 
-decision = w.dev.decision.define(slug="primary-database").set(
-    standing="ratified",
-    ruling="PostgreSQL 16 (concurrent multi-worker writes, JSONB)",
-    evidence=db_section,
-)
-pool_item = w.dev.roadmap_item.define(slug="connection-pool-tuning").set(
-    task_title="Tune Postgres connection pool size and idle timeout",
-    adoption_state="adopted",
-    implementation_state="partial",
-    completion_criterion="p99 query latency under 20ms at 500 concurrent connections.",
-    based_on=[decision.pin("standing"), decision.pin("ruling")],
-)
-ui_item = w.dev.roadmap_item.define(slug="dark-mode-toggle").set(
-    task_title="Add dark mode toggle in user settings",
-    adoption_state="adopted",
-    implementation_state="not_started",
-    completion_criterion="Setting persists across reloads.",
-)
-w.write(track, decision, pool_item, ui_item, because="Session 1: ...")
+with cx.tx(because="Session 1: ...") as tx:
+    decision = tx.put(
+        Decision(
+            id="primary-database",
+            slug="primary-database",
+            standing="ratified",
+            ruling="PostgreSQL 16 (concurrent multi-worker writes, JSONB)",
+        ),
+        cite=db_section,
+    )
+    tx.put(
+        RoadmapItem(
+            id="connection-pool-tuning",
+            slug="connection-pool-tuning",
+            task_title="Tune Postgres connection pool size and idle timeout",
+            adoption_state="adopted",
+            implementation_state="partial",
+            completion_criterion="p99 query latency under 20ms at 500 concurrent connections.",
+        ),
+        based_on=[(decision, "standing"), (decision, "ruling")],
+    )
+    tx.put(
+        RoadmapItem(
+            id="dark-mode-toggle",
+            slug="dark-mode-toggle",
+            task_title="Add dark mode toggle in user settings",
+            adoption_state="adopted",
+            implementation_state="not_started",
+            completion_criterion="Setting persists across reloads.",
+        ),
+    )
 ~~~
 
 Run Session 1 and inspect the roadmap and queue:
@@ -219,7 +231,7 @@ work:
    criteria with `based_on` pins and file citations rather than leaving them in
    chat history.
 3. **Type-check and dry-run writes:** run `cruxible python --check` against
-   `.cruxible/world.pyi` and `dry_run=True` before landing state changes.
+   `.cruxible/schema.py` and `dry_run=True` before landing state changes.
 4. **Reconcile once per coherent milestone:** batch one checkpoint per completed
    feature, merge, or scope decision rather than creating noisy per-edit churn.
 

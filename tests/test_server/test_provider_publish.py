@@ -282,12 +282,12 @@ def test_publish_discovers_accepted_structured_row_contracts_and_partial_declare
 ) -> None:
     """Publish discovers structured row Contracts from accepted kinds and partial --declares."""
 
-    from cruxible_client import (
+    from cruxible_client import Cruxible
+    from cruxible_client.advanced import (
         CaptureContractInputRecord,
         CaptureDecoding,
         CaptureDecodingLimits,
         CaptureLayout,
-        Cruxible,
         ExtractField,
         LayoutRecordSet,
     )
@@ -1209,7 +1209,8 @@ def test_pipeline_plain_reducer_publish_bind_line_and_run_end_to_end(
     import hashlib
     from datetime import UTC, datetime
 
-    from cruxible_client import CaptureContractInputRecord, Cruxible
+    from cruxible_client import Cruxible
+    from cruxible_client.advanced import CaptureContractInputRecord
     from cruxible_core.runtime import host_api
     from tests.test_server.test_playbill_sdk_demo_world import _approve_and_activate
 
@@ -1274,8 +1275,7 @@ def test_pipeline_plain_reducer_publish_bind_line_and_run_end_to_end(
     assert vocab_intent.proposal_id is not None
     _approve_and_activate(http, instance_id, reviewer, vocab_intent.proposal_id)
 
-    # 2. Author declarative pipeline via cx.pipeline(...) + w.sec.advisory.emit(...).
-    w: Any = cx.world()
+    # 2. Author declarative pipeline via cx.pipeline(...) + cx.target("sec.advisory", ...).
     pipe = cx.pipeline(
         "sec.triage",
         inputs=cx.file_input(
@@ -1284,7 +1284,7 @@ def test_pipeline_plain_reducer_publish_bind_line_and_run_end_to_end(
             logical_source="advisory.feed",
             path="feeds/advisories.json",
         ),
-        outputs=w.sec.advisory.emit(fields=("status",), create="if_absent"),
+        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
         description="Reduce raw advisory feed into advisory status claims.",
         rationale="Author declarative sec.triage pipeline.",
     )
@@ -1335,9 +1335,8 @@ def test_pipeline_plain_reducer_publish_bind_line_and_run_end_to_end(
 
     run1 = cx.line("sec.triage").run()
     assert run1.succeeded, run1
-    w_after1: Any = cx.world()
-    adv1_claims = w_after1.sec.advisory["ADV-1"].status
-    adv2_claims = w_after1.sec.advisory["ADV-2"].status
+    adv1_claims = cx.get("sec.advisory/ADV-1").claims("sec.advisory.status")
+    adv2_claims = cx.get("sec.advisory/ADV-2").claims("sec.advisory.status")
     assert [c.value for c in adv1_claims] == ["affected"]
     assert adv1_claims[0].verdict == "supported"
     assert [c.value for c in adv2_claims] == ["not_affected"]
@@ -1365,7 +1364,6 @@ def test_pipeline_plain_reducer_publish_bind_line_and_run_end_to_end(
     _approve_and_activate(http, instance_id, reviewer, pub2.install.proposal_id)
 
     # Underlying schema identities did not change at all.
-    w_recheck: Any = cx.world()
     pipe_recheck = cx.pipeline(
         "sec.triage",
         inputs=cx.file_input(
@@ -1374,7 +1372,7 @@ def test_pipeline_plain_reducer_publish_bind_line_and_run_end_to_end(
             logical_source="advisory.feed",
             path="feeds/advisories.json",
         ),
-        outputs=w_recheck.sec.advisory.emit(fields=("status",), create="if_absent"),
+        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
         description="Reduce raw advisory feed into advisory status claims.",
     )
     plan_after = pipe_recheck.plan()
@@ -1390,8 +1388,9 @@ def test_pipeline_plain_reducer_publish_bind_line_and_run_end_to_end(
     run2 = cx.line("sec.triage").run()
     assert run2.succeeded, run2
     # If settled directly, read back immediately; if demoted to propose, approve the run proposal.
-    w_check: Any = cx.world()
-    if [c.value for c in w_check.sec.advisory["ADV-1"].status] != ["not_affected"]:
+    if [c.value for c in cx.get("sec.advisory/ADV-1").claims("sec.advisory.status")] != [
+        "not_affected"
+    ]:
         pending_after_run2 = [
             entry
             for entry in client.list_proposals(instance_id, status="open").entries
@@ -1399,9 +1398,12 @@ def test_pipeline_plain_reducer_publish_bind_line_and_run_end_to_end(
         ]
         assert len(pending_after_run2) == 1, pending_after_run2
         _approve_and_activate(http, instance_id, reviewer, pending_after_run2[0].proposal_id)
-    w_after2: Any = cx.world()
-    assert [c.value for c in w_after2.sec.advisory["ADV-1"].status] == ["not_affected"]
-    assert [c.value for c in w_after2.sec.advisory["ADV-2"].status] == ["affected"]
+    assert [c.value for c in cx.get("sec.advisory/ADV-1").claims("sec.advisory.status")] == [
+        "not_affected"
+    ]
+    assert [c.value for c in cx.get("sec.advisory/ADV-2").claims("sec.advisory.status")] == [
+        "affected"
+    ]
 
 
 @pytest.mark.parametrize("installer_http", [True], indirect=True)
@@ -1490,22 +1492,19 @@ def test_pipeline_state_only_plain_reducer_runs_end_to_end(
     assert vocab_intent.proposal_id is not None, vocab_intent.diagnostics
     _approve_and_activate(http, instance_id, reviewer, vocab_intent.proposal_id)
 
-    w_seed: Any = cx.world()
-    seed_write = w_seed.write(
-        w_seed.sec.advisory.define(slug="ADV-1", raw_status="bad"),
-        w_seed.sec.advisory.define(slug="ADV-2", raw_status="ok"),
-        because="Seed two baseline advisories.",
-        accept="never",
-    )
+    with cx.tx(because="Seed two baseline advisories.", accept="never") as seed_tx:
+        seed_tx.put_raw("sec.advisory", "ADV-1", raw_status="bad")
+        seed_tx.put_raw("sec.advisory", "ADV-2", raw_status="ok")
+    assert seed_tx.receipt is not None and seed_tx.receipt.outcome is not None
+    seed_write = seed_tx.receipt.outcome
     assert seed_write.proposal is not None
     _approve_and_activate(http, instance_id, reviewer, seed_write.proposal.proposal_id)
 
     # 2. Author state-only pipeline (ZERO capture inputs!).
-    w: Any = cx.world()
     pipe = cx.pipeline(
         "sec.state_triage",
         inputs=cx.state_input("baseline", query="sec.raw_advisories"),
-        outputs=w.sec.advisory.emit(fields=("status",), create="never"),
+        outputs=cx.target("sec.advisory", fields=("status",), create="never"),
         description="Derive advisory status from accepted raw_status state rows.",
         rationale="Author state-only sec.state_triage pipeline.",
     )
@@ -1543,11 +1542,12 @@ def test_pipeline_state_only_plain_reducer_runs_end_to_end(
 
     run = cx.line("sec.state_triage").run()
     assert run.succeeded, (run.status, run.outcome.terminal)
-    w_after: Any = cx.world()
-    assert [c.value for c in w_after.sec.advisory["ADV-1"].status] == ["affected"]
-    assert [c.value for c in w_after.sec.advisory["ADV-2"].status] == ["not_affected"]
-    assert w_after.sec.advisory["ADV-1"].status[0].verdict == "supported"
-    assert w_after.sec.advisory["ADV-2"].status[0].verdict == "supported"
+    adv1_status = cx.get("sec.advisory/ADV-1").claims("sec.advisory.status")
+    adv2_status = cx.get("sec.advisory/ADV-2").claims("sec.advisory.status")
+    assert [c.value for c in adv1_status] == ["affected"]
+    assert [c.value for c in adv2_status] == ["not_affected"]
+    assert adv1_status[0].verdict == "supported"
+    assert adv2_status[0].verdict == "supported"
 
 
 @pytest.mark.parametrize("installer_http", [True], indirect=True)
@@ -1597,16 +1597,13 @@ def test_pipeline_claim_only_plain_reducer_uses_canonical_evaluation_time(
     assert vocab_intent.proposal_id is not None, vocab_intent.diagnostics
     _approve_and_activate(http, instance_id, reviewer, vocab_intent.proposal_id)
 
-    w_seed: Any = cx.world()
-    seed_write = w_seed.write(
-        w_seed.sec.advisory.define(slug="adv-1", raw_status="bad"),
-        because="Seed one advisory raw_status Claim.",
-        accept="never",
-    )
+    with cx.tx(because="Seed one advisory raw_status Claim.", accept="never") as seed_tx:
+        seed_tx.put_raw("sec.advisory", "adv-1", raw_status="bad")
+    assert seed_tx.receipt is not None and seed_tx.receipt.outcome is not None
+    seed_write = seed_tx.receipt.outcome
     assert seed_write.proposal is not None
     _approve_and_activate(http, instance_id, reviewer, seed_write.proposal.proposal_id)
 
-    w: Any = cx.world()
     pipe = cx.pipeline(
         "sec.claim_triage",
         inputs=cx.state_input(
@@ -1615,7 +1612,7 @@ def test_pipeline_claim_only_plain_reducer_uses_canonical_evaluation_time(
             subject="adv-1",
             subject_kind="sec.advisory",
         ),
-        outputs=w.sec.advisory.emit(fields=("status",), create="never"),
+        outputs=cx.target("sec.advisory", fields=("status",), create="never"),
         description="Derive advisory status from one accepted Claim read.",
         rationale="Author Claim-only sec.claim_triage pipeline.",
     )
@@ -1663,13 +1660,13 @@ def test_pipeline_claim_only_plain_reducer_uses_canonical_evaluation_time(
 
     run = cx.line("sec.claim_triage").run()
     assert run.succeeded, (run.status, run.outcome.terminal)
-    w_after: Any = cx.world()
-    assert [c.value for c in w_after.sec.advisory["adv-1"].status] == ["affected"]
-    assert w_after.sec.advisory["adv-1"].status[0].verdict == "supported"
+    adv_status = cx.get("sec.advisory/adv-1").claims("sec.advisory.status")
+    assert [c.value for c in adv_status] == ["affected"]
+    assert adv_status[0].verdict == "supported"
 
     # Verify the derived Capture envelope carries the canonical run evaluation instant,
     # NEVER 1970-01-01 UTC.
-    captures = w_after.sec.advisory["adv-1"].status[0].captures
+    captures = adv_status[0].captures
     assert captures
     cap_item = cx.get(f"Capture:{captures[0].capture_digest}", detail="proof")
     assert isinstance(cap_item.value, dict)
@@ -1694,7 +1691,8 @@ def test_pipeline_multi_output_plain_reducer_settles_two_targets_atomically(
     """
     from datetime import UTC, datetime
 
-    from cruxible_client import CaptureContractInputRecord, Cruxible
+    from cruxible_client import Cruxible
+    from cruxible_client.advanced import CaptureContractInputRecord
     from cruxible_core.runtime import host_api
     from tests.test_server.test_playbill_sdk_demo_world import _approve_and_activate
 
@@ -1763,7 +1761,6 @@ def test_pipeline_multi_output_plain_reducer_settles_two_targets_atomically(
     assert vocab_intent.proposal_id is not None, vocab_intent.diagnostics
     _approve_and_activate(http, instance_id, reviewer, vocab_intent.proposal_id)
 
-    w: Any = cx.world()
     pipe = cx.pipeline(
         "sec.multi_triage",
         inputs=cx.file_input(
@@ -1773,8 +1770,8 @@ def test_pipeline_multi_output_plain_reducer_settles_two_targets_atomically(
             path="feeds/batch.json",
         ),
         outputs={
-            "advisories": w.sec.advisory.emit(fields=("status",), create="if_absent"),
-            "ticks": w.sec.tick.emit(fields=("verdict",), create="if_absent"),
+            "advisories": cx.target("sec.advisory", fields=("status",), create="if_absent"),
+            "ticks": cx.target("sec.tick", fields=("verdict",), create="if_absent"),
         },
         description="Atomically emit advisory statuses and tick verdict in one grouped terminal.",
         rationale="Author multi-output sec.multi_triage pipeline.",
@@ -1851,9 +1848,11 @@ def test_pipeline_multi_output_plain_reducer_settles_two_targets_atomically(
     head_after = client.head(instance_id).coordinate
     assert head_after is not None and head_after.git_oid != head_before.git_oid
 
-    w_after: Any = cx.world()
-    assert [c.value for c in w_after.sec.advisory["ADV-10"].status] == ["affected"]
-    assert [c.value for c in w_after.sec.advisory["ADV-11"].status] == ["not_affected"]
-    assert [c.value for c in w_after.sec.tick["tick-01"].verdict] == ["escalate"]
-    assert w_after.sec.advisory["ADV-10"].status[0].verdict == "supported"
-    assert w_after.sec.tick["tick-01"].verdict[0].verdict == "supported"
+    adv10_status = cx.get("sec.advisory/ADV-10").claims("sec.advisory.status")
+    adv11_status = cx.get("sec.advisory/ADV-11").claims("sec.advisory.status")
+    tick01_verdict = cx.get("sec.tick/tick-01").claims("sec.tick.verdict")
+    assert [c.value for c in adv10_status] == ["affected"]
+    assert [c.value for c in adv11_status] == ["not_affected"]
+    assert [c.value for c in tick01_verdict] == ["escalate"]
+    assert adv10_status[0].verdict == "supported"
+    assert tick01_verdict[0].verdict == "supported"

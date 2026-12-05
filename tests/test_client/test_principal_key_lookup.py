@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from cruxible_client import AccessProfile
+from cruxible_client.advanced import AccessProfile
 from cruxible_client.authoring.folder_identity import write_folder_identity
 from cruxible_client.authoring.principal_settings import principal_key, principal_key_missing
 from cruxible_client.authoring.sdk import Cruxible

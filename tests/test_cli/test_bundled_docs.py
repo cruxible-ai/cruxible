@@ -53,8 +53,8 @@ def test_pyproject_force_include_matches_23_user_docs_plus_python_sdk() -> None:
     }
     assert actual_wheel == expected_wheel
     assert actual_sdist == expected_sdist
-    assert len(USER_DOC_NAMES) == 23
-    assert len(BUNDLED_DOC_NAMES) == 24
+    assert len(USER_DOC_NAMES) == 24
+    assert len(BUNDLED_DOC_NAMES) == 25
     assert not any("dev/" in src or "assets/" in src for src in actual_wheel)
 
 

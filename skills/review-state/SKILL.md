@@ -5,7 +5,7 @@ description: Diagnose requested questions about Cruxible state, evidence, propos
 
 # Review state
 
-> Start with `cruxible orient`, `cruxible next`, and `.cruxible/floor/`. For read or review scripts, use the typed Python SDK (`cruxible python`, typed by `.cruxible/world.pyi`). When you need exact syntax, grep the `Docs:` folder printed by `cruxible orient` with `rg` instead of dumping whole doc files.
+> Start with `cruxible orient`, `cruxible next`, and `.cruxible/floor/`. For read or review scripts, use the typed Python SDK (`cruxible python`, typed by `.cruxible/schema.py`, with `cx.get(Model, id)`, `cx.list(Model)`, and read-only `cx.sql(...)`). When you need exact syntax, grep the `Docs:` folder printed by `cruxible orient` with `rg` instead of dumping whole doc files.
 
 ## 1. Read minimally and stay read-only
 

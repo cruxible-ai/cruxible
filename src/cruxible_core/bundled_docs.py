@@ -1,6 +1,6 @@
 """Plain Markdown user documentation shipped inside the installed ``cruxible`` package.
 
-The 23 git-tracked top-level Markdown guides under ``docs/`` plus the Python SDK
+The 24 git-tracked top-level Markdown guides under ``docs/`` plus the Python SDK
 reference (``packages/cruxible-client/README.md`` -> ``python-sdk.md``) ship as
 regular Markdown files at ``cruxible_core/bundled_docs/*.md`` (Hatch
 ``force-include`` in ``pyproject.toml``). Developer notes under ``docs/dev/``
@@ -15,8 +15,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-#: Canonical sorted filenames of the 23 git-tracked user Markdown docs.
+#: Canonical sorted filenames of the 24 git-tracked user Markdown docs.
 USER_DOC_NAMES: tuple[str, ...] = (
+    "advanced-sdk.md",
     "architecture.md",
     "asking-questions.md",
     "building-team-knowledge.md",
@@ -45,7 +46,7 @@ USER_DOC_NAMES: tuple[str, ...] = (
 #: Packaged filename for ``packages/cruxible-client/README.md`` inside the wheel.
 PYTHON_SDK_DOC_NAME = "python-sdk.md"
 
-#: All 24 bundled Markdown filenames carried in ``cruxible_core/bundled_docs/``.
+#: All 25 bundled Markdown filenames carried in ``cruxible_core/bundled_docs/``.
 BUNDLED_DOC_NAMES: tuple[str, ...] = tuple(sorted((*USER_DOC_NAMES, PYTHON_SDK_DOC_NAME)))
 
 #: Where the wheel carries the docs, inside the ``cruxible_core`` package.

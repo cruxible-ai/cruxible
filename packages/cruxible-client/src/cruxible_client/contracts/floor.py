@@ -36,10 +36,11 @@ FLOOR_FORMAT: Literal["playbill-floor-export-v7"] = "playbill-floor-export-v7"
 FLOOR_MANIFEST_PATH = "manifest.json"
 FLOOR_CHECKSUMS_PATH = "checksums.json"
 # Local metadata the workspace writer adds outside the daemon-verified manifest:
-# `.gitignore` ignores the floor itself; the indexes join workspace bindings:
+# `.gitignore` keeps the floor out of Git; `.ignore` lets ripgrep search inside
+# `.cruxible/floor` by default; the indexes join workspace bindings:
 # `sources/INDEX` is the daemon's `sources/LEDGER` with workspace paths joined
 # in, and `projections/INDEX` binds workspace files to accepted refs.
-FLOOR_LOCAL_PATHS = frozenset({".gitignore", "projections/INDEX", "sources/INDEX"})
+FLOOR_LOCAL_PATHS = frozenset({".gitignore", ".ignore", "projections/INDEX", "sources/INDEX"})
 
 _SHA256 = r"^sha256:[0-9a-f]{64}$"
 _OID = r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$"

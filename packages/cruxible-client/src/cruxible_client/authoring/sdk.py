@@ -41,6 +41,15 @@ from cruxible_client.authoring.blocks import (
     repin_projection_block,
     sync_projection_blocks,
 )
+
+if TYPE_CHECKING:
+    from cruxible_client.authoring.schema import Ref, Subject
+    from cruxible_client.authoring.tx import Tx
+
+    SubjectT = TypeVar("SubjectT", bound=Subject)
+else:
+    SubjectT = TypeVar("SubjectT")
+
 from cruxible_client.authoring.compact_query import QueryResult, filters_from_mappings
 from cruxible_client.authoring.context import (
     ContextResolutionError,
@@ -232,7 +241,6 @@ from cruxible_client.contracts.declared_blocks import (
 from cruxible_client.contracts.duplicates import DuplicatesAuditResult
 from cruxible_client.contracts.errors import WriteRefusalError
 from cruxible_client.contracts.get_reads import (
-    GET_BATCH_MAX_REFS,
     ByteRange,
     GetBatchRequest,
     GetCoordinate,
@@ -334,8 +342,8 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from cruxible_client.authoring.links import GuidanceLinkOutcome
     from cruxible_client.authoring.source_file import Sources
     from cruxible_client.authoring.vocabulary_file import Vocabulary
-    from cruxible_client.authoring.world import World
     from cruxible_client.contracts.procedures.authored import ProcedureLimits
+    from cruxible_client.contracts.sql_read import SqlParam, SqlReadResponse
 
 SDK_CONTRACT_SNAPSHOT_DIGEST = AUTHORING_SDK_CONTRACT_SNAPSHOT_DIGEST
 
@@ -673,6 +681,8 @@ class KnowledgeCard:
     #: The workspace catalog's file names to paths, read with an answer that names
     #: files (evidence, backlinks), so ``str()`` shows a cited file by its path.
     _file_paths: Mapping[str, str] | None = field(default=None, repr=False, compare=False)
+    #: Bound handle used by ``claims()`` to read live Claims at this card's coordinate.
+    _playbill: Cruxible | None = field(default=None, repr=False, compare=False)
 
     def __str__(self) -> str:
         """The answer as ``cruxible get`` prints it; ``repr()`` is its first line.
@@ -730,6 +740,53 @@ class KnowledgeCard:
         if constructor is None:
             raise ReferenceKindError(f"{self.kind.value} cards do not mint references")
         return cast(TypedRef, constructor(address=self.identity, coordinate=self.coordinate))
+
+    def claims(self, predicate: str | None = None) -> tuple[ClaimView, ...]:
+        """Return live ``ClaimView`` records for this Subject card at its coordinate.
+
+        ``predicate`` accepts either a qualified ClaimType name (``ns.kind.field``)
+        or a bare field name (``field``). Raises ``ReferenceKindError`` on non-Subject
+        cards. Next: inspect ``view.claim``, ``view.value``, and ``view.verdict``.
+        """
+
+        from cruxible_client.contracts.claim_reads import (
+            MAX_CLAIM_READ_BATCH,
+            ClaimReadBatchRequest,
+        )
+
+        if self.kind != RefKind.SUBJECT:
+            raise ReferenceKindError(f"{self.kind.value} cards do not hold Subject Claims")
+        if self._playbill is None:
+            raise RuntimeError("KnowledgeCard is not bound to a Cruxible client")
+        path = f"subjects/{self.identity}.json"
+        pred_filter = (predicate,) if predicate and "." in predicate else ()
+        out: list[ClaimView] = []
+        cursor: str | None = None
+        while True:
+            result = self._playbill._client.read_claim_batch(
+                self._playbill._instance_id,
+                request=ClaimReadBatchRequest(
+                    at=self.coordinate,
+                    subject_paths=(path,),
+                    predicates=pred_filter,
+                    include_retired=False,
+                    limit=MAX_CLAIM_READ_BATCH,
+                    cursor=cursor,
+                ),
+            )
+            for rec in result.claims:
+                view = self._playbill._typed_claim_view(rec)
+                if predicate is not None and not pred_filter:
+                    if (
+                        view.predicate != predicate
+                        and view.predicate.rsplit(".", 1)[-1] != predicate
+                    ):
+                        continue
+                out.append(view)
+            if not result.truncated or result.cursor is None:
+                break
+            cursor = result.cursor
+        return tuple(out)
 
 
 @dataclass(frozen=True)
@@ -2696,7 +2753,7 @@ class WriteBatch:
             raise ValueError(f"create label {label!r} is already used in this write")
         self._labels.add(label)
         extra_docs, wire_evidence = _resolve_sdk_evidence(evidence)
-        self.docs.extend(extra_docs)
+        self._extend_docs(extra_docs)
         self.changes.append(
             CreateChange(
                 label=label,
@@ -2760,6 +2817,11 @@ class WriteBatch:
         )
         self._drafts[id(value)] = (value, handle)
         return handle
+
+    def _extend_docs(self, extra_docs: Sequence[DocOp]) -> None:
+        for doc in extra_docs:
+            if doc not in self.docs:
+                self.docs.append(doc)
 
     def _target(self, subject: _WriteSubject | None) -> str | CreatedSubject | None:
         if subject is None:
@@ -2873,7 +2935,7 @@ class WriteBatch:
                 raise ValueError("choose evidence or supported_by, not both")
             evidence = supported_by
         extra_docs, wire_evidence = _resolve_sdk_evidence(evidence)
-        self.docs.extend(extra_docs)
+        self._extend_docs(extra_docs)
         named, field_name, value = _batch_operands("set", operands, subject)
         self.changes.append(
             SetChange(
@@ -2941,7 +3003,7 @@ class WriteBatch:
                 raise ValueError("choose evidence or supported_by, not both")
             evidence = supported_by
         extra_docs, wire_evidence = _resolve_sdk_evidence(evidence)
-        self.docs.extend(extra_docs)
+        self._extend_docs(extra_docs)
         named, field_name, value = _batch_operands("add", operands, subject)
         self.changes.append(
             AddChange(
@@ -3565,8 +3627,9 @@ class Cruxible:
 
     Open one with ``Cruxible.connect()``. Reading: ``cx.orient()`` maps what exists,
     ``cx.query(kind, ...)`` answers questions over it, ``cx.get(ref)`` opens one thing, and the
-    exported floor under ``.cruxible/floor/current/`` is plain files to grep. ``cx.world()``
-    hands back the vocabulary as typed objects; ``cx.world().describe()`` lists every verb and
+    exported floor under ``.cruxible/floor/current/`` is plain files to grep. Write atomically
+    with ``with cx.tx(because=...) as tx:`` over plain typed ``Subject`` subclasses (generated
+    into ``.cruxible/schema.py`` by ``cruxible stub``), and attach evidence with ``cite(...)``.
     field. Writing values and citations: ``cx.set``, ``cx.rebind``, ``cx.retire``, ``cx.attest``,
     ``cx.changes(because=...)``, or ``w.write(...)`` (with drafted ``w.note(...)``). Definitions
     and automation: ``cx.change_set(rationale=...)`` (or ``cx.changes(rationale=...)``) chains
@@ -4568,92 +4631,162 @@ class Cruxible:
 
         return ClaimTypeDraft(self, builtin_claim_type(name))
 
-    def world(self) -> World:
-        """Read this instance's accepted vocabulary as typed objects.
+    def tx(
+        self,
+        *,
+        because: str,
+        dry_run: bool = False,
+        accept: WriteAccept | bool = "if_allowed",
+        at: WriteAt | _Unset = _UNSET,
+    ) -> Tx:
+        """Open an atomic single-proposal transaction context manager.
 
-        Strings are the one place the SDK gave away what it knows. The daemon
-        already publishes the accepted ClaimTypes, so this reads them once and
-        hands back a tree of kinds, predicates and admissible values, every ref
-        stamped with the coordinate selected for this World.
-
-        A live client's vocabulary listing selects current head. An explicitly
-        pinned context uses its coordinate. The returned World owns a separate
-        pinned context and remains readable when the live client moves, without
-        fetching an orientation page. It also lists the live SubjectKinds, which
-        say how ``w.<kind>.define(...)`` names a new Subject. No Subject is read
-        here. The first Subject access of any kind
-        reads every Subject of every kind in one list, because the served verb
-        takes neither a kind filter nor a cursor; a world with a thousand
-        Subjects therefore costs the vocabulary at `world()` and that one list
-        the first time any Subject is named.
-
-        Next: Cruxible.orient() to map state, Cruxible.query() for rows, or Cruxible.get().
+        Stages ``tx.schema(...)``, ``tx.put(...)``, ``tx.update(...)``,
+        ``tx.retire(...)``, and ``tx.gate(...)`` into one canonical proposal
+        submitted on clean exit. Refusals always raise ``TxRefusalError``.
+        Next: inspect ``tx.receipt`` after exiting the ``with`` block.
         """
 
-        from cruxible_client.authoring.world import build_world
-        from cruxible_client.contracts.orient import OrientSubjectKind
+        from cruxible_client.authoring.tx import Tx
 
-        requested = self._read_at()
-        names: list[str] = []
-        cursor: str | None = None
-        coordinate: AcceptedCoordinate | None = None
-        while True:
-            page = self._client.orient(
-                self._instance_id,
-                section="claim_types",
-                limit=api.ORIENT_MAX_LIMIT,
-                cursor=cursor,
-                at=requested if coordinate is None else _api_coordinate(coordinate),
-                surface="sdk",
-            )
-            coordinate = _coordinate(page.coordinate.model_dump(mode="json"))
-            names.extend(f"ClaimType:{item.predicate}" for item in page.claim_types or ())
-            if not page.truncated or page.next_cursor is None:
-                break
-            cursor = page.next_cursor
-        assert coordinate is not None
-        self._observe_read(coordinate, expected=requested)
-        # How each kind names a new Subject: one paged listing of the live
-        # SubjectKinds at the same coordinate, O(kinds).
-        subject_kinds: list[OrientSubjectKind] = []
-        cursor = None
-        while True:
-            page = self._client.orient(
-                self._instance_id,
-                section="subject_kinds",
-                limit=api.ORIENT_MAX_LIMIT,
-                cursor=cursor,
-                at=_api_coordinate(coordinate),
-                surface="sdk",
-            )
-            if _coordinate(page.coordinate.model_dump(mode="json")) != coordinate:
-                raise ValueError("the SubjectKind read returned a different accepted coordinate")
-            subject_kinds.extend(page.subject_kinds or ())
-            if not page.truncated or page.next_cursor is None:
-                break
-            cursor = page.next_cursor
-        envelopes: list[Mapping[str, object]] = []
-        for start in range(0, len(names), GET_BATCH_MAX_REFS):
-            batch = self._client.get_batch(
-                self._instance_id,
-                request=GetBatchRequest(
-                    refs=tuple(names[start : start + GET_BATCH_MAX_REFS]),
-                    at=_api_coordinate(coordinate),
-                    evaluation_time=datetime.fromisoformat(self._evaluation_time()),
-                ),
-            )
-            if _coordinate(batch.coordinate) != coordinate:
-                raise ValueError("the ClaimType read returned a different accepted coordinate")
-            envelopes.extend(
-                cast(Mapping[str, object], (result.proof or {})["envelope"])
-                for result in batch.results
-            )
-        return build_world(
-            self.at(coordinate),
-            coordinate=coordinate,
-            claim_type_envelopes=tuple(envelopes),
-            subject_kinds=tuple(subject_kinds),
+        return Tx(
+            self,
+            because=because,
+            dry_run=dry_run,
+            accept=accept,
+            at=self._write_at(at),
         )
+
+    def gate(
+        self,
+        name: str,
+        *,
+        inputs: Any = None,
+        reads: Any = None,
+        mandate: Literal["settle", "propose", "none"] = "settle",
+        expires: str | timedelta | datetime | None = "P30D",
+        schedule: Any = None,
+        refusals: Any = None,
+        provider: str | None = None,
+        operation: str | None = None,
+        bindings: Mapping[str, str] | None = None,
+        create: Literal["never", "if_absent"] = "if_absent",
+        role: Any = None,
+        description: str | None = None,
+        line_name: str | None = None,
+        mandate_name: str | None = None,
+        trigger_name: str | None = None,
+        findings: Any = None,
+    ) -> Any:
+        """Decorate a plain annotated Python function as a deterministic gate.
+
+        Next: register or update it inside ``with cx.tx(because=...) as tx: tx.gate(fn)``.
+        """
+
+        from cruxible_client.authoring.gate import gate as _gate_decorator
+
+        return _gate_decorator(
+            name,
+            cx=self,
+            inputs=inputs,
+            reads=reads,
+            mandate=mandate,
+            expires=expires,
+            schedule=schedule,
+            refusals=refusals,
+            provider=provider,
+            operation=operation,
+            bindings=bindings,
+            create=create,
+            role=role,
+            description=description,
+            line_name=line_name,
+            mandate_name=mandate_name,
+            trigger_name=trigger_name,
+            findings=findings,
+        )
+
+    def target(
+        self,
+        model_or_kind: type[Any] | str,
+        *,
+        fields: Sequence[str] | Mapping[str, str] | None = None,
+        create: Literal["never", "if_absent"] = "if_absent",
+        role: Any = None,
+        replaces: Sequence[Any] | None = None,
+        key: Mapping[str, str] | None = None,
+        records: str | None = None,
+    ) -> PipelineTarget:
+        """Build a typed ``PipelineTarget`` from a ``Subject`` subclass or accepted kind name.
+
+        Next: pass the returned ``PipelineTarget`` to ``cx.pipeline(..., outputs=...)``.
+        """
+
+        from cruxible_client.authoring.gate import build_subject_pipeline_target
+
+        return build_subject_pipeline_target(
+            self,
+            model_or_kind,
+            fields=fields,
+            create=create,
+            role=role,
+            replaces=replaces,
+            key=key,
+            records=records,
+        )
+
+    def stub(self) -> str:
+        """Render this instance's accepted vocabulary as a compact ``schema.py`` module.
+
+        Next: save to ``.cruxible/schema.py`` and check with ``cruxible python --check``.
+        """
+
+        from cruxible_client.authoring.schema_stub import render_schema_stub_for
+
+        return render_schema_stub_for(
+            self._client,
+            self._instance_id,
+            workspace=self._workspace,
+        )
+
+    def sql(
+        self,
+        query: str,
+        params: Sequence[SqlParam] = (),
+        *,
+        limit: int = 200,
+        at: str | None = None,
+        timeout_ms: int = 2000,
+    ) -> SqlReadResponse:
+        """Run one bounded read-only SQL ``SELECT`` over logical projection views.
+
+        Queries ``claims``, ``subjects``, ``claim_types``, ``subject_kinds``,
+        ``pins``, ``sources``, ``capture_contracts``, ``citations`` (C14-redacted
+        when the caller lacks ``cruxible_body_read_restricted``), and per-kind
+        views (``v_<kind>`` or non-colliding ``<kind_with_underscores>``).
+
+        Next: call ``cx.get(Model, id)`` to read full typed fields or provenance.
+        """
+
+        from cruxible_client.contracts.sql_read import SqlReadRequest
+
+        requested_at = at if at is not None else self._read_at(None)
+        at_str = (
+            requested_at.git_oid if isinstance(requested_at, AcceptedCoordinate) else requested_at
+        )
+        req = SqlReadRequest(
+            sql=query,
+            params=tuple(params),
+            limit=limit,
+            at=at_str,
+            timeout_ms=timeout_ms,
+        )
+        result = self._client.sql(self._instance_id, request=req)
+        expected_coord = (
+            requested_at if at is None and isinstance(requested_at, AcceptedCoordinate) else None
+        )
+        self._observe_read(result.coordinate, expected=expected_coord)
+        return result
 
     @overload
     def changes(self, *, because: str, subject: _WriteSubject | None = None) -> WriteBatch: ...
@@ -6408,6 +6541,46 @@ class Cruxible:
 
         return self._client.kit_status(self._instance_id)
 
+    def list(
+        self,
+        model: type[SubjectT],
+        *,
+        where: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+        limit: int = 100,
+        at: AcceptedCoordinate | GetCoordinate | str | None = None,
+        include_retired: bool = False,
+        **filters: Any,
+    ) -> list[SubjectT]:
+        """List typed ``Subject`` records with plain field values and opt-in provenance.
+
+        Pass equality filters directly as keyword arguments (for example
+        ``cx.list(Decision, status="active")``) or via ``where=``.
+        Next: access fields directly (for example ``item.status``) or call
+        ``item.proof(field)`` for claim provenance.
+        """
+
+        from cruxible_client.authoring.tx import list_subjects
+
+        merged_where: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = where
+        if filters:
+            if where is None:
+                merged_where = filters
+            elif isinstance(where, Mapping):
+                merged_where = {**where, **filters}
+            else:
+                merged_where = [
+                    *where,
+                    *({"field": key, "eq": val} for key, val in filters.items()),
+                ]
+        return list_subjects(
+            self,
+            model,
+            where=merged_where,
+            limit=limit,
+            at=at,
+            include_retired=include_retired,
+        )
+
     def inbox(self) -> Inbox:
         """The Line inbox: what Lines sent to intelligence, and your dispositions of it.
 
@@ -6417,15 +6590,39 @@ class Cruxible:
 
         return Inbox(self)
 
+    if TYPE_CHECKING:
+
+        @overload
+        def get(
+            self,
+            ref: type[SubjectT],
+            subject_id: str | Ref[SubjectT],
+            *,
+            at: AcceptedCoordinate | GetCoordinate | str | None = None,
+        ) -> SubjectT: ...
+
+        @overload
+        def get(
+            self,
+            ref: str | TypedRef,
+            subject_id: None = None,
+            *,
+            detail: GetDetail = "summary",
+            range: tuple[int, int] | str | None = None,
+            field: str | ClaimTypeRef | None = None,
+            at: AcceptedCoordinate | GetCoordinate | str | None = None,
+        ) -> KnowledgeCard: ...
+
     def get(
         self,
-        ref: str | TypedRef,
+        ref: str | TypedRef | type[Any],
+        subject_id: str | Any | None = None,
         *,
         detail: GetDetail = "summary",
         range: tuple[int, int] | str | None = None,
         field: str | ClaimTypeRef | None = None,
         at: AcceptedCoordinate | GetCoordinate | str | None = None,
-    ) -> KnowledgeCard:
+    ) -> Any:
         """Read one thing by reference, resolved directly by the daemon.
 
         ``ref`` is a typed ref or any string form an agent sees: ``CLM-…`` or a
@@ -6475,6 +6672,18 @@ class Cruxible:
         on as a typed ref.
         """
 
+        from cruxible_client.authoring.schema import Subject as _SubjectBase
+
+        if isinstance(ref, type) and issubclass(ref, _SubjectBase):
+            if subject_id is None:
+                raise TypeError(f"cx.get({ref.__name__}, id) requires a subject id or Ref")
+            from cruxible_client.authoring.tx import read_subject
+
+            return read_subject(self, ref, subject_id, at=at)
+        if subject_id is not None:
+            raise TypeError(
+                "cx.get(ref) only takes a second positional subject_id when ref is a Subject class"
+            )
         if isinstance(ref, SourceRef):
             return self._source_card(ref)
         coordinate: AcceptedCoordinate | None = None
@@ -6574,6 +6783,7 @@ class Cruxible:
             value,
             result,
             self._display_file_paths() if names_files else None,
+            self,
         )
 
     def _display_file_paths(self) -> Mapping[str, str]:
@@ -7238,7 +7448,7 @@ class Cruxible:
             raise ValueError(
                 f"this reference was read at {coordinate.git_oid[:12]}, but accepted state "
                 f"has moved to {self.coordinate.git_oid[:12]} (a write accepted since); "
-                "re-read with cx.world() and use its references"
+                "re-read at the current head and use its references"
             )
 
     def _evaluation_time(self) -> str:

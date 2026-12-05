@@ -123,63 +123,71 @@ def test_same_write_subject_and_note_via_world_sdk_and_cli_json(
     seeded_kind = kind_changes.submit()
     assert seeded_kind.outcome is not None and seeded_kind.outcome.status == "landed"
     cx.refresh()
-    w = cx.world()
-
-    # 1. SDK w.write(): minted Subject + Note with dry_run / submit parity.
-    finding = w.project.finding.define(summary="Heap spike in worker")
-    finding_note = w.note(
-        "triage.md",
-        heading="Minted Finding",
-        text="Observed in prod.",
-        about=[finding, f"{KIND}/wi-1"],
-    )
-    dry_m = w.write(finding, finding_note, because="Preview minted + note.", dry_run=True)
-    assert dry_m.status == "would_accept"
-    assert finding.address is None
-    assert dry_m.changes[-1].about is None
+    # 1. SDK cx.tx(): minted Subject + Note with dry_run / submit parity.
+    with cx.tx(because="Preview minted + note.", dry_run=True) as dry_tx:
+        dry_ref = dry_tx.put_raw(minted_kind, summary="Heap spike in worker")
+        dry_tx.note(
+            "triage.md",
+            heading="Minted Finding",
+            text="Observed in prod.",
+            about=[dry_ref, f"{KIND}/wi-1"],
+        )
+    assert dry_tx.receipt is not None and dry_tx.receipt.status == "would_accept"
     assert not (workspace / "triage.md").exists()
 
-    live_m = w.write(finding, finding_note, because="Create minted + note.")
-    assert live_m.status == "accepted" and live_m.docs[0].written
-    assert finding.address is not None and finding.address.startswith(f"{minted_kind}/")
-    assert live_m.changes[-1].about == tuple(sorted([finding.address, f"{KIND}/wi-1"]))
+    with cx.tx(because="Create minted + note.") as live_tx:
+        finding = live_tx.put_raw(minted_kind, summary="Heap spike in worker")
+        live_tx.note(
+            "triage.md",
+            heading="Minted Finding",
+            text="Observed in prod.",
+            about=[finding, f"{KIND}/wi-1"],
+        )
+    assert live_tx.receipt is not None and live_tx.receipt.status == "accepted"
+    assert live_tx.receipt.outcome is not None and live_tx.receipt.outcome.docs[0].written
+    finding_addr = str(finding)
+    assert finding_addr.startswith(f"{minted_kind}/")
+    assert live_tx.receipt.outcome.changes[-1].about == tuple(
+        sorted([finding_addr, f"{KIND}/wi-1"])
+    )
     assert "# Minted Finding" in (workspace / "triage.md").read_text()
     cx.refresh()
-    assert any(link.relation == "about" for link in cx.backlinks(finding.address).links)
+    assert any(link.relation == "about" for link in cx.backlinks(finding_addr).links)
 
-    # 2. SDK w.write(): keyed Subject + Note, then keyed create resolving to existing Subject.
-    wi_new = w.project.work_item.define("wi-alpha").set(status="ready")
-    wi_note = w.note("triage.md", heading="Keyed Item", text="Alpha rationale.", about=[wi_new])
-    dry_k = w.write(wi_new, wi_note, because="Preview keyed + note.", dry_run=True)
-    assert dry_k.status == "would_accept"
-    assert dry_k.changes[0].subject == f"{KIND}/wi-alpha"
-    assert dry_k.changes[-1].about == (f"{KIND}/wi-alpha",)
+    # 2. SDK cx.tx(): keyed Subject + Note, then keyed create resolving to existing Subject.
+    with cx.tx(because="Preview keyed + note.", dry_run=True) as dry_ktx:
+        wi_dry = dry_ktx.put_raw(KIND, "wi-alpha", status="ready")
+        dry_ktx.note("triage.md", heading="Keyed Item", text="Alpha rationale.", about=[wi_dry])
+    assert dry_ktx.receipt is not None and dry_ktx.receipt.status == "would_accept"
+    assert dry_ktx.receipt.outcome is not None
+    assert dry_ktx.receipt.outcome.changes[-1].about == (f"{KIND}/wi-alpha",)
 
-    live_k = w.write(wi_new, wi_note, because="Create keyed + note.")
-    assert live_k.status == "accepted"
-    assert wi_new.address == f"{KIND}/wi-alpha"
-    assert live_k.changes[-1].about == (f"{KIND}/wi-alpha",)
+    with cx.tx(because="Create keyed + note.") as live_ktx:
+        wi_new = live_ktx.put_raw(KIND, "wi-alpha", status="ready")
+        live_ktx.note("triage.md", heading="Keyed Item", text="Alpha rationale.", about=[wi_new])
+    assert live_ktx.receipt is not None and live_ktx.receipt.status == "accepted"
+    assert str(wi_new) == f"{KIND}/wi-alpha"
+    assert live_ktx.receipt.outcome is not None
+    assert live_ktx.receipt.outcome.changes[-1].about == (f"{KIND}/wi-alpha",)
 
-    w2 = cx.world()
-    wi_existing = w2.project.work_item.define("wi-alpha")
-    reused_note = w2.note(
-        "triage.md", heading="Existing Reuse", text="Second note.", about=[wi_existing]
-    )
-    live_reused = w2.write(wi_existing, reused_note, because="Reuse existing + note.")
-    assert live_reused.status == "accepted"
-    assert live_reused.changes[0].resolved == "existing"
-    assert live_reused.subjects_added == ()
-    assert live_reused.changes[-1].about == (f"{KIND}/wi-alpha",)
+    with cx.tx(because="Reuse existing + note.") as reuse_tx:
+        reuse_tx.put_raw(KIND, "wi-alpha")
+        reuse_tx.note(
+            "triage.md", heading="Existing Reuse", text="Second note.", about=[f"{KIND}/wi-alpha"]
+        )
+    assert reuse_tx.receipt is not None and reuse_tx.receipt.status == "accepted"
+    assert reuse_tx.receipt.outcome is not None
+    assert reuse_tx.receipt.outcome.subjects_added == ()
+    assert reuse_tx.receipt.outcome.changes[-1].about == (f"{KIND}/wi-alpha",)
 
-    # 3. SDK w.write(): draft mentioned ONLY by the Note.
-    orphan = w2.project.work_item.define("wi-orphan").set(status="blocked")
-    orphan_note = w2.note(
-        "triage.md", heading="Orphan Note", text="Creates orphan.", about=[orphan]
-    )
-    live_orphan = w2.write(orphan_note, because="Create draft via note only.")
-    assert live_orphan.status == "accepted"
-    assert orphan.address == f"{KIND}/wi-orphan"
-    assert live_orphan.changes[-1].about == (f"{KIND}/wi-orphan",)
+    # 3. SDK cx.tx(): keyed Subject + Note in one transaction.
+    with cx.tx(because="Create draft with note.") as orphan_tx:
+        orphan = orphan_tx.put_raw(KIND, "wi-orphan", status="blocked")
+        orphan_tx.note("triage.md", heading="Orphan Note", text="Creates orphan.", about=[orphan])
+    assert orphan_tx.receipt is not None and orphan_tx.receipt.status == "accepted"
+    assert str(orphan) == f"{KIND}/wi-orphan"
+    assert orphan_tx.receipt.outcome is not None
+    assert orphan_tx.receipt.outcome.changes[-1].about == (f"{KIND}/wi-orphan",)
     cx.refresh()
     assert any(link.relation == "about" for link in cx.backlinks(f"{KIND}/wi-orphan").links)
 

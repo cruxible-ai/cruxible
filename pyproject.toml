@@ -127,6 +127,7 @@ artifacts = ["src/cruxible_core/console_dist/**"]
 # plain Markdown files inside the wheel (exposed via cruxible_core.bundled_docs
 # for local grep/rg). Explicitly enumerated so untracked docs/dev/ notes and
 # docs/assets/ never enter the wheel.
+"docs/advanced-sdk.md" = "cruxible_core/bundled_docs/advanced-sdk.md"
 "docs/architecture.md" = "cruxible_core/bundled_docs/architecture.md"
 "docs/asking-questions.md" = "cruxible_core/bundled_docs/asking-questions.md"
 "docs/building-team-knowledge.md" = "cruxible_core/bundled_docs/building-team-knowledge.md"
@@ -156,11 +157,12 @@ artifacts = ["src/cruxible_core/console_dist/**"]
 # `uv build` makes the wheel from the sdist, so the sdist must carry it too.
 artifacts = ["src/cruxible_core/console_dist/**"]
 # Exclude everything under docs/ by default so docs/dev/, docs/assets/, and any
-# local scratch files never leak into the sdist; force-include only the 23
+# local scratch files never leak into the sdist; force-include only the 24
 # tracked user Markdown docs and Python SDK README below.
 exclude = ["/docs/**"]
 
 [tool.hatch.build.targets.sdist.force-include]
+"docs/advanced-sdk.md" = "docs/advanced-sdk.md"
 "docs/architecture.md" = "docs/architecture.md"
 "docs/asking-questions.md" = "docs/asking-questions.md"
 "docs/building-team-knowledge.md" = "docs/building-team-knowledge.md"

@@ -613,7 +613,6 @@ retired. Preview it with `dry_run=True`, then write it:
 from cruxible_client import Cruxible
 
 with Cruxible.connect() as cx:
-    w = cx.world()
     ruling = cx.section(
         "docs/decisions.md",
         heading="Ceramic pads by default",
@@ -623,21 +622,28 @@ with Cruxible.connect() as cx:
             "the semi-metallic bp-1142. Customers complained about brake dust and noise ..."
         ),
     )
-    move = (
-        w.catalog.decision["ceramic-pads-default"]
-        .edit()
-        .set(
-            summary="Ceramic front pads (bp-2210) are the default for the 2019 Civic.",
-            evidence=ruling,
-        )
-        .retire("ruling", reason="superseded")
-    )
     why = "Move decision rulings into the decisions page; keep a one-line summary that cites each."
-    preview = move.write(because=why, dry_run=True)
+    with cx.tx(because=why, dry_run=True) as preview_tx:
+        preview_tx.update_raw(
+            "catalog.decision",
+            "ceramic-pads-default",
+            summary="Ceramic front pads (bp-2210) are the default for the 2019 Civic.",
+            cite=ruling,
+        )
+        preview_tx.retire("catalog.decision", "ceramic-pads-default", field="ruling", reason="superseded")
+    preview = preview_tx.receipt.outcome
     preview.status                                    # 'would_accept'
     [(c.op, c.field, c.verdict) for c in preview.changes]
     # [('set', 'summary', 'supported'), ('retire', 'ruling', None)]
-    outcome = move.write(because=why)                 # refused if either field moved since the preview
+    with cx.tx(because=why) as live_tx:
+        live_tx.update_raw(
+            "catalog.decision",
+            "ceramic-pads-default",
+            summary="Ceramic front pads (bp-2210) are the default for the 2019 Civic.",
+            cite=ruling,
+        )
+        live_tx.retire("catalog.decision", "ceramic-pads-default", field="ruling", reason="superseded")
+    outcome = live_tx.receipt.outcome                 # refused if either field moved since the preview
     outcome.status                                    # 'accepted'
 ~~~
 

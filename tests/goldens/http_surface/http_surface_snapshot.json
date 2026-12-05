@@ -301,6 +301,9 @@
   "/api/v1/{instance_id}/sources/{source_id}/admit-capture": {
     "POST": "SourceCaptureAdmissionResult"
   },
+  "/api/v1/{instance_id}/sql": {
+    "POST": "SqlReadResponse"
+  },
   "/api/v1/{instance_id}/uploads": {
     "POST": "CaptureUploadSession"
   },

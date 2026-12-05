@@ -76,27 +76,26 @@ def test_receipt_snapshot_reads_exact_acceptance_after_head_moves_again(connecti
     assert pb.coordinate.git_oid == "c" * 40
 
 
-def test_world_and_draft_do_not_share_the_live_coordinate_cell(connection):
+def test_snapshot_and_draft_do_not_share_the_live_coordinate_cell(connection):
     pb, client = connection
-    world = pb.world()
+    snapshot = pb.at(pb.coordinate)
     draft = pb.changes(rationale="keep observed inputs stable")
-    old = world.coordinate
+    old = snapshot.coordinate
     client.coordinate = _MOVED_COORDINATE
     pb.refresh()
-    assert world.coordinate == old
-    assert world.sec.vulnerability["cve-2026-69247"].severity
-    assert client.batch_requests[-1].at.git_oid == old.git_oid
+    assert snapshot.coordinate == old
+    snapshot.get("sec.vulnerability/cve-2026-69247")
+    assert client.gets[-1].at.git_oid == old.git_oid
     assert draft._playbill.coordinate == old
 
 
-def test_pinned_world_and_refresh_keep_coordinate_without_reorienting_parent(connection):
+def test_pinned_snapshot_and_refresh_keep_coordinate_without_reorienting_parent(connection):
     pb, client = connection
     snapshot = pb.at(pb.coordinate)
     client.coordinate = _MOVED_COORDINATE
     pb.refresh()
-    assert snapshot.world().coordinate.git_oid == "a" * 40
+    assert snapshot.coordinate.git_oid == "a" * 40
     snapshot.refresh()
-    assert client.claim_type_coordinates[-1] == _COORDINATE
     assert client.head_reads[-1] == _COORDINATE
     assert pb.coordinate.git_oid == "b" * 40
 
@@ -108,7 +107,7 @@ def test_explicit_refs_pin_live_reads_and_refuse_a_foreign_coordinate(connection
     client.coordinate = _MOVED_COORDINATE
     pb.get(ClaimRef("CLM-old", old))
     assert client.gets[-1].at == _COORDINATE
-    with pytest.raises(ValueError, match=r"has moved to .*; re-read with cx\.world\(\)"):
+    with pytest.raises(ValueError, match=r"has moved to .*; re-read at the current head"):
         pb.at(old).get(ClaimRef("CLM-new", new))
     assert len(client.gets) == 1
 

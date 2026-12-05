@@ -1,4 +1,4 @@
-"""Explicit prefetch avoids request fan-out without caching incomplete selections."""
+"""Batched claim reads preserve contenders and bare JSON-suffixed subject ids."""
 
 from datetime import UTC, datetime
 from typing import Any
@@ -6,23 +6,20 @@ from typing import Any
 import pytest
 
 from cruxible_client import Cruxible
-from cruxible_client.authoring.world import WorldStructureError
-from cruxible_client.contracts.claim_reads import ClaimReadBatchResult
+from cruxible_client.contracts.claim_reads import ClaimReadBatchRequest, ClaimReadBatchResult
 from tests.test_client.test_playbill_sdk_world import (
     _COORDINATE,
-    _MOVED_COORDINATE,
-    SEVERITY,
     _workspace,
     _WorldClient,
 )
 
 
 @pytest.fixture
-def connection(tmp_path):
+def connection(tmp_path: Any) -> tuple[Cruxible, _WorldClient]:
     _workspace(tmp_path)
     client = _WorldClient()
-    pb = Cruxible._from_client(
-        client,
+    pb = Cruxible._from_client(  # noqa: SLF001
+        client,  # type: ignore[arg-type]
         instance_id="inst_world",
         workspace=tmp_path,
         clock=lambda: datetime(2026, 9, 7, 12, tzinfo=UTC),
@@ -30,76 +27,68 @@ def connection(tmp_path):
     return pb, client
 
 
-def install(client: _WorldClient, monkeypatch, *, paged=False, invalid=False):
-    calls = []
+def test_read_claim_batch_pages_and_preserves_contenders(
+    connection: tuple[Cruxible, _WorldClient], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pb, client = connection
+    calls: list[ClaimReadBatchRequest] = []
 
-    def batch(_instance_id: str, *, request: Any):
+    def batch(_instance_id: str, *, request: ClaimReadBatchRequest) -> ClaimReadBatchResult:
         calls.append(request)
-        view = client._claim_view(
+        view = client._claim_view(  # noqa: SLF001
             _instance_id, "Claim:CLM-" + ("8" if request.cursor else "9") * 32
         )
-        client.claim_reads.pop()  # fixture construction is not a transport request
+        client.claim_reads.pop()
         return ClaimReadBatchResult(
-            coordinate=_MOVED_COORDINATE if invalid else _COORDINATE,
+            coordinate=_COORDINATE,
             claims=(view,),
-            truncated=paged and request.cursor is None,
-            cursor="page-two" if paged and request.cursor is None else None,
+            truncated=request.cursor is None,
+            cursor="page-two" if request.cursor is None else None,
         )
 
     monkeypatch.setattr(client, "read_claim_batch", batch, raising=False)
-    return calls
-
-
-def test_prefetch_keeps_contenders_and_avoids_claim_and_search_calls(connection, monkeypatch):
-    pb, client = connection
-    world = pb.world()
-    subject = world.sec.vulnerability["cve-2026-69247"]
-    calls = install(client, monkeypatch, paged=True)
-    views = world.prefetch(subjects=[subject], predicates=[world.sec.vuln.severity], page_size=1)
-    assert subject.severity == views
-    assert len(subject.severity) == 2  # no arbitrary contender selection
+    first = pb._client.read_claim_batch(  # noqa: SLF001
+        pb._instance_id,  # noqa: SLF001
+        request=ClaimReadBatchRequest(
+            subject_paths=("subjects/sec.vulnerability/cve-2026-69247.json",),
+            at=_COORDINATE,
+            evaluation_time="2026-09-07T12:00:00Z",
+            limit=1,
+        ),
+    )
+    second = pb._client.read_claim_batch(  # noqa: SLF001
+        pb._instance_id,  # noqa: SLF001
+        request=ClaimReadBatchRequest(
+            subject_paths=("subjects/sec.vulnerability/cve-2026-69247.json",),
+            at=_COORDINATE,
+            evaluation_time="2026-09-07T12:00:00Z",
+            limit=1,
+            cursor=first.cursor,
+        ),
+    )
+    assert len((*first.claims, *second.claims)) == 2
     assert len(calls) == 2
-    assert client.claim_reads == []
     assert calls[0].at == calls[1].at == _COORDINATE
-    assert calls[0].evaluation_time == calls[1].evaluation_time
-
-
-def test_prefetch_budget_or_coordinate_refusal_installs_no_cache(connection, monkeypatch):
-    pb, client = connection
-    world = pb.world()
-    install(client, monkeypatch, paged=True)
-    with pytest.raises(WorldStructureError, match="max_claims"):
-        world.prefetch(
-            subjects=["sec.vulnerability/cve-2026-69247"], predicates=[SEVERITY], max_claims=1
-        )
-    assert world._claim_cache == {} and world._view_cache == {}
-    install(client, monkeypatch, invalid=True)
-    with pytest.raises(WorldStructureError, match="coordinate"):
-        world.prefetch(subjects=["sec.vulnerability/cve-2026-69247"])
-    assert world._claim_cache == {}
-
-
-def test_full_subject_prefetch_also_caches_empty_attributes(connection, monkeypatch):
-    pb, client = connection
-    world = pb.world()
-    subject = world.sec.vulnerability["cve-2026-69247"]
-    install(client, monkeypatch)
-    views = world.prefetch(subjects=[subject])
-    assert subject.claims == subject.severity == views
-    assert subject.affects_package == ()
     assert client.claim_reads == []
 
 
-def test_prefetch_preserves_json_suffix_in_bare_subject_id(connection, monkeypatch):
+def test_read_claim_batch_preserves_json_suffix_in_subject_path(
+    connection: tuple[Cruxible, _WorldClient], monkeypatch: pytest.MonkeyPatch
+) -> None:
     pb, client = connection
-    world = pb.world()
-    captured = []
+    captured: list[ClaimReadBatchRequest] = []
 
-    def empty(_instance_id, *, request):
+    def empty(_instance_id: str, *, request: ClaimReadBatchRequest) -> ClaimReadBatchResult:
         captured.append(request)
         return ClaimReadBatchResult(coordinate=_COORDINATE, claims=())
 
     monkeypatch.setattr(client, "read_claim_batch", empty, raising=False)
-    world.prefetch(subjects=["sec.package/report.json"])
+    pb._client.read_claim_batch(  # noqa: SLF001
+        pb._instance_id,  # noqa: SLF001
+        request=ClaimReadBatchRequest(
+            subject_paths=("subjects/sec.package/report.json.json",),
+            at=_COORDINATE,
+            evaluation_time="2026-09-07T12:00:00Z",
+        ),
+    )
     assert captured[0].subject_paths == ("subjects/sec.package/report.json.json",)
-    assert ("sec.package/report.json", None) in world._claim_cache

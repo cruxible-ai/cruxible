@@ -5,7 +5,7 @@ description: Start from a Cruxible kit, install or upgrade it, and tailor its au
 
 # Start from a kit
 
-> Start with `cruxible orient`, `cruxible next`, and `.cruxible/floor/`. Author through the typed Python SDK (`cruxible python`, typed by `.cruxible/world.pyi`). When you need exact syntax, grep the `Docs:` folder printed by `cruxible orient` with `rg` instead of dumping whole doc files.
+> Start with `cruxible orient`, `cruxible next`, and `.cruxible/floor/`. Author through the typed Python SDK (`cruxible python`, typed by `.cruxible/schema.py`). When you need exact syntax, grep the `Docs:` folder printed by `cruxible orient` with `rg` instead of dumping whole doc files.
 
 A kit is a starting seed of vocabulary, queries, Procedures, provider packages, guidance Documents, and an inert automation template; Claims, principals, and local automation belong to the instance.
 

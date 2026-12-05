@@ -7,20 +7,20 @@ from typing import Any
 
 import pytest
 
-from cruxible_client import (
+from cruxible_client import Cruxible
+from cruxible_client import __version__ as CLIENT_VERSION
+from cruxible_client import contracts as api
+from cruxible_client.advanced import (
     CaptureRef,
     Cardinality,
     ClaimRole,
     ClaimTypeRef,
-    Cruxible,
     Disposition,
     ExactContent,
     ExactContentTypeError,
     ReferentSensitivity,
     SubjectRef,
 )
-from cruxible_client import __version__ as CLIENT_VERSION
-from cruxible_client import contracts as api
 from cruxible_client.authoring.blocks import (
     ProjectionIndependentEvidenceForbidden,
     render_projection_opening,

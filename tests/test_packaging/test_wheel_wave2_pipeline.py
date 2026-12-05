@@ -80,12 +80,12 @@ from pathlib import Path
 
 import cruxible_client
 import cruxible_core
-from cruxible_client import (
+from cruxible_client import Cruxible
+from cruxible_client.advanced import (
     CaptureContractInputRecord,
     CaptureDecoding,
     CaptureDecodingLimits,
     CaptureLayout,
-    Cruxible,
     ExtractField,
     LayoutRecordSet,
     ProcedureInput,
@@ -205,7 +205,6 @@ from typing import Any
 from cruxible_client import Cruxible
 
 with Cruxible.connect() as cx:
-    w: Any = cx.world()
     pipe = cx.pipeline(
         "sec.triage",
         inputs=cx.file_input(
@@ -214,7 +213,8 @@ with Cruxible.connect() as cx:
             logical_source="advisory.feed.v1",
             path="feeds/advisories.json",
         ),
-        outputs=w.sec.advisory.emit(
+        outputs=cx.target(
+            "sec.advisory",
             fields=("status",),
             create="if_absent",
         ),
@@ -248,7 +248,6 @@ from typing import Any
 from cruxible_client import Cruxible
 
 with Cruxible.connect() as cx:
-    w: Any = cx.world()
     pipe = cx.pipeline(
         "sec.triage",
         inputs=cx.file_input(
@@ -257,7 +256,8 @@ with Cruxible.connect() as cx:
             logical_source="advisory.feed.v1",
             path="feeds/advisories.json",
         ),
-        outputs=w.sec.advisory.emit(
+        outputs=cx.target(
+            "sec.advisory",
             fields=("status",),
             create="if_absent",
         ),
@@ -284,9 +284,9 @@ with Cruxible.connect() as cx:
     run1 = cx.line("sec.triage").run()
     assert run1.succeeded, run1
 
-    w: Any = cx.world()
-    adv1 = [(c.value, c.verdict) for c in w.sec.advisory["ADV-1"].status]
-    adv2 = [(c.value, c.verdict) for c in w.sec.advisory["ADV-2"].status]
+    pred = "sec.advisory.status"
+    adv1 = [(c.value, c.verdict) for c in cx.get("sec.advisory/ADV-1").claims(pred)]
+    adv2 = [(c.value, c.verdict) for c in cx.get("sec.advisory/ADV-2").claims(pred)]
     assert adv1 == [("affected", "supported")], adv1
     assert adv2 == [("not_affected", "supported")], adv2
     print(json.dumps({"adv1": adv1, "adv2": adv2}))
@@ -303,7 +303,6 @@ expected_plan = json.loads(sys.argv[1])
 pub2_build = sys.argv[2]
 
 with Cruxible.connect() as cx:
-    w: Any = cx.world()
     pipe_same = cx.pipeline(
         "sec.triage",
         inputs=cx.file_input(
@@ -312,7 +311,8 @@ with Cruxible.connect() as cx:
             logical_source="advisory.feed.v1",
             path="feeds/advisories.json",
         ),
-        outputs=w.sec.advisory.emit(
+        outputs=cx.target(
+            "sec.advisory",
             fields=("status",),
             create="if_absent",
         ),
@@ -334,7 +334,8 @@ with Cruxible.connect() as cx:
             logical_source="advisory.feed.v2",
             path="feeds/advisories_v2.json",
         ),
-        outputs=w.sec.advisory.emit(
+        outputs=cx.target(
+            "sec.advisory",
             fields=("status",),
             create="if_absent",
         ),
@@ -400,10 +401,10 @@ with Cruxible.connect() as cx:
     run2 = cx.line("sec.triage").run()
     assert run2.succeeded, run2
 
-    w: Any = cx.world()
-    adv1 = [(c.value, c.verdict) for c in w.sec.advisory["ADV-1"].status]
-    adv2 = [(c.value, c.verdict) for c in w.sec.advisory["ADV-2"].status]
-    adv3 = [(c.value, c.verdict) for c in w.sec.advisory["ADV-3"].status]
+    pred = "sec.advisory.status"
+    adv1 = [(c.value, c.verdict) for c in cx.get("sec.advisory/ADV-1").claims(pred)]
+    adv2 = [(c.value, c.verdict) for c in cx.get("sec.advisory/ADV-2").claims(pred)]
+    adv3 = [(c.value, c.verdict) for c in cx.get("sec.advisory/ADV-3").claims(pred)]
     assert adv1 == [("not_affected", "supported")], adv1
     assert adv2 == [("affected", "supported")], adv2
     assert adv3 == [("affected", "supported")], adv3

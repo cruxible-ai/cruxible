@@ -946,6 +946,15 @@ if TYPE_CHECKING:
     from cruxible_client.contracts.runtime_credentials import (
         RuntimeCredentialPermissionMode as RuntimeCredentialPermissionMode,
     )
+    from cruxible_client.contracts.sql_read import (
+        SqlParam as SqlParam,
+    )
+    from cruxible_client.contracts.sql_read import (
+        SqlReadRequest as SqlReadRequest,
+    )
+    from cruxible_client.contracts.sql_read import (
+        SqlReadResponse as SqlReadResponse,
+    )
     from cruxible_client.contracts.triggers import (
         CadenceSchedule as CadenceSchedule,
     )
@@ -1436,6 +1445,9 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "RepinRequest": ("cruxible_client.contracts.repin", "RepinRequest"),
     "RepinSummary": ("cruxible_client.contracts.repin", "RepinSummary"),
     "ResolutionContract": ("cruxible_client.contracts.resolution_contracts", "ResolutionContract"),
+    "SqlParam": ("cruxible_client.contracts.sql_read", "SqlParam"),
+    "SqlReadRequest": ("cruxible_client.contracts.sql_read", "SqlReadRequest"),
+    "SqlReadResponse": ("cruxible_client.contracts.sql_read", "SqlReadResponse"),
     "ResolutionContractInput": ("cruxible_client.contracts.predictions", "ResolutionContractInput"),
     "ResolutionContractReference": (
         "cruxible_client.contracts.resolution_contracts",
@@ -1823,6 +1835,9 @@ __all__ = [
     "RepinRequest",
     "RepinSummary",
     "ResolutionContract",
+    "SqlParam",
+    "SqlReadRequest",
+    "SqlReadResponse",
     "ResolutionContractInput",
     "ResolutionContractReference",
     "ResolutionContractsRequest",

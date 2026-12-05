@@ -422,8 +422,8 @@ def test_installed_fetch_parent_proposal_and_accepted_derivation(
 
     def severity_claims() -> list[Any]:
         # The advisory also holds its key Claim (security.advisory.slug).
-        subject = pb.world().security.advisory[SUBJECT_ID]
-        return [view for view in subject.claims if view.predicate == definition.predicate]
+        card = pb.get(f"security.advisory/{SUBJECT_ID}")
+        return list(card.claims(definition.predicate))
 
     assert len(severity_claims()) == 1
     _approve_and_activate(http, instance_id, reviewer, derived.proposal_id)

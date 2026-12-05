@@ -4932,7 +4932,7 @@ def _observation_carry_demotion(
     """Why this carried settle grant must demote, or None when it may keep settle."""
 
     from cruxible_client.contracts.procedure_mandates import parse_procedure_mandate_any
-    from cruxible_core.compiler.compiler import admits_revision_74
+    from cruxible_core.compiler.compiler import admits_revision_74, admits_revision_77
     from cruxible_core.providers.observation_carry import (
         carried_terms_refusal,
         index_neighbors,
@@ -4947,6 +4947,19 @@ def _observation_carry_demotion(
     if previous is None or old_line is None or new_line is None:
         return "line_changed"
     old_mandate = parse_procedure_mandate_any(previous, path=path)
+    # T-S4 (rev 77): an explicit settle Mandate renewal (advancing valid_from with an
+    # explicit scope on the same Line identity) may land atomically in the same reviewed
+    # proposal as the Line/Procedure succession, while silent carries still demote.
+    if (
+        admits_revision_77(compiler)
+        and mandate.grants == "settle"
+        and old_mandate.grants == "settle"
+        and mandate.lifecycle.predecessor_digest == before.artifact_digest
+        and mandate.line.target == old_mandate.line.target
+        and mandate.valid_from > old_mandate.valid_from
+        and bool(mandate.scope)
+    ):
+        return None
     return carried_terms_refusal(
         old_mandate, mandate, old_digest=before.artifact_digest
     ) or observation_carry_refusal(

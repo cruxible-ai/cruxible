@@ -10,7 +10,7 @@ import pytest
 import yaml
 from tests.test_sources.test_source_cli_sdk_and_floor import _context, _patch_cli
 
-from cruxible_client import SourceFileError
+from cruxible_client.advanced import SourceFileError
 from cruxible_client.authoring.selectors import WorkspaceFiles
 from cruxible_client.authoring.source_file import load_source_file, load_source_file_full
 from cruxible_client.authoring.workspace import write_workspace_floor

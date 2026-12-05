@@ -48,6 +48,22 @@ from pydantic_core import PydanticCustomError
 from typing_extensions import TypeAliasType
 
 from cruxible_client.contracts import AcceptedCoordinate
+from cruxible_client.contracts.authoring.inputs import (
+    CapabilityInput,
+    CaptureContractInput,
+    ClaimTypeInput,
+    ClaimTypeSuccessionInput,
+    ContractInput,
+    LineInput,
+    ProcedureInput,
+    ProcedureMandateInput,
+    QueryDefinitionInput,
+    RunbookInput,
+    SourceInput,
+    SubjectKindInput,
+    TriggerInput,
+    _authored_procedure_input_shape,
+)
 from cruxible_client.contracts.authoring.models import (
     SnapshotSelectionObservation,
     WorkingDigestCoordinate,
@@ -1537,6 +1553,25 @@ class RetireRequest(_WriteRequestBase):
         )
 
 
+WriteDefinitionInput: TypeAlias = Annotated[
+    ClaimTypeInput
+    | ClaimTypeSuccessionInput
+    | SubjectKindInput
+    | ContractInput
+    | CapabilityInput
+    | CaptureContractInput
+    | QueryDefinitionInput
+    | ProcedureInput
+    | LineInput
+    | ProcedureMandateInput
+    | TriggerInput
+    | RunbookInput
+    | SourceInput,
+    Field(discriminator="kind"),
+    BeforeValidator(_authored_procedure_input_shape),
+]
+
+
 class WriteRequest(_WriteRequestBase):
     tag: Literal["playbill-write-request-v1"] = "playbill-write-request-v1"
     subject: SubjectRef | None = Field(
@@ -1544,6 +1579,16 @@ class WriteRequest(_WriteRequestBase):
         description=(
             "The Subject every change that names none is about; a change's own "
             "subject overrides it."
+        ),
+    )
+    definitions: tuple[WriteDefinitionInput, ...] = Field(
+        default=(),
+        max_length=500,
+        exclude_if=_omit_empty,
+        description=(
+            "Schema and automation definitions (SubjectKind, ClaimType, Procedure, "
+            "Line, ProcedureMandate, Trigger, etc.) authored atomically before value "
+            "changes in the same proposal."
         ),
     )
     changes: tuple[Change, ...] = Field(default=(), max_length=500)
@@ -1564,10 +1609,12 @@ class WriteRequest(_WriteRequestBase):
     @model_validator(mode="after")
     def _nonempty(self) -> WriteRequest:
         if self.doc_confirmations:
-            if self.changes or self.docs or self.sources or self.dry_run:
+            if self.definitions or self.changes or self.docs or self.sources or self.dry_run:
                 raise ValueError("document confirmations cannot accompany edits or a dry run")
-        elif not self.changes and not self.docs and not self.sources:
-            raise ValueError("write requires at least one change, document, or source operation")
+        elif not self.definitions and not self.changes and not self.docs and not self.sources:
+            raise ValueError(
+                "write requires at least one definition, change, document, or source operation"
+            )
         # Every change but a retire or an about link states a Claim on because.
         if any(not isinstance(change, RetireChange | AboutChange) for change in self.changes):
             claim_because(self.because)
@@ -1728,6 +1775,9 @@ class NewerCaptureNotCitableWarning(_StrictWriteModel):
     repair: str | None = Field(default=None, exclude_if=_omit_none)
 
 
+MAX_RETAINED_CITATION_WARNINGS = 5
+
+
 class CitationsRetainedWarning(_StrictWriteModel):
     """A same-value write added evidence while keeping earlier citations on the Claim.
 
@@ -1829,6 +1879,12 @@ class WriteOutcome(_StrictWriteModel):
     tag: Literal["playbill-write-outcome-v1"] = "playbill-write-outcome-v1"
     status: WriteStatus
     changes: tuple[ChangeOutcome, ...] = ()
+    definitions_applied: int | None = Field(
+        default=None,
+        ge=1,
+        exclude_if=_omit_none,
+        description="Number of definition members lowered atomically with this write.",
+    )
     docs: tuple[DocOutcome, ...] = Field(default=(), exclude_if=_omit_empty)
     catalogued: tuple[CataloguedFile, ...] = Field(default=(), exclude_if=_omit_empty)
     doc_confirmations: tuple[DocConfirmationOutcome, ...] = Field(
@@ -1871,6 +1927,15 @@ class WriteOutcome(_StrictWriteModel):
         ),
     )
     warnings: tuple[WriteWarning, ...] = Field(default=(), exclude_if=_omit_empty)
+    retained_citations_omitted: int | None = Field(
+        default=None,
+        ge=1,
+        exclude_if=_omit_none,
+        description=(
+            "Count of additional cruxible.write.citations_retained warnings omitted "
+            "after the first 5."
+        ),
+    )
     refusal: WriteRefusal | None = Field(default=None, exclude_if=_omit_none)
     next: str | None = Field(default=None, exclude_if=_omit_none)
     # Display only, never serialized: the workspace catalog's file names to their

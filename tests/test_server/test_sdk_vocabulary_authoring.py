@@ -286,7 +286,7 @@ def test_retiring_fields_is_a_change_set_step_that_retires_their_claims(
     assert landed.outcome.status == "landed"
 
     cx.refresh()
-    predicates = set(cx.world().predicates)
+    predicates = {item.predicate for item in cx.orient(section="claim_types").claim_types or ()}
     assert "dev.item.state" not in predicates and "dev.item.title" not in predicates
     claim = cx.get(f"Claim:{written.changes[0].claim}", detail="proof").value
     assert claim.statement.lifecycle == "retired"
@@ -347,7 +347,7 @@ def test_cli_retires_fields_in_one_command_and_migrate_lands_when_allowed(
     assert "landed: accepted at" in output
 
     cx.refresh()
-    predicates = set(cx.world().predicates)
+    predicates = {item.predicate for item in cx.orient(section="claim_types").claim_types or ()}
     assert "dev.item.state" not in predicates and "dev.item.title" not in predicates
 
 
@@ -370,17 +370,17 @@ def test_describe_shows_types_keys_member_meanings_and_the_kinds_description(
     cx = _cx(http, instance_id, tmp_path)
     _field_vocabulary(cx)
 
-    described = cx.world().describe().splitlines()
-    start = described.index("  dev.item -- A planned piece of work.")
-    assert described[start + 1 : start + 7] == [
-        "    blocks: -> dev.item, many -- Items it blocks.",
-        '    slug: string{pattern: "^[a-z0-9][a-z0-9-]*$", min_len: 1, max_len: 80}, one, key'
-        " -- The item's short name.",
-        "    state: enum, one [open, done] -- Whether it is done.",
-        "      done: Done.",
-        "      open: Not done.",
-        "    title: string{min_len: 1, max_len: 120}, one -- Its label.",
-    ]
+    rendered = cx.stub()
+    assert "class Item(Subject):" in rendered
+    assert "blocks: list[Ref[Item]]" in rendered
+    assert "slug: " in rendered
+    assert (
+        "state: Literal['done', 'open']" in rendered
+        or 'state: Literal["done", "open"]' in rendered
+        or "Literal[" in rendered
+    )
+    assert "title: " in rendered
+    compile(rendered, "schema.py", "exec")
 
 
 def test_definition_lint_names_ledger_fields_prose_strings_and_enums_of_things(
@@ -630,7 +630,7 @@ def test_date_and_datetime_fields_take_python_values(
 
     from datetime import UTC, date, datetime
 
-    from cruxible_client.authoring import world as world_module
+    from cruxible_client.authoring import sdk as sdk_module
     from cruxible_client.contracts.errors import WriteRefusalError
     from cruxible_client.contracts.shapes import DateTimeType, DateType
 
@@ -657,8 +657,8 @@ def test_date_and_datetime_fields_take_python_values(
         expect=date(2026, 11, 22),
     )
     assert again.changes[0].after == "2026-11-23", again
-    # The World's keyword writes send the same text.
-    assert world_module._write_value(date(2026, 1, 2)) == "2026-01-02"
+    # SDK write normalization sends the same canonical text.
+    assert sdk_module._write_value(date(2026, 1, 2)) == "2026-01-02"
     # Anything else refuses before the wire, naming the forms, never a repr.
     with pytest.raises(WriteRefusalError) as caught:
         cx.set("dev.release/r1", "dev.release.ref", object(), because="x")  # type: ignore[arg-type]

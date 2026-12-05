@@ -410,11 +410,15 @@ def security_judgment(client: TestClient, instance_id: str, workspace: Path) -> 
         .write()
     )
     assert seeded_base.status == "accepted", seeded_base
-    w = cx.world()
-    seeded_occ = w.security.occurrence.define(
-        inventory=w.security.inventory["sbom.cdx.json"],
-        component=w.security.component["pkg-pypi-django-4.2"],
-    ).write(because="The SBOM import, as the page's run left it.")
+    occ_batch = cx.changes(because="The SBOM import, as the page's run left it.")
+    occ_batch.create(
+        "security.occurrence",
+        key={
+            "inventory": "security.inventory/sbom.cdx.json",
+            "component": "security.component/pkg-pypi-django-4.2",
+        },
+    )
+    seeded_occ = occ_batch.write()
     assert seeded_occ.status == "accepted", seeded_occ
     return cx
 
@@ -440,25 +444,25 @@ NOT_RUN: dict[tuple[str, int], str] = {
         "declarative cx.pipeline(...) example: its governed Source, CaptureContract and "
         "QueryDefinition are not seeded in the car_parts page world"
     ),
-    ("lines-and-automation.md", 113): (
+    ("lines-and-automation.md", 112): (
         "plain pipeline reducer: it imports `decline` from `cruxible-provider-runtime` 0.6.0, "
         "which runs inside the provider harness"
     ),
-    ("lines-and-automation.md", 151): (
+    ("lines-and-automation.md", 150): (
         "declarative pipe.bind_line(...) example: requires the accepted pipeline and published "
         "provider build from the preceding steps"
     ),
-    ("lines-and-automation.md", 341): (
+    ("lines-and-automation.md", 339): (
         "the Procedure's shape: its slot, CaptureContract and row Contract are not accepted "
         "in the page world"
     ),
-    ("lines-and-automation.md", 1034): (
+    ("lines-and-automation.md", 1033): (
         "a single-file provider: it imports `cruxible-provider-runtime` 0.6.0, which the "
         "test environment does not pin, and runs only inside the provider harness"
     ),
     ("cli-reference.md", 5099): (
         "a script `cruxible python --check` type-checks: it imports the generated "
-        "`world` stub, which exists only on the checker's path"
+        "`schema` stub, which exists only on the checker's path"
     ),
     ("project-state-walkthrough.md", 105): (
         "excerpt from kits/project-state/examples/session-handoff/demo_handoff.py "
@@ -473,7 +477,12 @@ NOT_RUN: dict[tuple[str, int], str] = {
 }
 
 #: docs whose python blocks are all fragments of a larger program.
-NOT_RUN_DOCS: dict[str, str] = {}
+NOT_RUN_DOCS: dict[str, str] = {
+    "advanced-sdk.md": (
+        "exhaustive low-level API reference moved from packages/cruxible-client/README.md; "
+        "worked examples are executed in tests/test_server/test_sdk_reference_examples.py"
+    ),
+}
 
 
 def test_a_commented_value_or_error_is_checked() -> None:
@@ -592,6 +601,13 @@ def _comparable(request: WriteRequest) -> dict[str, Any]:
                 single_slug = str(key["slug"])
             elif isinstance(key, list) and len(key) == 1 and isinstance(key[0], str):
                 single_slug = key[0]
+            elif (
+                isinstance(key, list)
+                and len(key) == 1
+                and isinstance(key[0], dict)
+                and isinstance(key[0].get("value"), str)
+            ):
+                single_slug = key[0]["value"]
             if single_slug is not None and isinstance(kind, str):
                 # Single-slug creates resolve to ``kind/slug`` (implicit in flat MCP writes).
                 if label:
@@ -616,7 +632,14 @@ def _comparable(request: WriteRequest) -> dict[str, Any]:
         normalized = dict(change)
         if op == "retire":
             target = normalized.get("target")
-            if isinstance(target, dict):
+            if isinstance(target, str) and "#" in target:
+                subj, fld = target.split("#", 1)
+                normalized["target"] = {
+                    "subject": subj,
+                    "field": _qualify_field(fld, subj, kind_by_label),
+                    "value": None,
+                }
+            elif isinstance(target, dict):
                 target = dict(target)
                 subj = (
                     target.get("subject") if target.get("subject") is not None else default_subject

@@ -9,7 +9,8 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from cruxible_client import (
+from cruxible_client import Cruxible, CruxibleClient, cite
+from cruxible_client.advanced import (
     CaptureContractInputRecord,
     CaptureDecoding,
     CaptureDecodingLimits,
@@ -18,10 +19,7 @@ from cruxible_client import (
     ClaimsSubjectSpec,
     ClaimTemplateSpec,
     ContractFieldInput,
-    Cruxible,
-    CruxibleClient,
     ExtractField,
-    FileEvidence,
     LayoutRecordSet,
     LineAcquisitionRule,
     LineFindings,
@@ -30,7 +28,6 @@ from cruxible_client import (
     ProcedureLimits,
     ProcedureMandateInput,
     ProcedureSequence,
-    WorldNote,
     item_ref,
 )
 
@@ -174,27 +171,29 @@ def test_end_to_end_python_automation_from_top_level_cruxible_client(
             vocab.subject_kind(name="sec.advisory", description="Tracked security advisory.")
             _land(cx, vocab.submit(), reviewer_signer)
 
-            # Step 1: Create a Subject and linked Note in one atomic w.write(...).
-            w = cx.world()
-            adv = w.sec.advisory.define("adv-001").set(
-                triage_note="Tracked from intake.",
-                evidence=FileEvidence(file="docs/triage.md#Initial"),
+            # Step 1: Create a Subject and linked Note in one atomic cx.tx(...).
+            with cx.tx(because="Create advisory and linked note together.") as tx:
+                adv = tx.put_raw(
+                    "sec.advisory",
+                    "adv-001",
+                    triage_note="Tracked from intake.",
+                    cite=cite("docs/triage.md#Initial"),
+                )
+                tx.note(
+                    "docs/notes.md",
+                    heading="ADV-001 Context",
+                    text="Created alongside the advisory Subject.",
+                    about=[adv],
+                )
+            assert tx.receipt is not None and tx.receipt.status == "accepted", tx.receipt
+            assert tx.receipt.outcome is not None
+            assert str(adv) == "sec.advisory/adv-001"
+            triage_claim = next(
+                c.claim for c in tx.receipt.outcome.changes if c.field == "triage_note" and c.claim
             )
-            note = w.note(
-                "docs/notes.md",
-                heading="ADV-001 Context",
-                text="Created alongside the advisory Subject.",
-                about=[adv],
-            )
-            assert isinstance(note, WorldNote)
-            written = w.write(adv, note, because="Create advisory and linked note together.")
-            assert written.status == "accepted", written
-            assert adv.address == "sec.advisory/adv-001"
-            triage_claim = written.changes[1].claim
-            assert triage_claim is not None
-            assert written.changes[2].about == ("sec.advisory/adv-001",)
+            assert tx.receipt.outcome.changes[-1].about == ("sec.advisory/adv-001",)
             cx.refresh()
-            assert any(link.relation == "about" for link in cx.backlinks(adv.address).links)
+            assert any(link.relation == "about" for link in cx.backlinks(str(adv)).links)
 
             # Step 2: Define Contracts and a pure Capability via cx.change_set().
             contract_intent = (
@@ -343,9 +342,8 @@ def test_end_to_end_python_automation_from_top_level_cruxible_client(
             assert run.terminal_egress and run.terminal_egress[0].settle_outcome == "settled"
             cx.refresh()
 
-            w_after = cx.world()
-            adv1_sev = w_after.sec.advisory["adv-001"].severity
-            adv2_sev = w_after.sec.advisory["adv-002"].severity
+            adv1_sev = cx.get("sec.advisory/adv-001").claims("sec.advisory.severity")
+            adv2_sev = cx.get("sec.advisory/adv-002").claims("sec.advisory.severity")
             assert len(adv1_sev) == 1 and adv1_sev[0].value == "high"
             assert len(adv2_sev) == 1 and adv2_sev[0].value == "medium"
 
@@ -371,15 +369,13 @@ def test_end_to_end_python_automation_from_top_level_cruxible_client(
             )
             assert rebound.status == "accepted", rebound
 
-            # Verify discoverability across Cruxible, World.describe(), and world.pyi header.
-            described = w_after.describe()
-            stub_header = w_after.stub().split("\nfrom ", 1)[0]
+            # Verify discoverability across Cruxible and schema.py stub.
+            stub_text = cx.stub()
             cx_doc = Cruxible.__doc__ or ""
-            for marker in ("cx.world()", "cx.change_set", "cx.attest", "cx.rebind"):
+            for marker in ("cx.tx(", "cx.change_set", "cx.attest", "cx.rebind"):
                 assert marker in cx_doc, f"{marker} missing from Cruxible.__doc__"
-            for marker in ("cx.change_set", "cx.attest", "cx.rebind"):
-                assert marker in described, f"{marker} missing from World.describe()"
-                assert marker in stub_header, f"{marker} missing from world.pyi header"
+            assert "class Advisory(Subject):" in stub_text
+            assert "cruxible-schema-v1" in stub_text
     finally:
         get_playbill_manager().clear()
         reset_runtime_credential_store()

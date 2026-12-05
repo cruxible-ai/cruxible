@@ -98,12 +98,13 @@ def test_multi_citation_write_lands_all_independent_citations_end_to_end(
     snap_file = workspace / "snapshot.txt"
     snap_file.write_text("External advisory bulletin v1.\n", encoding="utf-8")
 
-    # 1. Two citations on the SAME workspace file (from_anchor + from_lines) via World.set.
-    w = cx.world()
+    # 1. Two citations on the SAME workspace file (from_anchor + from_lines) via cx.set.
     ev_anchor = FileEvidence.from_anchor("spec.md", "Rule 1: every package requires verification.")
     ev_lines = FileEvidence.from_lines("spec.md", 5, 6)
-    out1 = w.project.work_item["wi-1"].set(
-        status="ready",
+    out1 = cx.set(
+        f"{KIND}/wi-1",
+        "status",
+        "ready",
         evidence=[ev_anchor, ev_lines],
         because="Backed by both anchor and line range in spec.md.",
     )
@@ -124,14 +125,12 @@ def test_multi_citation_write_lands_all_independent_citations_end_to_end(
     # without creating a new Git commit or proposal.
     instance = get_playbill_manager().get(instance_id)
     head_before = instance.accepted_coordinate().git_oid
-    repeat = (
-        cx.world()
-        .project.work_item["wi-1"]
-        .set(
-            status="ready",
-            evidence=[ev_anchor, ev_lines],
-            because="Restated with the exact same two citations.",
-        )
+    repeat = cx.set(
+        f"{KIND}/wi-1",
+        "status",
+        "ready",
+        evidence=[ev_anchor, ev_lines],
+        because="Restated with the exact same two citations.",
     )
     assert repeat.status == "accepted"
     assert repeat.proposal is None
@@ -158,31 +157,29 @@ def test_multi_citation_write_lands_all_independent_citations_end_to_end(
     assert len(claim2.backing.capture_digests) == 3
 
     # 4. Restatement adding a third citation to wi-1 revises and keeps all 3 citations.
-    out3 = (
-        cx.world()
-        .project.work_item["wi-1"]
-        .set(
-            status="ready",
-            evidence=[ev_anchor, ev_notes],
-            because="Add corroborating notes citation to wi-1.",
-        )
+    out3 = cx.set(
+        f"{KIND}/wi-1",
+        "status",
+        "ready",
+        evidence=[ev_anchor, ev_notes],
+        because="Add corroborating notes citation to wi-1.",
     )
     assert out3.status == "accepted"
     claim_after = _claim_artifact(cx, instance_id, claim_id)
     assert len(claim_after.backing.citations) == 3
     assert len(claim_after.backing.capture_digests) == 3
 
-    # 5. Multi-citation on World.define(...) lands all citations on both key and field Claims.
-    w2 = cx.world()
-    draft = w2.project.work_item.define(
-        "wi-multi-define",
-        title="Multi-cited work item",
-        evidence=[ev_anchor, ev_notes],
-    )
-    out4 = draft.write(because="Define work item backed by two citations.")
-    assert out4.status == "accepted"
-    assert draft.address == f"{KIND}/wi-multi-define"
-    title_claim_id = cx.world().project.work_item["wi-multi-define"].title[0].claim
+    # 5. Multi-citation on cx.tx put_raw(...) lands all citations on field Claims.
+    with cx.tx(because="Define work item backed by two citations.") as tx4:
+        draft = tx4.put_raw(
+            KIND,
+            "wi-multi-define",
+            title="Multi-cited work item",
+            cite=[ev_anchor, ev_notes],
+        )
+    assert tx4.receipt is not None and tx4.receipt.status == "accepted"
+    assert str(draft) == f"{KIND}/wi-multi-define"
+    title_claim_id = cx.get(f"{KIND}/wi-multi-define").claims(f"{KIND}.title")[0].claim
     title_claim = _claim_artifact(cx, instance_id, title_claim_id)
     assert len(title_claim.backing.citations) == 2
 
@@ -322,28 +319,23 @@ def test_world_stub_typechecks_multi_citation_and_file_evidence_factories_with_p
     cx, _instance_id, _workspace = env
     project = tmp_path / "pyright-multi-ev"
     project.mkdir()
-    (project / "world.pyi").write_text(cx.world().stub(), encoding="utf-8")
+    (project / "schema.py").write_text(cx.stub(), encoding="utf-8")
     (project / "pyrightconfig.json").write_text(
         json.dumps({"include": ["check.py"], "extraPaths": ["."], "pythonPath": sys.executable}),
         encoding="utf-8",
     )
     (project / "check.py").write_text(
         "from __future__ import annotations\n"
-        "from typing import TYPE_CHECKING, cast\n"
-        "from cruxible_client import Cruxible, FileEvidence, SnapshotEvidence\n"
-        "if TYPE_CHECKING:\n"
-        "    from world import World\n"
+        "from cruxible_client import Cruxible, cite\n"
+        "from schema import WorkItem\n"
         "\n"
         "def run(cx: Cruxible) -> None:\n"
-        '    w = cast("World", cx.world())\n'
-        '    ev1 = FileEvidence.from_anchor("spec.md", "Rule 1")\n'
-        '    ev2 = FileEvidence.from_lines("spec.md", 5, 6)\n'
-        '    ev3 = SnapshotEvidence(snapshot="snap.txt", whole=True)\n'
-        '    w.project.work_item["wi-1"].set(\n'
-        '        status="ready", evidence=[ev1, ev2, ev3], because="Multi-citation."\n'
-        "    )\n"
-        '    draft = w.project.work_item.define("wi-x", evidence=[ev1, ev2])\n'
-        '    w.write(draft, because="Create with multi-citation.")\n',
+        '    ev1 = cite("spec.md", anchor="Rule 1")\n'
+        '    ev2 = cite("spec.md", lines=(5, 6))\n'
+        '    ev3 = cite("snap.txt", whole=True)\n'
+        '    with cx.tx(because="Multi-citation.") as tx:\n'
+        '        tx.update(WorkItem, "wi-1", status="ready", cite=[ev1, ev2, ev3])\n'
+        '        tx.put_raw("dev.work_item", "wi-x", {"title": "Draft"}, cite=[ev1, ev2])\n',
         encoding="utf-8",
     )
     proc = subprocess.run(

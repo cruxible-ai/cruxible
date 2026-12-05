@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from cruxible_client import FileEvidence
+from cruxible_client.advanced import FileEvidence
 from cruxible_client.contracts.backlinks import BacklinksRequest
 from cruxible_client.contracts.get_text import backlink_line
 from cruxible_client.contracts.write import SectionEvidence

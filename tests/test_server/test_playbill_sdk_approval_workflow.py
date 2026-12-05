@@ -8,7 +8,8 @@ from pathlib import Path
 import pytest
 from cryptography.hazmat.primitives import serialization
 
-from cruxible_client import Cruxible, LocalEd25519ApprovalSigner
+from cruxible_client import Cruxible
+from cruxible_client.advanced import LocalEd25519ApprovalSigner
 from cruxible_client.transport.http import CruxibleClient
 
 

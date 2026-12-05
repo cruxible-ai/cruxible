@@ -5,7 +5,8 @@ from datetime import timedelta
 
 from click.testing import CliRunner
 
-from cruxible_client import AccessProfile, Cruxible, CruxibleClient
+from cruxible_client import Cruxible, CruxibleClient
+from cruxible_client.advanced import AccessProfile
 from cruxible_client.contracts.operational_reads import GetLineCard
 from cruxible_client.contracts.principals import PRINCIPAL_ID_HEADER
 from cruxible_client.contracts.triggers import CaptureLandingSchedule

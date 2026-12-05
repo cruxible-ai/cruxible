@@ -84,7 +84,8 @@ from pathlib import Path
 
 import cruxible_client
 import cruxible_core
-from cruxible_client import CaptureContractInputRecord, Cruxible
+from cruxible_client import Cruxible
+from cruxible_client.advanced import CaptureContractInputRecord
 from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.authoring.inputs import (
     QueryDefinitionInput,
@@ -212,14 +213,13 @@ import json
 from cruxible_client import Cruxible
 
 with Cruxible.connect() as cx:
-    w = cx.world()
-    b_res = w.write(
-        w.sec.baseline.define(component="openssl", min_major=3),
+    with cx.tx(
         because="Initial governed baseline: openssl min_major=3.",
         accept="never",
-    )
-    assert b_res.proposal is not None
-    print(json.dumps({"baseline_proposal_id": b_res.proposal.proposal_id}))
+    ) as b_tx:
+        b_tx.put_raw("sec.baseline", "openssl", min_major=3)
+    assert b_tx.receipt is not None and b_tx.receipt.proposal_id is not None
+    print(json.dumps({"baseline_proposal_id": b_tx.receipt.proposal_id}))
 """
 
 _SCRIPT_3_AUTHOR_MULTI_PIPELINE = r"""
@@ -227,7 +227,6 @@ import json
 from cruxible_client import Cruxible
 
 with Cruxible.connect() as cx:
-    w = cx.world()
     pipe = cx.pipeline(
         "sec.multi_triage",
         inputs=[
@@ -242,8 +241,8 @@ with Cruxible.connect() as cx:
             ),
         ],
         outputs={
-            "advisories": w.sec.advisory.emit(fields=("status",), create="if_absent"),
-            "ticks": w.sec.tick.emit(fields=("count",), create="if_absent"),
+            "advisories": cx.target("sec.advisory", fields=("status",), create="if_absent"),
+            "ticks": cx.target("sec.tick", fields=("count",), create="if_absent"),
         },
         refusals={
             "ambiguous_waiver": "Multiple active waivers conflict for one or more advisories.",
@@ -264,7 +263,6 @@ from cruxible_client import Cruxible
 from cruxible_client.contracts.authoring.models import CaptureLandingByNameSchedule
 
 with Cruxible.connect() as cx:
-    w = cx.world()
     pipe = cx.pipeline(
         "sec.multi_triage",
         inputs=[
@@ -279,8 +277,8 @@ with Cruxible.connect() as cx:
             ),
         ],
         outputs={
-            "advisories": w.sec.advisory.emit(fields=("status",), create="if_absent"),
-            "ticks": w.sec.tick.emit(fields=("count",), create="if_absent"),
+            "advisories": cx.target("sec.advisory", fields=("status",), create="if_absent"),
+            "ticks": cx.target("sec.tick", fields=("count",), create="if_absent"),
         },
         refusals={
             "ambiguous_waiver": "Multiple active waivers conflict for one or more advisories.",
@@ -331,12 +329,16 @@ import json
 from cruxible_client import Cruxible
 
 def _advisories(cx):
-    w = cx.world()
-    return {str(a.slug[0].value): str(a.status[0].value) for a in w.sec.advisory}
+    return {
+        str(row["slug"]): str(row["status"])
+        for row in cx.query("sec.advisory", select=("slug", "status")).rows
+    }
 
 def _ticks(cx):
-    w = cx.world()
-    return {str(t.tick_id[0].value): int(t.count[0].value) for t in w.sec.tick}
+    return {
+        str(row["tick_id"]): int(row["count"])
+        for row in cx.query("sec.tick", select=("tick_id", "count")).rows
+    }
 
 with Cruxible.connect() as cx:
     # Routine input 1: openssl observed_major=3 against baseline min_major=3 -> not_affected.
@@ -374,10 +376,11 @@ with Cruxible.connect() as cx:
     assert _ticks(cx) == {"T1": 1}
 
     # Propose data-only baseline update (min_major 3 -> 4) for reviewer approval.
-    w_upd = cx.world()
-    (openssl_sub,) = list(w_upd.sec.baseline)
-    upd = openssl_sub.set(
-        min_major=4,
+    (openssl_row,) = cx.query("sec.baseline").rows
+    upd = cx.set(
+        f"sec.baseline/{openssl_row['subject_id']}",
+        "min_major",
+        4,
         because="Reviewed data-only baseline update: openssl min_major 3 -> 4.",
         accept="never",
     )
@@ -405,9 +408,14 @@ with Cruxible.connect() as cx:
     run2 = cx.line("sec.multi_line").run()
     assert run2.status == "succeeded", run2.outcome
     assert run2.gate_outcome is not None and run2.gate_outcome.status == "settled"
-    w = cx.world()
-    advisories = {str(a.slug[0].value): str(a.status[0].value) for a in w.sec.advisory}
-    ticks = {str(t.tick_id[0].value): int(t.count[0].value) for t in w.sec.tick}
+    advisories = {
+        str(row["slug"]): str(row["status"])
+        for row in cx.query("sec.advisory", select=("slug", "status")).rows
+    }
+    ticks = {
+        str(row["tick_id"]): int(row["count"])
+        for row in cx.query("sec.tick", select=("tick_id", "count")).rows
+    }
     assert advisories == {"ADV-W3-1": "not_affected", "ADV-W3-2": "affected"}, advisories
     assert ticks == {"T1": 1, "T2": 1}, ticks
     print(json.dumps({"advisories": advisories, "ticks": ticks}))
@@ -511,9 +519,14 @@ import json
 from cruxible_client import Cruxible
 
 with Cruxible.connect() as cx:
-    w = cx.world()
-    advisories = {str(a.slug[0].value): str(a.status[0].value) for a in w.sec.advisory}
-    ticks = {str(t.tick_id[0].value): int(t.count[0].value) for t in w.sec.tick}
+    advisories = {
+        str(row["slug"]): str(row["status"])
+        for row in cx.query("sec.advisory", select=("slug", "status")).rows
+    }
+    ticks = {
+        str(row["tick_id"]): int(row["count"])
+        for row in cx.query("sec.tick", select=("tick_id", "count")).rows
+    }
     head = cx._client.head(cx._instance_id)
     assert head.coordinate is not None
     print(

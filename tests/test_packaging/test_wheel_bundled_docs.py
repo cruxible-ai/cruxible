@@ -50,19 +50,18 @@ import sys
 
 import cruxible_client
 import cruxible_core
-from cruxible_client import (
+from cruxible_client import Cruxible, Subject, cite
+from cruxible_client.advanced import (
     CapabilityInput,
     CaptureContractInputRecord,
     CaptureLayout,
     ContractInput,
-    Cruxible,
     ExtractField,
     LayoutRecordSet,
     LineInput,
     ProcedureMandateInput,
     ProcedureSequence,
     TriggerInput,
-    WorldNote,
     item_ref,
 )
 
@@ -82,8 +81,9 @@ for symbol in (
     LineInput,
     ProcedureMandateInput,
     ProcedureSequence,
+    Subject,
     TriggerInput,
-    WorldNote,
+    cite,
     item_ref,
 ):
     assert symbol is not None
@@ -130,21 +130,19 @@ with Cruxible.connect() as cx:
     assert defs.outcome is not None and defs.outcome.status == "landed", defs
     cx.refresh()
 
-    w = cx.world()
-    draft = w.demo.item.define(slug="item-1", status="open")
-    note = w.note(
-        "notes.md",
-        heading="Item 1 intake",
-        under=("Notes",),
-        text="Tracked during installed-wheel verification.",
-        about=[draft],
-    )
-    assert isinstance(note, WorldNote)
-    written = w.write(draft, note, because="Create item-1 and link its intake note.")
-    assert written.status == "accepted", written
+    with cx.tx(because="Create item-1 and link its intake note.") as tx:
+        draft = tx.put_raw("demo.item", "item-1", status="open")
+        tx.note(
+            "notes.md",
+            heading="Item 1 intake",
+            under=("Notes",),
+            text="Tracked during installed-wheel verification.",
+            about=[draft],
+        )
+    assert tx.receipt is not None and tx.receipt.status == "accepted", tx.receipt
     cx.refresh()
 
-    backlinks = cx.backlinks(draft.address)
+    backlinks = cx.backlinks(str(draft))
     about_links = [link for link in backlinks.links if link.relation == "about"]
     assert len(about_links) == 1, backlinks
     cap_card = cx.get("Capability:demo.summarize@1")
@@ -157,7 +155,7 @@ with Cruxible.connect() as cx:
             {
                 "client_file": str(client_file),
                 "core_file": str(core_file),
-                "subject": draft.address,
+                "subject": str(draft),
                 "note_count": len(about_links),
                 "capability_text": str(cap_card),
                 "contract_text": str(contract_card),

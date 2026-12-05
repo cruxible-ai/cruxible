@@ -136,7 +136,7 @@ _READ_POST_ROUTE = re.compile(
     r"|[^/]+/(?:projections/check|projections/sync-backing|blocks/observe"
     r"|floor/deliver-now|floor/export|floor/delta|captures/read|files/check"
     r"|predictions/query|claims/read-batch|claims/backings|backlinks|get|get-batch"
-    r"|query|next|since|duplicates|audit|coverage/resolve"
+    r"|query|sql|next|since|duplicates|audit|coverage/resolve"
     r"|proposals/[^/]+/review|procedures/[^/]+/readings))$"
 )
 
@@ -1931,6 +1931,19 @@ class CruxibleClient:
             json=request.model_dump(mode="json", by_alias=True),
         )
         return self._parse_model(response, contracts.QueryResultRecord)
+
+    def sql(
+        self,
+        instance_id: str,
+        *,
+        request: contracts.SqlReadRequest,
+    ) -> contracts.SqlReadResponse:
+        """Run one bounded read-only SQL query against logical projection views."""
+        response = self._client.post(
+            f"/api/v1/{instance_id}/sql",
+            json=request.model_dump(mode="json"),
+        )
+        return self._parse_model(response, contracts.SqlReadResponse)
 
     def procedure_readiness(
         self,

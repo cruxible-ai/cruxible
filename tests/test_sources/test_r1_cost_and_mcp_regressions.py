@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from tests.test_sources.test_source_cli_sdk_and_floor import WI1, WI2, _context
 
-from cruxible_client import FileEvidence
+from cruxible_client.advanced import FileEvidence
 from cruxible_client.authoring import workspace as ws_mod
 from cruxible_client.authoring.workspace import (
     observe_next_workspace_with_coverage,

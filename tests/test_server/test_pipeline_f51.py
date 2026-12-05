@@ -4,14 +4,13 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
-from cruxible_client import (
+from cruxible_client import Cruxible
+from cruxible_client.advanced import (
     CaptureContractInputRecord,
-    Cruxible,
     PipelineError,
     PipelineStalePreviewError,
 )
@@ -76,17 +75,15 @@ def test_emit_validation_pipeline_review_summary_and_stale_preview(
     cx = _connect(client, instance_id, workspace)
     _seed_advisory_world(cx)
 
-    w: Any = cx.world()
-
     # Key ClaimType in emit(fields=...) with create='if_absent' refuses immediately.
     with pytest.raises(PipelineError, match="do not include key ClaimType"):
-        w.sec.advisory.emit(fields=("slug", "status"), create="if_absent")
+        cx.target("sec.advisory", fields=("slug", "status"), create="if_absent")
 
     # Unknown field refuses immediately.
-    with pytest.raises(Exception, match="no accepted predicate"):
-        w.sec.advisory.emit(fields=("nonexistent_field",))
+    with pytest.raises(Exception, match="not declared on SubjectKind"):
+        cx.target("sec.advisory", fields=("nonexistent_field",))
 
-    target = w.sec.advisory.emit(fields=("status",), create="if_absent")
+    target = cx.target("sec.advisory", fields=("status",), create="if_absent")
     assert target.subject_kind == "sec.advisory"
     assert target.predicates == ("sec.advisory.status",)
 
@@ -129,7 +126,6 @@ def test_emit_validation_pipeline_review_summary_and_stale_preview(
         pipe.submit()
 
     # Fresh world + fresh preview + submit(accept="never") -> inspect proposal review summary.
-    w2: Any = cx.world()
     pipe2 = cx.pipeline(
         "sec.triage",
         inputs=cx.file_input(
@@ -137,7 +133,7 @@ def test_emit_validation_pipeline_review_summary_and_stale_preview(
             capture_contract="sec.raw_source",
             logical_source="advisory.feed",
         ),
-        outputs=w2.sec.advisory.emit(fields=("status",), create="if_absent"),
+        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
         refusals=("unknown_package", "missing_cve"),
         description="Reduce advisory feed into advisory status claims.",
         rationale="Create declarative triage pipeline.",
@@ -194,7 +190,6 @@ def test_pipeline_idempotent_reuse_and_incompatible_capture_contract_succession(
     cx = _connect(client, instance_id, workspace)
     _seed_advisory_world(cx)
 
-    w1: Any = cx.world()
     pipe1 = cx.pipeline(
         "sec.triage",
         inputs=cx.file_input(
@@ -202,7 +197,7 @@ def test_pipeline_idempotent_reuse_and_incompatible_capture_contract_succession(
             capture_contract="sec.raw_source",
             logical_source="advisory.feed",
         ),
-        outputs=w1.sec.advisory.emit(fields=("status",), create="if_absent"),
+        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
     )
     res1 = pipe1.submit()
     assert res1.outcome is not None and getattr(res1.outcome, "status", None) == "landed", (
@@ -211,7 +206,6 @@ def test_pipeline_idempotent_reuse_and_incompatible_capture_contract_succession(
     )
 
     # Identical schema re-plan reuses every synthesized Contract, CaptureContract, and Capability.
-    w2: Any = cx.world()
     pipe2 = cx.pipeline(
         "sec.triage",
         inputs=cx.file_input(
@@ -219,7 +213,7 @@ def test_pipeline_idempotent_reuse_and_incompatible_capture_contract_succession(
             capture_contract="sec.raw_source",
             logical_source="advisory.feed",
         ),
-        outputs=w2.sec.advisory.emit(fields=("status",), create="if_absent"),
+        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
     )
     plan2 = pipe2.plan()
     assert plan2.created_artifacts == ()
@@ -237,7 +231,7 @@ def test_pipeline_idempotent_reuse_and_incompatible_capture_contract_succession(
             capture_contract="sec.raw_source",
             logical_source="advisory.feed",
         ),
-        outputs=w2.sec.advisory.emit(fields=("status", "summary"), create="if_absent"),
+        outputs=cx.target("sec.advisory", fields=("status", "summary"), create="if_absent"),
     )
     plan3 = pipe3.plan()
     assert plan3.record_sets == (("advisory", "sec.triage.advisory.row@2"),)
@@ -256,7 +250,6 @@ def test_pipeline_idempotent_reuse_and_incompatible_capture_contract_succession(
     )
 
     # Explicit capture_contract colliding with an incompatible existing CaptureContract refuses.
-    w3: Any = cx.world()
     bad_pipe = cx.pipeline(
         "sec.other",
         inputs=cx.file_input(
@@ -264,7 +257,7 @@ def test_pipeline_idempotent_reuse_and_incompatible_capture_contract_succession(
             capture_contract="sec.raw_source",
             logical_source="advisory.feed",
         ),
-        outputs=w3.sec.advisory.emit(fields=("summary",), create="if_absent"),
+        outputs=cx.target("sec.advisory", fields=("summary",), create="if_absent"),
         capture_contract="sec.triage.derived",
     )
     with pytest.raises(PipelineError, match="incompatible shape, grade, decoding, or layout"):
@@ -394,8 +387,7 @@ def test_state_input_accepts_compact_query_spec_envelope(
     untyped_env = untyped_proof["envelope"]
     assert "query" in untyped_env and "row" not in untyped_env
 
-    w: Any = cx.world()
-    target = w.sec.advisory.emit(fields=("status",), create="if_absent")
+    target = cx.target("sec.advisory", fields=("status",), create="if_absent")
 
     # Compact query without pinned row contract raises PipelineError (not ValidationError).
     with pytest.raises(PipelineError, match="row_contract"):
@@ -502,7 +494,6 @@ def test_state_input_rejects_non_canonical_subject_at_construction_and_preview(
     workspace.mkdir()
     cx = _connect(client, instance_id, workspace)
     _seed_advisory_world(cx)
-    w: Any = cx.world()
     bypassed = object.__new__(StatePipelineInput)
     object.__setattr__(bypassed, "name", "adv_state")
     object.__setattr__(bypassed, "query", None)
@@ -520,5 +511,5 @@ def test_state_input_rejects_non_canonical_subject_at_construction_and_preview(
         cx.pipeline(
             "sec.bad_subject_preview",
             inputs=bypassed,
-            outputs=w.sec.advisory.emit(fields=("status",), create="if_absent"),
+            outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
         ).preview()

@@ -229,7 +229,7 @@ class AffectedMandateSummary:
     old_digest: str
     old_grants: Literal["propose", "settle"]
     new_grants: Literal["propose", "settle"]
-    disposition: Literal["demoted_to_propose", "retained_propose", "not_carried"]
+    disposition: Literal["demoted_to_propose", "retained_propose", "renewed_settle", "not_carried"]
     reason: str
     valid_from: datetime
     expires_at: datetime
@@ -469,6 +469,8 @@ class AutomationSuccessionDraft:
         carry_lines: bool = True,
         bindings: Mapping[str, str] | None = None,
         line_overrides: Mapping[str, Mapping[str, Any]] | None = None,
+        renew_mandate: bool = False,
+        mandate_expires: str | timedelta | datetime | None = None,
         rationale: str | None = None,
     ) -> None:
         self._cx = cx
@@ -481,6 +483,8 @@ class AutomationSuccessionDraft:
             )
         self._procedure = procedure
         self.carry_lines = carry_lines
+        self.renew_mandate = renew_mandate
+        self._mandate_expires = mandate_expires
         self._bindings = None if bindings is None else dict(bindings)
         self._line_overrides = (
             {} if line_overrides is None else {str(k): dict(v) for k, v in line_overrides.items()}
@@ -615,10 +619,17 @@ class AutomationSuccessionDraft:
                 m_state = _mandate_state_at(mandate, now)
                 if not self.carry_lines:
                     disposition: Literal[
-                        "demoted_to_propose", "retained_propose", "not_carried"
+                        "demoted_to_propose",
+                        "retained_propose",
+                        "renewed_settle",
+                        "not_carried",
                     ] = "not_carried"
                     new_grants = mandate.grants
                     reason = "line_not_carried"
+                elif mandate.grants == "settle" and self.renew_mandate:
+                    disposition = "renewed_settle"
+                    new_grants = "settle"
+                    reason = "renewed_in_succession"
                 elif mandate.grants == "settle":
                     disposition = "demoted_to_propose"
                     new_grants = "propose"
@@ -711,20 +722,78 @@ class AutomationSuccessionDraft:
 
             for m_summary in closure.affected_mandates:
                 mandate = closure.mandate_specs[m_summary.name]
-                draft.procedure_mandate(
-                    ProcedureMandateInput(
-                        kind="procedure_mandate",
-                        name=m_summary.name,
-                        line_name=m_summary.line,
-                        grants="propose",
-                        namespace=_propose_namespace_for_demoted(mandate),
-                        valid_from=mandate.valid_from,
-                        expires_at=mandate.expires_at,
-                        suspended=mandate.suspended,
+                if self.renew_mandate and mandate.grants == "settle" and mandate.scope:
+                    draft.procedure_mandate(
+                        self._renewed_settle_mandate_input(m_summary.name, m_summary.line, mandate)
                     )
-                )
+                else:
+                    draft.procedure_mandate(
+                        ProcedureMandateInput(
+                            kind="procedure_mandate",
+                            name=m_summary.name,
+                            line_name=m_summary.line,
+                            grants="propose",
+                            namespace=_propose_namespace_for_demoted(mandate),
+                            valid_from=mandate.valid_from,
+                            expires_at=mandate.expires_at,
+                            suspended=mandate.suspended,
+                        )
+                    )
 
         return draft
+
+    def _renewed_settle_mandate_input(
+        self,
+        mandate_name: str,
+        line_name: str,
+        mandate: ProcedureMandate,
+    ) -> ProcedureMandateInput:
+        """Build a scope-preserving settle Mandate successor pinned to the carried Line."""
+        expires_str, expires_dt = _format_expires(self._mandate_expires)
+        if expires_str is None and expires_dt is None:
+            prev_seconds = max(1, int((mandate.expires_at - mandate.valid_from).total_seconds()))
+            expires_str = f"PT{prev_seconds}S"
+        scope_items = list(_mandate_scope_to_authoring(mandate.scope))
+        existing_preds = {item.claim_type for item in scope_items}
+        subject_creation = list(mandate.subject_creation)
+        if isinstance(self._procedure, PipelineDraft):
+            for _rs, target in self._procedure.outputs:
+                if target.create == "if_absent" and target.subject_kind not in subject_creation:
+                    subject_creation.append(target.subject_kind)
+                for field_spec in target.fields:
+                    if field_spec.predicate not in existing_preds:
+                        existing_preds.add(field_spec.predicate)
+                        scope_items.append(
+                            MandateScopeAuthoring.model_validate(
+                                {
+                                    "claim_type": field_spec.predicate,
+                                    "changes": {
+                                        "create": {"basis": ["extracted", "derived"]},
+                                        "revise": {"basis": ["extracted", "derived"]},
+                                    },
+                                }
+                            )
+                        )
+        now = self._cx._clock()  # noqa: SLF001
+        valid_from = (
+            mandate.valid_from + timedelta(microseconds=1) if now <= mandate.valid_from else None
+        )
+        return ProcedureMandateInput(
+            kind="procedure_mandate",
+            name=mandate_name,
+            line_name=line_name,
+            grants="settle",
+            namespace=mandate.namespace or ("claims",),
+            valid_from=valid_from,
+            expires=expires_str,
+            expires_at=expires_dt,
+            scope=tuple(scope_items),
+            subject_scope=mandate.subject_scope,
+            subjects=mandate.subjects,
+            condition=_mandate_condition_to_authoring(mandate.condition),
+            subject_creation=tuple(sorted(set(subject_creation))),
+            suspended=mandate.suspended,
+        )
 
     def _assert_coordinate_current(self) -> None:
         expected = (
@@ -811,6 +880,8 @@ class Automation:
         carry_lines: bool = True,
         bindings: Mapping[str, str] | None = None,
         line_overrides: Mapping[str, Mapping[str, Any]] | None = None,
+        renew_mandate: bool = False,
+        mandate_expires: str | timedelta | datetime | None = None,
         rationale: str | None = None,
     ) -> AutomationSuccessionDraft:
         """Build an atomic succession draft carrying affected Lines and Mandates cleanly."""
@@ -822,6 +893,8 @@ class Automation:
             carry_lines=carry_lines,
             bindings=bindings,
             line_overrides=line_overrides,
+            renew_mandate=renew_mandate,
+            mandate_expires=mandate_expires,
             rationale=rationale,
         )
 

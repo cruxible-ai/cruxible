@@ -14,7 +14,11 @@ from click.testing import CliRunner
 from tests.core_support._write_support import CLAIM_TYPES, seed_write_vocabulary
 from tests.test_server.test_playbill_sdk_write import _sdk
 
-from cruxible_client import SourceBatchMutationResult, SourceFileError, WorkspaceSourceSpec
+from cruxible_client.advanced import (
+    SourceBatchMutationResult,
+    SourceFileError,
+    WorkspaceSourceSpec,
+)
 from cruxible_client.contracts.sources import default_workspace_source_id
 from cruxible_core.cli.main import cli
 from cruxible_core.runtime.playbill_manager import get_playbill_manager

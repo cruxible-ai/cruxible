@@ -465,18 +465,15 @@ def test_world_reads_values_subjects_and_vocabulary_through_the_read_verbs(
     )
     pb = _sdk(client, instance_id, tmp_path)
 
-    world = pb.world()
-    assert PREDICATE in world.predicates
-    assert world.kind("project.work_item").subject_ids == ("wi-42", "wi-43")
+    predicates = {item.predicate for item in pb.orient(section="claim_types").claim_types or ()}
+    assert PREDICATE in predicates
+    rows = pb.query("project.work_item", order_by=("subject_id",)).rows
+    assert tuple(row["subject_id"] for row in rows) == ("wi-42", "wi-43")
 
-    values = world.values(subjects=["project.work_item/wi-42"], predicates=[PREDICATE])
-    (value,) = values
-    assert (value.subject, value.predicate, value.value) == (
-        "project.work_item/wi-42",
-        PREDICATE,
-        "ready",
-    )
-    assert value.status == "accepted" and value.claim.startswith("CLM-")
+    card = pb.get("project.work_item/wi-42")
+    (value,) = card.claims(PREDICATE)
+    assert (value.predicate, value.value) == (PREDICATE, "ready")
+    assert value.claim.startswith("CLM-")
 
     head = pb.refresh()
     assert head.coordinate.git_oid == pb.coordinate.git_oid

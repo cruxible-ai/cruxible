@@ -54,8 +54,8 @@ evidence admission rules, and Procedure graph at one accepted coordinate.
   reviewed data-only baseline updates take effect on the next run with zero
   rebuild and zero Mandate re-approval).
 - **Single-target or atomic multi-target outputs:** pass one target
-  (`outputs=w.catalog.part.emit(...)`) or a named mapping
-  (`outputs={"parts": w.catalog.part.emit(...), "batches": w.catalog.batch.emit(...)}`).
+  (`outputs=cx.target("catalog.part", ...)` or `Part.emit(cx, ...)`) or a named mapping
+  (`outputs={"parts": cx.target("catalog.part", ...), "batches": cx.target("catalog.batch", ...)}`).
   A multi-target pipeline compiles to an atomic grouped `ClaimsStep` checked
   under one live Mandate over the whole candidate: if any group is out of scope,
   nothing settles.
@@ -73,7 +73,6 @@ evidence admission rules, and Procedure graph at one accepted coordinate.
 from cruxible_client import Cruxible
 
 with Cruxible.connect() as cx:
-    w = cx.world()
     pipe = cx.pipeline(
         "catalog.supplier_sync",
         inputs=[
@@ -85,8 +84,8 @@ with Cruxible.connect() as cx:
             cx.state_input("overrides", query="catalog.active_overrides"),
         ],
         outputs={
-            "parts": w.catalog.part.emit(fields=("discontinued",), create="if_absent"),
-            "batches": w.catalog.batch.emit(fields=("item_count",), create="if_absent"),
+            "parts": cx.target("catalog.part", fields=("discontinued",), create="if_absent"),
+            "batches": cx.target("catalog.batch", fields=("item_count",), create="if_absent"),
         },
         refusals={
             "ambiguous_override": "Multiple active overrides conflict for one part.",
@@ -155,7 +154,6 @@ from cruxible_client import Cruxible
 from cruxible_client.contracts.authoring.models import CaptureLandingByNameSchedule
 
 with Cruxible.connect() as cx:
-    w = cx.world()
     pipe = cx.pipeline(
         "catalog.supplier_sync",
         inputs=[
@@ -167,8 +165,8 @@ with Cruxible.connect() as cx:
             cx.state_input("overrides", query="catalog.active_overrides"),
         ],
         outputs={
-            "parts": w.catalog.part.emit(fields=("discontinued",), create="if_absent"),
-            "batches": w.catalog.batch.emit(fields=("item_count",), create="if_absent"),
+            "parts": cx.target("catalog.part", fields=("discontinued",), create="if_absent"),
+            "batches": cx.target("catalog.batch", fields=("item_count",), create="if_absent"),
         },
         refusals={"ambiguous_override": "Multiple active overrides conflict for one part."},
     )
@@ -925,14 +923,15 @@ or `ack` it as seen:
 from cruxible_client import Cruxible
 
 with Cruxible.connect() as cx:
-    w = cx.world()
-    recall = (
-        w.catalog.note.define("acme-recall-bp-2210-4471")
-        .set(title="Acme recall: bp-2210 batch 4471 may delaminate")
-        .add(about=w.catalog.part["bp-2210"])
-        .write(because="Acme's recall notice of 2026-10-20: bp-2210 batch 4471.")
-    )
-    [(c.field, c.after, c.verdict) for c in recall.changes]
+    with cx.tx(because="Acme's recall notice of 2026-10-20: bp-2210 batch 4471.") as tx:
+        tx.put_raw(
+            "catalog.note",
+            "acme-recall-bp-2210-4471",
+            title="Acme recall: bp-2210 batch 4471 may delaminate",
+            about=["catalog.part/bp-2210"],
+        )
+    recall = tx.receipt.outcome
+    [(c.field, c.after, c.verdict) for c in recall.changes if c.op != "create"]
     # [('title', 'Acme recall: bp-2210 batch 4471 may delaminate', 'supported'),
     #  ('about', 'catalog.part/bp-2210', 'supported')]
 ~~~

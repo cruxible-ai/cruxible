@@ -25,11 +25,11 @@ from typing import Any
 
 import pytest
 
-from cruxible_client import (
+from cruxible_client import Cruxible
+from cruxible_client.advanced import (
     CaptureContractInputRecord,
     CaptureDecoding,
     CaptureDecodingLimits,
-    Cruxible,
     PipelineError,
 )
 from cruxible_client.contracts.artifacts import ArtifactIdentity
@@ -191,8 +191,10 @@ def _retire_source(
 
 
 def _advisory_status_by_slug(cx: Cruxible) -> dict[str, str]:
-    w: Any = cx.world()
-    return {str(adv.slug[0].value): str(adv.status[0].value) for adv in w.sec.advisory}
+    return {
+        str(row["slug"]): str(row["status"])
+        for row in cx.query("sec.advisory", select=("slug", "status")).rows
+    }
 
 
 @pytest.mark.parametrize("offline_installer_http", [True], indirect=True)
@@ -226,7 +228,6 @@ def test_snapshot_source_bridge_and_retirement_fail_closed(
         rationale="Register detached snapshot Source in universal CAS.",
     )
 
-    w: Any = cx.world()
     pipe = cx.pipeline(
         "sec.snap_triage",
         inputs=cx.source_input(
@@ -234,7 +235,7 @@ def test_snapshot_source_bridge_and_retirement_fail_closed(
             source_id="snap-advisories",
             capture_contract="sec.raw_feed",
         ),
-        outputs=w.sec.advisory.emit(fields=("status",), create="if_absent"),
+        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
         description="Reduce detached CAS snapshot source into advisory Claims.",
         rationale="Author snapshot-backed pipeline.",
     )
@@ -346,7 +347,6 @@ def test_remote_source_bridge_origin_freshness_budget_and_direct_capture_input(
         rationale="Register remote advisory feed Source.",
     )
 
-    w: Any = cx.world()
     # never_materialize and derived CaptureContracts refuse at pipeline synthesis time.
     with pytest.raises(PipelineError, match="never_materialize"):
         cx.pipeline(
@@ -354,7 +354,7 @@ def test_remote_source_bridge_origin_freshness_budget_and_direct_capture_input(
             inputs=cx.source_input(
                 "feed", source_id="remote-advisories", capture_contract="sec.nomat_feed"
             ),
-            outputs=w.sec.advisory.emit(fields=("status",), create="if_absent"),
+            outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
         ).plan()
     with pytest.raises(PipelineError, match="derived"):
         cx.pipeline(
@@ -362,7 +362,7 @@ def test_remote_source_bridge_origin_freshness_budget_and_direct_capture_input(
             inputs=cx.source_input(
                 "feed", source_id="remote-advisories", capture_contract="sec.derived_not_source"
             ),
-            outputs=w.sec.advisory.emit(fields=("status",), create="if_absent"),
+            outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
         ).plan()
 
     # never_materialize and derived CaptureContracts also refuse at daemon admission time.
@@ -403,7 +403,7 @@ def test_remote_source_bridge_origin_freshness_budget_and_direct_capture_input(
             capture_contract="sec.raw_feed",
             max_age="PT60S",
         ),
-        outputs=w.sec.advisory.emit(fields=("status",), create="if_absent"),
+        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
         description="Reduce governed remote Source into advisory Claims.",
         rationale="Author remote-backed pipeline.",
     )
@@ -466,11 +466,10 @@ def test_remote_source_bridge_origin_freshness_budget_and_direct_capture_input(
     assert _advisory_status_by_slug(cx)["ADV-REM-1"] == "affected"
 
     # 4. Direct source_input(capture_contract=...) (no source_id) works on direct Procedure runs.
-    w2: Any = cx.world()
     direct_pipe = cx.pipeline(
         "sec.direct_triage",
         inputs=cx.source_input("feed", capture_contract="sec.raw_feed"),
-        outputs=w2.sec.advisory.emit(fields=("status",), create="if_absent"),
+        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
         description="Direct capture-input pipeline without source_id.",
         rationale="Author direct capture-input pipeline.",
     )
@@ -564,14 +563,13 @@ def test_state_input_baseline_reuse_without_rebuild_or_reapproval(
     _approve_and_activate(http, instance_id, reviewer, base_intent.proposal_id)
 
     # Seed initial baseline: openssl requires major >= 3.
-    w0: Any = cx.world()
-    seed_b = w0.write(
-        w0.sec.baseline.define(component="openssl", min_major=3),
+    with cx.tx(
         because="Initial governed baseline: openssl min_major=3.",
         accept="never",
-    )
-    assert seed_b.proposal is not None
-    _approve_and_activate(http, instance_id, reviewer, seed_b.proposal.proposal_id)
+    ) as seed_tx:
+        seed_tx.put_raw("sec.baseline", "openssl", min_major=3)
+    assert seed_tx.receipt is not None and seed_tx.receipt.proposal_id is not None
+    _approve_and_activate(http, instance_id, reviewer, seed_tx.receipt.proposal_id)
 
     # Register workspace SourceRegistration pointing at feeds/current.json.
     feed_file = workspace / "feeds" / "current.json"
@@ -591,7 +589,6 @@ def test_state_input_baseline_reuse_without_rebuild_or_reapproval(
         rationale="Register workspace current advisory feed Source.",
     )
 
-    w: Any = cx.world()
     pipe = cx.pipeline(
         "sec.baseline_triage",
         inputs=[
@@ -605,7 +602,7 @@ def test_state_input_baseline_reuse_without_rebuild_or_reapproval(
                 query="sec.active_baselines",
             ),
         ],
-        outputs=w.sec.advisory.emit(fields=("status",), create="if_absent"),
+        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
         description="Evaluate advisory feed against governed state_input baselines.",
         rationale="Author baseline-aware triage pipeline.",
     )
@@ -647,10 +644,11 @@ def test_state_input_baseline_reuse_without_rebuild_or_reapproval(
     assert _advisory_status_by_slug(cx)["ADV-OSSL-1"] == "not_affected"
 
     # Data-only reviewed baseline update: raise openssl min_major 3 -> 4 (NO rebuild/re-approval!).
-    w_upd: Any = cx.world()
-    (openssl_subject,) = list(w_upd.sec.baseline)
-    rev = openssl_subject.set(
-        min_major=4,
+    (openssl_row,) = cx.query("sec.baseline").rows
+    rev = cx.set(
+        f"sec.baseline/{openssl_row['subject_id']}",
+        "min_major",
+        4,
         because="Reviewed policy update: openssl min_major raised to 4.",
         accept="never",
     )

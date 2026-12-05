@@ -246,7 +246,7 @@ Activated at 247a0fac7496...
 </details>
 
 Check `kit status` and `orient` to confirm the installed vocabulary, recipes,
-scripts, and generated `.cruxible/world.pyi` type stub:
+scripts, and generated `.cruxible/schema.py` typed models:
 
 ~~~bash
 cruxible kit status
@@ -277,7 +277,7 @@ Kinds (11):
   no subjects yet (11): it.asset, security.app_exposure, security.catalog, security.code_fact, security.component, security.coverage_unit, security.exposure, security.finding, security.inventory, security.occurrence, security.vulnerability
 Artifacts: claim_types=55 procedures=10 documents=6 queries=33 operations=11 capture_contracts=10 capabilities=13
 ...
-SDK: cruxible python SCRIPT (types: .cruxible/world.pyi)
+SDK: cruxible python SCRIPT (types: .cruxible/schema.py)
 ~~~
 
 </details>
@@ -794,29 +794,26 @@ The same write is available through the typed SDK. In this example the
 `reviewer` will inspect the proposal before approving it:
 
 ~~~python
-from cruxible_client import Cruxible, FileEvidence
+from cruxible_client import Cruxible, cite
 
 with Cruxible.connect() as cx:
-    w = cx.world()
-    outcome = (
-        w.security.app_exposure.define(
-            occurrence=w.security.occurrence["sbom.cdx.json--pkg-pypi-django-4.2"],
-            vulnerability=w.security.vulnerability["cve-2023-36053"],
-        )
-        .set(
+    with cx.tx(
+        because=(
+            "CVE-2023-36053: NewUserForm validates an attacker-supplied email with EmailField "
+            "on django 4.2 (fixed in 4.2.3); the registration view reaches EmailValidator."
+        ),
+        accept="never",
+    ) as tx:
+        tx.put_raw(
+            "security.app_exposure",
+            create_key={
+                "occurrence": "security.occurrence/sbom.cdx.json--pkg-pypi-django-4.2",
+                "vulnerability": "security.vulnerability/cve-2023-36053",
+            },
             verdict="affected",
-            evidence=FileEvidence(
-                file="introduction/forms.py#email = forms.EmailField(required=True)"
-            ),
+            cite=cite("introduction/forms.py#email = forms.EmailField(required=True)"),
         )
-        .write(
-            because=(
-                "CVE-2023-36053: NewUserForm validates an attacker-supplied email with EmailField "
-                "on django 4.2 (fixed in 4.2.3); the registration view reaches EmailValidator."
-            ),
-            accept="never",
-        )
-    )
+    outcome = tx.receipt.outcome
     outcome.status    # 'awaiting_approval'
 ~~~
 

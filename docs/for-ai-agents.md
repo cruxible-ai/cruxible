@@ -21,12 +21,12 @@ Pick the surface by what the agent can run:
      `cruxible backlinks`, `cruxible source`, `cruxible proposal review`,
      `cruxible proposal approve`).
    - **Typed Python SDK** as the primary authoring surface: `cruxible init`
-     and floor delivery keep `.cruxible/world.pyi` current (or run
-     `cruxible stub --out .cruxible/world.pyi`; bare `cruxible stub` prints to
+     and floor delivery keep `.cruxible/schema.py` current (or run
+     `cruxible stub --out .cruxible/schema.py`; bare `cruxible stub` prints to
      stdout) so the instance's kinds, fields and enum members are checked in
-     the editor or pyright, not at the daemon; `Cruxible.connect()` and
-     `cx.world()` accept Python values (`define()`, `AuthoredSection`,
-     `based_on`) instead of raw JSON shapes. `cruxible python script.py` (or
+     the editor or pyright, not at the daemon; `Cruxible.connect()`, plain
+     `Subject` models, `cx.tx(...)`, and `cite(...)` accept Python values
+     instead of raw JSON shapes. `cruxible python script.py` (or
      `-c CODE`, or `- <<'PY'`) runs with the CLI's own interpreter and
      connection, from any repository, whatever its language or virtual
      environment. See [Writing from the SDK](#writing-from-the-sdk).
@@ -194,14 +194,14 @@ human-readable `kind/id#field` refs and 12-hex `CLM-` short handles). After
 `cruxible init` or `cruxible context use`, commands need no flags.
 
 **Python.** `cruxible-client` is the typed SDK (`cruxible stub --out
-.cruxible/world.pyi` writes the workspace stub for editors, and `cruxible python
+.cruxible/schema.py` writes the workspace stub for editors, and `cruxible python
 --check script.py` checks against the runner's cached per-instance stub):
 
 ~~~python
 from cruxible_client import Cruxible
 
 cx = Cruxible.connect()          # remembered context, or connect(target=..., instance=...)
-print(cx.world().describe())     # the verbs and the vocabulary
+print(cx.orient())               # the coordinate and the vocabulary
 ~~~
 
 ## A propose-only agent
@@ -372,7 +372,7 @@ This repo tracks settled decisions, tasks, and cited facts in Cruxible.
 - Before revising a foundational Claim, inspect downstream impact with
   `cruxible get kind/id#field --detail dependents`.
 - Record settled rulings and status changes in Cruxible (via `cruxible python`
-  and `cx.world()`, or CLI `set`/`write`) instead of adding parallel Markdown plans.
+  and `cx.tx(...)`, or CLI `set`/`write`) instead of adding parallel Markdown plans.
 ~~~
 
 ### 3. Read what the task needs
@@ -478,7 +478,6 @@ CLI:
 from cruxible_client import Cruxible
 
 with Cruxible.connect() as cx:
-    w = cx.world()
     print(cx.orient())
 ~~~
 
@@ -486,28 +485,30 @@ The value verbs on each surface:
 
 | | One change | Several, atomically |
 |---|---|---|
-| SDK | `subject.set(...)`, `subject.add(...)`, `subject.retire(...)`, `cx.rebind(...)` | `w.write(draft, subject.edit()..., because=...)` (or `cx.changes(because=...)` for untyped batches) |
+| SDK | `cx.set(...)`, `cx.retire(...)`, `cx.rebind(...)` | `with cx.tx(because=...) as tx:` (`tx.schema`, `tx.put`, `tx.update`, `tx.retire`, `tx.note`, `tx.gate`) |
 | CLI | `cruxible set`, `add`, `retire`, `rebind` | `cruxible write FILE` or `write -` |
 | MCP (optional) | `cruxible_set`, `cruxible_retire` | `cruxible_write` (`set`, `add`, `retire` changes, plus `docs`) |
 
-A typed world write can author the note and the Claim that cites it together:
+An atomic transaction can author the note and the Claim that cites it together:
 
 ~~~python
 from cruxible_client import Cruxible
 
 with Cruxible.connect() as cx:
-    w = cx.world()
     check = cx.section(
         "docs/fitment.md",
         heading="af-208 on the 2019 Civic",
         under=("Fitment notes",),
         body="Fitted at the shop on 2026-10-21: no issues.",
     )
-    outcome = w.catalog.part["af-208"].add(
-        fits=w.catalog.vehicle["honda-civic-2019"],
-        evidence=check,
-        because="Fitment check at the shop.",
-    )
+    with cx.tx(because="Fitment check at the shop.") as tx:
+        tx.update_raw(
+            "catalog.part",
+            "af-208",
+            fits=["catalog.vehicle/honda-civic-2019"],
+            cite=check,
+        )
+    outcome = tx.receipt.outcome
     outcome.status                                    # 'accepted'
     [(c.field, c.after, c.verdict) for c in outcome.changes]
     # [('fits', 'catalog.vehicle/honda-civic-2019', 'supported')]
@@ -539,11 +540,11 @@ For MCP-only clients, the same write is one `cruxible_write` call:
 }
 ~~~
 
-A Subject the write creates is part of the same change set: `w.<kind>.define(...)`
-returns a typed draft you can pass straight into `w.write(...)` and use as an
-edge target on sibling edits (in an explicit untyped batch, `batch.create(kind,
-key=...)` or `cx.new_subject(...)` does the same; `create` changes over MCP and
-in a CLI write file). A key is the value of a kind's one key, or
+A Subject the write creates is part of the same transaction: `tx.put(...)` (or
+`tx.put_raw(...)`) returns a typed `Ref[S]` you can pass directly as an edge target
+or to `tx.note(..., about=[ref])` in the same `with cx.tx(...) as tx:` block (in a
+low-level batch, `batch.create(kind, key=...)` does the same; `create` changes over
+MCP and in a CLI write file). A key is the value of a kind's one key, or
 `{field: value}` for each key field.
 
 `cx.section(..., replace=True, expect=digest)` (or `replace_section(..., expect=digest)`
@@ -554,68 +555,57 @@ approval` and names who may approve. `dry_run` runs every check and writes
 nothing; `accept="never"` stops at a proposal; a write refuses if the field
 changed since the coordinate you read at.
 
-### The typed world
+### Typed `Subject` models and `cx.tx`
 
-`cx.world()` hands back the accepted vocabulary as objects, so names and
-allowed values come from the instance, not from memory:
+Declare plain typed `Subject` subclasses (or import generated ones from
+`.cruxible/schema.py`) so names, types, `Literal[...]` enums, and `Ref[K]`
+targets are checked statically by `pyright`:
 
 ~~~python
-w = cx.world()
-w.catalog.part["bp-1142"]          # WorldSubject
-w.catalog.part.category            # WorldClaimType for that field
-w.catalog.part.category.filters    # a value only this field admits
-w.catalog.part.category.tyres      # AttributeError: names no enum member 'tyres';
-                                   # its literal schema admits: brakes, filters, lighting, wipers
-w.catalog.part["zz-999"]           # AbsentSubject: raised, with the repair to create it
+from typing import Literal
+from cruxible_client import Cruxible, Subject
 
-part = w.catalog.part["bp-1142"]
-part.category                      # tuple of ClaimViews: every live Claim of that field
-part.explain()                     # governance and provenance context
-w.catalog.part.where(category="brakes").select("title").run().rows
+class Part(Subject):
+    kind = "catalog.part"
+    title: str | None = None
+    category: Literal["brakes", "filters", "lighting", "wipers"] | None = None
+
+part = cx.get(Part, "bp-1142")         # plain Python attributes on Part
+part.category                          # 'brakes'
+part.proof("category")                 # winning ClaimView provenance
+cx.list(Part, category="brakes")       # list[Part]
+cx.sql("SELECT subject_id, value FROM v_catalog_part WHERE predicate = 'catalog.part.category' AND value = ?", ("brakes",)).rows
 ~~~
 
-Where a name isn't a Python identifier, use `w.kind("catalog.part")` and
-`w.claim_type("catalog.part.fits")`. A World's writes are checked from the
-coordinate it was read at, advanced past its own accepted writes, so its
-references stay valid after them; only a field someone else moved since
-refuses.
-
-A World writes in two ways. On an accepted Subject, `set`, `add` and `retire`
-write at once, and need `because=`:
+A single-field update uses `cx.set(...)` or `tx.update(...)`:
 
 ~~~python
-part.set(title="Front brake pads, semi-metallic", because="Acme's corrected box label.")
+cx.set("catalog.part/bp-1142", "title", "Front brake pads, semi-metallic", because="Acme's corrected box label.")
 # accepted (generation 16, 46713fb47b64)
-#   set catalog.part/bp-1142 title: ... -> Front brake pads, semi-metallic  [CLM-9b63920c…; verdict supported]
 ~~~
 
-To send several Subjects' changes as one change set, build them instead:
-`w.<kind>.define(...)` drafts a new Subject, `subject.edit().set(...)`
-collects changes to an accepted one, and `w.note(..., about=[draft])` (without
-`because=`) returns a `WorldNote` that links a new note section to accepted
-Subjects or drafts in the same write; nothing is sent until `w.write(...)`:
+To send several Subjects' changes, linked notes, or new vocabulary (`tx.schema(...)`)
+in one atomic proposal, use `with cx.tx(because=...) as tx:`:
 
 ~~~python
-rotor = w.catalog.part.define("rt-500", title="Front brake rotor", category="brakes")
-rotor_note = w.note(
-    "docs/fitment.md",
-    heading="rt-500 intake",
-    under=("Fitment notes",),
-    text="Catalogued from Acme's 2026 list.",
-    about=[rotor],
-)
-w.write(rotor, part.edit().add(replaces=rotor), rotor_note, because="New rotor line from Acme's 2026 list.")
+with cx.tx(because="New rotor line from Acme's 2026 list.") as tx:
+    rotor = tx.put_raw("catalog.part", "rt-500", title="Front brake rotor", category="brakes")
+    tx.update_raw("catalog.part", "bp-1142", replaces=[rotor])
+    tx.note(
+        "docs/fitment.md",
+        heading="rt-500 intake",
+        under=("Fitment notes",),
+        text="Catalogued from Acme's 2026 list.",
+        about=[rotor],
+    )
 ~~~
 
-Passing `part.set(...)` itself to `w.write` fails (it has already tried to
-write, and lacks `because`); pass `part.edit().set(...)`, or `part.edit(title=...)`,
-which sets the fields it is given and still chains `.add(...)`. A many-valued
-field takes a list in `define(...)` and `add(...)`: one added value per item.
-`.cruxible/world.pyi` holds the vocabulary as Python types, so an editor or a
-model completes real names; floor delivery keeps it current, and `cruxible
-stub` writes one. `cruxible python script.py` runs an SDK script with the CLI's
-own interpreter and connection from any repository, and `cruxible python --check
-script.py` type-checks it against the vocabulary (`from world import World`).
+`.cruxible/schema.py` holds the accepted vocabulary as plain `Subject` classes
+and `Patch` `TypedDict`s, so an editor or `pyright` checks real names; floor
+delivery keeps it current, and `cruxible stub` writes one. `cruxible python script.py`
+runs an SDK script with the CLI's own interpreter and connection from any repository,
+and `cruxible python --check script.py` type-checks it against the vocabulary
+(`from schema import ...`). Low-level APIs live in `cruxible_client.advanced`.
 
 ### Definitions
 
@@ -623,14 +613,14 @@ script.py` type-checks it against the vocabulary (`from world import World`).
 definitions, automation, and Claims into one change set that lands whole or not
 at all. Add fields with `.field(...)`, and chain `.subject_kind(...)`, `.contract(...)`,
 `.capability(...)`, `.capture_contract(...)`, `.procedure(...)`, `.line(...)`,
-`.procedure_mandate(...)`, and `.trigger(...)` using top-level `cruxible_client`
+`.procedure_mandate(...)`, and `.trigger(...)` using `cruxible_client.advanced`
 exports (`ContractInput`, `CapabilityInput`, `CaptureContractInputRecord`,
 `ProcedureSequence`, `ProcedureMandateInput`, `item_ref`, and schedule types):
 
 ~~~python
 draft = cx.changes(rationale="Record a fitment finding as a note.")
 note = draft.subject(cx.new_subject("catalog.note", key="af-208-civic-fit"))  # usable in this set
-draft.claim(subject=note, predicate=w.catalog.note.about, value=w.catalog.part["af-208"],
+draft.claim(subject=note, predicate="catalog.note.about", value="catalog.part/af-208",
             role="observation", rationale="Checked at the shop.", self_source="about: af-208\n")
 intent = draft.submit()            # intent.outcome.status: 'landed'
 ~~~

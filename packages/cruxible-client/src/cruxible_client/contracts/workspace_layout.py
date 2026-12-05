@@ -23,8 +23,10 @@ from cruxible_client.contracts.errors import CruxibleError
 #: The workspace directory: client custody, sources, manifests and the floor.
 WORKSPACE_DIRECTORY = ".cruxible"
 FLOOR_PATH = ".cruxible/floor"
-#: The world stub: a `.pyi` typing the accepted vocabulary, beside the floor.
-WORLD_STUB_PATH = ".cruxible/world.pyi"
+#: The generated typed schema module: plain Subject classes beside the floor.
+SCHEMA_PATH = ".cruxible/schema.py"
+#: Legacy alias retained for consumers migrating from .cruxible/world.pyi.
+WORLD_STUB_PATH = SCHEMA_PATH
 #: The vocabulary file: kinds and fields as one YAML input, committed beside
 #: ``files.yaml``; ``cruxible vocabulary export`` is its only writer.
 VOCABULARY_FILE_PATH = ".cruxible/vocabulary.yaml"
@@ -162,6 +164,7 @@ def workspace_path(root: Path, *parts: str) -> Path:
 __all__ = [
     "FLOOR_PATH",
     "LEGACY_INSTANCE_FILES",
+    "SCHEMA_PATH",
     "STATE_ROOT_ENV",
     "VOCABULARY_FILE_PATH",
     "WORKSPACE_DIRECTORY",
