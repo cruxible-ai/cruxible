@@ -20,7 +20,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from types import SimpleNamespace
 from typing import Any, Literal, cast
@@ -248,6 +248,105 @@ def _obligation_from_run_id(
     return _obligation_from_run(instance, state)
 
 
+def _proposal_reconcile_watermark(instance: PlaybillInstance) -> str:
+    """Cheap O(1) stamp of accepted head and proposal evidence directory metadata."""
+
+    head_oid = instance.accepted_coordinate().git_oid
+    evidence = instance.proposal_evidence()
+    parts: list[str] = [head_oid]
+    for directory in (evidence.proposals, evidence.withdrawals):
+        try:
+            st = directory.stat()
+            parts.append(f"{st.st_dev}:{st.st_ino}:{st.st_mtime_ns}:{st.st_ctime_ns}")
+        except OSError:
+            parts.append("absent")
+    return "|".join(parts)
+
+
+def reconcile_proposal_obligations(
+    instance: PlaybillInstance,
+    proposal_id: str,
+    *,
+    actor: GovernedActorContext | None = None,
+    now: datetime | None = None,
+    known_state: LineObligationState | None = None,
+    known_note: str | None = None,
+    written_coordinate: str | None = None,
+    replacement_proposal_id: str | None = None,
+) -> int:
+    """Reconcile only the obligations linked to one changed ``proposal_id`` (O(1) lookup).
+
+    Called after proposal settlement, withdrawal, rejection, or readmission outside
+    all proposal and ledger locks so lock order never nests.
+    """
+
+    if is_previewing() or not dispatch_root(instance).exists():
+        return 0
+    store = LineDispatchStore(instance)
+    with store.locked() as conn:
+        rows = conn.execute(
+            "SELECT line_id,epoch,occurrence_id,run_id FROM pending "
+            "INDEXED BY pending_proposal_by_id "
+            "WHERE obligation_state='proposal_open' AND proposal_id=?",
+            (proposal_id,),
+        ).fetchall()
+    if not rows:
+        return 0
+    ts = now if now is not None else datetime.now(UTC)
+    effective_actor = (
+        actor
+        if actor is not None
+        else GovernedActorContext(
+            actor_type="system",
+            actor_id="proposal-obligation-reconciler",
+            org_id=instance.descriptor.instance_id,
+            operation_id=f"reconcile-proposal-{proposal_id}",
+            timestamp=ts,
+        )
+    )
+    if replacement_proposal_id is not None:
+        new_state: LineObligationState = "proposal_open"
+        target_proposal_id = replacement_proposal_id
+        gate_code = "proposal_readmitted"
+        note: str | None = f"cruxible proposal review {replacement_proposal_id}"
+        coord = None
+    elif known_state is not None:
+        new_state = known_state
+        target_proposal_id = proposal_id
+        gate_code = known_state
+        note = known_note
+        coord = written_coordinate
+    else:
+        live_state, _prop_status, live_note = _proposal_terminal_obligation(instance, proposal_id)
+        if live_state == "proposal_open":
+            return 0
+        new_state = live_state
+        target_proposal_id = proposal_id
+        gate_code = live_state
+        note = live_note
+        coord = written_coordinate
+    with store.locked() as conn:
+        for line_id, epoch, occurrence_id, run_id in rows:
+            store.append(
+                conn,
+                "obligation_updated",
+                {
+                    "line_id": str(line_id),
+                    "epoch": int(epoch),
+                    "occurrence_id": str(occurrence_id),
+                    "run_id": run_id,
+                    "proposal_id": target_proposal_id,
+                    "obligation_state": new_state,
+                    "gate_code": gate_code,
+                    "repair": note,
+                    "written_coordinate": coord,
+                },
+                actor=effective_actor,
+                now=ts,
+            )
+    return len(rows)
+
+
 def reconcile_line_obligations(
     instance: PlaybillInstance,
     line_id: str,
@@ -257,20 +356,42 @@ def reconcile_line_obligations(
 ) -> int:
     """Persist durable closure for open-proposal obligations whose proposal is now terminal.
 
-    Reads only rows in the ``open_proposal_obligations`` partial index and checks
-    proposal status outside ``store.locked()`` so lock order never nests.
+    Checks the Line's ``obligation_tallies`` and ``reconcile_watermarks`` in O(1) first so
+    unchanged listening ticks never re-read open-proposal obligations. Only when accepted
+    head or proposal evidence directories moved since the last reconciliation does it read
+    ``open_proposal_obligations`` (outside ``store.locked()`` for proposal status reads).
     """
 
     if not dispatch_root(instance).exists():
         return 0
+    watermark = _proposal_reconcile_watermark(instance)
     store = LineDispatchStore(instance)
     with store.locked() as conn:
+        tally = conn.execute(
+            "SELECT cnt FROM obligation_tallies "
+            "WHERE line_id=? AND obligation_state='proposal_open'",
+            (line_id,),
+        ).fetchone()
+        if tally is None or int(tally[0]) <= 0:
+            return 0
+        prior = conn.execute(
+            "SELECT watermark FROM reconcile_watermarks WHERE line_id=?",
+            (line_id,),
+        ).fetchone()
+        if prior is not None and str(prior[0]) == watermark:
+            return 0
         rows = conn.execute(
             "SELECT epoch,occurrence_id,run_id,proposal_id FROM pending "
+            "INDEXED BY open_proposal_obligations "
             "WHERE line_id=? AND obligation_state='proposal_open' AND proposal_id IS NOT NULL",
             (line_id,),
         ).fetchall()
     if not rows:
+        with store.locked() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO reconcile_watermarks VALUES(?,?)",
+                (line_id, watermark),
+            )
         return 0
     cache: dict[str, tuple[LineObligationState, str | None, str | None]] = {}
     updates: list[tuple[int, str, str | None, str, LineObligationState, str | None]] = []
@@ -281,8 +402,6 @@ def reconcile_line_obligations(
         new_state, _prop_status, note = cache[pid]
         if new_state != "proposal_open":
             updates.append((int(epoch), str(occurrence_id), run_id, pid, new_state, note))
-    if not updates:
-        return 0
     with store.locked() as conn:
         for epoch, occurrence_id, run_id, pid, new_state, note in updates:
             store.append(
@@ -301,6 +420,10 @@ def reconcile_line_obligations(
                 actor=actor,
                 now=now,
             )
+        conn.execute(
+            "INSERT OR REPLACE INTO reconcile_watermarks VALUES(?,?)",
+            (line_id, watermark),
+        )
     return len(updates)
 
 
@@ -1797,6 +1920,7 @@ def line_attention(
             datetime | None,
             int,
             datetime | None,
+            int,
             list[LineOutstandingObligation],
             list[tuple[str, datetime, str | None, str | None, str | None, str | None]],
         ]
@@ -1841,24 +1965,26 @@ def line_attention(
                         )
                     )
             gaps.extend(sorted(line_gaps, key=lambda gap: (gap.since, gap.until)))
-        # Strictly indexed over outstanding obligations (never scans closed history).
-        outstanding_lines = conn.execute(
-            "SELECT DISTINCT line_id, line_name FROM pending "
-            "WHERE obligation_state IN ('pending','proposal_open','review_required','failed')"
-        ).fetchall()
+        # Strictly O(outstanding Lines): read trigger-maintained tallies without scanning pending.
+        tallies_by_line: dict[str, dict[str, int]] = {}
+        for lid_raw, state_raw, cnt_raw in conn.execute(
+            "SELECT line_id, obligation_state, cnt FROM obligation_tallies"
+        ).fetchall():
+            cnt_int = int(cnt_raw)
+            if cnt_int > 0:
+                tallies_by_line.setdefault(str(lid_raw), {})[str(state_raw)] = cnt_int
         line_entries: list[tuple[str, str]] = []
-        seen_line_ids: set[str] = set()
-        for line_id, line_name in outstanding_lines:
-            lid = str(line_id)
-            if lid in seen_line_ids:
-                continue
-            seen_line_ids.add(lid)
+        for lid in tallies_by_line:
             active_session = active_by_line.get(lid)
-            resolved_name = (
-                str(active_session["line"])
-                if active_session is not None
-                else (str(line_name) if line_name is not None else None)
+            resolved_name: str | None = (
+                str(active_session["line"]) if active_session is not None else None
             )
+            if resolved_name is None:
+                name_row = conn.execute(
+                    "SELECT line_name FROM line_names WHERE line_id=?", (lid,)
+                ).fetchone()
+                if name_row is not None and name_row[0]:
+                    resolved_name = str(name_row[0])
             if resolved_name is None:
                 row = conn.execute(
                     "SELECT payload FROM sessions WHERE line_id=? ORDER BY rowid DESC LIMIT 1",
@@ -1870,52 +1996,60 @@ def line_attention(
                 line_entries.append((resolved_name, lid))
         line_entries.sort(key=lambda item: item[0].encode("utf-8"))
         for line_name, lid in line_entries:
+            tallies = tallies_by_line[lid]
+            p_tally = tallies.get("pending", 0)
+            r_count = tallies.get("review_required", 0)
+            f_count = tallies.get("failed", 0)
+            prop_tally = tallies.get("proposal_open", 0)
             active_session = active_by_line.get(lid)
-            if active_session is not None:
-                p_count, p_oldest = conn.execute(
-                    "SELECT count(*),min(eligible_at) FROM pending "
-                    "WHERE line_id=? AND obligation_state='pending' AND eligible_at<=? "
-                    "AND (session_id IS NULL OR session_id!=?)",
-                    (lid, now_iso, active_session["session_id"]),
-                ).fetchone()
-                p_sample_rows = (
-                    conn.execute(
-                        "SELECT occurrence_id,eligible_at,run_id,gate_code,repair FROM pending "
+            p_count = 0
+            p_oldest_raw: str | None = None
+            p_sample_rows: Any = ()
+            if p_tally:
+                if active_session is not None:
+                    p_count, p_oldest_raw = conn.execute(
+                        "SELECT count(*),min(eligible_at) FROM pending "
+                        "INDEXED BY pending_state_pending "
                         "WHERE line_id=? AND obligation_state='pending' AND eligible_at<=? "
-                        "AND (session_id IS NULL OR session_id!=?) "
-                        "ORDER BY eligible_at,occurrence_id LIMIT ?",
-                        (lid, now_iso, active_session["session_id"], _NEXT_OBLIGATION_SAMPLE_LIMIT),
-                    ).fetchall()
-                    if p_count
-                    else ()
-                )
-            else:
-                p_count, p_oldest = conn.execute(
-                    "SELECT count(*),min(eligible_at) FROM pending "
-                    "WHERE line_id=? AND obligation_state='pending' AND eligible_at<=? "
-                    "AND session_id IS NULL",
-                    (lid, now_iso),
-                ).fetchone()
-                p_sample_rows = (
-                    conn.execute(
-                        "SELECT occurrence_id,eligible_at,run_id,gate_code,repair FROM pending "
+                        "AND (session_id IS NULL OR session_id!=?)",
+                        (lid, now_iso, active_session["session_id"]),
+                    ).fetchone()
+                    p_sample_rows = (
+                        conn.execute(
+                            "SELECT occurrence_id,eligible_at,run_id,gate_code,repair "
+                            "FROM pending INDEXED BY pending_state_pending "
+                            "WHERE line_id=? AND obligation_state='pending' AND eligible_at<=? "
+                            "AND (session_id IS NULL OR session_id!=?) "
+                            "ORDER BY eligible_at,occurrence_id LIMIT ?",
+                            (
+                                lid,
+                                now_iso,
+                                active_session["session_id"],
+                                _NEXT_OBLIGATION_SAMPLE_LIMIT,
+                            ),
+                        ).fetchall()
+                        if p_count
+                        else ()
+                    )
+                else:
+                    p_count, p_oldest_raw = conn.execute(
+                        "SELECT count(*),min(eligible_at) FROM pending "
+                        "INDEXED BY pending_state_pending "
                         "WHERE line_id=? AND obligation_state='pending' AND eligible_at<=? "
-                        "AND session_id IS NULL ORDER BY eligible_at,occurrence_id LIMIT ?",
-                        (lid, now_iso, _NEXT_OBLIGATION_SAMPLE_LIMIT),
-                    ).fetchall()
-                    if p_count
-                    else ()
-                )
-            r_count, r_oldest = conn.execute(
-                "SELECT count(*),min(eligible_at) FROM pending "
-                "WHERE line_id=? AND obligation_state='review_required'",
-                (lid,),
-            ).fetchone()
-            f_count, f_oldest = conn.execute(
-                "SELECT count(*),min(eligible_at) FROM pending "
-                "WHERE line_id=? AND obligation_state='failed'",
-                (lid,),
-            ).fetchone()
+                        "AND session_id IS NULL",
+                        (lid, now_iso),
+                    ).fetchone()
+                    p_sample_rows = (
+                        conn.execute(
+                            "SELECT occurrence_id,eligible_at,run_id,gate_code,repair "
+                            "FROM pending INDEXED BY pending_state_pending "
+                            "WHERE line_id=? AND obligation_state='pending' AND eligible_at<=? "
+                            "AND session_id IS NULL ORDER BY eligible_at,occurrence_id LIMIT ?",
+                            (lid, now_iso, _NEXT_OBLIGATION_SAMPLE_LIMIT),
+                        ).fetchall()
+                        if p_count
+                        else ()
+                    )
             non_proposal_samples: list[LineOutstandingObligation] = [
                 LineOutstandingObligation(
                     occurrence_id=str(row[0]),
@@ -1927,13 +2061,18 @@ def line_attention(
                 )
                 for row in p_sample_rows
             ]
+            r_oldest: datetime | None = None
             if r_count:
-                for row in conn.execute(
+                r_rows = conn.execute(
                     "SELECT occurrence_id,eligible_at,run_id,gate_code,repair FROM pending "
+                    "INDEXED BY pending_state_review "
                     "WHERE line_id=? AND obligation_state='review_required' "
                     "ORDER BY eligible_at,occurrence_id LIMIT ?",
                     (lid, _NEXT_OBLIGATION_SAMPLE_LIMIT),
-                ).fetchall():
+                ).fetchall()
+                if r_rows:
+                    r_oldest = _instant(str(r_rows[0][1]))
+                for row in r_rows:
                     non_proposal_samples.append(
                         LineOutstandingObligation(
                             occurrence_id=str(row[0]),
@@ -1944,13 +2083,18 @@ def line_attention(
                             repair=row[4],
                         )
                     )
+            f_oldest: datetime | None = None
             if f_count:
-                for row in conn.execute(
+                f_rows = conn.execute(
                     "SELECT occurrence_id,eligible_at,run_id,gate_code,repair FROM pending "
+                    "INDEXED BY pending_state_failed "
                     "WHERE line_id=? AND obligation_state='failed' "
                     "ORDER BY eligible_at,occurrence_id LIMIT ?",
                     (lid, _NEXT_OBLIGATION_SAMPLE_LIMIT),
-                ).fetchall():
+                ).fetchall()
+                if f_rows:
+                    f_oldest = _instant(str(f_rows[0][1]))
+                for row in f_rows:
                     non_proposal_samples.append(
                         LineOutstandingObligation(
                             occurrence_id=str(row[0]),
@@ -1961,38 +2105,44 @@ def line_attention(
                             repair=row[4],
                         )
                     )
-            proposal_rows = [
-                (
-                    str(row[0]),
-                    _instant(str(row[1])),
-                    row[2],
-                    row[3],
-                    row[4],
-                    row[5],
-                )
-                for row in conn.execute(
-                    "SELECT occurrence_id,eligible_at,run_id,proposal_id,gate_code,repair "
-                    "FROM pending WHERE line_id=? AND obligation_state='proposal_open' "
-                    "ORDER BY eligible_at,occurrence_id",
-                    (lid,),
-                ).fetchall()
-            ]
-            if p_count or r_count or f_count or proposal_rows:
+            proposal_rows: list[
+                tuple[str, datetime, str | None, str | None, str | None, str | None]
+            ] = []
+            if prop_tally:
+                proposal_rows = [
+                    (
+                        str(row[0]),
+                        _instant(str(row[1])),
+                        row[2],
+                        row[3],
+                        row[4],
+                        row[5],
+                    )
+                    for row in conn.execute(
+                        "SELECT occurrence_id,eligible_at,run_id,proposal_id,gate_code,repair "
+                        "FROM pending INDEXED BY pending_state_proposal "
+                        "WHERE line_id=? AND obligation_state='proposal_open' "
+                        "ORDER BY eligible_at,occurrence_id LIMIT ?",
+                        (lid, _NEXT_OBLIGATION_SAMPLE_LIMIT),
+                    ).fetchall()
+                ]
+            if p_count or r_count or f_count or prop_tally:
                 raw_pending_lines.append(
                     (
                         line_name,
                         lid,
                         int(p_count),
-                        None if p_oldest is None else _instant(str(p_oldest)),
+                        None if p_oldest_raw is None else _instant(str(p_oldest_raw)),
                         int(r_count),
-                        None if r_oldest is None else _instant(str(r_oldest)),
+                        r_oldest,
                         int(f_count),
-                        None if f_oldest is None else _instant(str(f_oldest)),
+                        f_oldest,
+                        int(prop_tally),
                         non_proposal_samples,
                         proposal_rows,
                     )
                 )
-    # Verify open-proposal obligations outside store.locked() (read-only).
+    # Verify sampled open-proposal obligations outside store.locked() (O(1) steady state).
     proposal_cache: dict[str, tuple[LineObligationState, str | None, str | None]] = {}
     pending: list[LinePendingWork] = []
     for (
@@ -2004,12 +2154,14 @@ def line_attention(
         r_oldest,
         f_count,
         f_oldest,
+        prop_tally,
         samples,
         proposal_rows,
     ) in raw_pending_lines:
         live_proposal_count = 0
         prop_oldest: datetime | None = None
         all_samples = list(samples)
+        saw_stale_terminal = False
         for occ_id, eligible_at, run_id, pid, gate_code, repair in proposal_rows:
             prop_status: str | None = None
             if pid is not None:
@@ -2017,23 +2169,74 @@ def line_attention(
                     proposal_cache[pid] = _proposal_terminal_obligation(instance, pid)
                 live_state, prop_status, _note = proposal_cache[pid]
                 if live_state != "proposal_open":
+                    saw_stale_terminal = True
                     continue
             live_proposal_count += 1
             if prop_oldest is None or eligible_at < prop_oldest:
                 prop_oldest = eligible_at
-            if len(all_samples) < _NEXT_OBLIGATION_SAMPLE_LIMIT * 4:
-                all_samples.append(
-                    LineOutstandingObligation(
-                        occurrence_id=occ_id,
-                        eligible_at=eligible_at,
-                        obligation_state="proposal_open",
-                        run_id=run_id,
-                        proposal_id=pid,
-                        proposal_status=prop_status,
-                        code=gate_code,
-                        repair=repair,
-                    )
+            all_samples.append(
+                LineOutstandingObligation(
+                    occurrence_id=occ_id,
+                    eligible_at=eligible_at,
+                    obligation_state="proposal_open",
+                    run_id=run_id,
+                    proposal_id=pid,
+                    proposal_status=prop_status,
+                    code=gate_code,
+                    repair=repair,
                 )
+            )
+        if not saw_stale_terminal:
+            # All sampled open proposals remain live; use the maintained O(1) tally.
+            live_proposal_count = prop_tally
+        elif prop_tally > len(proposal_rows):
+            # Crash-recovery fallback: a sampled proposal closed without immediate
+            # reconciliation; filter remaining indexed proposal_open rows accurately.
+            with store.locked() as conn:
+                full_rows = [
+                    (
+                        str(row[0]),
+                        _instant(str(row[1])),
+                        row[2],
+                        row[3],
+                        row[4],
+                        row[5],
+                    )
+                    for row in conn.execute(
+                        "SELECT occurrence_id,eligible_at,run_id,proposal_id,gate_code,repair "
+                        "FROM pending INDEXED BY pending_state_proposal "
+                        "WHERE line_id=? AND obligation_state='proposal_open' "
+                        "ORDER BY eligible_at,occurrence_id",
+                        (lid,),
+                    ).fetchall()
+                ]
+            live_proposal_count = 0
+            prop_oldest = None
+            all_samples = list(samples)
+            for occ_id, eligible_at, run_id, pid, gate_code, repair in full_rows:
+                prop_status = None
+                if pid is not None:
+                    if pid not in proposal_cache:
+                        proposal_cache[pid] = _proposal_terminal_obligation(instance, pid)
+                    live_state, prop_status, _note = proposal_cache[pid]
+                    if live_state != "proposal_open":
+                        continue
+                live_proposal_count += 1
+                if prop_oldest is None or eligible_at < prop_oldest:
+                    prop_oldest = eligible_at
+                if len(all_samples) < _NEXT_OBLIGATION_SAMPLE_LIMIT * 4:
+                    all_samples.append(
+                        LineOutstandingObligation(
+                            occurrence_id=occ_id,
+                            eligible_at=eligible_at,
+                            obligation_state="proposal_open",
+                            run_id=run_id,
+                            proposal_id=pid,
+                            proposal_status=prop_status,
+                            code=gate_code,
+                            repair=repair,
+                        )
+                    )
         total_due = p_count + live_proposal_count + r_count + f_count
         if total_due <= 0:
             continue
@@ -2177,7 +2380,7 @@ def service_dispatch_line(
             items=(
                 LineDispatchItem(
                     occurrence_id=request.occurrence_id,
-                    status="admitted",
+                    status="admitted" if row_disp == "admitted" else "rejected",
                     run_id=row_run_id,
                     obligation_state="reviewed",
                     proposal_id=row_pid,
@@ -2422,6 +2625,22 @@ def service_dispatch_line(
                         else None
                     ),
                 )
+            elif status == "rejected":
+                obligation_state = "review_required"
+                gate_code = refusal.code if refusal is not None else "dispatch_rejected"
+                repair_text = detail or (refusal.message if refusal is not None else None)
+                gate_outcome = GateOutcome(
+                    status="review_required",
+                    cause="policy_refusal",
+                    code=gate_code,
+                    message=detail,
+                    repair=repair_text,
+                    retryable=False,
+                )
+            elif status == "superseded":
+                obligation_state = "closed"
+            else:
+                obligation_state = "pending"
             with store.locked() as conn:
                 if run_id is not None:
                     store.append(
@@ -2451,6 +2670,8 @@ def service_dispatch_line(
                             occurrence_id=occurrence.occurrence_id,
                             detail=detail,
                             status=status,
+                            gate_code=gate_code,
+                            repair=repair_text,
                             refusal=refusal.model_dump(mode="json") if refusal else None,
                         ),
                         actor=actor,

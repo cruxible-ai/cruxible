@@ -5129,6 +5129,7 @@ def _line_attention_items(
     *,
     evaluation_time: datetime,
     access_profile: CoverageAccessProfile,
+    body_access: BodyAccessContext | None = None,
 ) -> tuple[PlaybillNextItemV1, ...]:
     """What enabled Lines owe explicit work after a daemon restart.
 
@@ -5192,6 +5193,26 @@ def _line_attention_items(
         )
         for (target, trigger), (first, last, count, repair) in missed.items()
     )
+    withheld_cache: dict[str, bool] = {}
+
+    def _obligation_repair(item: Any) -> str | None:
+        if item.repair is None:
+            return None
+        if body_access is not None and body_access.can_read_restricted:
+            return str(item.repair)
+        if item.run_id is None:
+            return str(item.repair)
+        rid = str(item.run_id)
+        if rid not in withheld_cache:
+            from cruxible_core.service.discovery.runs import run_values_withheld
+
+            withheld_cache[rid] = run_values_withheld(instance, rid, body_access) is not None
+        if not withheld_cache[rid]:
+            return str(item.repair)
+        if item.obligation_state == "proposal_open" and item.proposal_id is not None:
+            return f"cruxible proposal review {item.proposal_id}"
+        return "details withheld (body_restricted)"
+
     for work in pending:
         line_name = work.line.removeprefix("Line:")
         counts = {
@@ -5200,18 +5221,20 @@ def _line_attention_items(
             "review_required": work.review_required_count,
             "failed": work.failed_count,
         }
-        oldest_obligations = [
-            {
-                "occurrence_id": item.occurrence_id,
-                "eligible_at": format_datetime(item.eligible_at),
-                "obligation_state": item.obligation_state,
-                **({"run_id": item.run_id} if item.run_id is not None else {}),
-                **({"proposal_id": item.proposal_id} if item.proposal_id is not None else {}),
-                **({"code": item.code} if item.code is not None else {}),
-                **({"repair": item.repair} if item.repair is not None else {}),
-            }
-            for item in work.oldest_obligations
-        ]
+        oldest_obligations = []
+        for item in work.oldest_obligations:
+            visible_repair = _obligation_repair(item)
+            oldest_obligations.append(
+                {
+                    "occurrence_id": item.occurrence_id,
+                    "eligible_at": format_datetime(item.eligible_at),
+                    "obligation_state": item.obligation_state,
+                    **({"run_id": item.run_id} if item.run_id is not None else {}),
+                    **({"proposal_id": item.proposal_id} if item.proposal_id is not None else {}),
+                    **({"code": item.code} if item.code is not None else {}),
+                    **({"repair": visible_repair} if visible_repair is not None else {}),
+                }
+            )
         detail: dict[str, object] = {
             "due": work.due,
             "oldest_eligible_at": format_datetime(work.oldest_eligible_at),
@@ -7224,6 +7247,7 @@ def _next_queue(
     caller_authoring_refusal: AuthoringRefusal | None = None,
     heads: ReadHeads | None = None,
     workspace_file_reader: WorkspaceFileReader | None = None,
+    body_access: BodyAccessContext | None = None,
 ) -> _NextQueue:
     """The single fold for full next and its bounded attention summary: a point-in-time read.
 
@@ -7273,6 +7297,7 @@ def _next_queue(
             read_context=read_context,
             caller_authoring_refusal=caller_authoring_refusal,
             workspace_file_reader=workspace_file_reader,
+            body_access=body_access,
         )
 
 
@@ -7288,6 +7313,7 @@ def _queue_at(
     read_context: ClaimVerdictReadContext | None,
     caller_authoring_refusal: AuthoringRefusal | None,
     workspace_file_reader: WorkspaceFileReader | None = None,
+    body_access: BodyAccessContext | None = None,
 ) -> _NextQueue:
     """The queue at one read's recorded heads (``_next_queue``)."""
 
@@ -7440,7 +7466,10 @@ def _queue_at(
         ),
         *_consumer_stalled_items(consumer_healths),
         *_line_attention_items(
-            instance, evaluation_time=request.evaluation_time, access_profile=request.access_profile
+            instance,
+            evaluation_time=request.evaluation_time,
+            access_profile=request.access_profile,
+            body_access=body_access,
         ),
         *_trigger_missed_items(instance, access_profile=request.access_profile),
         *_line_settled_refusal_items(
@@ -7895,6 +7924,7 @@ def service_playbill_next(
     caller_rung: int | None = None,
     caller_authoring_refusal: AuthoringRefusal | None = None,
     workspace_file_reader: WorkspaceFileReader | None = None,
+    body_access: BodyAccessContext | None = None,
 ) -> PlaybillNextResultV2:
     """Fold accepted state and explicit client observations into one repair queue.
 
@@ -7927,6 +7957,7 @@ def service_playbill_next(
         caller_rung=caller_rung,
         caller_authoring_refusal=caller_authoring_refusal,
         workspace_file_reader=workspace_file_reader,
+        body_access=body_access,
     )
     coordinate = queue.coordinate
     public_coordinate = AcceptedCoordinate.from_internal(coordinate)

@@ -2984,7 +2984,7 @@ def playbill_line_dispatch(
         workspace_file_reader = manager.workspace_file_reader(instance_id)
     except WorkspaceFileReadRefused:
         workspace_file_reader = None
-    return service_dispatch_line(
+    result = service_dispatch_line(
         manager.get(instance_id),
         line,
         request,
@@ -2994,6 +2994,40 @@ def playbill_line_dispatch(
         provider_runtime_operator=manager.provider_runtime_operator(),
         workspace_file_reader=workspace_file_reader,
     )
+    access = _access(instance_id, include_body=True)
+    if not access.can_read_restricted and any(item.run_id is not None for item in result.items):
+        from cruxible_core.service.discovery.runs import (
+            procedure_run_status,
+            run_values_withheld,
+        )
+
+        inst = manager.get(instance_id)
+        redacted_items = []
+        changed = False
+        for item in result.items:
+            if (
+                item.run_id is not None
+                and run_values_withheld(inst, item.run_id, access) is not None
+            ):
+                redacted_state = procedure_run_status(inst, item.run_id, viewer=None, access=access)
+                redacted_items.append(
+                    item.model_copy(
+                        update={
+                            "gate_outcome": redacted_state.gate_outcome,
+                            "detail": (
+                                "details withheld (body_restricted)"
+                                if item.detail is not None
+                                else None
+                            ),
+                        }
+                    )
+                )
+                changed = True
+            else:
+                redacted_items.append(item)
+        if changed:
+            return result.model_copy(update={"items": tuple(redacted_items)})
+    return result
 
 
 def playbill_line_run(
@@ -3069,6 +3103,7 @@ def playbill_runbook_run(instance_id: str, name: str) -> RunbookRunResult:
         provider_runtime_operator=manager.provider_runtime_operator(),
         workspace_file_reader=workspace_file_reader,
         evaluation_instant_skew=manager.procedure_run_config().evaluation_instant_skew,
+        body_access=_access(instance_id, include_body=True),
     )
 
 
@@ -3145,6 +3180,7 @@ def playbill_next(
         caller_rung=get_current_mode().value - 1,
         caller_authoring_refusal=_caller_authoring_refusal(instance_id),
         workspace_file_reader=workspace_file_reader,
+        body_access=_access(instance_id, include_body=True),
     )
     return contracts.NextResult.model_validate(result.model_dump(mode="json"))
 

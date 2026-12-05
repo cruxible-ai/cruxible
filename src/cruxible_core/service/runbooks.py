@@ -554,6 +554,7 @@ def service_run_runbook(
     workspace_file_reader: Any | None = None,
     daemon_clock: Any | None = None,
     evaluation_instant_skew: timedelta | None = None,
+    body_access: Any | None = None,
 ) -> RunbookRunResult:
     """Run the Runbook now under the caller's authority (``runbook run``).
 
@@ -576,8 +577,8 @@ def service_run_runbook(
     clock = _DaemonClock(daemon_clock)
     action_rung = RUNTIME_OPERATION_PERMISSIONS["cruxible_action_run"].value - 1
 
-    def run_line(line: str, _step: int, _procedure: str | None = None) -> ProcedureRunStateV2:
-        return service_run_playbill_line(
+    def run_line(line: str, _step: int, _procedure: str | None = None) -> Any:
+        state = service_run_playbill_line(
             instance,
             path_identity_digest=line,
             request=LineRunRequest(line=line),
@@ -588,6 +589,24 @@ def service_run_runbook(
             daemon_clock=daemon_clock,
             evaluation_instant_skew=evaluation_instant_skew,
         )
+        if body_access is not None and not body_access.can_read_restricted:
+            from cruxible_client.contracts import ProcedureRunState
+            from cruxible_core.service.discovery.runs import (
+                run_values_withheld,
+                withhold_run_values,
+            )
+
+            notice = run_values_withheld(
+                instance,
+                state.run_id,
+                body_access,
+                source_observations=state.source_observations,
+            )
+            if notice is not None:
+                return withhold_run_values(
+                    ProcedureRunState.model_validate(state.model_dump(mode="json")), notice
+                )
+        return state
 
     def fire_action(action: str, _step: int) -> int:
         if caller_rung < action_rung:

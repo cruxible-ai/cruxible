@@ -701,6 +701,7 @@ class PipelineDraft:
 
         used_path_params: set[str] = set()
         source_bindings_meta: list[dict[str, object]] = []
+        direct_source_rules_meta: dict[str, dict[str, object]] = {}
         for inp in self.inputs:
             if isinstance(inp, FilePipelineInput):
                 needs_workspace_file = True
@@ -761,6 +762,17 @@ class PipelineDraft:
                         "CaptureContract so derived Claims come only from pure reducers"
                     )
                 reduce_in_fields[inp.name] = f"capture<{cc_clean}>"
+                rule_meta: dict[str, object] = {}
+                if inp.max_age is not None:
+                    rule_meta["max_age"] = inp.max_age
+                if inp.on_stale is not None:
+                    rule_meta["on_stale"] = inp.on_stale
+                if inp.on_unavailable is not None:
+                    rule_meta["on_unavailable"] = inp.on_unavailable
+                if inp.on_oversized is not None:
+                    rule_meta["on_oversized"] = inp.on_oversized
+                if inp.origins is not None:
+                    rule_meta["origins"] = list(inp.origins)
                 if inp.source_id is not None:
                     src_proof = self._fetch_proof(reader, f"Source:{inp.source_id}")
                     src_env = src_proof.get("envelope") if isinstance(src_proof, Mapping) else None
@@ -777,17 +789,6 @@ class PipelineDraft:
                         )
                     logical = inp.logical_source or inp.source_id
                     step_name = f"fetch_{inp.name}"
-                    rule_meta: dict[str, object] = {}
-                    if inp.max_age is not None:
-                        rule_meta["max_age"] = inp.max_age
-                    if inp.on_stale is not None:
-                        rule_meta["on_stale"] = inp.on_stale
-                    if inp.on_unavailable is not None:
-                        rule_meta["on_unavailable"] = inp.on_unavailable
-                    if inp.on_oversized is not None:
-                        rule_meta["on_oversized"] = inp.on_oversized
-                    if inp.origins is not None:
-                        rule_meta["origins"] = list(inp.origins)
                     if isinstance(src_reg.spec, WorkspaceSourceSpec):
                         workspace_selector = inp.workspace
                         if (
@@ -852,6 +853,8 @@ class PipelineDraft:
                                 "source_class": "workspace",
                                 "output_key": f"{step_name}.capture",
                                 "logical_source": logical,
+                                "workspace_root": src_reg.spec.root,
+                                "workspace_path": src_reg.spec.path,
                                 **rule_meta,
                             }
                         )
@@ -892,6 +895,8 @@ class PipelineDraft:
                         )
                     proc_input_fields[param_name] = f"capture<{cc_clean}>"
                     direct_capture_inputs.append((inp.name, param_name))
+                    if rule_meta:
+                        direct_source_rules_meta[param_name] = dict(rule_meta)
             else:
                 assert isinstance(inp, StatePipelineInput)
                 if inp.query is not None:
@@ -1160,6 +1165,8 @@ class PipelineDraft:
         }
         if source_bindings_meta:
             pipeline_binding_meta["source_bindings"] = source_bindings_meta
+        if direct_source_rules_meta:
+            pipeline_binding_meta["direct_source_rules"] = direct_source_rules_meta
         seq = ProcedureSequence(
             self.name,
             input=proc_input_fields or None,

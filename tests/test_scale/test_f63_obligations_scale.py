@@ -27,10 +27,12 @@ from typing import Any
 import pytest
 
 from cruxible_client.contracts.line_dispatch import LineDispatchRequest
+from cruxible_client.contracts.procedures.line_specs import line_identity_digest
 from cruxible_client.contracts.triggers import CaptureLandingSchedule
 from cruxible_client.contracts.write import WriteRequest
 from cruxible_core.consumers.next import NEXT_QUEUE
 from cruxible_core.coverage.contracts import CoverageAccessProfile
+from cruxible_core.exhaust.line_dispatch import LineDispatchStore
 from cruxible_core.runtime.instance import PlaybillInstance
 from cruxible_core.service.authoring.write_verbs import service_playbill_write
 from cruxible_core.service.discovery.next import (
@@ -39,6 +41,7 @@ from cruxible_core.service.discovery.next import (
 )
 from cruxible_core.service.procedures.line_dispatch import (
     line_attention,
+    reconcile_line_obligations,
     service_dispatch_line,
     service_enable_line,
     service_match_listening_lines,
@@ -108,6 +111,72 @@ def _build_obligations_world(root: Path, history: int) -> tuple[PlaybillInstance
         if not batch.items:
             break
     assert line_attention(instance, now=match_at + timedelta(seconds=2)) == ((), ())
+    # Seed one held failed obligation and one held open-proposal obligation in BOTH
+    # worlds so line_attention per-state counts/oldest samples and listening-tick
+    # reconcile_line_obligations are exercised against 10x closed history.
+    lid = line_identity_digest(line.identity)
+    store = LineDispatchStore(instance)
+    held_failed_at = match_at + timedelta(seconds=3)
+    held_prop_at = match_at + timedelta(seconds=4)
+    with store.locked() as conn:
+        for occ_id, occ_at, obl_state, pid, code, repair_msg in (
+            (
+                "occ-held-failed",
+                held_failed_at,
+                "failed",
+                None,
+                "operational_failure",
+                "Inspect held failed run.",
+            ),
+            (
+                "occ-held-proposal",
+                held_prop_at,
+                "proposal_open",
+                "prop-held-open-scale",
+                "proposal_pending",
+                "cruxible proposal review prop-held-open-scale",
+            ),
+        ):
+            store.append(
+                conn,
+                "pending",
+                {
+                    "line": line.identity.qualified,
+                    "line_identity_digest": lid,
+                    "occurrence_epoch": line.occurrence_epoch,
+                    "occurrence": {
+                        "occurrence_id": occ_id,
+                        "eligible_at": occ_at.isoformat().replace("+00:00", "Z"),
+                    },
+                    "session_id": None,
+                    "trigger": "Trigger:scale-held",
+                },
+                actor=actor,
+                now=occ_at,
+            )
+            store.append(
+                conn,
+                "admitted",
+                {
+                    "line_id": lid,
+                    "epoch": line.occurrence_epoch,
+                    "occurrence_id": occ_id,
+                    "run_id": f"run-{occ_id}",
+                    "obligation_state": obl_state,
+                    "proposal_id": pid,
+                    "gate_code": code,
+                    "repair": repair_msg,
+                },
+                actor=actor,
+                now=occ_at,
+            )
+    # Prime the proposal reconciliation watermark once before the measured steady-state delta.
+    reconcile_line_obligations(instance, lid, actor=actor, now=match_at + timedelta(seconds=5))
+    gaps_seeded, pending_seeded = line_attention(instance, now=match_at + timedelta(seconds=6))
+    assert gaps_seeded == () and len(pending_seeded) == 1
+    assert pending_seeded[0].failed_count == 1
+    assert pending_seeded[0].proposal_open_count == 1
+    assert pending_seeded[0].due == 2
     return instance, line, accepted, match_at + timedelta(seconds=10)
 
 
@@ -132,10 +201,15 @@ def _measure_obligation_delta(
         caller_rung=3,
     )
     attention_after = line_attention(instance, now=at + timedelta(seconds=3))
+    gaps_after, pending_after = attention_after
     return {
         "dispatched": len(dispatched.items),
         "states": [item.obligation_state for item in dispatched.items],
-        "attention_after": attention_after,
+        "gaps_after": len(gaps_after),
+        "pending_summary": [
+            (w.due, w.pending_count, w.proposal_open_count, w.review_required_count, w.failed_count)
+            for w in pending_after
+        ],
     }
 
 
@@ -309,7 +383,8 @@ def test_f63_steady_state_is_o_delta_across_tenfold_history(
         assert small["answer"] == {
             "dispatched": 1,
             "states": ["no_changes"],
-            "attention_after": ((), ()),
+            "gaps_after": 0,
+            "pending_summary": [(2, 0, 1, 0, 1)],
         }
     else:
         assert len(small["answer"]) == 2

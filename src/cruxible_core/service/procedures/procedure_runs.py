@@ -3768,6 +3768,8 @@ def _prepare_direct_external_run(
                     max_bytes=budget.max_capture_bytes,
                     actor_context=actor_context,
                     can_read_restricted=can_read_restricted,
+                    procedure=accepted,
+                    rules=initial_rules,
                 )
             )
     except TriggerCaptureRefused as exc:

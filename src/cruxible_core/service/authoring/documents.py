@@ -1288,6 +1288,25 @@ def _activate_candidate(
         if status == "accepted":
             _finalize_completed_intents(instance)
             _resume_waiting_kits(instance, candidate)
+            from cruxible_core.service.procedures.line_dispatch import (
+                reconcile_proposal_obligations,
+            )
+
+            reconcile_proposal_obligations(
+                instance,
+                proposal_id,
+                known_state="settled",
+                written_coordinate=(
+                    None if activation.accepted is None else activation.accepted.git_oid
+                ),
+            )
+            if proposal.admission.readmits is not None:
+                reconcile_proposal_obligations(
+                    instance,
+                    proposal.admission.readmits.source_proposal_id,
+                    known_state="reviewed",
+                    known_note="superseded",
+                )
         advertisement = instance.advertise_workspace()
         # Publish accepted main and remove the closed review branch.
         instance.request_ledger_mirror()

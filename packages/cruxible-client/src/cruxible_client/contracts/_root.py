@@ -1756,7 +1756,7 @@ class ProcedureRunState(BaseModel):
 
     @model_validator(mode="after")
     def _populate_gate_outcome(self) -> ProcedureRunState:
-        if self.gate_outcome is None and self.status != "running":
+        if (self.gate_outcome is None or self.withheld is not None) and self.status != "running":
             object.__setattr__(self, "gate_outcome", gate_outcome_for_procedure_run(self))
         return self
 

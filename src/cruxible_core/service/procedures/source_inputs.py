@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+from collections import OrderedDict
 from collections.abc import Mapping, MutableMapping
 from datetime import datetime, timedelta
 from typing import Any, Literal
@@ -322,19 +323,44 @@ def _build_source_capture_envelope(
     return envelope, expected
 
 
+_SNAPSHOT_OBSERVED_AT: OrderedDict[tuple[str, str], datetime] = OrderedDict()
+_SNAPSHOT_OBSERVED_AT_CAPACITY = 1024
+
+
 def _snapshot_observed_at(
     instance: PlaybillInstance,
     *,
+    source: SourceRegistration,
+    src_digest: str,
     coordinate: AcceptedProjectionCoordinate,
-    evaluation_time: datetime,
-) -> datetime:
-    """Deterministic observation timestamp for a governed static snapshot Source."""
+) -> datetime | None:
+    """Immutable acceptance timestamp of the exact bound snapshot Source version.
 
+    Reads the generation that introduced ``(source.identity.qualified, src_digest)``
+    via accepted history (cached by immutable version digest) and never substitutes
+    the current head's timestamp or wall-clock ``evaluation_time``.
+    """
+
+    key = (instance.descriptor.instance_id, src_digest)
+    cached = _SNAPSHOT_OBSERVED_AT.get(key)
+    if cached is not None:
+        _SNAPSHOT_OBSERVED_AT.move_to_end(key)
+        return cached
     try:
-        accepted_at = instance.accepted_evaluation_time(coordinate.git_oid)
+        with instance.accepted_history_reader(
+            at=AcceptedCoordinate.from_internal(coordinate)
+        ) as history:
+            occurrence = history.artifact(src_digest, identity=source.identity.qualified)
+            if occurrence is None:
+                return None
+            generation = history.generation(occurrence.occurrence_sequence)
+        accepted_at = ensure_utc(instance.accepted_evaluation_time(generation.git_oid))
     except (CruxibleError, OSError, ValueError):
-        return evaluation_time
-    return min(ensure_utc(accepted_at), evaluation_time)
+        return None
+    _SNAPSHOT_OBSERVED_AT[key] = accepted_at
+    while len(_SNAPSHOT_OBSERVED_AT) > _SNAPSHOT_OBSERVED_AT_CAPACITY:
+        _SNAPSHOT_OBSERVED_AT.popitem(last=False)
+    return accepted_at
 
 
 def service_admit_source_capture(
@@ -437,13 +463,26 @@ def service_admit_source_capture(
             )
         body_digest = source.spec.body_digest
         raw_len = len(raw)
-        observed_at = (
-            request.observed_at
-            if request.observed_at is not None
-            else _snapshot_observed_at(
-                instance, coordinate=coordinate, evaluation_time=evaluation_time
+        if request.observed_at is not None:
+            observed_at = request.observed_at
+        else:
+            snap_observed = _snapshot_observed_at(
+                instance,
+                source=source,
+                src_digest=src_digest,
+                coordinate=coordinate,
             )
-        )
+            if snap_observed is None:
+                raise RequestRefusedError(
+                    "cruxible.source.observation_time_unavailable",
+                    f"Immutable observation timestamp for snapshot Source {source_id!r} "
+                    f"({src_digest}) is unavailable.",
+                    repair=(
+                        "Repair accepted history or supply an explicit observed_at timestamp "
+                        "for the snapshot Source."
+                    ),
+                )
+            observed_at = snap_observed
         if source.spec.label is not None:
             extra_coord["label"] = source.spec.label
 
@@ -678,6 +717,25 @@ def governed_source_bindings(procedure: AcceptedProcedure) -> tuple[dict[str, An
     return tuple(dict(item) for item in raw if isinstance(item, Mapping))
 
 
+def direct_source_rules(procedure: AcceptedProcedure) -> dict[str, dict[str, Any]]:
+    """Return declared acquisition rules for direct ``source_input`` fields."""
+
+    annotations = getattr(procedure.procedure.definition, "annotations", None)
+    if not isinstance(annotations, Mapping):
+        return {}
+    meta = annotations.get("cruxible_pipeline_v1")
+    if not isinstance(meta, Mapping):
+        return {}
+    raw = meta.get("direct_source_rules")
+    if not isinstance(raw, Mapping):
+        return {}
+    return {
+        str(field): dict(rule_meta)
+        for field, rule_meta in raw.items()
+        if isinstance(field, str) and isinstance(rule_meta, Mapping)
+    }
+
+
 def _effective_binding_rule(
     rules: Mapping[str, AcquisitionRule] | None,
     output_key: str,
@@ -731,58 +789,24 @@ def _latest_source_capture_record(
     contract_digest: str,
     evaluation_time: datetime,
     can_read_restricted: bool,
-) -> tuple[Any, dict[str, Any]] | None:
-    """Return the latest durable ``produced_capture`` record in partition ``source:<id>``."""
+) -> tuple[Any, str] | None:
+    """Return the latest durable ``produced_capture`` record in partition ``source:<id>`` (O(1))."""
 
-    from cruxible_core.exhaust.payloads import UnavailablePayload, read_payload
     from cruxible_core.service.procedures.procedure_runs import _journal, _stream
 
+    del can_read_restricted  # index projects non-restricted journal metadata once
     journal, _ = _journal(instance)
     stream = _stream(instance)
-    partition_id = f"source:{source_id}"
-    bodies = instance.body_store()
-    access = BodyAccessContext(
-        principal_id="source-input-bridge",
-        can_read_body=True,
-        can_read_restricted=can_read_restricted,
+    return journal.index.latest_source_capture(
+        stream,
+        bodies=instance.body_store(),
+        source_id=source_id,
+        logical_source=logical_source,
+        contract_digest=contract_digest,
+        contract_identity=contract_identity_qualified,
+        resolve_contract=lambda digest: capture_contract_name(instance, digest),
+        until=evaluation_time,
     )
-    last_seq: int | None = None
-    while True:
-        batch = journal.index.select(
-            stream,
-            partition_id=partition_id,
-            event_kind="produced_capture",
-            last_sequence=last_seq,
-            descending=True,
-            limit=32,
-        )
-        if not batch:
-            return None
-        for rec in batch:
-            if ensure_utc(rec.record.recorded_at) > evaluation_time:
-                continue
-            payload = read_payload(bodies, rec.record.payload_digest, access=access)
-            if isinstance(payload, UnavailablePayload) or not isinstance(payload, dict):
-                continue
-            if payload.get("source_id") != source_id:
-                continue
-            if payload.get("logical_source") != logical_source:
-                continue
-            rec_cc_digest = payload.get("capture_contract_digest")
-            if not isinstance(rec_cc_digest, str):
-                continue
-            if (
-                rec_cc_digest != contract_digest
-                and capture_contract_name(instance, rec_cc_digest) != contract_identity_qualified
-            ):
-                continue
-            return rec, payload
-        if len(batch) < 32:
-            return None
-        next_seq = batch[-1].record.sequence - 1
-        if next_seq < 1:
-            return None
-        last_seq = next_seq
 
 
 def _read_verified_source_capture(
@@ -890,6 +914,70 @@ def _verify_remote_envelope_origin(
     )
 
 
+def _verify_envelope_allowed_origins(
+    envelope: Any,
+    *,
+    label: str,
+    permitted_origins: tuple[str, ...],
+) -> None:
+    """Fail closed unless an external Capture envelope's origin is inside ``permitted_origins``."""
+
+    if not isinstance(envelope.source, ExternalSourceReference) or not isinstance(
+        envelope.source.coordinate, Mapping
+    ):
+        raise TriggerCaptureRefused(
+            "trigger_capture_forbidden",
+            f"Observation for {label} lacks external origin metadata required by origins rule.",
+        )
+    coord = envelope.source.coordinate
+    permitted_digests = {_origin_digest(origin) for origin in permitted_origins}
+    actual_digest = coord.get("origin_digest")
+    if isinstance(actual_digest, str):
+        if actual_digest in permitted_digests:
+            return
+        raise TriggerCaptureRefused(
+            "trigger_capture_forbidden",
+            f"Observation origin digest {actual_digest!r} for {label} is outside permitted "
+            f"origins {permitted_origins!r}.",
+        )
+    raw_origin = coord.get("origin")
+    if isinstance(raw_origin, str) and _origin_digest(raw_origin) in permitted_digests:
+        return
+    raw_uri = coord.get("uri")
+    if isinstance(raw_uri, str):
+        try:
+            if _origin_digest(_uri_origin(raw_uri)) in permitted_digests:
+                return
+        except RequestRefusedError:
+            pass
+    raise TriggerCaptureRefused(
+        "trigger_capture_forbidden",
+        f"Observation for {label} does not carry an origin matching permitted origins "
+        f"{permitted_origins!r}.",
+    )
+
+
+def _verify_governed_source_identity(
+    envelope: Any,
+    *,
+    source: SourceRegistration,
+    output_key: str,
+) -> None:
+    """Fail closed unless a trigger-bound Capture belongs to the exact declared governed Source."""
+
+    if (
+        envelope.run_coordinate.run_id != f"source:{source.source_id}"
+        or not isinstance(envelope.source, ExternalSourceReference)
+        or not isinstance(envelope.source.coordinate, Mapping)
+        or envelope.source.coordinate.get("source_id") != source.source_id
+    ):
+        raise TriggerCaptureRefused(
+            "trigger_capture_forbidden",
+            f"Trigger Capture for {output_key!r} does not belong to governed "
+            f"Source:{source.source_id}.",
+        )
+
+
 def bind_governed_source_captures(
     instance: PlaybillInstance,
     *,
@@ -930,20 +1018,86 @@ def bind_governed_source_captures(
             continue
         source_id = str(binding.get("source_id", ""))
         if source_class == "workspace":
-            # Workspace sources are acquired by workspace.file@1; still verify the
-            # governed SourceRegistration remains live at the run's coordinate.
+            # Workspace sources are acquired by workspace.file@1; verify the governed
+            # SourceRegistration remains live, stays class 'workspace', and still binds
+            # the exact root and path authored into the Procedure.
             try:
                 ws_source, _ws_digest = _resolve_live_source(
                     instance, source_id, coordinate=coordinate
                 )
             except RequestRefusedError as exc:
                 raise TriggerCaptureRefused("trigger_capture_unavailable", str(exc)) from exc
-            if ws_source.source_class != "workspace":
+            if not isinstance(ws_source.spec, WorkspaceSourceSpec):
                 raise TriggerCaptureRefused(
                     "trigger_capture_invalid",
                     f"Source:{source_id} changed source_class from 'workspace' to "
                     f"{ws_source.source_class!r}; re-author the pipeline for the new source class.",
                 )
+            alias, _, _capture_field = output_key.partition(".")
+            ws_node = nodes_by_alias.get(alias)
+            ws_node_input = (
+                ws_node.input
+                if ws_node is not None and isinstance(ws_node.input, Mapping)
+                else None
+            )
+            bound_path = binding.get("workspace_path")
+            if not isinstance(bound_path, str) and ws_node_input is not None:
+                raw_rel = ws_node_input.get("relative_path")
+                if isinstance(raw_rel, str):
+                    bound_path = raw_rel
+            if isinstance(bound_path, str) and bound_path != ws_source.spec.path:
+                raise TriggerCaptureRefused(
+                    "trigger_capture_invalid",
+                    f"Source:{source_id} workspace path changed from {bound_path!r} to "
+                    f"{ws_source.spec.path!r}; re-author the pipeline for the revised Source.",
+                )
+            bound_root = binding.get("workspace_root")
+            if isinstance(bound_root, str):
+                if bound_root != ws_source.spec.root:
+                    raise TriggerCaptureRefused(
+                        "trigger_capture_invalid",
+                        f"Source:{source_id} workspace root changed from {bound_root!r} to "
+                        f"{ws_source.spec.root!r}; re-author the pipeline for the revised Source.",
+                    )
+            elif (
+                ws_node_input is not None
+                and ws_node_input.get("workspace") is None
+                and ws_source.spec.root != WORKSPACE_ROOT_DEFAULT
+            ):
+                raise TriggerCaptureRefused(
+                    "trigger_capture_invalid",
+                    f"Source:{source_id} workspace root changed from default to "
+                    f"{ws_source.spec.root!r}; re-author the pipeline for the revised Source.",
+                )
+            if output_key in already:
+                already_env = already[output_key].material.envelope
+                _verify_governed_source_identity(
+                    already_env, source=ws_source, output_key=output_key
+                )
+                assert isinstance(already_env.source, ExternalSourceReference)
+                coord = already_env.source.coordinate
+                assert isinstance(coord, Mapping)
+                if (
+                    coord.get("workspace_root") != ws_source.spec.root
+                    or coord.get("workspace_path") != ws_source.spec.path
+                ):
+                    raise TriggerCaptureRefused(
+                        "trigger_capture_forbidden",
+                        f"Trigger Capture for workspace Source:{source_id} does not match "
+                        f"governed root/path ({ws_source.spec.root}:{ws_source.spec.path}).",
+                    )
+                ws_rule = _effective_binding_rule(rules, output_key, binding)
+                ws_failure = capture_selection_failure(
+                    ws_rule, already_env, evaluation_time=evaluation_time
+                )
+                if ws_failure is not None:
+                    raise TriggerCaptureRefused(
+                        "trigger_capture_stale"
+                        if ws_failure == ACQUISITION_STALE
+                        else "trigger_capture_forbidden",
+                        f"Trigger Capture for workspace Source:{source_id} fails binding "
+                        f"acquisition rule ({ws_failure}).",
+                    )
             continue
         alias, _, capture_field = output_key.partition(".")
         node = nodes_by_alias.get(alias)
@@ -983,8 +1137,22 @@ def bind_governed_source_captures(
             )
         rule = _effective_binding_rule(rules, output_key, binding)
         if output_key in already:
-            # Already bound via trigger_input: still enforce live SourceRegistration + origin law.
-            if isinstance(source.spec, RemoteSourceSpec):
+            # Already bound via trigger_input: verify exact governed Source identity,
+            # snapshot body commitment, remote origin law, and binding acquisition rule.
+            already_env = already[output_key].material.envelope
+            _verify_governed_source_identity(already_env, source=source, output_key=output_key)
+            if isinstance(source.spec, SnapshotSourceSpec):
+                if (
+                    already_env.commitment.digest != source.spec.body_digest
+                    or already_env.commitment.byte_length != source.spec.byte_length
+                ):
+                    raise TriggerCaptureRefused(
+                        "trigger_capture_forbidden",
+                        f"Trigger Capture for snapshot Source:{source_id} does not match "
+                        f"governed body commitment {source.spec.body_digest} "
+                        f"({source.spec.byte_length} bytes).",
+                    )
+            elif isinstance(source.spec, RemoteSourceSpec):
                 expected_origin = _uri_origin(source.spec.uri)
                 if rule.origins is not None and expected_origin not in rule.origins:
                     raise TriggerCaptureRefused(
@@ -993,9 +1161,20 @@ def bind_governed_source_captures(
                         f"outside permitted origins {rule.origins!r}.",
                     )
                 _verify_remote_envelope_origin(
-                    already[output_key].material.envelope,
+                    already_env,
                     source_id=source_id,
                     expected_origin=expected_origin,
+                )
+            trigger_failure = capture_selection_failure(
+                rule, already_env, evaluation_time=evaluation_time
+            )
+            if trigger_failure is not None:
+                raise TriggerCaptureRefused(
+                    "trigger_capture_stale"
+                    if trigger_failure == ACQUISITION_STALE
+                    else "trigger_capture_forbidden",
+                    f"Trigger Capture for Source:{source_id} fails binding acquisition rule "
+                    f"({trigger_failure}).",
                 )
             continue
         logical_source = str(binding.get("logical_source") or source.source_id)
@@ -1029,8 +1208,23 @@ def bind_governed_source_captures(
                     f"({effective_max_bytes} bytes).",
                 )
             observed_at = _snapshot_observed_at(
-                instance, coordinate=coordinate, evaluation_time=evaluation_time
+                instance,
+                source=source,
+                src_digest=src_digest,
+                coordinate=coordinate,
             )
+            if observed_at is None:
+                raise TriggerCaptureRefused(
+                    "trigger_capture_unavailable",
+                    f"Immutable observation timestamp for snapshot Source {source_id!r} "
+                    f"({src_digest}) is unavailable.",
+                )
+            if observed_at > evaluation_time:
+                raise TriggerCaptureRefused(
+                    "trigger_capture_not_yet_observed",
+                    f"Snapshot Source {source_id!r} acceptance timestamp is in the future.",
+                    retryable=True,
+                )
             extra = {"label": source.spec.label} if source.spec.label is not None else None
             envelope, cap_digest = _build_source_capture_envelope(
                 instance,
@@ -1101,9 +1295,8 @@ def bind_governed_source_captures(
                     f"(logical_source={logical_source!r}, contract={contract.identity.name!r}); "
                     "admit one via cx.admit_source_capture(...) first.",
                 )
-            stored_rec, rec_payload = found_rec
-            raw_cap_digest = rec_payload.get("capture_digest")
-            if not isinstance(raw_cap_digest, str):
+            stored_rec, raw_cap_digest = found_rec
+            if not isinstance(raw_cap_digest, str) or not raw_cap_digest:
                 raise TriggerCaptureRefused(
                     "trigger_capture_invalid",
                     f"Latest observation record for remote Source {source_id!r} names no Capture.",
@@ -1179,47 +1372,19 @@ def _has_admitted_source_record(
     cap_digest: str,
     can_read_restricted: bool,
 ) -> bool:
-    """Confirm that a v1 source Capture was durably admitted via service_admit_source_capture."""
+    """Confirm in O(1) that a v1 source Capture was durably admitted via source admission."""
 
-    from cruxible_core.exhaust.payloads import UnavailablePayload, read_payload
     from cruxible_core.service.procedures.procedure_runs import _journal, _stream
 
+    del can_read_restricted  # index projects non-restricted journal metadata once
     journal, _ = _journal(instance)
     stream = _stream(instance)
-    partition_id = f"source:{source_id}"
-    bodies = instance.body_store()
-    access = BodyAccessContext(
-        principal_id="source-input-bridge",
-        can_read_body=True,
-        can_read_restricted=can_read_restricted,
+    return journal.index.has_source_capture(
+        stream,
+        bodies=instance.body_store(),
+        source_id=source_id,
+        capture_digest=cap_digest,
     )
-    last_seq: int | None = None
-    while True:
-        batch = journal.index.select(
-            stream,
-            partition_id=partition_id,
-            event_kind="produced_capture",
-            last_sequence=last_seq,
-            descending=True,
-            limit=32,
-        )
-        if not batch:
-            return False
-        for rec in batch:
-            payload = read_payload(bodies, rec.record.payload_digest, access=access)
-            if (
-                not isinstance(payload, UnavailablePayload)
-                and isinstance(payload, dict)
-                and payload.get("source_id") == source_id
-                and payload.get("capture_digest") == cap_digest
-            ):
-                return True
-        if len(batch) < 32:
-            return False
-        next_seq = batch[-1].record.sequence - 1
-        if next_seq < 1:
-            return False
-        last_seq = next_seq
 
 
 def _admit_one_direct_capture(
@@ -1236,6 +1401,7 @@ def _admit_one_direct_capture(
     max_bytes: int,
     actor_context: GovernedActorContext,
     can_read_restricted: bool,
+    rule: AcquisitionRule | None = None,
 ) -> LandedCaptureRunMaterialV1:
     if not isinstance(digest, str) or not digest.startswith("sha256:"):
         raise TriggerCaptureRefused(
@@ -1362,6 +1528,23 @@ def _admit_one_direct_capture(
             f"Input Capture {digest} observation timestamp is in the future.",
             retryable=True,
         )
+    if rule is not None:
+        if rule.origins is not None:
+            _verify_envelope_allowed_origins(
+                envelope,
+                label=f"direct input {field_name!r}",
+                permitted_origins=rule.origins,
+            )
+        direct_failure = capture_selection_failure(rule, envelope, evaluation_time=evaluation_time)
+        if direct_failure is not None:
+            raise TriggerCaptureRefused(
+                "trigger_capture_stale"
+                if direct_failure == ACQUISITION_STALE
+                else "trigger_capture_forbidden",
+                f"Input Capture {field_name!r} age exceeds max_age; supply a fresh Capture."
+                if direct_failure == ACQUISITION_STALE
+                else f"Acquisition rule forbids input Capture {field_name!r} ({direct_failure}).",
+            )
     contracts[exact.artifact_digest] = exact.contract
     return LandedCaptureRunMaterialV1(
         input=LandedCaptureRunInputV1(
@@ -1392,6 +1575,8 @@ def bind_direct_input_captures(
     max_bytes: int,
     actor_context: GovernedActorContext,
     can_read_restricted: bool = True,
+    procedure: AcceptedProcedure | None = None,
+    rules: Mapping[str, AcquisitionRule] | None = None,
 ) -> tuple[LandedCaptureRunMaterialV1, ...]:
     """Admit top-level ``capture<K>`` digests supplied in ``Procedure.input`` for direct runs."""
 
@@ -1400,12 +1585,14 @@ def bind_direct_input_captures(
     slots = _capture_input_fields(in_contract)
     if not slots:
         return ()
+    direct_rules = direct_source_rules(procedure) if procedure is not None else {}
     public_coordinate = AcceptedCoordinate.from_internal(coordinate)
     bound: list[LandedCaptureRunMaterialV1] = []
     for field_name, (kind, listed) in sorted(slots.items()):
         value = invocation_input.get(field_name)
         if value is None:
             continue
+        field_rule_meta = direct_rules.get(field_name)
         if listed:
             if not isinstance(value, list | tuple):
                 raise TriggerCaptureRefused(
@@ -1413,10 +1600,16 @@ def bind_direct_input_captures(
                     f"Input Capture list field {field_name!r} must be a list of Capture digests.",
                 )
             for idx, member in enumerate(value):
+                input_name = f"proc-input.{field_name}.{idx}"
+                eff_rule = (
+                    _effective_binding_rule(rules, input_name, field_rule_meta or {})
+                    if (field_rule_meta or (rules is not None and input_name in rules))
+                    else None
+                )
                 bound.append(
                     _admit_one_direct_capture(
                         instance,
-                        input_name=f"proc-input.{field_name}.{idx}",
+                        input_name=input_name,
                         field_name=field_name,
                         digest=member,
                         kind=kind,
@@ -1427,13 +1620,20 @@ def bind_direct_input_captures(
                         max_bytes=max_bytes,
                         actor_context=actor_context,
                         can_read_restricted=can_read_restricted,
+                        rule=eff_rule,
                     )
                 )
         else:
+            input_name = f"proc-input.{field_name}"
+            eff_rule = (
+                _effective_binding_rule(rules, input_name, field_rule_meta or {})
+                if (field_rule_meta or (rules is not None and input_name in rules))
+                else None
+            )
             bound.append(
                 _admit_one_direct_capture(
                     instance,
-                    input_name=f"proc-input.{field_name}",
+                    input_name=input_name,
                     field_name=field_name,
                     digest=value,
                     kind=kind,
@@ -1444,6 +1644,7 @@ def bind_direct_input_captures(
                     max_bytes=max_bytes,
                     actor_context=actor_context,
                     can_read_restricted=can_read_restricted,
+                    rule=eff_rule,
                 )
             )
     return tuple(bound)
@@ -1452,6 +1653,7 @@ def bind_direct_input_captures(
 __all__ = [
     "bind_direct_input_captures",
     "bind_governed_source_captures",
+    "direct_source_rules",
     "governed_source_bindings",
     "service_admit_source_capture",
 ]

@@ -141,6 +141,51 @@ def _egress_affected_identities(egresses: Sequence[Any]) -> tuple[str, ...]:
     return _dedupe_strings(found, limit=64)
 
 
+def _fold_terminal_egresses(
+    egresses: Sequence[Any],
+) -> tuple[str | None, tuple[str, ...], bool, str | None, Any]:
+    settled_oid: str | None = None
+    proposal_ids: list[str] = []
+    outside_scope_fallback = False
+    fallback_reason: str | None = None
+    undelivered: Any = None
+
+    for egress in egresses:
+        verdict = getattr(egress, "verdict", None)
+        if verdict != "delivered":
+            if undelivered is None:
+                undelivered = egress
+            continue
+        settle_outcome = getattr(egress, "settle_outcome", None)
+        if settle_outcome == "settled":
+            oid = getattr(egress, "accepted_git_oid", None)
+            if isinstance(oid, str) and oid:
+                settled_oid = oid
+            continue
+        pid = getattr(egress, "proposal_id", None)
+        if isinstance(pid, str) and pid:
+            proposal_ids.append(pid)
+        else:
+            kept = getattr(egress, "line_open_proposal", None)
+            kept_pid = getattr(kept, "proposal_id", None)
+            if isinstance(kept_pid, str) and kept_pid:
+                proposal_ids.append(kept_pid)
+        reason = getattr(egress, "fallback_reason", None)
+        if isinstance(reason, str) and reason:
+            if fallback_reason is None:
+                fallback_reason = reason
+            if reason == _SETTLE_OUTSIDE_MANDATE_SCOPE:
+                outside_scope_fallback = True
+
+    return (
+        settled_oid,
+        tuple(dict.fromkeys(proposal_ids)),
+        outside_scope_fallback,
+        fallback_reason,
+        undelivered,
+    )
+
+
 def gate_outcome_for_procedure_run(state: Any) -> GateOutcome | None:
     """Derive the single top-level ``GateOutcome`` from a Line or Procedure run state.
 
@@ -151,33 +196,102 @@ def gate_outcome_for_procedure_run(state: Any) -> GateOutcome | None:
     if status == "running" or status is None:
         return None
 
+    is_withheld = getattr(state, "withheld", None) is not None
     terminal = getattr(state, "terminal", None)
-    details = getattr(terminal, "details", None)
+    details = None if is_withheld else getattr(terminal, "details", None)
+    egresses = tuple(getattr(state, "terminal_egress", ()) or ())
+    (
+        settled_oid,
+        unique_proposals,
+        outside_scope_fallback,
+        fallback_reason,
+        undelivered,
+    ) = _fold_terminal_egresses(egresses)
 
     if status in {"operational_failed", "internal_failed"}:
         code = getattr(terminal, "code", None) or status
-        message = getattr(terminal, "message", None)
-        cause_obj = getattr(terminal, "cause", None)
-        cause_msg = getattr(cause_obj, "message", None)
-        if isinstance(cause_msg, str) and cause_msg.strip():
-            message = (
-                f"{message}: {cause_msg}" if message and cause_msg not in message else cause_msg
+        if unique_proposals:
+            primary_proposal = unique_proposals[0]
+            return GateOutcome(
+                status="review_required",
+                cause="outside_mandate_scope" if outside_scope_fallback else "proposal_pending",
+                code=fallback_reason or (str(code) if code is not None else None),
+                message=(
+                    f"{code}: details withheld (body_restricted)"
+                    if is_withheld
+                    else (
+                        "Changes fell outside live settle Mandate scope and opened proposal "
+                        f"{primary_proposal}."
+                        if outside_scope_fallback
+                        else f"Recovered or retained proposal {primary_proposal} awaits review."
+                    )
+                ),
+                affected_identities=() if is_withheld else _egress_affected_identities(egresses),
+                written_coordinate=settled_oid,
+                proposal_id=primary_proposal,
+                proposal_ids=unique_proposals,
+                repair=f"cruxible proposal review {primary_proposal}",
+                retryable=False,
             )
-        repair = _extract_repair(details, getattr(terminal, "repair", None))
-        retryable = bool(getattr(terminal, "retryable", True))
+        if code == "terminal_egress_recovered" and undelivered is None and settled_oid is not None:
+            return GateOutcome(
+                status="settled",
+                cause="settled",
+                code=str(code),
+                written_coordinate=settled_oid,
+                retryable=False,
+            )
+        if (
+            code == "terminal_egress_recovered"
+            and undelivered is not None
+            and getattr(undelivered, "verdict", None) == "refused"
+        ):
+            ref_code = getattr(undelivered, "refusal_code", None) or "egress_refused"
+            return GateOutcome(
+                status="review_required",
+                cause="policy_refusal",
+                code=str(ref_code),
+                message=(
+                    f"{ref_code}: details withheld (body_restricted)"
+                    if is_withheld
+                    else f"Recovered terminal {undelivered.node_id!r} did not deliver "
+                    f"({undelivered.verdict})."
+                ),
+                affected_identities=() if is_withheld else _egress_affected_identities(egresses),
+                written_coordinate=settled_oid,
+                retryable=False,
+            )
+        message = getattr(terminal, "message", None)
+        if is_withheld:
+            message = f"{code}: details withheld (body_restricted)"
+            repair = _format_served_repair(getattr(terminal, "repair", None))
+        else:
+            cause_obj = getattr(terminal, "cause", None)
+            cause_msg = getattr(cause_obj, "message", None)
+            if isinstance(cause_msg, str) and cause_msg.strip():
+                message = (
+                    f"{message}: {cause_msg}" if message and cause_msg not in message else cause_msg
+                )
+            repair = _extract_repair(details, getattr(terminal, "repair", None))
+        retryable = False if settled_oid is not None else bool(getattr(terminal, "retryable", True))
         return GateOutcome(
             status="operational_failure",
             cause="operational_failure",
             code=str(code),
             message=str(message) if message is not None else None,
-            affected_identities=_extract_affected_identities(details),
+            affected_identities=() if is_withheld else _extract_affected_identities(details),
+            written_coordinate=settled_oid,
             repair=repair,
             retryable=retryable,
         )
 
     if status == "halted":
         reason = getattr(terminal, "reason", None)
-        message = getattr(terminal, "message", None)
+        message = (
+            "halted: details withheld (body_restricted)"
+            if is_withheld
+            else getattr(terminal, "message", None)
+        )
         return GateOutcome(
             status="review_required",
             cause="halted",
@@ -188,14 +302,22 @@ def gate_outcome_for_procedure_run(state: Any) -> GateOutcome | None:
 
     if status == "admission_refused":
         code = getattr(terminal, "code", None) or "admission_refused"
-        message = getattr(terminal, "message", None)
-        repair = _extract_repair(details, getattr(terminal, "repair", None), prefer_detail=True)
+        message = (
+            f"{code}: details withheld (body_restricted)"
+            if is_withheld
+            else getattr(terminal, "message", None)
+        )
+        repair = (
+            _format_served_repair(getattr(terminal, "repair", None))
+            if is_withheld
+            else _extract_repair(details, getattr(terminal, "repair", None), prefer_detail=True)
+        )
         return GateOutcome(
             status="review_required",
             cause="policy_refusal",
             code=str(code),
             message=str(message) if message is not None else None,
-            affected_identities=_extract_affected_identities(details),
+            affected_identities=() if is_withheld else _extract_affected_identities(details),
             repair=repair,
             retryable=False,
         )
@@ -207,61 +329,29 @@ def gate_outcome_for_procedure_run(state: Any) -> GateOutcome | None:
             raw_code == "operation_refused" and isinstance(detail_code, str) and bool(detail_code)
         )
         code = detail_code if is_declared_domain else (detail_code or raw_code)
-        message = getattr(terminal, "message", None)
-        if (not message or message == "Provider invocation refused.") and isinstance(
-            details, Mapping
-        ):
-            reason = details.get("reason")
-            if isinstance(reason, str) and reason.strip():
-                message = reason.strip()
-        repair = _extract_repair(details, getattr(terminal, "repair", None), prefer_detail=True)
+        if is_withheld:
+            message = f"{code}: details withheld (body_restricted)"
+            repair = _format_served_repair(getattr(terminal, "repair", None))
+        else:
+            message = getattr(terminal, "message", None)
+            if (not message or message == "Provider invocation refused.") and isinstance(
+                details, Mapping
+            ):
+                reason = details.get("reason")
+                if isinstance(reason, str) and reason.strip():
+                    message = reason.strip()
+            repair = _extract_repair(details, getattr(terminal, "repair", None), prefer_detail=True)
         return GateOutcome(
             status="review_required",
             cause="declared_domain_refusal" if is_declared_domain else "policy_refusal",
             code=str(code),
             message=str(message) if message is not None else None,
-            affected_identities=_extract_affected_identities(details),
+            affected_identities=() if is_withheld else _extract_affected_identities(details),
             repair=repair,
             retryable=False,
         )
 
     if status == "succeeded":
-        egresses = tuple(getattr(state, "terminal_egress", ()) or ())
-        settled_oid: str | None = None
-        proposal_ids: list[str] = []
-        outside_scope_fallback = False
-        fallback_reason: str | None = None
-        undelivered: Any = None
-
-        for egress in egresses:
-            verdict = getattr(egress, "verdict", None)
-            if verdict != "delivered":
-                if undelivered is None:
-                    undelivered = egress
-                continue
-            settle_outcome = getattr(egress, "settle_outcome", None)
-            if settle_outcome == "settled":
-                oid = getattr(egress, "accepted_git_oid", None)
-                if isinstance(oid, str) and oid:
-                    settled_oid = oid
-                continue
-            pid = getattr(egress, "proposal_id", None)
-            if isinstance(pid, str) and pid:
-                proposal_ids.append(pid)
-            else:
-                kept = getattr(egress, "line_open_proposal", None)
-                kept_pid = getattr(kept, "proposal_id", None)
-                if isinstance(kept_pid, str) and kept_pid:
-                    proposal_ids.append(kept_pid)
-            reason = getattr(egress, "fallback_reason", None)
-            if isinstance(reason, str) and reason:
-                if fallback_reason is None:
-                    fallback_reason = reason
-                if reason == _SETTLE_OUTSIDE_MANDATE_SCOPE:
-                    outside_scope_fallback = True
-
-        unique_proposals = tuple(dict.fromkeys(proposal_ids))
-
         if undelivered is not None:
             ref_code = getattr(undelivered, "refusal_code", None) or f"egress_{undelivered.verdict}"
             return GateOutcome(
@@ -269,9 +359,13 @@ def gate_outcome_for_procedure_run(state: Any) -> GateOutcome | None:
                 cause="policy_refusal",
                 code=str(ref_code),
                 message=(
-                    f"Terminal {undelivered.node_id!r} did not deliver ({undelivered.verdict})."
+                    f"{ref_code}: details withheld (body_restricted)"
+                    if is_withheld
+                    else (
+                        f"Terminal {undelivered.node_id!r} did not deliver ({undelivered.verdict})."
+                    )
                 ),
-                affected_identities=_egress_affected_identities(egresses),
+                affected_identities=() if is_withheld else _egress_affected_identities(egresses),
                 written_coordinate=settled_oid,
                 proposal_id=unique_proposals[0] if unique_proposals else None,
                 proposal_ids=unique_proposals,
@@ -290,7 +384,7 @@ def gate_outcome_for_procedure_run(state: Any) -> GateOutcome | None:
                     if outside_scope_fallback
                     else f"Changes await review in proposal {primary_proposal}."
                 ),
-                affected_identities=_egress_affected_identities(egresses),
+                affected_identities=() if is_withheld else _egress_affected_identities(egresses),
                 written_coordinate=settled_oid,
                 proposal_id=primary_proposal,
                 proposal_ids=unique_proposals,
@@ -311,7 +405,9 @@ def gate_outcome_for_procedure_run(state: Any) -> GateOutcome | None:
                         "items needing attention (incomplete input, refused items, or inbox "
                         "findings)."
                     ),
-                    affected_identities=_egress_affected_identities(egresses),
+                    affected_identities=()
+                    if is_withheld
+                    else _egress_affected_identities(egresses),
                     written_coordinate=settled_oid,
                     repair="Inspect run findings with cruxible next or cruxible get.",
                     retryable=False,
@@ -331,7 +427,7 @@ def gate_outcome_for_procedure_run(state: Any) -> GateOutcome | None:
                     "Run succeeded without settling writes, with incomplete input, refused items, "
                     "or inbox findings needing attention."
                 ),
-                affected_identities=_egress_affected_identities(egresses),
+                affected_identities=() if is_withheld else _egress_affected_identities(egresses),
                 repair="Inspect run findings with cruxible next or cruxible get.",
                 retryable=False,
             )

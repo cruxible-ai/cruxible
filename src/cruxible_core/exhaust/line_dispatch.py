@@ -35,6 +35,9 @@ from cruxible_core.storage.preview_fence import is_previewing
 
 _LOCK = threading.RLock()
 _FENCE = "line-dispatch-local-v1"
+#: Disposable SQLite projection schema version; bumped whenever tables, indexes,
+#: or tally triggers change so older projections rebuild cleanly from the journal.
+_PROJECTION_VERSION = 2
 OUTSTANDING_OBLIGATION_STATES: tuple[str, ...] = (
     "pending",
     "proposal_open",
@@ -79,11 +82,60 @@ CREATE INDEX IF NOT EXISTS armed_work
 CREATE INDEX IF NOT EXISTS outstanding_by_line
  ON pending(line_id,obligation_state,eligible_at,occurrence_id)
  WHERE obligation_state IN ('pending','proposal_open','review_required','failed');
+CREATE INDEX IF NOT EXISTS pending_state_pending
+ ON pending(line_id,eligible_at,occurrence_id)
+ WHERE obligation_state='pending';
+CREATE INDEX IF NOT EXISTS pending_state_review
+ ON pending(line_id,eligible_at,occurrence_id)
+ WHERE obligation_state='review_required';
+CREATE INDEX IF NOT EXISTS pending_state_failed
+ ON pending(line_id,eligible_at,occurrence_id)
+ WHERE obligation_state='failed';
+CREATE INDEX IF NOT EXISTS pending_state_proposal
+ ON pending(line_id,eligible_at,occurrence_id)
+ WHERE obligation_state='proposal_open';
 CREATE INDEX IF NOT EXISTS open_proposal_obligations
  ON pending(line_id,proposal_id)
  WHERE obligation_state='proposal_open' AND proposal_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS pending_proposal_by_id
+ ON pending(proposal_id,line_id,epoch,occurrence_id)
+ WHERE obligation_state='proposal_open' AND proposal_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS pending_by_run ON pending(run_id) WHERE run_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS pending_by_trigger ON pending(line_id,epoch,trigger_id,eligible_at);
+CREATE TABLE IF NOT EXISTS obligation_tallies (
+ line_id TEXT NOT NULL, obligation_state TEXT NOT NULL,
+ cnt INTEGER NOT NULL CHECK(cnt >= 0),
+ PRIMARY KEY(line_id, obligation_state)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS line_names (
+ line_id TEXT PRIMARY KEY, line_name TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS reconcile_watermarks (
+ line_id TEXT PRIMARY KEY, watermark TEXT NOT NULL) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS pending_tally_insert AFTER INSERT ON pending
+ WHEN new.obligation_state IN ('pending','proposal_open','review_required','failed') BEGIN
+ INSERT INTO obligation_tallies VALUES(new.line_id, new.obligation_state, 1)
+  ON CONFLICT(line_id, obligation_state) DO UPDATE SET cnt=cnt+1;
+END;
+CREATE TRIGGER IF NOT EXISTS pending_tally_update_dec AFTER UPDATE OF obligation_state ON pending
+ WHEN old.obligation_state != new.obligation_state
+  AND old.obligation_state IN ('pending','proposal_open','review_required','failed') BEGIN
+ UPDATE obligation_tallies SET cnt=cnt-1
+  WHERE line_id=old.line_id AND obligation_state=old.obligation_state;
+ DELETE FROM obligation_tallies
+  WHERE line_id=old.line_id AND obligation_state=old.obligation_state AND cnt=0;
+END;
+CREATE TRIGGER IF NOT EXISTS pending_tally_update_inc AFTER UPDATE OF obligation_state ON pending
+ WHEN old.obligation_state != new.obligation_state
+  AND new.obligation_state IN ('pending','proposal_open','review_required','failed') BEGIN
+ INSERT INTO obligation_tallies VALUES(new.line_id, new.obligation_state, 1)
+  ON CONFLICT(line_id, obligation_state) DO UPDATE SET cnt=cnt+1;
+END;
+CREATE TRIGGER IF NOT EXISTS pending_tally_delete AFTER DELETE ON pending
+ WHEN old.obligation_state IN ('pending','proposal_open','review_required','failed') BEGIN
+ UPDATE obligation_tallies SET cnt=cnt-1
+  WHERE line_id=old.line_id AND obligation_state=old.obligation_state;
+ DELETE FROM obligation_tallies
+  WHERE line_id=old.line_id AND obligation_state=old.obligation_state AND cnt=0;
+END;
 CREATE TABLE IF NOT EXISTS evaluated (
  line_id TEXT NOT NULL, epoch INTEGER NOT NULL, since TEXT NOT NULL, until TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS evaluated_by_line ON evaluated(line_id,epoch);
@@ -288,27 +340,23 @@ class LineDispatchStore:
             conn.row_factory = sqlite3.Row
             try:
                 # This is a disposable projection, never a migration of authority.
-                columns = {row[1] for row in conn.execute("PRAGMA table_info(pending)")}
-                required_columns = {
-                    "disposition",
-                    "session_id",
-                    "trigger_id",
-                    "obligation_state",
-                    "proposal_id",
-                    "gate_code",
-                    "repair",
-                    "written_coordinate",
-                    "line_name",
-                }
-                if columns and not required_columns <= columns:
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+                if version != _PROJECTION_VERSION:
                     conn.executescript(
-                        "BEGIN IMMEDIATE; DROP TABLE pending; DROP TABLE sessions; "
-                        "DROP TABLE progress; DROP TABLE IF EXISTS evaluated; "
+                        "BEGIN IMMEDIATE; "
+                        "DROP TABLE IF EXISTS pending; DROP TABLE IF EXISTS sessions; "
+                        "DROP TABLE IF EXISTS progress; DROP TABLE IF EXISTS evaluated; "
                         "DROP TABLE IF EXISTS open_proposals; DROP TABLE IF EXISTS activity; "
                         "DROP TABLE IF EXISTS activity_lines; "
-                        "DROP TABLE IF EXISTS activity_progress;" + _SCHEMA + "COMMIT;"
+                        "DROP TABLE IF EXISTS activity_progress; "
+                        "DROP TABLE IF EXISTS obligation_tallies; "
+                        "DROP TABLE IF EXISTS line_names; "
+                        "DROP TABLE IF EXISTS reconcile_watermarks;"
+                        + _SCHEMA
+                        + f"PRAGMA user_version={_PROJECTION_VERSION}; COMMIT;"
                     )
-                conn.executescript(_SCHEMA)
+                else:
+                    conn.executescript(_SCHEMA)
                 if not is_previewing():
                     # Activity rows trailing what the projection applied (a
                     # projection from before them, or transitions an older
@@ -408,6 +456,33 @@ class LineDispatchStore:
         # The range is covered whole, so the mark always advances.
         conn.execute("INSERT OR REPLACE INTO activity_progress VALUES(1,?)", (last,))
 
+    def _classify_legacy_admitted(
+        self, run_id: str
+    ) -> tuple[str, str | None, str | None, str | None, str | None]:
+        """Classify a pre-Wave-3 ``admitted`` record lacking ``obligation_state``.
+
+        Reads the retained run receipt and live proposal status so rebuilds
+        never silently promote failed or proposal-pending runs to ``settled``.
+        Unverifiable runs fail closed as ``failed``.
+        """
+
+        from cruxible_core.service.procedures.line_dispatch import _obligation_from_run_id
+
+        try:
+            obligation_state, proposal_id, gate_code, repair_text, written_coordinate, _ = (
+                _obligation_from_run_id(self.instance, run_id)
+            )
+            return (obligation_state, proposal_id, gate_code, repair_text, written_coordinate)
+        except Exception as exc:  # noqa: BLE001 -- fail closed on unverifiable legacy runs
+            return (
+                "failed",
+                None,
+                "legacy_run_unverified",
+                f"Legacy run {run_id} could not be verified during rebuild ({exc}); "
+                "inspect and resolve explicitly.",
+                None,
+            )
+
     def _apply(
         self, conn: sqlite3.Connection, event: dict[str, Any], sequence: int, at: str
     ) -> None:
@@ -425,6 +500,11 @@ class LineDispatchStore:
                         json.dumps(segment),
                     ),
                 )
+                if isinstance(segment.get("line"), str) and segment["line"]:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO line_names VALUES(?,?)",
+                        (segment["line_id"], segment["line"]),
+                    )
         elif kind == "pending":
             # Re-evaluation and retries cannot replace the exact original binding.
             # The session that matched it, if any: only that armed segment may
@@ -444,8 +524,27 @@ class LineDispatchStore:
                     data.get("line"),
                 ),
             )
+            if isinstance(data.get("line"), str) and data["line"]:
+                conn.execute(
+                    "INSERT OR REPLACE INTO line_names VALUES(?,?)",
+                    (data["line_identity_digest"], data["line"]),
+                )
         elif kind == "admitted":
-            obligation_state = str(data.get("obligation_state") or "settled")
+            raw_state = data.get("obligation_state")
+            proposal_id = data.get("proposal_id")
+            gate_code = data.get("gate_code")
+            repair_text = data.get("repair")
+            written_coordinate = data.get("written_coordinate")
+            if raw_state is None:
+                (
+                    obligation_state,
+                    proposal_id,
+                    gate_code,
+                    repair_text,
+                    written_coordinate,
+                ) = self._classify_legacy_admitted(str(data["run_id"]))
+            else:
+                obligation_state = str(raw_state)
             if obligation_state not in VALID_OBLIGATION_STATES:
                 raise ValueError("invalid Line obligation state")
             conn.execute(
@@ -455,10 +554,10 @@ class LineDispatchStore:
                 (
                     data["run_id"],
                     obligation_state,
-                    data.get("proposal_id"),
-                    data.get("gate_code"),
-                    data.get("repair"),
-                    data.get("written_coordinate"),
+                    proposal_id,
+                    gate_code,
+                    repair_text,
+                    written_coordinate,
                     data["line_id"],
                     data["epoch"],
                     data["occurrence_id"],
@@ -488,11 +587,34 @@ class LineDispatchStore:
         elif kind == "closed":
             if data["status"] not in {"rejected", "superseded", "lapsed"}:
                 raise ValueError("invalid closed occurrence disposition")
-            conn.execute(
-                "UPDATE pending SET disposition=?,obligation_state='closed' "
-                "WHERE line_id=? AND epoch=? AND occurrence_id=? AND disposition!='admitted'",
-                (data["status"], data["line_id"], data["epoch"], data["occurrence_id"]),
-            )
+            if data["status"] == "rejected":
+                refusal = data.get("refusal")
+                gate_code = (
+                    data.get("gate_code")
+                    or (refusal.get("code") if isinstance(refusal, dict) else None)
+                    or "dispatch_rejected"
+                )
+                repair_text = data.get("repair") or data.get("detail")
+                if not repair_text and isinstance(refusal, dict):
+                    repair_text = refusal.get("message")
+                conn.execute(
+                    "UPDATE pending SET disposition='rejected',obligation_state='review_required',"
+                    "gate_code=?,repair=? "
+                    "WHERE line_id=? AND epoch=? AND occurrence_id=? AND disposition!='admitted'",
+                    (
+                        gate_code,
+                        repair_text,
+                        data["line_id"],
+                        data["epoch"],
+                        data["occurrence_id"],
+                    ),
+                )
+            else:
+                conn.execute(
+                    "UPDATE pending SET disposition=?,obligation_state='closed' "
+                    "WHERE line_id=? AND epoch=? AND occurrence_id=? AND disposition!='admitted'",
+                    (data["status"], data["line_id"], data["epoch"], data["occurrence_id"]),
+                )
         elif kind == "reconciled":
             # A retry keeps the payload's own session and Trigger; a rebind to a
             # current Trigger carries the evaluation that derived it again.
@@ -512,6 +634,11 @@ class LineDispatchStore:
                     data["occurrence"]["occurrence_id"],
                 ),
             )
+            if isinstance(data.get("line"), str) and data["line"]:
+                conn.execute(
+                    "INSERT OR REPLACE INTO line_names VALUES(?,?)",
+                    (data["line_identity_digest"], data["line"]),
+                )
         elif kind == "evaluated":
             # A range explicitly evaluated in full: it covers a restart gap.
             conn.execute(
