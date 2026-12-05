@@ -5,9 +5,9 @@ from __future__ import annotations
 import http.server
 import json
 import os
+import shutil
 import socket
 import socketserver
-import tempfile
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,6 +29,7 @@ from cruxible_client.contracts.authoring.snapshot_digest import (
 from cruxible_core.cli.commands import _common
 from cruxible_core.cli.commands.python_runner import child_environment
 from cruxible_core.mcp import daemon
+from tests.support.short_temporary_root import short_temporary_directory
 
 
 class _UnixHTTPServer(socketserver.UnixStreamServer):
@@ -71,61 +72,63 @@ def _start_counting_unix_server(
 def test_cli_get_client_reuses_ensure_cli_daemon_version_probe(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    with tempfile.TemporaryDirectory(prefix="cx-l1-", dir="/tmp") as raw_dir:
-        state_root = Path(raw_dir) / "sr"
-        socket_path = state_root / "run" / "daemon.sock"
-        payload = {
-            "version": __version__,
-            "sdk_contract_snapshot_digest": AUTHORING_SDK_CONTRACT_SNAPSHOT_DIGEST,
-        }
-        server, seen, thread = _start_counting_unix_server(socket_path, payload)
-        monkeypatch.setenv("CRUXIBLE_STATE_ROOT", str(state_root))
-        monkeypatch.delenv("CRUXIBLE_SKIP_VERSION_CHECK", raising=False)
-        monkeypatch.delenv("CRUXIBLE_NO_AUTOSTART", raising=False)
-        monkeypatch.delenv(PROBED_VERSION_ENV, raising=False)
-        try:
-            cmd = click.Command("probe")
-            with click.Context(cmd, obj={"server_socket": str(socket_path)}):
-                client = _common._get_client()
-                assert client is not None
-                client.close()
-            assert seen == ["/version"], f"expected single /version probe, saw {seen}"
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=5)
+    scratch = short_temporary_directory("cxl1")
+    state_root = scratch / "s"
+    socket_path = state_root / "run" / "daemon.sock"
+    payload = {
+        "version": __version__,
+        "sdk_contract_snapshot_digest": AUTHORING_SDK_CONTRACT_SNAPSHOT_DIGEST,
+    }
+    server, seen, thread = _start_counting_unix_server(socket_path, payload)
+    monkeypatch.setenv("CRUXIBLE_STATE_ROOT", str(state_root))
+    monkeypatch.delenv("CRUXIBLE_SKIP_VERSION_CHECK", raising=False)
+    monkeypatch.delenv("CRUXIBLE_NO_AUTOSTART", raising=False)
+    monkeypatch.delenv(PROBED_VERSION_ENV, raising=False)
+    try:
+        cmd = click.Command("probe")
+        with click.Context(cmd, obj={"server_socket": str(socket_path)}):
+            client = _common._get_client()
+            assert client is not None
+            client.close()
+        assert seen == ["/version"], f"expected single /version probe, saw {seen}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        shutil.rmtree(scratch, ignore_errors=True)
 
 
 def test_cli_reuses_answering_default_socket_version_probe(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    with tempfile.TemporaryDirectory(prefix="cx-l1-", dir="/tmp") as raw_dir:
-        state_root = Path(raw_dir) / "sr"
-        socket_path = state_root / "run" / "daemon.sock"
-        payload = {
-            "version": __version__,
-            "sdk_contract_snapshot_digest": AUTHORING_SDK_CONTRACT_SNAPSHOT_DIGEST,
-        }
-        server, seen, thread = _start_counting_unix_server(socket_path, payload)
-        monkeypatch.setenv("CRUXIBLE_STATE_ROOT", str(state_root))
-        monkeypatch.delenv("CRUXIBLE_SKIP_VERSION_CHECK", raising=False)
-        monkeypatch.delenv(PROBED_VERSION_ENV, raising=False)
-        try:
-            found = daemon.answering_default_socket()
-            assert found == str(socket_path.resolve())
-            cmd = click.Command("probe")
-            with click.Context(
-                cmd,
-                obj={"server_socket": found, "target_transport_source": "state_root"},
-            ):
-                client = _common._get_client()
-                assert client is not None
-                client.close()
-            assert seen == ["/version"], f"expected single /version probe, saw {seen}"
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=5)
+    scratch = short_temporary_directory("cxl1")
+    state_root = scratch / "s"
+    socket_path = state_root / "run" / "daemon.sock"
+    payload = {
+        "version": __version__,
+        "sdk_contract_snapshot_digest": AUTHORING_SDK_CONTRACT_SNAPSHOT_DIGEST,
+    }
+    server, seen, thread = _start_counting_unix_server(socket_path, payload)
+    monkeypatch.setenv("CRUXIBLE_STATE_ROOT", str(state_root))
+    monkeypatch.delenv("CRUXIBLE_SKIP_VERSION_CHECK", raising=False)
+    monkeypatch.delenv(PROBED_VERSION_ENV, raising=False)
+    try:
+        found = daemon.answering_default_socket()
+        assert found == str(socket_path.resolve())
+        cmd = click.Command("probe")
+        with click.Context(
+            cmd,
+            obj={"server_socket": found, "target_transport_source": "state_root"},
+        ):
+            client = _common._get_client()
+            assert client is not None
+            client.close()
+        assert seen == ["/version"], f"expected single /version probe, saw {seen}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        shutil.rmtree(scratch, ignore_errors=True)
 
 
 def test_python_runner_forwards_probed_version_once_for_matching_transport(
