@@ -282,3 +282,159 @@ def test_closed_locator_replaced_if_same_candidate_is_resubmitted(tmp_path: Path
     evidence.write_candidate(saved_candidate)
     assert evidence.read_closed_locator(digest) is None
     assert evidence.read_candidate(digest) == saved_candidate
+
+
+def test_retire_closed_candidate_checks_index_under_review_lock_and_preserves_shared_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B2: reference check and candidate deletion happen inside review_projection_lock."""
+    from contextlib import contextmanager
+    import threading
+
+    from cruxible_core.service.proposals.proposals import service_withdraw_playbill_proposal
+
+    instance, _owner = seed_write_surface(tmp_path)
+    evidence = instance.proposal_evidence()
+    pending = _write(instance, _set(WI1, "status", "ready"), accept="never")
+    pid = pending.proposal.proposal_id
+    digest = evidence.read_evaluation(pid).candidate_digest
+    assert digest is not None
+    hex_name = digest.removeprefix("sha256:")
+    assert evidence.index is not None
+
+    # 1. Verify strict lock ordering: review_projection_lock is held during index.read
+    #    and through retire_settled_candidate.
+    monkeypatch.setattr(PlaybillInstance, "retire_closed_candidate", lambda *_a, **_k: False)
+    service_withdraw_playbill_proposal(
+        instance,
+        proposal_id=pid,
+        actor_id="owner",
+        reason="withdrawn first",
+        withdrawn_at="2026-10-10T12:00:00.000000Z",
+        dry_run=False,
+    )
+    monkeypatch.undo()
+
+    events: list[str] = []
+    orig_review_lock = instance.review_projection_lock
+    orig_index_read = evidence.index.read
+    orig_retire = type(evidence).retire_settled_candidate
+    lock_depth = 0
+
+    @contextmanager
+    def tracked_review_lock():
+        nonlocal lock_depth
+        with orig_review_lock():
+            lock_depth += 1
+            events.append("review_lock_enter")
+            try:
+                yield
+            finally:
+                events.append("review_lock_exit")
+                lock_depth -= 1
+
+    @contextmanager
+    def tracked_index_read(ev):
+        assert lock_depth > 0, "evidence.index.read ran without review_projection_lock held"
+        events.append("index_read")
+        with orig_index_read(ev) as conn:
+            yield conn
+
+    def tracked_retire(self, locator, settled=None):
+        assert lock_depth > 0, "retire_settled_candidate ran without review_projection_lock held"
+        events.append("retire")
+        return orig_retire(self, locator, settled)
+
+    monkeypatch.setattr(instance, "review_projection_lock", tracked_review_lock)
+    monkeypatch.setattr(evidence.index, "read", tracked_index_read)
+    monkeypatch.setattr(type(evidence), "retire_settled_candidate", tracked_retire)
+
+    assert (
+        instance.retire_closed_candidate(
+            proposal_id=pid, candidate_digest=digest, outcome="withdrawn"
+        )
+        is True
+    )
+    assert events == ["review_lock_enter", "index_read", "retire", "review_lock_exit"]
+    monkeypatch.undo()
+
+    # 2. Simulate concurrent shared-digest admission while retire_closed_candidate waits
+    #    on review_projection_lock: the newly admitted open proposal must keep its candidate.
+    first = _write(instance, _set(WI2, "title", "Shared"), accept="never")
+    first_pid = first.proposal.proposal_id
+    shared_digest = evidence.read_evaluation(first_pid).candidate_digest
+    assert shared_digest is not None
+    shared_hex = shared_digest.removeprefix("sha256:")
+    monkeypatch.setattr(PlaybillInstance, "retire_closed_candidate", lambda *_a, **_k: False)
+    service_withdraw_playbill_proposal(
+        instance,
+        proposal_id=first_pid,
+        actor_id="owner",
+        reason="closing first",
+        withdrawn_at="2026-10-10T12:05:00.000000Z",
+        dry_run=False,
+    )
+    monkeypatch.undo()
+
+    entered_wait = threading.Event()
+    result_box: list[bool] = []
+    err_box: list[BaseException] = []
+
+    def retire_worker() -> None:
+        entered_wait.set()
+        try:
+            result_box.append(
+                instance.retire_closed_candidate(
+                    proposal_id=first_pid,
+                    candidate_digest=shared_digest,
+                    outcome="withdrawn",
+                )
+            )
+        except BaseException as exc:  # pragma: no cover
+            err_box.append(exc)
+
+    from cruxible_core.proposals.proposals import ProposalAdmissionRequest, proposal_admission_id
+
+    orig_admission = evidence.read_admission(first_pid)
+    orig_evaluation = evidence.read_evaluation(first_pid)
+    second_target_ref = "refs/proposals/owner/concurrent"
+    second_pid = proposal_admission_id(
+        actor_id=orig_admission.actor_id,
+        request=ProposalAdmissionRequest(
+            target_ref=second_target_ref,
+            proposed_base_oid=orig_admission.proposed_base_oid,
+            source_compilation_digest=orig_admission.source_compilation_digest,
+            claim_type_expansions=orig_admission.claim_type_expansions,
+            rationale=orig_admission.rationale,
+            kit_transition=orig_admission.kit_transition,
+        ),
+        candidate_commit_oid=orig_admission.candidate_commit_oid,
+        candidate_tree_oid=orig_admission.candidate_tree_oid,
+        admitted_at=orig_admission.admitted_at,
+        limits=orig_admission.limits,
+        originating_line=orig_admission.originating_line,
+    )
+
+    with instance.review_projection_lock():
+        thread = threading.Thread(target=retire_worker)
+        thread.start()
+        assert entered_wait.wait(timeout=5.0)
+        # While holding review_projection_lock (same lock admission publication holds),
+        # publish a second open proposal referencing the exact same candidate_digest.
+        evidence.write_admission(
+            orig_admission.model_copy(
+                update={
+                    "proposal_id": second_pid,
+                    "target_ref": second_target_ref,
+                }
+            )
+        )
+        evidence.write_evaluation(orig_evaluation.model_copy(update={"proposal_id": second_pid}))
+    thread.join(timeout=5.0)
+    assert not thread.is_alive()
+    assert not err_box
+    assert result_box == [False]
+    assert (evidence.candidates / f"{shared_hex}.json").is_file()
+    assert evidence.read_closed_locator(shared_digest) is None
+    assert evidence.read_candidate(shared_digest).candidate_digest == shared_digest
+    assert (evidence.candidates / f"{hex_name}.settled").is_file()

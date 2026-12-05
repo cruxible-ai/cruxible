@@ -2738,27 +2738,35 @@ class PlaybillInstance:
             return False
         evidence = self.proposal_evidence()
         name = candidate_digest.removeprefix("sha256:")
-        if not (evidence.candidates / f"{name}.json").exists():
+        candidate_path = evidence.candidates / f"{name}.json"
+        if not candidate_path.exists():
             return False
         if evidence.index is None:
             return False
-        with evidence.index.read(evidence) as connection:
-            rows = connection.execute(
-                "SELECT withdrawal_path, accepted_sequence FROM proposals WHERE candidate_digest=?",
-                (candidate_digest,),
-            ).fetchall()
-        if not rows or any(row[1] is not None or row[0] is None for row in rows):
-            return False
-        summary = evidence.read_candidate_review_summary_if_present(candidate_digest)
-        if summary is None:
-            return False
-        locator = ClosedCandidateLocator(
-            candidate_digest=candidate_digest,
-            proposal_id=proposal_id,
-            outcome=outcome,
-            parent_semantic_root=summary.parent_semantic_root,
-        )
+        # Acquire the admission publication lock before checking whether any
+        # other open or accepted proposal references this digest, and hold it
+        # through retirement so a concurrent admission sharing the digest cannot
+        # publish between the reference check and deletion.
         with self.review_projection_lock(), self.approval_note_lock(candidate_digest):
+            if not candidate_path.exists():
+                return False
+            with evidence.index.read(evidence) as connection:
+                rows = connection.execute(
+                    "SELECT withdrawal_path, accepted_sequence "
+                    "FROM proposals WHERE candidate_digest=?",
+                    (candidate_digest,),
+                ).fetchall()
+            if not rows or any(row[1] is not None or row[0] is None for row in rows):
+                return False
+            summary = evidence.read_candidate_review_summary_if_present(candidate_digest)
+            if summary is None:
+                return False
+            locator = ClosedCandidateLocator(
+                candidate_digest=candidate_digest,
+                proposal_id=proposal_id,
+                outcome=outcome,
+                parent_semantic_root=summary.parent_semantic_root,
+            )
             candidate_removed, _approvals_removed = evidence.retire_settled_candidate(locator)
         return candidate_removed
 
