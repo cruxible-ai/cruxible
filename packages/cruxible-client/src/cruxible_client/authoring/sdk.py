@@ -7365,13 +7365,16 @@ class Line:
         since: datetime | None = None,
         until: datetime | None = None,
         dry_run: bool = False,
+        backfill: bool = False,
         limit: int = 100,
         cursor: str | None = None,
     ) -> api.LineEvaluateResult:
-        """Turn a missed range into pending occurrences; never runs anything.
+        """Turn a missed or backfilled range into pending occurrences; never runs anything.
 
         ``dry_run=True`` only reports what the range makes eligible (no range
-        needed); otherwise ``since`` and ``until`` are required.
+        needed); otherwise ``since`` and ``until`` are required. Pass
+        ``backfill=True`` to explicitly include bounded historical arrivals at
+        or before the Trigger's acceptance.
 
         Next: ``line.dispatch()`` to run what it found.
         """
@@ -7380,7 +7383,12 @@ class Line:
             cx._instance_id,
             self.name,
             request=api.LineEvaluateRequest(
-                since=since, until=until, dry_run=dry_run, limit=limit, cursor=cursor
+                since=since,
+                until=until,
+                dry_run=dry_run,
+                backfill=backfill,
+                limit=limit,
+                cursor=cursor,
             ),
         )
 
@@ -7390,12 +7398,17 @@ class Line:
         occurrence_id: str | None = None,
         limit: int = 100,
         retry: bool = False,
+        resolve: bool = False,
+        resolution_note: str | None = None,
         cursor: str | None = None,
     ) -> api.LineDispatchResult:
         """Run up to ``limit`` pending occurrences under this connection's authority.
 
         A full page returns ``cursor``; pass it back to continue past every
         occurrence that page attempted, including those that stayed blocked.
+        Pass ``resolve=True`` with ``occurrence_id`` and ``resolution_note`` to
+        close one failed or review-required obligation with an explicitly
+        reviewed disposition.
 
         Next: ``cx.get(f"ProcedureRun:{item.run_id}")`` for each admitted run.
         """
@@ -7404,7 +7417,12 @@ class Line:
             cx._instance_id,
             self.name,
             request=api.LineDispatchRequest(
-                occurrence_id=occurrence_id, limit=limit, retry=retry, cursor=cursor
+                occurrence_id=occurrence_id,
+                limit=limit,
+                retry=retry,
+                resolve=resolve,
+                resolution_note=resolution_note,
+                cursor=cursor,
             ),
         )
 

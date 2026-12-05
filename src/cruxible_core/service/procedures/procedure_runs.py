@@ -4289,6 +4289,7 @@ def service_run_playbill_line(
     expected_trigger_pins: dict[str, str] | None = None,
     trigger_fire: TriggerFire | None = None,
     runbook_step: RunbookStepOccurrence | None = None,
+    allow_backfill: bool = False,
 ) -> ProcedureRunStateV2:
     instance.require_writable()
     if request.line != path_identity_digest:
@@ -4314,6 +4315,7 @@ def service_run_playbill_line(
             expected_trigger_pins=expected_trigger_pins,
             trigger_fire=trigger_fire,
             runbook_step=runbook_step,
+            allow_backfill=allow_backfill,
         )
 
 
@@ -4334,6 +4336,7 @@ def _run_playbill_line(
     expected_trigger_pins: dict[str, str] | None = None,
     trigger_fire: TriggerFire | None = None,
     runbook_step: RunbookStepOccurrence | None = None,
+    allow_backfill: bool = False,
 ) -> ProcedureRunStateV2:
     """Derive, admit, and execute one occurrence of an accepted Line.
 
@@ -4573,7 +4576,11 @@ def _run_playbill_line(
                     else trigger_fire.generation
                 )
                 if (
-                    generation <= trigger_generation(instance, trigger.trigger)
+                    (
+                        not allow_backfill
+                        and generation <= trigger_generation(instance, trigger.trigger)
+                    )
+                    or generation < 1
                     or generation > history.sequence
                 ):
                     return _line_refusal_state(
@@ -4640,7 +4647,8 @@ def _run_playbill_line(
                 "this Line takes no event input: its Procedure reads no triggering Capture"
             )
         if (
-            trigger is not None
+            not allow_backfill
+            and trigger is not None
             and anchor is not None
             and anchor <= trigger_accepted_at(instance, trigger)
         ):

@@ -11824,6 +11824,14 @@ def grant_line(
         "for a restart gap)."
     ),
 )
+@click.option(
+    "--backfill",
+    is_flag=True,
+    help=(
+        "Include events and windows at or before the Trigger version's acceptance "
+        "as a bounded explicit backfill (requires --since and --until unless --dry-run)."
+    ),
+)
 @json_option
 @handle_errors
 def evaluate_line(
@@ -11834,6 +11842,7 @@ def evaluate_line(
     limit: int,
     cursor: str | None,
     and_dispatch: bool,
+    backfill: bool,
     output_json: bool,
 ) -> None:
     """Turn a missed range of LINE's Triggers into pending work; never runs anything.
@@ -11841,7 +11850,8 @@ def evaluate_line(
     Use it to recover what automation missed (a daemon restart leaves a gap
     `cruxible next` names with the exact command), then `line dispatch`, or
     pass --dispatch to do both in one command. Without --dry-run, --since and
-    --until are required.
+    --until are required. Pass --backfill for bounded initial import of arrivals
+    that landed before the Trigger was accepted.
     """
 
     from cruxible_client.contracts.line_dispatch import (
@@ -11856,7 +11866,14 @@ def evaluate_line(
 
     def evaluate(page_cursor: str | None) -> Any:
         request = LineEvaluateRequest.model_validate(
-            dict(since=since, until=until, limit=limit, cursor=page_cursor, dry_run=dry_run)
+            dict(
+                since=since,
+                until=until,
+                limit=limit,
+                cursor=page_cursor,
+                dry_run=dry_run,
+                backfill=backfill,
+            )
         )
         return _server_call(
             lambda client, instance_id: client.evaluate_line(instance_id, line, request=request),
@@ -11950,9 +11967,18 @@ def _echo_line_evaluation(result: LineEvaluateResult) -> None:
 
 
 def _echo_line_dispatch_item(item: LineDispatchItem) -> None:
-    click.echo(
-        f"{item.occurrence_id}: {item.status}" + (f" run={item.run_id}" if item.run_id else "")
-    )
+    from cruxible_client.contracts.gate_outcome import gate_outcome_summary_line
+
+    suffix = ""
+    if item.run_id:
+        suffix += f" run={item.run_id}"
+    if item.obligation_state:
+        suffix += f" obligation={item.obligation_state}"
+    if item.proposal_id:
+        suffix += f" proposal={item.proposal_id}"
+    click.echo(f"{item.occurrence_id}: {item.status}{suffix}")
+    if item.gate_outcome is not None:
+        click.echo(f"  {gate_outcome_summary_line(item.gate_outcome)}")
     if item.detail:
         click.echo(item.detail)
 
@@ -11970,6 +11996,20 @@ _LINE_DISPATCH_PAGE = 100
     help="Explicitly retry --occurrence-id against the current Line in the same epoch.",
 )
 @click.option(
+    "--resolve",
+    is_flag=True,
+    help=(
+        "Explicitly close --occurrence-id (failed or review-required) as reviewed "
+        "without re-running it; requires --because."
+    ),
+)
+@click.option(
+    "--because",
+    "resolution_note",
+    default=None,
+    help="Audit note explaining why --occurrence-id was closed as reviewed (with --resolve).",
+)
+@click.option(
     "--limit",
     default=None,
     type=click.IntRange(1, 100),
@@ -11978,7 +12018,13 @@ _LINE_DISPATCH_PAGE = 100
 @json_option
 @handle_errors
 def dispatch_line(
-    line: str, occurrence_id: str | None, limit: int | None, retry: bool, output_json: bool
+    line: str,
+    occurrence_id: str | None,
+    limit: int | None,
+    retry: bool,
+    resolve: bool,
+    resolution_note: str | None,
+    output_json: bool,
 ) -> None:
     """Run LINE's pending occurrences under your current authority.
 
@@ -11995,7 +12041,12 @@ def dispatch_line(
     cursor: str | None = None
     while True:
         request = LineDispatchRequest(
-            occurrence_id=occurrence_id, limit=page, retry=retry, cursor=cursor
+            occurrence_id=occurrence_id,
+            limit=page,
+            retry=retry,
+            resolve=resolve,
+            resolution_note=resolution_note,
+            cursor=cursor,
         )
         result = _server_call(
             lambda client, instance_id: client.dispatch_line(instance_id, line, request=request),

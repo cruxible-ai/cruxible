@@ -5193,25 +5193,122 @@ def _line_attention_items(
         for (target, trigger), (first, last, count, repair) in missed.items()
     )
     for work in pending:
+        line_name = work.line.removeprefix("Line:")
+        counts = {
+            "pending": work.pending_count,
+            "proposal_open": work.proposal_open_count,
+            "review_required": work.review_required_count,
+            "failed": work.failed_count,
+        }
+        oldest_obligations = [
+            {
+                "occurrence_id": item.occurrence_id,
+                "eligible_at": format_datetime(item.eligible_at),
+                "obligation_state": item.obligation_state,
+                **({"run_id": item.run_id} if item.run_id is not None else {}),
+                **({"proposal_id": item.proposal_id} if item.proposal_id is not None else {}),
+                **({"code": item.code} if item.code is not None else {}),
+                **({"repair": item.repair} if item.repair is not None else {}),
+            }
+            for item in work.oldest_obligations
+        ]
+        detail: dict[str, object] = {
+            "due": work.due,
+            "oldest_eligible_at": format_datetime(work.oldest_eligible_at),
+            "counts": counts,
+            "oldest_obligations": oldest_obligations,
+        }
+        if work.pending_count > 0:
+            detail["detail"] = (
+                "Matched before a restart or evaluated explicitly; an enabled Line "
+                "admits only what it matched itself."
+            )
+            repair = PlaybillNextRepairV1(
+                operation="cruxible.line.dispatch",
+                target=work.line,
+                required_change="dispatch_the_lines_pending_work",
+                arguments={"line": line_name},
+            )
+        elif work.proposal_open_count > 0:
+            first_prop = next(
+                (
+                    item
+                    for item in work.oldest_obligations
+                    if item.obligation_state == "proposal_open" and item.proposal_id is not None
+                ),
+                None,
+            )
+            detail["detail"] = (
+                "Line obligations await review of open proposals; accepting, rejecting, "
+                "or withdrawing each proposal closes its obligation."
+            )
+            if first_prop is not None and first_prop.proposal_id is not None:
+                detail["repair_command"] = f"cruxible proposal review {first_prop.proposal_id}"
+                if first_prop.proposal_status == "awaiting_readmit":
+                    repair = PlaybillNextRepairV1(
+                        operation="cruxible.proposal.readmit",
+                        target=first_prop.proposal_id,
+                        required_change="readmit_the_stale_proposal",
+                        arguments={"proposal_id": first_prop.proposal_id},
+                    )
+                else:
+                    repair = PlaybillNextRepairV1(
+                        operation="cruxible.get",
+                        target=first_prop.proposal_id,
+                        required_change="review_and_settle_or_reject_the_lines_open_proposal",
+                        arguments={"ref": first_prop.proposal_id},
+                    )
+            else:
+                repair = PlaybillNextRepairV1(
+                    operation="cruxible.line.dispatch",
+                    target=work.line,
+                    required_change="dispatch_the_lines_pending_work",
+                    arguments={"line": line_name},
+                )
+        else:
+            first_unresolved = next(
+                (
+                    item
+                    for item in work.oldest_obligations
+                    if item.obligation_state in {"review_required", "failed"}
+                ),
+                None,
+            )
+            detail["detail"] = (
+                "Line obligations stopped on a declared refusal or operational failure; "
+                "inspect the run and resolve or re-run each obligation explicitly."
+            )
+            if first_unresolved is not None:
+                detail["repair_command"] = (
+                    f"cruxible line dispatch {line_name} "
+                    f"--occurrence-id {first_unresolved.occurrence_id} "
+                    "--resolve --because <note>"
+                )
+                target_ref = (
+                    f"ProcedureRun:{first_unresolved.run_id}"
+                    if first_unresolved.run_id is not None
+                    else work.line
+                )
+                repair = PlaybillNextRepairV1(
+                    operation="cruxible.get",
+                    target=target_ref,
+                    required_change="inspect_failed_or_refused_obligation_then_resolve_or_rerun",
+                    arguments={"ref": target_ref},
+                )
+            else:
+                repair = PlaybillNextRepairV1(
+                    operation="cruxible.line.dispatch",
+                    target=work.line,
+                    required_change="dispatch_the_lines_pending_work",
+                    arguments={"line": line_name},
+                )
         items.append(
             _item(
                 severity="repair",
                 reason="line_work_pending",
                 subject_identity=work.line,
-                detail={
-                    "due": work.due,
-                    "oldest_eligible_at": format_datetime(work.oldest_eligible_at),
-                    "detail": (
-                        "Matched before a restart or evaluated explicitly; an enabled Line "
-                        "admits only what it matched itself."
-                    ),
-                },
-                repair=PlaybillNextRepairV1(
-                    operation="cruxible.line.dispatch",
-                    target=work.line,
-                    required_change="dispatch_the_lines_pending_work",
-                    arguments={"line": work.line.removeprefix("Line:")},
-                ),
+                detail=detail,
+                repair=repair,
             )
         )
     return tuple(items)

@@ -71,6 +71,7 @@ class TriggerRange:
     until: datetime | None
     cursor: str | None = None
     limit: int = 256
+    backfill: bool = False
 
 
 def _generation_delivered(
@@ -269,6 +270,7 @@ def service_check_line_trigger(
         after,
         through,
         "enqueue" if enqueue else "preview",
+        *([True] if request.backfill else []),
     ]
     resume: tuple[str, list[Any] | None] | None = None
     if request.cursor:
@@ -395,10 +397,12 @@ def service_check_line_trigger(
                         record_digest=stored.record_digest,
                     )
                     event_time = capture_event_time(instance, selector, event, now=now)
-                    if event_time <= trigger_accepted_at(instance, trigger):
-                        # No Trigger fires retroactively: an event at or before its
-                        # version's acceptance is not one it fires on, however it
-                        # reached this range (a position scan ignores time bounds).
+                    if not request.backfill and event_time <= trigger_accepted_at(
+                        instance, trigger
+                    ):
+                        # No Trigger fires retroactively unless explicit bounded
+                        # backfill is requested: an event at or before its
+                        # version's acceptance is skipped by default.
                         continue
                     if window is None:
                         bindings.append(
@@ -414,7 +418,7 @@ def service_check_line_trigger(
                     break
             elif window is not None:
                 bound = bind_window(instance, window, None, now=now)
-                if bound.ends_at > trigger_accepted_at(instance, trigger):
+                if request.backfill or bound.ends_at > trigger_accepted_at(instance, trigger):
                     bindings.append(
                         (trigger, trigger_binding_for(trigger, window=bound), bound.ends_at)
                     )
@@ -433,7 +437,7 @@ def service_check_line_trigger(
                     # exact generation was already delivered (matched or
                     # evaluated before); anything delivered later than the range
                     # is another occurrence and never stands in for this one.
-                    floor = trigger_generation(instance, trigger.trigger)
+                    floor = 0 if request.backfill else trigger_generation(instance, trigger.trigger)
                     if request.since is not None:
                         floor = max(
                             floor,
@@ -609,14 +613,32 @@ def service_check_line_trigger(
     except (CruxibleError, OSError, ValueError) as exc:
         return LineEvaluateResult(**context, status="incomplete", detail=str(exc))
     if dispatch_root(instance).exists() and occurrences:
-        states = LineDispatchStore(instance).occurrence_states(
+        obligations = LineDispatchStore(instance).occurrence_obligations(
             identity, tuple(item.occurrence_id for item in occurrences)
         )
         occurrences = [
             item.model_copy(
                 update={
-                    "pending": states.get(item.occurrence_id) == "pending",
-                    "dispatch_status": states.get(item.occurrence_id),
+                    "pending": (
+                        obligations[item.occurrence_id][0] == "pending"
+                        if item.occurrence_id in obligations
+                        else False
+                    ),
+                    "dispatch_status": (
+                        obligations[item.occurrence_id][0]
+                        if item.occurrence_id in obligations
+                        else None
+                    ),
+                    "obligation_state": (
+                        obligations[item.occurrence_id][1]
+                        if item.occurrence_id in obligations
+                        else None
+                    ),
+                    "proposal_id": (
+                        obligations[item.occurrence_id][2]
+                        if item.occurrence_id in obligations
+                        else None
+                    ),
                 }
             )
             for item in occurrences

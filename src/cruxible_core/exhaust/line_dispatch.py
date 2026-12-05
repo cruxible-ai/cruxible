@@ -35,6 +35,21 @@ from cruxible_core.storage.preview_fence import is_previewing
 
 _LOCK = threading.RLock()
 _FENCE = "line-dispatch-local-v1"
+OUTSTANDING_OBLIGATION_STATES: tuple[str, ...] = (
+    "pending",
+    "proposal_open",
+    "review_required",
+    "failed",
+)
+VALID_OBLIGATION_STATES: frozenset[str] = frozenset(
+    (
+        *OUTSTANDING_OBLIGATION_STATES,
+        "settled",
+        "no_changes",
+        "reviewed",
+        "closed",
+    )
+)
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS progress (singleton INTEGER PRIMARY KEY, sequence INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions (
@@ -50,11 +65,23 @@ CREATE TABLE IF NOT EXISTS pending (
  line_id TEXT NOT NULL, epoch INTEGER NOT NULL, occurrence_id TEXT NOT NULL,
  disposition TEXT NOT NULL, eligible_at TEXT NOT NULL, payload TEXT NOT NULL, run_id TEXT,
  session_id TEXT, trigger_id TEXT,
+ obligation_state TEXT NOT NULL DEFAULT 'pending',
+ proposal_id TEXT,
+ gate_code TEXT,
+ repair TEXT,
+ written_coordinate TEXT,
+ line_name TEXT,
  PRIMARY KEY(line_id,epoch,occurrence_id));
 CREATE INDEX IF NOT EXISTS unresolved
  ON pending(line_id,eligible_at,occurrence_id) WHERE disposition='pending';
 CREATE INDEX IF NOT EXISTS armed_work
  ON pending(session_id,eligible_at,occurrence_id) WHERE disposition='pending';
+CREATE INDEX IF NOT EXISTS outstanding_by_line
+ ON pending(line_id,obligation_state,eligible_at,occurrence_id)
+ WHERE obligation_state IN ('pending','proposal_open','review_required','failed');
+CREATE INDEX IF NOT EXISTS open_proposal_obligations
+ ON pending(line_id,proposal_id)
+ WHERE obligation_state='proposal_open' AND proposal_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS pending_by_run ON pending(run_id) WHERE run_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS pending_by_trigger ON pending(line_id,epoch,trigger_id,eligible_at);
 CREATE TABLE IF NOT EXISTS evaluated (
@@ -262,10 +289,22 @@ class LineDispatchStore:
             try:
                 # This is a disposable projection, never a migration of authority.
                 columns = {row[1] for row in conn.execute("PRAGMA table_info(pending)")}
-                if columns and not {"disposition", "session_id", "trigger_id"} <= columns:
+                required_columns = {
+                    "disposition",
+                    "session_id",
+                    "trigger_id",
+                    "obligation_state",
+                    "proposal_id",
+                    "gate_code",
+                    "repair",
+                    "written_coordinate",
+                    "line_name",
+                }
+                if columns and not required_columns <= columns:
                     conn.executescript(
                         "BEGIN IMMEDIATE; DROP TABLE pending; DROP TABLE sessions; "
-                        "DROP TABLE progress; DROP TABLE IF EXISTS activity; "
+                        "DROP TABLE progress; DROP TABLE IF EXISTS evaluated; "
+                        "DROP TABLE IF EXISTS open_proposals; DROP TABLE IF EXISTS activity; "
                         "DROP TABLE IF EXISTS activity_lines; "
                         "DROP TABLE IF EXISTS activity_progress;" + _SCHEMA + "COMMIT;"
                     )
@@ -391,7 +430,8 @@ class LineDispatchStore:
             # The session that matched it, if any: only that armed segment may
             # dispatch it without an explicit call.
             conn.execute(
-                "INSERT OR IGNORE INTO pending VALUES(?,?,?,?,?,?,NULL,?,?)",
+                "INSERT OR IGNORE INTO pending VALUES("
+                "?,?,?,?,?,?,NULL,?,?,'pending',NULL,NULL,NULL,NULL,?)",
                 (
                     data["line_identity_digest"],
                     data["occurrence_epoch"],
@@ -401,33 +441,72 @@ class LineDispatchStore:
                     json.dumps(data),
                     data.get("session_id"),
                     data.get("trigger"),
+                    data.get("line"),
                 ),
             )
         elif kind == "admitted":
+            obligation_state = str(data.get("obligation_state") or "settled")
+            if obligation_state not in VALID_OBLIGATION_STATES:
+                raise ValueError("invalid Line obligation state")
             conn.execute(
-                "UPDATE pending SET disposition='admitted',run_id=? "
+                "UPDATE pending SET disposition='admitted',run_id=?,obligation_state=?,"
+                "proposal_id=?,gate_code=?,repair=?,written_coordinate=? "
                 "WHERE line_id=? AND epoch=? AND occurrence_id=?",
-                (data["run_id"], data["line_id"], data["epoch"], data["occurrence_id"]),
+                (
+                    data["run_id"],
+                    obligation_state,
+                    data.get("proposal_id"),
+                    data.get("gate_code"),
+                    data.get("repair"),
+                    data.get("written_coordinate"),
+                    data["line_id"],
+                    data["epoch"],
+                    data["occurrence_id"],
+                ),
+            )
+        elif kind == "obligation_updated":
+            obligation_state = str(data["obligation_state"])
+            if obligation_state not in VALID_OBLIGATION_STATES:
+                raise ValueError("invalid Line obligation state")
+            conn.execute(
+                "UPDATE pending SET obligation_state=?,proposal_id=COALESCE(?,proposal_id),"
+                "gate_code=?,repair=?,written_coordinate=COALESCE(?,written_coordinate),"
+                "run_id=COALESCE(?,run_id) "
+                "WHERE line_id=? AND epoch=? AND occurrence_id=?",
+                (
+                    obligation_state,
+                    data.get("proposal_id"),
+                    data.get("gate_code"),
+                    data.get("repair"),
+                    data.get("written_coordinate"),
+                    data.get("run_id"),
+                    data["line_id"],
+                    data["epoch"],
+                    data["occurrence_id"],
+                ),
             )
         elif kind == "closed":
             if data["status"] not in {"rejected", "superseded", "lapsed"}:
                 raise ValueError("invalid closed occurrence disposition")
             conn.execute(
-                "UPDATE pending SET disposition=? WHERE line_id=? AND epoch=? "
-                "AND occurrence_id=? AND disposition!='admitted'",
+                "UPDATE pending SET disposition=?,obligation_state='closed' "
+                "WHERE line_id=? AND epoch=? AND occurrence_id=? AND disposition!='admitted'",
                 (data["status"], data["line_id"], data["epoch"], data["occurrence_id"]),
             )
         elif kind == "reconciled":
             # A retry keeps the payload's own session and Trigger; a rebind to a
             # current Trigger carries the evaluation that derived it again.
             conn.execute(
-                "UPDATE pending SET disposition='pending',payload=?,session_id=?,trigger_id=? "
+                "UPDATE pending SET disposition='pending',payload=?,session_id=?,trigger_id=?,"
+                "obligation_state='pending',proposal_id=NULL,gate_code=NULL,repair=NULL,"
+                "written_coordinate=NULL,line_name=COALESCE(?,line_name) "
                 "WHERE line_id=? AND epoch=? AND occurrence_id=? AND "
                 "disposition!='admitted'",
                 (
                     json.dumps(data),
                     data.get("session_id"),
                     data.get("trigger"),
+                    data.get("line"),
                     data["line_identity_digest"],
                     data["occurrence_epoch"],
                     data["occurrence"]["occurrence_id"],
@@ -451,7 +530,21 @@ class LineDispatchStore:
                     data.get("superseded"),
                 ),
             )
-        elif kind != "dispatch_refused":
+        elif kind == "dispatch_refused":
+            refusal = data.get("refusal")
+            gate_code = refusal.get("code") if isinstance(refusal, dict) else None
+            conn.execute(
+                "UPDATE pending SET gate_code=?,repair=? "
+                "WHERE line_id=? AND epoch=? AND occurrence_id=? AND disposition='pending'",
+                (
+                    gate_code,
+                    data.get("detail"),
+                    data["line_id"],
+                    data["epoch"],
+                    data["occurrence_id"],
+                ),
+            )
+        else:
             raise ValueError("unknown Line dispatch transition")
         conn.execute("INSERT OR REPLACE INTO progress VALUES(1,?)", (sequence,))
 
@@ -641,6 +734,23 @@ class LineDispatchStore:
                 for row in conn.execute(
                     "SELECT occurrence_id,disposition FROM pending WHERE line_id=? "
                     + "AND occurrence_id IN ("
+                    + ",".join("?" for _ in occurrence_ids)
+                    + ")",
+                    (line_id, *occurrence_ids),
+                )
+            }
+
+    def occurrence_obligations(
+        self, line_id: str, occurrence_ids: tuple[str, ...]
+    ) -> dict[str, tuple[str, str, str | None]]:
+        """Map occurrence_id -> (disposition, obligation_state, proposal_id) in one keyed read."""
+
+        with self.locked() as conn:
+            return {
+                str(row[0]): (str(row[1]), str(row[2]), None if row[3] is None else str(row[3]))
+                for row in conn.execute(
+                    "SELECT occurrence_id,disposition,obligation_state,proposal_id "
+                    "FROM pending WHERE line_id=? AND occurrence_id IN ("
                     + ",".join("?" for _ in occurrence_ids)
                     + ")",
                     (line_id, *occurrence_ids),

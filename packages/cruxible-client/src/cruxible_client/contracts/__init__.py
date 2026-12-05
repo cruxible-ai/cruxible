@@ -572,6 +572,9 @@ if TYPE_CHECKING:
         LineEvaluateResult as LineEvaluateResult,
     )
     from cruxible_client.contracts.line_dispatch import (
+        LineObligationState as LineObligationState,
+    )
+    from cruxible_client.contracts.line_dispatch import (
         LineTriggerOccurrence as LineTriggerOccurrence,
     )
     from cruxible_client.contracts.line_dispatch import (
@@ -1190,6 +1193,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "LineEvaluateRequest": ("cruxible_client.contracts.line_dispatch", "LineEvaluateRequest"),
     "LineEvaluateResult": ("cruxible_client.contracts.line_dispatch", "LineEvaluateResult"),
+    "LineObligationState": ("cruxible_client.contracts.line_dispatch", "LineObligationState"),
     "LineTriggerBinding": ("cruxible_client.contracts.procedures.windows", "LineTriggerBinding"),
     "LineTriggerOccurrence": ("cruxible_client.contracts.line_dispatch", "LineTriggerOccurrence"),
     "LineTriggerVersion": ("cruxible_client.contracts.line_dispatch", "LineTriggerVersion"),
@@ -1686,6 +1690,7 @@ __all__ = [
     "LineEnablementStopReason",
     "LineEvaluateRequest",
     "LineEvaluateResult",
+    "LineObligationState",
     "LineTriggerBinding",
     "LineTriggerOccurrence",
     "LineTriggerVersion",
