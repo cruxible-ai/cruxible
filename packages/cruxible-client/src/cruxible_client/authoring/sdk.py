@@ -5928,9 +5928,50 @@ class Cruxible:
             ),
         )
 
+    def _accepted_claim_type_predicates(
+        self, coordinate: AcceptedCoordinate
+    ) -> frozenset[str] | None:
+        """Cached set of live accepted ClaimType predicates at ``coordinate``."""
+
+        orient = getattr(self._client, "orient", None)
+        if not callable(orient):
+            return None
+        cache = cast(
+            dict[str, frozenset[str]],
+            self.__dict__.setdefault("_claim_type_predicates", {}),
+        )
+        known = cache.get(coordinate.git_oid)
+        if known is not None:
+            return known
+        found: list[str] = []
+        cursor: str | None = None
+        while True:
+            page = self._client.orient(
+                self._instance_id,
+                section="claim_types",
+                limit=api.ORIENT_MAX_LIMIT,
+                cursor=cursor,
+                at=_api_coordinate(coordinate),
+                surface="sdk",
+            )
+            found.extend(item.predicate for item in page.claim_types or ())
+            if not page.truncated or page.next_cursor is None:
+                break
+            cursor = page.next_cursor
+        known = frozenset(found)
+        cache[coordinate.git_oid] = known
+        return known
+
     def _accepted_field(self, predicate: str) -> ClaimType | None:
         """The accepted ClaimType for ``predicate`` at this context's coordinate, if any."""
 
+        coordinate = self.coordinate
+        cached = self._claim_type_envelopes.get((predicate, coordinate.git_oid))
+        if cached is not None:
+            return ClaimType.model_validate(cached)
+        known = self._accepted_claim_type_predicates(coordinate)
+        if known is not None and predicate not in known:
+            return None
         try:
             envelope = self._accepted_claim_type_envelope(predicate, predicate)
         except CoreError as error:
