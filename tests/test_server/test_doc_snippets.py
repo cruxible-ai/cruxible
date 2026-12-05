@@ -436,11 +436,23 @@ PAGES: dict[str, WorldBuilder] = {
 
 #: (doc, block line) -> why that block is not run.
 NOT_RUN: dict[tuple[str, int], str] = {
-    ("lines-and-automation.md", 168): (
+    ("lines-and-automation.md", 70): (
+        "declarative cx.pipeline(...) example: its governed Source, CaptureContract and "
+        "QueryDefinition are not seeded in the car_parts page world"
+    ),
+    ("lines-and-automation.md", 113): (
+        "plain pipeline reducer: it imports `decline` from `cruxible-provider-runtime` 0.6.0, "
+        "which runs inside the provider harness"
+    ),
+    ("lines-and-automation.md", 151): (
+        "declarative pipe.bind_line(...) example: requires the accepted pipeline and published "
+        "provider build from the preceding steps"
+    ),
+    ("lines-and-automation.md", 341): (
         "the Procedure's shape: its slot, CaptureContract and row Contract are not accepted "
         "in the page world"
     ),
-    ("lines-and-automation.md", 861): (
+    ("lines-and-automation.md", 1034): (
         "a single-file provider: it imports `cruxible-provider-runtime` 0.6.0, which the "
         "test environment does not pin, and runs only inside the provider harness"
     ),
