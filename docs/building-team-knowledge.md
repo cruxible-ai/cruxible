@@ -52,7 +52,6 @@ rest on it, so neither lands without the other:
 from cruxible_client import Cruxible
 
 with Cruxible.connect() as cx:
-    w = cx.world()
     why = cx.section(
         "docs/decisions.md",
         heading="Ceramic pads for the 2019 Civic",
@@ -63,19 +62,19 @@ with Cruxible.connect() as cx:
             "as the replacement for bp-1142."
         ),
     )
-    outcome = (
-        w.catalog.decision.define("civic-brake-pads")
-        .set(
+    with cx.tx(because="Brake pad choice for the 2019 Civic.") as tx:
+        tx.put_raw(
+            "catalog.decision",
+            "civic-brake-pads",
             summary="Stock ceramic pads (bp-2210) for the 2019 Civic",
             status="accepted",
-            evidence=why,
+            governs=["catalog.vehicle/honda-civic-2019"],
+            cite=why,
         )
-        .add(governs=w.catalog.vehicle["honda-civic-2019"], evidence=why)
-        .write(because="Brake pad choice for the 2019 Civic.")
-    )
+    outcome = tx.receipt.outcome
     outcome.status                                    # 'accepted'
     outcome.subjects_added                            # ('catalog.decision/civic-brake-pads',)
-    [(c.field, c.after, c.verdict) for c in outcome.changes]
+    [(c.field, c.after, c.verdict) for c in outcome.changes if c.op != "create"]
     # [('summary', 'Stock ceramic pads (bp-2210) for the 2019 Civic', 'supported'),
     #  ('status', 'accepted', 'supported'),
     #  ('governs', 'catalog.vehicle/honda-civic-2019', 'supported')]

@@ -131,9 +131,9 @@ def _normalize_based_on(
     value: Any,
     *,
     pending_refs: Mapping[str, CreatedSubject],
-) -> tuple[Any, ...]:
+) -> tuple[Any, ...] | None:
     if value is None:
-        return ()
+        return None
     items = (
         (value,)
         if isinstance(value, (str, Ref)) or not isinstance(value, Iterable)
@@ -724,7 +724,7 @@ class Tx:
         info: SubjectFieldInfo,
         items: list[Any],
         evidence: Evidence | tuple[Evidence, ...] | None,
-        based_on: tuple[Any, ...],
+        based_on: tuple[Any, ...] | None,
         role: ClaimRole | None,
         sync_removals: bool,
     ) -> None:

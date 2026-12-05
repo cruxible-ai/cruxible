@@ -2,8 +2,8 @@
 
 One plugin supplies five general skills and an optional lean MCP client of the
 Cruxible daemon. For coding agents with a shell, the primary path is the
-`cruxible` CLI, the typed Python SDK (`cruxible stub --out .cruxible/world.pyi`,
-`Cruxible.connect()`, `cx.world()`), and the Workspace Floor
+`cruxible` CLI, the typed Python SDK (`cruxible stub --out .cruxible/schema.py`,
+`Cruxible.connect()`, `Subject`, `cx.tx(...)`), and the Workspace Floor
 (`.cruxible/floor/current/<kind>/INDEX`, `changes/INDEX`, and `< 1 KB`
 `manifest.json` with hashes split into `checksums.json`); the bundled MCP
 server is the secondary surface for MCP-only clients (with compact read
@@ -65,7 +65,7 @@ and commands the lean catalog omits (`source`, `backlinks`, `stub`,
 ## First run, step by step
 
 One linear path from an empty project to an installed kit on one machine. The
-CLI, typed Python SDK (`cruxible python`, `.cruxible/world.pyi`), and Workspace
+CLI, typed Python SDK (`cruxible python`, `.cruxible/schema.py`), and Workspace
 Floor handle setup and everyday coding-agent work; the plugin's MCP tools cover
 MCP-only hosts. An agent with no shell calls `cruxible_init` instead of steps 1
 to 4 (single owner under `self_approval_allowed` by default, or pass

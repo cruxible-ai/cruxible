@@ -5,7 +5,7 @@ description: Assess a project that has no Cruxible instance or vocabulary yet, r
 
 # Survey a project
 
-> Start with `cruxible orient`, `cruxible next`, and `.cruxible/floor/`. Write through the typed Python SDK (`cruxible python`, typed by `.cruxible/world.pyi`). When you need exact syntax, grep the `Docs:` folder printed by `cruxible orient` with `rg` instead of dumping whole doc files.
+> Start with `cruxible orient`, `cruxible next`, and `.cruxible/floor/`. Write through the typed Python SDK (`cruxible python`, typed by `.cruxible/schema.py`). When you need exact syntax, grep the `Docs:` folder printed by `cruxible orient` with `rg` instead of dumping whole doc files.
 
 A survey answers two questions before anything is written:
 

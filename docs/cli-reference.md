@@ -877,8 +877,8 @@ workspace gets an atomic `.cruxible/coverage.json` v2 write containing exactly
 one transport, the instance ID, and the fixed floor profile; bearer credentials
 and secrets are never inputs to that writer. A differing config is refused
 unless `--replace` is explicit. Because the binding may carry a local socket,
-the writer adds `.cruxible/coverage.json` and the derived world stub
-`.cruxible/world.pyi` to this repository's machine-local `.git/info/exclude`
+the writer adds `.cruxible/coverage.json` and the derived schema stub
+`.cruxible/schema.py` to this repository's machine-local `.git/info/exclude`
 rather than changing a shared ignore file.
 
 Daemon floor delivery is on by default when a local workspace is registered.
@@ -5050,12 +5050,12 @@ is byte-identical for that vocabulary, so a regenerated stub shows the
 vocabulary movement as an ordinary diff. It carries no authority: the SDK still
 refuses a world whose orientation has moved.
 
-The workspace keeps one at `.cruxible/world.pyi`, beside the floor. `cruxible
+The workspace keeps one at `.cruxible/schema.py`, beside the floor. `cruxible
 init` and `workspace attach` write it the first time; with floor delivery on,
 the daemon keeps it current as part of each floor refresh, re-rendering it only
 when an accepted generation changed the vocabulary (it reads only the change
 records since the generation it last checked, and writes the file only when its
-bytes differ). With delivery off, `cruxible stub --out .cruxible/world.pyi` is
+bytes differ). With delivery off, `cruxible stub --out .cruxible/schema.py` is
 the refresh. `cruxible python --check` keeps its own per-instance copy and needs
 neither.
 
@@ -5076,7 +5076,7 @@ or worktree and with nothing installed into that project's environment.
 script go after SCRIPT, and the exit status is the script's. It is how an agent
 in any repository (Go, Rust, TypeScript, or Python with an unrelated virtual
 environment) uses the typed SDK, the primary authoring surface whenever it can
-run code, with `.cruxible/world.pyi` typing the vocabulary.
+run code, with `.cruxible/schema.py` typing the vocabulary.
 
 The connection this command resolved reaches the script through its
 environment: the daemon (`--server-url` / `--server-socket`, as
@@ -5092,19 +5092,16 @@ cruxible --env-file ~/keys/reviewer/cruxible.env python triage.py --limit 20
 ~~~
 
 `--check` type-checks instead of running, with pyright, against this
-instance's world stub. No pyright configuration is needed: the stub is put on
-the checker's path as the module `world`, the way `cruxible stub` documents
+instance's schema stub. No pyright configuration is needed: the stub is put on
+the checker's path as the module `schema`, the way `cruxible stub` documents
 importing it.
 
 ~~~python
-from typing import TYPE_CHECKING, cast
 from cruxible_client import Cruxible
-
-if TYPE_CHECKING:
-    from world import World
+from schema import WorkItem
 
 with Cruxible.connect() as cx:
-    w = cast("World", cx.world())
+    item = cx.get(WorkItem, "wi-1")
 ~~~
 
 A misspelled kind, field or enum member prints one line per diagnostic
@@ -5115,7 +5112,7 @@ and whether it was `reused`, `revalidated` or `rendered`. pyright is found on
 `cruxible.python.pyright_unavailable` (repair: `uv tool install pyright`).
 
 The stub is cached per instance in the per-user Cruxible directory (beside the
-CLI context file: `~/.cruxible/stubs/<instance>/world.pyi`, or beside
+CLI context file: `~/.cruxible/stubs/<instance>/schema.py`, or beside
 `CRUXIBLE_CLI_CONTEXT_PATH`), so every checkout and worktree shares one. Each
 check reads the accepted head; an unchanged head reuses the stub with no other
 read, a moved head re-reads only the vocabulary listing, and the stub is
@@ -5151,7 +5148,7 @@ cruxible floor delivery STATE [--instance-id ID] [--json]
 
 The floor has one writer. A local daemon with a registered workspace and
 delivery on writes it after every accepted generation (the `floor-refresh`
-Trigger), together with the world stub `.cruxible/world.pyi` when that
+Trigger), together with the schema stub `.cruxible/schema.py` when that
 generation changed the vocabulary (see [stub](#stub)), and `floor export` over its socket only asks it to deliver now; over
 TCP the export refuses, naming `floor delivery off` as the way to write from the
 client. Everywhere else `floor export` is the pull. `floor delivery` (local

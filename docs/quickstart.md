@@ -53,7 +53,7 @@ Accepted state lives in Cruxible's own signed Git ledger under `~/.cruxible/inst
 | File in `.cruxible/` | Purpose | Commit? |
 |---|---|---|
 | `coverage.json`, `identity.json` | Machine-local connection and owner identity (never holds private keys) | No (automatically excluded in `.git/info/exclude`) |
-| `world.pyi`, `floor/` | Generated Python type stubs and readable YAML mirrors of current state | No (derived and ignored) |
+| `schema.py`, `floor/` | Generated typed Python `Subject` classes and readable YAML mirrors of current state | No (derived and ignored) |
 | `files.yaml` | Portable catalog of cited workspace files | Yes |
 | `vocabulary.yaml` | Exported kinds and fields (`cruxible vocabulary export`) | Yes |
 
@@ -133,29 +133,29 @@ pinned `based_on` that decision's ruling:
 
 ~~~python
 # seed_decision.py
-from typing import TYPE_CHECKING, cast
-
-from cruxible_client import Cruxible, SectionEvidence
-
-if TYPE_CHECKING:
-    from world import World
+from cruxible_client import Cruxible, cite
+from schema import Decision, RoadmapItem
 
 with Cruxible.connect() as cx:
-    w = cast("World", cx.world())
-    decision = w.dev.decision.define(slug="primary-database").set(
-        standing="ratified",
-        ruling="PostgreSQL 16 (concurrent multi-worker writes, JSONB)",
-        evidence=SectionEvidence(
-            file="ARCHITECTURE.md",
-            section=("Architecture", "Database"),
-        ),
-    )
-    pool_task = w.dev.roadmap_item.define(slug="connection-pool-tuning").set(
-        task_title="Tune Postgres connection pool size",
-        implementation_state="partial",
-        based_on=[decision.pin("ruling")],
-    )
-    w.write(decision, pool_task, because="Initial ADR import")
+    with cx.tx(because="Initial ADR import") as tx:
+        dec = tx.put(
+            Decision(
+                id="primary-database",
+                slug="primary-database",
+                standing="ratified",
+                ruling="PostgreSQL 16 (concurrent multi-worker writes, JSONB)",
+            ),
+            cite=cite("ARCHITECTURE.md", section=("Architecture", "Database")),
+        )
+        tx.put(
+            RoadmapItem(
+                id="connection-pool-tuning",
+                slug="connection-pool-tuning",
+                task_title="Tune Postgres connection pool size",
+                implementation_state="partial",
+            ),
+            based_on=[(dec, "ruling")],
+        )
 ~~~
 
 Run it with `cruxible python` (the CLI's built-in interpreter already includes
@@ -181,7 +181,7 @@ of silently overwriting each other. Reusable questions can also be saved and
 called by name (for example `cruxible query --name project.roadmap-membership`
 in this kit, or multi-hop queries like `security.urgent_exposures`; see
 [Asking questions](asking-questions.md)). Cruxible also keeps Python type stubs
-in `.cruxible/world.pyi` so editors and `cruxible python --check` catch
+in `.cruxible/schema.py` so editors and `cruxible python --check` catch
 mistakes statically.
 
 ## 4. Edit the doc and watch `cruxible next` cascade
@@ -226,24 +226,18 @@ and run `cruxible next` again (excerpt showing one of the two flagged claims):
 
 ~~~python
 # update_decision.py
-from typing import TYPE_CHECKING, cast
-
-from cruxible_client import Cruxible, SectionEvidence
-
-if TYPE_CHECKING:
-    from world import World
+from cruxible_client import Cruxible, cite
+from schema import Decision
 
 with Cruxible.connect() as cx:
-    w = cast("World", cx.world())
-    w.dev.decision["primary-database"].set(
-        standing="superseded",
-        ruling="Migrated to SQLite with Litestream",
-        evidence=SectionEvidence(
-            file="ARCHITECTURE.md",
-            section=("Architecture", "Database"),
-        ),
-        because="Storage migration in ARCHITECTURE.md",
-    )
+    with cx.tx(because="Storage migration in ARCHITECTURE.md") as tx:
+        tx.update(
+            Decision,
+            "primary-database",
+            standing="superseded",
+            ruling="Migrated to SQLite with Litestream",
+            cite=cite("ARCHITECTURE.md", section=("Architecture", "Database")),
+        )
 ~~~
 
 ~~~console

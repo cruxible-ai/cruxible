@@ -9,7 +9,7 @@ Ceremony scales with what a change can widen:
   settle grant per Line, approving a pure provider update that does not widen
   operations, and enabling scheduled runs).
 - **Hot, ordinary writes:** daily judgment under the instance's policy through
-  the typed Python SDK (`cruxible python`, `.cruxible/world.pyi`) and
+  the typed Python SDK (`cruxible python`, `.cruxible/schema.py`) and
   `.cruxible/floor/`. Pin judgments to the upstream Claims they rest on and
   check dependents and blast radius before revising foundational Claims.
 

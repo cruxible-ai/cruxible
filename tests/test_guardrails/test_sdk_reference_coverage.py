@@ -1,13 +1,9 @@
-"""Every public ``Cruxible``, ``World`` and ``ChangeSetDraft`` member has a reference entry.
+"""Every public ``Cruxible``, ``Tx``, ``Subject``, and ``ChangeSetDraft`` member has a reference entry.
 
-The SDK reference (``packages/cruxible-client/README.md``) is where an agent
-looks a call up before it reads ``sdk.py``. Nothing compared it with the
-public SDK: the docstring guardrail (``test_playbill_sdk_discoverability``)
-checks that each member names its next call, and the old exhaustive reference
-guards covered the CLI and MCP only. So ``Cruxible.note``,
-``Cruxible.backlinks``, ``Cruxible.section`` and ``ChangeSetDraft.subject_kind``
-shipped with no entry. Here a member's entry is a heading that names it as
-``Class.member`` in backticks (one heading may name several).
+The primary one-page guide (``packages/cruxible-client/README.md``) stays concise
+(<= 120 lines), while the exhaustive API reference lives in ``docs/advanced-sdk.md``.
+Here a member's entry is a heading that names it as ``Class.member`` in backticks
+in either file (one heading may name several).
 """
 
 from __future__ import annotations
@@ -19,12 +15,14 @@ from pathlib import Path
 
 import pytest
 
-from cruxible_client.authoring import sdk, world
+from cruxible_client.authoring import schema, sdk, tx
 
-README = Path(__file__).resolve().parents[2] / "packages" / "cruxible-client" / "README.md"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+README = REPO_ROOT / "packages" / "cruxible-client" / "README.md"
+ADVANCED_SDK = REPO_ROOT / "docs" / "advanced-sdk.md"
 
 #: The classes an SDK user writes against; each public member needs an entry.
-_REFERENCED: tuple[type, ...] = (sdk.Cruxible, world.World, sdk.ChangeSetDraft)
+_REFERENCED: tuple[type, ...] = (sdk.Cruxible, tx.Tx, schema.Subject, sdk.ChangeSetDraft)
 
 _HEADING = re.compile(r"^#{2,4}\s+(?P<text>.+?)\s*$", re.MULTILINE)
 _NAME = re.compile(r"`([A-Za-z_][\w.]*)`")
@@ -53,28 +51,39 @@ def _referenced_names(text: str) -> set[str]:
     return {name for heading in _HEADING.finditer(text) for name in _NAME.findall(heading["text"])}
 
 
+def _all_documented_names() -> set[str]:
+    return _referenced_names(README.read_text(encoding="utf-8")) | _referenced_names(
+        ADVANCED_SDK.read_text(encoding="utf-8")
+    )
+
+
+def test_primary_sdk_readme_stays_one_page() -> None:
+    lines = README.read_text(encoding="utf-8").splitlines()
+    assert len(lines) <= 120, f"packages/cruxible-client/README.md grew to {len(lines)} lines"
+
+
 @pytest.mark.parametrize("cls", _REFERENCED, ids=lambda cls: cls.__name__)
 def test_every_public_member_has_a_reference_entry(cls: type) -> None:
-    documented = _referenced_names(README.read_text(encoding="utf-8"))
+    documented = _all_documented_names()
     missing = [
         f"{cls.__name__}.{name}"
         for name in _public_members(cls)
         if f"{cls.__name__}.{name}" not in documented
     ]
     assert not missing, (
-        "public SDK members with no heading in packages/cruxible-client/README.md "
+        "public SDK members with no heading in README.md or docs/advanced-sdk.md "
         "(add a `### \\`Class.member\\`` entry):\n" + "\n".join(missing)
     )
 
 
 def test_the_rule_reads_headings_not_prose() -> None:
-    text = "### `Cruxible.set`\nUse `Cruxible.note` for prose.\n## `World.kinds` and `World.kind`\n"
+    text = "### `Cruxible.set`\nUse `Cruxible.note` for prose.\n## `Tx.put` and `Tx.update`\n"
 
-    assert _referenced_names(text) == {"Cruxible.set", "World.kinds", "World.kind"}
+    assert _referenced_names(text) == {"Cruxible.set", "Tx.put", "Tx.update"}
 
 
 def test_no_entry_names_a_member_that_is_gone() -> None:
-    documented = _referenced_names(README.read_text(encoding="utf-8"))
+    documented = _all_documented_names()
     stale = sorted(
         name
         for cls in _REFERENCED

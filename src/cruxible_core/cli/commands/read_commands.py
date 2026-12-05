@@ -1526,11 +1526,11 @@ def orient(
         return
     click.echo(_render_orient_fn()(rendered))
     if workspace_root is not None:
-        from cruxible_client.contracts.workspace_layout import WORLD_STUB_PATH
+        from cruxible_client.contracts.workspace_layout import SCHEMA_PATH
 
-        if (workspace_root / WORLD_STUB_PATH).is_file():
-            # The typed authoring surface, when this folder has its vocabulary stub.
-            click.echo(f"SDK: cruxible python SCRIPT (types: {WORLD_STUB_PATH})")
+        if (workspace_root / SCHEMA_PATH).is_file():
+            # The typed authoring surface, when this folder has its vocabulary schema stub.
+            click.echo(f"SDK: cruxible python SCRIPT (types: {SCHEMA_PATH})")
     from cruxible_core.bundled_docs import (
         DocBundleError,
         bundled_docs_root,

@@ -6502,19 +6502,33 @@ class Cruxible:
         limit: int = 100,
         at: AcceptedCoordinate | GetCoordinate | str | None = None,
         include_retired: bool = False,
+        **filters: Any,
     ) -> list[SubjectT]:
         """List typed ``Subject`` records with plain field values and opt-in provenance.
 
+        Pass equality filters directly as keyword arguments (for example
+        ``cx.list(Decision, status="active")``) or via ``where=``.
         Next: access fields directly (for example ``item.status``) or call
         ``item.proof(field)`` for claim provenance.
         """
 
         from cruxible_client.authoring.tx import list_subjects
 
+        merged_where: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = where
+        if filters:
+            if where is None:
+                merged_where = filters
+            elif isinstance(where, Mapping):
+                merged_where = {**where, **filters}
+            else:
+                merged_where = [
+                    *where,
+                    *({"field": key, "eq": val} for key, val in filters.items()),
+                ]
         return list_subjects(
             self,
             model,
-            where=where,
+            where=merged_where,
             limit=limit,
             at=at,
             include_retired=include_retired,

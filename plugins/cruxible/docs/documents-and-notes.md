@@ -50,18 +50,20 @@ change, or neither does:
 from cruxible_client import Cruxible
 
 with Cruxible.connect() as cx:
-    w = cx.world()
     check = cx.section(
         "docs/fitment.md",
         heading="bp-1142 on the 2019 Civic",
         under=("Fitment notes",),
         body="Fitted to a 2019 Civic at the shop on 2026-10-21: front axle, no issues.",
     )
-    outcome = w.catalog.part["bp-1142"].add(
-        fits=w.catalog.vehicle["honda-civic-2019"],
-        evidence=check,
-        because="Fitment check at the shop.",
-    )
+    with cx.tx(because="Fitment check at the shop.") as tx:
+        tx.update_raw(
+            "catalog.part",
+            "bp-1142",
+            fits=["catalog.vehicle/honda-civic-2019"],
+            cite=check,
+        )
+    outcome = tx.receipt.outcome
     outcome.status                                    # 'accepted'
     [(c.field, c.after, c.verdict) for c in outcome.changes]
     # [('fits', 'catalog.vehicle/honda-civic-2019', 'supported')]
@@ -186,17 +188,16 @@ why = cx.section(
         "for the 2019 Civic: they last about twice as long in city driving."
     ),
 )
-(
-    w.catalog.decision.define("civic-brake-pads")
-    .set(
+with cx.tx(because="Brake pad choice for the 2019 Civic.") as tx:
+    tx.put_raw(
+        "catalog.decision",
+        "civic-brake-pads",
         summary="Stock ceramic pads (bp-2210) for the 2019 Civic",
         status="accepted",
         decided_on="2026-11-12",
-        evidence=why,
+        governs=["catalog.vehicle/honda-civic-2019"],
+        cite=why,
     )
-    .add(governs=w.catalog.vehicle["honda-civic-2019"], evidence=why)
-    .write(because="Brake pad choice for the 2019 Civic.")
-)
 ~~~
 
 A value written later, in a write that does not produce the section, cites
@@ -385,20 +386,21 @@ the two kinds, and a mismatched argument refuses with which is which:
 
   `cruxible note` writes the section and links it in one step: an append of
   the text plus the `about` link, a note and never a Claim. In Python,
-  `w.note(..., about=[draft])` (omitting `because=`) returns a `WorldNote` you
-  can pass into `w.write(...)` alongside new Subject drafts so Subject creation,
-  its initial Claims, and the linked note land in one atomic change set:
+  `tx.note(..., about=[ref])` inside `with cx.tx(because=...) as tx:` appends
+  and links the note alongside new Subjects so Subject creation, its initial
+  Claims, and the linked note land in one atomic change set:
 
   ~~~python
-  blade = w.catalog.part.define("wb-510", title="Winter wiper blade", category="wipers")
-  note_draft = w.note(
-      "docs/fitment.md",
-      heading="wb-510 cold-weather check",
-      under=("Fitment notes",),
-      text="Tested at -10C: clears frost without chatter.",
-      about=[blade],
-  )
-  w.write(blade, note_draft, because="Add winter blade and link its shop note.").status  # 'accepted'
+  with cx.tx(because="Add winter blade and link its shop note.") as tx:
+      blade = tx.put_raw("catalog.part", "wb-510", title="Winter wiper blade", category="wipers")
+      tx.note(
+          "docs/fitment.md",
+          heading="wb-510 cold-weather check",
+          under=("Fitment notes",),
+          text="Tested at -10C: clears frost without chatter.",
+          about=[blade],
+      )
+  tx.receipt.status  # 'accepted'
   ~~~
 
   ~~~text

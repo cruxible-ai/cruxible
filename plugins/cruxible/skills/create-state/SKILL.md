@@ -5,11 +5,11 @@ description: Define or extend Cruxible vocabulary and evidence-backed values for
 
 # Create state
 
-> Start with `cruxible orient`, `cruxible next`, and `.cruxible/floor/`. Write through the typed Python SDK (`cruxible python`, typed by `.cruxible/world.pyi`). When you need exact syntax, grep the `Docs:` folder printed by `cruxible orient` with `rg` instead of dumping whole doc files.
+> Start with `cruxible orient`, `cruxible next`, and `.cruxible/floor/`. Write through the typed Python SDK (`cruxible python`, typed by `.cruxible/schema.py`). When you need exact syntax, grep the `Docs:` folder printed by `cruxible orient` with `rg` instead of dumping whole doc files.
 
 ## 1. Inspect live state before writing
 
-- Run `cruxible orient` and `cruxible next`, and inspect `.cruxible/floor/` and `.cruxible/world.pyi`.
+- Run `cruxible orient` and `cruxible next`, and inspect `.cruxible/floor/` and `.cruxible/schema.py`.
 - Never guess kinds, fields, or enum values from memory. Reuse accepted Claims instead of re-deriving settled facts.
 
 ## 2. Decide what belongs in state
@@ -20,7 +20,7 @@ description: Define or extend Cruxible vocabulary and evidence-backed values for
 
 ## 3. Write atomically through the typed Python SDK
 
-- Prefer `cruxible python` against `cx.world()` (typed by `.cruxible/world.pyi`) for multi-change writes, new Subjects, and linked notes.
+- Prefer `cruxible python` with `Subject` classes (`.cruxible/schema.py` or inline), `cx.tx(because=...)` (`schema`, `put`, `update`, `retire`, `note`), and `cite(...)` for atomic writes.
 - For new kinds or fields, grep the `SDK doc:` file from `cruxible orient` for `Defining a vocabulary`.
 - Dry-run first, confirm verdicts are supported and inspect blast radius, then commit.
 

@@ -12,13 +12,13 @@ from fastapi.testclient import TestClient
 from cruxible_client.authoring.sdk import Cruxible
 from cruxible_client.transport.http import CruxibleClient
 
-README = Path(__file__).resolve().parents[2] / "packages" / "cruxible-client" / "README.md"
+ADVANCED_SDK = Path(__file__).resolve().parents[2] / "docs" / "advanced-sdk.md"
 
 
 def _example(heading: str) -> str:
-    """The first python block under one README heading."""
+    """The first python block under one advanced SDK reference heading."""
 
-    text = README.read_text(encoding="utf-8")
+    text = ADVANCED_SDK.read_text(encoding="utf-8")
     start = text.index(f"\n{heading}\n")
     found = re.search(r"^```python\n(?P<body>.*?)^```$", text[start:], re.MULTILINE | re.DOTALL)
     assert found is not None, heading
@@ -94,7 +94,7 @@ def test_blank_workspace_notes_and_section_example_and_typo_guard(
     )
     part = namespace["part"]
     cx.refresh()
-    backlinks = cx.backlinks(part.address)
+    backlinks = cx.backlinks(str(part))
     assert any(link.relation == "about" for link in backlinks.links), backlinks
 
     # Empty existing file also initializes nested parent headings cleanly.
@@ -104,7 +104,7 @@ def test_blank_workspace_notes_and_section_example_and_typo_guard(
         heading="Follow-up",
         under=("Notes", "2026"),
         text="Initialized from an empty file.",
-        about=[part.address],
+        about=[str(part)],
         because="Record nested note on empty file.",
     )
     assert nested.status == "accepted" and nested.docs[0].written
@@ -121,7 +121,7 @@ def test_blank_workspace_notes_and_section_example_and_typo_guard(
             heading="Typo note",
             under="Notess",
             text="Must not create a duplicate root heading.",
-            about=[part.address],
+            about=[str(part)],
             because="Verify typo detection on populated notes.md.",
         )
     assert note_typo.value.error_code == "cruxible.doc.section_not_found"
