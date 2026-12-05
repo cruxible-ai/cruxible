@@ -9,7 +9,7 @@ atomic proposal evaluated under one approval policy.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
@@ -136,6 +136,7 @@ def _normalize_based_on(
     *,
     pending_refs: Mapping[str, CreatedSubject],
     created_labels: Mapping[tuple[str, str], str] | None = None,
+    active_labels: Collection[str] = (),
 ) -> tuple[Any, ...] | None:
     if value is None:
         return None
@@ -161,7 +162,11 @@ def _normalize_based_on(
             and isinstance(item[1], str)
         ):
             ref_obj, field_name = item
-            if ref_obj._target is not None and isinstance(ref_obj._target, CreatedSubject):
+            if (
+                ref_obj._target is not None
+                and isinstance(ref_obj._target, CreatedSubject)
+                and ref_obj._target.created in active_labels
+            ):
                 out.append(f"{ref_obj._target.created}#{field_name}")
             elif ref_obj._pending_key is not None and ref_obj._pending_key in pending_refs:
                 out.append(f"{pending_refs[ref_obj._pending_key].created}#{field_name}")
@@ -462,6 +467,7 @@ class Tx:
         self._sources: list[WriteSourceRegistration] = []
         self._gates: list[str] = []
         self._label_counter = 0
+        self._active_labels: set[str] = set()
         self._created_labels: dict[tuple[str, str], str] = {}
         self._freshly_created: set[tuple[str, str]] = set()
         self._pending_refs: dict[str, CreatedSubject] = {}
@@ -500,27 +506,38 @@ class Tx:
             ).strip("_")[:48]
             or "s"
         )
-        return f"tx_{clean}_{self._label_counter}"
+        label = f"tx_{clean}_{self._label_counter}"
+        self._active_labels.add(label)
+        return label
 
     def _lookup_accepted_kind(self, kind: str) -> OrientSubjectKind | None:
         if kind in self._accepted_kinds:
             return self._accepted_kinds[kind]
-        from cruxible_client.contracts.get_reads import GetRequest
+        from cruxible_client.contracts.get_reads import GetBatchRequest
         from cruxible_client.contracts.subject_kinds import SubjectKind
 
         try:
-            got = self._cx._client.get(
+            batch = self._cx._client.get_batch(
                 self._cx._instance_id,
-                request=GetRequest(ref=f"SubjectKind:{kind}", detail="proof", surface="sdk"),
+                request=GetBatchRequest(
+                    refs=(f"SubjectKind:{kind}",),
+                    detail="proof",
+                    surface="sdk",
+                    subject_suggestions=False,
+                ),
             )
         except (ReadRefusalError, CruxibleError) as exc:
             if getattr(exc, "error_code", None) == "cruxible.get.ref_not_found":
                 self._accepted_kinds[kind] = None
                 return None
             raise
-        proof = got.proof
+        got = batch.results[0] if batch.results else None
+        proof = None if got is None else got.proof
         if isinstance(proof, Mapping) and isinstance(proof.get("envelope"), Mapping):
             sk = SubjectKind.model_validate(proof["envelope"])
+            if sk.identity.name != kind:
+                self._accepted_kinds[kind] = None
+                return None
             rule = sk.identity_rule
             info = OrientSubjectKind(
                 kind=kind,
@@ -541,24 +558,31 @@ class Tx:
         return out
 
     def _load_accepted_claim_types(self, wanted_predicates: Iterable[str]) -> dict[str, ClaimType]:
-        from cruxible_client.contracts.get_reads import GetRequest
+        from cruxible_client.contracts.get_reads import GetBatchRequest
 
         for pred in sorted(set(wanted_predicates)):
             if pred in self._accepted_claim_types:
                 continue
             try:
-                got = self._cx._client.get(
+                batch = self._cx._client.get_batch(
                     self._cx._instance_id,
-                    request=GetRequest(ref=f"ClaimType:{pred}", detail="proof", surface="sdk"),
+                    request=GetBatchRequest(
+                        refs=(f"ClaimType:{pred}",),
+                        detail="proof",
+                        surface="sdk",
+                        subject_suggestions=False,
+                    ),
                 )
             except (ReadRefusalError, CruxibleError) as exc:
                 if getattr(exc, "error_code", None) == "cruxible.get.ref_not_found":
                     self._accepted_claim_types[pred] = None
                     continue
                 raise
-            proof = got.proof
+            got = batch.results[0] if batch.results else None
+            proof = None if got is None else got.proof
             if isinstance(proof, Mapping) and isinstance(proof.get("envelope"), Mapping):
-                self._accepted_claim_types[pred] = ClaimType.model_validate(proof["envelope"])
+                ct = ClaimType.model_validate(proof["envelope"])
+                self._accepted_claim_types[pred] = ct if ct.predicate == pred else None
             else:
                 self._accepted_claim_types[pred] = None
         return {k: v for k, v in self._accepted_claim_types.items() if v is not None}
@@ -611,28 +635,29 @@ class Tx:
         key_parts: Sequence[CreateKeyPart],
     ) -> str | None:
         """Resolve an existing accepted Subject ID for ``tx.put()`` slot reconciliation."""
+        if key_parts:
+            filters = [{"field": kp.predicate, "eq": kp.value} for kp in key_parts]
+            try:
+                result = self._cx.query(kind, where=filters, limit=2)
+            except (ReadRefusalError, CruxibleError):
+                return None
+            matched: list[str] = []
+            for row in result.rows:
+                raw_sid = row.get("subject_id") or row.get("subject") or row.get("id")
+                if not isinstance(raw_sid, str) or not raw_sid:
+                    continue
+                sid = _bare_subject_id(kind, raw_sid) if "/" in raw_sid else raw_sid
+                if sid not in matched:
+                    matched.append(sid)
+            if len(matched) == 1 and (kind, matched[0]) not in self._freshly_created:
+                return matched[0]
+            return None
         if resolved_sid is not None:
             if (kind, resolved_sid) in self._freshly_created:
                 return None
             if self._existing_claims(kind, resolved_sid):
                 return resolved_sid
             return None
-        if len(key_parts) == 1 and isinstance(key_parts[0].value, str):
-            raw_key = key_parts[0].value
-            from cruxible_client.contracts.get_reads import GetRequest
-
-            try:
-                got = self._cx._client.get(
-                    self._cx._instance_id,
-                    request=GetRequest(ref=f"{kind}/{raw_key}", detail="summary", surface="sdk"),
-                )
-            except (ReadRefusalError, CruxibleError):
-                return None
-            ref_text = getattr(got, "ref", None)
-            if isinstance(ref_text, str) and "/" in ref_text:
-                _, existing_sid = normalize_subject_ref(ref_text)
-                if (kind, existing_sid) not in self._freshly_created:
-                    return existing_sid
         return None
 
     def schema(self, *models: type[Subject]) -> Tx:
@@ -685,6 +710,12 @@ class Tx:
 
     def _wire_value(self, info: SubjectFieldInfo, value: Any) -> Any:
         if isinstance(value, Ref):
+            if (
+                value._target is not None
+                and isinstance(value._target, CreatedSubject)
+                and value._target.created in self._active_labels
+            ):
+                return value._target
             if value._pending_key is not None and value._pending_key in self._pending_refs:
                 return self._pending_refs[value._pending_key]
             created_label = self._created_labels.get((value.kind, value.id))
@@ -754,7 +785,10 @@ class Tx:
         kind_info = self._kind_info(kind)
         evidence = self._resolve_evidence(cite)
         pins = _normalize_based_on(
-            based_on, pending_refs=self._pending_refs, created_labels=self._created_labels
+            based_on,
+            pending_refs=self._pending_refs,
+            created_labels=self._created_labels,
+            active_labels=self._active_labels,
         )
 
         target: SubjectTarget
@@ -772,7 +806,7 @@ class Tx:
                 )
                 for kf in key_infos
             )
-            existing_sid = self._resolve_existing_subject_id(kind, resolved_sid, key_parts)
+            existing_sid = self._resolve_existing_subject_id(kind, None, key_parts)
             self._changes.append(
                 CreateChange(
                     subject_kind=kind,
@@ -783,19 +817,18 @@ class Tx:
             created_target = CreatedSubject(created=label)
             target = created_target
             skip_key_preds = {kf.predicate for kf in key_infos}
-            if resolved_sid is not None:
-                self._created_labels[(kind, resolved_sid)] = label
-                if existing_sid is None:
-                    self._freshly_created.add((kind, resolved_sid))
-                returned_ref = Ref(kind, resolved_sid, target=created_target)
+            if existing_sid is not None:
+                self._created_labels[(kind, existing_sid)] = label
+                returned_ref = Ref(kind, existing_sid, target=created_target)
+                self._minted_ref_objects.append((label, returned_ref))
             else:
                 self._pending_refs[label] = created_target
                 returned_ref = Ref(kind, label, pending_key=label, target=created_target)
                 self._minted_ref_objects.append((label, returned_ref))
         elif resolved_sid is not None:
             is_minted = model.minted or (kind_info is not None and kind_info.rule == "minted")
-            existing_sid = self._resolve_existing_subject_id(kind, resolved_sid, ())
             if is_minted:
+                existing_sid = self._resolve_existing_subject_id(kind, resolved_sid, ())
                 target = f"{kind}/{resolved_sid}"
                 returned_ref = Ref(kind, resolved_sid)
             elif (
@@ -805,26 +838,31 @@ class Tx:
                 and kind_info.keys[0] != f"{kind}.id"
             ):
                 key_pred = kind_info.keys[0]
+                single_key = (CreateKeyPart(predicate=key_pred, value=resolved_sid),)
+                existing_sid = self._resolve_existing_subject_id(kind, None, single_key)
                 label = self._next_label(f"{kind}_{resolved_sid}")
                 self._changes.append(
                     CreateChange(
                         subject_kind=kind,
                         label=label,
-                        key=(CreateKeyPart(predicate=key_pred, value=resolved_sid),),
+                        key=single_key,
                     )
                 )
                 created_target = CreatedSubject(created=label)
-                self._created_labels[(kind, resolved_sid)] = label
-                if existing_sid is None:
-                    self._freshly_created.add((kind, resolved_sid))
+                if existing_sid is not None:
+                    self._created_labels[(kind, existing_sid)] = label
                 target = created_target
                 skip_key_preds.add(key_pred)
-                returned_ref = Ref(kind, resolved_sid, target=created_target)
+                returned_ref = Ref(kind, existing_sid or resolved_sid, target=created_target)
+                self._minted_ref_objects.append((label, returned_ref))
             elif (kind, resolved_sid) in self._created_labels:
+                existing_sid = self._resolve_existing_subject_id(kind, resolved_sid, ())
                 label = self._created_labels[(kind, resolved_sid)]
                 target = CreatedSubject(created=label)
                 returned_ref = Ref(kind, resolved_sid, target=target)
+                self._minted_ref_objects.append((label, returned_ref))
             else:
+                existing_sid = self._resolve_existing_subject_id(kind, resolved_sid, ())
                 label = self._next_label(f"{kind}_{resolved_sid}")
                 self._changes.append(
                     CreateChange(
@@ -839,6 +877,7 @@ class Tx:
                     self._freshly_created.add((kind, resolved_sid))
                 target = created_target
                 returned_ref = Ref(kind, resolved_sid, target=created_target)
+                self._minted_ref_objects.append((label, returned_ref))
         else:
             label = self._next_label(kind)
             self._changes.append(CreateChange(subject_kind=kind, label=label))
@@ -920,11 +959,20 @@ class Tx:
 
         if (
             isinstance(subject_id, Ref)
+            and subject_id._target is not None
+            and isinstance(subject_id._target, CreatedSubject)
+            and subject_id._target.created in self._active_labels
+        ):
+            target = subject_id._target
+            sid = None
+            out_ref = subject_id
+        elif (
+            isinstance(subject_id, Ref)
             and subject_id._pending_key is not None
             and subject_id._pending_key in self._pending_refs
         ):
-            target: SubjectTarget = self._pending_refs[subject_id._pending_key]
-            sid: str | None = None
+            target = self._pending_refs[subject_id._pending_key]
+            sid = None
             out_ref = subject_id
         else:
             sid = _bare_subject_id(kind, subject_id)
@@ -934,7 +982,10 @@ class Tx:
 
         evidence = self._resolve_evidence(cite)
         pins = _normalize_based_on(
-            based_on, pending_refs=self._pending_refs, created_labels=self._created_labels
+            based_on,
+            pending_refs=self._pending_refs,
+            created_labels=self._created_labels,
+            active_labels=self._active_labels,
         )
 
         for name, raw_val in merged.items():
@@ -1011,7 +1062,11 @@ class Tx:
 
     def _wire_raw_value(self, value: Any) -> Any:
         if isinstance(value, Ref):
-            if value._target is not None:
+            if (
+                value._target is not None
+                and isinstance(value._target, CreatedSubject)
+                and value._target.created in self._active_labels
+            ):
                 return value._target
             if value._pending_key is not None and value._pending_key in self._pending_refs:
                 return self._pending_refs[value._pending_key]
@@ -1036,7 +1091,10 @@ class Tx:
         self._ensure_open()
         evidence = self._resolve_evidence(cite)
         pins = _normalize_based_on(
-            based_on, pending_refs=self._pending_refs, created_labels=self._created_labels
+            based_on,
+            pending_refs=self._pending_refs,
+            created_labels=self._created_labels,
+            active_labels=self._active_labels,
         )
         target: SubjectTarget
         out_ref: Ref[Any]
@@ -1079,6 +1137,7 @@ class Tx:
                 created = CreatedSubject(created=label)
                 target = created
                 out_ref = Ref(kind, sid, target=created)
+                self._minted_ref_objects.append((label, out_ref))
             elif create_if_absent:
                 kind_info = self._kind_info(kind)
                 if kind_info is not None and kind_info.rule == "keys" and len(kind_info.keys) == 1:
@@ -1249,7 +1308,11 @@ class Tx:
         targets: list[str | CreatedSubject] = []
         for item in about:
             if isinstance(item, Ref):
-                if item._target is not None:
+                if (
+                    item._target is not None
+                    and isinstance(item._target, CreatedSubject)
+                    and item._target.created in self._active_labels
+                ):
                     targets.append(item._target)
                 else:
                     pending = self._pending_refs.get(str(item))
@@ -1348,8 +1411,8 @@ class Tx:
                 kind, sid = normalize_subject_ref(assigned)
                 object.__setattr__(ref_obj, "_kind", kind)
                 object.__setattr__(ref_obj, "_id", sid)
-                object.__setattr__(ref_obj, "_pending_key", None)
-                object.__setattr__(ref_obj, "_target", None)
+            object.__setattr__(ref_obj, "_pending_key", None)
+            object.__setattr__(ref_obj, "_target", None)
 
 
 def _map_status(wire_status: str) -> TxStatus:

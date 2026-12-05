@@ -68,7 +68,7 @@ Fields with 2+ live contending Claims raise `ContendedClaimError` on attribute a
 def check_mfa(scan: dict) -> Decision:
     if scan.get("ambiguous"):
         raise NeedsReview("Manual review required", code="ambiguous_scan")
-    return Decision(id=scan["id"], status="active")
+    return Decision(id=scan["id"], status="active", summary="MFA verified")
 
 with cx.tx(because="Register or succeed gate", accept="never") as tx:
     tx.gate(check_mfa, mandate="settle", expires="P30D", renew_mandate=True)

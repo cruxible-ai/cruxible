@@ -427,3 +427,93 @@ def test_pyright_checks_generated_schema_and_same_script_subject_models(tmp_path
     assert "Other" in messages
     assert "unknown_key" in messages
     assert "nonexistent" in messages
+
+
+def test_recheck2b_stub_observation_derivation_and_shared_predicate_defaults() -> None:
+    """Re-Check 2B P1 #6 & #7: no invented default_role on obs/deriv; defaults match shared pred."""
+    from cruxible_client.authoring.schema import subject_schema_inputs
+    from cruxible_client.authoring.schema_stub import render_schema_stub
+    from cruxible_client.contracts.claim_type_inputs import (
+        ClaimTypeInputRecord,
+        lower_claim_type_input,
+    )
+    from cruxible_client.contracts.orient import OrientSubjectKind
+
+    obs_ct = lower_claim_type_input(
+        ClaimTypeInputRecord(
+            predicate="sensor.reading",
+            cardinality="one",
+            allowed_subject_kinds=("sensor",),
+            permitted_roles=("observation",),
+            evidence_requirement="self",
+            description="Observed reading",
+        ),
+        tree={},
+    )
+    obs_cap_ct = lower_claim_type_input(
+        ClaimTypeInputRecord(
+            predicate="sensor.captured_reading",
+            cardinality="one",
+            allowed_subject_kinds=("sensor",),
+            permitted_roles=("observation",),
+            evidence=("sensor.raw_scan",),
+            description="Captured observation",
+        ),
+        tree={},
+    )
+    deriv_ct = lower_claim_type_input(
+        ClaimTypeInputRecord(
+            predicate="sensor.score",
+            cardinality="one",
+            allowed_subject_kinds=("sensor",),
+            permitted_roles=("derivation",),
+            description="Derived score",
+        ),
+        tree={},
+    )
+    assert obs_ct.default_role is None
+    assert obs_cap_ct.default_role is None
+    assert deriv_ct.default_role is None
+
+    rendered = render_schema_stub(
+        (
+            obs_ct.model_dump(mode="json"),
+            obs_cap_ct.model_dump(mode="json"),
+            deriv_ct.model_dump(mode="json"),
+        ),
+        subject_kinds=(OrientSubjectKind(kind="sensor", rule="keys", keys=("sensor.id",)),),
+    )
+    assert 'role="observation"' not in rendered
+    assert 'role="derivation"' not in rendered
+    ns: dict[str, object] = {}
+    exec(rendered, ns)
+    reapplied = subject_schema_inputs(
+        (ns["Sensor"],),
+        existing_kinds={
+            "sensor": OrientSubjectKind(kind="sensor", rule="keys", keys=("sensor.id",))
+        },
+        existing_claim_types={
+            "sensor.reading": obs_ct,
+            "sensor.captured_reading": obs_cap_ct,
+            "sensor.score": deriv_ct,
+        },
+    )
+    assert reapplied == []
+
+    # P1 #7: shared predicate agreement compares lowered defaults (explicit vs implicit evidence).
+    class Alpha(Subject):
+        kind: ClassVar[str] = "sp.alpha"
+        tag: Annotated[str, Field(predicate="sp.shared.tag")]
+
+    class Beta(Subject):
+        kind: ClassVar[str] = "sp.beta"
+        tag: Annotated[
+            str,
+            Field(predicate="sp.shared.tag", evidence="self", canonical_form=("nfc", "trim")),
+        ]
+
+    members = subject_schema_inputs((Alpha, Beta))
+    ct_members = [m for m in members if getattr(m, "kind", None) == "claim_type"]
+    shared = [m for m in ct_members if m.claim_type.predicate == "sp.shared.tag"]
+    assert len(shared) == 1
+    assert set(shared[0].claim_type.allowed_subject_kinds) == {"sp.alpha", "sp.beta"}

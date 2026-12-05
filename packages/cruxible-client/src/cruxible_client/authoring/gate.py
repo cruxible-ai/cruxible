@@ -599,7 +599,12 @@ class GateFunction(Generic[P, R]):
             kind = model.subject_kind()
             rec_name = _default_record_set_name(kind)
             if rec_name in used:
-                rec_name = kind.replace(".", "_")
+                base = kind.replace(".", "_")
+                rec_name = base
+                idx = 2
+                while rec_name in used:
+                    rec_name = f"{base}_{idx}"
+                    idx += 1
             used.add(rec_name)
             mapping[kind] = rec_name
         return mapping

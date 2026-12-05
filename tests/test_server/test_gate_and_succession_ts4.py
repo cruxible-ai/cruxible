@@ -356,6 +356,10 @@ def test_review1b_gate_colliding_output_names_and_readme_example() -> None:
     """Review 1B P2 #2 & P2 #3: colliding output record sets match; README example runs."""
     from cruxible_client import NeedsReview, gate
 
+    class OpsSecTicket(Subject):
+        kind: ClassVar[str] = "ops.sec_ticket"
+        title: str
+
     class OpsTicket(Subject):
         kind: ClassVar[str] = "ops.ticket"
         title: str
@@ -365,16 +369,21 @@ def test_review1b_gate_colliding_output_names_and_readme_example() -> None:
         title: str
 
     @gate("dual.tickets")
-    def emit_both(raw: dict[str, Any]) -> list[OpsTicket | SecTicket]:
+    def emit_both(raw: dict[str, Any]) -> list[OpsSecTicket | OpsTicket | SecTicket]:
         del raw
-        return [OpsTicket(id="o1", title="ops"), SecTicket(id="s1", title="sec")]
+        return [
+            OpsSecTicket(id="os1", title="ops-sec"),
+            OpsTicket(id="o1", title="ops"),
+            SecTicket(id="s1", title="sec"),
+        ]
 
     rs_map = emit_both._output_record_set_names()  # noqa: SLF001
-    assert len(set(rs_map.values())) == 2
+    assert len(set(rs_map.values())) == 3
     records, outcome = emit_both.invoke({})
     assert outcome.status == "settled"
     assert records is not None
     assert set(records.keys()) == set(rs_map.values())
+    assert len(records[rs_map["ops.sec_ticket"]]) == 1
     assert len(records[rs_map["ops.ticket"]]) == 1
     assert len(records[rs_map["sec.ticket"]]) == 1
 
@@ -382,12 +391,13 @@ def test_review1b_gate_colliding_output_names_and_readme_example() -> None:
     class ReadmeDecision(Subject):
         kind: ClassVar[str] = "sec.decision"
         status: Literal["active", "waived"]
+        summary: str
 
     @gate(name="sec.check_mfa")
     def check_mfa(scan: dict[str, Any]) -> ReadmeDecision:
         if scan.get("ambiguous"):
             raise NeedsReview("Manual review required", code="ambiguous_scan")
-        return ReadmeDecision(id=scan["id"], status="active")
+        return ReadmeDecision(id=scan["id"], status="active", summary="MFA verified")
 
     rec_ok, out_ok = check_mfa.invoke({"id": "d1", "ambiguous": False})
     assert out_ok.status == "settled" and rec_ok is not None

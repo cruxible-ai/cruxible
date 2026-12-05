@@ -1136,14 +1136,24 @@ def _claim_type_matches(
 
 
 def _shared_predicate_signature(info: SubjectFieldInfo) -> tuple[Any, ...]:
+    permitted_roles = tuple(info.spec.permitted_roles or (info.spec.role or "normative",))
+    evidence = info.spec.evidence or (
+        "captured" if set(permitted_roles) == {"observation"} else "self"
+    )
+    default_cf: tuple[str, ...] = (
+        ("nfc", "trim") if info.field_type.kind in {"string", "enum", "enum_of"} else ()
+    )
+    canonical_form = (
+        tuple(info.spec.canonical_form) if info.spec.canonical_form is not None else default_cf
+    )
     return (
         info.cardinality,
         info.field_type.model_dump(mode="json"),
         info.spec.role,
-        info.spec.permitted_roles,
-        info.spec.evidence,
-        info.spec.canonical_form,
-        info.spec.referent_sensitivity,
+        permitted_roles,
+        evidence,
+        canonical_form,
+        info.spec.referent_sensitivity or "identity",
     )
 
 
@@ -1252,13 +1262,14 @@ def subject_schema_inputs(
         emitted_predicates.add(predicate)
         group = grouped_fields[predicate]
         first_kind, first_info = group[0]
-        first_sig = _shared_predicate_signature(first_info)
-        for other_kind, other_info in group[1:]:
-            if _shared_predicate_signature(other_info) != first_sig:
-                raise SchemaDefinitionError(
-                    f"shared predicate {predicate!r} declared with incompatible definitions on "
-                    f"{first_kind!r} and {other_kind!r}"
-                )
+        if len(group) > 1:
+            first_sig = _shared_predicate_signature(first_info)
+            for other_kind, other_info in group[1:]:
+                if _shared_predicate_signature(other_info) != first_sig:
+                    raise SchemaDefinitionError(
+                        f"shared predicate {predicate!r} declared with incompatible definitions on "
+                        f"{first_kind!r} and {other_kind!r}"
+                    )
         declared_kinds = tuple(sorted({k for k, _ in group}))
         explicit_descriptions = [
             info.spec.description for _, info in group if info.spec.description is not None

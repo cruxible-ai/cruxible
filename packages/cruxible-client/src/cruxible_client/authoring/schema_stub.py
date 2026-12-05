@@ -278,18 +278,16 @@ def render_schema_stub(
             if ct.predicate in key_preds:
                 key_field_names.append(attr)
                 field_kwargs.insert(0, "key=True")
-            effective_role = ct.default_role or (
-                ct.permitted_roles[0] if len(ct.permitted_roles) == 1 else None
-            )
-            if effective_role is not None and effective_role != "normative":
-                field_kwargs.append(f"role={json.dumps(effective_role)}")
-            implicit_permitted = (effective_role,) if effective_role is not None else ("normative",)
+            if ct.default_role is not None:
+                field_kwargs.append(f"role={json.dumps(ct.default_role)}")
+            implicit_permitted = (ct.default_role or "normative",)
             if tuple(ct.permitted_roles) != implicit_permitted:
                 roles_tuple = ", ".join(json.dumps(r) for r in ct.permitted_roles)
                 if len(ct.permitted_roles) == 1:
                     roles_tuple += ","
                 field_kwargs.append(f"permitted_roles=({roles_tuple})")
-            if ct.evidence_requirement != "self":
+            implicit_evidence = "captured" if set(ct.permitted_roles) == {"observation"} else "self"
+            if ct.evidence_requirement != implicit_evidence:
                 field_kwargs.append(f"evidence={json.dumps(ct.evidence_requirement)}")
             default_cf = ("nfc", "trim") if isinstance(ct.value, (StringType, EnumType)) else ()
             if tuple(ct.canonical_form) != default_cf:

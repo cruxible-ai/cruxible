@@ -1111,7 +1111,9 @@ def _resolve_typed(
     if kind == "note":
         return _resolve_note(projection, name.removeprefix("Note:"), ref=ref, surface=surface)
     if kind == "claim_type":
-        return _resolve_claim_type(projection, name, ref=ref, surface=surface)
+        return _resolve_claim_type(
+            projection, name, ref=ref, surface=surface, suggestions=subject_suggestions
+        )
     if kind == "provider":
         return _resolve_provider(projection, name, ref=ref)
     if kind == "contract":
@@ -1130,11 +1132,12 @@ def _resolve_typed(
     row = _envelope(projection, identity)
     if row is not None:
         return ResolvedRef(kind, row.identity, _display(kind, row.identity), row.path)
-    if kind == "subject" and not subject_suggestions:
-        # World supplies its own AbsentSubject repair. Identity/alias/key
-        # resolution above already established absence; do not enumerate the
-        # instance just to compute names that this caller will discard.
-        raise _not_found("Subject", ref, (), surface=surface)
+    if kind in {"subject", "subject_kind"} and not subject_suggestions:
+        # SDK-internal exact lookup: identity/alias/key resolution above already
+        # established absence; do not enumerate the instance just to compute
+        # nearest-name suggestions that this caller will discard.
+        label = "Subject" if kind == "subject" else "SubjectKind"
+        raise _not_found(label, ref, (), surface=surface)
     names = _names_of(projection, kind)
     if kind == "subject":
         match = _SUBJECT.fullmatch(name)
@@ -1412,13 +1415,20 @@ def _predicates_ending_in(projection: Any, name: str) -> list[str]:
 
 
 def _resolve_claim_type(
-    projection: Any, name: str, *, ref: str, surface: ReadSurface
+    projection: Any,
+    name: str,
+    *,
+    ref: str,
+    surface: ReadSurface,
+    suggestions: bool = True,
 ) -> ResolvedRef:
     row = _envelope(projection, f"ClaimType:{name}")
     if row is not None:
         return ResolvedRef(
             "claim_type", row.identity, _display("claim_type", row.identity), row.path
         )
+    if not suggestions:
+        raise _not_found("ClaimType", ref, (), surface=surface)
     leaf = _predicates_ending_in(projection, name)
     if len(leaf) == 1:
         identity = f"ClaimType:{leaf[0]}"

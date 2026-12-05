@@ -318,3 +318,71 @@ def test_review1b_put_clears_optional_and_many_list_prefix_proof_verdict_dry_run
         tx3.schema(Mitigation)
         tx3.put(Mitigation(id="m2", owner="secops", active=False), cite=cite("policy.md:3"))
     assert tx3.receipt is not None and tx3.receipt.status == "accepted"
+
+
+def test_recheck2b_keyed_put_isolation_reused_ref_and_exact_claim_type_lookup(
+    playbill_http, tmp_path: Path
+) -> None:
+    """Re-Check 2B P1 #3, #10, #11: key-based put reconciliation, cross-tx Ref, exact lookup."""
+    ws = tmp_path / "ws"
+    ws.mkdir(parents=True)
+    (ws / "notes.md").write_text("# Notes\n\nRecord note.\n", encoding="utf-8")
+    client, instance_id, _key = playbill_http
+    cx = _make_sdk(client, instance_id, ws)
+
+    class KeyedItem(Subject):
+        kind: ClassVar[str] = "rc2b.item"
+        slug: Annotated[str, Field(key=True)]
+        note: str | None = None
+
+    class CompositeItem(Subject):
+        kind: ClassVar[str] = "rc2b.comp"
+        key: ClassVar[tuple[str, ...]] = ("org", "slug")
+        org: str
+        slug: str
+        note: str | None = None
+
+    class OpsTicket(Subject):
+        kind: ClassVar[str] = "ops.ticket"
+        name: str
+
+    class PlainTicket(Subject):
+        kind: ClassVar[str] = "ticket"
+        name: str
+
+    with cx.tx(because="Seed keyed and composite items") as tx1:
+        tx1.schema(KeyedItem, CompositeItem, OpsTicket)
+        item_a = tx1.put(KeyedItem(slug="a", note="keep-a"), cite=cite("notes.md:3"))
+        item_b = tx1.put(KeyedItem(slug="b", note="drop-b"), cite=cite("notes.md:3"))
+        tx1.put(
+            CompositeItem(org="acme", slug="x", note="drop-comp"),
+            cite=cite("notes.md:3"),
+        )
+        t_ops = tx1.put(OpsTicket(id="t1", name="ops-one"), cite=cite("notes.md:3"))
+    assert tx1.receipt is not None and tx1.receipt.status == "accepted"
+    assert item_a.id == "a" and item_b.id == "b"
+
+    # P1 #3: passing id="a" with slug="b" must reconcile slug="b", leaving slug="a" untouched.
+    with cx.tx(because="Clear note on slug=b and composite item") as tx2:
+        tx2.put(KeyedItem(id="a", slug="b", note=None), cite=cite("notes.md:3"))
+        tx2.put(CompositeItem(org="acme", slug="x", note=None), cite=cite("notes.md:3"))
+    assert tx2.receipt is not None and tx2.receipt.status == "accepted"
+    assert cx.get(KeyedItem, "a").note == "keep-a"
+    assert cx.get(KeyedItem, "b").note is None
+    comp_rows = cx.list(CompositeItem)
+    assert len(comp_rows) == 1 and comp_rows[0].note is None
+
+    # P1 #10: reusing an explicit-ID Ref returned by an earlier tx in based_on=(ref, field).
+    with cx.tx(because="Reuse prior tx Ref in based_on") as tx3:
+        tx3.put(
+            OpsTicket(id="t2", name="ops-two"),
+            cite=cite("notes.md:3"),
+            based_on=[(t_ops, "name")],
+        )
+    assert tx3.receipt is not None and tx3.receipt.status == "accepted"
+
+    # P1 #11: ops.ticket.name must NOT satisfy exact lookup for distinct ticket.name.
+    with cx.tx(because="Register distinct ticket kind despite ops.ticket.name") as tx4:
+        tx4.schema(PlainTicket)
+    assert tx4.receipt is not None and tx4.receipt.status == "accepted"
+    assert tx4.receipt.definitions >= 2
