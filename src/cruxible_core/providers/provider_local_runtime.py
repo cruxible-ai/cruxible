@@ -169,6 +169,78 @@ class ProviderMaterializationLinkV3(BaseModel):
         return value
 
 
+_RUNTIME_DOMAIN_TAG = "cruxible.provider.runtime.v1"
+_RUNTIME_DIR_MODE = 0o500
+_RUNTIME_INTERPRETER_MODE = 0o500
+_RUNTIME_LIBRARY_MODE = 0o400
+_MAX_SYMLINK_HOPS = 40
+
+
+def _runtime_domain_digest(domain_tag: str, preimage: Mapping[str, object]) -> str:
+    hasher = hashlib.sha256()
+    hasher.update(domain_tag.encode("utf-8"))
+    hasher.update(b"\x00")
+    hasher.update(canonical_bytes(preimage))
+    return f"sha256:{hasher.hexdigest()}"
+
+
+class ProviderSharedRuntimePinV1(BaseModel):
+    """Per-environment commitment binding one venv symlink to a shared runtime."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    digest: str
+    interpreter: str
+    link_path: str
+    target: str
+    files: tuple[ProviderMaterializationSealFileV2, ...]
+    links: tuple[ProviderMaterializationLinkV3, ...]
+
+    @field_validator("digest")
+    @classmethod
+    def _digest(cls, value: str) -> str:
+        Sha256Value.from_tagged(value)
+        return value
+
+    @field_validator("interpreter", "link_path")
+    @classmethod
+    def _rel_path(cls, value: str) -> str:
+        return ProviderMaterializationSealFileV2._path(value)
+
+    @field_validator("target")
+    @classmethod
+    def _target(cls, value: str) -> str:
+        return ProviderMaterializationLinkV3._target(value)
+
+    @model_validator(mode="after")
+    def _inventory(self) -> ProviderSharedRuntimePinV1:
+        file_paths = tuple(item.path for item in self.files)
+        if file_paths != tuple(sorted(set(file_paths), key=str.encode)):
+            raise ValueError("shared runtime files must be byte-sorted and unique")
+        link_paths = tuple(item.path for item in self.links)
+        if link_paths != tuple(sorted(set(link_paths), key=str.encode)) or set(
+            link_paths
+        ).intersection(file_paths):
+            raise ValueError("shared runtime links must be sorted, unique and separate from files")
+        if self.interpreter not in file_paths:
+            raise ValueError("shared runtime interpreter must appear in runtime files")
+        expected = _runtime_domain_digest(
+            _RUNTIME_DOMAIN_TAG,
+            {
+                "interpreter": self.interpreter,
+                "files": [item.model_dump(mode="json") for item in self.files],
+                "links": [item.model_dump(mode="json") for item in self.links],
+            },
+        )
+        if self.digest != expected:
+            raise ValueError("shared runtime digest does not match runtime inventory")
+        return self
+
+    @property
+    def dirname(self) -> str:
+        return self.digest.replace(":", "-")
+
+
 class ProviderMaterializationSealV3(ProviderMaterializationSealV2):
     """Whole-installation inventory, checked at preparation rather than invocation."""
 
@@ -182,6 +254,21 @@ class ProviderMaterializationSealV3(ProviderMaterializationSealV2):
             item.path for item in self.files
         ):
             raise ValueError("installation links must be sorted, unique and separate from files")
+        return self
+
+
+class ProviderMaterializationSealV4(ProviderMaterializationSealV3):
+    """Whole-installation inventory with one pinned external shared runtime symlink."""
+
+    tag: Literal["cruxible.provider.seal.v4"]  # type: ignore[assignment]
+    runtime: ProviderSharedRuntimePinV1
+
+    @model_validator(mode="after")
+    def _runtime_disjoint(self) -> ProviderMaterializationSealV4:
+        if self.runtime.link_path in {item.path for item in self.files} or (
+            self.runtime.link_path in {item.path for item in self.links}
+        ):
+            raise ValueError("runtime link_path must be disjoint from seal files and links")
         return self
 
 
@@ -246,17 +333,199 @@ def verification_format_upgrade(
     )
 
 
+def _relative_entry_in_env(root: Path, entry: Path) -> str:
+    """Return ``entry`` relative to ``root``, preserving a final symlink leaf."""
+
+    if entry.name in {"", ".", ".."}:
+        raise ValueError("installation path leaf is invalid")
+    parent = entry.parent.resolve(strict=False)
+    if not parent.is_relative_to(root):
+        raise ValueError("installation paths escape the environment")
+    return (parent / entry.name).relative_to(root).as_posix()
+
+
+def _read_regular_single_link_bytes(path: Path, *, label: str) -> bytes:
+    """Open ``path`` with ``O_NOFOLLOW | O_NONBLOCK`` and verify single-link regular file."""
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{label} is not a regular file")
+        if st.st_nlink != 1:
+            raise ValueError(f"{label} must not share hard links")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            return handle.read()
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _verify_env_internal_symlink(
+    root: Path,
+    entry: Path,
+    *,
+    runtime_link: str | None,
+    resolved_runtime_interpreter: Path | None,
+) -> str:
+    """Validate that a symlink stays inside ``root`` (or aliases the single v4 runtime link)."""
+
+    raw_target = os.readlink(entry)
+    if (
+        not raw_target
+        or Path(raw_target).is_absolute()
+        or "\\" in raw_target
+        or "\x00" in raw_target
+    ):
+        raise ValueError("installation links must be relative")
+    current = entry
+    seen: set[Path] = set()
+    for _ in range(_MAX_SYMLINK_HOPS):
+        if current in seen:
+            raise ValueError("installation link contains a symlink cycle")
+        seen.add(current)
+        hop = os.readlink(current)
+        if not hop or Path(hop).is_absolute() or "\\" in hop or "\x00" in hop:
+            raise ValueError("installation link escapes the environment")
+        next_path = Path(os.path.normpath(os.path.join(current.parent, hop)))
+        if not next_path.is_relative_to(root):
+            raise ValueError("installation link escapes the environment")
+        rel_next = next_path.relative_to(root).as_posix()
+        if runtime_link is not None and rel_next == runtime_link:
+            if resolved_runtime_interpreter is None or (
+                next_path.resolve(strict=True) != resolved_runtime_interpreter
+            ):
+                raise ValueError("installation alias link resolves outside pinned shared runtime")
+            return raw_target
+        if next_path.is_symlink():
+            current = next_path
+            continue
+        resolved = next_path.resolve(strict=True)
+        if not resolved.is_relative_to(root):
+            raise ValueError("installation link escapes the environment")
+        return raw_target
+    raise ValueError("installation link exceeds maximum symlink depth")
+
+
+def _verify_v4_shared_runtime(
+    root: Path,
+    runtime: ProviderSharedRuntimePinV1,
+    *,
+    shared_runtime_dir: Path | None,
+) -> Path:
+    """Verify the single v4 external symlink and the shared read-only runtime inventory."""
+
+    if shared_runtime_dir is None:
+        raise ValueError("v4 shared runtime verification requires an explicit shared_runtime_dir")
+    trusted_store = shared_runtime_dir.resolve(strict=True)
+    if not trusted_store.is_dir():
+        raise ValueError("shared runtime store is not a directory")
+    store_stat = trusted_store.lstat()
+    if store_stat.st_uid != os.getuid() or (store_stat.st_mode & 0o077):
+        raise ValueError("shared runtime store has unsafe ownership or permissions")
+
+    link_path = root / runtime.link_path
+    if not link_path.is_symlink():
+        raise ValueError("sealed runtime link_path is missing or not a symlink")
+    if os.readlink(link_path) != runtime.target:
+        raise ValueError("sealed runtime symlink target differs from execution seal")
+    resolved_interpreter = link_path.resolve(strict=True)
+    lexical_target = Path(os.path.normpath(os.path.join(link_path.parent, runtime.target)))
+    if lexical_target != resolved_interpreter:
+        raise ValueError("sealed runtime link must not traverse an intermediate symlink")
+
+    interp_parts = tuple(runtime.interpreter.split("/"))
+    if len(resolved_interpreter.parts) <= len(interp_parts) or (
+        resolved_interpreter.parts[-len(interp_parts) :] != interp_parts
+    ):
+        raise ValueError("sealed runtime interpreter path differs from declared relative path")
+    runtime_root = resolved_interpreter
+    for _ in interp_parts:
+        runtime_root = runtime_root.parent
+    expected_root = trusted_store / runtime.dirname
+    if runtime_root != expected_root or not runtime_root.is_dir() or runtime_root.is_symlink():
+        raise ValueError("sealed shared runtime lies outside the trusted shared runtime store")
+
+    root_stat = runtime_root.lstat()
+    if root_stat.st_uid != os.getuid() or stat.S_IMODE(root_stat.st_mode) != _RUNTIME_DIR_MODE:
+        raise ValueError("shared runtime root has unexpected ownership or permissions")
+
+    observed_files: set[str] = set()
+    observed_links: dict[str, str] = {}
+    for current_dir, dirnames, filenames in os.walk(runtime_root, followlinks=False):
+        current_path = Path(current_dir)
+        for name in sorted(dirnames):
+            entry = current_path / name
+            st = entry.lstat()
+            if stat.S_ISLNK(st.st_mode):
+                observed_links[entry.relative_to(runtime_root).as_posix()] = (
+                    _verify_env_internal_symlink(
+                        runtime_root,
+                        entry,
+                        runtime_link=None,
+                        resolved_runtime_interpreter=None,
+                    )
+                )
+            elif stat.S_ISDIR(st.st_mode):
+                if st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != _RUNTIME_DIR_MODE:
+                    raise ValueError("shared runtime directory has unexpected permissions")
+            else:
+                raise ValueError("shared runtime contains a special file")
+        for name in sorted(filenames):
+            entry = current_path / name
+            rel = entry.relative_to(runtime_root).as_posix()
+            st = entry.lstat()
+            if stat.S_ISLNK(st.st_mode):
+                observed_links[rel] = _verify_env_internal_symlink(
+                    runtime_root,
+                    entry,
+                    runtime_link=None,
+                    resolved_runtime_interpreter=None,
+                )
+            elif stat.S_ISREG(st.st_mode):
+                if st.st_nlink != 1:
+                    raise ValueError("shared runtime files must not share hard links")
+                if st.st_uid != os.getuid():
+                    raise ValueError("shared runtime file is not owned by the current user")
+                observed_files.add(rel)
+            else:
+                raise ValueError("shared runtime contains a special file")
+
+    if observed_files != {item.path for item in runtime.files} or observed_links != {
+        item.path: item.target for item in runtime.links
+    }:
+        raise ValueError("shared runtime inventory coverage differs from execution seal")
+
+    # Verify digests before file permissions so byte tampering reports digest mismatch.
+    for item in runtime.files:
+        file_path = runtime_root / item.path
+        if _sha256(_read_regular_single_link_bytes(file_path, label=item.path)) != item.sha256:
+            raise ValueError("shared runtime file digest does not reproduce")
+    for item in runtime.files:
+        file_path = runtime_root / item.path
+        expected_mode = (
+            _RUNTIME_INTERPRETER_MODE if item.path == runtime.interpreter else _RUNTIME_LIBRARY_MODE
+        )
+        if stat.S_IMODE(file_path.lstat().st_mode) != expected_mode:
+            raise ValueError("shared runtime file permissions differ from read-only contract")
+    return resolved_interpreter
+
+
 def _portable_deployment_identity(deployment: LocalProviderDeploymentV1) -> str:
     root = deployment.environment_path.resolve()
     try:
         paths = {
-            name: getattr(deployment, name).resolve().relative_to(root).as_posix()
-            for name in (
-                "distribution_path",
-                "lock_path",
-                "environment_manifest_path",
-                "interpreter_path",
-            )
+            "distribution_path": deployment.distribution_path.resolve()
+            .relative_to(root)
+            .as_posix(),
+            "lock_path": deployment.lock_path.resolve().relative_to(root).as_posix(),
+            "environment_manifest_path": deployment.environment_manifest_path.resolve()
+            .relative_to(root)
+            .as_posix(),
+            "interpreter_path": _relative_entry_in_env(root, deployment.interpreter_path),
         }
     except ValueError as exc:
         raise ProviderLocalRuntimeRefused(
@@ -295,6 +564,8 @@ def _deployment_identity(deployment: LocalProviderDeploymentV1) -> str:
 def verify_provider_installation(
     provider: Provider,
     deployment: LocalProviderDeploymentV1,
+    *,
+    shared_runtime_dir: Path | None = None,
 ) -> ProviderInstallationVerificationV2:
     """Explicit install/reverify operation. It is never invoked by the run binder."""
     payload = provider.runtime_artifact
@@ -312,14 +583,21 @@ def verify_provider_installation(
     try:
         root = deployment.environment_path.resolve(strict=True)
         seal_path = deployment.environment_manifest_path.resolve(strict=True)
-        interpreter = deployment.interpreter_path.resolve(strict=True)
-        if not seal_path.is_relative_to(root) or not interpreter.is_relative_to(root):
+        if not seal_path.is_relative_to(root):
             raise ValueError("installation paths escape the environment")
-        raw = seal_path.read_bytes()
+        interpreter_rel = _relative_entry_in_env(root, deployment.interpreter_path)
+        raw = _read_regular_single_link_bytes(seal_path, label="execution seal")
         parsed = json.loads(raw)
-        if canonical_bytes(parsed) != raw:
+        if not isinstance(parsed, dict) or canonical_bytes(parsed) != raw:
             raise ValueError("installation inventory is not canonical")
-        seal = ProviderMaterializationSealV3.model_validate(parsed)
+        seal_tag = parsed.get("tag")
+        seal: ProviderMaterializationSealV3 | ProviderMaterializationSealV4
+        if seal_tag == "cruxible.provider.seal.v3":
+            seal = ProviderMaterializationSealV3.model_validate(parsed)
+        elif seal_tag == "cruxible.provider.seal.v4":
+            seal = ProviderMaterializationSealV4.model_validate(parsed)
+        else:
+            raise ValueError(f"unsupported installation seal tag {seal_tag!r}")
         if (
             seal.materialization_digest
             != local.materialization_digests[deployment.environment_pin_key]
@@ -330,31 +608,92 @@ def verify_provider_installation(
             != payload.distribution.version
         ):
             raise ValueError("installation inventory differs from pinned artifacts")
+
+        runtime_link: str | None = None
+        resolved_runtime_interpreter: Path | None = None
+        if isinstance(seal, ProviderMaterializationSealV4):
+            runtime_link = seal.runtime.link_path
+            resolved_runtime_interpreter = _verify_v4_shared_runtime(
+                root,
+                seal.runtime,
+                shared_runtime_dir=shared_runtime_dir,
+            )
+
         observed_files: set[str] = set()
         observed_links: dict[str, str] = {}
-        for path in root.rglob("*"):
-            if path == seal_path or path == root / ".cruxible-seal.json":
-                continue
-            relative = path.relative_to(root).as_posix()
-            if path.is_symlink():
-                if not path.resolve(strict=True).is_relative_to(root):
-                    raise ValueError("installation link escapes the environment")
-                observed_links[relative] = path.readlink().as_posix()
-            elif path.is_file():
-                if path.stat().st_nlink != 1:
-                    raise ValueError("installation files must not share mutable hard links")
-                observed_files.add(relative)
-            elif not path.is_dir():
-                raise ValueError("installation contains a special file")
+        saw_runtime_link = False
+        for current_dir, dirnames, filenames in os.walk(root, followlinks=False):
+            current_path = Path(current_dir)
+            for name in sorted(dirnames):
+                path = current_path / name
+                st = path.lstat()
+                if stat.S_ISLNK(st.st_mode):
+                    rel = path.relative_to(root).as_posix()
+                    observed_links[rel] = _verify_env_internal_symlink(
+                        root,
+                        path,
+                        runtime_link=runtime_link,
+                        resolved_runtime_interpreter=resolved_runtime_interpreter,
+                    )
+                elif not stat.S_ISDIR(st.st_mode):
+                    raise ValueError("installation contains a special file")
+            for name in sorted(filenames):
+                path = current_path / name
+                if path == seal_path or path == root / ".cruxible-seal.json":
+                    meta_st = path.lstat()
+                    if not stat.S_ISREG(meta_st.st_mode) or meta_st.st_nlink != 1:
+                        raise ValueError("seal file must be a singly-linked regular file")
+                    continue
+                relative = path.relative_to(root).as_posix()
+                st = path.lstat()
+                if stat.S_ISLNK(st.st_mode):
+                    if runtime_link is not None and relative == runtime_link:
+                        assert isinstance(seal, ProviderMaterializationSealV4)
+                        if (
+                            os.readlink(path) != seal.runtime.target
+                            or path.resolve(strict=True) != resolved_runtime_interpreter
+                        ):
+                            raise ValueError("sealed runtime link differs from execution seal")
+                        saw_runtime_link = True
+                        continue
+                    observed_links[relative] = _verify_env_internal_symlink(
+                        root,
+                        path,
+                        runtime_link=runtime_link,
+                        resolved_runtime_interpreter=resolved_runtime_interpreter,
+                    )
+                elif stat.S_ISREG(st.st_mode):
+                    if st.st_nlink != 1:
+                        raise ValueError("installation files must not share mutable hard links")
+                    observed_files.add(relative)
+                else:
+                    raise ValueError("installation contains a special file")
+
+        if isinstance(seal, ProviderMaterializationSealV4) and not saw_runtime_link:
+            raise ValueError("sealed runtime link_path is absent from the environment")
         if observed_files != {item.path for item in seal.files} or observed_links != {
             item.path: item.target for item in seal.links
         }:
             raise ValueError("installation inventory coverage differs from environment")
         for item in seal.files:
-            if _sha256((root / item.path).read_bytes()) != item.sha256:
+            if (
+                _sha256(_read_regular_single_link_bytes(root / item.path, label=item.path))
+                != item.sha256
+            ):
                 raise ValueError("installation file digest does not reproduce")
-        if interpreter.relative_to(root).as_posix() not in observed_files:
-            raise ValueError("interpreter is absent from the file inventory")
+        if isinstance(seal, ProviderMaterializationSealV4):
+            if interpreter_rel != seal.runtime.link_path:
+                if (
+                    interpreter_rel not in observed_links
+                    or (root / interpreter_rel).resolve(strict=True) != resolved_runtime_interpreter
+                ):
+                    raise ValueError("interpreter does not target the pinned shared runtime")
+        else:
+            interpreter = deployment.interpreter_path.resolve(strict=True)
+            if not interpreter.is_relative_to(root):
+                raise ValueError("installation paths escape the environment")
+            if interpreter.relative_to(root).as_posix() not in observed_files:
+                raise ValueError("interpreter is absent from the file inventory")
         entrypoints = tuple(sorted({item.entrypoint for item in provider.implementations}))
         for entrypoint in (*entrypoints, "cruxible_provider_runtime.child:main"):
             module = entrypoint.partition(":")[0].replace(".", "/")

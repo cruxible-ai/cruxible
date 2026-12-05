@@ -1128,8 +1128,11 @@ def _prepare_installation(
                 expected_build.lock_sha256,
             )
         deployment = operator._deployment(configured)
+        shared_runtime_dir = operator.state_root / "provider-environments" / "runtimes"
         if request.reverify:
-            verified = verify_provider_installation(provider, deployment)
+            verified = verify_provider_installation(
+                provider, deployment, shared_runtime_dir=shared_runtime_dir
+            )
             if verified != configured.installation_verification:
                 if not verification_format_upgrade(configured.installation_verification, verified):
                     raise ConfigError("re-verification differs from retained installation")
@@ -1165,7 +1168,10 @@ def _prepare_installation(
                 offline=request.offline,
             )
         document, provider, deployment = prepared.document, prepared.provider, prepared.deployment
-        verification = verify_provider_installation(provider, deployment)
+        shared_runtime_dir = operator.state_root / "provider-environments" / "runtimes"
+        verification = verify_provider_installation(
+            provider, deployment, shared_runtime_dir=shared_runtime_dir
+        )
         deployment = replace(deployment, installation_verification=verification)
         configured = ProviderDeploymentConfigV1.model_validate(
             dict(

@@ -225,3 +225,240 @@ def test_portable_identity_refuses_paths_outside_installation(installation, tmp_
             provider,
             replace(deployment, installation_verification=verified, distribution_path=outside),
         )
+
+
+def test_v4_shared_runtime_verification_operator_reload_and_tampering(tmp_path: Path) -> None:
+    import os
+
+    from cruxible_core.providers.provider_local_runtime import _runtime_domain_digest
+    from cruxible_core.runtime.provider_runtime import (
+        ProviderDeploymentConfigV1,
+        ProviderRuntimeOperator,
+    )
+
+    state_root = tmp_path.resolve() / "state"
+    runtimes_dir = state_root / "provider-environments" / "runtimes"
+    runtimes_dir.mkdir(parents=True, mode=0o700)
+    os.chmod(runtimes_dir, 0o700)
+
+    interp_bytes = b"shared-python-binary"
+    lib_bytes = b"shared-libpython-bytes"
+    rt_files = [
+        {"path": "bin/python3.12", "sha256": digest(interp_bytes)},
+        {"path": "lib/libpython3.12.dylib", "sha256": digest(lib_bytes)},
+    ]
+    rt_digest = _runtime_domain_digest(
+        "cruxible.provider.runtime.v1",
+        {"interpreter": "bin/python3.12", "files": rt_files, "links": []},
+    )
+    rt_root = runtimes_dir / rt_digest.replace(":", "-")
+    (rt_root / "bin").mkdir(parents=True)
+    (rt_root / "lib").mkdir()
+    (rt_root / "bin" / "python3.12").write_bytes(interp_bytes)
+    (rt_root / "lib" / "libpython3.12.dylib").write_bytes(lib_bytes)
+    os.chmod(rt_root / "bin" / "python3.12", 0o500)
+    os.chmod(rt_root / "lib" / "libpython3.12.dylib", 0o400)
+    os.chmod(rt_root / "bin", 0o500)
+    os.chmod(rt_root / "lib", 0o500)
+    os.chmod(rt_root, 0o500)
+
+    env_root = (
+        state_root / "provider-environments" / "raw-locks" / ("a" * 64) / ("sha256-" + "b" * 64)
+    )
+    (env_root / ".venv" / "bin").mkdir(parents=True)
+    wheel = env_root / "provider.whl"
+    wheel.write_bytes(b"retained wheel")
+    lock = env_root / "uv.lock"
+    lock.write_bytes(b"retained lock")
+    for module in ("demo/runtime.py", "cruxible_provider_runtime/child.py"):
+        mod_path = env_root / ".venv" / "lib" / "site-packages" / module
+        mod_path.parent.mkdir(parents=True, exist_ok=True)
+        mod_path.write_bytes(b"retained module")
+
+    interp_link = env_root / ".venv" / "bin" / "python"
+    rel_target = Path(
+        os.path.relpath(rt_root / "bin" / "python3.12", interp_link.parent)
+    ).as_posix()
+    interp_link.symlink_to(rel_target)
+    interp_link.with_name("python3").symlink_to("python")
+
+    provider = package_provider()
+    document = provider.runtime_artifact.model_dump(mode="json")
+    document["distribution"]["sha256"] = digest(wheel.read_bytes())
+    document["local_env"]["lock_sha256"] = digest(lock.read_bytes())
+    payload = ProviderRuntimeArtifactPayload.model_validate(document)
+    provider = Provider.model_validate(
+        {
+            **provider.model_dump(mode="json"),
+            "runtime_artifact": payload,
+            "implementations": provider_expected_implementation_records(payload),
+        }
+    )
+    seal_path = env_root / "execution-seal.json"
+    seal_path.write_bytes(
+        canonical_bytes(
+            {
+                "tag": "cruxible.provider.seal.v4",
+                "materialization_digest": payload.local_env.materialization_digests[
+                    "linux-cp311+engine"
+                ],
+                "lock_sha256": payload.local_env.lock_sha256,
+                "installed_distributions": {
+                    payload.distribution.name: payload.distribution.version,
+                    "cruxible-provider-runtime": "0.2.0",
+                },
+                "files": [
+                    {"path": p.relative_to(env_root).as_posix(), "sha256": digest(p.read_bytes())}
+                    for p in sorted(
+                        env_root.rglob("*"),
+                        key=lambda p: p.relative_to(env_root).as_posix().encode(),
+                    )
+                    if p.is_file() and not p.is_symlink()
+                ],
+                "links": [{"path": ".venv/bin/python3", "target": "python"}],
+                "runtime": {
+                    "digest": rt_digest,
+                    "interpreter": "bin/python3.12",
+                    "link_path": ".venv/bin/python",
+                    "target": rel_target,
+                    "files": rt_files,
+                    "links": [],
+                },
+            }
+        )
+    )
+    deployment = LocalProviderDeploymentV1(
+        deployment_digest=digest(b"v4-deployment"),
+        distribution_path=wheel,
+        lock_path=lock,
+        environment_path=env_root,
+        environment_manifest_path=seal_path,
+        environment_pin_key="linux-cp311+engine",
+        interpreter_path=interp_link,
+        provider_runtime_version="0.2.0",
+    )
+
+    try:
+        # Missing shared_runtime_dir must fail closed for v4 seals.
+        with pytest.raises(ProviderLocalRuntimeRefused, match="shared_runtime_dir"):
+            verify_provider_installation(provider, deployment)
+
+        verified = verify_provider_installation(
+            provider, deployment, shared_runtime_dir=runtimes_dir
+        )
+
+        # Operator reload must preserve the .venv/bin/python symlink leaf (not resolve it).
+        operator = ProviderRuntimeOperator(state_root)
+        configured = ProviderDeploymentConfigV1.model_validate(
+            {
+                "deployment_digest": deployment.deployment_digest,
+                "distribution_path": str(wheel.relative_to(state_root)),
+                "lock_path": str(lock.relative_to(state_root)),
+                "environment_path": str(env_root.relative_to(state_root)),
+                "environment_manifest_path": str(seal_path.relative_to(state_root)),
+                "environment_pin_key": deployment.environment_pin_key,
+                "interpreter_path": str(interp_link.relative_to(state_root)),
+                "provider_runtime_version": deployment.provider_runtime_version,
+                "installation_verification": verified.model_dump(mode="json"),
+            }
+        )
+        reloaded = operator._deployment(configured)  # noqa: SLF001
+        assert reloaded.interpreter_path.is_symlink()
+        assert reloaded.interpreter_path == interp_link
+        assert bind(provider, reloaded).interpreter_path == interp_link
+        assert (
+            verify_provider_installation(provider, reloaded, shared_runtime_dir=runtimes_dir)
+            == verified
+        )
+
+        # Tampering with a second external symlink inside .venv must refuse.
+        rogue = env_root / ".venv" / "bin" / "rogue"
+        rogue.symlink_to(rel_target)
+        with pytest.raises(ProviderLocalRuntimeRefused, match="escapes"):
+            verify_provider_installation(provider, reloaded, shared_runtime_dir=runtimes_dir)
+        rogue.unlink()
+
+        # Relaxed permissions in shared runtime must refuse.
+        os.chmod(rt_root / "lib", 0o700)
+        os.chmod(rt_root / "lib" / "libpython3.12.dylib", 0o644)
+        os.chmod(rt_root / "lib", 0o500)
+        with pytest.raises(ProviderLocalRuntimeRefused, match="permissions differ"):
+            verify_provider_installation(provider, reloaded, shared_runtime_dir=runtimes_dir)
+
+        # Byte tampering in shared runtime must report digest mismatch (before permissions).
+        os.chmod(rt_root / "lib", 0o700)
+        os.chmod(rt_root / "lib" / "libpython3.12.dylib", 0o600)
+        (rt_root / "lib" / "libpython3.12.dylib").write_bytes(b"corrupted-libpython")
+        os.chmod(rt_root / "lib" / "libpython3.12.dylib", 0o400)
+        os.chmod(rt_root / "lib", 0o500)
+        with pytest.raises(ProviderLocalRuntimeRefused, match="digest does not reproduce"):
+            verify_provider_installation(provider, reloaded, shared_runtime_dir=runtimes_dir)
+    finally:
+        # Restore writable permissions so pytest tmp_path cleanup succeeds cleanly.
+        for d in (rt_root / "bin", rt_root / "lib", rt_root):
+            if d.exists():
+                os.chmod(d, 0o700)
+
+
+def test_v4_reloaded_venv_symlink_preserves_pyvenv_sys_prefix(tmp_path: Path) -> None:
+    import os
+    import subprocess
+    import sys
+
+    runtime_store = pytest.importorskip("cruxible_provider_runtime.runtime_store")
+    from cruxible_core.runtime.provider_runtime import (
+        ProviderDeploymentConfigV1,
+        ProviderRuntimeOperator,
+    )
+
+    state_root = tmp_path.resolve() / "state"
+    runtimes_dir = state_root / "provider-environments" / "runtimes"
+    rt_root, record = runtime_store.ensure_shared_runtime(Path(sys.executable), runtimes_dir)
+    try:
+        env_root = (
+            state_root / "provider-environments" / "raw-locks" / ("c" * 64) / ("sha256-" + "d" * 64)
+        )
+        venv_root = env_root / ".venv"
+        (venv_root / "bin").mkdir(parents=True)
+        (venv_root / "pyvenv.cfg").write_text(
+            f"home = {Path(sys.executable).resolve().parent}\n"
+            "include-system-site-packages = false\n",
+            encoding="utf-8",
+        )
+        (env_root / "provider.whl").write_bytes(b"whl")
+        (env_root / "uv.lock").write_bytes(b"lock")
+        (env_root / "execution-seal.json").write_bytes(b"{}")
+        interp_link = venv_root / "bin" / "python"
+        rel_target = Path(
+            os.path.relpath(rt_root / record.interpreter, interp_link.parent)
+        ).as_posix()
+        interp_link.symlink_to(rel_target)
+
+        operator = ProviderRuntimeOperator(state_root)
+        configured = ProviderDeploymentConfigV1.model_validate(
+            {
+                "deployment_digest": digest(b"spawn-check"),
+                "distribution_path": str((env_root / "provider.whl").relative_to(state_root)),
+                "lock_path": str((env_root / "uv.lock").relative_to(state_root)),
+                "environment_path": str(env_root.relative_to(state_root)),
+                "environment_manifest_path": str(
+                    (env_root / "execution-seal.json").relative_to(state_root)
+                ),
+                "environment_pin_key": "darwin-arm64-cp312",
+                "interpreter_path": str(interp_link.relative_to(state_root)),
+                "provider_runtime_version": "0.6.0",
+            }
+        )
+        reloaded = operator._deployment(configured)  # noqa: SLF001
+        assert reloaded.interpreter_path == interp_link
+        assert reloaded.interpreter_path.is_symlink()
+
+        proc = subprocess.run(
+            [str(reloaded.interpreter_path), "-c", "import sys; print(sys.prefix)"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert Path(proc.stdout.strip()).resolve() == venv_root.resolve()
+    finally:
+        runtime_store.rmtree_readonly(rt_root)

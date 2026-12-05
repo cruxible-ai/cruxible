@@ -951,6 +951,24 @@ class ProviderRuntimeOperator:
                 )
             return path
 
+        def resolve_leaf_preserved(value: str) -> Path:
+            lexical = Path(os.path.normpath(self.state_root / value))
+            if not lexical.is_relative_to(self.state_root):
+                raise ProviderLocalRuntimeRefused(
+                    "provider_process_lease_invalid", "Provider deployment path escapes state root"
+                )
+            parent = lexical.parent.resolve(strict=False)
+            if not parent.is_relative_to(self.state_root):
+                raise ProviderLocalRuntimeRefused(
+                    "provider_process_lease_invalid", "Provider deployment path escapes state root"
+                )
+            preserved = parent / lexical.name
+            if not preserved.resolve(strict=False).is_relative_to(self.state_root):
+                raise ProviderLocalRuntimeRefused(
+                    "provider_process_lease_invalid", "Provider deployment path escapes state root"
+                )
+            return preserved
+
         return LocalProviderDeploymentV1(
             deployment_digest=item.deployment_digest,
             distribution_path=resolve(item.distribution_path),
@@ -958,7 +976,7 @@ class ProviderRuntimeOperator:
             environment_path=resolve(item.environment_path),
             environment_manifest_path=resolve(item.environment_manifest_path),
             environment_pin_key=item.environment_pin_key,
-            interpreter_path=resolve(item.interpreter_path),
+            interpreter_path=resolve_leaf_preserved(item.interpreter_path),
             provider_runtime_version=item.provider_runtime_version,
             installation_verification=item.installation_verification,
         )

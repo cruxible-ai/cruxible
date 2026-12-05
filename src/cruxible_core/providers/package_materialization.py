@@ -7,6 +7,7 @@ supervised child separately. Client-local paths never enter this module.
 
 import fcntl
 import importlib
+import inspect
 import os
 import platform
 import shutil
@@ -706,12 +707,21 @@ def prepare_provider_package(
         index_url=custody.as_uri(),
         url=pin.url,
     )
-    builder = backend.UvSyncBuilder(uv_executable(), python_executable=sys.executable)
+    shared_runtime_dir = cache_root / "runtimes"
+    builder_kwargs: dict[str, Any] = {"python_executable": sys.executable}
+    if "shared_runtime_dir" in inspect.signature(backend.UvSyncBuilder.__init__).parameters:
+        builder_kwargs["shared_runtime_dir"] = shared_runtime_dir
+    builder = backend.UvSyncBuilder(uv_executable(), **builder_kwargs)
     # The frozen materialization identity names the resolved code, not raw lock
     # bytes. Physical custody also retains uv.lock in its sealed inventory, so
     # distinct locks need distinct environments even for equivalent resolution.
-    cache = toolchain("cache").MaterializationCache(
-        cache_root / "raw-locks" / lock.lock_sha256.removeprefix("sha256:")
+    cache_cls = toolchain("cache").MaterializationCache
+    cache_kwargs: dict[str, Any] = {}
+    if "shared_runtime_dir" in inspect.signature(cache_cls.__init__).parameters:
+        cache_kwargs["shared_runtime_dir"] = shared_runtime_dir
+    cache = cache_cls(
+        cache_root / "raw-locks" / lock.lock_sha256.removeprefix("sha256:"),
+        **cache_kwargs,
     )
     # Never repair an existing environment in place: an admitted run may still
     # name it. Explicit re-verification reports drift rather than deleting it.
