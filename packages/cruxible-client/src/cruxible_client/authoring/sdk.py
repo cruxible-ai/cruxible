@@ -345,6 +345,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from cruxible_client.authoring.vocabulary_file import Vocabulary
     from cruxible_client.authoring.world import World
     from cruxible_client.contracts.procedures.authored import ProcedureLimits
+    from cruxible_client.contracts.sql_read import SqlParam, SqlReadResponse
 
 SDK_CONTRACT_SNAPSHOT_DIGEST = AUTHORING_SDK_CONTRACT_SNAPSHOT_DIGEST
 
@@ -4694,6 +4695,39 @@ class Cruxible:
             self._instance_id,
             workspace=self._workspace,
         )
+
+    def sql(
+        self,
+        query: str,
+        params: Sequence[SqlParam] = (),
+        *,
+        limit: int = 200,
+        at: str | None = None,
+        timeout_ms: int = 2000,
+    ) -> SqlReadResponse:
+        """Run one bounded read-only SQL ``SELECT`` over logical projection views.
+
+        Queries ``claims``, ``subjects``, ``claim_types``, ``subject_kinds``,
+        ``pins``, ``sources``, ``capture_contracts``, ``citations`` (C14-redacted
+        when the caller lacks ``cruxible_body_read_restricted``), and per-kind
+        views (``v_<kind>`` or non-colliding ``<kind_with_underscores>``).
+
+        Next: call ``cx.get(Model, id)`` to read full typed fields or provenance.
+        """
+
+        from cruxible_client.contracts.sql_read import SqlReadRequest
+
+        requested_at = at if at is not None else self._read_at(None)
+        req = SqlReadRequest(
+            sql=query,
+            params=tuple(params),
+            limit=limit,
+            at=requested_at,
+            timeout_ms=timeout_ms,
+        )
+        result = self._client.sql(self._instance_id, request=req)
+        self._observe_read(result.coordinate, expected=None if at is not None else requested_at)
+        return result
 
     def world(self) -> World:
         """Read this instance's accepted vocabulary as typed objects.

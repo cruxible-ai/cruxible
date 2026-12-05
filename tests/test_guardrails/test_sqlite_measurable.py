@@ -26,7 +26,15 @@ _SETTERS = frozenset({"set_progress_handler", "set_trace_callback", "set_authori
 _CLASSES = frozenset({"Connection", "Cursor"})
 
 #: Reviewed exceptions: (path relative to the repository, rule) -> why it is allowed.
-ALLOWED: dict[tuple[str, str], str] = {}
+ALLOWED: dict[tuple[str, str], str] = {
+    (
+        "src/cruxible_core/service/discovery/sql_read.py",
+        "calls set_authorizer",
+    ): (
+        "Bounded read-only SQL endpoint installs a per-query authorizer over logical views "
+        "and restores None in finally without replacing trace/progress callbacks."
+    ),
+}
 
 
 def findings(source: str) -> list[tuple[int, str]]:

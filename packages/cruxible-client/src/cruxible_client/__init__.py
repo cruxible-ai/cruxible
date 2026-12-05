@@ -174,6 +174,7 @@ if TYPE_CHECKING:
         SourceRegistration,
         WorkspaceSourceSpec,
     )
+    from cruxible_client.contracts.sql_read import SqlReadResponse
     from cruxible_client.contracts.triggers import (
         CadenceSchedule,
         CronSchedule,
@@ -312,6 +313,7 @@ __all__ = [
     "SourceRef",
     "SourceRegistration",
     "Sources",
+    "SqlReadResponse",
     "WorkspaceSourceSpec",
     "WriteSourceRegistration",
     "ReadNode",
@@ -618,6 +620,10 @@ def __getattr__(name: str) -> Any:
         from cruxible_client.contracts.procedures import extract
 
         return extract.ExtractField
+    if name == "SqlReadResponse":
+        from cruxible_client.contracts.sql_read import SqlReadResponse
+
+        return SqlReadResponse
     if name == "LineAcquisitionRule":
         from cruxible_client.contracts.procedures import acquisition_rules
 
