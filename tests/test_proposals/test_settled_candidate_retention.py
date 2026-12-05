@@ -438,3 +438,68 @@ def test_retire_closed_candidate_checks_index_under_review_lock_and_preserves_sh
     assert evidence.read_closed_locator(shared_digest) is None
     assert evidence.read_candidate(shared_digest).candidate_digest == shared_digest
     assert (evidence.candidates / f"{hex_name}.settled").is_file()
+
+
+def test_landed_authoring_proposal_resolves_lowering_origin_after_superseded_retirement(
+    tmp_path: Path,
+) -> None:
+    """Superseded authoring origins retire to ClosedCandidateLocator without breaking landing."""
+    from cruxible_core.proposals.proposal_evidence import ClosedCandidateLocator
+    from cruxible_core.service.authoring.documents import (
+        service_activate_playbill_proposal,
+        service_submit_playbill_approval,
+    )
+    from cruxible_core.service.proposals.proposals import (
+        _proposal_result,
+        service_readmit_playbill_proposal,
+    )
+    from cruxible_core.service.proposals.recompile import lowering_origin
+    from tests.test_ledger.test_activation import _sign
+
+    instance, owner = seed_write_surface(tmp_path)
+    evidence = instance.proposal_evidence()
+
+    pending = _write(instance, _set(WI1, "status", "ready"), accept="never")
+    origin_pid = pending.proposal.proposal_id
+    origin_digest = evidence.read_evaluation(origin_pid).candidate_digest
+    assert origin_digest is not None
+    origin_hex = origin_digest.removeprefix("sha256:")
+
+    # Advance head so the pending proposal must land at the new head.
+    advanced = _write(instance, _set(WI2, "title", "Head moved"))
+    assert advanced.status == "accepted"
+
+    landed = service_readmit_playbill_proposal(instance, proposal_id=origin_pid, actor_id="owner")
+    landed_pid = landed.proposal.proposal.admission.proposal_id
+    assert landed_pid != origin_pid
+
+    # The superseded origin's candidate is compacted to a ClosedCandidateLocator.
+    assert not (evidence.candidates / f"{origin_hex}.json").exists()
+    locator = evidence.read_closed_locator(origin_digest)
+    assert isinstance(locator, ClosedCandidateLocator)
+    assert locator.outcome == "superseded"
+
+    # lowering_origin must still resolve the retired origin without failing.
+    landed_result = _proposal_result(instance, landed_pid)
+    origin = lowering_origin(instance, landed_result)
+    assert origin is not None
+    assert origin.admission.proposal_id == origin_pid
+    assert origin.candidate is None
+
+    # Approving and activating the landed proposal (which consults lowering_origin) succeeds.
+    assert landed_result.candidate is not None
+    signed = _sign(
+        owner,
+        landed_result.candidate.candidate_digest,
+        landed_result.candidate.candidate.parent_semantic_root,
+    )
+    service_submit_playbill_approval(
+        instance,
+        proposal_id=landed_pid,
+        attestation=signed.attestation,
+        authenticated_submitter="owner",
+    )
+    activation = service_activate_playbill_proposal(
+        instance, proposal_id=landed_pid, activated_by="owner"
+    )
+    assert activation.status == "accepted"

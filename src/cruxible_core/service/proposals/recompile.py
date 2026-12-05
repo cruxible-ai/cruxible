@@ -175,7 +175,7 @@ def lowering_origin(instance: PlaybillInstance, source: ProposalResult) -> Propo
         return (
             source
             if admission.proposal_id == source.admission.proposal_id
-            else _proposal_result(instance, admission.proposal_id)
+            else _proposal_result(instance, admission.proposal_id, allow_closed_candidate=True)
         )
     return None
 

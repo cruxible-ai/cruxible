@@ -1296,15 +1296,25 @@ def service_resolve_playbill_proposal_selector(
     raise ProposalNotFoundError(selector)
 
 
-def _proposal_result(instance: PlaybillInstance, proposal_id: str) -> ProposalResult:
+def _proposal_result(
+    instance: PlaybillInstance,
+    proposal_id: str,
+    *,
+    allow_closed_candidate: bool = False,
+) -> ProposalResult:
     evidence = instance.proposal_evidence()
     admission = evidence.read_admission(proposal_id)
     evaluation = evidence.read_evaluation(admission.proposal_id)
-    candidate = (
-        None
-        if evaluation.candidate_digest is None
-        else evidence.read_candidate(evaluation.candidate_digest)
-    )
+    if evaluation.candidate_digest is None:
+        return ProposalResult(admission=admission, evaluation=evaluation, candidate=None)
+    if (
+        allow_closed_candidate
+        and evidence.read_closed_locator(evaluation.candidate_digest) is not None
+    ):
+        return ProposalResult.model_construct(
+            admission=admission, evaluation=evaluation, candidate=None
+        )
+    candidate = evidence.read_candidate(evaluation.candidate_digest)
     return ProposalResult(admission=admission, evaluation=evaluation, candidate=candidate)
 
 

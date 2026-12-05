@@ -2737,6 +2737,12 @@ class PlaybillInstance:
         if is_previewing():
             return False
         evidence = self.proposal_evidence()
+        if outcome == "superseded":
+            try:
+                if evidence.read_admission(proposal_id).procedure_operation is not None:
+                    return False
+            except Exception:
+                return False
         name = candidate_digest.removeprefix("sha256:")
         candidate_path = evidence.candidates / f"{name}.json"
         if not candidate_path.exists():
