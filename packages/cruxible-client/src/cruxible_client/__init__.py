@@ -20,6 +20,7 @@ if TYPE_CHECKING:
         ClaimAttestationSigner,
         LocalEd25519ClaimAttestationSigner,
     )
+    from cruxible_client.authoring.cite import CitationSpec, cite
     from cruxible_client.authoring.compact_query import CompactQuery, QueryNameError, QueryResult
     from cruxible_client.authoring.procedures import Sequence as ProcedureSequence
     from cruxible_client.authoring.schema import (
@@ -204,6 +205,7 @@ __all__ = [
     "ArtifactPin",
     "CapabilityNotServed",
     "Cardinality",
+    "CitationSpec",
     "CompactQuery",
     "CaptureRef",
     "CaptureView",
@@ -239,6 +241,7 @@ __all__ = [
     "Field",
     "SchemaDefinitionError",
     "Subject",
+    "cite",
     "ref",
     "DraftPreview",
     "FilePipelineInput",
@@ -425,6 +428,10 @@ def __getattr__(name: str) -> Any:
         from cruxible_client.authoring import pipeline
 
         return getattr(pipeline, name)
+    if name in {"CitationSpec", "cite"}:
+        from cruxible_client.authoring import cite as cite_mod
+
+        return getattr(cite_mod, name)
     if name in {"CompactQuery", "QueryNameError", "QueryResult"}:
         from cruxible_client.authoring import compact_query
 
