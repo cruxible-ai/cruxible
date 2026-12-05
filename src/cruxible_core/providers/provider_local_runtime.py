@@ -3929,15 +3929,64 @@ sys.argv = ["cruxible_provider_runtime.child", "--entrypoint", entrypoint]
 
 def sweep_descendants():
     rows = []
-    completed = subprocess.run(
-        ["ps", "-Ao", "pid=,ppid=,pgid=,sess="], capture_output=True, text=True, check=False
-    )
-    for line in completed.stdout.splitlines():
+    try:
+        completed = subprocess.run(
+            ["ps", "-Ao", "pid=,ppid=,pgid=,sess="], capture_output=True, text=True, check=False
+        )
+        ps_lines = completed.stdout.splitlines() if completed.returncode == 0 else []
+    except PermissionError:
+        ps_lines = []
+    except OSError:
+        ps_lines = []
+    if ps_lines:
+        is_darwin = sys.platform == "darwin"
+        for line in ps_lines:
+            try:
+                pid, ppid, pgid, sid = (int(item) for item in line.split())
+            except (TypeError, ValueError):
+                continue
+            if is_darwin:
+                try:
+                    sid = os.getsid(pid)
+                except OSError:
+                    continue
+            rows.append((pid, ppid, pgid, sid))
+    elif sys.platform == "darwin":
         try:
-            pid, ppid, pgid, sid = (int(item) for item in line.split())
-        except (TypeError, ValueError):
-            continue
-        rows.append((pid, ppid, pgid, sid))
+            import ctypes
+            import struct
+
+            lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            lib.proc_listallpids.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            lib.proc_listallpids.restype = ctypes.c_int
+            lib.proc_pidinfo.argtypes = [
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint64,
+                ctypes.c_void_p,
+                ctypes.c_int,
+            ]
+            lib.proc_pidinfo.restype = ctypes.c_int
+            est = lib.proc_listallpids(None, 0)
+            if est > 0:
+                pbuf = (ctypes.c_int * (est + 128))()
+                cnt = lib.proc_listallpids(pbuf, ctypes.sizeof(pbuf))
+                ibuf = ctypes.create_string_buffer(136)
+                for raw_pid in pbuf[: max(cnt, 0)]:
+                    pid = int(raw_pid)
+                    if pid <= 0:
+                        continue
+                    if lib.proc_pidinfo(pid, 3, 0, ibuf, 136) != 136:
+                        continue
+                    pbi_pid, pbi_ppid = struct.unpack_from("<II", ibuf.raw, 12)
+                    pbi_pgid = struct.unpack_from("<I", ibuf.raw, 100)[0]
+                    try:
+                        sid = os.getsid(pbi_pid)
+                    except OSError:
+                        continue
+                    rows.append((pbi_pid, pbi_ppid, pbi_pgid, sid))
+        except OSError:
+            pass
     children = {}
     for row in rows:
         children.setdefault(row[1], []).append(row)
