@@ -1803,7 +1803,8 @@ def run_counts_text(counts: Any) -> str:
 
 
 def runbook_run_lines(result: Any) -> list[str]:
-    """A Runbook run: how it ended, then each step's status, handles and counts."""
+    """A Runbook run: how it ended, top-level gate outcome, then each step's details."""
+    from cruxible_client.contracts.gate_outcome import gate_outcome_summary_line
 
     stopped = (
         f"stopped at step {result.stopped_at_step} ({result.stop_reason})"
@@ -1816,11 +1817,16 @@ def runbook_run_lines(result: Any) -> list[str]:
             f"; needs attention: step{'s' if len(result.attention_steps) > 1 else ''} {listed}"
         )
     lines = [f"Runbook {result.runbook}: {stopped}  [{result.run_id}]"]
+    gate = getattr(result, "gate_outcome", None)
+    if gate is not None:
+        lines.append(gate_outcome_summary_line(gate))
     for step in result.steps:
         from_proc = getattr(step, "from_procedure", None)
+        accepted_oid = getattr(step, "accepted_git_oid", None)
         extra = [
             *([f"via Procedure:{from_proc}"] if from_proc else []),
             *([step.run_id] if step.run_id else []),
+            *([f"accepted {accepted_oid[:12]}"] if accepted_oid else []),
             *(f"proposal {item}" for item in step.proposal_ids),
             *([f"event {step.event_id}"] if step.event_id is not None else []),
             *([step.code] if step.code else []),
@@ -1829,8 +1835,17 @@ def runbook_run_lines(result: Any) -> list[str]:
             f"  {step.step:>2}  {step.status:<11} {runbook_target_text(step.target)}"
             + (f"  ({', '.join(extra)})" if extra else "")
         )
-        if step.status == "skipped" and step.message:
+        if step.status in {"skipped", "failed"} and step.message:
             lines.append(f"      {step.message}")
+        affected = tuple(getattr(step, "affected_identities", ()) or ())
+        if affected:
+            shown = ", ".join(affected[:8])
+            if len(affected) > 8:
+                shown += f" (+{len(affected) - 8} more)"
+            lines.append(f"      affected: {shown}")
+        step_repair = getattr(step, "repair", None)
+        if step_repair and step.status in {"failed", "proposed"}:
+            lines.append(f"      repair: {step_repair}")
         if step.counts is not None:
             mark = "!" if step.counts.needs_attention else " "
             lines.append(f"    {mark} {run_counts_text(step.counts)}")

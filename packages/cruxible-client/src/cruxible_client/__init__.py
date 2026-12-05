@@ -105,6 +105,11 @@ if TYPE_CHECKING:
     from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
     from cruxible_client.contracts.capture_layouts import CaptureLayout, LayoutRecordSet
     from cruxible_client.contracts.captures import CanonicalDuration
+    from cruxible_client.contracts.gate_outcome import (
+        GateOutcome,
+        GateOutcomeCause,
+        GateOutcomeStatus,
+    )
     from cruxible_client.contracts.mandate_scope import (
         MandateChanges,
         MandateChangeScope,
@@ -260,6 +265,9 @@ __all__ = [
     "ContractEvidence",
     "Evidence",
     "FileEvidence",
+    "GateOutcome",
+    "GateOutcomeCause",
+    "GateOutcomeStatus",
     "NoneValue",
     "RemoteSourceSpec",
     "SectionEvidence",
@@ -583,6 +591,10 @@ def __getattr__(name: str) -> Any:
         from cruxible_client.contracts.procedures import authored
 
         return getattr(authored, name)
+    if name in {"GateOutcome", "GateOutcomeCause", "GateOutcomeStatus"}:
+        from cruxible_client.contracts import gate_outcome
+
+        return getattr(gate_outcome, name)
     if name in {"MandateChangeScope", "MandateChanges", "MandateValueCondition"}:
         from cruxible_client.contracts import mandate_scope
 

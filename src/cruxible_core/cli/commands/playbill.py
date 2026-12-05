@@ -10667,12 +10667,17 @@ def _counts_text(counts: Any) -> str:
 
 
 def _echo_run_outcome(result: contracts.ProcedureRunState, label: str) -> None:
-    """Lead with the answer: the result on success, the code and repair on refusal."""
+    """Lead with the answer: the structured gate outcome, result on success, refusal details."""
+    from cruxible_client.contracts.gate_outcome import gate_outcome_summary_line
+
     _ensure("ProcedureHaltTerminal")
 
     counts = getattr(result, "counts", None)
     attention = counts is not None and counts.needs_attention
     click.echo(f"{label}: {result.status}" + ("  (needs attention)" if attention else ""))
+    gate = getattr(result, "gate_outcome", None)
+    if gate is not None:
+        click.echo(gate_outcome_summary_line(gate))
     if counts is not None:
         click.echo("Counts: " + _counts_text(counts))
     if result.status == "succeeded" and result.result is not None:
@@ -10680,15 +10685,29 @@ def _echo_run_outcome(result: contracts.ProcedureRunState, label: str) -> None:
     terminal = result.terminal
     code = getattr(terminal, "code", None)
     if code is not None:
-        click.echo(f"Refused: {code}: {getattr(terminal, 'message', '')}")
+        detail_code = getattr(terminal, "detail_code", None)
+        code_label = f"{code} ({detail_code})" if detail_code else str(code)
+        click.echo(f"Refused: {code_label}: {getattr(terminal, 'message', '')}")
         details = getattr(terminal, "details", None)
         if isinstance(details, dict) and details.get("field_path"):
             click.echo(f"Field: {details['field_path']}")
+        affected = (
+            details.get("affected_identities")
+            if isinstance(details, dict) and isinstance(details.get("affected_identities"), list)
+            else None
+        )
+        if affected:
+            click.echo("Affected: " + ", ".join(str(item) for item in affected[:10]))
+        detail_repair = (
+            details.get("repair")
+            if isinstance(details, dict) and isinstance(details.get("repair"), str)
+            else None
+        )
         repair = getattr(terminal, "repair", None)
-        if repair is not None:
+        if detail_repair and detail_repair.strip():
+            click.echo(f"Repair: {detail_repair.strip()}")
+        elif repair is not None:
             click.echo(f"Repair: {_cli_repair(repair)}")
-        elif isinstance(details, dict) and isinstance(details.get("repair"), str):
-            click.echo(f"Repair: {details['repair']}")
         cause = getattr(terminal, "cause", None)
         if cause is not None:
             # The Provider's own account: a transport error and an HTTP status

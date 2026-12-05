@@ -117,6 +117,16 @@ from cruxible_client.contracts.compact_query import QueryRequest as QueryRequest
 from cruxible_client.contracts.compact_query import QueryResultRecord as QueryResultRecord
 from cruxible_client.contracts.compiler_upgrade import CompilerUpgradeNotice
 from cruxible_client.contracts.floor import FloorDelta
+from cruxible_client.contracts.gate_outcome import (
+    GateOutcome as GateOutcome,
+)
+from cruxible_client.contracts.gate_outcome import (
+    GateOutcomeCause as GateOutcomeCause,
+)
+from cruxible_client.contracts.gate_outcome import (
+    GateOutcomeStatus as GateOutcomeStatus,
+)
+from cruxible_client.contracts.gate_outcome import gate_outcome_for_procedure_run
 from cruxible_client.contracts.line_dispatch import (
     LineDispatchItem as LineDispatchItem,
 )
@@ -1741,6 +1751,14 @@ class ProcedureRunState(BaseModel):
     #: C14: the run read Captures of a restricted kind, so its output, findings
     #: and node summaries are withheld from a reader without the key.
     withheld: BodyRestricted | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: F6.2: single top-level structured gate outcome for a finished run.
+    gate_outcome: GateOutcome | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def _populate_gate_outcome(self) -> ProcedureRunState:
+        if self.gate_outcome is None and self.status != "running":
+            object.__setattr__(self, "gate_outcome", gate_outcome_for_procedure_run(self))
+        return self
 
     @property
     def coordinate(self) -> AcceptedCoordinate:

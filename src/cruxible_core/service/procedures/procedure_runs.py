@@ -15,7 +15,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast, get_args
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactPin
 from cruxible_client.contracts.canonical import (
@@ -38,6 +38,10 @@ from cruxible_client.contracts.errors import (
     ExecutionError,
     ProjectionIntegrityError,
     ProposalNotFoundError,
+)
+from cruxible_client.contracts.gate_outcome import (
+    GateOutcome,
+    gate_outcome_for_procedure_run,
 )
 from cruxible_client.contracts.operational_reads import GetRunNode
 from cruxible_client.contracts.procedure_mandates import (
@@ -795,6 +799,14 @@ class ProcedureRunStateV2(_StrictProcedureSurfaceModel):
     #: inbox postings and completeness. ``status`` says it finished; this says
     #: what it achieved.
     counts: RunCounts | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: F6.2: single top-level structured gate outcome for a finished run.
+    gate_outcome: GateOutcome | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def _populate_gate_outcome(self) -> ProcedureRunStateV2:
+        if self.gate_outcome is None and self.status != "running":
+            object.__setattr__(self, "gate_outcome", gate_outcome_for_procedure_run(self))
+        return self
 
     @property
     def coordinate(self) -> AcceptedCoordinate:

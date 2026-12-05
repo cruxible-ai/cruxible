@@ -535,6 +535,15 @@ if TYPE_CHECKING:
     from cruxible_client.contracts.floor import (
         FloorDelta as FloorDelta,
     )
+    from cruxible_client.contracts.gate_outcome import (
+        GateOutcome as GateOutcome,
+    )
+    from cruxible_client.contracts.gate_outcome import (
+        GateOutcomeCause as GateOutcomeCause,
+    )
+    from cruxible_client.contracts.gate_outcome import (
+        GateOutcomeStatus as GateOutcomeStatus,
+    )
     from cruxible_client.contracts.line_dispatch import (
         LineDispatchItem as LineDispatchItem,
     )
@@ -1096,6 +1105,9 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "FloorExportPart": ("cruxible_client.contracts._root", "FloorExportPart"),
     "FloorFile": ("cruxible_client.contracts._root", "FloorFile"),
     "FloorRefreshResult": ("cruxible_client.contracts._root", "FloorRefreshResult"),
+    "GateOutcome": ("cruxible_client.contracts.gate_outcome", "GateOutcome"),
+    "GateOutcomeCause": ("cruxible_client.contracts.gate_outcome", "GateOutcomeCause"),
+    "GateOutcomeStatus": ("cruxible_client.contracts.gate_outcome", "GateOutcomeStatus"),
     "GetRunNode": ("cruxible_client.contracts.operational_reads", "GetRunNode"),
     "GitWorkspaceNote": ("cruxible_client.contracts._root", "GitWorkspaceNote"),
     "Head": ("cruxible_client.contracts.orient", "Head"),
@@ -1616,6 +1628,9 @@ __all__ = [
     "FloorExportPart",
     "FloorFile",
     "FloorRefreshResult",
+    "GateOutcome",
+    "GateOutcomeCause",
+    "GateOutcomeStatus",
     "GetRunNode",
     "GitWorkspaceNote",
     "Head",

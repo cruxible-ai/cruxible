@@ -7896,6 +7896,13 @@ class ProcedureRun:
         return self._raw.model_copy(deep=True)
 
     @property
+    def gate_outcome(self) -> api.GateOutcome | None:
+        """Single top-level structured gate outcome for a finished run (F6.2)."""
+
+        raw = self._raw.gate_outcome
+        return None if raw is None else raw.model_copy(deep=True)
+
+    @property
     def terminal_egress(self) -> tuple[ProcedureTerminalEgress, ...]:
         """What each terminal did, with the authority it needed and the run held.
 
