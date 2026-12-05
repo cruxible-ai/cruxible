@@ -387,21 +387,23 @@ def _resolve_definition_slot_caps(
                 child_readiness = cx._client.procedure_readiness(
                     cx._instance_id, child_name, at=coord
                 )
-                resolved_cache[child_name] = child_readiness.artifact.definition
-            except Exception:
-                resolved_cache[child_name] = None
+            except Exception as exc:
+                raise PipelineError(
+                    f"could not resolve invoked child Procedure {child_name!r} at "
+                    f"{coord.git_oid[:12]} to carry qualified slot bindings: {exc}"
+                ) from exc
+            resolved_cache[child_name] = child_readiness.artifact.definition
         child_def = resolved_cache[child_name]
-        if child_def is not None:
-            found.update(
-                _resolve_definition_slot_caps(
-                    cx,
-                    coord,
-                    child_def,
-                    prefix=f"{prefix}{node.node_id}.",
-                    depth=depth + 1,
-                    cache=resolved_cache,
-                )
+        found.update(
+            _resolve_definition_slot_caps(
+                cx,
+                coord,
+                child_def,
+                prefix=f"{prefix}{node.node_id}.",
+                depth=depth + 1,
+                cache=resolved_cache,
             )
+        )
     return found
 
 
@@ -435,21 +437,23 @@ def _extract_new_slot_caps(
                 child_readiness = cx._client.procedure_readiness(
                     cx._instance_id, child_name, at=coord
                 )
-                resolved_cache[child_name] = child_readiness.artifact.definition
-            except Exception:
-                resolved_cache[child_name] = None
+            except Exception as exc:
+                raise PipelineError(
+                    f"could not resolve invoked child Procedure {child_name!r} at "
+                    f"{coord.git_oid[:12]} to carry qualified slot bindings: {exc}"
+                ) from exc
+            resolved_cache[child_name] = child_readiness.artifact.definition
         child_def = resolved_cache[child_name]
-        if child_def is not None:
-            found.update(
-                _resolve_definition_slot_caps(
-                    cx,
-                    coord,
-                    child_def,
-                    prefix=f"{node_id}.",
-                    depth=1,
-                    cache=resolved_cache,
-                )
+        found.update(
+            _resolve_definition_slot_caps(
+                cx,
+                coord,
+                child_def,
+                prefix=f"{node_id}.",
+                depth=1,
+                cache=resolved_cache,
             )
+        )
     return found
 
 
@@ -501,10 +505,22 @@ class AutomationSuccessionDraft:
         old_proc_digest: str | None = None
         old_slot_caps: dict[str, str] = {}
         child_cache: dict[str, Any] = {}
+        readiness: Any = None
         try:
             readiness = self._cx._client.procedure_readiness(
                 self._cx._instance_id, self.name, at=self._coordinate
             )
+        except Exception as exc:
+            status_code = getattr(exc, "status_code", None)
+            code = str(getattr(exc, "code", "") or "")
+            if status_code == 404 or "not_found" in code or "absent" in code:
+                readiness = None
+            else:
+                raise PipelineError(
+                    f"could not inspect existing Procedure {self.name!r} at "
+                    f"{self._coordinate.git_oid[:12]}: {exc}"
+                ) from exc
+        if readiness is not None:
             old_proc_digest = readiness.artifact_digest
             old_slot_caps = _resolve_definition_slot_caps(
                 self._cx,
@@ -512,8 +528,6 @@ class AutomationSuccessionDraft:
                 readiness.artifact.definition,
                 cache=child_cache,
             )
-        except Exception:
-            old_proc_digest = None
 
         new_slot_caps = _extract_new_slot_caps(
             self._cx, self._coordinate, self._procedure, cache=child_cache

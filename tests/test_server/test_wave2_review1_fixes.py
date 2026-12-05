@@ -846,3 +846,154 @@ def test_p1_9_and_10_automation_identity_check_and_invoked_child_slot_carry(
     assert carried_secrets == {
         "sub.read_child": {"api_token": {"realm": "sec", "name": "custom_api_token"}}
     }
+
+
+def test_recheck2_item6_alias_basename_collision_refuses_without_explicit_workspace(
+    playbill_http: tuple[TestClient, str, Path],
+    tmp_path: Path,
+) -> None:
+    """Wave 2 Re-Check #2 Item #6: A local alias pointing to external/feeds when only
+    default/feeds is attached must NOT silently emit workspace='feeds'."""
+
+    import json
+
+    from cruxible_client.contracts.authoring.inputs import lower_authoring_input
+
+    client, instance_id, _key = playbill_http
+    default_feeds = tmp_path / "default" / "feeds"
+    default_feeds.mkdir(parents=True)
+    external_feeds = tmp_path / "external" / "feeds"
+    external_feeds.mkdir(parents=True)
+    # Write local root alias mapping extfeeds -> external/feeds (same basename "feeds"!).
+    alias_dir = default_feeds / ".cruxible"
+    alias_dir.mkdir(parents=True)
+    (alias_dir / "files.local.yaml").write_text(
+        f"root_aliases:\n  extfeeds: {json.dumps(str(external_feeds))}\n",
+        encoding="utf-8",
+    )
+    cx = _connect(client, instance_id, default_feeds)
+    _seed_advisory_world(cx)
+
+    src_cs = cx.change_set(rationale="Register extfeeds source for basename-collision test.")
+    src_cs._member(
+        lower_authoring_input(
+            SourceInput(
+                kind="source",
+                source_id="src-ext-collide",
+                spec=WorkspaceSourceSpec(root="extfeeds", path="feed.json"),
+            )
+        ),
+        {"kind": "source", "source_id": "src-ext-collide"},
+    )
+    src_res = src_cs.submit()
+    assert src_res.outcome is not None and getattr(src_res.outcome, "status", None) == "landed"
+
+    # Even if daemon reports default/feeds attached (same basename "feeds"),
+    # canonical path verification MUST refuse and demand an explicit workspace=.
+    orig_reg = cx._client.host_workspace_registration
+    cx._client.host_workspace_registration = lambda _iid, **_kw: SimpleNamespace(  # type: ignore[method-assign]
+        workspace_path=str(default_feeds)
+    )
+    try:
+        w: Any = cx.world()
+        with pytest.raises(PipelineError, match="could not be verified"):
+            cx.pipeline(
+                "sec.collide_pipe",
+                inputs=cx.source_input(
+                    "feed", capture_contract="sec.raw_source", source_id="src-ext-collide"
+                ),
+                outputs=w.sec.advisory.emit(fields=("status",), create="if_absent"),
+            ).plan()
+    finally:
+        cx._client.host_workspace_registration = orig_reg  # type: ignore[method-assign]
+
+
+def test_recheck2_item10_child_readiness_failure_propagates_and_retry_recovers(
+    playbill_http: tuple[TestClient, str, Path],
+    tmp_path: Path,
+) -> None:
+    """Wave 2 Re-Check #2 Item #10: Transient child procedure_readiness failure propagates
+    as PipelineError without caching None, and a subsequent retry recovers qualified pins."""
+
+    from cruxible_client.authoring.automation import (
+        _extract_new_slot_caps,
+        _resolve_definition_slot_caps,
+    )
+    from cruxible_client.contracts.artifacts import ArtifactNameRef
+    from cruxible_client.contracts.procedures.models import InvokeNode
+
+    client, instance_id, _key = playbill_http
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    cx = _connect(client, instance_id, workspace)
+    _seed_advisory_world(cx)
+
+    child_seq = ProcedureSequence(
+        "sec.child_retry",
+        input={"path": "string{min_len: 1, max_len: 256}"},
+        output={"capture": "capture<sec.raw_source>"},
+        slots={"read_child": {"capability": "workspace.file@1"}},
+        description="Child reader for retry test.",
+    )
+    cf = child_seq.call(
+        "fetch",
+        slot="read_child",
+        input={"relative_path": child_seq.input["path"], "logical_source": "retry.feed"},
+        captures={"capture": "sec.raw_source"},
+    )
+    child_seq.returns(cf)
+    landed = cx.change_set(rationale="Seed child_retry.").procedure(definition=child_seq).submit()
+    assert landed.outcome is not None and getattr(landed.outcome, "status", None) == "landed"
+
+    coord = cx.world().coordinate
+    old_parent_def = SimpleNamespace(
+        slots={},
+        nodes=(
+            InvokeNode(
+                node_id="sub",
+                procedure=ArtifactNameRef(
+                    target=ArtifactIdentity(kind="Procedure", name="sec.child_retry")
+                ),
+                input={"path": "feeds/a.json"},
+                **{"as": "sub"},
+            ),
+        ),
+    )
+    new_parent_spec = ProcedureSpec(
+        procedure="sec.parent_retry",
+        output={"capture": "capture<sec.raw_source>"},
+        description="parent v2",
+        steps=(
+            InvokeStep(
+                invoke="sec.child_retry",
+                input={"path": "feeds/b.json"},
+                **{"as": "sub"},
+            ),
+        ),
+        returns=ReturnFrom(**{"from": "sub"}),
+    )
+
+    shared_cache: dict[str, Any] = {}
+    orig_readiness = cx._client.procedure_readiness
+    fail_once = {"remaining": 1}
+
+    def flaky_readiness(iid: str, name: str, **kwargs: Any) -> Any:
+        if name == "sec.child_retry" and fail_once["remaining"] > 0:
+            fail_once["remaining"] -= 1
+            raise TimeoutError("transient child readiness timeout")
+        return orig_readiness(iid, name, **kwargs)
+
+    cx._client.procedure_readiness = flaky_readiness  # type: ignore[method-assign]
+    try:
+        # First call MUST fail closed with PipelineError and MUST NOT poison shared_cache!
+        with pytest.raises(PipelineError, match="sec.child_retry"):
+            _resolve_definition_slot_caps(cx, coord, old_parent_def, cache=shared_cache)
+        assert "sec.child_retry" not in shared_cache
+
+        # Retry succeeds and recovers exact qualified child slot capability for both traversals.
+        old_caps = _resolve_definition_slot_caps(cx, coord, old_parent_def, cache=shared_cache)
+        new_caps = _extract_new_slot_caps(cx, coord, new_parent_spec, cache=shared_cache)
+        assert old_caps == {"sub.read_child": "workspace.file@1"}
+        assert new_caps == {"sub.read_child": "workspace.file@1"}
+    finally:
+        cx._client.procedure_readiness = orig_readiness  # type: ignore[method-assign]

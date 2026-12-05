@@ -1548,3 +1548,134 @@ def test_pipeline_state_only_plain_reducer_runs_end_to_end(
     assert [c.value for c in w_after.sec.advisory["ADV-2"].status] == ["not_affected"]
     assert w_after.sec.advisory["ADV-1"].status[0].verdict == "supported"
     assert w_after.sec.advisory["ADV-2"].status[0].verdict == "supported"
+
+
+@pytest.mark.parametrize("installer_http", [True], indirect=True)
+def test_pipeline_claim_only_plain_reducer_uses_canonical_evaluation_time(
+    publisher: tuple[Any, CruxibleClient, str, Any, Path],
+    tmp_path: Path,
+) -> None:
+    """Wave 2 Re-Check #2 Item #5: Claim-only state_input pipeline carries canonical
+    evaluation_time via runtime coordinates (never 1970-01-01 UTC epoch fallback) and
+    refuses source-free derivation if no canonical observation timestamp is supplied."""
+
+    from datetime import UTC, datetime
+
+    from cruxible_client import Cruxible
+    from cruxible_core.cli.provider_publish import (
+        _resolve_pipeline_binding,
+        _stage_pipeline_source,
+    )
+    from tests.test_server.test_playbill_sdk_demo_world import _approve_and_activate
+
+    http, client, instance_id, reviewer, runtime = publisher
+    workspace = tmp_path / "claim_only_workspace"
+    workspace.mkdir()
+
+    cx = Cruxible._from_client(  # noqa: SLF001
+        client,
+        instance_id=instance_id,
+        workspace=workspace,
+        clock=lambda: datetime.now(UTC),
+    )
+
+    for entry in client.list_proposals(instance_id, status="open").entries:
+        if entry.accepted_generation is None:
+            _approve_and_activate(http, instance_id, reviewer, entry.proposal_id)
+
+    vocab = cx.change_set(rationale="Seed Claim-only advisory vocabulary.")
+    vocab.field("sec.advisory", "slug", "string{max_len: 32}", key=True)
+    vocab.field("sec.advisory", "raw_status", "string{max_len: 32}", default_role="normative")
+    vocab.field(
+        "sec.advisory",
+        "status",
+        "enum[affected, not_affected]",
+        default_role="normative",
+    )
+    vocab.subject_kind(name="sec.advisory", description="Advisory evaluated from single Claim.")
+    vocab_intent = vocab.submit(accept="never")
+    assert vocab_intent.proposal_id is not None, vocab_intent.diagnostics
+    _approve_and_activate(http, instance_id, reviewer, vocab_intent.proposal_id)
+
+    w_seed: Any = cx.world()
+    seed_write = w_seed.write(
+        w_seed.sec.advisory.define(slug="adv-1", raw_status="bad"),
+        because="Seed one advisory raw_status Claim.",
+        accept="never",
+    )
+    assert seed_write.proposal is not None
+    _approve_and_activate(http, instance_id, reviewer, seed_write.proposal.proposal_id)
+
+    w: Any = cx.world()
+    pipe = cx.pipeline(
+        "sec.claim_triage",
+        inputs=cx.state_input(
+            "raw_claim",
+            claim_type="sec.advisory.raw_status",
+            subject="adv-1",
+            subject_kind="sec.advisory",
+        ),
+        outputs=w.sec.advisory.emit(fields=("status",), create="never"),
+        description="Derive advisory status from one accepted Claim read.",
+        rationale="Author Claim-only sec.claim_triage pipeline.",
+    )
+    preview = pipe.preview()
+    assert preview.ready, (preview.local_diagnostics, preview.diagnostics)
+    pipe_intent = pipe.submit(accept="never")
+    assert pipe_intent.proposal_id is not None
+    _approve_and_activate(http, instance_id, reviewer, pipe_intent.proposal_id)
+
+    binding = _resolve_pipeline_binding(client, instance_id, "sec.claim_triage")
+    assert binding.observed_at_field == "cruxible_observed_at"
+
+    reducer = tmp_path / "claim_triage.py"
+    reducer.write_text(
+        "def reduce(raw_claim):\n"
+        "    return [\n"
+        "        {\n"
+        "            'slug': 'adv-1',\n"
+        "            'status': 'affected' if raw_claim['value'] == 'bad' else 'not_affected',\n"
+        "        }\n"
+        "    ]\n",
+        encoding="utf-8",
+    )
+    # Verify staged module refuses source-free derivation when no timestamp is supplied
+    # (zero 1970-01-01 epoch fallback).
+    staged_bytes, _ = _stage_pipeline_source(
+        reducer.read_bytes(), file=reducer, fn=None, binding=binding
+    )
+    staged_ns: dict[str, Any] = {"__name__": "test_claim_triage_staged"}
+    exec(compile(staged_bytes, str(reducer), "exec"), staged_ns)
+    with pytest.raises(ValueError, match="canonical observation timestamp"):
+        staged_ns["__cruxible_pipeline_op__"].run({"raw_claim": {"value": "bad"}})
+
+    pub = pipe.publish_provider(reducer, runtime_wheel=runtime)
+    assert pub.install.status == "awaiting_approval", pub.install
+    _approve_and_activate(http, instance_id, reviewer, pub.install.proposal_id)
+
+    line_intent = pipe.bind_line(
+        max_authority="settle",
+        mandate="settle",
+        expires="P30D",
+    ).submit(accept="never")
+    assert line_intent.proposal_id is not None, line_intent.diagnostics
+    _approve_and_activate(http, instance_id, reviewer, line_intent.proposal_id)
+
+    run = cx.line("sec.claim_triage").run()
+    assert run.succeeded, (run.status, run.outcome.terminal)
+    w_after: Any = cx.world()
+    assert [c.value for c in w_after.sec.advisory["adv-1"].status] == ["affected"]
+    assert w_after.sec.advisory["adv-1"].status[0].verdict == "supported"
+
+    # Verify the derived Capture envelope carries the canonical run evaluation instant,
+    # NEVER 1970-01-01 UTC.
+    captures = w_after.sec.advisory["adv-1"].status[0].captures
+    assert captures
+    cap_item = cx.get(f"Capture:{captures[0].capture_digest}", detail="proof")
+    assert isinstance(cap_item.value, dict)
+    cap_env = cap_item.value["envelope"]
+    assert isinstance(cap_env, dict)
+    observed_at = datetime.fromisoformat(str(cap_env["observed_at"]).replace("Z", "+00:00"))
+    run_eval_time = datetime.fromisoformat(str(run.outcome.evaluation_time).replace("Z", "+00:00"))
+    assert observed_at == run_eval_time
+    assert observed_at.year >= 2026

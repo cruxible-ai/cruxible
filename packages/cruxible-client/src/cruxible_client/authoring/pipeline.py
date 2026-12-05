@@ -758,6 +758,27 @@ class PipelineDraft:
                                 "locally or pass workspace='<authorized_root_name>' on "
                                 "source_input(...)"
                             )
+                        canonical_mapped = mapped_dir.resolve()
+                        daemon_workspace_path: str | None = None
+                        try:
+                            reg = self._cx._client.host_workspace_registration(
+                                self._cx._instance_id
+                            )
+                            daemon_workspace_path = reg.workspace_path
+                        except Exception:
+                            daemon_workspace_path = None
+                        if (
+                            daemon_workspace_path is None
+                            or Path(daemon_workspace_path).resolve() != canonical_mapped
+                        ):
+                            raise PipelineError(
+                                f"pipeline {self.name!r}: SourceRegistration {inp.source_id!r} "
+                                f"targets non-default workspace root {src_reg.spec.root!r} "
+                                f"(local alias -> {canonical_mapped}), which could not be "
+                                "verified as the daemon's authorized workspace root for selector "
+                                f"{mapped_dir.name!r}; pass an explicit "
+                                "workspace='<authorized_root_name>' on source_input(...)"
+                            )
                         workspace_selector = mapped_dir.name
                     needs_workspace_file = True
                     logical = inp.logical_source or inp.source_id
@@ -877,14 +898,17 @@ class PipelineDraft:
 
         state_only = not file_step_specs and not direct_capture_inputs
         observed_at_field: str | None = None
-        if state_only and first_query_state_name is not None:
+        if state_only:
             candidate_obs = "cruxible_observed_at"
             obs_suffix = 2
             while candidate_obs in reduce_in_fields:
                 candidate_obs = f"cruxible_observed_at_{obs_suffix}"
                 obs_suffix += 1
             observed_at_field = candidate_obs
-            reduce_in_fields[observed_at_field] = "string{min_len: 1, max_len: 64}"
+            if first_query_state_name is not None:
+                reduce_in_fields[observed_at_field] = "string{min_len: 1, max_len: 64}"
+            else:
+                reduce_in_fields[observed_at_field] = "string{min_len: 1, max_len: 64}?"
 
         if needs_workspace_file:
             slots["read_file"] = {"capability": "workspace.file@1"}

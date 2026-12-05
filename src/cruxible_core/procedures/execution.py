@@ -7906,6 +7906,7 @@ class ProcedureExecutor:
                     "accepted_coordinate": admission.accepted_coordinate.model_dump(mode="json"),
                     "occurrence_path": occurrence.occurrence_path,
                     "invocation_id": invocation_id,
+                    "evaluation_time": format_datetime(admission.occurrence_evaluation_time),
                 },
                 input=provider_input,
                 # The runtime protocol names one CaptureContract: the call's,
