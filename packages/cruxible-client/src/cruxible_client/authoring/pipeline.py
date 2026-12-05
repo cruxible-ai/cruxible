@@ -1517,6 +1517,8 @@ class PipelineDraft:
         carry_lines: bool = True,
         bindings: Mapping[str, str] | None = None,
         line_overrides: Mapping[str, Mapping[str, Any]] | None = None,
+        renew_mandate: bool = False,
+        mandate_expires: str | timedelta | datetime | None = None,
         rationale: str | None = None,
     ) -> AutomationSuccessionDraft:
         """Build an atomic succession draft carrying affected Lines and Mandates cleanly."""
@@ -1530,6 +1532,8 @@ class PipelineDraft:
             carry_lines=carry_lines,
             bindings=bindings,
             line_overrides=line_overrides,
+            renew_mandate=renew_mandate,
+            mandate_expires=mandate_expires,
             rationale=rationale or self.rationale,
         )
 

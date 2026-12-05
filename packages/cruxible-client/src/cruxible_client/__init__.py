@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     )
     from cruxible_client.authoring.cite import CitationSpec, cite
     from cruxible_client.authoring.compact_query import CompactQuery, QueryNameError, QueryResult
+    from cruxible_client.authoring.gate import GateFunction, GateSpec, NeedsReview, gate
     from cruxible_client.authoring.procedures import Sequence as ProcedureSequence
     from cruxible_client.authoring.schema import (
         ContendedClaimError,
@@ -240,6 +241,9 @@ __all__ = [
     "ContendedClaimError",
     "Cruxible",
     "Field",
+    "GateFunction",
+    "GateSpec",
+    "NeedsReview",
     "SchemaDefinitionError",
     "Subject",
     "Tx",
@@ -247,6 +251,7 @@ __all__ = [
     "TxRefusalError",
     "TxStatus",
     "cite",
+    "gate",
     "ref",
     "DraftPreview",
     "FilePipelineInput",
@@ -400,6 +405,10 @@ def __getattr__(name: str) -> Any:
         from cruxible_client.authoring import schema
 
         return getattr(schema, name)
+    if name in {"GateFunction", "GateSpec", "NeedsReview", "gate"}:
+        from cruxible_client.authoring import gate as gate_mod
+
+        return getattr(gate_mod, name)
     if name in {"Tx", "TxReceipt", "TxRefusalError", "TxStatus"}:
         from cruxible_client.authoring import tx
 

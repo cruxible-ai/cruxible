@@ -4603,6 +4603,84 @@ class Cruxible:
             at=self._write_at(at),
         )
 
+    def gate(
+        self,
+        name: str,
+        *,
+        inputs: Any = None,
+        reads: Any = None,
+        mandate: Literal["settle", "propose", "none"] = "settle",
+        expires: str | timedelta | datetime | None = "P30D",
+        schedule: Any = None,
+        refusals: Any = None,
+        provider: str | None = None,
+        operation: str | None = None,
+        bindings: Mapping[str, str] | None = None,
+        create: Literal["never", "if_absent"] = "if_absent",
+        role: Any = None,
+        description: str | None = None,
+        line_name: str | None = None,
+        mandate_name: str | None = None,
+        trigger_name: str | None = None,
+        findings: Any = None,
+    ) -> Any:
+        """Decorate a plain annotated Python function as a deterministic gate.
+
+        Next: register or update it inside ``with cx.tx(because=...) as tx: tx.gate(fn)``.
+        """
+
+        from cruxible_client.authoring.gate import gate as _gate_decorator
+
+        return _gate_decorator(
+            name,
+            cx=self,
+            inputs=inputs,
+            reads=reads,
+            mandate=mandate,
+            expires=expires,
+            schedule=schedule,
+            refusals=refusals,
+            provider=provider,
+            operation=operation,
+            bindings=bindings,
+            create=create,
+            role=role,
+            description=description,
+            line_name=line_name,
+            mandate_name=mandate_name,
+            trigger_name=trigger_name,
+            findings=findings,
+        )
+
+    def target(
+        self,
+        model_or_kind: type[Any] | str,
+        *,
+        fields: Sequence[str] | Mapping[str, str] | None = None,
+        create: Literal["never", "if_absent"] = "if_absent",
+        role: Any = None,
+        replaces: Sequence[Any] | None = None,
+        key: Mapping[str, str] | None = None,
+        records: str | None = None,
+    ) -> PipelineTarget:
+        """Build a typed ``PipelineTarget`` from a ``Subject`` subclass or accepted kind name.
+
+        Next: pass the returned ``PipelineTarget`` to ``cx.pipeline(..., outputs=...)``.
+        """
+
+        from cruxible_client.authoring.gate import build_subject_pipeline_target
+
+        return build_subject_pipeline_target(
+            self,
+            model_or_kind,
+            fields=fields,
+            create=create,
+            role=role,
+            replaces=replaces,
+            key=key,
+            records=records,
+        )
+
     def stub(self) -> str:
         """Render this instance's accepted vocabulary as a compact ``schema.py`` module.
 

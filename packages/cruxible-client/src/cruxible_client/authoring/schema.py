@@ -11,7 +11,7 @@ import keyword
 import re
 import sys
 import types
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
@@ -749,44 +749,27 @@ class Subject(metaclass=_SubjectMeta):
     @classmethod
     def emit(
         cls,
+        cx: Any,
         *,
-        fields: Mapping[str, str] | None = None,
-        record_set: str | None = None,
-        subject: str | None = None,
-        subject_keys: Mapping[str, str] | None = None,
-        role: Literal["normative", "observation", "environment_binding", "derivation"]
-        | None = None,
-        when_absent: Any = None,
-        expect_by: Any = None,
-        within: Any = None,
-        rationale: str | None = None,
+        fields: Sequence[str] | Mapping[str, str] | None = None,
+        create: Literal["never", "if_absent"] = "if_absent",
+        role: Any = None,
+        replaces: Sequence[Any] | None = None,
+        key: Mapping[str, str] | None = None,
+        records: str | None = None,
     ) -> Any:
-        """Build a ``PipelineTarget`` targeting this ``Subject`` kind (for ``cx.pipeline``)."""
-        from cruxible_client.authoring.pipeline import PipelineTarget
+        """Build a canonical ``PipelineTarget`` targeting this ``Subject`` kind."""
+        from cruxible_client.authoring.gate import build_subject_pipeline_target
 
-        kind_name = cls.subject_kind()
-        resolved_fields: dict[str, str] = {}
-        schema_fields = cls.subject_fields()
-        if fields is None:
-            for name, info in schema_fields.items():
-                resolved_fields[info.predicate] = name
-        else:
-            for key, value in fields.items():
-                if key in schema_fields:
-                    resolved_fields[schema_fields[key].predicate] = value
-                else:
-                    resolved_fields[key] = value
-        return PipelineTarget(
-            subject_kind=kind_name,
-            fields=resolved_fields,
-            record_set=record_set,
-            subject=subject,
-            subject_keys=dict(subject_keys) if subject_keys is not None else None,
+        return build_subject_pipeline_target(
+            cx,
+            cls,
+            fields=fields,
+            create=create,
             role=role,
-            when_absent=when_absent,
-            expect_by=expect_by,
-            within=within,
-            rationale=rationale,
+            replaces=replaces,
+            key=key,
+            records=records,
         )
 
     def __init__(self, *, id: str = "", **kwargs: Any) -> None:
