@@ -320,9 +320,12 @@ def test_withdrawing_an_open_proposal_moves_it_out_of_the_open_inventory(
     assert entry.status == "settled"
     assert entry.terminal_reason == "withdrawn"
     assert service_list_playbill_proposals(instance, status="open").entries == ()
-    # The candidate itself is untouched: withdrawal is inventory, not deletion.
+    # The withdrawn candidate is compacted to its ~338-byte closed locator.
     assert entry.candidate_digest == opened.proposal.evaluation.candidate_digest
-    assert instance.proposal_evidence().read_candidate(entry.candidate_digest) is not None
+    closed_locator = instance.proposal_evidence().read_closed_locator(entry.candidate_digest)
+    assert closed_locator is not None
+    assert closed_locator.outcome == "withdrawn"
+    assert closed_locator.proposal_id == proposal_id
 
 
 def test_a_second_withdrawal_repeats_the_first_answer(tmp_path: Path) -> None:

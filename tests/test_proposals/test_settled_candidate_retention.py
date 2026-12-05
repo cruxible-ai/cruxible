@@ -154,3 +154,131 @@ def test_a_late_approval_keeps_the_settled_approvals_visible(tmp_path: Path) -> 
     assert [item.attestation.signer_id for item in after] == ["late-signer", "owner"]
     instance._settled_candidates.clear()
     assert instance.proposal_evidence().read_approvals(digest) == after
+
+
+def test_withdrawn_and_rejected_candidates_compact_to_closed_locators(tmp_path: Path) -> None:
+    from cruxible_core.proposals.proposal_evidence import ClosedCandidateLocator
+    from cruxible_core.service.proposals.proposals import (
+        service_reject_playbill_proposal,
+        service_withdraw_playbill_proposal,
+    )
+
+    instance, _owner = seed_write_surface(tmp_path)
+    evidence = instance.proposal_evidence()
+
+    withdrawn_open = _write(instance, _set(WI1, "status", "ready"), accept="never")
+    w_pid = withdrawn_open.proposal.proposal_id
+    w_digest = evidence.read_evaluation(w_pid).candidate_digest
+    assert w_digest is not None
+    w_hex = w_digest.removeprefix("sha256:")
+    w_before_bytes = (evidence.candidates / f"{w_hex}.json").stat().st_size
+
+    service_withdraw_playbill_proposal(
+        instance,
+        proposal_id=w_pid,
+        actor_id="owner",
+        reason="no longer needed",
+        withdrawn_at="2026-10-10T12:00:00.000000Z",
+        dry_run=False,
+    )
+    assert not (evidence.candidates / f"{w_hex}.json").exists()
+    w_locator_path = evidence.candidates / f"{w_hex}.settled"
+    assert w_locator_path.is_file()
+    assert w_locator_path.stat().st_size < 400
+    assert w_locator_path.stat().st_size < w_before_bytes
+    w_locator = evidence.read_closed_locator(w_digest)
+    assert isinstance(w_locator, ClosedCandidateLocator)
+    assert w_locator.outcome == "withdrawn"
+    assert w_locator.proposal_id == w_pid
+    assert evidence.read_settled_locator(w_digest) is None
+    w_status = service_playbill_proposal_status(instance, proposal_id=w_pid)
+    assert w_status.terminal_reason == "withdrawn"
+    assert w_status.incomplete_reasons == ()
+
+    rejected_open = _write(instance, _set(WI2, "title", "Rejected"), accept="never")
+    r_pid = rejected_open.proposal.proposal_id
+    r_digest = evidence.read_evaluation(r_pid).candidate_digest
+    assert r_digest is not None
+    r_hex = r_digest.removeprefix("sha256:")
+    r_before_bytes = (evidence.candidates / f"{r_hex}.json").stat().st_size
+
+    service_reject_playbill_proposal(
+        instance,
+        proposal_id=r_pid,
+        actor_id="reviewer",
+        reason="stale figure",
+        rejected_at="2026-10-10T12:05:00.000000Z",
+        dry_run=False,
+    )
+    assert not (evidence.candidates / f"{r_hex}.json").exists()
+    r_locator_path = evidence.candidates / f"{r_hex}.settled"
+    assert r_locator_path.is_file()
+    assert r_locator_path.stat().st_size < 400
+    assert r_locator_path.stat().st_size < r_before_bytes
+    r_locator = evidence.read_closed_locator(r_digest)
+    assert isinstance(r_locator, ClosedCandidateLocator)
+    assert r_locator.outcome == "rejected"
+    withdrawal = evidence.read_withdrawal(r_pid)
+    assert withdrawal is not None and withdrawal.kind == "rejected"
+    assert withdrawal.refused_claims  # prior-refusal evidence preserved
+    r_status = service_playbill_proposal_status(instance, proposal_id=r_pid)
+    assert r_status.terminal_reason == "rejected"
+    assert r_status.incomplete_reasons == ()
+
+
+def test_startup_sweep_retires_uncompacted_withdrawn_and_keeps_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cruxible_core.service.proposals.proposals import service_withdraw_playbill_proposal
+
+    instance, _owner = seed_write_surface(tmp_path)
+    evidence = instance.proposal_evidence()
+    monkeypatch.setattr(PlaybillInstance, "retire_closed_candidate", lambda *_a, **_k: False)
+
+    closed = _write(instance, _set(WI1, "status", "ready"), accept="never")
+    still_open = _write(instance, _set(WI2, "title", "Open"), accept="never")
+    c_digest = evidence.read_evaluation(closed.proposal.proposal_id).candidate_digest
+    o_digest = evidence.read_evaluation(still_open.proposal.proposal_id).candidate_digest
+    assert c_digest is not None and o_digest is not None
+    c_hex = c_digest.removeprefix("sha256:")
+    o_hex = o_digest.removeprefix("sha256:")
+
+    service_withdraw_playbill_proposal(
+        instance,
+        proposal_id=closed.proposal.proposal_id,
+        actor_id="owner",
+        reason="deferred",
+        withdrawn_at="2026-10-10T12:00:00.000000Z",
+        dry_run=False,
+    )
+    assert (evidence.candidates / f"{c_hex}.json").exists()
+    monkeypatch.undo()
+
+    assert instance.retire_settled_candidates() >= 1
+    assert not (evidence.candidates / f"{c_hex}.json").exists()
+    assert (evidence.candidates / f"{c_hex}.settled").exists()
+    assert (evidence.candidates / f"{o_hex}.json").exists()
+    assert instance.retire_settled_candidates() == 0
+
+
+def test_closed_locator_replaced_if_same_candidate_is_resubmitted(tmp_path: Path) -> None:
+    from cruxible_core.service.proposals.proposals import service_withdraw_playbill_proposal
+
+    instance, _owner = seed_write_surface(tmp_path)
+    evidence = instance.proposal_evidence()
+    pending = _write(instance, _set(WI1, "status", "ready"), accept="never")
+    digest = evidence.read_evaluation(pending.proposal.proposal_id).candidate_digest
+    assert digest is not None
+    saved_candidate = evidence.read_candidate(digest)
+    service_withdraw_playbill_proposal(
+        instance,
+        proposal_id=pending.proposal.proposal_id,
+        actor_id="owner",
+        reason="retry later",
+        withdrawn_at="2026-10-10T12:00:00.000000Z",
+        dry_run=False,
+    )
+    assert evidence.read_closed_locator(digest) is not None
+    evidence.write_candidate(saved_candidate)
+    assert evidence.read_closed_locator(digest) is None
+    assert evidence.read_candidate(digest) == saved_candidate

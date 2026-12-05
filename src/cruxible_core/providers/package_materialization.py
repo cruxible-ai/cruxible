@@ -5,13 +5,15 @@ metadata/resolution modules execute no provider code; executable probes use the
 supervised child separately. Client-local paths never enter this module.
 """
 
+import fcntl
 import importlib
+import os
 import platform
 import shutil
 import subprocess
 import sys
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Collection, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -771,3 +773,160 @@ def prepare_provider_package(
         provider_runtime_version=runtime_pin.version,
     )
     return PreparedProviderPackage(document, provider, deployment)
+
+
+@dataclass(frozen=True)
+class ProviderEnvironmentGcReport:
+    """Summary of one mark-sweep pass over ``provider-environments/raw-locks``."""
+
+    removed_environments: tuple[Path, ...] = ()
+    removed_lock_dirs: tuple[Path, ...] = ()
+    kept_environments: int = 0
+    skipped_active_leases: bool = False
+    reclaimed_bytes: int = 0
+
+
+def directory_size_bytes(root: Path) -> int:
+    """Return total byte size of regular entries under *root* without following symlinks."""
+
+    total = 0
+    for current, _subdirs, files in os.walk(root, followlinks=False):
+        current_path = Path(current)
+        for name in files:
+            try:
+                total += (current_path / name).lstat().st_size
+            except OSError:
+                continue
+    return total
+
+
+def _is_safe_dirname(name: str) -> bool:
+    return bool(name) and name not in {".", ".."} and "/" not in name and "\\" not in name
+
+
+def _normalize_env_dirname(materialization: str) -> str:
+    return materialization.replace(":", "-")
+
+
+def sweep_unreferenced_provider_environments(
+    cache_root: Path,
+    *,
+    retained_env_keys: Collection[tuple[str, str]] = (),
+    retained_lock_hashes: Collection[str] = (),
+    retained_paths: Collection[Path] = (),
+    candidate_lock_hashes: Collection[str] | None = None,
+    has_active_leases: bool = False,
+) -> ProviderEnvironmentGcReport:
+    """Remove unreferenced environments under ``<cache_root>/raw-locks``.
+
+    Any active provider process lease skips the sweep entirely because process
+    lease records do not carry the environment path. Per-digest advisory locks
+    (``LOCK_EX | LOCK_NB``) prevent racing with concurrent materializations, and
+    ``.staging-*`` directories are never touched.
+    """
+
+    if has_active_leases:
+        return ProviderEnvironmentGcReport(skipped_active_leases=True)
+    raw_locks = cache_root / "raw-locks"
+    if raw_locks.is_symlink() or not raw_locks.is_dir():
+        return ProviderEnvironmentGcReport()
+    raw_locks_real = raw_locks.resolve()
+    retained_keys = {
+        (lock_hash.removeprefix("sha256:"), _normalize_env_dirname(mat))
+        for lock_hash, mat in retained_env_keys
+    }
+    retained_locks = {lock_hash.removeprefix("sha256:") for lock_hash in retained_lock_hashes}
+    retained_resolved = {path.resolve(strict=False) for path in retained_paths}
+
+    if candidate_lock_hashes is not None:
+        lock_dirs: list[Path] = []
+        for raw_hash in sorted({item.removeprefix("sha256:") for item in candidate_lock_hashes}):
+            if not _is_safe_dirname(raw_hash):
+                continue
+            candidate = raw_locks / raw_hash
+            if candidate.exists() or candidate.is_symlink():
+                lock_dirs.append(candidate)
+    else:
+        lock_dirs = sorted(raw_locks.iterdir(), key=lambda item: item.name)
+
+    removed_envs: list[Path] = []
+    removed_lock_dirs: list[Path] = []
+    kept = 0
+    reclaimed = 0
+
+    for lock_dir in lock_dirs:
+        if lock_dir.is_symlink() or not lock_dir.is_dir():
+            continue
+        lock_dir_real = lock_dir.resolve()
+        if not lock_dir_real.is_relative_to(raw_locks_real) or lock_dir_real == raw_locks_real:
+            continue
+        entries = sorted(lock_dir.iterdir(), key=lambda item: item.name)
+        if lock_dir.name in retained_locks:
+            kept += sum(
+                1
+                for item in entries
+                if not item.name.startswith(".staging-") and not item.is_symlink() and item.is_dir()
+            )
+            continue
+
+        has_remaining_dirs = False
+        removed_lock_files: list[Path] = []
+        for entry in entries:
+            if entry.name.startswith(".staging-"):
+                has_remaining_dirs = True
+                continue
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            entry_real = entry.resolve(strict=False)
+            if not entry_real.is_relative_to(lock_dir_real) or entry_real == lock_dir_real:
+                kept += 1
+                has_remaining_dirs = True
+                continue
+            if (lock_dir.name, entry.name) in retained_keys or entry_real in retained_resolved:
+                kept += 1
+                has_remaining_dirs = True
+                continue
+            lock_file = lock_dir / f"{entry.name}.lock"
+            fd: int | None = None
+            try:
+                fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                kept += 1
+                has_remaining_dirs = True
+                if fd is not None:
+                    with suppress(OSError):
+                        os.close(fd)
+                continue
+            try:
+                if entry.is_symlink() or not entry.is_dir():
+                    continue
+                size = directory_size_bytes(entry)
+                shutil.rmtree(entry)
+                reclaimed += size
+                removed_envs.append(entry)
+                removed_lock_files.append(lock_file)
+            except OSError:
+                kept += 1
+                has_remaining_dirs = True
+            finally:
+                with suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                with suppress(OSError):
+                    os.close(fd)
+
+        if not has_remaining_dirs:
+            for lock_file in removed_lock_files:
+                with suppress(OSError):
+                    lock_file.unlink()
+            with suppress(OSError):
+                lock_dir.rmdir()
+                removed_lock_dirs.append(lock_dir)
+
+    return ProviderEnvironmentGcReport(
+        removed_environments=tuple(removed_envs),
+        removed_lock_dirs=tuple(removed_lock_dirs),
+        kept_environments=kept,
+        skipped_active_leases=False,
+        reclaimed_bytes=reclaimed,
+    )

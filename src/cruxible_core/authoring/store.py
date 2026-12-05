@@ -30,10 +30,14 @@ from pydantic import (
 
 from cruxible_client.contracts.authoring.models import (
     AUTHORING_INTENT_ID_RE,
+    AuthoringClaimStatement,
     AuthoringIntent,
     AuthoringPayload,
     AuthoringProgramStamp,
     CandidateStatus,
+    ChangeSetAuthoringPayload,
+    ClaimAuthoringPayload,
+    SelfSourceBody,
     _AuthoringIntentDecodeContext,
     authoring_program_stamp_operation_key,
 )
@@ -43,22 +47,29 @@ from cruxible_client.contracts.canonical import (
     normalize_canonical,
     typed_digest,
 )
+from cruxible_client.contracts.claims import LiteralClaimObject
 from cruxible_client.contracts.errors import CruxibleError
 from cruxible_client.contracts.primitives import canonical_json
+from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.repairs import RepairOperation
+from cruxible_client.contracts.semantic import SemanticAddress, SemanticSelector
 from cruxible_core.authoring.id_prefixes import resolve_id_prefix
 from cruxible_core.storage import fsync_directory as _fsync_directory
 from cruxible_core.storage.preview_fence import is_previewing
 
 AUTHORING_INTENT_EVENT_DIGEST_DOMAIN = "cruxible-authoring-intent-event-v4"
+AUTHORING_FINISHED_RECEIPT_DIGEST_DOMAIN = "cruxible-authoring-finished-receipt-v1"
 _TERMINAL_STATES = frozenset({"accepted", "superseded", "terminal"})
 
 # Local instances keep an authoring intent only while it is in progress; a
 # managed deployment sets ``durable`` to retain every intent's full event stream.
 AUTHORING_INTENTS_ENV = "CRUXIBLE_AUTHORING_INTENTS"
-_STALE_DRAFT_SECONDS = 24 * 60 * 60
-# A finished intent leaves only its final event, so a retried submit or status
-# read still answers; the newest few are kept, on disk only.
+# Unsubmitted drafts untouched for an hour are pruned while retention is off;
+# keeps ample margin for interactive drafting and in-flight previews.
+_STALE_DRAFT_SECONDS = 60 * 60
+# A finished intent leaves only a compact receipt (metadata + digests, without
+# the lowered payload or preflight body), so a retried submit or status read
+# still answers at O(1) bytes per receipt; the newest few are kept on disk.
 _FINISHED_RECEIPTS_RETAINED = 16
 _FINISHED_RECEIPTS = ".finished"
 
@@ -169,6 +180,160 @@ class AuthoringIntentEvent(_StrictStoreModel):
     def _reproduces(self, info: ValidationInfo) -> "AuthoringIntentEvent":
         _verify_authoring_event_digest(self, info.context)
         return self
+
+
+class _CompactedFinishedIntent(AuthoringIntent):
+    """Terminal AuthoringIntent rehydrated from a compact finished receipt.
+
+    The lowered payload body was already stripped when retention is ``off``;
+    integrity is certified by ``FinishedAuthoringIntentReceipt.receipt_digest``
+    rather than recomputing the omitted payload's digest.
+    """
+
+    def _binding(self, info: ValidationInfo | None = None) -> "AuthoringIntent":
+        return self
+
+
+def _compacted_payload_stub(payload_tag: str) -> AuthoringPayload:
+    """Return a minimal typed payload shell matching the compact receipt's kind."""
+
+    if payload_tag == ClaimAuthoringPayload.model_fields["tag"].default:
+        return ClaimAuthoringPayload.model_construct(
+            tag=payload_tag,
+            statement=AuthoringClaimStatement.model_construct(
+                tag="playbill-authoring-claim-statement-v1",
+                subject=SemanticAddress.model_construct(
+                    tag="playbill-semantic-address-v1",
+                    artifact_path="",
+                    selector=SemanticSelector.model_construct(scheme="whole", value=""),
+                ),
+                predicate="",
+                object=LiteralClaimObject(value=""),
+                role="observation",
+            ),
+            rationale="",
+            source=SelfSourceBody.model_construct(
+                tag="playbill-self-source-body-v1",
+                content_base64="",
+            ),
+        )
+    return ChangeSetAuthoringPayload.model_construct(
+        tag=ChangeSetAuthoringPayload.model_fields["tag"].default,
+        members=(),
+    )
+
+
+def _finished_receipt_digest_preimage(values: dict[str, object]) -> dict[str, object]:
+    preimage = dict(values)
+    preimage.pop("tag", None)
+    preimage.pop("receipt_digest", None)
+    return preimage
+
+
+class FinishedAuthoringIntentReceipt(_StrictStoreModel):
+    """Compact terminal receipt written under ``.finished/`` when retention is ``off``."""
+
+    tag: Literal["cruxible-authoring-finished-receipt-v1"] = (
+        "cruxible-authoring-finished-receipt-v1"
+    )
+    intent_id: str
+    instance_id: str
+    actor_id: str
+    canonical_timestamp: str
+    base_coordinate: AcceptedCoordinate
+    semantic_identity: str
+    payload_tag: str
+    payload_digest: str
+    create_fingerprint: str
+    intent_revision: int = Field(ge=0)
+    candidate_status: CandidateStatus
+    sequence: int = Field(ge=0)
+    operation_key: str
+    event_digest: str
+    receipt_digest: str
+
+    @field_validator("intent_id")
+    @classmethod
+    def _intent_id(cls, value: str) -> str:
+        if not AUTHORING_INTENT_ID_RE.fullmatch(value):
+            raise ValueError("AuthoringIntent receipt id is invalid")
+        return value
+
+    @field_validator(
+        "payload_digest",
+        "create_fingerprint",
+        "operation_key",
+        "event_digest",
+        "receipt_digest",
+    )
+    @classmethod
+    def _digests(cls, value: str) -> str:
+        Sha256Value.from_tagged(value)
+        return value
+
+    @model_validator(mode="after")
+    def _reproduces(self) -> "FinishedAuthoringIntentReceipt":
+        if self.candidate_status.state not in _TERMINAL_STATES:
+            raise ValueError("finished AuthoringIntent receipt must have a terminal status")
+        expected = typed_digest(
+            Sha256Value,
+            AUTHORING_FINISHED_RECEIPT_DIGEST_DOMAIN,
+            _finished_receipt_digest_preimage(self.model_dump(mode="json")),
+        ).tagged
+        if self.receipt_digest != expected:
+            raise ValueError("finished AuthoringIntent receipt digest does not reproduce")
+        return self
+
+    def to_intent(self) -> AuthoringIntent:
+        """Rehydrate a terminal AuthoringIntent view without its compacted payload body."""
+
+        return _CompactedFinishedIntent.model_construct(
+            tag="cruxible-authoring-intent-v3",
+            intent_id=self.intent_id,
+            instance_id=self.instance_id,
+            actor_id=self.actor_id,
+            canonical_timestamp=self.canonical_timestamp,
+            base_coordinate=self.base_coordinate,
+            semantic_identity=self.semantic_identity,
+            payload=_compacted_payload_stub(self.payload_tag),
+            payload_digest=self.payload_digest,
+            create_fingerprint=self.create_fingerprint,
+            intent_revision=self.intent_revision,
+            last_preflight=None,
+            candidate_status=self.candidate_status,
+            change_set_claim_identities=(),
+            reference_expectations=None,
+        )
+
+
+def build_finished_authoring_receipt(
+    event: AuthoringIntentEvent,
+) -> FinishedAuthoringIntentReceipt:
+    """Build a compact canonical receipt from a terminal AuthoringIntentEvent."""
+
+    intent = event.intent
+    body: dict[str, object] = {
+        "intent_id": intent.intent_id,
+        "instance_id": intent.instance_id,
+        "actor_id": intent.actor_id,
+        "canonical_timestamp": intent.canonical_timestamp,
+        "base_coordinate": intent.base_coordinate.model_dump(mode="json"),
+        "semantic_identity": intent.semantic_identity,
+        "payload_tag": str(intent.payload.tag),
+        "payload_digest": intent.payload_digest,
+        "create_fingerprint": intent.create_fingerprint,
+        "intent_revision": intent.intent_revision,
+        "candidate_status": intent.candidate_status.model_dump(mode="json"),
+        "sequence": event.sequence,
+        "operation_key": event.operation_key,
+        "event_digest": event.event_digest,
+    }
+    digest = typed_digest(
+        Sha256Value,
+        AUTHORING_FINISHED_RECEIPT_DIGEST_DOMAIN,
+        body,
+    ).tagged
+    return FinishedAuthoringIntentReceipt.model_validate({**body, "receipt_digest": digest})
 
 
 class _EventDecodeContext(_AuthoringIntentDecodeContext):
@@ -842,17 +1007,22 @@ class AuthoringIntentStore:
             self._finish(directory, final)
 
     def _finish(self, directory: Path, event: AuthoringIntentEvent) -> None:
-        """Replace a finished intent's stream with its final event; the lock is held."""
+        """Replace a finished intent's stream with a compact receipt; the lock is held."""
 
         receipts = self.root / _FINISHED_RECEIPTS
         receipts.mkdir(mode=0o700, exist_ok=True)
+        receipt = build_finished_authoring_receipt(event)
         temporary = receipts / f".{event.intent.intent_id}-{secrets.token_hex(8)}"
-        _exclusive_write(temporary, self._render_event(event))
+        _exclusive_write(temporary, self._render_receipt(receipt))
         os.replace(temporary, receipts / f"{event.intent.intent_id}.json")
         _fsync_directory(receipts)
         self._delete_intent_directory(directory)
         for stale in self._finished_receipts()[:-_FINISHED_RECEIPTS_RETAINED]:
             stale.unlink(missing_ok=True)
+
+    @staticmethod
+    def _render_receipt(receipt: FinishedAuthoringIntentReceipt) -> bytes:
+        return canonical_bytes(receipt.model_dump(mode="json")) + b"\n"
 
     def _finished_receipts(self) -> tuple[Path, ...]:
         """Finished-intent receipts, oldest first."""
@@ -868,6 +1038,36 @@ class AuthoringIntentStore:
                 continue
         return tuple(path for _modified, path in sorted(found))
 
+    def read_finished_receipt(self, intent_id: str) -> FinishedAuthoringIntentReceipt | None:
+        """Read and verify a compact finished receipt by exact id, if present."""
+
+        if self._retention != "off":
+            return None
+        path = self.root / _FINISHED_RECEIPTS / f"{intent_id}.json"
+        if path.is_symlink() or not path.is_file():
+            return None
+        try:
+            raw = path.read_bytes()
+            decoded = json.loads(raw)
+        except (OSError, ValueError) as exc:
+            raise AuthoringIntentStoreError(
+                "finished AuthoringIntent receipt is malformed"
+            ) from exc
+        if (
+            not isinstance(decoded, dict)
+            or decoded.get("tag") != "cruxible-authoring-finished-receipt-v1"
+        ):
+            return None
+        try:
+            receipt = FinishedAuthoringIntentReceipt.model_validate(decoded)
+        except (ValidationError, ValueError) as exc:
+            raise AuthoringIntentStoreError(
+                "finished AuthoringIntent receipt is malformed"
+            ) from exc
+        if raw != self._render_receipt(receipt) or receipt.intent_id != intent_id:
+            raise AuthoringIntentStoreError("finished AuthoringIntent receipt does not reproduce")
+        return receipt
+
     def _finished_receipt(self, intent_id: str) -> AuthoringIntent | None:
         if self._retention != "off":
             return None
@@ -876,8 +1076,27 @@ class AuthoringIntentStore:
             return None
         try:
             raw = path.read_bytes()
+            decoded = json.loads(raw)
+        except (OSError, ValueError) as exc:
+            raise AuthoringIntentStoreError(
+                "finished AuthoringIntent receipt is malformed"
+            ) from exc
+        tag = decoded.get("tag") if isinstance(decoded, dict) else None
+        if tag == "cruxible-authoring-finished-receipt-v1":
+            try:
+                receipt = FinishedAuthoringIntentReceipt.model_validate(decoded)
+            except (ValidationError, ValueError) as exc:
+                raise AuthoringIntentStoreError(
+                    "finished AuthoringIntent receipt is malformed"
+                ) from exc
+            if raw != self._render_receipt(receipt) or receipt.intent_id != intent_id:
+                raise AuthoringIntentStoreError(
+                    "finished AuthoringIntent receipt does not reproduce"
+                )
+            return receipt.to_intent()
+        try:
             event = _parse_authoring_intent_event(raw)
-        except (OSError, ValidationError, ValueError) as exc:
+        except (ValidationError, ValueError) as exc:
             raise AuthoringIntentStoreError(
                 "finished AuthoringIntent receipt is malformed"
             ) from exc
@@ -1064,10 +1283,13 @@ class AuthoringIntentStore:
 
 
 __all__ = [
+    "AUTHORING_FINISHED_RECEIPT_DIGEST_DOMAIN",
     "AUTHORING_INTENT_EVENT_DIGEST_DOMAIN",
     "AuthoringIntentEvent",
     "AuthoringIntentStore",
     "AuthoringIntentStoreError",
+    "FinishedAuthoringIntentReceipt",
     "authoring_intent_event_digest",
     "build_authoring_intent_event",
+    "build_finished_authoring_receipt",
 ]

@@ -156,6 +156,7 @@ CLOCK_FIELD_DECLARATIONS: Mapping[tuple[str, str], ClockDomainV1] = {
     # Canonical candidate timestamps are the author's assertion of when the
     # candidate was made; nothing checks them against a daemon clock.
     ("AuthoringIntent", "canonical_timestamp"): "ASSERTION TIME",
+    ("FinishedAuthoringIntentReceipt", "canonical_timestamp"): "ASSERTION TIME",
     ("PreflightCertificate", "canonical_timestamp"): "ASSERTION TIME",
     ("SemanticCandidate", "timestamp"): "ASSERTION TIME",
     # The accepted record's own C_s instant, carried as a verified fact.
@@ -173,6 +174,7 @@ CLOCK_FIELD_DECLARATIONS: Mapping[tuple[str, str], ClockDomainV1] = {
     ("AuthoringClaimStatement", "effective_from"): "VALIDITY WINDOW",
     ("AuthoringClaimStatement", "effective_until"): "VALIDITY WINDOW",
     ("AuthoringIntentEvent", "sequence"): "SETTLEMENT ORDER",
+    ("FinishedAuthoringIntentReceipt", "sequence"): "SETTLEMENT ORDER",
     ("BlockObservationV1", "scan_generation"): "SETTLEMENT ORDER",
     ("CandidateStatus", "accepted_generation"): "SETTLEMENT ORDER",
     ("CaptureAcquisitionReceiptV1", "observed_at"): "EVALUATION INSTANT",

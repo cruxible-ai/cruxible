@@ -685,3 +685,57 @@ def test_file_without_a_catalog_names_the_call_that_creates_it(
     cx.sources.add("notes.md")
     assert not (workspace / ".cruxible" / "files.yaml").exists()
     assert cx.file("notes.md").anchor("Ships Friday").source_id == "doc-notes.md"
+
+
+def test_draft_field_caches_accepted_predicates_without_404_storm(
+    playbill_http: tuple[TestClient, str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """L2: declaring many new fields issues one orient lookup and zero GET 404 probes."""
+
+    http, instance_id, _ = playbill_http
+    cx = _cx(http, instance_id, tmp_path)
+    # Prime coordinate before counting requests from Draft.field().
+    _ = cx.coordinate
+
+    get_calls: list[str] = []
+    orient_calls: list[str] = []
+    orig_get = cx._client.get
+    orig_orient = cx._client.orient
+
+    def tracked_get(*args: object, **kwargs: object) -> object:
+        req = kwargs.get("request")
+        ref = getattr(req, "ref", None) or kwargs.get("ref") or (args[1] if len(args) > 1 else "")
+        get_calls.append(str(ref))
+        return orig_get(*args, **kwargs)  # type: ignore[arg-type]
+
+    def tracked_orient(*args: object, **kwargs: object) -> object:
+        orient_calls.append(str(kwargs.get("section")))
+        return orig_orient(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cx._client, "get", tracked_get)
+    monkeypatch.setattr(cx._client, "orient", tracked_orient)
+
+    draft = cx.changes(rationale="Seed 25 fields cleanly.")
+    draft.field("dev.batch", "slug", "string{max_len: 32}", key=True)
+    for idx in range(24):
+        draft.field("dev.batch", f"attr_{idx}", "string{max_len: 64}")
+    draft.subject_kind(name="dev.batch", description="Batched kind.")
+
+    assert orient_calls == ["claim_types"]
+    assert get_calls == []
+
+    landed = draft.submit()
+    assert landed.outcome.status == "landed"
+
+    # After coordinate advances, editing an accepted field sees it as a predecessor
+    # while a brand-new field still emits no 404 probe.
+    cx.refresh()
+    orient_calls.clear()
+    get_calls.clear()
+    edit_draft = cx.changes(rationale="Edit one existing field and add one new field.")
+    edit_draft.field("dev.batch", "attr_0", "string{max_len: 128}", description="Widened.")
+    edit_draft.field("dev.batch", "attr_new", "int")
+    assert orient_calls == ["claim_types"]
+    assert get_calls == ["ClaimType:dev.batch.attr_0"]

@@ -72,3 +72,14 @@ def test_finished_intents_leave_only_a_bounded_receipt(tmp_path, monkeypatch):
     # A forged receipt never answers as a finished intent.
     with pytest.raises(AuthoringIntentStoreError, match="receipt is malformed"):
         store._finished_receipt(f"AIT-{0:032x}")
+
+
+def test_stale_draft_ttl_prunes_after_one_hour_and_keeps_recent_draft(tmp_path, monkeypatch):
+    monkeypatch.delenv(AUTHORING_INTENTS_ENV, raising=False)
+    store = AuthoringIntentStore(tmp_path)
+    recent = _intent(tmp_path, "AIT-recent", state="draft", age_seconds=10 * 60)
+    stale = _intent(tmp_path, "AIT-stale-2h", state="draft", age_seconds=2 * 60 * 60)
+    with store._locked():
+        store._prune_unretained()
+    assert recent.exists()
+    assert not stale.exists()

@@ -38,6 +38,7 @@ from cruxible_core.indexes.acquisition import (
 )
 from cruxible_core.indexes.history.history_index import (
     commit_working_write,
+    configure_working_wal,
     history_reads_detached,
 )
 from cruxible_core.proposals.proposal_notes import admission_bytes
@@ -284,6 +285,7 @@ class ProposalIndex:
             self._connections.append(self._connection)
             self._connection.execute("PRAGMA foreign_keys=ON")
             self._connection.execute("PRAGMA journal_mode=WAL")
+            configure_working_wal(self._connection)
             schema = _schema_rows(self._connection)
             if _needs_recreate(schema):
                 self._connection.execute("BEGIN IMMEDIATE")

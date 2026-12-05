@@ -259,12 +259,28 @@ def provider_install(instance_id: str, request: ProviderInstallRequest) -> Provi
 
 @router.post("/{instance_id}/providers/retire", response_model=ProviderRetireResult)
 def provider_retire(instance_id: str, request: ProviderRetireRequest) -> ProviderRetireResult:
-    return playbill_api.playbill_provider_retire(resolve_server_instance_id(instance_id), request)
+    resolved = resolve_server_instance_id(instance_id)
+    result = playbill_api.playbill_provider_retire(resolved, request)
+    if not request.dry_run and result.status == "retired":
+        from cruxible_core.service.procedures.provider_installation import (
+            gc_after_provider_settlement,
+        )
+
+        gc_after_provider_settlement(resolved, retired_build=result.build)
+    return result
 
 
 @router.post("/{instance_id}/providers/move", response_model=ProviderMoveResult)
 def provider_move(instance_id: str, request: ProviderMoveRequest) -> ProviderMoveResult:
-    return playbill_api.playbill_provider_move(resolve_server_instance_id(instance_id), request)
+    resolved = resolve_server_instance_id(instance_id)
+    result = playbill_api.playbill_provider_move(resolved, request)
+    if not request.dry_run and result.status == "accepted":
+        from cruxible_core.service.procedures.provider_installation import (
+            gc_after_provider_settlement,
+        )
+
+        gc_after_provider_settlement(resolved)
+    return result
 
 
 @router.post("/{instance_id}/kits/build", response_model=KitBuildResult)

@@ -10,7 +10,11 @@ import pytest
 
 from cruxible_client.contracts.captures import foreign_source_capture_contract
 from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
-from cruxible_core.authoring.store import AUTHORING_INTENTS_ENV, AuthoringIntentStore
+from cruxible_core.authoring.store import (
+    AUTHORING_INTENTS_ENV,
+    AuthoringIntentStore,
+    AuthoringIntentStoreError,
+)
 from cruxible_core.proposals.proposals import AuthenticatedActor
 from cruxible_core.service.authoring import documents
 from cruxible_core.service.authoring.documents import (
@@ -77,6 +81,49 @@ def test_acceptance_through_the_proposal_leaves_only_a_receipt(tmp_path: Path) -
     assert accepted.state == "accepted"
     retry = coordinator.submit(intent_id, actor=ACTOR)
     assert retry.status.state == "accepted"
+
+
+def test_finished_receipt_is_compact_and_omits_full_payload(tmp_path: Path) -> None:
+    import json
+    import warnings
+
+    instance, owner, coordinator, intent_id, status = _submitted(tmp_path)
+    large_events = sorted((_exhaust(instance) / intent_id / "events").glob("*.json"))
+    pre_compact_bytes = large_events[-1].stat().st_size
+
+    _activate(instance, owner, status)
+    receipt_path = _exhaust(instance) / ".finished" / f"{intent_id}.json"
+    assert receipt_path.is_file()
+    raw = receipt_path.read_bytes()
+    decoded = json.loads(raw)
+    assert decoded["tag"] == "cruxible-authoring-finished-receipt-v1"
+    assert "payload" not in decoded
+    assert "last_preflight" not in decoded
+    assert decoded["payload_digest"].startswith("sha256:")
+    assert decoded["receipt_digest"].startswith("sha256:")
+    assert len(raw) < pre_compact_bytes
+
+    receipt = coordinator.store.read_finished_receipt(intent_id)
+    assert receipt is not None
+    assert receipt.intent_id == intent_id
+    assert receipt.candidate_status.state == "accepted"
+
+    # Rehydrated intent supports status, get, retry submit, and zero-warning JSON dump.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        view = coordinator.get(intent_id, actor=ACTOR)
+        assert view.intent.payload_digest == receipt.payload_digest
+        assert view.model_dump(mode="json")["intent"]["intent_id"] == intent_id
+        retry = coordinator.submit(intent_id, actor=ACTOR)
+        assert retry.status.state == "accepted"
+        assert retry.model_dump(mode="json")["status"]["state"] == "accepted"
+
+    # Tampering with a compact receipt is refused.
+    tampered = dict(decoded)
+    tampered["intent_revision"] = decoded["intent_revision"] + 1
+    receipt_path.write_text(json.dumps(tampered))
+    with pytest.raises(AuthoringIntentStoreError, match="receipt"):
+        coordinator.store.get(intent_id, actor_id=ACTOR.actor_id)
 
 
 def test_a_crash_before_compaction_still_leaves_the_receipt(

@@ -121,6 +121,41 @@ def _same_socket(left: str, right: Path) -> bool:
         return False
 
 
+def _store_probed_version(
+    obj: dict[str, Any],
+    payload: dict[str, Any] | None,
+    *,
+    server_url: str | None = None,
+    server_socket: str | None = None,
+) -> None:
+    if payload is None or not isinstance(payload.get("version"), str):
+        return
+    from cruxible_core.mcp import daemon
+
+    daemon.consume_probed_version(server_url=server_url, server_socket=server_socket)
+    obj["_probed_version"] = payload
+    obj["_probed_version_transport"] = (server_url, server_socket)
+
+
+def pop_probed_version(
+    obj: dict[str, Any],
+    *,
+    server_url: str | None = None,
+    server_socket: str | None = None,
+) -> dict[str, Any] | None:
+    """Consume a cached ``/version`` probe captured earlier in this CLI invocation."""
+
+    transport = obj.get("_probed_version_transport")
+    payload = obj.get("_probed_version")
+    if isinstance(payload, dict) and transport == (server_url, server_socket):
+        obj.pop("_probed_version", None)
+        obj.pop("_probed_version_transport", None)
+        return payload
+    from cruxible_core.mcp import daemon
+
+    return daemon.consume_probed_version(server_url=server_url, server_socket=server_socket)
+
+
 def ensure_cli_daemon() -> bool:
     """Give this invocation a daemon: start the local one when it targets nothing answering.
 
@@ -157,17 +192,27 @@ def ensure_cli_daemon() -> bool:
         return True
     if autostart_disabled():
         return bool(socket)
-    if socket and (
-        obj.get("target_transport_source") == "state_root"
-        or daemon._answers(server_socket=str(socket))
-    ):
-        return True
+    if socket:
+        if obj.get("target_transport_source") == "state_root":
+            cached = daemon.consume_probed_version(server_socket=str(socket))
+            _store_probed_version(obj, cached, server_socket=str(socket))
+            return True
+        answered, probed = daemon.probe_daemon_version(server_socket=str(socket))
+        if answered:
+            _store_probed_version(obj, probed, server_socket=str(socket))
+            return True
     try:
         target = daemon.ensure_local_daemon(state_root, environ=os.environ)
     except daemon.DaemonUnavailableError as exc:
         raise click.UsageError(str(exc)) from exc
     obj["server_url"] = target.server_url
     obj["server_socket"] = target.server_socket
+    _store_probed_version(
+        obj,
+        target.version_payload,
+        server_url=target.server_url,
+        server_socket=target.server_socket,
+    )
     if target.source == "started":
         obj["target_transport_source"] = "autostart"
         click.echo(
@@ -617,8 +662,13 @@ def _get_client() -> CruxibleClient | None:
         token=get_runtime_bearer_token(),
         principal_id=obj.get("principal_id"),
     )
+    probed_version = pop_probed_version(obj, server_url=server_url, server_socket=server_socket)
     try:
-        _client_compatibility().check_daemon_compatibility(client)
+        compat = _client_compatibility()
+        if probed_version is not None:
+            compat.check_daemon_compatibility(client, version_payload=probed_version)
+        else:
+            compat.check_daemon_compatibility(client)
         _verify_folder_identity(obj, client)
     except Exception:
         client.close()

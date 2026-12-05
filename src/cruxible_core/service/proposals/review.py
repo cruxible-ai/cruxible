@@ -323,9 +323,14 @@ def _review_members(
         base: dict[str, object] | None,
         candidate_value: dict[str, object] | None,
     ) -> tuple[SemanticFieldDelta, ...]:
-        return semantic_field_delta(base or {}, candidate_value or {})
+        # Only materialize per-leaf deltas when both sides exist (replace/retire).
+        # For creates and deletes, the full artifact is already carried directly
+        # in candidate_semantic_artifact / base_semantic_artifact without the ~3x
+        # SemanticFieldDelta wrapper expansion.
+        if base is None or candidate_value is None:
+            return ()
+        return semantic_field_delta(base, candidate_value)
 
-    evidence_by_path = {item.path: item for item in candidate.law_evidence}
     reviewed: list[ReviewedMember] = []
     for versioned_member in candidate.members:
         base_artifact = semantic_artifact(base_tree.get(versioned_member.path))
@@ -343,10 +348,10 @@ def _review_members(
                 semantic_delta=member_delta(base_artifact, candidate_artifact),
                 law_identifier=versioned_member.law_identifier,
                 law_digest=versioned_member.law_digest,
-                law_evidence=evidence_by_path[versioned_member.path].model_dump(mode="json"),
-                dependency_proof_refs=tuple(
-                    item.model_dump(mode="json") for item in versioned_member.dependency_proof_refs
-                ),
+                # Deduplicated against review.candidate.law_evidence (exact digest ref).
+                law_evidence={"law_evidence_digest": versioned_member.law_evidence_digest},
+                # Deduplicated against review.candidate.members[*].dependency_proof_refs.
+                dependency_proof_refs=(),
             )
         )
     return tuple(reviewed)
@@ -1258,10 +1263,24 @@ def render_playbill_proposal_review(review: ProposalReview) -> str:
         )
     for member in review.members:
         lines.extend(("", f"Semantic delta: {member.path}"))
-        if not member.semantic_delta:
+        delta_rows = member.semantic_delta
+        if (
+            not delta_rows
+            and not review.redactions
+            and getattr(review, "withheld", None) is None
+            and (
+                (member.base_semantic_artifact is None)
+                != (member.candidate_semantic_artifact is None)
+            )
+        ):
+            delta_rows = semantic_field_delta(
+                member.base_semantic_artifact or {},
+                member.candidate_semantic_artifact or {},
+            )
+        if not delta_rows:
             lines.append("  (no semantic field changes)")
             continue
-        for row in member.semantic_delta:
+        for row in delta_rows:
             before = (
                 "<absent>"
                 if row.before.state == "absent"
