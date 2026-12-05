@@ -3627,6 +3627,13 @@ class PlaybillInstance:
             sequence = by_oid.get(manifest.git_oid)
             if sequence is not None and sequence <= cutoff:
                 found[name] = sequence
+        if has_mvcc_database(directory):
+            from cruxible_core.indexes.mvcc import mvcc_generations_beyond
+
+            for name, sequence in mvcc_generations_beyond(
+                directory, cutoff_sequence=cutoff, by_oid=by_oid
+            ).items():
+                found.setdefault(name, sequence)
         return found
 
     def _housekeeping(self, step: str, run: Callable[[], object]) -> None:

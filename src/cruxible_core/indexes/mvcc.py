@@ -502,6 +502,14 @@ def mvcc_schema_specs() -> tuple[
                     f"CREATE {unique_kw}INDEX _mvcc_{idx_name} "
                     f"ON {backing}({cols_expr}) WHERE {pred}"
                 )
+                if idx_name == f"{name}_by_digest":
+                    # Partial retired digest index: zero bytes for live rows,
+                    # O(1) historical artifact_digest seeks via MULTI-INDEX OR.
+                    idx_sqls.append(
+                        f"CREATE INDEX _mvcc_{idx_name}_retired "
+                        f"ON {backing}(artifact_digest, since_gen, until_gen) "
+                        "WHERE until_gen IS NOT NULL"
+                    )
             # Partial retired index: zero bytes for live rows, O(retired delta) eviction.
             idx_sqls.append(
                 f"CREATE INDEX {backing}_retired ON {backing}(until_gen) "
@@ -611,6 +619,7 @@ _SYNTHETIC_STAT1: tuple[tuple[str, str, str], ...] = (
     ("_mvcc_claims", "_mvcc_claims_live", "10000 1"),
     ("_mvcc_claims", "_mvcc_claims_uniq_0", "10000 1"),
     ("_mvcc_claims", "_mvcc_claims_by_digest", "10000 1 1"),
+    ("_mvcc_claims", "_mvcc_claims_by_digest_retired", "500 1 1 1"),
     ("_mvcc_claims", "_mvcc_claims_by_subject_predicate", "10000 5 2 2 2 1"),
     ("_mvcc_claims", "_mvcc_claims_by_predicate", "10000 500 500 1"),
     ("_mvcc_claims", "_mvcc_claims_by_lifecycle", "10000 5000 1"),
@@ -622,6 +631,7 @@ _SYNTHETIC_STAT1: tuple[tuple[str, str, str], ...] = (
     ("_mvcc_subjects", "_mvcc_subjects_live", "2000 1"),
     ("_mvcc_subjects", "_mvcc_subjects_uniq_0", "2000 1"),
     ("_mvcc_subjects", "_mvcc_subjects_by_digest", "2000 1 1"),
+    ("_mvcc_subjects", "_mvcc_subjects_by_digest_retired", "500 1 1 1"),
     ("_mvcc_subjects", "_mvcc_subjects_by_kind_id", "2000 200 1 1"),
     ("_mvcc_subjects", "_mvcc_subjects_by_kind_lifecycle_path", "2000 200 200 1"),
     ("_mvcc_pins", "_mvcc_pins", "30000 3 3 1 1"),
@@ -947,6 +957,34 @@ def _split_sql_statements(script: str) -> list[str]:
     return statements
 
 
+def _leading_sql_keyword(sql: str) -> str:
+    """Return the uppercased first SQL keyword after whitespace and SQL comments."""
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            end = sql.find("\n", i + 2)
+            if end == -1:
+                return ""
+            i = end + 1
+            continue
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            end = sql.find("*/", i + 2)
+            if end == -1:
+                return ""
+            i = end + 2
+            continue
+        break
+    j = i
+    while j < n and (sql[j].isalnum() or sql[j] == "_"):
+        j += 1
+    return sql[i:j].upper()
+
+
 class _MVCCReadCursor:
     """Thin cursor proxy applying MVCC read-SQL rewriting."""
 
@@ -957,6 +995,7 @@ class _MVCCReadCursor:
         self._owner = owner
 
     def execute(self, sql: str, parameters: Any = (), /) -> _MVCCReadCursor:
+        self._owner._ensure_snapshot_pinned()
         self._owner._note_sql(sql)
         self._cursor.execute(
             rewrite_mvcc_read_sql(
@@ -967,6 +1006,7 @@ class _MVCCReadCursor:
         return self
 
     def executemany(self, sql: str, seq_of_parameters: Iterable[Any], /) -> _MVCCReadCursor:
+        self._owner._ensure_snapshot_pinned()
         self._owner._note_sql(sql)
         self._cursor.executemany(
             rewrite_mvcc_read_sql(
@@ -1011,7 +1051,7 @@ class MVCCReadConnection:
         head_fast_path: bool,
         expected_temp_count: int,
         snapshot_open: bool,
-        pool_key: tuple[str, int, int, int, bool] | None = None,
+        pool_key: tuple[str, int, int, int, int, bool] | None = None,
     ) -> None:
         self._raw = raw
         self._db_path = db_path
@@ -1023,14 +1063,43 @@ class MVCCReadConnection:
         self._base_prefix = "temp."
         self._overlay_active = False
         self._dirty_temp = False
+        self._pool_poisoned = False
         self._closed = False
 
     def _note_sql(self, sql: str) -> None:
-        if self._dirty_temp:
+        if self._pool_poisoned:
             return
-        head = sql.lstrip()[:8].upper()
-        if not (head.startswith("SELECT") or head.startswith("WITH") or head.startswith("EXPLAIN")):
-            self._dirty_temp = True
+        keyword = _leading_sql_keyword(sql)
+        if keyword in ("SELECT", "WITH", "EXPLAIN", "VALUES"):
+            return
+        self._dirty_temp = True
+        self._pool_poisoned = True
+
+    def _downgrade_to_temporal_views(self) -> None:
+        """Replace head-only views with temporal views pinned to ``self._mvcc_gen``."""
+        prefix = "_base_" if self._overlay_active else ""
+        _drop_temp_views(self._raw, prefix=prefix)
+        count = _install_temp_views(
+            self._raw,
+            mvcc_gen=self._mvcc_gen,
+            head_fast_path=False,
+            prefix=prefix,
+            include_left_join=True,
+        )
+        self._raw.commit()
+        if not self._overlay_active:
+            self._expected_temp_count = count
+        self._head_fast_path = False
+        self._pool_key = None
+
+    def _ensure_snapshot_pinned(self) -> None:
+        """Guarantee head-fast-path views never read without an open WAL snapshot."""
+        if self._closed or not self._head_fast_path:
+            return
+        if self._snapshot_open and self._raw.in_transaction:
+            return
+        self._snapshot_open = False
+        self.resume_snapshot()
 
     @property
     def raw_connection(self) -> sqlite3.Connection:
@@ -1059,6 +1128,7 @@ class MVCCReadConnection:
         self._raw.row_factory = value
 
     def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
+        self._ensure_snapshot_pinned()
         self._note_sql(sql)
         return self._raw.execute(
             rewrite_mvcc_read_sql(sql, base_prefix=self._base_prefix, rewrite_left_join=True),
@@ -1066,6 +1136,7 @@ class MVCCReadConnection:
         )
 
     def executemany(self, sql: str, seq_of_parameters: Iterable[Any], /) -> sqlite3.Cursor:
+        self._ensure_snapshot_pinned()
         self._note_sql(sql)
         return self._raw.executemany(
             rewrite_mvcc_read_sql(sql, base_prefix=self._base_prefix, rewrite_left_join=True),
@@ -1075,9 +1146,12 @@ class MVCCReadConnection:
     def executescript(self, sql_script: str, /) -> sqlite3.Cursor:
         # Execute statement by statement to preserve an open WAL read snapshot
         # (sqlite3.Connection.executescript issues an implicit COMMIT first).
+        self._ensure_snapshot_pinned()
         self._dirty_temp = True
         cursor = self._raw.cursor()
         for statement in _split_sql_statements(sql_script):
+            self._ensure_snapshot_pinned()
+            self._note_sql(statement)
             cursor.execute(
                 rewrite_mvcc_read_sql(
                     statement, base_prefix=self._base_prefix, rewrite_left_join=True
@@ -1092,6 +1166,7 @@ class MVCCReadConnection:
         """Move base snapshot TEMP VIEWs to ``temp._base_*`` so overlay can create TEMP TABLEs."""
         if self._overlay_active:
             return
+        self._ensure_snapshot_pinned()
         _install_temp_views(
             self._raw,
             mvcc_gen=self._mvcc_gen,
@@ -1104,7 +1179,12 @@ class MVCCReadConnection:
         self._overlay_active = True
 
     def is_pool_clean(self) -> bool:
-        if self._closed or self._overlay_active or self._raw.row_factory is not sqlite3.Row:
+        if (
+            self._closed
+            or self._overlay_active
+            or self._pool_poisoned
+            or self._raw.row_factory is not sqlite3.Row
+        ):
             return False
         if not self._dirty_temp:
             return True
@@ -1142,30 +1222,29 @@ class MVCCReadConnection:
             return
         # Head moved while idle: switch to temporal views and drop WAL read mark.
         self._raw.rollback()
-        _drop_temp_views(self._raw)
-        self._expected_temp_count = _install_temp_views(
-            self._raw,
-            mvcc_gen=self._mvcc_gen,
-            head_fast_path=False,
-            include_left_join=True,
-        )
-        self._raw.commit()
-        self._head_fast_path = False
-        self._pool_key = None
+        self._downgrade_to_temporal_views()
 
     def rollback(self) -> None:
         self._raw.rollback()
         self._snapshot_open = False
+        if not self._closed and self._head_fast_path:
+            self._downgrade_to_temporal_views()
 
     def commit(self) -> None:
         self._raw.commit()
         self._snapshot_open = False
+        if not self._closed and self._head_fast_path:
+            self._downgrade_to_temporal_views()
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
-        if self._pool_key is not None and self.is_pool_clean_for_reuse():
+        if (
+            self._pool_key is not None
+            and self._pool_key[3] == _current_trust_epoch_by_key(self._pool_key[0])
+            and self.is_pool_clean_for_reuse()
+        ):
             try:
                 if self._snapshot_open:
                     self._raw.rollback()
@@ -1183,7 +1262,7 @@ class MVCCReadConnection:
         self._raw.close()
 
     def is_pool_clean_for_reuse(self) -> bool:
-        if self._overlay_active:
+        if self._overlay_active or self._pool_poisoned or self._raw.row_factory is not sqlite3.Row:
             return False
         if not self._dirty_temp:
             return True
@@ -1245,8 +1324,11 @@ def mvcc_file_stamp(db_path: Path) -> MVCCFileStamp | None:
 _VERIFIED_MVCC_CAPACITY = 64
 _VERIFIED_MVCC_GENS: "OrderedDict[tuple[object, ...], str]" = OrderedDict()
 _KNOWN_STAMPS_LOCK = threading.Lock()
-# dir_key -> OrderedDict of physical stamps verified or produced by this process.
+# dir_key -> OrderedDict of physical stamps verified or produced by this process in current epoch.
 _KNOWN_STAMPS: dict[str, "OrderedDict[MVCCFileStamp, None]"] = {}
+# dir_key -> monotonically increasing trust epoch; incremented on any unannounced stamp drift
+# or full DB replacement so stale per-generation proofs and pooled readers are never reused.
+_TRUST_EPOCHS: dict[str, int] = {}
 _KNOWN_STAMPS_PER_DIR = 64
 
 
@@ -1254,25 +1336,80 @@ def _dir_key(directory: Path) -> str:
     return os.path.abspath(directory)
 
 
-def _record_known_stamp(directory: Path, stamp: MVCCFileStamp | None) -> None:
-    if stamp is None:
-        return
+def _current_trust_epoch_by_key(key: str) -> int:
+    with _KNOWN_STAMPS_LOCK:
+        return _TRUST_EPOCHS.get(key, 0)
+
+
+def _invalidate_directory_trust(directory: Path) -> int:
+    """Clear known stamps, bump trust epoch, and drop idle pooled readers for ``directory``."""
     key = _dir_key(directory)
     with _KNOWN_STAMPS_LOCK:
+        _KNOWN_STAMPS.pop(key, None)
+        epoch = _TRUST_EPOCHS.get(key, 0) + 1
+        _TRUST_EPOCHS[key] = epoch
+    _READER_POOL.clear(directory)
+    return epoch
+
+
+def _check_stamp_and_epoch(directory: Path, stamp: MVCCFileStamp | None) -> tuple[bool, int]:
+    key = _dir_key(directory)
+    with _KNOWN_STAMPS_LOCK:
+        epoch = _TRUST_EPOCHS.get(key, 0)
+        if stamp is None:
+            return False, epoch
+        ring = _KNOWN_STAMPS.get(key)
+        return (ring is not None and stamp in ring), epoch
+
+
+def _record_known_stamp(
+    directory: Path,
+    stamp: MVCCFileStamp | None,
+    *,
+    expected_epoch: int | None = None,
+) -> bool:
+    if stamp is None:
+        return False
+    key = _dir_key(directory)
+    with _KNOWN_STAMPS_LOCK:
+        if expected_epoch is not None and _TRUST_EPOCHS.get(key, 0) != expected_epoch:
+            return False
         ring = _KNOWN_STAMPS.setdefault(key, OrderedDict())
         ring[stamp] = None
         ring.move_to_end(stamp)
         while len(ring) > _KNOWN_STAMPS_PER_DIR:
             ring.popitem(last=False)
+        return True
+
+
+def _record_writer_transition(
+    directory: Path,
+    before_stamp: MVCCFileStamp | None,
+    after_stamp: MVCCFileStamp | None,
+) -> None:
+    if after_stamp is None:
+        return
+    key = _dir_key(directory)
+    invalidated = False
+    with _KNOWN_STAMPS_LOCK:
+        ring = _KNOWN_STAMPS.get(key)
+        if before_stamp is None or (ring is not None and before_stamp in ring):
+            target = _KNOWN_STAMPS.setdefault(key, OrderedDict())
+            target[after_stamp] = None
+            target.move_to_end(after_stamp)
+            while len(target) > _KNOWN_STAMPS_PER_DIR:
+                target.popitem(last=False)
+        else:
+            _KNOWN_STAMPS.pop(key, None)
+            _TRUST_EPOCHS[key] = _TRUST_EPOCHS.get(key, 0) + 1
+            invalidated = True
+    if invalidated:
+        _READER_POOL.clear(directory)
 
 
 def _is_known_stamp(directory: Path, stamp: MVCCFileStamp | None) -> bool:
-    if stamp is None:
-        return False
-    key = _dir_key(directory)
-    with _KNOWN_STAMPS_LOCK:
-        ring = _KNOWN_STAMPS.get(key)
-        return ring is not None and stamp in ring
+    known, _epoch = _check_stamp_and_epoch(directory, stamp)
+    return known
 
 
 def _mvcc_verification_key(
@@ -1282,11 +1419,13 @@ def _mvcc_verification_key(
     mvcc_gen: int,
     expected: AcceptedProjectionCoordinate,
     logical_digest: str,
+    trust_epoch: int = 0,
 ) -> tuple[object, ...]:
     return (
         os.path.abspath(db_path),
         st_dev,
         st_ino,
+        trust_epoch,
         mvcc_gen,
         expected.instance_id,
         expected.git_object_format,
@@ -1319,6 +1458,7 @@ def reset_mvcc_verification_memo() -> None:
     memo_clear(_VERIFIED_MVCC_GENS)
     with _KNOWN_STAMPS_LOCK:
         _KNOWN_STAMPS.clear()
+        _TRUST_EPOCHS.clear()
     _READER_POOL.clear()
 
 
@@ -1331,7 +1471,7 @@ class _MVCCReaderPool:
     def __init__(self, capacity: int = 8) -> None:
         self._lock = threading.Lock()
         self._idle: OrderedDict[
-            tuple[str, int, int, int, bool], list[tuple[sqlite3.Connection, int]]
+            tuple[str, int, int, int, int, bool], list[tuple[sqlite3.Connection, int]]
         ] = OrderedDict()
         self._capacity = capacity
         self._total = 0
@@ -1347,7 +1487,9 @@ class _MVCCReaderPool:
         self._lock = threading.Lock()
         self._pid = os.getpid()
 
-    def take(self, key: tuple[str, int, int, int, bool]) -> tuple[sqlite3.Connection, int] | None:
+    def take(
+        self, key: tuple[str, int, int, int, int, bool]
+    ) -> tuple[sqlite3.Connection, int] | None:
         self._forget_parent()
         with self._lock:
             bucket = self._idle.get(key)
@@ -1363,7 +1505,7 @@ class _MVCCReaderPool:
 
     def put(
         self,
-        key: tuple[str, int, int, int, bool],
+        key: tuple[str, int, int, int, int, bool],
         conn: sqlite3.Connection,
         temp_count: int,
     ) -> bool:
@@ -1460,7 +1602,7 @@ class _MVCCPinRegistry:
                 self._counts[key] = existing + 1
                 return key
         pin_path = _pin_file(directory, mvcc_gen)
-        for _attempt in range(8):
+        for _attempt in range(32):
             fd = os.open(pin_path, _PIN_OPEN_FLAGS, 0o600)
             try:
                 fcntl.flock(fd, fcntl.LOCK_SH)
@@ -1548,22 +1690,36 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_MVCC_PINS._forget_parent)
 
 
-def _try_clear_pin_file(directory: Path, mvcc_gen: int) -> bool:
-    """Return True if no other process holds ``.mvcc-pin-<gen>.lock`` (and unlink it)."""
+def _acquire_pin_exclusive(directory: Path, mvcc_gen: int) -> int | None:
+    """Acquire non-blocking ``LOCK_EX`` on the live ``.mvcc-pin-<gen>.lock`` inode.
+
+    Creates the pin file if absent so concurrent readers opening the same path
+    block on ``LOCK_SH`` until eviction completes SQLite row deletion and
+    manifest removal. Returns the open locked descriptor, or ``None`` if held.
+    """
     pin_path = _pin_file(directory, mvcc_gen)
-    try:
-        fd = os.open(pin_path, _PIN_PROBE_FLAGS)
-    except FileNotFoundError:
-        return True
-    try:
+    for _attempt in range(32):
+        fd = os.open(pin_path, _PIN_OPEN_FLAGS, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return False
-        pin_path.unlink(missing_ok=True)
-        return True
-    finally:
-        os.close(fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                return None
+            held = os.fstat(fd)
+            try:
+                named = os.stat(pin_path, follow_symlinks=False)
+            except FileNotFoundError:
+                os.close(fd)
+                continue
+            if (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino):
+                os.close(fd)
+                continue
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+    return None
 
 
 def released_mvcc_manifests(directory: Path, *, through: int | None = None) -> dict[str, int]:
@@ -1595,11 +1751,45 @@ def _min_pinned_elsewhere(directory: Path) -> int | None:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 found = gen if found is None else min(found, gen)
-            else:
-                pin_path.unlink(missing_ok=True)
         finally:
             os.close(fd)
     return found
+
+
+def _cleanup_evicted_pin_files(directory: Path, *, below_gen: int) -> None:
+    """Remove unheld pin lock files strictly below ``min_retained_gen``."""
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return
+    for name in names:
+        if not (name.startswith(_PIN_PREFIX) and name.endswith(_PIN_SUFFIX)):
+            continue
+        middle = name[len(_PIN_PREFIX) : -len(_PIN_SUFFIX)]
+        if not middle.isdecimal():
+            continue
+        gen = int(middle)
+        if gen >= below_gen or _MVCC_PINS.is_pinned_here(directory, gen):
+            continue
+        pin_path = directory / name
+        try:
+            fd = os.open(pin_path, _PIN_PROBE_FLAGS)
+        except FileNotFoundError:
+            continue
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            held = os.fstat(fd)
+            try:
+                named = os.stat(pin_path, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if (held.st_dev, held.st_ino) == (named.st_dev, named.st_ino):
+                pin_path.unlink(missing_ok=True)
+        finally:
+            os.close(fd)
 
 
 def mvcc_pin_count(directory: Path, mvcc_gen: int) -> int:
@@ -2990,6 +3180,7 @@ def build_mvcc_from_piece(
     )
     manifest_path = directory / projection_manifest_name(mvcc_manifest)
     _write_canonical_file(manifest_path, render_projection_manifest(mvcc_manifest))
+    _invalidate_directory_trust(directory)
     stamp = mvcc_file_stamp(final_db)
     _record_known_stamp(directory, stamp)
     return mvcc_manifest, manifest_path
@@ -3581,8 +3772,7 @@ def commit_mvcc_delta(
         conn.close()
 
     after_stamp = mvcc_file_stamp(db_path)
-    if before_stamp is None or _is_known_stamp(directory, before_stamp):
-        _record_known_stamp(directory, after_stamp)
+    _record_writer_transition(directory, before_stamp, after_stamp)
 
     sealed_manifest = ProjectionManifest(
         instance_id=delta.instance_id,
@@ -3674,6 +3864,137 @@ def mvcc_retained_info(publication_directory: Path) -> dict[str, Any] | None:
         raw.close()
 
 
+def _manifest_name_from_generation_row(
+    directory: Path,
+    *,
+    instance_id: str,
+    git_object_format: str,
+    git_oid: str,
+    semantic_root: str,
+    generation_root: str,
+    compiler_digest: str,
+    schema_version: int,
+) -> str:
+    req = AssemblerRequest(
+        instance_id=instance_id,
+        repository_path=str(directory),
+        git_object_format=cast(Any, git_object_format),
+        git_oid=git_oid,
+        semantic_root=semantic_root,
+        generation_root=generation_root,
+        compiler_digest=compiler_digest,
+        schema_version=cast(Any, schema_version),
+        output_staging_directory=str(directory),
+    )
+    return projection_manifest_name(req)
+
+
+def mvcc_generations_beyond(
+    publication_directory: Path,
+    *,
+    cutoff_sequence: int,
+    by_oid: Mapping[str, int] | None = None,
+) -> dict[str, int]:
+    """Return ``{manifest_name: sequence}`` for retained SQLite generations at or before cutoff.
+
+    Allows cold retention passes to reconcile orphaned ``main.generations`` rows
+    whose manifest file was already unlinked before a crash.
+    """
+    directory = publication_directory.resolve(strict=True)
+    db_path = mvcc_database_path(directory)
+    if not db_path.is_file() or db_path.is_symlink():
+        return {}
+    raw = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
+    try:
+        rows = raw.execute(
+            "SELECT g.mvcc_gen, g.sequence, g.instance_id, g.git_object_format, g.git_oid, "
+            "g.semantic_root, g.generation_root, g.compiler_digest, g.schema_version "
+            "FROM main.generations g, main.mvcc_state s "
+            "WHERE s.singleton = 1 AND g.status = 'accepted' AND g.mvcc_gen < s.head_gen "
+            "ORDER BY g.mvcc_gen"
+        ).fetchall()
+    except sqlite3.DatabaseError:
+        return {}
+    finally:
+        raw.close()
+    found: dict[str, int] = {}
+    for (
+        _gen,
+        raw_seq,
+        inst_id,
+        fmt,
+        oid,
+        sem_root,
+        gen_root,
+        comp_digest,
+        schema_ver,
+    ) in rows:
+        oid_str = str(oid)
+        seq = by_oid.get(oid_str) if by_oid is not None else None
+        if seq is None and raw_seq is not None:
+            seq = int(raw_seq)
+        if seq is None or seq > cutoff_sequence:
+            continue
+        mname = _manifest_name_from_generation_row(
+            directory,
+            instance_id=str(inst_id),
+            git_object_format=str(fmt),
+            git_oid=oid_str,
+            semantic_root=str(sem_root),
+            generation_root=str(gen_root),
+            compiler_digest=str(comp_digest),
+            schema_version=int(schema_ver),
+        )
+        found[mname] = seq
+    return found
+
+
+def mvcc_generation_for_manifest_name(
+    publication_directory: Path, manifest_name: str
+) -> int | None:
+    """Return retained ``mvcc_gen`` matching ``manifest_name`` even if its manifest is absent."""
+    directory = publication_directory.resolve(strict=True)
+    db_path = mvcc_database_path(directory)
+    if not db_path.is_file() or db_path.is_symlink():
+        return None
+    raw = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
+    try:
+        rows = raw.execute(
+            "SELECT g.mvcc_gen, g.instance_id, g.git_object_format, g.git_oid, "
+            "g.semantic_root, g.generation_root, g.compiler_digest, g.schema_version "
+            "FROM main.generations g, main.mvcc_state s "
+            "WHERE s.singleton = 1 AND g.status = 'accepted' AND g.mvcc_gen < s.head_gen "
+            "ORDER BY g.mvcc_gen"
+        ).fetchall()
+    except sqlite3.DatabaseError:
+        return None
+    finally:
+        raw.close()
+    for (
+        gen,
+        inst_id,
+        fmt,
+        oid,
+        sem_root,
+        gen_root,
+        comp_digest,
+        schema_ver,
+    ) in rows:
+        mname = _manifest_name_from_generation_row(
+            directory,
+            instance_id=str(inst_id),
+            git_object_format=str(fmt),
+            git_oid=str(oid),
+            semantic_root=str(sem_root),
+            generation_root=str(gen_root),
+            compiler_digest=str(comp_digest),
+            schema_version=int(schema_ver),
+        )
+        if mname == manifest_name:
+            return int(gen)
+    return None
+
+
 def bind_mvcc_generation(
     publication_directory: Path,
     *,
@@ -3697,16 +4018,21 @@ def bind_mvcc_generation(
         if stamp_before is None:
             raise ProjectionIntegrityError("MVCC projection database is unreadable")
         st_dev, st_ino = stamp_before[0], stamp_before[1]
+        known_stamp, trust_epoch = _check_stamp_and_epoch(directory, stamp_before)
+        if not known_stamp:
+            # Unannounced file-stamp drift (or cold open): invalidate all prior
+            # generation verification proofs and idle pooled readers for this DB
+            # so verifying one unaffected generation cannot bless stale proofs.
+            trust_epoch = _invalidate_directory_trust(directory)
         vkey = _mvcc_verification_key(
-            db_path, st_dev, st_ino, mvcc_gen, expected, manifest.logical_digest
+            db_path, st_dev, st_ino, mvcc_gen, expected, manifest.logical_digest, trust_epoch
         )
-        known_stamp = _is_known_stamp(directory, stamp_before)
         already_verified = known_stamp and memo_get(_VERIFIED_MVCC_GENS, vkey) is not None
 
         dkey = _dir_key(directory)
         # Try reusing a warm head connection first, then a warm temporal connection.
-        pooled_head_key = (dkey, st_dev, st_ino, mvcc_gen, True)
-        pooled_temp_key = (dkey, st_dev, st_ino, mvcc_gen, False)
+        pooled_head_key = (dkey, st_dev, st_ino, trust_epoch, mvcc_gen, True)
+        pooled_temp_key = (dkey, st_dev, st_ino, trust_epoch, mvcc_gen, False)
         temp_count = 0
         head_fast_path = False
         reused = False
@@ -3848,8 +4174,10 @@ def bind_mvcc_generation(
                 raise ProjectionIntegrityError("MVCC projection row counts differ from its rows")
             stamp_after = mvcc_file_stamp(db_path)
             if stamp_after == stamp_before:
-                _record_known_stamp(directory, stamp_after)
-            record_verified_mvcc_gen(vkey)
+                if _record_known_stamp(directory, stamp_after, expected_epoch=trust_epoch):
+                    record_verified_mvcc_gen(vkey)
+            elif known_stamp:
+                record_verified_mvcc_gen(vkey)
 
         # Historical handles (G < head) release their WAL read mark immediately
         # so they never block WAL checkpointing; _MVCC_PINS protects their rows.
@@ -3859,7 +4187,7 @@ def bind_mvcc_generation(
             raw.rollback()
             snapshot_open = False
 
-        pool_key = (dkey, st_dev, st_ino, mvcc_gen, head_fast_path)
+        pool_key = (dkey, st_dev, st_ino, trust_epoch, mvcc_gen, head_fast_path)
         wrapped = MVCCReadConnection(
             raw,
             db_path=db_path,
@@ -3900,52 +4228,79 @@ def evict_mvcc_generation(
     *,
     mvcc_gen: int,
 ) -> Literal["evicted", "absent", "waiting", "held_elsewhere"]:
-    """Mark one MVCC generation manifest evicted unless pinned here or elsewhere."""
+    """Mark one MVCC generation evicted unless pinned here or elsewhere.
+
+    Holds an exclusive flock on the live ``.mvcc-pin-<gen>.lock`` inode through
+    both SQLite generation-row deletion and manifest removal, preventing any
+    concurrent reader from pinning a generation that is about to be deleted.
+    Deletes the SQLite generation row before unlinking the manifest so a crash
+    mid-eviction never leaves an orphaned SQLite row behind a missing manifest.
+    """
     directory = publication_directory.resolve(strict=True)
     manifest_path = directory / manifest_name
     if _MVCC_PINS.is_pinned_here(
         directory, mvcc_gen, wait_manifest=manifest_name, sequence=sequence
     ):
         return "waiting"
-    if not _try_clear_pin_file(directory, mvcc_gen):
+    evict_fd = _acquire_pin_exclusive(directory, mvcc_gen)
+    if evict_fd is None:
+        if _MVCC_PINS.is_pinned_here(
+            directory, mvcc_gen, wait_manifest=manifest_name, sequence=sequence
+        ):
+            return "waiting"
         return "held_elsewhere"
-    # Re-check under pin lock in case this process acquired the pin just before unlink.
-    if _MVCC_PINS.is_pinned_here(
-        directory, mvcc_gen, wait_manifest=manifest_name, sequence=sequence
-    ):
-        return "waiting"
-    existed = manifest_path.exists()
-    manifest_path.unlink(missing_ok=True)
-    if existed:
-        _fsync_directory(directory)
-    db_path = mvcc_database_path(directory)
-    if not db_path.is_file() or db_path.is_symlink():
-        return "evicted" if existed else "absent"
-
-    before_stamp = mvcc_file_stamp(db_path)
-    conn = sqlite3.connect(db_path)
-    removed_row = False
     try:
-        _configure_writer_pragmas(conn)
-        conn.execute("BEGIN IMMEDIATE")
-        cur = conn.execute(
-            "DELETE FROM main.generations WHERE mvcc_gen = ? AND mvcc_gen < "
-            "(SELECT head_gen FROM main.mvcc_state WHERE singleton = 1)",
-            (mvcc_gen,),
-        )
-        removed_row = cur.rowcount > 0
-        conn.commit()
-    except BaseException:
-        try:
-            conn.rollback()
-        except sqlite3.Error:
-            pass
-        raise
+        # Re-check under exclusive pin lock before mutating SQLite or manifest.
+        if _MVCC_PINS.is_pinned_here(
+            directory, mvcc_gen, wait_manifest=manifest_name, sequence=sequence
+        ):
+            return "waiting"
+        db_path = mvcc_database_path(directory)
+        removed_row = False
+        if db_path.is_file() and not db_path.is_symlink():
+            before_stamp = mvcc_file_stamp(db_path)
+            conn = sqlite3.connect(db_path)
+            is_head_or_newer = False
+            try:
+                _configure_writer_pragmas(conn)
+                conn.execute("BEGIN IMMEDIATE")
+                state = conn.execute(
+                    "SELECT head_gen FROM main.mvcc_state WHERE singleton = 1"
+                ).fetchone()
+                if state is not None and mvcc_gen >= int(state[0]):
+                    is_head_or_newer = True
+                    conn.rollback()
+                else:
+                    cur = conn.execute(
+                        "DELETE FROM main.generations WHERE mvcc_gen = ? AND mvcc_gen < "
+                        "(SELECT head_gen FROM main.mvcc_state WHERE singleton = 1)",
+                        (mvcc_gen,),
+                    )
+                    removed_row = cur.rowcount > 0
+                    conn.commit()
+            except BaseException:
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                conn.close()
+            if is_head_or_newer:
+                return "absent"
+            if removed_row:
+                _record_writer_transition(directory, before_stamp, mvcc_file_stamp(db_path))
+
+        existed = manifest_path.exists()
+        manifest_path.unlink(missing_ok=True)
+        if existed:
+            _fsync_directory(directory)
+        # Unlink the pin file only after both SQLite row deletion and manifest
+        # removal are durable, while still holding LOCK_EX on this inode.
+        _pin_file(directory, mvcc_gen).unlink(missing_ok=True)
+        return "evicted" if (existed or removed_row) else "absent"
     finally:
-        conn.close()
-    if removed_row and (before_stamp is None or _is_known_stamp(directory, before_stamp)):
-        _record_known_stamp(directory, mvcc_file_stamp(db_path))
-    return "evicted" if (existed or removed_row) else "absent"
+        os.close(evict_fd)
 
 
 def compact_mvcc_retired_rows(
@@ -3971,6 +4326,7 @@ def compact_mvcc_retired_rows(
 
     before_stamp = mvcc_file_stamp(db_path)
     deleted_total = 0
+    cleanup_below_gen: int | None = None
     conn = sqlite3.connect(db_path)
     try:
         _configure_writer_pragmas(conn)
@@ -3995,55 +4351,53 @@ def compact_mvcc_retired_rows(
         if safe_min <= current_min:
             conn.rollback()
             _checkpoint_nonblocking(conn, vacuum_pages=0)
-            after_stamp = mvcc_file_stamp(db_path)
-            if before_stamp is None or _is_known_stamp(directory, before_stamp):
-                _record_known_stamp(directory, after_stamp)
-            return 0
+            cleanup_below_gen = current_min
+        else:
+            decrements: Counter[int] = Counter()
+            for spec in specs:
+                if spec.dict_columns:
+                    ret_cols = ", ".join(spec.dict_columns)
+                    rows = conn.execute(
+                        f"DELETE FROM main.{spec.backing} "
+                        f"WHERE until_gen IS NOT NULL AND until_gen <= ? "
+                        f"RETURNING {ret_cols}",
+                        (safe_min,),
+                    ).fetchall()
+                    deleted_total += len(rows)
+                    for r in rows:
+                        for val in r:
+                            if val is not None:
+                                decrements[int(val)] += 1
+                else:
+                    cur = conn.execute(
+                        f"DELETE FROM main.{spec.backing} "
+                        "WHERE until_gen IS NOT NULL AND until_gen <= ?",
+                        (safe_min,),
+                    )
+                    deleted_total += cur.rowcount
 
-        decrements: Counter[int] = Counter()
-        for spec in specs:
-            if spec.dict_columns:
-                ret_cols = ", ".join(spec.dict_columns)
-                rows = conn.execute(
-                    f"DELETE FROM main.{spec.backing} "
-                    f"WHERE until_gen IS NOT NULL AND until_gen <= ? "
-                    f"RETURNING {ret_cols}",
-                    (safe_min,),
-                ).fetchall()
-                deleted_total += len(rows)
-                for r in rows:
-                    for val in r:
-                        if val is not None:
-                            decrements[int(val)] += 1
-            else:
-                cur = conn.execute(
-                    f"DELETE FROM main.{spec.backing} "
-                    "WHERE until_gen IS NOT NULL AND until_gen <= ?",
-                    (safe_min,),
+            if decrements:
+                pairs = sorted(decrements.items())
+                execute_values(
+                    conn,
+                    "WITH dec(id, n) AS (VALUES {}) "
+                    "UPDATE main._str_dict SET refs = max(0, refs - "
+                    "(SELECT n FROM dec WHERE dec.id = _str_dict.id)) "
+                    "WHERE id IN (SELECT id FROM dec)",
+                    pairs,
                 )
-                deleted_total += cur.rowcount
-
-        if decrements:
-            pairs = sorted(decrements.items())
-            execute_values(
-                conn,
-                "WITH dec(id, n) AS (VALUES {}) "
-                "UPDATE main._str_dict SET refs = max(0, refs - "
-                "(SELECT n FROM dec WHERE dec.id = _str_dict.id)) "
-                "WHERE id IN (SELECT id FROM dec)",
-                pairs,
+                execute_in(
+                    conn,
+                    "DELETE FROM main._str_dict WHERE id IN ({}) AND refs <= 0",
+                    [ident for ident, _n in pairs],
+                )
+            conn.execute(
+                "UPDATE main.mvcc_state SET min_retained_gen = ? WHERE singleton = 1",
+                (safe_min,),
             )
-            execute_in(
-                conn,
-                "DELETE FROM main._str_dict WHERE id IN ({}) AND refs <= 0",
-                [ident for ident, _n in pairs],
-            )
-        conn.execute(
-            "UPDATE main.mvcc_state SET min_retained_gen = ? WHERE singleton = 1",
-            (safe_min,),
-        )
-        conn.commit()
-        _checkpoint_nonblocking(conn, vacuum_pages=vacuum_pages if deleted_total > 0 else 0)
+            conn.commit()
+            _checkpoint_nonblocking(conn, vacuum_pages=vacuum_pages if deleted_total > 0 else 0)
+            cleanup_below_gen = safe_min
     except BaseException:
         try:
             conn.rollback()
@@ -4054,8 +4408,9 @@ def compact_mvcc_retired_rows(
         conn.close()
 
     after_stamp = mvcc_file_stamp(db_path)
-    if before_stamp is None or _is_known_stamp(directory, before_stamp):
-        _record_known_stamp(directory, after_stamp)
+    _record_writer_transition(directory, before_stamp, after_stamp)
+    if cleanup_below_gen is not None:
+        _cleanup_evicted_pin_files(directory, below_gen=cleanup_below_gen)
     return deleted_total
 
 
@@ -4133,8 +4488,12 @@ def mark_mvcc_generation_authenticated(
     stamp = mvcc_file_stamp(db_path)
     if stamp is None:
         return
-    _record_known_stamp(directory, stamp)
-    vkey = _mvcc_verification_key(db_path, stamp[0], stamp[1], mvcc_gen, expected, logical_digest)
+    known, trust_epoch = _check_stamp_and_epoch(directory, stamp)
+    if not known:
+        return
+    vkey = _mvcc_verification_key(
+        db_path, stamp[0], stamp[1], mvcc_gen, expected, logical_digest, trust_epoch
+    )
     record_verified_mvcc_gen(vkey, source_authenticated=True)
 
 
@@ -4225,6 +4584,8 @@ __all__ = [
     "mvcc_file_stamp",
     "mvcc_generation_count_and_dict_size",
     "mvcc_generation_for_coordinate",
+    "mvcc_generation_for_manifest_name",
+    "mvcc_generations_beyond",
     "mvcc_is_source_authenticated",
     "mvcc_logical_digest_from_sums",
     "mvcc_pin_count",
