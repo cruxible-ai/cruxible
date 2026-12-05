@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import errno
 import fcntl
 import hashlib
@@ -11,6 +13,7 @@ import secrets
 import shutil
 import threading
 import time
+import zlib
 from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -30,14 +33,11 @@ from pydantic import (
 
 from cruxible_client.contracts.authoring.models import (
     AUTHORING_INTENT_ID_RE,
-    AuthoringClaimStatement,
     AuthoringIntent,
     AuthoringPayload,
     AuthoringProgramStamp,
     CandidateStatus,
-    ChangeSetAuthoringPayload,
-    ClaimAuthoringPayload,
-    SelfSourceBody,
+    ChangeSetClaimIdentity,
     _AuthoringIntentDecodeContext,
     authoring_program_stamp_operation_key,
 )
@@ -47,12 +47,10 @@ from cruxible_client.contracts.canonical import (
     normalize_canonical,
     typed_digest,
 )
-from cruxible_client.contracts.claims import LiteralClaimObject
 from cruxible_client.contracts.errors import CruxibleError
 from cruxible_client.contracts.primitives import canonical_json
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.repairs import RepairOperation
-from cruxible_client.contracts.semantic import SemanticAddress, SemanticSelector
 from cruxible_core.authoring.id_prefixes import resolve_id_prefix
 from cruxible_core.storage import fsync_directory as _fsync_directory
 from cruxible_core.storage.preview_fence import is_previewing
@@ -60,6 +58,7 @@ from cruxible_core.storage.preview_fence import is_previewing
 AUTHORING_INTENT_EVENT_DIGEST_DOMAIN = "cruxible-authoring-intent-event-v4"
 AUTHORING_FINISHED_RECEIPT_DIGEST_DOMAIN = "cruxible-authoring-finished-receipt-v1"
 _TERMINAL_STATES = frozenset({"accepted", "superseded", "terminal"})
+_MAX_FINISHED_PAYLOAD_BYTES = 128 * 1024 * 1024
 
 # Local instances keep an authoring intent only while it is in progress; a
 # managed deployment sets ``durable`` to retain every intent's full event stream.
@@ -67,9 +66,10 @@ AUTHORING_INTENTS_ENV = "CRUXIBLE_AUTHORING_INTENTS"
 # Unsubmitted drafts untouched for an hour are pruned while retention is off;
 # keeps ample margin for interactive drafting and in-flight previews.
 _STALE_DRAFT_SECONDS = 60 * 60
-# A finished intent leaves only a compact receipt (metadata + digests, without
-# the lowered payload or preflight body), so a retried submit or status read
-# still answers at O(1) bytes per receipt; the newest few are kept on disk.
+# A finished intent leaves only a compact receipt (metadata, digests, and the
+# zlib-compressed payload without preflight diagnostics or earlier stream
+# events), so a retried submit or GET read still rehydrates a fully valid
+# AuthoringIntent; the newest few are kept on disk.
 _FINISHED_RECEIPTS_RETAINED = 16
 _FINISHED_RECEIPTS = ".finished"
 
@@ -182,45 +182,33 @@ class AuthoringIntentEvent(_StrictStoreModel):
         return self
 
 
-class _CompactedFinishedIntent(AuthoringIntent):
-    """Terminal AuthoringIntent rehydrated from a compact finished receipt.
+def _compress_authoring_payload(payload: AuthoringPayload) -> str:
+    """Compress canonical payload bytes for compact finished-receipt storage."""
 
-    The lowered payload body was already stripped when retention is ``off``;
-    integrity is certified by ``FinishedAuthoringIntentReceipt.receipt_digest``
-    rather than recomputing the omitted payload's digest.
-    """
-
-    def _binding(self, info: ValidationInfo | None = None) -> "AuthoringIntent":
-        return self
+    raw = canonical_bytes(payload.model_dump(mode="json"))
+    return base64.b64encode(zlib.compress(raw, level=9)).decode("ascii")
 
 
-def _compacted_payload_stub(payload_tag: str) -> AuthoringPayload:
-    """Return a minimal typed payload shell matching the compact receipt's kind."""
+def _decompress_authoring_payload(compressed_base64: str) -> dict[str, object]:
+    """Decode and bounded-decompress a compact finished receipt's payload."""
 
-    if payload_tag == ClaimAuthoringPayload.model_fields["tag"].default:
-        return ClaimAuthoringPayload.model_construct(
-            tag=payload_tag,
-            statement=AuthoringClaimStatement.model_construct(
-                tag="playbill-authoring-claim-statement-v1",
-                subject=SemanticAddress.model_construct(
-                    tag="playbill-semantic-address-v1",
-                    artifact_path="",
-                    selector=SemanticSelector.model_construct(scheme="whole", value=""),
-                ),
-                predicate="",
-                object=LiteralClaimObject(value=""),
-                role="observation",
-            ),
-            rationale="",
-            source=SelfSourceBody.model_construct(
-                tag="playbill-self-source-body-v1",
-                content_base64="",
-            ),
-        )
-    return ChangeSetAuthoringPayload.model_construct(
-        tag=ChangeSetAuthoringPayload.model_fields["tag"].default,
-        members=(),
-    )
+    try:
+        compressed = base64.b64decode(compressed_base64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("finished AuthoringIntent receipt payload encoding is invalid") from exc
+    if base64.b64encode(compressed).decode("ascii") != compressed_base64:
+        raise ValueError("finished AuthoringIntent receipt payload encoding is not canonical")
+    try:
+        decompressor = zlib.decompressobj()
+        raw = decompressor.decompress(compressed, _MAX_FINISHED_PAYLOAD_BYTES + 1)
+        if not decompressor.eof or decompressor.unconsumed_tail or len(raw) > _MAX_FINISHED_PAYLOAD_BYTES:
+            raise ValueError("finished AuthoringIntent receipt payload exceeds size limit")
+        decoded = json.loads(raw)
+    except (zlib.error, ValueError) as exc:
+        raise ValueError("finished AuthoringIntent receipt payload could not be decoded") from exc
+    if not isinstance(decoded, dict):
+        raise ValueError("finished AuthoringIntent receipt payload must be an object")
+    return decoded
 
 
 def _finished_receipt_digest_preimage(values: dict[str, object]) -> dict[str, object]:
@@ -244,6 +232,10 @@ class FinishedAuthoringIntentReceipt(_StrictStoreModel):
     semantic_identity: str
     payload_tag: str
     payload_digest: str
+    compressed_payload_base64: str
+    change_set_claim_identities: tuple[ChangeSetClaimIdentity, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
     create_fingerprint: str
     intent_revision: int = Field(ge=0)
     candidate_status: CandidateStatus
@@ -282,27 +274,34 @@ class FinishedAuthoringIntentReceipt(_StrictStoreModel):
         ).tagged
         if self.receipt_digest != expected:
             raise ValueError("finished AuthoringIntent receipt digest does not reproduce")
+        self.to_intent()
         return self
 
     def to_intent(self) -> AuthoringIntent:
-        """Rehydrate a terminal AuthoringIntent view without its compacted payload body."""
+        """Rehydrate a fully valid terminal AuthoringIntent from the compact receipt."""
 
-        return _CompactedFinishedIntent.model_construct(
-            tag="cruxible-authoring-intent-v3",
-            intent_id=self.intent_id,
-            instance_id=self.instance_id,
-            actor_id=self.actor_id,
-            canonical_timestamp=self.canonical_timestamp,
-            base_coordinate=self.base_coordinate,
-            semantic_identity=self.semantic_identity,
-            payload=_compacted_payload_stub(self.payload_tag),
-            payload_digest=self.payload_digest,
-            create_fingerprint=self.create_fingerprint,
-            intent_revision=self.intent_revision,
-            last_preflight=None,
-            candidate_status=self.candidate_status,
-            change_set_claim_identities=(),
-            reference_expectations=None,
+        decoded_payload = _decompress_authoring_payload(self.compressed_payload_base64)
+        if decoded_payload.get("tag") != self.payload_tag:
+            raise ValueError("finished AuthoringIntent receipt payload tag mismatch")
+        return AuthoringIntent.model_validate(
+            {
+                "tag": "cruxible-authoring-intent-v3",
+                "intent_id": self.intent_id,
+                "instance_id": self.instance_id,
+                "actor_id": self.actor_id,
+                "canonical_timestamp": self.canonical_timestamp,
+                "base_coordinate": self.base_coordinate.model_dump(mode="json"),
+                "semantic_identity": self.semantic_identity,
+                "payload": decoded_payload,
+                "payload_digest": self.payload_digest,
+                "create_fingerprint": self.create_fingerprint,
+                "intent_revision": self.intent_revision,
+                "last_preflight": None,
+                "candidate_status": self.candidate_status.model_dump(mode="json"),
+                "change_set_claim_identities": [
+                    item.model_dump(mode="json") for item in self.change_set_claim_identities
+                ],
+            }
         )
 
 
@@ -321,6 +320,16 @@ def build_finished_authoring_receipt(
         "semantic_identity": intent.semantic_identity,
         "payload_tag": str(intent.payload.tag),
         "payload_digest": intent.payload_digest,
+        "compressed_payload_base64": _compress_authoring_payload(intent.payload),
+        **(
+            {
+                "change_set_claim_identities": [
+                    item.model_dump(mode="json") for item in intent.change_set_claim_identities
+                ]
+            }
+            if intent.change_set_claim_identities
+            else {}
+        ),
         "create_fingerprint": intent.create_fingerprint,
         "intent_revision": intent.intent_revision,
         "candidate_status": intent.candidate_status.model_dump(mode="json"),
