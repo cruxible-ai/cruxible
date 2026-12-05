@@ -183,6 +183,7 @@ from cruxible_client.contracts.write import (
     CLAIM_ID_PATTERN,
     DOCS_ONLY_HINT,
     MAX_REBIND_FROM_CAPTURE,
+    MAX_RETAINED_CITATION_WARNINGS,
     RATIONALE_TOO_LONG,
     RATIONALE_TOO_LONG_REPAIR,
     AboutChange,
@@ -5826,13 +5827,16 @@ def _retained_citation_warnings(
     changes: Sequence[ChangeOutcome],
     after_claim_bytes: Callable[[str], bytes | None],
     surface: ReadSurface,
-) -> list[CitationsRetainedWarning]:
+) -> tuple[list[CitationsRetainedWarning], int]:
     """Alert on same-value writes that added evidence while retaining earlier citations.
 
     O(revised same-value Claims x their own citations); no whole-population scan.
+    Caps emitted entries at ``MAX_RETAINED_CITATION_WARNINGS`` and returns the
+    number of additional retained-citation warnings omitted.
     """
 
     warnings: list[CitationsRetainedWarning] = []
+    omitted = 0
     for position, outcome in enumerate(changes):
         planned = plan.changes[position]
         if (
@@ -5858,6 +5862,9 @@ def _retained_citation_warnings(
             item for item in after_claim.backing.citations if item.citation_id not in prev_ids
         )
         if not retained or not added:
+            continue
+        if len(warnings) >= MAX_RETAINED_CITATION_WARNINGS:
+            omitted += 1
             continue
         retained_short_ids = tuple(item.citation_id.partition(":")[2][:12] for item in retained)
         added_key = _citation_rebind_key(instance, head, added[0], planned=planned)
@@ -5920,7 +5927,7 @@ def _retained_citation_warnings(
                 repair=repair,
             )
         )
-    return warnings
+    return warnings, omitted
 
 
 def _with_verdicts(
@@ -5934,7 +5941,7 @@ def _with_verdicts(
     because: str,
     base_head: AcceptedProjectionCoordinate | None = None,
     after_claim_bytes: Callable[[str], bytes | None] | None = None,
-) -> tuple[tuple[ChangeOutcome, ...], tuple[WriteWarning, ...]]:
+) -> tuple[tuple[ChangeOutcome, ...], tuple[WriteWarning, ...], int | None]:
     """Attach each written Claim's verdict, and warn plainly when it is not supported."""
 
     planned_by_index = {item.index: item for item in plan.changes}
@@ -6011,19 +6018,19 @@ def _with_verdicts(
                 repair=repair,
             )
         )
+    retained_omitted = 0
     if base_head is not None and after_claim_bytes is not None:
-        warnings.extend(
-            _retained_citation_warnings(
-                instance,
-                base_head=base_head,
-                head=head,
-                plan=plan,
-                changes=updated,
-                after_claim_bytes=after_claim_bytes,
-                surface=surface,
-            )
+        retained_warnings, retained_omitted = _retained_citation_warnings(
+            instance,
+            base_head=base_head,
+            head=head,
+            plan=plan,
+            changes=updated,
+            after_claim_bytes=after_claim_bytes,
+            surface=surface,
         )
-    return tuple(updated), tuple(warnings)
+        warnings.extend(retained_warnings)
+    return tuple(updated), tuple(warnings), (retained_omitted or None)
 
 
 def _planned_role(planned: _Planned) -> str | None:
@@ -6778,7 +6785,7 @@ def _service_write(
     pending_written, pending_blobs = _proposal_candidate_lookup(
         instance, proposal_id, plan, candidate=candidate
     )
-    changes, warnings = _with_verdicts(
+    changes, warnings, retained_omitted = _with_verdicts(
         instance,
         head=evaluated_at,
         plan=plan,
@@ -6811,6 +6818,7 @@ def _service_write(
         approval=approval,
         blast_radius=blast_radius,
         warnings=warnings,
+        retained_citations_omitted=retained_omitted,
         next=approval.approve or approval.activate,
     )
 
@@ -6833,7 +6841,7 @@ def _already_done(
         ChangeOutcome(op=item.op, **(item.unchanged_outcome or item.outcome))
         for item in plan.changes
     )
-    changes, warnings = _with_verdicts(
+    changes, warnings, _retained_omitted = _with_verdicts(
         instance,
         head=head,
         plan=plan,
@@ -7091,7 +7099,7 @@ def _accepted(
         )
     )
     changes = _unchanged_at(instance, coordinate, plan, changes)
-    changes, warnings = _with_verdicts(
+    changes, warnings, retained_omitted = _with_verdicts(
         instance,
         head=coordinate,
         plan=plan,
@@ -7113,6 +7121,7 @@ def _accepted(
         accepted_coordinate=_full(coordinate) if request.full_coordinate else None,
         blast_radius=blast_radius,
         warnings=warnings,
+        retained_citations_omitted=retained_omitted,
         next=_first_repair(warnings)
         or (None if first is None else _render_get(request.surface, first)),
     )
@@ -7212,7 +7221,7 @@ def _dry_run(
             refusal=_preflight_refusal(computed.result, lowered),
         )
     changed_map = {} if computed.lowered is None else dict(computed.lowered.changed_members)
-    changes, warnings = _with_verdicts(
+    changes, warnings, retained_omitted = _with_verdicts(
         instance,
         head=head,
         plan=plan,
@@ -7252,6 +7261,7 @@ def _dry_run(
             accepted_coordinate=_full(head) if request.full_coordinate else None,
             blast_radius=blast_radius,
             warnings=warnings,
+            retained_citations_omitted=retained_omitted,
             next=commit,
         )
     approvers = (
@@ -7273,6 +7283,7 @@ def _dry_run(
             activate="Submit it first; the outcome then names the activate call",
         ),
         warnings=warnings,
+        retained_citations_omitted=retained_omitted,
         next=commit,
     )
 

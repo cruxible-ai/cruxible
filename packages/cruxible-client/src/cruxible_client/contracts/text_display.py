@@ -615,8 +615,23 @@ def write_outcome_lines(
         out(f"proposal: {outcome.proposal.proposal_id} ({outcome.proposal.state})")
     if outcome.approval is not None:
         out(f"awaiting: {awaiting_text(outcome.approval)}")
+    from cruxible_client.contracts.write import MAX_RETAINED_CITATION_WARNINGS
+
+    retained_shown = 0
+    retained_omitted = outcome.retained_citations_omitted or 0
     for warning in outcome.warnings:
+        if warning.code == "cruxible.write.citations_retained":
+            if retained_shown >= MAX_RETAINED_CITATION_WARNINGS:
+                retained_omitted += 1
+                continue
+            retained_shown += 1
         out(f"warning {warning.code}: {warning.message}", err=True)
+    if retained_omitted > 0:
+        out(
+            f"warning cruxible.write.citations_retained: "
+            f"... and {retained_omitted} more retained citations",
+            err=True,
+        )
     if outcome.refusal is not None:
         refusal = outcome.refusal
         where = "" if refusal.change is None else f" (change {refusal.change})"

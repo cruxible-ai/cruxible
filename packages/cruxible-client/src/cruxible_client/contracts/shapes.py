@@ -893,15 +893,30 @@ def claim_has_line_break(value: object) -> bool:
     return False
 
 
+#: Physical UTF-8 byte ceiling for any single string stored inside a Claim value.
+CLAIM_STRING_MAX_BYTES = 65_536
+
+
+def claim_has_oversized_string(value: object) -> bool:
+    """Return True if any string inside a Claim value exceeds the physical byte bound."""
+    if isinstance(value, str):
+        return len(value.encode("utf-8")) > CLAIM_STRING_MAX_BYTES
+    if isinstance(value, Mapping):
+        return any(claim_has_oversized_string(member) for member in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(claim_has_oversized_string(member) for member in value)
+    return False
+
+
 def claim_value_has_unbounded_string(
     value: FieldType, resolve: ContractResolver | None = None
 ) -> bool:
-    """Visit each reachable Contract once, including optional fields and variants."""
+    """Visit each reachable Contract once, checking opt-in max_len stays within physical bounds."""
     seen: set[tuple[str, int]] = set()
 
     def visit(field_type: FieldType) -> bool:
         if isinstance(field_type, StringType):
-            return field_type.max_len is None or field_type.max_len > 256
+            return field_type.max_len is not None and field_type.max_len > CLAIM_STRING_MAX_BYTES
         if isinstance(field_type, ListType):
             return visit(field_type.item)
         refs = (
@@ -936,6 +951,8 @@ def claim_literal_problem(
 ) -> str | None:
     if claim_has_line_break(value):
         return "multiline_string: use a Document section for prose"
+    if claim_has_oversized_string(value):
+        return f"string_too_large: exceeds {CLAIM_STRING_MAX_BYTES} UTF-8 bytes"
     result = check_value(
         value,
         field_type,

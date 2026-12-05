@@ -1728,6 +1728,9 @@ class NewerCaptureNotCitableWarning(_StrictWriteModel):
     repair: str | None = Field(default=None, exclude_if=_omit_none)
 
 
+MAX_RETAINED_CITATION_WARNINGS = 5
+
+
 class CitationsRetainedWarning(_StrictWriteModel):
     """A same-value write added evidence while keeping earlier citations on the Claim.
 
@@ -1871,6 +1874,15 @@ class WriteOutcome(_StrictWriteModel):
         ),
     )
     warnings: tuple[WriteWarning, ...] = Field(default=(), exclude_if=_omit_empty)
+    retained_citations_omitted: int | None = Field(
+        default=None,
+        ge=1,
+        exclude_if=_omit_none,
+        description=(
+            "Count of additional cruxible.write.citations_retained warnings omitted "
+            "after the first 5."
+        ),
+    )
     refusal: WriteRefusal | None = Field(default=None, exclude_if=_omit_none)
     next: str | None = Field(default=None, exclude_if=_omit_none)
     # Display only, never serialized: the workspace catalog's file names to their

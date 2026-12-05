@@ -46,6 +46,7 @@ from cruxible_client.contracts.policies import (
     ClaimResolutionPolicy,
 )
 from cruxible_client.contracts.shapes import (
+    CLAIM_STRING_MAX_BYTES,
     BoolType,
     ContractResolver,
     FieldType,
@@ -851,8 +852,8 @@ def evaluate_claim_type_law(
             diagnostics=(
                 _diagnostic(
                     "cruxible.claim_type.string_unbounded",
-                    "string ClaimTypes require max_len <= 256; use an enum, a key, "
-                    "a subject<K> link, or cite a Document section",
+                    f"string ClaimTypes require max_len <= {CLAIM_STRING_MAX_BYTES}; "
+                    "cite a Document section for larger content",
                     path=path,
                 ),
             ),

@@ -93,6 +93,7 @@ _EXCLUDE_RULES = (
     b"/.cruxible/coverage.json\n",
     b"/.cruxible/identity.json\n",
     b"/.cruxible/world.pyi\n",
+    b"/.cruxible/schema.py\n",
     b"/.cruxible/files.local.yaml\n",
     b"/.cruxible/files.yaml.lock\n",
     b"/.cruxible/floor-index.cache.json\n",
@@ -1047,7 +1048,10 @@ def write_projection_index(workspace: str | Path) -> int | None:
     Writes local files outside the coordinate-pure manifest whichever workspace
     writer applies it:
 
-    - ``.gitignore``: ``*`` to ignore every floor file, including itself;
+    - ``.gitignore``: ``*`` to ignore every floor file in Git, including itself;
+
+    - ``.ignore``: un-ignore floor files for ripgrep so ``rg .cruxible/floor``
+      searches exported state out of the box without changing Git status;
 
     - ``sources/INDEX``: ``sources/LEDGER`` with each source's locator replaced
       by the workspace path its catalog entry (by source name, or by the
@@ -1074,6 +1078,12 @@ def write_projection_index(workspace: str | Path) -> int | None:
     if not floor.is_dir():
         return None
     _write_workspace_local(output_root, f"{FLOOR_PATH}/.gitignore", b"*\n", only_if_changed=True)
+    _write_workspace_local(
+        output_root,
+        f"{FLOOR_PATH}/.ignore",
+        b"!*\n!*/\n.gitignore\n.ignore\n",
+        only_if_changed=True,
+    )
     ledger = _sources_ledger(floor)
     if ledger is None:
         return None
