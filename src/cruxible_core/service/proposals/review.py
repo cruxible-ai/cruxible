@@ -1261,24 +1261,49 @@ def render_playbill_proposal_review(review: ProposalReview) -> str:
                 f"Law: {member.law_identifier} ({member.law_digest})",
             )
         )
+    _ordinary_body_redactions = frozenset({"body", "readable_diff", "source_mapping"})
+    has_withheld = getattr(review, "withheld", None) is not None
+    has_semantic_redaction = any(
+        item not in _ordinary_body_redactions for item in review.redactions
+    )
+    semantic_withheld = has_withheld or has_semantic_redaction
     for member in review.members:
         lines.extend(("", f"Semantic delta: {member.path}"))
         delta_rows = member.semantic_delta
-        if (
-            not delta_rows
-            and not review.redactions
-            and getattr(review, "withheld", None) is None
-            and (
-                (member.base_semantic_artifact is None)
-                != (member.candidate_semantic_artifact is None)
-            )
-        ):
+        is_create_or_delete = (member.base_semantic_artifact is None) != (
+            member.candidate_semantic_artifact is None
+        )
+        if not delta_rows and not semantic_withheld and is_create_or_delete:
             delta_rows = semantic_field_delta(
                 member.base_semantic_artifact or {},
                 member.candidate_semantic_artifact or {},
             )
         if not delta_rows:
-            lines.append("  (no semantic field changes)")
+            disposition = member.disposition
+            if disposition not in {"create", "delete"}:
+                if (
+                    member.base_semantic_artifact is None
+                    and member.candidate_semantic_artifact is not None
+                ):
+                    disposition = "create"
+                elif (
+                    member.base_semantic_artifact is not None
+                    and member.candidate_semantic_artifact is None
+                ):
+                    disposition = "delete"
+            if semantic_withheld or (
+                disposition in {"create", "delete"}
+                and member.base_semantic_artifact is None
+                and member.candidate_semantic_artifact is None
+                and bool(review.redactions)
+            ):
+                lines.append(
+                    f"  ({disposition}; semantic field detail withheld due to redaction)"
+                )
+            elif disposition in {"create", "delete"}:
+                lines.append(f"  ({disposition}; no semantic fields)")
+            else:
+                lines.append("  (no semantic field changes)")
             continue
         for row in delta_rows:
             before = (
