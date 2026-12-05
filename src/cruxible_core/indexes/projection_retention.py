@@ -40,6 +40,8 @@ from cruxible_client.contracts.errors import ProjectionIntegrityError
 from cruxible_core.indexes.mvcc import (
     compact_mvcc_retired_rows,
     evict_mvcc_generation,
+    has_mvcc_database,
+    mvcc_generation_for_manifest_name,
     released_mvcc_manifests,
 )
 from cruxible_core.indexes.projection import MVCCProjectionPiece
@@ -86,6 +88,14 @@ def evict_projection(
 
     manifest_path = directory / manifest_name
     if not manifest_path.exists():
+        if has_mvcc_database(directory):
+            orphaned_gen = mvcc_generation_for_manifest_name(directory, manifest_name)
+            if orphaned_gen is not None:
+                outcome = evict_mvcc_generation(directory, manifest_name, 0, mvcc_gen=orphaned_gen)
+                if outcome == "evicted":
+                    return True
+                if outcome in ("waiting", "held_elsewhere"):
+                    return False
         return None
     try:
         manifest = load_projection_manifest(manifest_path)
@@ -151,6 +161,10 @@ def evict_or_wait(
             return evict_mvcc_generation(
                 directory, manifest_name, sequence, mvcc_gen=manifest.pieces[0].mvcc_gen
             )
+    elif has_mvcc_database(directory):
+        orphaned_gen = mvcc_generation_for_manifest_name(directory, manifest_name)
+        if orphaned_gen is not None:
+            return evict_mvcc_generation(directory, manifest_name, sequence, mvcc_gen=orphaned_gen)
     outcome = evict_projection(directory, manifest_name, freed=freed)
     if outcome is False:
         with held_here(directory / manifest_name, sequence) as here:
