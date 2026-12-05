@@ -465,6 +465,7 @@ def reselect_retained_claims(
         raise ProposalDeliveryRefused(
             "proposal_item_invalid", "The retained operation has no claims node"
         )
+    all_templates = node.all_claims()
     changes = dict(request.claims_changes)
     retired_ids = {c.claim_id for c in changes.values() if isinstance(c, CoreRetirementChange)}
     for key, change in changes.items():
@@ -479,14 +480,14 @@ def reselect_retained_claims(
                 or claim.lifecycle.state != "live"
                 or claim_artifact_digest(claim).tagged != change.artifact_digest
                 or receipt is None
-                or receipt.template >= len(node.claims)
+                or receipt.template >= len(all_templates)
                 or ct is None
             ):
                 raise ProposalDeliveryRefused(
                     "proposal_item_invalid",
                     "The Claim selected for absence retirement changed; run the Line again",
                 )
-            mapping = node.claims[receipt.template]
+            mapping = all_templates[receipt.template]
             role = mapping.role or ct.default_role
             if (
                 role is None
@@ -510,11 +511,11 @@ def reselect_retained_claims(
             continue
         statement = change.statement
         receipt = request.claims_evidence.get(key)
-        if receipt is None or receipt.template >= len(node.claims):
+        if receipt is None or receipt.template >= len(all_templates):
             raise ProposalDeliveryRefused(
                 "proposal_item_invalid", "The retained item has no pinned claims template"
             )
-        mapping = node.claims[receipt.template]
+        mapping = all_templates[receipt.template]
         ct = context.claim_type(statement.predicate)
         if ct is None:
             raise ProposalDeliveryRefused(

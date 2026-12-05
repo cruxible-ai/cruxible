@@ -1411,42 +1411,44 @@ def claims_evidence_admission_problems(
     for node in definition.nodes:
         if not isinstance(node, ClaimsNode):
             continue
-        cc_name = _claims_source_capture_contract_name(
-            definition, node.for_each, contracts=contracts
-        )
-        if cc_name is None:
-            continue
-        cc = capture_contracts(cc_name)
-        if cc is None:
-            continue
-        cc_qualified = cc.identity.qualified
-        cc_shape = getattr(cc, "shape", None)
-        for position, mapping in enumerate(node.claims):
-            ct_name = mapping.claim_type.target.name
-            ct = claim_types(ct_name)
-            if not isinstance(ct, ClaimType):
-                continue
-            if effective_evidence_requirement(ct) != "captured":
-                continue
-            role = mapping.role or ct.default_role
-            admitted = any(
-                role in rule.claim_roles
-                and rule.names_capture_contract(identity=cc_qualified, shape=cc_shape)
-                for rule in ct.evidence_admission_policy.rules
+        for group in node.target_groups():
+            cc_name = _claims_source_capture_contract_name(
+                definition, group.for_each, contracts=contracts
             )
-            if not admitted:
-                problems.append(
-                    (
-                        LINE_CLAIM_EVIDENCE_INADMISSIBLE,
-                        node.node_id,
-                        f"claims[{position}].claim_type",
-                        f"ClaimType {ct.predicate!r} (role {role!r}) requires captured evidence "
-                        f"and does not admit CaptureContract {cc.identity.name!r} produced for "
-                        f"claims step {node.node_id!r}. Add CaptureContract {cc.identity.name!r} "
-                        f"to {ct.predicate!r}'s evidence admission rules, or extract from an "
-                        "admitted CaptureContract.",
-                    )
+            if cc_name is None:
+                continue
+            cc = capture_contracts(cc_name)
+            if cc is None:
+                continue
+            cc_qualified = cc.identity.qualified
+            cc_shape = getattr(cc, "shape", None)
+            elem_prefix = f"groups.{group.name}." if node.is_grouped else ""
+            for position, mapping in enumerate(group.claims):
+                ct_name = mapping.claim_type.target.name
+                ct = claim_types(ct_name)
+                if not isinstance(ct, ClaimType):
+                    continue
+                if effective_evidence_requirement(ct) != "captured":
+                    continue
+                role = mapping.role or ct.default_role
+                admitted = any(
+                    role in rule.claim_roles
+                    and rule.names_capture_contract(identity=cc_qualified, shape=cc_shape)
+                    for rule in ct.evidence_admission_policy.rules
                 )
+                if not admitted:
+                    problems.append(
+                        (
+                            LINE_CLAIM_EVIDENCE_INADMISSIBLE,
+                            node.node_id,
+                            f"{elem_prefix}claims[{position}].claim_type",
+                            f"ClaimType {ct.predicate!r} (role {role!r}) requires captured "
+                            f"evidence and does not admit CaptureContract {cc.identity.name!r} "
+                            f"produced for claims step {node.node_id!r}. Add CaptureContract "
+                            f"{cc.identity.name!r} to {ct.predicate!r}'s evidence admission "
+                            "rules, or extract from an admitted CaptureContract.",
+                        )
+                    )
     return tuple(problems)
 
 

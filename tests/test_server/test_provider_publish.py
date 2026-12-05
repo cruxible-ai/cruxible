@@ -1679,3 +1679,181 @@ def test_pipeline_claim_only_plain_reducer_uses_canonical_evaluation_time(
     run_eval_time = datetime.fromisoformat(str(run.outcome.evaluation_time).replace("Z", "+00:00"))
     assert observed_at == run_eval_time
     assert observed_at.year >= 2026
+
+
+@pytest.mark.parametrize("installer_http", [True], indirect=True)
+def test_pipeline_multi_output_plain_reducer_settles_two_targets_atomically(
+    publisher: tuple[Any, CruxibleClient, str, Any, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F6.1: cx.pipeline(..., outputs={'advisories': ..., 'ticks': ...}) lowers to rev-77
+    grouped ClaimsStep (graph_format=9), shows both emitted targets in proposal review,
+    publishes a plain reducer on unmodified runtime 0.6.0, and settles BOTH SubjectKinds
+    atomically in ONE accepted generation.
+    """
+    from datetime import UTC, datetime
+
+    from cruxible_client import CaptureContractInputRecord, Cruxible
+    from cruxible_core.runtime import host_api
+    from tests.test_server.test_playbill_sdk_demo_world import _approve_and_activate
+
+    http, client, instance_id, reviewer, runtime = publisher
+    workspace = tmp_path / "multi_workspace"
+    (workspace / "feeds").mkdir(parents=True)
+    (workspace / "feeds" / "batch.json").write_text(
+        json.dumps(
+            {
+                "tick": "tick-01",
+                "advisories": [
+                    {"id": "ADV-10", "severity": "critical"},
+                    {"id": "ADV-11", "severity": "low"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    host_api.attach_workspace(instance_id, str(workspace))
+    manager = get_playbill_manager()
+    operator = manager.provider_runtime_operator()
+    monkeypatch.setattr(
+        operator,
+        "config",
+        operator.config.model_copy(update={"workspace_allowed_roots": (str(workspace.resolve()),)}),
+    )
+
+    cx = Cruxible._from_client(  # noqa: SLF001
+        client,
+        instance_id=instance_id,
+        workspace=workspace,
+        clock=lambda: datetime.now(UTC),
+    )
+
+    for entry in client.list_proposals(instance_id, status="open").entries:
+        if entry.accepted_generation is None:
+            _approve_and_activate(http, instance_id, reviewer, entry.proposal_id)
+
+    # Seed two SubjectKinds (sec.advisory and sec.tick) plus raw feed CaptureContract.
+    vocab = cx.change_set(rationale="Define two target SubjectKinds and feed CaptureContract.")
+    vocab.capture_contract(
+        CaptureContractInputRecord(
+            name="sec.batch_feed",
+            shape="http_response",
+            grade="observed",
+        )
+    )
+    vocab.field("sec.advisory", "slug", "string{max_len: 64}", key=True)
+    vocab.field(
+        "sec.advisory",
+        "status",
+        "enum[affected, not_affected]",
+        default_role="normative",
+    )
+    vocab.subject_kind(name="sec.advisory", description="Security advisory.")
+    vocab.field("sec.tick", "tick_id", "string{max_len: 64}", key=True)
+    vocab.field(
+        "sec.tick",
+        "verdict",
+        "enum[clear, escalate]",
+        default_role="normative",
+    )
+    vocab.subject_kind(name="sec.tick", description="Assessment tick.")
+    vocab_intent = vocab.submit(accept="never")
+    assert vocab_intent.proposal_id is not None, vocab_intent.diagnostics
+    _approve_and_activate(http, instance_id, reviewer, vocab_intent.proposal_id)
+
+    w: Any = cx.world()
+    pipe = cx.pipeline(
+        "sec.multi_triage",
+        inputs=cx.file_input(
+            "feed",
+            capture_contract="sec.batch_feed",
+            logical_source="sec.batch",
+            path="feeds/batch.json",
+        ),
+        outputs={
+            "advisories": w.sec.advisory.emit(fields=("status",), create="if_absent"),
+            "ticks": w.sec.tick.emit(fields=("verdict",), create="if_absent"),
+        },
+        description="Atomically emit advisory statuses and tick verdict in one grouped terminal.",
+        rationale="Author multi-output sec.multi_triage pipeline.",
+    )
+    preview = pipe.preview()
+    assert preview.ready, (preview.local_diagnostics, preview.diagnostics)
+    assert preview.local_diagnostics == ()
+    assert [name for name, _ in preview.plan.record_sets] == ["advisories", "ticks"]
+
+    pipe_intent = pipe.submit(accept="never")
+    assert pipe_intent.proposal_id is not None, pipe_intent.diagnostics
+
+    # Proposal review exposes BOTH emitted targets cleanly!
+    from cruxible_client.contracts.proposal_summary import ReviewProcedureDefinition
+
+    reviewed = pipe_intent.review()
+    proc_defs = [
+        d
+        for d in reviewed.summary.definitions
+        if d.kind == "Procedure" and d.name == "sec.multi_triage"
+    ]
+    assert len(proc_defs) == 1
+    proc_detail = proc_defs[0].detail
+    assert isinstance(proc_detail, ReviewProcedureDefinition)
+    assert {e.subject_kind for e in proc_detail.emissions} == {"sec.advisory", "sec.tick"}
+
+    _approve_and_activate(http, instance_id, reviewer, pipe_intent.proposal_id)
+
+    # Confirm accepted Procedure uses graph_format=9.
+    readiness = client.procedure_readiness(instance_id, "sec.multi_triage")
+    assert readiness.artifact.definition.graph_format == 9
+
+    # Plain reducer returns a dict keyed by both record set names (zero @derive boilerplate).
+    reducer = tmp_path / "multi_triage.py"
+    reducer.write_text(
+        "def reduce(feed):\n"
+        "    data = feed.json()\n"
+        "    advs = [\n"
+        "        {\n"
+        "            'slug': row['id'],\n"
+        "            'status': 'affected' if row['severity'] == 'critical' else 'not_affected',\n"
+        "        }\n"
+        "        for row in data['advisories']\n"
+        "    ]\n"
+        "    has_affected = any(a['status'] == 'affected' for a in advs)\n"
+        "    ticks = [\n"
+        "        {\n"
+        "            'tick_id': data['tick'],\n"
+        "            'verdict': 'escalate' if has_affected else 'clear',\n"
+        "        }\n"
+        "    ]\n"
+        "    return {'advisories': advs, 'ticks': ticks}\n",
+        encoding="utf-8",
+    )
+    pub = pipe.publish_provider(reducer, runtime_wheel=runtime)
+    assert pub.install.status == "awaiting_approval", pub.install
+    _approve_and_activate(http, instance_id, reviewer, pub.install.proposal_id)
+
+    line_intent = pipe.bind_line(
+        max_authority="settle",
+        mandate="settle",
+        allow_create=True,
+        expires="P30D",
+    ).submit(accept="never")
+    assert line_intent.proposal_id is not None, line_intent.diagnostics
+    _approve_and_activate(http, instance_id, reviewer, line_intent.proposal_id)
+
+    head_before = client.head(instance_id).coordinate
+    assert head_before is not None
+    run = cx.line("sec.multi_triage").run()
+    assert run.succeeded, (run.status, run.outcome.terminal)
+    assert len(run.outcome.terminal_egress) == 1
+    assert run.outcome.terminal_egress[0].settle_outcome == "settled"
+    head_after = client.head(instance_id).coordinate
+    assert head_after is not None and head_after.git_oid != head_before.git_oid
+
+    w_after: Any = cx.world()
+    assert [c.value for c in w_after.sec.advisory["ADV-10"].status] == ["affected"]
+    assert [c.value for c in w_after.sec.advisory["ADV-11"].status] == ["not_affected"]
+    assert [c.value for c in w_after.sec.tick["tick-01"].verdict] == ["escalate"]
+    assert w_after.sec.advisory["ADV-10"].status[0].verdict == "supported"
+    assert w_after.sec.tick["tick-01"].verdict[0].verdict == "supported"

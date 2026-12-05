@@ -754,28 +754,31 @@ def _procedure_detail(
     for node in defn.nodes:
         if not isinstance(node, ClaimsNode):
             continue
-        captures: list[str] = []
-        extract_node = _source_node(node.for_each)
-        if isinstance(extract_node, LayoutExtractNode):
-            call_node = _source_node(extract_node.capture)
-            field_name = _capture_field(extract_node.capture)
-            if isinstance(call_node, CallNode) and field_name is not None:
-                pin = call_node.captures.get(field_name)
-                if pin is not None:
-                    cc_name = public_name(pin.target.qualified).removeprefix("CaptureContract:")
-                    if cc_name not in captures:
-                        captures.append(cc_name)
-        grades = sorted({g for cc_name in captures if (g := _capture_grade(cc_name)) is not None})
-        emissions.append(
-            ReviewProcedureEmission(
-                subject_kind=node.subject.kind,
-                create=node.subject.create,
-                keys=tuple(sorted(node.subject.key.keys())),
-                fields=tuple(sorted({m.claim_type.target.name for m in node.claims})),
-                evidence_captures=tuple(captures),
-                evidence_grade=", ".join(grades) if grades else None,
+        for group in node.target_groups():
+            captures: list[str] = []
+            extract_node = _source_node(group.for_each)
+            if isinstance(extract_node, LayoutExtractNode):
+                call_node = _source_node(extract_node.capture)
+                field_name = _capture_field(extract_node.capture)
+                if isinstance(call_node, CallNode) and field_name is not None:
+                    pin = call_node.captures.get(field_name)
+                    if pin is not None:
+                        cc_name = public_name(pin.target.qualified).removeprefix("CaptureContract:")
+                        if cc_name not in captures:
+                            captures.append(cc_name)
+            grades = sorted(
+                {g for cc_name in captures if (g := _capture_grade(cc_name)) is not None}
             )
-        )
+            emissions.append(
+                ReviewProcedureEmission(
+                    subject_kind=group.subject.kind,
+                    create=group.subject.create,
+                    keys=tuple(sorted(group.subject.key.keys())),
+                    fields=tuple(sorted({m.claim_type.target.name for m in group.claims})),
+                    evidence_captures=tuple(captures),
+                    evidence_grade=", ".join(grades) if grades else None,
+                )
+            )
     return ReviewProcedureDefinition(
         description=defn.description,
         authority=authority,

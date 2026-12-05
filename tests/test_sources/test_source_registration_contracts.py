@@ -39,11 +39,13 @@ from cruxible_core.compiler.compiler import (
     COMPILER_REVISION_73,
     COMPILER_REVISION_74,
     COMPILER_REVISION_75,
+    COMPILER_REVISION_76,
     CURRENT_COMPILER,
     CURRENT_COMPILER_REVISION,
     admits_revision_74,
     admits_revision_75,
     admits_revision_76,
+    admits_revision_77,
 )
 from cruxible_core.compiler.upgrades import supported_upgrade_targets, upgrade_law
 from cruxible_core.proposals.proposals import AuthenticatedActor
@@ -153,15 +155,27 @@ def test_deterministic_source_ids(tmp_path: Path) -> None:
 
 
 def test_compiler_rev_76_and_upgrade_edges() -> None:
-    assert CURRENT_COMPILER_REVISION == "source-registry"
+    assert CURRENT_COMPILER_REVISION == "grouped-claims-terminal"
     assert not admits_revision_74(COMPILER_REVISION_73)
     assert admits_revision_75(COMPILER_REVISION_75)
+    assert admits_revision_75(COMPILER_REVISION_76)
     assert admits_revision_75(CURRENT_COMPILER)
     assert not admits_revision_76(COMPILER_REVISION_73)
     assert not admits_revision_76(COMPILER_REVISION_74)
     assert not admits_revision_76(COMPILER_REVISION_75)
+    assert admits_revision_76(COMPILER_REVISION_76)
     assert admits_revision_76(CURRENT_COMPILER)
-    for src in (COMPILER_REVISION_73, COMPILER_REVISION_74, COMPILER_REVISION_75):
+    assert not admits_revision_77(COMPILER_REVISION_73)
+    assert not admits_revision_77(COMPILER_REVISION_74)
+    assert not admits_revision_77(COMPILER_REVISION_75)
+    assert not admits_revision_77(COMPILER_REVISION_76)
+    assert admits_revision_77(CURRENT_COMPILER)
+    for src in (
+        COMPILER_REVISION_73,
+        COMPILER_REVISION_74,
+        COMPILER_REVISION_75,
+        COMPILER_REVISION_76,
+    ):
         assert upgrade_law(src, CURRENT_COMPILER) is not None
         assert CURRENT_COMPILER.rule_digest in supported_upgrade_targets(src)
 

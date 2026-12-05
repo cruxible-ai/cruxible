@@ -1812,8 +1812,9 @@ def _claim_card(
             node = next(
                 (n for n in procedure.definition.nodes if n.node_id == receipt.node_id), None
             )
-            if isinstance(node, ClaimsNode) and receipt.template < len(node.claims):
-                template = node.claims[receipt.template].value
+            all_templates = node.all_claims() if isinstance(node, ClaimsNode) else ()
+            if isinstance(node, ClaimsNode) and receipt.template < len(all_templates):
+                template = all_templates[receipt.template].value
                 ref = ref_from_graph_text(template) if isinstance(template, str) else None
                 value_source = (
                     "literal" if ref is None else "param" if ref.root == "param" else "field"

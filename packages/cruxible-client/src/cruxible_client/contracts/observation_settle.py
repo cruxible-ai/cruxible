@@ -119,8 +119,16 @@ def spec_created_kinds(spec: object, *, _depth: int = 0) -> set[str]:
 def created_subject_kinds(node: object) -> set[str]:
     """Every Subject kind a claims node can create: its row Subject and its value templates."""
 
+    target_groups = getattr(node, "target_groups", None)
+    if callable(target_groups):
+        kinds: set[str] = set()
+        for group in target_groups():
+            kinds |= spec_created_kinds(group.subject)
+            for template in group.claims:
+                kinds |= spec_created_kinds(template.value)
+        return kinds
     kinds = spec_created_kinds(getattr(node, "subject", None))
-    for template in getattr(node, "claims", ()):
+    for template in getattr(node, "claims", ()) or ():
         kinds |= spec_created_kinds(template.value)
     return kinds
 
@@ -163,15 +171,16 @@ def observation_settle_scope(
         if not isinstance(node, ClaimsNode):
             continue
         creatable |= created_subject_kinds(node)
-        for template in node.claims:
-            changes = needed.setdefault(template.claim_type.target.name, {})
-            for kind in ("create", "revise"):
-                changes.setdefault(kind, set()).update(value_bases)
-            if node.expect is not None and template.when_absent in ("mirror", "inverse"):
-                changes.setdefault("retire", set()).add("absence")
-            if node.expect is not None and template.when_absent == "inverse":
-                changes["create"].add("absence")
-                changes["revise"].add("absence")
+        for group in node.target_groups():
+            for template in group.claims:
+                changes = needed.setdefault(template.claim_type.target.name, {})
+                for kind in ("create", "revise"):
+                    changes.setdefault(kind, set()).update(value_bases)
+                if group.expect is not None and template.when_absent in ("mirror", "inverse"):
+                    changes.setdefault("retire", set()).add("absence")
+                if group.expect is not None and template.when_absent == "inverse":
+                    changes["create"].add("absence")
+                    changes["revise"].add("absence")
     if not needed:
         return ObservationSettleRefusal(
             code="cruxible.authoring.procedure_mandate_observations_empty",

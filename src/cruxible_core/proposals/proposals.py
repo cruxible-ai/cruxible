@@ -2053,7 +2053,20 @@ def _candidate_contract_digests(
 
 
 def _procedure_member(context: _MemberContext) -> _MemberVerdict:
+    from cruxible_core.compiler.compiler import admits_revision_77
+
     procedure = parse_procedure(context.content, path=context.path)
+    if procedure.definition.graph_format >= 9 and not admits_revision_77(context.current.compiler):
+        return _MemberVerdict(
+            diagnostics=(
+                _diagnostic(
+                    "cruxible.procedure.requires_compiler_upgrade",
+                    "Grouped-target Claims terminals (graph_format 9) require compiler revision "
+                    "77; upgrade this instance before activating this Procedure.",
+                    path=context.path,
+                ),
+            )
+        )
     installed = _installed(context, procedure.artifact_format)
 
     predecessor: AcceptedProcedure | None = None

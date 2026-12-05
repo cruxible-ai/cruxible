@@ -332,6 +332,7 @@ from cruxible_core.compiler.compiler import (
     admits_revision_74,
     admits_revision_75,
     admits_revision_76,
+    admits_revision_77,
 )
 from cruxible_core.derived.derived_state import CandidateTree, SnapshotTree, fork_tree
 from cruxible_core.errors import ChangeRefusedError, RequestRefusedError
@@ -3509,6 +3510,18 @@ def _lower_named_procedure(
             "The lowered Procedure definition is invalid: " + message,
             repair_kind="replace_definition",
             repair_description="Repair the indicated definition field.",
+        )
+    if definition.graph_format >= 9 and not admits_revision_77(base.compiler):
+        _refuse(
+            "cruxible.procedure.requires_compiler_upgrade",
+            "definition.graph_format",
+            "Grouped-target Claims terminals (graph_format 9) require compiler revision 77; "
+            "this instance is on an earlier revision.",
+            repair_kind="upgrade_compiler",
+            repair_description=(
+                "Upgrade this instance to compiler revision 77 before authoring a grouped-target "
+                "Claims Procedure."
+            ),
         )
     path = procedure_path(definition.name)
     predecessor = parse_procedure(base_tree[path], path=path) if path in base_tree else None

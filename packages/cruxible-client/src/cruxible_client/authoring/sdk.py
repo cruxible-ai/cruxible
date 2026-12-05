@@ -2186,25 +2186,35 @@ class ChangeSetDraft:
                                 except Exception:
                                     pass
                 elif isinstance(step, ClaimsStep):
-                    sk_name = step.subject.kind
-                    if sk_name not in kinds_pool:
-                        proof = _fetch_proof(f"SubjectKind:{sk_name}")
-                        env = proof.get("envelope") if isinstance(proof, Mapping) else None
-                        if isinstance(env, Mapping):
-                            try:
-                                kinds_pool[sk_name] = SubjectKind.model_validate(env)
-                            except Exception:
-                                pass
-                    for mapping in step.claims:
-                        pred = mapping.type.removeprefix("ClaimType:")
-                        if pred not in cts_pool:
-                            proof = _fetch_proof(f"ClaimType:{pred}")
+                    step_groups = (
+                        tuple((g.subject, g.claims) for g in step.groups)
+                        if step.groups is not None
+                        else (
+                            ((step.subject, step.claims),)
+                            if step.subject is not None and step.claims is not None
+                            else ()
+                        )
+                    )
+                    for grp_subject, grp_claims in step_groups:
+                        sk_name = grp_subject.kind
+                        if sk_name not in kinds_pool:
+                            proof = _fetch_proof(f"SubjectKind:{sk_name}")
                             env = proof.get("envelope") if isinstance(proof, Mapping) else None
                             if isinstance(env, Mapping):
                                 try:
-                                    cts_pool[pred] = ClaimType.model_validate(env)
+                                    kinds_pool[sk_name] = SubjectKind.model_validate(env)
                                 except Exception:
                                     pass
+                        for mapping in grp_claims:
+                            pred = mapping.type.removeprefix("ClaimType:")
+                            if pred not in cts_pool:
+                                proof = _fetch_proof(f"ClaimType:{pred}")
+                                env = proof.get("envelope") if isinstance(proof, Mapping) else None
+                                if isinstance(env, Mapping):
+                                    try:
+                                        cts_pool[pred] = ClaimType.model_validate(env)
+                                    except Exception:
+                                        pass
             proc_preview = preview_procedure_spec(
                 spec,
                 capabilities=caps_pool,

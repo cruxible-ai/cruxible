@@ -396,28 +396,32 @@ def _check_claims_implicit_key_duplicates(
     from cruxible_client.contracts.procedures.claims import ClaimsNode
 
     for node in definition.nodes:
-        if not isinstance(node, ClaimsNode) or node.subject.create == "never":
+        if not isinstance(node, ClaimsNode):
             continue
-        kind = maybe_source("SubjectKind:" + node.subject.kind.removeprefix("SubjectKind:"))
-        if kind is None:
-            continue
-        key_predicates = set(getattr(kind, "keys", ()))
-        for position, mapping in enumerate(node.claims):
-            pred = mapping.claim_type.target.name
-            if pred in key_predicates:
-                step_path = authored_step_path(spec, node.node_id)
-                raise ProcedureSpecError(
-                    "claims_implicit_key_duplicate",
-                    f"{step_path}.claims[{position}].claim_type",
-                    f"Procedure {spec.procedure}: claims[{position}] explicitly writes key "
-                    f"ClaimType {pred!r} while subject.create is {node.subject.create!r}; "
-                    "Subject creation already writes every SubjectKind key ClaimType from "
-                    "subject.key.",
-                    repair=(
-                        f"Remove {pred!r} from claims[{position}] (subject.key already writes "
-                        "it on Subject creation), or set subject.create='never'."
-                    ),
-                )
+        for group in node.target_groups():
+            if group.subject.create == "never":
+                continue
+            kind = maybe_source("SubjectKind:" + group.subject.kind.removeprefix("SubjectKind:"))
+            if kind is None:
+                continue
+            key_predicates = set(getattr(kind, "keys", ()))
+            elem_prefix = f"groups.{group.name}." if node.is_grouped else ""
+            for position, mapping in enumerate(group.claims):
+                pred = mapping.claim_type.target.name
+                if pred in key_predicates:
+                    step_path = authored_step_path(spec, node.node_id)
+                    raise ProcedureSpecError(
+                        "claims_implicit_key_duplicate",
+                        f"{step_path}.{elem_prefix}claims[{position}].claim_type",
+                        f"Procedure {spec.procedure}: {elem_prefix}claims[{position}] explicitly "
+                        f"writes key ClaimType {pred!r} while subject.create is "
+                        f"{group.subject.create!r}; Subject creation already writes every "
+                        "SubjectKind key ClaimType from subject.key.",
+                        repair=(
+                            f"Remove {pred!r} from {elem_prefix}claims[{position}] (subject.key "
+                            "already writes it on Subject creation), or set subject.create='never'."
+                        ),
+                    )
 
 
 def _check_authored_claims_and_derive_preflight(

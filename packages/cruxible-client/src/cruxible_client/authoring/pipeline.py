@@ -1,4 +1,4 @@
-"""Declarative single-target (and multi-target ready) pipelines over Cruxible automation.
+"""Declarative single-target and multi-target pipelines over Cruxible automation.
 
 ``cx.pipeline(...)`` synthesizes and pins the governed Contracts, derived
 CaptureContract, pure Capability, optional refusal detail Contract, optional
@@ -46,6 +46,7 @@ from cruxible_client.contracts.policies import (
 )
 from cruxible_client.contracts.procedures.authored import (
     ClaimsSubjectSpec,
+    ClaimsTargetGroupSpec,
     ClaimTemplateSpec,
     ProcedureLimits,
 )
@@ -361,11 +362,6 @@ def _normalize_outputs(
                 f"pipeline output {key!r} must be a PipelineTarget from w.<kind>.emit(...)"
             )
         entries.append((key, target))
-    if len(entries) > 1:
-        raise PipelineError(
-            "multiple output targets per pipeline require compiler revision 77 grouped "
-            "ClaimsStep delivery (Wave 3 F6.1); pass a single target in Wave 2"
-        )
     return tuple(entries)
 
 
@@ -1140,27 +1136,55 @@ class PipelineDraft:
             captures={"reduced": derived_cc_name},
         )
 
-        # Single-target extraction and Claims terminal (Wave 2).
-        (rec_name, target) = self.outputs[0]
-        rows = seq.extract("rows", capture=reduced["reduced"], records=rec_name)
-        templates = tuple(
-            ClaimTemplateSpec(
-                type=f.predicate,
-                value=item("fields", f.row_field),
-                role=f.role,
-                replaces=f.replaces,
+        if len(self.outputs) == 1:
+            # Single-target extraction and Claims terminal (graph_format=8).
+            (rec_name, target) = self.outputs[0]
+            rows = seq.extract("rows", capture=reduced["reduced"], records=rec_name)
+            templates = tuple(
+                ClaimTemplateSpec(
+                    type=f.predicate,
+                    value=item("fields", f.row_field),
+                    role=f.role,
+                    replaces=f.replaces,
+                )
+                for f in target.fields
             )
-            for f in target.fields
-        )
-        seq.claims(
-            templates,
-            for_each=rows["records"],
-            subject=ClaimsSubjectSpec(
-                kind=target.subject_kind,
-                key={kp.name: item("key", kp.name) for kp in target.key_parts},
-                create=target.create,
-            ),
-        )
+            seq.claims(
+                templates,
+                for_each=rows["records"],
+                subject=ClaimsSubjectSpec(
+                    kind=target.subject_kind,
+                    key={kp.name: item("key", kp.name) for kp in target.key_parts},
+                    create=target.create,
+                ),
+            )
+        else:
+            # Multi-target extraction and atomic grouped Claims terminal (rev 77 / graph_format=9).
+            target_groups: list[ClaimsTargetGroupSpec] = []
+            for rec_name, target in self.outputs:
+                rows = seq.extract(f"rows_{rec_name}", capture=reduced["reduced"], records=rec_name)
+                templates = tuple(
+                    ClaimTemplateSpec(
+                        type=f.predicate,
+                        value=item("fields", f.row_field),
+                        role=f.role,
+                        replaces=f.replaces,
+                    )
+                    for f in target.fields
+                )
+                target_groups.append(
+                    ClaimsTargetGroupSpec(
+                        name=rec_name,
+                        for_each=rows["records"],
+                        subject=ClaimsSubjectSpec(
+                            kind=target.subject_kind,
+                            key={kp.name: item("key", kp.name) for kp in target.key_parts},
+                            create=target.create,
+                        ),
+                        claims=templates,
+                    )
+                )
+            seq.claims_groups(tuple(target_groups))
 
         # Check whether Procedure:<name> already exists.
         proc_exists = self._fetch_proof(reader, f"Procedure:{self.name}") is not None

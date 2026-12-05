@@ -342,14 +342,18 @@ def _expected_subjects_refusal(
                 "subjects: expected is checked against the Line's own claims templates; "
                 "a Procedure that invokes another cannot be checked.",
             )
-        if not isinstance(node, ClaimsNode) or node.subject.within is not None:
+        if not isinstance(node, ClaimsNode):
             continue
-        if any(template.claim_type.target in scoped for template in node.claims):
-            return (
-                "cruxible.procedure_mandate.subjects_unfenced",
-                f"subjects: expected needs claims node {node.node_id!r} to fence the "
-                "Subjects it writes with within.",
-            )
+        for group in node.target_groups():
+            if group.subject.within is not None:
+                continue
+            if any(template.claim_type.target in scoped for template in group.claims):
+                group_detail = f" (group {group.name!r})" if node.is_grouped else ""
+                return (
+                    "cruxible.procedure_mandate.subjects_unfenced",
+                    f"subjects: expected needs claims node {node.node_id!r}{group_detail} to "
+                    "fence the Subjects it writes with within.",
+                )
     return None
 
 

@@ -15,6 +15,7 @@ Accepted references are resolved by the daemon at prepare.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from collections.abc import Sequence as AbstractSequence
 from dataclasses import dataclass
 from difflib import get_close_matches
 from typing import Any, Literal
@@ -34,6 +35,7 @@ from cruxible_client.contracts.procedures.authored import (
     ClaimsExpectBySpec,
     ClaimsStep,
     ClaimsSubjectSpec,
+    ClaimsTargetGroupSpec,
     ClaimTemplateSpec,
     DedupeSpec,
     FieldType,
@@ -510,6 +512,15 @@ class Sequence:
             )
         )
 
+    def claims_groups(
+        self,
+        groups: AbstractSequence[ClaimsTargetGroupSpec],
+        *,
+        id: str | None = None,
+    ) -> None:
+        """Map multiple named target groups into one atomic Claims terminal (rev 77 / format 9)."""
+        self._steps.append(ClaimsStep(groups=tuple(groups), id=id))
+
     def returns(self, value: str | Handle | ReturnFrom | ReturnFields) -> None:
         """What the Procedure returns: a step (or its handle), or a return projection."""
 
@@ -683,63 +694,80 @@ def preview_procedure_spec(
                             refused.message,
                         )
         elif isinstance(step, ClaimsStep):
-            kind = kind_map.get(step.subject.kind)
-            if kind is not None:
-                parts = [key_predicate(kind, name) for name in step.subject.key]
-                if None in parts or set(parts) != set(kind.keys) or len(parts) != len(kind.keys):
-                    add_error(
-                        step_label,
-                        "claims_key_mismatch",
-                        f"subject.key for {step.subject.kind!r} must name every SubjectKind "
-                        f"key part ({', '.join(kind.keys)}) exactly once.",
-                    )
-                if step.subject.create != "never":
-                    key_predicates = set(getattr(kind, "keys", ()))
-                    for position, mapping in enumerate(step.claims):
+            group_entries: list[tuple[str, ClaimsSubjectSpec, tuple[ClaimTemplateSpec, ...]]] = (
+                [(f"groups.{g.name}.", g.subject, g.claims) for g in step.groups]
+                if step.groups is not None
+                else (
+                    [("", step.subject, step.claims)]
+                    if step.subject is not None and step.claims is not None
+                    else []
+                )
+            )
+            for prefix, group_subject, group_claims in group_entries:
+                kind = kind_map.get(group_subject.kind)
+                if kind is not None:
+                    parts = [key_predicate(kind, name) for name in group_subject.key]
+                    if (
+                        None in parts
+                        or set(parts) != set(kind.keys)
+                        or len(parts) != len(kind.keys)
+                    ):
+                        add_error(
+                            step_label,
+                            "claims_key_mismatch",
+                            f"{prefix}subject.key for {group_subject.kind!r} must name every "
+                            f"SubjectKind key part ({', '.join(kind.keys)}) exactly once.",
+                        )
+                    if group_subject.create != "never":
+                        key_predicates = set(getattr(kind, "keys", ()))
+                        for position, mapping in enumerate(group_claims):
+                            pred = mapping.type.removeprefix("ClaimType:")
+                            if pred in key_predicates:
+                                add_error(
+                                    step_label,
+                                    "claims_implicit_key_duplicate",
+                                    f"{prefix}claims[{position}] explicitly writes key ClaimType "
+                                    f"{pred!r} while subject.create is {group_subject.create!r}; "
+                                    "Subject creation already writes key ClaimTypes from "
+                                    "subject.key.",
+                                )
+                if ct_map:
+                    for position, mapping in enumerate(group_claims):
                         pred = mapping.type.removeprefix("ClaimType:")
-                        if pred in key_predicates:
+                        ct = ct_map.get(pred)
+                        if ct is None:
+                            continue
+                        if group_subject.kind not in ct.allowed_subject_kinds:
                             add_error(
                                 step_label,
-                                "claims_implicit_key_duplicate",
-                                f"claims[{position}] explicitly writes key ClaimType {pred!r} "
-                                f"while subject.create is {step.subject.create!r}; Subject "
-                                "creation already writes key ClaimTypes from subject.key.",
+                                "claims_subject_kind_forbidden",
+                                f"{prefix}claims[{position}] ClaimType {pred!r} does not permit "
+                                f"SubjectKind {group_subject.kind!r}.",
                             )
-            if ct_map:
-                for position, mapping in enumerate(step.claims):
-                    pred = mapping.type.removeprefix("ClaimType:")
-                    ct = ct_map.get(pred)
-                    if ct is None:
-                        continue
-                    if step.subject.kind not in ct.allowed_subject_kinds:
-                        add_error(
-                            step_label,
-                            "claims_subject_kind_forbidden",
-                            f"claims[{position}] ClaimType {pred!r} does not permit SubjectKind "
-                            f"{step.subject.kind!r}.",
-                        )
-                    role = mapping.role or ct.default_role
-                    if role not in ct.permitted_roles:
-                        add_error(
-                            step_label,
-                            "claims_role_forbidden",
-                            f"claims[{position}] role {role!r} is not permitted on {pred!r} "
-                            f"(permitted: {', '.join(ct.permitted_roles)}).",
-                        )
-                    raw_val = mapping.value
-                    is_ref = isinstance(raw_val, Ref) or (
-                        isinstance(raw_val, str)
-                        and raw_val.startswith(("$item", "$steps.", "$input", "$params."))
-                    )
-                    if not is_ref and not isinstance(ct.value, SubjectType):
-                        checked_val = check_value(raw_val, ct.value, at=f"claims[{position}].value")
-                        if isinstance(checked_val, FieldInvalid):
+                        role = mapping.role or ct.default_role
+                        if role not in ct.permitted_roles:
                             add_error(
                                 step_label,
-                                "claims_literal_invalid",
-                                f"claims[{position}] value {raw_val!r} is invalid for {pred!r}: "
-                                f"{checked_val.problem.code}",
+                                "claims_role_forbidden",
+                                f"{prefix}claims[{position}] role {role!r} is not permitted on "
+                                f"{pred!r} (permitted: {', '.join(ct.permitted_roles)}).",
                             )
+                        raw_val = mapping.value
+                        is_ref = isinstance(raw_val, Ref) or (
+                            isinstance(raw_val, str)
+                            and raw_val.startswith(("$item", "$steps.", "$input", "$params."))
+                        )
+                        if not is_ref and not isinstance(ct.value, SubjectType):
+                            checked_val = check_value(
+                                raw_val, ct.value, at=f"{prefix}claims[{position}].value"
+                            )
+                            if isinstance(checked_val, FieldInvalid):
+                                add_error(
+                                    step_label,
+                                    "claims_literal_invalid",
+                                    f"{prefix}claims[{position}] value {raw_val!r} is invalid for "
+                                    f"{pred!r}: {checked_val.problem.code}",
+                                )
 
     # 2. Lowering + graph reachability/cycle/terminal checks + derive grade + evidence admission.
     nodes: tuple[dict[str, Any], ...] = ()

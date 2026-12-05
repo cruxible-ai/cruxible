@@ -22,6 +22,7 @@ from cruxible_core.compiler.compiler import (
     COMPILER_REVISION_73,
     COMPILER_REVISION_74,
     COMPILER_REVISION_75,
+    COMPILER_REVISION_76,
     CURRENT_COMPILER,
     require_installed_compiler,
 )
@@ -66,13 +67,19 @@ def test_one_edge_leads_from_revision_73_to_the_current_compiler() -> None:
     assert set(supported_upgrade_targets(COMPILER_REVISION_73)) == {
         COMPILER_REVISION_74.rule_digest,
         COMPILER_REVISION_75.rule_digest,
+        COMPILER_REVISION_76.rule_digest,
         CURRENT_COMPILER.rule_digest,
     }
     assert set(supported_upgrade_targets(COMPILER_REVISION_74)) == {
         COMPILER_REVISION_75.rule_digest,
+        COMPILER_REVISION_76.rule_digest,
         CURRENT_COMPILER.rule_digest,
     }
-    assert supported_upgrade_targets(COMPILER_REVISION_75) == (CURRENT_COMPILER.rule_digest,)
+    assert set(supported_upgrade_targets(COMPILER_REVISION_75)) == {
+        COMPILER_REVISION_76.rule_digest,
+        CURRENT_COMPILER.rule_digest,
+    }
+    assert supported_upgrade_targets(COMPILER_REVISION_76) == (CURRENT_COMPILER.rule_digest,)
     assert supported_upgrade_targets(CURRENT_COMPILER) == ()
     assert upgrade_law(COMPILER_REVISION_73, COMPILER_REVISION_74).artifact_kind == (
         "compiler-upgrade"
@@ -80,19 +87,34 @@ def test_one_edge_leads_from_revision_73_to_the_current_compiler() -> None:
     assert upgrade_law(COMPILER_REVISION_73, COMPILER_REVISION_75).artifact_kind == (
         "compiler-upgrade"
     )
+    assert upgrade_law(COMPILER_REVISION_73, COMPILER_REVISION_76).artifact_kind == (
+        "compiler-upgrade"
+    )
     assert upgrade_law(COMPILER_REVISION_73, CURRENT_COMPILER).artifact_kind == "compiler-upgrade"
     assert upgrade_law(COMPILER_REVISION_74, COMPILER_REVISION_75).artifact_kind == (
         "compiler-upgrade"
     )
+    assert upgrade_law(COMPILER_REVISION_74, COMPILER_REVISION_76).artifact_kind == (
+        "compiler-upgrade"
+    )
     assert upgrade_law(COMPILER_REVISION_74, CURRENT_COMPILER).artifact_kind == "compiler-upgrade"
+    assert upgrade_law(COMPILER_REVISION_75, COMPILER_REVISION_76).artifact_kind == (
+        "compiler-upgrade"
+    )
     assert upgrade_law(COMPILER_REVISION_75, CURRENT_COMPILER).artifact_kind == "compiler-upgrade"
+    assert upgrade_law(COMPILER_REVISION_76, CURRENT_COMPILER).artifact_kind == "compiler-upgrade"
     for source, target in (
         (CURRENT_COMPILER, UNKNOWN_COMPILER),
         (EARLIER_COMPILER, CURRENT_COMPILER),
         (CURRENT_COMPILER, CURRENT_COMPILER),
+        (CURRENT_COMPILER, COMPILER_REVISION_76),
         (CURRENT_COMPILER, COMPILER_REVISION_75),
         (CURRENT_COMPILER, COMPILER_REVISION_74),
         (CURRENT_COMPILER, COMPILER_REVISION_73),
+        (COMPILER_REVISION_76, COMPILER_REVISION_75),
+        (COMPILER_REVISION_76, COMPILER_REVISION_74),
+        (COMPILER_REVISION_76, COMPILER_REVISION_73),
+        (COMPILER_REVISION_76, COMPILER_REVISION_76),
         (COMPILER_REVISION_75, COMPILER_REVISION_74),
         (COMPILER_REVISION_75, COMPILER_REVISION_73),
         (COMPILER_REVISION_75, COMPILER_REVISION_75),
@@ -137,6 +159,17 @@ def revision_75_instance(tmp_path, monkeypatch):
         return _instance(tmp_path)
 
 
+def revision_76_instance(tmp_path, monkeypatch):
+    """An instance created on revision 76 (source-registry)."""
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "cruxible_core.runtime.instance.current_compiler_coordinate",
+            lambda: COMPILER_REVISION_76,
+        )
+        return _instance(tmp_path)
+
+
 def _approve_and_activate(instance, inspection, reviewer):
     proposal = inspection.proposal
     assert proposal.candidate is not None, proposal.evaluation.diagnostics
@@ -163,7 +196,7 @@ def test_a_revision_73_instance_opens_upgrades_and_replays(tmp_path, monkeypatch
     inspection = _propose(instance)
     assert inspection.compiler_upgrade is not None
     assert inspection.compiler_upgrade.source_revision == "retiring-query-traversal"
-    assert inspection.compiler_upgrade.target_revision == "source-registry"
+    assert inspection.compiler_upgrade.target_revision == "grouped-claims-terminal"
     receipt = _approve_and_activate(instance, inspection, reviewer)
     assert receipt.status == "accepted"
     assert instance.accepted_coordinate().compiler == CURRENT_COMPILER
@@ -188,7 +221,7 @@ def test_a_revision_74_instance_opens_upgrades_and_replays(tmp_path, monkeypatch
     inspection = _propose(instance)
     assert inspection.compiler_upgrade is not None
     assert inspection.compiler_upgrade.source_revision == "based-on-observation-carry"
-    assert inspection.compiler_upgrade.target_revision == "source-registry"
+    assert inspection.compiler_upgrade.target_revision == "grouped-claims-terminal"
     receipt = _approve_and_activate(instance, inspection, reviewer)
     assert receipt.status == "accepted"
     assert instance.accepted_coordinate().compiler == CURRENT_COMPILER
@@ -205,7 +238,7 @@ def test_a_revision_75_instance_opens_upgrades_and_replays(tmp_path, monkeypatch
     inspection = _propose(instance)
     assert inspection.compiler_upgrade is not None
     assert inspection.compiler_upgrade.source_revision == "provider-credentials"
-    assert inspection.compiler_upgrade.target_revision == "source-registry"
+    assert inspection.compiler_upgrade.target_revision == "grouped-claims-terminal"
     receipt = _approve_and_activate(instance, inspection, reviewer)
     assert receipt.status == "accepted"
     assert instance.accepted_coordinate().compiler == CURRENT_COMPILER
@@ -230,12 +263,36 @@ def test_a_revision_73_instance_can_upgrade_via_74_to_75(tmp_path, monkeypatch):
     assert _approve_and_activate(instance, step2, reviewer).status == "accepted"
     assert instance.accepted_coordinate().compiler == COMPILER_REVISION_75
 
-    step3 = _propose(instance)
+    step3 = _propose(instance, target=COMPILER_REVISION_76)
     assert step3.compiler_upgrade is not None
     assert step3.compiler_upgrade.source_revision == "provider-credentials"
     assert step3.compiler_upgrade.target_revision == "source-registry"
     assert _approve_and_activate(instance, step3, reviewer).status == "accepted"
+    assert instance.accepted_coordinate().compiler == COMPILER_REVISION_76
+
+    step4 = _propose(instance)
+    assert step4.compiler_upgrade is not None
+    assert step4.compiler_upgrade.source_revision == "source-registry"
+    assert step4.compiler_upgrade.target_revision == "grouped-claims-terminal"
+    assert _approve_and_activate(instance, step4, reviewer).status == "accepted"
     assert instance.accepted_coordinate().compiler == CURRENT_COMPILER
+
+
+def test_a_revision_76_instance_opens_upgrades_and_replays(tmp_path, monkeypatch):
+    instance, _, reviewer = revision_76_instance(tmp_path, monkeypatch)
+    before = instance.accepted_coordinate()
+    assert before.compiler == COMPILER_REVISION_76
+    inspection = _propose(instance)
+    assert inspection.compiler_upgrade is not None
+    assert inspection.compiler_upgrade.source_revision == "source-registry"
+    assert inspection.compiler_upgrade.target_revision == "grouped-claims-terminal"
+    receipt = _approve_and_activate(instance, inspection, reviewer)
+    assert receipt.status == "accepted"
+    assert instance.accepted_coordinate().compiler == CURRENT_COMPILER
+    reopened = PlaybillInstance.open(instance.root, trust_root=instance.trust_root)
+    assert reopened.accepted_coordinate() == instance.accepted_coordinate()
+    assert reopened.coordinate_for_oid(before.git_oid) == before
+    assert reopened.inspect().compiler == CURRENT_COMPILER
 
 
 @pytest.mark.parametrize(

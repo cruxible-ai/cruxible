@@ -118,6 +118,7 @@ if TYPE_CHECKING:
     from cruxible_client.contracts.procedures.authored import (
         ClaimsExpectBySpec,
         ClaimsSubjectSpec,
+        ClaimsTargetGroupSpec,
         ClaimTemplateSpec,
         DedupeSpec,
         FilterSpec,
@@ -304,6 +305,7 @@ __all__ = [
     "ClaimTemplateSpec",
     "ClaimsExpectBySpec",
     "ClaimsSubjectSpec",
+    "ClaimsTargetGroupSpec",
     "ContractFieldInput",
     "ContractInput",
     "CronSchedule",
@@ -570,6 +572,7 @@ def __getattr__(name: str) -> Any:
     if name in {
         "ClaimsExpectBySpec",
         "ClaimsSubjectSpec",
+        "ClaimsTargetGroupSpec",
         "ClaimTemplateSpec",
         "DedupeSpec",
         "FilterSpec",

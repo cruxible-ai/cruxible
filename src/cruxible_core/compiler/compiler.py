@@ -61,12 +61,17 @@ COMPILER_REVISION_74_NAME = "based-on-observation-carry"
 COMPILER_REVISION_75 = _coordinate(75, "provider-credentials")
 COMPILER_REVISION_75_NAME = "provider-credentials"
 
-#: The coordinate this release writes at genesis. Revision 76 admits governed
-#: evidence source registrations (``sources/<source_id>.json``,
-#: ``cruxible-source-v1``) and static universal-CAS snapshot evidence.
-CURRENT_COMPILER = _coordinate(76, "source-registry")
+#: Revision 76, the coordinate admitting governed evidence source registrations
+#: (``sources/<source_id>.json``, ``cruxible-source-v1``) and static
+#: universal-CAS snapshot evidence.
+COMPILER_REVISION_76 = _coordinate(76, "source-registry")
+COMPILER_REVISION_76_NAME = "source-registry"
+
+#: The coordinate this release writes at genesis. Revision 77 admits atomic
+#: grouped-target Claims terminals (``graph_format=9``) preserving graph rule R5.
+CURRENT_COMPILER = _coordinate(77, "grouped-claims-terminal")
 #: Display label only; the digest is the authority.
-CURRENT_COMPILER_REVISION = "source-registry"
+CURRENT_COMPILER_REVISION = "grouped-claims-terminal"
 
 #: Every coordinate this release serves, with its display label.
 INSTALLED_COMPILERS = MappingProxyType(
@@ -74,6 +79,7 @@ INSTALLED_COMPILERS = MappingProxyType(
         COMPILER_REVISION_73: COMPILER_REVISION_73_NAME,
         COMPILER_REVISION_74: COMPILER_REVISION_74_NAME,
         COMPILER_REVISION_75: COMPILER_REVISION_75_NAME,
+        COMPILER_REVISION_76: COMPILER_REVISION_76_NAME,
         CURRENT_COMPILER: CURRENT_COMPILER_REVISION,
     }
 )
@@ -121,6 +127,17 @@ def admits_revision_76(compiler: CompilerCoordinate) -> bool:
     return compiler not in {COMPILER_REVISION_73, COMPILER_REVISION_74, COMPILER_REVISION_75}
 
 
+def admits_revision_77(compiler: CompilerCoordinate) -> bool:
+    """Whether laws new in revision 77 (grouped-target Claims terminal) judge under ``compiler``."""
+
+    return compiler not in {
+        COMPILER_REVISION_73,
+        COMPILER_REVISION_74,
+        COMPILER_REVISION_75,
+        COMPILER_REVISION_76,
+    }
+
+
 __all__ = [
     "ARTIFACT_KINDS",
     "COMPILER_REVISION_73",
@@ -129,6 +146,8 @@ __all__ = [
     "COMPILER_REVISION_74_NAME",
     "COMPILER_REVISION_75",
     "COMPILER_REVISION_75_NAME",
+    "COMPILER_REVISION_76",
+    "COMPILER_REVISION_76_NAME",
     "CURRENT_COMPILER",
     "CURRENT_COMPILER_REVISION",
     "INSTALLED_COMPILERS",
@@ -136,6 +155,7 @@ __all__ = [
     "admits_revision_74",
     "admits_revision_75",
     "admits_revision_76",
+    "admits_revision_77",
     "compiler_revision_label",
     "current_compiler_coordinate",
     "require_installed_compiler",
