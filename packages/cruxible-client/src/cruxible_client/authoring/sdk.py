@@ -4568,6 +4568,20 @@ class Cruxible:
 
         return ClaimTypeDraft(self, builtin_claim_type(name))
 
+    def stub(self) -> str:
+        """Render this instance's accepted vocabulary as a compact ``schema.py`` module.
+
+        Next: save to ``.cruxible/schema.py`` and check with ``cruxible python --check``.
+        """
+
+        from cruxible_client.authoring.schema_stub import render_schema_stub_for
+
+        return render_schema_stub_for(
+            self._client,
+            self._instance_id,
+            workspace=self._workspace,
+        )
+
     def world(self) -> World:
         """Read this instance's accepted vocabulary as typed objects.
 

@@ -34,17 +34,22 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any, Literal
 
-from cruxible_client.authoring import world_stub
-from cruxible_client.authoring.world_stub import render_world_stub_for, stub_vocabulary_digest
+from cruxible_client.authoring import schema_stub
+from cruxible_client.authoring.schema_stub import (
+    render_schema_stub_for as render_world_stub_for,
+)
+from cruxible_client.authoring.schema_stub import (
+    schema_vocabulary_digest as stub_vocabulary_digest,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from cruxible_client.contracts import OrientSection
     from cruxible_client.transport.http import CruxibleClient
 
-#: The module name the stub is imported as (``from world import World``).
-WORLD_STUB_MODULE = "world"
-#: v2 records the renderer key; a v1 state reads as no state, so it renders once.
-STUB_CACHE_FORMAT = "cruxible-world-stub-cache-v2"
+#: The module name the generated schema is imported as (``from schema import ...``).
+WORLD_STUB_MODULE = "schema"
+#: v3 writes runnable ``schema.py`` containing plain typed ``Subject`` classes.
+STUB_CACHE_FORMAT = "cruxible-schema-stub-cache-v3"
 
 _SAFE_COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 #: Per-Claim counters the claim_types section carries; they move with every
@@ -102,9 +107,9 @@ def world_stub_renderer_key() -> str:
     from cruxible_client import __version__
 
     source = b""
-    get_source = getattr(getattr(world_stub, "__loader__", None), "get_source", None)
+    get_source = getattr(getattr(schema_stub, "__loader__", None), "get_source", None)
     try:
-        text = get_source(world_stub.__name__) if callable(get_source) else None
+        text = get_source(schema_stub.__name__) if callable(get_source) else None
     except (ImportError, OSError):
         text = None
     if isinstance(text, str):
@@ -191,7 +196,7 @@ def cached_world_stub(
     renderer = world_stub_renderer_key() if renderer_key is None else renderer_key
 
     directory = world_stub_cache_directory(instance_id, environ)
-    stub_path = directory / f"{WORLD_STUB_MODULE}.pyi"
+    stub_path = directory / f"{WORLD_STUB_MODULE}.py"
     state_path = directory / "state.json"
     head = client.head(instance_id)
     git_oid = head.coordinate.git_oid

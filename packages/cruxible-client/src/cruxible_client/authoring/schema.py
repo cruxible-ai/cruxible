@@ -1,0 +1,1225 @@
+"""Plain typed Python Subject models, Ref[K], Field(...), and schema introspection.
+
+Declarative ``Subject`` subclasses compile directly to canonical Cruxible
+``SubjectKindInput`` and ``ClaimTypeInput`` / ``ClaimTypeSuccessionInput``
+artifacts without losing static type checking under pyright or mypy.
+"""
+
+from __future__ import annotations
+
+import keyword
+import re
+import sys
+import types
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
+from datetime import date, datetime
+from decimal import Decimal
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    ClassVar,
+    Generic,
+    Literal,
+    Self,
+    TypeVar,
+    Union,
+    dataclass_transform,
+    get_args,
+    get_origin,
+    get_type_hints,
+)
+
+from cruxible_client.contracts.authoring.inputs import (
+    ClaimTypeInput,
+    ClaimTypeSuccessionInput,
+    SubjectKindInput,
+)
+from cruxible_client.contracts.claim_type_inputs import (
+    ClaimTypeInputRecord,
+    lower_claim_type_input,
+)
+from cruxible_client.contracts.claim_type_structure import ClaimRole
+from cruxible_client.contracts.claim_types import (
+    ClaimType,
+    EvidenceRequirement,
+    claim_type_path,
+    render_claim_type,
+)
+from cruxible_client.contracts.errors import CruxibleError
+from cruxible_client.contracts.shapes import (
+    BoolType,
+    DateTimeType,
+    DateType,
+    EnumType,
+    FieldType,
+    IntType,
+    ListType,
+    NumberType,
+    StringType,
+    SubjectType,
+)
+from cruxible_client.contracts.write import ClaimValue
+
+_MISSING: Any = object()
+
+_CAMEL_BOUNDARY_1 = re.compile(r"(.)([A-Z][a-z]+)")
+_CAMEL_BOUNDARY_2 = re.compile(r"([a-z0-9])([A-Z])")
+_SUBJECT_PATH_RE = re.compile(r"^subjects/([a-z][a-z0-9_.]*)/([^/]+)\.json$")
+_CANONICAL_REF_RE = re.compile(r"^([a-z][a-z0-9_.]*)/([^/]+)$")
+_KIND_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}(?:\.[a-z][a-z0-9_]{0,63})*$")
+_DEFAULT_LIST_VALUE_MAX_ITEMS = 256
+
+K_co = TypeVar("K_co", covariant=True)
+S = TypeVar("S", bound="Subject")
+
+
+def _camel_to_snake(name: str) -> str:
+    step = _CAMEL_BOUNDARY_1.sub(r"\1_\2", name)
+    return _CAMEL_BOUNDARY_2.sub(r"\1_\2", step).lower()
+
+
+def normalize_subject_ref(raw: str) -> tuple[str, str]:
+    """Return canonical ``(kind, id)`` from ``kind/id``, ``@kind/id``, or ledger path."""
+    text = raw.strip()
+    if text.startswith("@"):
+        text = text[1:]
+    if text.startswith("Subject:"):
+        text = text[len("Subject:") :]
+    path_match = _SUBJECT_PATH_RE.fullmatch(text)
+    if path_match is not None:
+        return path_match.group(1), path_match.group(2)
+    ref_match = _CANONICAL_REF_RE.fullmatch(text)
+    if ref_match is not None:
+        return ref_match.group(1), ref_match.group(2)
+    raise ValueError(
+        f"invalid subject reference {raw!r}; expected canonical 'kind/id' "
+        "(for example 'decision/d04')"
+    )
+
+
+class SchemaDefinitionError(CruxibleError, ValueError):
+    """Invalid declarative Subject model definition."""
+
+    error_code = "cruxible.schema.invalid_model"
+
+
+class ContendedClaimError(CruxibleError, ValueError):
+    """Reading a single-valued Subject field that has two or more contending live Claims."""
+
+    error_code = "cruxible.claim.contended"
+
+    def __init__(
+        self,
+        subject: str,
+        field: str,
+        claims: tuple[Any, ...],
+    ) -> None:
+        self.subject = subject
+        self.field = field
+        self.claims = claims
+        super().__init__(
+            f"{self.error_code}: {subject}#{field} has {len(claims)} contending live claims; "
+            f"inspect record.conflicts or record.claims({field!r})"
+        )
+
+
+class Ref(Generic[K_co]):
+    """Typed bare canonical Subject reference (``kind/id``).
+
+    Covariant in ``K`` so ``Ref[Premise]`` is assignable to
+    ``Ref[Premise | Mitigation]``. Compares equal to both another ``Ref`` with
+    the same canonical ``kind/id`` and the bare string ``"kind/id"``.
+    """
+
+    __slots__ = ("_id", "_kind", "_pending_key", "_target")
+
+    def __init__(
+        self,
+        ref_or_kind: str,
+        subject_id: str | None = None,
+        *,
+        pending_key: str | None = None,
+        target: Any | None = None,
+    ) -> None:
+        if subject_id is None:
+            kind, sid = normalize_subject_ref(ref_or_kind)
+        else:
+            kind = ref_or_kind.strip()
+            sid = subject_id.strip()
+            if not _KIND_RE.fullmatch(kind) or not sid or "/" in sid:
+                raise ValueError(f"invalid subject reference ({ref_or_kind!r}, {subject_id!r})")
+        self._kind = kind
+        self._id = sid
+        self._pending_key = pending_key
+        self._target = target
+
+    @classmethod
+    def parse(cls, raw: str) -> Ref[Any]:
+        """Parse ``kind/id``, ``@kind/id``, or ``subjects/kind/id.json`` into a bare ``Ref``."""
+        kind, sid = normalize_subject_ref(raw)
+        return cls(kind, sid)
+
+    @property
+    def kind(self) -> str:
+        """The Subject kind name (for example ``'premise'`` or ``'sec.vuln'``)."""
+        return self._kind
+
+    @property
+    def id(self) -> str:
+        """The bare Subject id (for example ``'p4'``)."""
+        return self._id
+
+    @property
+    def canonical(self) -> str:
+        """Bare canonical ``kind/id`` spelling."""
+        return f"{self._kind}/{self._id}"
+
+    @property
+    def subject_path(self) -> str:
+        """Canonical ledger path used when lowering wire payloads."""
+        return f"subjects/{self._kind}/{self._id}.json"
+
+    @property
+    def pending(self) -> bool:
+        """True when this reference points to a keyed/minted Subject staged in an active tx."""
+        return self._pending_key is not None
+
+    def __str__(self) -> str:
+        return self.canonical
+
+    def __repr__(self) -> str:
+        return f"Ref({self.canonical!r})"
+
+    def __hash__(self) -> int:
+        if self._pending_key is not None:
+            return hash(self._pending_key)
+        return hash(self.canonical)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, Ref):
+            if self._pending_key is not None or other._pending_key is not None:
+                return self._pending_key == other._pending_key
+            return self._kind == other._kind and self._id == other._id
+        if isinstance(other, str) and self._pending_key is None:
+            return self.canonical == other
+        return NotImplemented
+
+    def __lt__(self, other: object) -> bool:
+        if isinstance(other, Ref):
+            return (self._kind, self._id) < (other._kind, other._id)
+        if isinstance(other, str):
+            return self.canonical < other
+        return NotImplemented
+
+
+def ref(model: type[S], subject_id: str) -> Ref[S]:
+    """Build a typed ``Ref[S]`` for ``model`` and bare ``subject_id``."""
+    return Ref(model.subject_kind(), subject_id)
+
+
+@dataclass(frozen=True)
+class FieldSpec:
+    """Declarative metadata attached via ``Annotated[T, Field(...)]`` or ``= Field(...)``."""
+
+    default: Any = _MISSING
+    default_factory: Callable[[], Any] | None = None
+    max_len: int | None = None
+    min_len: int | None = None
+    pattern: str | None = None
+    min: int | float | Decimal | None = None
+    max: int | float | Decimal | None = None
+    role: ClaimRole | None = None
+    permitted_roles: tuple[ClaimRole, ...] | None = None
+    key: bool = False
+    description: str | None = None
+    predicate: str | None = None
+    evidence: EvidenceRequirement | None = None
+    ordered: bool = False
+    max_items: int | None = None
+    list_value: bool = False
+    canonical_form: tuple[str, ...] | None = None
+    referent_sensitivity: Literal["identity", "version"] | None = None
+
+    def merge(self, other: FieldSpec) -> FieldSpec:
+        """Combine two ``FieldSpec`` objects; explicit attributes in ``other`` win."""
+        return FieldSpec(
+            default=other.default if other.default is not _MISSING else self.default,
+            default_factory=(
+                other.default_factory if other.default_factory is not None else self.default_factory
+            ),
+            max_len=other.max_len if other.max_len is not None else self.max_len,
+            min_len=other.min_len if other.min_len is not None else self.min_len,
+            pattern=other.pattern if other.pattern is not None else self.pattern,
+            min=other.min if other.min is not None else self.min,
+            max=other.max if other.max is not None else self.max,
+            role=other.role if other.role is not None else self.role,
+            permitted_roles=(
+                other.permitted_roles if other.permitted_roles is not None else self.permitted_roles
+            ),
+            key=self.key or other.key,
+            description=other.description if other.description is not None else self.description,
+            predicate=other.predicate if other.predicate is not None else self.predicate,
+            evidence=other.evidence if other.evidence is not None else self.evidence,
+            ordered=self.ordered or other.ordered,
+            max_items=other.max_items if other.max_items is not None else self.max_items,
+            list_value=self.list_value or other.list_value,
+            canonical_form=(
+                other.canonical_form if other.canonical_form is not None else self.canonical_form
+            ),
+            referent_sensitivity=(
+                other.referent_sensitivity
+                if other.referent_sensitivity is not None
+                else self.referent_sensitivity
+            ),
+        )
+
+
+def Field(
+    *,
+    default: Any = _MISSING,
+    default_factory: Callable[[], Any] | None = None,
+    max_len: int | None = None,
+    min_len: int | None = None,
+    pattern: str | None = None,
+    min: int | float | Decimal | None = None,
+    max: int | float | Decimal | None = None,
+    role: ClaimRole | None = None,
+    permitted_roles: tuple[ClaimRole, ...] | None = None,
+    key: bool = False,
+    description: str | None = None,
+    predicate: str | None = None,
+    evidence: EvidenceRequirement | None = None,
+    ordered: bool = False,
+    max_items: int | None = None,
+    list_value: bool = False,
+    canonical_form: tuple[str, ...] | None = None,
+    referent_sensitivity: Literal["identity", "version"] | None = None,
+) -> Any:
+    """Declare field constraints or ClaimType metadata on a ``Subject`` subclass.
+
+    Use either as metadata inside ``Annotated[str, Field(max_len=64)]`` or as a
+    field default value ``owner: str = Field(max_len=64, role="observation")``.
+    """
+    return FieldSpec(
+        default=default,
+        default_factory=default_factory,
+        max_len=max_len,
+        min_len=min_len,
+        pattern=pattern,
+        min=min,
+        max=max,
+        role=role,
+        permitted_roles=permitted_roles,
+        key=key,
+        description=description,
+        predicate=predicate,
+        evidence=evidence,
+        ordered=ordered,
+        max_items=max_items,
+        list_value=list_value,
+        canonical_form=canonical_form,
+        referent_sensitivity=referent_sensitivity,
+    )
+
+
+@dataclass(frozen=True)
+class SubjectFieldInfo:
+    """Resolved field descriptor for one declared attribute of a ``Subject`` subclass."""
+
+    name: str
+    predicate: str
+    annotation: Any
+    field_type: FieldType
+    cardinality: Literal["one", "many"]
+    optional: bool
+    is_ref: bool
+    ref_kinds: tuple[str, ...]
+    spec: FieldSpec
+    default: Any = _MISSING
+    default_factory: Callable[[], Any] | None = None
+
+    @property
+    def is_key(self) -> bool:
+        return self.spec.key
+
+    @property
+    def has_default(self) -> bool:
+        return self.default is not _MISSING or self.default_factory is not None
+
+    def make_default(self) -> Any:
+        if self.default_factory is not None:
+            return self.default_factory()
+        if isinstance(self.default, list):
+            return list(self.default)
+        if isinstance(self.default, dict):
+            return dict(self.default)
+        if isinstance(self.default, set):
+            return set(self.default)
+        return self.default
+
+    def claim_type_input_record(self, subject_kind: str) -> ClaimTypeInputRecord:
+        """Build the canonical ``ClaimTypeInputRecord`` for this field."""
+        payload: dict[str, Any] = {
+            "predicate": self.predicate,
+            "cardinality": self.cardinality,
+            "allowed_subject_kinds": (subject_kind,),
+            "value": self.field_type.model_dump(mode="json"),
+            "description": self.spec.description or f"{self.name} of {subject_kind}",
+        }
+        if self.spec.role is not None:
+            payload["default_role"] = self.spec.role
+            if self.spec.permitted_roles is None:
+                payload["permitted_roles"] = (self.spec.role,)
+        if self.spec.permitted_roles is not None:
+            payload["permitted_roles"] = self.spec.permitted_roles
+        if self.spec.evidence is not None:
+            payload["evidence_requirement"] = self.spec.evidence
+        if self.spec.canonical_form is not None:
+            payload["canonical_form"] = self.spec.canonical_form
+        if self.spec.referent_sensitivity is not None:
+            payload["referent_sensitivity"] = self.spec.referent_sensitivity
+        return ClaimTypeInputRecord.model_validate(payload)
+
+
+def _is_union_origin(origin: Any) -> bool:
+    return origin is Union or origin is types.UnionType
+
+
+def _unwrap_annotated(annotation: Any) -> tuple[Any, FieldSpec]:
+    spec = FieldSpec()
+    current = annotation
+    while get_origin(current) is Annotated:
+        args = get_args(current)
+        current = args[0]
+        for meta in args[1:]:
+            if isinstance(meta, FieldSpec):
+                spec = spec.merge(meta)
+    return current, spec
+
+
+def _unwrap_optional(annotation: Any) -> tuple[Any, bool, FieldSpec]:
+    current, spec = _unwrap_annotated(annotation)
+    origin = get_origin(current)
+    if _is_union_origin(origin):
+        members = get_args(current)
+        non_none = [m for m in members if m is not type(None)]
+        if len(non_none) != len(members):
+            if len(non_none) == 1:
+                inner, inner_spec = _unwrap_annotated(non_none[0])
+                return inner, True, spec.merge(inner_spec)
+            raise SchemaDefinitionError(
+                f"unsupported union annotation {annotation!r}; unions are only supported for "
+                "T | None and inside Ref[KindA | KindB]"
+            )
+    return current, False, spec
+
+
+def _resolve_ref_target_kinds(
+    arg: Any, *, field_name: str, owner: type[Subject]
+) -> tuple[str, ...]:
+    origin = get_origin(arg)
+    parts = get_args(arg) if _is_union_origin(origin) else (arg,)
+    kinds: list[str] = []
+    for part in parts:
+        part, _ = _unwrap_annotated(part)
+        if isinstance(part, type) and issubclass(part, Subject) and part is not Subject:
+            kinds.append(part.subject_kind())
+        elif part is Any:
+            raise SchemaDefinitionError(
+                f"{owner.__name__}.{field_name}: Ref[...] requires explicit Subject subclass(es), "
+                "not Any"
+            )
+        else:
+            raise SchemaDefinitionError(
+                f"{owner.__name__}.{field_name}: Ref[...] target {part!r} "
+                "must be a Subject subclass"
+            )
+    unique = tuple(sorted(set(kinds), key=lambda k: k.encode("utf-8")))
+    if not unique:
+        raise SchemaDefinitionError(
+            f"{owner.__name__}.{field_name}: Ref[...] must name at least one Subject subclass"
+        )
+    return unique
+
+
+def _annotation_to_field_type(
+    annotation: Any,
+    spec: FieldSpec,
+    *,
+    field_name: str,
+    owner: type[Subject],
+) -> tuple[FieldType, bool, tuple[str, ...]]:
+    current, extra = _unwrap_annotated(annotation)
+    spec = spec.merge(extra)
+    origin = get_origin(current)
+
+    if current is str:
+        return (
+            StringType(min_len=spec.min_len, max_len=spec.max_len, pattern=spec.pattern),
+            False,
+            (),
+        )
+    if current is bool:
+        return BoolType(), False, ()
+    if current is int:
+        return (
+            IntType(
+                min=int(spec.min) if spec.min is not None else None,
+                max=int(spec.max) if spec.max is not None else None,
+            ),
+            False,
+            (),
+        )
+    if current is float or current is Decimal:
+        return NumberType(min=spec.min, max=spec.max), False, ()
+    if current is datetime:
+        return DateTimeType(), False, ()
+    if current is date:
+        return DateType(), False, ()
+    if origin is Literal:
+        members = get_args(current)
+        if not members or not all(isinstance(m, str) for m in members):
+            raise SchemaDefinitionError(
+                f"{owner.__name__}.{field_name}: Literal[...] enum members "
+                "must be non-empty strings"
+            )
+        return EnumType(members=tuple(members), ordered=spec.ordered), False, ()
+    if origin is Ref or current is Ref:
+        args = get_args(current)
+        if len(args) != 1:
+            raise SchemaDefinitionError(
+                f"{owner.__name__}.{field_name}: bare Ref must be parameterized as Ref[TargetKind]"
+            )
+        kinds = _resolve_ref_target_kinds(args[0], field_name=field_name, owner=owner)
+        return SubjectType(subject_kinds=kinds), True, kinds
+    if origin is list:
+        args = get_args(current)
+        if len(args) != 1:
+            raise SchemaDefinitionError(
+                f"{owner.__name__}.{field_name}: list must be parameterized as list[T]"
+            )
+        item_type, is_ref, ref_kinds = _annotation_to_field_type(
+            args[0], FieldSpec(), field_name=field_name, owner=owner
+        )
+        max_items = spec.max_items or _DEFAULT_LIST_VALUE_MAX_ITEMS
+        return ListType(item=item_type, max_items=max_items), is_ref, ref_kinds
+    raise SchemaDefinitionError(
+        f"{owner.__name__}.{field_name}: unsupported field annotation {annotation!r}; "
+        "supported types are str, int, float, bool, date, datetime, Literal[...], "
+        "Ref[Kind], list[T], T | None, and Annotated[T, Field(...)]"
+    )
+
+
+def _resolve_model_hints(
+    cls: type[Subject], localns: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
+    merged_locals: dict[str, Any] = {
+        "Annotated": Annotated,
+        "Any": Any,
+        "ClassVar": ClassVar,
+        "Decimal": Decimal,
+        "Field": Field,
+        "Literal": Literal,
+        "Ref": Ref,
+        "Subject": Subject,
+        "date": date,
+        "datetime": datetime,
+    }
+    captured = getattr(cls, "__subject_defining_globals__", None)
+    if captured:
+        merged_locals.update(captured)
+    merged_locals.update(_REGISTERED_MODELS_BY_NAME)
+    if localns:
+        merged_locals.update(localns)
+    merged_locals[cls.__name__] = cls
+    try:
+        return get_type_hints(cls, localns=merged_locals, include_extras=True)
+    except NameError as exc:
+        raise SchemaDefinitionError(
+            f"{cls.__name__}: unresolved forward reference in field annotations: {exc}"
+        ) from exc
+
+
+_REGISTERED_MODELS_BY_NAME: dict[str, type[Subject]] = {}
+_RESERVED_CLASS_ATTRS = frozenset({"kind", "id_prefix", "key", "description", "uniqueness"})
+_INTERNAL_INSTANCE_ATTRS = frozenset(
+    {"_cx_values", "_cx_claims", "_cx_conflicts", "_cx_coordinate", "_cx_set_fields", "id"}
+)
+
+
+def _is_classvar(annotation: Any) -> bool:
+    if annotation is ClassVar or get_origin(annotation) is ClassVar:
+        return True
+    if isinstance(annotation, str):
+        stripped = annotation.strip()
+        return stripped == "ClassVar" or stripped.startswith(("ClassVar[", "typing.ClassVar["))
+    return False
+
+
+@dataclass_transform(kw_only_default=True, field_specifiers=(Field,))
+class _SubjectMeta(type):
+    """Metaclass supplying PEP 681 dataclass_transform to Subject and all subclasses."""
+
+
+class Subject(metaclass=_SubjectMeta):
+    """Declarative base class for typed Cruxible Subjects.
+
+    Subclasses define fields using standard Python type annotations::
+
+        class Mitigation(Subject):
+            owner: str
+            active: bool
+
+        class Decision(Subject):
+            status: Literal["active", "waived_temporary", "accepted_risk", "invalidated"]
+            depends_on: list[Ref[Premise | Mitigation]] = []
+    """
+
+    kind: ClassVar[str]
+    id_prefix: ClassVar[str] = ""
+    key: ClassVar[tuple[str, ...]] = ()
+    uniqueness: ClassVar[Literal["unique", "hint"] | None] = None
+    description: ClassVar[str | None] = None
+
+    __subject_fields_cache__: ClassVar[dict[str, SubjectFieldInfo] | None] = None
+    __subject_kind_name__: ClassVar[str] = ""
+    __subject_raw_defaults__: ClassVar[dict[str, Any]] = {}
+
+    id: str = ""
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        explicit_kind = cls.__dict__.get("kind")
+        if explicit_kind is not None:
+            if not isinstance(explicit_kind, str) or not _KIND_RE.fullmatch(explicit_kind):
+                raise SchemaDefinitionError(
+                    f"{cls.__name__}.kind={explicit_kind!r} must be a lowercase identifier "
+                    "(optionally dotted, e.g. 'decision' or 'sec.vuln')"
+                )
+            kind_name = explicit_kind
+        else:
+            kind_name = _camel_to_snake(cls.__name__)
+        cls.__subject_kind_name__ = kind_name
+        cls.__subject_fields_cache__ = None
+
+        raw_defaults: dict[str, Any] = {}
+        for base in reversed(cls.__mro__[1:]):
+            if base is Subject or not issubclass(base, Subject):
+                continue
+            raw_defaults.update(base.__subject_raw_defaults__)
+        own_annotations = cls.__dict__.get("__annotations__", {})
+        for attr_name in own_annotations:
+            if attr_name == "id" or attr_name.startswith("_") or attr_name in _RESERVED_CLASS_ATTRS:
+                continue
+            if _is_classvar(own_annotations[attr_name]):
+                continue
+            if attr_name in cls.__dict__:
+                val = cls.__dict__[attr_name]
+                raw_defaults[attr_name] = val
+                if isinstance(val, FieldSpec):
+                    delattr(cls, attr_name)
+        cls.__subject_raw_defaults__ = raw_defaults
+        defining_globals: Mapping[str, Any] | None = None
+        if cls.__module__ not in sys.modules or cls.__module__ == "builtins":
+            try:
+                frame = sys._getframe(1)
+                while frame is not None and frame.f_globals is globals():
+                    frame = frame.f_back
+                if frame is not None:
+                    defining_globals = frame.f_globals
+            except ValueError:
+                defining_globals = None
+        cls.__subject_defining_globals__ = defining_globals  # type: ignore[attr-defined]
+        _REGISTERED_MODELS_BY_NAME[cls.__name__] = cls
+
+    @classmethod
+    def subject_kind(cls) -> str:
+        """Return the canonical Cruxible SubjectKind name for this model."""
+        if cls is Subject:
+            raise SchemaDefinitionError("Subject base class has no concrete kind")
+        return cls.__subject_kind_name__
+
+    @classmethod
+    def subject_fields(
+        cls, *, localns: Mapping[str, Any] | None = None
+    ) -> dict[str, SubjectFieldInfo]:
+        """Resolve and cache all declared field descriptors for this ``Subject`` subclass."""
+        if cls is Subject:
+            return {}
+        if cls.__subject_fields_cache__ is not None and localns is None:
+            return cls.__subject_fields_cache__
+
+        hints = _resolve_model_hints(cls, localns=localns)
+        kind_name = cls.subject_kind()
+        declared_keys = set(cls.key)
+        fields: dict[str, SubjectFieldInfo] = {}
+        seen_names: list[str] = []
+        for base in reversed(cls.__mro__):
+            if base is Subject or not issubclass(base, Subject):
+                continue
+            for name in base.__dict__.get("__annotations__", {}):
+                if name not in seen_names:
+                    seen_names.append(name)
+
+        for name in seen_names:
+            if name == "id" or name.startswith("_") or name in _RESERVED_CLASS_ATTRS:
+                continue
+            hint = hints.get(name)
+            if hint is None or _is_classvar(hint):
+                continue
+            unwrapped, is_optional, ann_spec = _unwrap_optional(hint)
+            raw_default = cls.__subject_raw_defaults__.get(name, _MISSING)
+            if isinstance(raw_default, FieldSpec):
+                spec = ann_spec.merge(raw_default)
+                default = spec.default
+                default_factory = spec.default_factory
+            else:
+                spec = ann_spec
+                default = raw_default
+                default_factory = spec.default_factory
+            if name in declared_keys and not spec.key:
+                spec = spec.merge(FieldSpec(key=True))
+            if is_optional and default is _MISSING and default_factory is None:
+                default = None
+
+            origin = get_origin(unwrapped)
+            if origin is list and not spec.list_value:
+                args = get_args(unwrapped)
+                if len(args) != 1:
+                    raise SchemaDefinitionError(
+                        f"{cls.__name__}.{name}: list must be parameterized as list[T]"
+                    )
+                item_type, is_ref, ref_kinds = _annotation_to_field_type(
+                    args[0], spec, field_name=name, owner=cls
+                )
+                cardinality: Literal["one", "many"] = "many"
+                field_type = item_type
+            else:
+                field_type, is_ref, ref_kinds = _annotation_to_field_type(
+                    unwrapped, spec, field_name=name, owner=cls
+                )
+                cardinality = "one"
+
+            predicate = spec.predicate or f"{kind_name}.{name}"
+            if spec.key and cardinality != "one":
+                raise SchemaDefinitionError(
+                    f"{cls.__name__}.{name}: key fields must be single-valued (not list[T])"
+                )
+            fields[name] = SubjectFieldInfo(
+                name=name,
+                predicate=predicate,
+                annotation=hint,
+                field_type=field_type,
+                cardinality=cardinality,
+                optional=is_optional,
+                is_ref=is_ref,
+                ref_kinds=ref_kinds,
+                spec=spec,
+                default=default,
+                default_factory=default_factory,
+            )
+
+        unknown_keys = declared_keys - set(fields)
+        if unknown_keys:
+            raise SchemaDefinitionError(
+                f"{cls.__name__}.key names unknown field(s): {', '.join(sorted(unknown_keys))}"
+            )
+        if localns is None:
+            cls.__subject_fields_cache__ = fields
+        return fields
+
+    @classmethod
+    def key_fields(cls) -> tuple[SubjectFieldInfo, ...]:
+        """Return declared key fields in declaration (or explicit ``key`` tuple) order."""
+        fields = cls.subject_fields()
+        if cls.key:
+            return tuple(fields[name] for name in cls.key)
+        return tuple(info for info in fields.values() if info.is_key)
+
+    @classmethod
+    def ref_for(cls, subject_id: str) -> Ref[Self]:
+        """Return a typed bare canonical ``Ref`` for ``subject_id`` of this kind."""
+        return Ref(cls.subject_kind(), subject_id)
+
+    @classmethod
+    def emit(
+        cls,
+        *,
+        fields: Mapping[str, str] | None = None,
+        record_set: str | None = None,
+        subject: str | None = None,
+        subject_keys: Mapping[str, str] | None = None,
+        role: Literal["normative", "observation", "environment_binding", "derivation"]
+        | None = None,
+        when_absent: Any = None,
+        expect_by: Any = None,
+        within: Any = None,
+        rationale: str | None = None,
+    ) -> Any:
+        """Build a ``PipelineTarget`` targeting this ``Subject`` kind (for ``cx.pipeline``)."""
+        from cruxible_client.authoring.pipeline import PipelineTarget
+
+        kind_name = cls.subject_kind()
+        resolved_fields: dict[str, str] = {}
+        schema_fields = cls.subject_fields()
+        if fields is None:
+            for name, info in schema_fields.items():
+                resolved_fields[info.predicate] = name
+        else:
+            for key, value in fields.items():
+                if key in schema_fields:
+                    resolved_fields[schema_fields[key].predicate] = value
+                else:
+                    resolved_fields[key] = value
+        return PipelineTarget(
+            subject_kind=kind_name,
+            fields=resolved_fields,
+            record_set=record_set,
+            subject=subject,
+            subject_keys=dict(subject_keys) if subject_keys is not None else None,
+            role=role,
+            when_absent=when_absent,
+            expect_by=expect_by,
+            within=within,
+            rationale=rationale,
+        )
+
+    def __init__(self, *, id: str = "", **kwargs: Any) -> None:
+        fields = type(self).subject_fields()
+        unknown = set(kwargs) - set(fields)
+        if unknown:
+            names = ", ".join(sorted(unknown))
+            raise TypeError(f"{type(self).__name__}() got unexpected field(s): {names}")
+        values: dict[str, Any] = {}
+        set_fields: set[str] = set()
+        for name, info in fields.items():
+            if name in kwargs:
+                values[name] = _coerce_field_value(info, kwargs[name], owner=type(self))
+                set_fields.add(name)
+            elif info.has_default:
+                values[name] = info.make_default()
+            else:
+                raise TypeError(f"{type(self).__name__}() missing required field: {name!r}")
+        object.__setattr__(self, "id", id)
+        object.__setattr__(self, "_cx_values", values)
+        object.__setattr__(self, "_cx_claims", {})
+        object.__setattr__(self, "_cx_conflicts", {})
+        object.__setattr__(self, "_cx_coordinate", None)
+        object.__setattr__(self, "_cx_set_fields", frozenset(set_fields))
+
+    @classmethod
+    def _from_read(
+        cls,
+        *,
+        subject_id: str,
+        values: Mapping[str, Any],
+        claims_by_field: Mapping[str, tuple[Any, ...]],
+        conflicts_by_field: Mapping[str, tuple[Any, ...]],
+        coordinate: Any = None,
+    ) -> Self:
+        instance = cls.__new__(cls)
+        object.__setattr__(instance, "id", subject_id)
+        object.__setattr__(instance, "_cx_values", dict(values))
+        object.__setattr__(
+            instance, "_cx_claims", {k: tuple(v) for k, v in claims_by_field.items()}
+        )
+        object.__setattr__(
+            instance, "_cx_conflicts", {k: tuple(v) for k, v in conflicts_by_field.items()}
+        )
+        object.__setattr__(instance, "_cx_coordinate", coordinate)
+        object.__setattr__(instance, "_cx_set_fields", frozenset(values))
+        return instance
+
+    if not TYPE_CHECKING:
+
+        def __getattribute__(self, name: str) -> Any:
+            if name.startswith("__") or name in _INTERNAL_INSTANCE_ATTRS:
+                return object.__getattribute__(self, name)
+            cls = object.__getattribute__(self, "__class__")
+            fields = cls.__subject_fields_cache__
+            if fields is not None and name in fields:
+                conflicts = object.__getattribute__(self, "_cx_conflicts")
+                if name in conflicts:
+                    sid = object.__getattribute__(self, "id")
+                    raise ContendedClaimError(f"{cls.subject_kind()}/{sid}", name, conflicts[name])
+                values = object.__getattribute__(self, "_cx_values")
+                if name in values:
+                    return values[name]
+                info = fields[name]
+                if info.cardinality == "many":
+                    return []
+                if info.optional:
+                    return None
+                if info.has_default:
+                    return info.make_default()
+                return None
+            return object.__getattribute__(self, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in _INTERNAL_INSTANCE_ATTRS:
+            object.__setattr__(self, name, value)
+            return
+        fields = type(self).subject_fields()
+        if name in fields:
+            values = object.__getattribute__(self, "_cx_values")
+            values[name] = _coerce_field_value(fields[name], value, owner=type(self))
+            conflicts = object.__getattribute__(self, "_cx_conflicts")
+            conflicts.pop(name, None)
+            return
+        raise AttributeError(f"{type(self).__name__!r} has no field {name!r}")
+
+    @property
+    def ref(self) -> Ref[Self]:
+        """Bare canonical ``Ref[Self]`` for this Subject (requires non-empty ``id``)."""
+        if not self.id:
+            raise ValueError(f"{type(self).__name__} has no id yet")
+        return Ref(type(self).subject_kind(), self.id)
+
+    @property
+    def conflicts(self) -> dict[str, tuple[Any, ...]]:
+        """Map of contended single-valued field names to their contending live Claim views."""
+        return dict(object.__getattribute__(self, "_cx_conflicts"))
+
+    def claims(self, field: str | None = None) -> tuple[Any, ...]:
+        """Return live Claim views for ``field``, or all fields when ``field`` is None."""
+        by_field: Mapping[str, tuple[Any, ...]] = object.__getattribute__(self, "_cx_claims")
+        if field is not None:
+            return by_field.get(field, ())
+        out: list[Any] = []
+        for items in by_field.values():
+            out.extend(items)
+        return tuple(out)
+
+    def proof(self, field: str) -> Any:
+        """Return opt-in provenance (``ClaimView``) for ``field``.
+
+        Single-valued fields return the single ``ClaimView`` (or ``None`` when
+        absent, or a tuple of views when contended). Cardinality-many fields
+        return a tuple of ``ClaimView``s.
+        """
+        fields = type(self).subject_fields()
+        info = fields.get(field)
+        items = self.claims(field)
+        if info is not None and info.cardinality == "many":
+            return items
+        if not items:
+            return None
+        if len(items) == 1:
+            return items[0]
+        return items
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return plain field values (including ``id``); raises on contended fields."""
+        out: dict[str, Any] = {"id": self.id}
+        for name in type(self).subject_fields():
+            out[name] = getattr(self, name)
+        return out
+
+    def __repr__(self) -> str:
+        parts = [f"id={self.id!r}"] if self.id else []
+        conflicts = object.__getattribute__(self, "_cx_conflicts")
+        values = object.__getattribute__(self, "_cx_values")
+        for name in type(self).subject_fields():
+            if name in conflicts:
+                parts.append(f"{name}=<contended:{len(conflicts[name])}>")
+            elif name in values:
+                parts.append(f"{name}={values[name]!r}")
+        return f"{type(self).__name__}({', '.join(parts)})"
+
+    def __eq__(self, other: object) -> bool:
+        if type(self) is not type(other):
+            return NotImplemented
+        return (
+            self.id == other.id
+            and object.__getattribute__(self, "_cx_values")
+            == object.__getattribute__(other, "_cx_values")
+            and object.__getattribute__(self, "_cx_conflicts")
+            == object.__getattribute__(other, "_cx_conflicts")
+        )
+
+
+def _coerce_single_value(info: SubjectFieldInfo, value: Any, *, owner: type[Subject]) -> Any:
+    if info.is_ref:
+        if isinstance(value, Ref):
+            if info.ref_kinds and value.kind not in info.ref_kinds:
+                allowed = " | ".join(info.ref_kinds)
+                raise TypeError(
+                    f"{owner.__name__}.{info.name}: expected Ref[{allowed}], got {value!r}"
+                )
+            return value
+        if isinstance(value, Subject):
+            return _coerce_single_value(info, value.ref, owner=owner)
+        if isinstance(value, str):
+            parsed = Ref.parse(value)
+            if info.ref_kinds and parsed.kind not in info.ref_kinds:
+                allowed = " | ".join(info.ref_kinds)
+                raise TypeError(
+                    f"{owner.__name__}.{info.name}: expected Ref[{allowed}], got {value!r}"
+                )
+            return parsed
+        raise TypeError(
+            f"{owner.__name__}.{info.name}: expected Ref or canonical 'kind/id', "
+            f"got {type(value).__name__}"
+        )
+    if isinstance(info.field_type, BoolType) and not isinstance(value, bool):
+        raise TypeError(f"{owner.__name__}.{info.name}: expected bool, got {type(value).__name__}")
+    if isinstance(info.field_type, IntType) and (
+        isinstance(value, bool) or not isinstance(value, int)
+    ):
+        raise TypeError(f"{owner.__name__}.{info.name}: expected int, got {type(value).__name__}")
+    if isinstance(info.field_type, NumberType) and (
+        isinstance(value, bool) or not isinstance(value, (int, float, Decimal))
+    ):
+        raise TypeError(
+            f"{owner.__name__}.{info.name}: expected float/int/Decimal, got {type(value).__name__}"
+        )
+    if isinstance(info.field_type, StringType) and not isinstance(value, str):
+        raise TypeError(f"{owner.__name__}.{info.name}: expected str, got {type(value).__name__}")
+    if isinstance(info.field_type, EnumType):
+        if not isinstance(value, str) or value not in info.field_type.members:
+            raise ValueError(
+                f"{owner.__name__}.{info.name}: invalid enum value {value!r}; "
+                f"expected one of {', '.join(info.field_type.members)}"
+            )
+    if isinstance(info.field_type, DateTimeType) and not isinstance(value, (datetime, str)):
+        raise TypeError(
+            f"{owner.__name__}.{info.name}: expected datetime, got {type(value).__name__}"
+        )
+    if isinstance(info.field_type, DateType) and (
+        isinstance(value, datetime) or not isinstance(value, (date, str))
+    ):
+        raise TypeError(f"{owner.__name__}.{info.name}: expected date, got {type(value).__name__}")
+    return value
+
+
+def _coerce_field_value(info: SubjectFieldInfo, value: Any, *, owner: type[Subject]) -> Any:
+    if value is None:
+        if info.optional:
+            return None
+        raise TypeError(f"{owner.__name__}.{info.name}: field is not optional (got None)")
+    if info.cardinality == "many":
+        if not isinstance(value, (list, tuple)):
+            raise TypeError(
+                f"{owner.__name__}.{info.name}: expected list, got {type(value).__name__}"
+            )
+        return [_coerce_single_value(info, item, owner=owner) for item in value]
+    if isinstance(info.field_type, ListType):
+        if not isinstance(value, (list, tuple)):
+            raise TypeError(
+                f"{owner.__name__}.{info.name}: expected list, got {type(value).__name__}"
+            )
+        item_info = SubjectFieldInfo(
+            name=info.name,
+            predicate=info.predicate,
+            annotation=info.annotation,
+            field_type=info.field_type.item,
+            cardinality="one",
+            optional=False,
+            is_ref=info.is_ref,
+            ref_kinds=info.ref_kinds,
+            spec=FieldSpec(),
+        )
+        return [_coerce_single_value(item_info, item, owner=owner) for item in value]
+    return _coerce_single_value(info, value, owner=owner)
+
+
+def to_wire_claim_value(info: SubjectFieldInfo, value: Any) -> ClaimValue:
+    """Convert a Python field value (single item for cardinality-many) to a wire ClaimValue."""
+    if isinstance(value, Ref):
+        if value._target is not None:
+            return value._target  # type: ignore[no-any-return]
+        return value.canonical
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, float):
+        return value
+    if isinstance(value, list):
+        return [to_wire_claim_value(info, item) for item in value]  # type: ignore[return-value]
+    return value  # type: ignore[no-any-return]
+
+
+def from_wire_claim_value(info: SubjectFieldInfo, value: Any) -> Any:
+    """Convert a decoded Claim literal/subject value into its typed Python runtime value."""
+    if value is None:
+        return None
+    if info.is_ref:
+        if isinstance(value, Ref):
+            return value
+        if isinstance(value, list):
+            return [Ref.parse(str(item)) for item in value]
+        if isinstance(value, str):
+            return Ref.parse(value)
+        if isinstance(value, Mapping) and "subject_path" in value:
+            return Ref.parse(str(value["subject_path"]))
+    if isinstance(info.field_type, DateTimeType) and isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return value
+    if isinstance(info.field_type, DateType) and isinstance(value, str):
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            return value
+    if isinstance(info.field_type, NumberType) and isinstance(value, str):
+        try:
+            return float(value)
+        except ValueError:
+            return value
+    return value
+
+
+def _claim_type_matches(existing: ClaimType, desired: ClaimTypeInputRecord) -> bool:
+    """Return True when the desired declarative schema matches the accepted ClaimType."""
+    if desired.cardinality is not None and existing.cardinality != desired.cardinality:
+        return False
+    if desired.value is not None:
+        from cruxible_client.contracts.shapes import coerce_field_type
+
+        if existing.value != coerce_field_type(desired.value):
+            return False
+    if desired.allowed_subject_kinds is not None and not set(
+        desired.allowed_subject_kinds
+    ).issubset(set(existing.allowed_subject_kinds)):
+        return False
+    if desired.default_role is not None and existing.default_role != desired.default_role:
+        return False
+    if desired.permitted_roles is not None and set(existing.permitted_roles) != set(
+        desired.permitted_roles
+    ):
+        return False
+    if (
+        desired.evidence_requirement is not None
+        and existing.evidence_requirement != desired.evidence_requirement
+    ):
+        return False
+    if desired.description is not None and existing.description != desired.description:
+        return False
+    return True
+
+
+def subject_schema_inputs(
+    models: Iterable[type[Subject]],
+    *,
+    existing_kinds: Mapping[str, Any] | None = None,
+    existing_claim_types: Mapping[str, ClaimType] | None = None,
+    localns: Mapping[str, Any] | None = None,
+) -> list[SubjectKindInput | ClaimTypeInput | ClaimTypeSuccessionInput]:
+    """Compile declarative ``Subject`` classes into canonical authoring input members.
+
+    Skips kinds and ClaimTypes that already match accepted state. Emits
+    ``ClaimTypeSuccessionInput(carry_all=True)`` when an accepted ClaimType
+    changes structurally.
+    """
+    model_list = list(models)
+    namespace: dict[str, Any] = {m.__name__: m for m in model_list}
+    if localns:
+        namespace.update(localns)
+
+    known_kinds = dict(existing_kinds or {})
+    known_types = dict(existing_claim_types or {})
+    members: list[SubjectKindInput | ClaimTypeInput | ClaimTypeSuccessionInput] = []
+    emitted_kinds: set[str] = set()
+    emitted_predicates: set[str] = set()
+
+    for model in model_list:
+        if not (isinstance(model, type) and issubclass(model, Subject) and model is not Subject):
+            raise SchemaDefinitionError(f"expected a Subject subclass, got {model!r}")
+        kind_name = model.subject_kind()
+        fields = model.subject_fields(localns=namespace)
+        key_infos = (
+            tuple(fields[name] for name in model.key)
+            if model.key
+            else tuple(info for info in fields.values() if info.is_key)
+        )
+        key_predicates = tuple(info.predicate for info in key_infos)
+
+        if kind_name not in emitted_kinds and kind_name not in known_kinds:
+            if key_predicates:
+                members.append(
+                    SubjectKindInput(
+                        kind="subject_kind",
+                        name=kind_name,
+                        description=model.description or (model.__doc__ or "").strip() or None,
+                        keys=key_predicates,
+                        uniqueness=model.uniqueness or "unique",
+                    )
+                )
+            else:
+                members.append(
+                    SubjectKindInput(
+                        kind="subject_kind",
+                        name=kind_name,
+                        description=model.description or (model.__doc__ or "").strip() or None,
+                        minted=True,
+                    )
+                )
+            emitted_kinds.add(kind_name)
+
+        for info in fields.values():
+            if info.predicate in emitted_predicates:
+                continue
+            emitted_predicates.add(info.predicate)
+            record = info.claim_type_input_record(kind_name)
+            existing = known_types.get(info.predicate)
+            if existing is None:
+                lowered = lower_claim_type_input(record, tree={})
+                members.append(ClaimTypeInput(kind="claim_type", claim_type=lowered))
+            elif not _claim_type_matches(existing, record):
+                # Preserve existing allowed_subject_kinds unioned with this kind.
+                merged_kinds = tuple(sorted(set(existing.allowed_subject_kinds) | {kind_name}))
+                evolved = record.model_copy(update={"allowed_subject_kinds": merged_kinds})
+                pred_tree = {claim_type_path(existing.predicate): render_claim_type(existing)}
+                successor = lower_claim_type_input(evolved, tree=pred_tree)
+                members.append(
+                    ClaimTypeSuccessionInput(
+                        kind="claim_type_succession",
+                        successor=successor,
+                        carry_all=True,
+                    )
+                )
+
+    return members
+
+
+def safe_python_field_name(leaf: str) -> str:
+    """Return a valid Python identifier for a ClaimType predicate leaf."""
+    cleaned = re.sub(r"[^0-9a-zA-Z_]", "_", leaf)
+    if not cleaned or cleaned[0].isdigit():
+        cleaned = f"f_{cleaned}"
+    if keyword.iskeyword(cleaned) or cleaned in {"id", "ref", "claims", "proof", "conflicts"}:
+        cleaned = f"{cleaned}_"
+    return cleaned
+
+
+def kind_to_class_name(kind: str) -> str:
+    """Convert a dotted or snake_case SubjectKind name into a clean PascalCase class name."""
+    parts = [segment for chunk in kind.split(".") for segment in chunk.split("_") if segment]
+    name = "".join(part[0].upper() + part[1:] for part in parts) or "Item"
+    if name[0].isdigit() or keyword.iskeyword(name):
+        name = f"Kind{name}"
+    return name
+
+
+__all__ = [
+    "ContendedClaimError",
+    "Field",
+    "FieldSpec",
+    "Ref",
+    "SchemaDefinitionError",
+    "Subject",
+    "SubjectFieldInfo",
+    "from_wire_claim_value",
+    "kind_to_class_name",
+    "normalize_subject_ref",
+    "ref",
+    "safe_python_field_name",
+    "subject_schema_inputs",
+    "to_wire_claim_value",
+]

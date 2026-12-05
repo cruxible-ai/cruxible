@@ -6,7 +6,6 @@ import os
 import shutil
 import subprocess
 import sys
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -195,38 +194,46 @@ def test_check_without_pyright_refuses_with_the_install_repair(
 
 
 def _real_stub(tmp_path: Path) -> Path:
-    """The stub a real World renders for the SDK world tests' vocabulary."""
+    """The compact schema.py rendered for a realistic vocabulary."""
 
-    from cruxible_client import Cruxible
-    from tests.test_client.test_playbill_sdk_world import _workspace, _WorldClient
-
-    workspace = tmp_path / "ws"
-    workspace.mkdir()
-    _workspace(workspace)
-    cx = Cruxible._from_client(  # type: ignore[arg-type]
-        _WorldClient(),
-        instance_id="inst_world",
-        workspace=workspace,
-        clock=lambda: datetime(2026, 9, 7, 12, tzinfo=UTC),
+    from cruxible_client.authoring.schema_stub import render_schema_stub
+    from cruxible_client.contracts.claim_type_inputs import (
+        ClaimTypeInputRecord,
+        lower_claim_type_input,
     )
-    stub = tmp_path / "stubs" / "world.pyi"
+    from cruxible_client.contracts.orient import OrientSubjectKind
+
+    envelopes = [
+        lower_claim_type_input(
+            ClaimTypeInputRecord(
+                predicate="sec.vuln.severity",
+                cardinality="one",
+                value="enum[low, medium, high]",
+                description="Severity level.",
+            ),
+            tree={},
+        ).model_dump(mode="json")
+    ]
+    stub = tmp_path / "stubs" / "schema.py"
     stub.parent.mkdir()
-    stub.write_text(cx.world().stub(), encoding="utf-8")
+    stub.write_text(
+        render_schema_stub(
+            envelopes,
+            subject_kinds=[OrientSubjectKind(kind="sec.vuln", rule="minted", keys=())],
+        ),
+        encoding="utf-8",
+    )
     return stub
 
 
 _SCRIPT = """\
-from typing import TYPE_CHECKING, cast
-
-from cruxible_client import Cruxible
-
-if TYPE_CHECKING:
-    from world import World
+from schema import Vuln, VulnPatch
 
 
-def main(cx: Cruxible) -> None:
-    w = cast("World", cx.world())
-    print(w.sec.vuln.severity.high)
+def main() -> None:
+    v = Vuln(id="v1", severity="high")
+    patch: VulnPatch = {"severity": "low"}
+    print(v.severity, patch)
 """
 
 
@@ -244,8 +251,7 @@ def test_check_passes_a_valid_script_and_names_a_bad_field_and_enum_member(
     good.write_text(_SCRIPT, encoding="utf-8")
     bad = tmp_path / "bad.py"
     bad.write_text(
-        _SCRIPT
-        + "    print(w.sec.vuln.severity.critical)\n    print(w.sec.vulnerability.sevrity)\n",
+        _SCRIPT + '    bad_v = Vuln(id="v2", severity="critical")\n' + "    print(bad_v.sevrity)\n",
         encoding="utf-8",
     )
     runner = CliRunner()
@@ -257,16 +263,16 @@ def test_check_passes_a_valid_script_and_names_a_bad_field_and_enum_member(
 
     failed = runner.invoke(cli, ["--no-workspace", "python", "--check", str(bad)])
     assert failed.exit_code == 1, failed.output
-    assert ':12:31: error: Cannot access attribute "critical"' in failed.output
-    assert ':13:31: error: Cannot access attribute "sevrity"' in failed.output
+    assert "critical" in failed.output
+    assert 'Cannot access attribute "sevrity"' in failed.output
     assert failed.output.splitlines()[-1] == "check: 2 error(s), files: 1"
 
     # -c and standard input are checked too, and labelled as such.
     inline = runner.invoke(
-        cli, ["--no-workspace", "python", "--check", "-c", _SCRIPT + "    w.nope\n"]
+        cli, ["--no-workspace", "python", "--check", "-c", _SCRIPT + "    print(v.nope)\n"]
     )
     assert inline.exit_code == 1, inline.output
-    assert '-c:12:7: error: Cannot access attribute "nope"' in inline.output
+    assert 'Cannot access attribute "nope"' in inline.output
     piped = runner.invoke(cli, ["--no-workspace", "python", "--check", "-"], input=_SCRIPT)
     assert piped.exit_code == 0, piped.output
 
@@ -295,7 +301,7 @@ def test_check_reads_the_stub_through_the_per_instance_cache(
     first = CliRunner().invoke(cli, args)
     second = CliRunner().invoke(cli, args)
 
-    cache = world_stub_cache.world_stub_cache_directory("inst_world") / "world.pyi"
+    cache = world_stub_cache.world_stub_cache_directory("inst_world") / "schema.py"
     assert first.exit_code == 0, first.output
     assert first.output.splitlines()[0] == f"stub: {cache} (rendered)"
     assert second.output.splitlines()[0] == f"stub: {cache} (reused)"

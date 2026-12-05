@@ -36,7 +36,6 @@ from cruxible_client.authoring.world import (
     CLAIM_TYPE_MEMBERS,
     WorldClaimType,
     _is_identifier,
-    vocabulary_world,
 )
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.shapes import (
@@ -983,26 +982,11 @@ def render_world_stub_for(
     *,
     workspace: str | Path,
 ) -> str:
-    """Render the `.pyi` for one instance's accepted world over an open client.
+    """Render the compact ``schema.py`` module for one instance's accepted vocabulary."""
 
-    The sanctioned entry point for a caller that holds a client rather than a
-    `Cruxible` -- the CLI leaf, and anything else outside this package -- so no
-    caller has to reach for a private constructor. The workspace is only the
-    root a relative source selection would resolve against; this reads nothing
-    from it, so a directory with no Cruxible workspace is fine.
-    """
+    from cruxible_client.authoring.schema_stub import render_schema_stub_for
 
-    from cruxible_client.authoring.sdk import Cruxible
-
-    return (
-        Cruxible._from_client(
-            client,
-            instance_id=instance_id,
-            workspace=Path(workspace),
-        )
-        .world()
-        .stub()
-    )
+    return render_schema_stub_for(client, instance_id, workspace=workspace)
 
 
 def stub_vocabulary_digest(rendered: str) -> str | None:
@@ -1021,29 +1005,19 @@ def render_vocabulary_stub(
     coordinate: AcceptedCoordinate,
     subject_kinds: Iterable[OrientSubjectKind] = (),
 ) -> str:
-    """Render the stub from accepted ClaimType envelopes and SubjectKinds, with no session.
+    """Render ``schema.py`` from accepted ClaimType envelopes and SubjectKinds."""
 
-    The daemon's floor delivery calls this with the ClaimTypes its floor index
-    already holds and the live SubjectKinds of its projection; it renders the
-    same bytes `cruxible stub` does for the same vocabulary. ``coordinate`` only
-    stamps the transient World; the stub does not carry it.
-    """
+    from cruxible_client.authoring.schema_stub import render_schema_stub
 
-    return render_world_stub(
-        vocabulary_world(
-            coordinate=coordinate,
-            claim_type_envelopes=tuple(claim_type_envelopes),
-            subject_kinds=tuple(subject_kinds),
-        )
+    return render_schema_stub(
+        claim_type_envelopes,
+        subject_kinds=subject_kinds,
+        coordinate=coordinate,
     )
 
 
 def write_world_stub(workspace: Path, rendered: str) -> bool:
-    """Write the stub to the workspace's ``.cruxible/world.pyi``; False when already so.
-
-    The floor's own write: no path component is followed through a link, and
-    the bytes land by a staged file renamed over the old one.
-    """
+    """Write ``schema.py`` to the workspace's ``.cruxible/schema.py``; False when unchanged."""
 
     root = ensure_workspace_directory(Path(workspace).expanduser().resolve())
     return write_workspace_file(root, WORLD_STUB_PATH, rendered.encode("utf-8"))

@@ -22,6 +22,14 @@ if TYPE_CHECKING:
     )
     from cruxible_client.authoring.compact_query import CompactQuery, QueryNameError, QueryResult
     from cruxible_client.authoring.procedures import Sequence as ProcedureSequence
+    from cruxible_client.authoring.schema import (
+        ContendedClaimError,
+        Field,
+        Ref,
+        SchemaDefinitionError,
+        Subject,
+        ref,
+    )
     from cruxible_client.authoring.sdk import Cruxible, Prediction, PredictionSettlement
     from cruxible_client.authoring.sdk_types import (
         AbsentSubject,
@@ -146,7 +154,7 @@ if TYPE_CHECKING:
         ShownObject,
         TruncatedText,
     )
-    from cruxible_client.contracts.refs import Ref, item_ref
+    from cruxible_client.contracts.refs import item_ref
     from cruxible_client.contracts.repin import (
         RepinBlockedClaim,
         RepinClaimOutcome,
@@ -226,7 +234,12 @@ __all__ = [
     "Automation",
     "AutomationSuccessionDraft",
     "AutomationSuccessionPreview",
+    "ContendedClaimError",
     "Cruxible",
+    "Field",
+    "SchemaDefinitionError",
+    "Subject",
+    "ref",
     "DraftPreview",
     "FilePipelineInput",
     "MandateDemotionInfo",
@@ -368,6 +381,17 @@ def __getattr__(name: str) -> Any:
         from cruxible_client.transport.http import CruxibleClient
 
         return CruxibleClient
+    if name in {
+        "ContendedClaimError",
+        "Field",
+        "Ref",
+        "SchemaDefinitionError",
+        "Subject",
+        "ref",
+    }:
+        from cruxible_client.authoring import schema
+
+        return getattr(schema, name)
     if name in {"Cruxible", "DraftPreview", "Prediction", "PredictionSettlement"}:
         from cruxible_client.authoring import sdk
 
@@ -599,10 +623,10 @@ def __getattr__(name: str) -> Any:
         from cruxible_client.contracts import mandate_scope
 
         return getattr(mandate_scope, name)
-    if name in {"Ref", "item_ref"}:
+    if name == "item_ref":
         from cruxible_client.contracts import refs
 
-        return getattr(refs, name)
+        return refs.item_ref
     if name in {
         "RepinBlockedClaim",
         "RepinClaimOutcome",
