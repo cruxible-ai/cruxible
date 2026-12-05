@@ -1,4 +1,4 @@
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Literal, Self, TypeAlias, TypedDict, Unpack, overload
 
 from cruxible_client.authoring.compact_query import QueryResult
@@ -162,9 +162,7 @@ class KindBase:
         fields: Sequence[str] | Mapping[str, str],
         create: Literal["never", "if_absent"] = ...,
         role: Literal["normative", "observation", "environment_binding", "derivation"] | None = ...,
-        replaces: Sequence[
-            Literal["normative", "observation", "environment_binding", "derivation"]
-        ]
+        replaces: Sequence[Literal["normative", "observation", "environment_binding", "derivation"]]
         | None = ...,
         key: Mapping[str, str] | None = ...,
         records: str | None = ...,

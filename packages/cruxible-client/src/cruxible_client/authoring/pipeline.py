@@ -1263,19 +1263,23 @@ class PipelineDraft:
         dry_run: bool | None = None,
         at: str | None = None,
     ) -> Any:
-        """Build and install a plain reducer file against this pipeline via core's publisher.
+        """Build and install a plain reducer file against this pipeline via the installed publisher.
 
-        Delegates directly to ``cruxible_core.cli.provider_publish.publish_provider_file``
-        rather than duplicating wheel packaging inside ``cruxible-client``.
+        Discovers the ``cruxible.publisher`` ``provider_file`` entry point rather
+        than duplicating wheel packaging inside ``cruxible-client`` or importing
+        the daemon package directly.
         """
 
-        try:
-            from cruxible_core.cli.provider_publish import publish_provider_file
-        except ModuleNotFoundError as exc:
+        from importlib.metadata import entry_points
+
+        eps = entry_points(group="cruxible.publisher").select(name="provider_file")
+        publisher_ep = next(iter(eps), None)
+        if publisher_ep is None:
             raise PipelineError(
                 "publish_provider() requires the cruxible package in this environment; "
                 f"run `cruxible provider publish {file} --pipeline {self.name}` instead"
-            ) from exc
+            )
+        publish_provider_file = publisher_ep.load()
 
         return publish_provider_file(
             self._cx._client,

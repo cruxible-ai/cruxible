@@ -94,6 +94,9 @@ cruxible-mcp = "cruxible_core.entrypoints:mcp"
 # The daemon launches only via `cruxible server start`; there is no separate
 # `cruxible-server` console-script (removed in wi-server-cli-verb-consistency).
 
+[project.entry-points."cruxible.publisher"]
+provider_file = "cruxible_core.cli.provider_publish:publish_provider_file"
+
 [project.urls]
 Homepage = "https://cruxible.ai"
 Documentation = "https://docs.cruxible.ai"
