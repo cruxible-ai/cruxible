@@ -381,6 +381,7 @@ def test_public_registration_catalogs_are_playbill_only() -> None:
         "upload_capture",
         "upload_cas_bytes",
         "list_sources",
+        "admit_source_capture",
         "propose_document",
         "propose_compiler_upgrade",
         "propose_principal_change",

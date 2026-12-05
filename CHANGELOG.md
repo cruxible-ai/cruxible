@@ -82,6 +82,39 @@ the project's own state instance.
   and schema-aware CLI `set` to carry typed collection literals while refusing
   lists on scalar `cardinality="one"` fields, preserving `cardinality="many"`
   expansion, and keeping ordinary strings starting with `[` as strings.
+- **Declarative pipelines, unified single-pass preview, and governed automation
+  succession:** added `cx.pipeline(...)`, `cx.file_input(...)`,
+  `cx.source_input(...)`, `cx.state_input(...)`, `ChangeSetDraft.preview()`,
+  `cx.automation(name).succeed(...)`, and Mandate renewal across the SDK and
+  server, synthesizing Contracts, CaptureContracts, pure Capabilities,
+  refusals, ClaimType evidence rules, and Procedures pinned to one accepted
+  coordinate with single-pass local plus daemon preflight and atomic Line
+  carry-over.
+- **Atomic grouped-target `ClaimsStep` and multi-output pipelines (compiler
+  revision 77, graph format 9):** extended `ClaimsNode` and `ClaimsStep` with
+  named target `groups` expanded into one atomic terminal delivery under one
+  live Mandate, with cross-group conflict refusal, shared Subject creation
+  deduplication, and multi-output `cx.pipeline(..., outputs={...})` support.
+- **Typed `GateOutcome` contract and declared domain refusal preservation:**
+  added `GateOutcome` (`cruxible-gate-outcome-v1`) with closed four-state
+  verdicts (`settled`, `no_changes`, `review_required`, `operational_failure`)
+  across Procedure runs, Line dispatches, and Runbook runs, preserving declared
+  provider refusals, affected identities, repair hints, partial settled
+  coordinates, and pending proposals with C14 read-time redaction.
+- **Line input obligation lifecycle, bounded backfill, and O(delta) steady
+  state:** added explicit bounded backfill (`LineEvaluateRequest.backfill` /
+  `--backfill`), indexed obligation states (`pending`, `proposal_open`,
+  `review_required`, `failed`, `settled`, `no_changes`, `reviewed`, `closed`)
+  in `LineDispatchStore`, cursor-driven O(delta) proposal reconciliation,
+  explicit reviewed disposition (`--resolve --because`), and bounded obligation
+  summaries in `cruxible next`.
+- **Typed `source_input` admission bridge and `state_input` reuse:** added
+  `POST /{instance_id}/sources/{source_id}/admit-capture`,
+  `CruxibleClient.admit_source_capture`, and `cx.admit_source_capture(...)`
+  for governed workspace, snapshot, and remote `SourceRegistration` admission,
+  wired governed source captures and direct `capture<K>` inputs into Procedure
+  and Line admission, and enabled data-only baseline Claim updates via
+  `state_input` without rebuilding or re-approving pipelines.
 
 ### Changed
 

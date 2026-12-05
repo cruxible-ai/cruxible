@@ -61,6 +61,7 @@ from cruxible_client.contracts.sources import (
     SourceRegistration,
     WorkspaceSourceSpec,
 )
+from cruxible_client.contracts.workspace_file import WORKSPACE_FILE_OPERATION
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from cruxible_client.authoring.automation import AutomationSuccessionDraft
@@ -1007,7 +1008,7 @@ class PipelineDraft:
                 reduce_in_fields[observed_at_field] = "string{min_len: 1, max_len: 64}?"
 
         if needs_workspace_file:
-            slots["read_file"] = {"capability": "workspace.file@1"}
+            slots["read_file"] = {"capability": f"{WORKSPACE_FILE_OPERATION}@1"}
 
         # 4. In / Out wrapper Contracts + optional Refusal Contract + pure Capability.
         in_name = f"{self.name}.in"
@@ -1491,7 +1492,8 @@ class PipelineDraft:
         line_bindings: dict[str, str] = {} if bindings is None else dict(bindings)
         if provider is not None and "reduce" not in line_bindings:
             op_name = operation or f"{self.name}.reduce"
-            line_bindings["reduce"] = provider if "#" in provider else f"{provider}#{op_name}"
+            _, has_op_sep, _ = provider.partition("#")
+            line_bindings["reduce"] = provider if has_op_sep else f"{provider}#{op_name}"
 
         # Use the latest head coordinate so newly published providers / Procedures are visible.
         head = self._cx._client.head(self._cx._instance_id)

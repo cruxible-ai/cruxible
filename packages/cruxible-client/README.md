@@ -1599,6 +1599,134 @@ Returns a handle on one accepted Runbook by name. Each handle call reaches the d
 | `.ref` | `"Runbook:<name>"`, for `cx.get(runbook.ref)`. |
 | `.name` | The Runbook's name. |
 
+<a id="api-cruxible-pipeline"></a>
+
+### `Cruxible.pipeline`
+
+[Source](src/cruxible_client/authoring/sdk.py)
+
+```text
+pipeline(
+    name: str,
+    *,
+    inputs: PipelineInput | Sequence[PipelineInput] | Mapping[str, PipelineInput],
+    outputs: PipelineTarget | Mapping[str, PipelineTarget],
+    refusals: Sequence[str | PipelineRefusalSpec] | Mapping[str, str | Mapping[str, Any]] = (),
+    description: str | None = None,
+    rationale: str | None = None,
+    capture_contract: str | None = None,
+    update_claim_type_evidence: bool = True,
+    hard_caps: ProcedureLimits | None = None,
+    decoding_limits: Mapping[str, int] | None = None,
+) -> PipelineDraft
+```
+
+Builds a declarative single-target or multi-target pipeline anchored on typed `World` targets (`w.<kind>.emit(...)`) and typed inputs (`cx.file_input(...)`, `cx.source_input(...)`, `cx.state_input(...)`). Synthesizes row Contracts, a derived CaptureContract, wrapper Contracts, a pure Capability, an optional refusal Contract, additive ClaimType evidence admission rules, and a Procedure graph pinned at one accepted coordinate. Call `.preview()`, `.submit()`, `.publish_provider(file)`, and `.bind_line(...)` on the returned `PipelineDraft`.
+
+<a id="api-cruxible-file-input"></a>
+
+### `Cruxible.file_input`
+
+[Source](src/cruxible_client/authoring/sdk.py)
+
+```text
+file_input(
+    name: str = "source",
+    *,
+    capture_contract: str,
+    logical_source: str,
+    path_param: str = "path",
+    path: str | None = None,
+    workspace: str | None = None,
+    description: str | None = None,
+) -> FilePipelineInput
+```
+
+Declares one workspace file input acquired via the builtin workspace file operation for `Cruxible.pipeline`. Pass a static workspace-relative `path` or leave `path=None` to bind a runtime parameter named `path_param`.
+
+<a id="api-cruxible-source-input"></a>
+
+### `Cruxible.source_input`
+
+[Source](src/cruxible_client/authoring/sdk.py)
+
+```text
+source_input(
+    name: str = "source",
+    *,
+    capture_contract: str,
+    source_id: str | None = None,
+    param: str | None = None,
+    logical_source: str | None = None,
+    workspace: str | None = None,
+    max_age: str | timedelta | None = None,
+    on_stale: Literal["refuse", "omit"] | None = None,
+    on_unavailable: Literal["refuse", "omit"] | None = None,
+    on_oversized: Literal["refuse", "omit"] | None = None,
+    origins: Sequence[str] | None = None,
+    description: str | None = None,
+) -> SourcePipelineInput
+```
+
+Declares one governed Capture input for `Cruxible.pipeline`: either a live `SourceRegistration` (`source_id`, supporting workspace, snapshot, and remote sources with optional acquisition rules) or a direct `capture<K>` runtime input parameter (`param`).
+
+<a id="api-cruxible-state-input"></a>
+
+### `Cruxible.state_input`
+
+[Source](src/cruxible_client/authoring/sdk.py)
+
+```text
+state_input(
+    name: str = "state",
+    *,
+    query: str | None = None,
+    claim_type: str | None = None,
+    subject: str | None = None,
+    subject_kind: str | None = None,
+    subject_param: str | None = None,
+    params: Mapping[str, str] | None = None,
+    all: int | None = None,
+    description: str | None = None,
+) -> StatePipelineInput
+```
+
+Declares one accepted-state input for `Cruxible.pipeline`, reading either an accepted `QueryDefinition` (`query`) or accepted Claims (`claim_type`) directly into the pipeline reducer without rebuilding or re-approving the pipeline when baseline data changes.
+
+<a id="api-cruxible-admit-source-capture"></a>
+
+### `Cruxible.admit_source_capture`
+
+[Source](src/cruxible_client/authoring/sdk.py)
+
+```text
+admit_source_capture(
+    source_id: str,
+    *,
+    capture_contract: str,
+    content: bytes | str | None = None,
+    logical_source: str | None = None,
+    observed_at: datetime | None = None,
+    uri: str | None = None,
+    workspace: str | None = None,
+    max_age: str | timedelta | None = None,
+) -> SourceCaptureAdmissionResult
+```
+
+Admits one verified external observation under a live governed `SourceRegistration`, checking materialization, observed-only CaptureContract policy, byte budget, origin rules, and freshness, then recording the durable Capture envelope and trigger event. Needs governed write.
+
+<a id="api-cruxible-automation"></a>
+
+### `Cruxible.automation`
+
+[Source](src/cruxible_client/authoring/sdk.py)
+
+```text
+automation(name: str) -> Automation
+```
+
+Returns a handle on one accepted automation Procedure by name for governed succession (`cx.automation(name).succeed(procedure=..., carry_lines=True).preview()`), Mandate renewal, and line carry-over without manual multi-artifact rewiring.
+
 <a id="api-cruxible-whoami"></a>
 
 ### `Cruxible.whoami`
@@ -2354,6 +2482,18 @@ prepare() -> Intent
 ```
 
 Compile and preflight the whole changeset as one intent.
+
+<a id="api-changesetdraft-preview"></a>
+
+### `ChangeSetDraft.preview`
+
+[Source](src/cruxible_client/authoring/sdk.py)
+
+```text
+preview() -> DraftPreview
+```
+
+Runs unified single-pass local shape checks merged over referenced accepted shapes alongside daemon preflight without submitting a proposal, returning all graph, layout, protected-path, bounded-string/enum, derive-grade, ClaimType evidence admission, and server diagnostics together.
 
 ## Drafts, intents, proposals, and approvals
 

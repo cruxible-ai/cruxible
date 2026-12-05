@@ -86,6 +86,27 @@
         "discovery"
       ]
     },
+    "GateOutcomeCause": {
+      "values": [
+        "settled",
+        "no_changes",
+        "proposal_pending",
+        "outside_mandate_scope",
+        "declared_domain_refusal",
+        "policy_refusal",
+        "attention_required",
+        "halted",
+        "operational_failure"
+      ]
+    },
+    "GateOutcomeStatus": {
+      "values": [
+        "settled",
+        "no_changes",
+        "review_required",
+        "operational_failure"
+      ]
+    },
     "HostCompatibility": {
       "values": [
         "uninitialized",
@@ -151,6 +172,18 @@
         "credential_scope_changed",
         "permission_insufficient",
         "authentication_changed"
+      ]
+    },
+    "LineObligationState": {
+      "values": [
+        "pending",
+        "proposal_open",
+        "review_required",
+        "failed",
+        "settled",
+        "no_changes",
+        "reviewed",
+        "closed"
       ]
     },
     "NextReason": {
@@ -8400,12 +8433,19 @@
             "additionalProperties": false,
             "properties": {
               "claims": {
-                "items": {
-                  "$ref": "#/$defs/ClaimTemplateSpec"
-                },
-                "minItems": 1,
-                "title": "Claims",
-                "type": "array"
+                "anyOf": [
+                  {
+                    "items": {
+                      "$ref": "#/$defs/ClaimTemplateSpec"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Claims"
               },
               "expect": {
                 "anyOf": [
@@ -8423,7 +8463,30 @@
                 "title": "Expect"
               },
               "for_each": {
-                "$ref": "#/$defs/Ref"
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Ref"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "groups": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "$ref": "#/$defs/ClaimsTargetGroupSpec"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Groups"
               },
               "id": {
                 "anyOf": [
@@ -8450,6 +8513,147 @@
                 ],
                 "default": null,
                 "title": "Next"
+              },
+              "subject": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ClaimsSubjectSpec"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "where": {
+                "anyOf": [
+                  {
+                    "discriminator": {
+                      "mapping": {
+                        "absent": "#/$defs/Presence",
+                        "all_of": "#/$defs/AllOf",
+                        "any_of": "#/$defs/AnyOf",
+                        "eq": "#/$defs/Comparison",
+                        "ge": "#/$defs/Comparison",
+                        "gt": "#/$defs/Comparison",
+                        "in": "#/$defs/Membership",
+                        "le": "#/$defs/Comparison",
+                        "lt": "#/$defs/Comparison",
+                        "ne": "#/$defs/Comparison",
+                        "not": "#/$defs/Not",
+                        "not_in": "#/$defs/Membership",
+                        "present": "#/$defs/Presence"
+                      },
+                      "propertyName": "op"
+                    },
+                    "oneOf": [
+                      {
+                        "$ref": "#/$defs/Comparison"
+                      },
+                      {
+                        "$ref": "#/$defs/Membership"
+                      },
+                      {
+                        "$ref": "#/$defs/Presence"
+                      },
+                      {
+                        "$ref": "#/$defs/AllOf"
+                      },
+                      {
+                        "$ref": "#/$defs/AnyOf"
+                      },
+                      {
+                        "$ref": "#/$defs/Not"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Where"
+              }
+            },
+            "title": "ClaimsStep",
+            "type": "object"
+          },
+          "ClaimsSubjectSpec": {
+            "additionalProperties": false,
+            "properties": {
+              "create": {
+                "default": "never",
+                "enum": [
+                  "never",
+                  "if_absent"
+                ],
+                "title": "Create",
+                "type": "string"
+              },
+              "key": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/Template"
+                },
+                "title": "Key",
+                "type": "object"
+              },
+              "kind": {
+                "title": "Kind",
+                "type": "string"
+              },
+              "within": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Ref"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              }
+            },
+            "required": [
+              "kind",
+              "key"
+            ],
+            "title": "ClaimsSubjectSpec",
+            "type": "object"
+          },
+          "ClaimsTargetGroupSpec": {
+            "additionalProperties": false,
+            "description": "One named target group inside a grouped-target ``ClaimsStep`` (graph format 9).",
+            "properties": {
+              "claims": {
+                "items": {
+                  "$ref": "#/$defs/ClaimTemplateSpec"
+                },
+                "maxItems": 256,
+                "minItems": 1,
+                "title": "Claims",
+                "type": "array"
+              },
+              "expect": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ClaimsExpectBySpec"
+                  },
+                  {
+                    "$ref": "#/$defs/Ref"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Expect"
+              },
+              "for_each": {
+                "$ref": "#/$defs/Ref"
+              },
+              "name": {
+                "title": "Name",
+                "type": "string"
               },
               "subject": {
                 "$ref": "#/$defs/ClaimsSubjectSpec"
@@ -8505,53 +8709,12 @@
               }
             },
             "required": [
+              "name",
               "claims",
               "for_each",
               "subject"
             ],
-            "title": "ClaimsStep",
-            "type": "object"
-          },
-          "ClaimsSubjectSpec": {
-            "additionalProperties": false,
-            "properties": {
-              "create": {
-                "default": "never",
-                "enum": [
-                  "never",
-                  "if_absent"
-                ],
-                "title": "Create",
-                "type": "string"
-              },
-              "key": {
-                "additionalProperties": {
-                  "$ref": "#/$defs/Template"
-                },
-                "title": "Key",
-                "type": "object"
-              },
-              "kind": {
-                "title": "Kind",
-                "type": "string"
-              },
-              "within": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Ref"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "default": null
-              }
-            },
-            "required": [
-              "kind",
-              "key"
-            ],
-            "title": "ClaimsSubjectSpec",
+            "title": "ClaimsTargetGroupSpec",
             "type": "object"
           },
           "Comparison": {
@@ -31572,6 +31735,398 @@
         "status"
       ]
     },
+    "GateOutcome": {
+      "fields": {
+        "affected_identities": {
+          "default": [],
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "affected_identities",
+          "required": false,
+          "schema": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Affected Identities",
+            "type": "array"
+          }
+        },
+        "cause": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "cause",
+          "required": true,
+          "schema": {
+            "enum": [
+              "settled",
+              "no_changes",
+              "proposal_pending",
+              "outside_mandate_scope",
+              "declared_domain_refusal",
+              "policy_refusal",
+              "attention_required",
+              "halted",
+              "operational_failure"
+            ],
+            "title": "Cause",
+            "type": "string"
+          }
+        },
+        "code": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "code",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Code"
+          }
+        },
+        "completed_steps": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "completed_steps",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Completed Steps"
+          }
+        },
+        "message": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "message",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Message"
+          }
+        },
+        "proposal_id": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "proposal_id",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Proposal Id"
+          }
+        },
+        "proposal_ids": {
+          "default": [],
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "proposal_ids",
+          "required": false,
+          "schema": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Proposal Ids",
+            "type": "array"
+          }
+        },
+        "repair": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "repair",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Repair"
+          }
+        },
+        "retryable": {
+          "default": false,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "retryable",
+          "required": false,
+          "schema": {
+            "default": false,
+            "title": "Retryable",
+            "type": "boolean"
+          }
+        },
+        "status": {
+          "has_default": false,
+          "has_default_factory": false,
+          "json_name": "status",
+          "required": true,
+          "schema": {
+            "enum": [
+              "settled",
+              "no_changes",
+              "review_required",
+              "operational_failure"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "stopped_at_step": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "stopped_at_step",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stopped At Step"
+          }
+        },
+        "tag": {
+          "default": "cruxible-gate-outcome-v1",
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "tag",
+          "required": false,
+          "schema": {
+            "const": "cruxible-gate-outcome-v1",
+            "default": "cruxible-gate-outcome-v1",
+            "title": "Tag",
+            "type": "string"
+          }
+        },
+        "written_coordinate": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "written_coordinate",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Written Coordinate"
+          }
+        }
+      },
+      "json_schema": {
+        "additionalProperties": false,
+        "description": "Single top-level structured outcome for a Line or Runbook gate run.",
+        "properties": {
+          "affected_identities": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Affected Identities",
+            "type": "array"
+          },
+          "cause": {
+            "enum": [
+              "settled",
+              "no_changes",
+              "proposal_pending",
+              "outside_mandate_scope",
+              "declared_domain_refusal",
+              "policy_refusal",
+              "attention_required",
+              "halted",
+              "operational_failure"
+            ],
+            "title": "Cause",
+            "type": "string"
+          },
+          "code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Code"
+          },
+          "completed_steps": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Completed Steps"
+          },
+          "message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Message"
+          },
+          "proposal_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Proposal Id"
+          },
+          "proposal_ids": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Proposal Ids",
+            "type": "array"
+          },
+          "repair": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Repair"
+          },
+          "retryable": {
+            "default": false,
+            "title": "Retryable",
+            "type": "boolean"
+          },
+          "status": {
+            "enum": [
+              "settled",
+              "no_changes",
+              "review_required",
+              "operational_failure"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "stopped_at_step": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stopped At Step"
+          },
+          "tag": {
+            "const": "cruxible-gate-outcome-v1",
+            "default": "cruxible-gate-outcome-v1",
+            "title": "Tag",
+            "type": "string"
+          },
+          "written_coordinate": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Written Coordinate"
+          }
+        },
+        "required": [
+          "status",
+          "cause"
+        ],
+        "title": "GateOutcome",
+        "type": "object"
+      },
+      "required_fields": [
+        "cause",
+        "status"
+      ]
+    },
     "GetRunNode": {
       "fields": {
         "duration_us": {
@@ -39357,6 +39912,55 @@
             "title": "Detail"
           }
         },
+        "gate_outcome": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "gate_outcome",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/GateOutcome"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "obligation_state": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "obligation_state",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "enum": [
+                  "pending",
+                  "proposal_open",
+                  "review_required",
+                  "failed",
+                  "settled",
+                  "no_changes",
+                  "reviewed",
+                  "closed"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Obligation State"
+          }
+        },
         "occurrence_id": {
           "has_default": false,
           "has_default_factory": false,
@@ -39365,6 +39969,26 @@
           "schema": {
             "title": "Occurrence Id",
             "type": "string"
+          }
+        },
+        "proposal_id": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "proposal_id",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Proposal Id"
           }
         },
         "refusal": {
@@ -39426,10 +40050,178 @@
             "title": "Status",
             "type": "string"
           }
+        },
+        "written_coordinate": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "written_coordinate",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Written Coordinate"
+          }
         }
       },
       "json_schema": {
         "$defs": {
+          "GateOutcome": {
+            "additionalProperties": false,
+            "description": "Single top-level structured outcome for a Line or Runbook gate run.",
+            "properties": {
+              "affected_identities": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Affected Identities",
+                "type": "array"
+              },
+              "cause": {
+                "enum": [
+                  "settled",
+                  "no_changes",
+                  "proposal_pending",
+                  "outside_mandate_scope",
+                  "declared_domain_refusal",
+                  "policy_refusal",
+                  "attention_required",
+                  "halted",
+                  "operational_failure"
+                ],
+                "title": "Cause",
+                "type": "string"
+              },
+              "code": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Code"
+              },
+              "completed_steps": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Completed Steps"
+              },
+              "message": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Message"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Proposal Id"
+              },
+              "proposal_ids": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Proposal Ids",
+                "type": "array"
+              },
+              "repair": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Repair"
+              },
+              "retryable": {
+                "default": false,
+                "title": "Retryable",
+                "type": "boolean"
+              },
+              "status": {
+                "enum": [
+                  "settled",
+                  "no_changes",
+                  "review_required",
+                  "operational_failure"
+                ],
+                "title": "Status",
+                "type": "string"
+              },
+              "stopped_at_step": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Stopped At Step"
+              },
+              "tag": {
+                "const": "cruxible-gate-outcome-v1",
+                "default": "cruxible-gate-outcome-v1",
+                "title": "Tag",
+                "type": "string"
+              },
+              "written_coordinate": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Written Coordinate"
+              }
+            },
+            "required": [
+              "status",
+              "cause"
+            ],
+            "title": "GateOutcome",
+            "type": "object"
+          },
           "HandEditInstruction": {
             "additionalProperties": false,
             "properties": {
@@ -39840,9 +40632,54 @@
             "default": null,
             "title": "Detail"
           },
+          "gate_outcome": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/GateOutcome"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "obligation_state": {
+            "anyOf": [
+              {
+                "enum": [
+                  "pending",
+                  "proposal_open",
+                  "review_required",
+                  "failed",
+                  "settled",
+                  "no_changes",
+                  "reviewed",
+                  "closed"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Obligation State"
+          },
           "occurrence_id": {
             "title": "Occurrence Id",
             "type": "string"
+          },
+          "proposal_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Proposal Id"
           },
           "refusal": {
             "anyOf": [
@@ -39881,6 +40718,18 @@
             ],
             "title": "Status",
             "type": "string"
+          },
+          "written_coordinate": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Written Coordinate"
           }
         },
         "required": [
@@ -39953,6 +40802,41 @@
             "title": "Occurrence Id"
           }
         },
+        "resolution_note": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "resolution_note",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Audit note explaining the reviewed disposition (required with resolve=True).",
+            "title": "Resolution Note"
+          }
+        },
+        "resolve": {
+          "default": false,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "resolve",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Explicitly close one failed or review-required obligation as reviewed without running it again; requires occurrence_id and resolution_note.",
+            "title": "Resolve",
+            "type": "boolean"
+          }
+        },
         "retry": {
           "default": false,
           "default_json_serializable": true,
@@ -40002,6 +40886,25 @@
             ],
             "default": null,
             "title": "Occurrence Id"
+          },
+          "resolution_note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Audit note explaining the reviewed disposition (required with resolve=True).",
+            "title": "Resolution Note"
+          },
+          "resolve": {
+            "default": false,
+            "description": "Explicitly close one failed or review-required obligation as reviewed without running it again; requires occurrence_id and resolution_note.",
+            "title": "Resolve",
+            "type": "boolean"
           },
           "retry": {
             "default": false,
@@ -40056,6 +40959,154 @@
       },
       "json_schema": {
         "$defs": {
+          "GateOutcome": {
+            "additionalProperties": false,
+            "description": "Single top-level structured outcome for a Line or Runbook gate run.",
+            "properties": {
+              "affected_identities": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Affected Identities",
+                "type": "array"
+              },
+              "cause": {
+                "enum": [
+                  "settled",
+                  "no_changes",
+                  "proposal_pending",
+                  "outside_mandate_scope",
+                  "declared_domain_refusal",
+                  "policy_refusal",
+                  "attention_required",
+                  "halted",
+                  "operational_failure"
+                ],
+                "title": "Cause",
+                "type": "string"
+              },
+              "code": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Code"
+              },
+              "completed_steps": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Completed Steps"
+              },
+              "message": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Message"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Proposal Id"
+              },
+              "proposal_ids": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Proposal Ids",
+                "type": "array"
+              },
+              "repair": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Repair"
+              },
+              "retryable": {
+                "default": false,
+                "title": "Retryable",
+                "type": "boolean"
+              },
+              "status": {
+                "enum": [
+                  "settled",
+                  "no_changes",
+                  "review_required",
+                  "operational_failure"
+                ],
+                "title": "Status",
+                "type": "string"
+              },
+              "stopped_at_step": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Stopped At Step"
+              },
+              "tag": {
+                "const": "cruxible-gate-outcome-v1",
+                "default": "cruxible-gate-outcome-v1",
+                "title": "Tag",
+                "type": "string"
+              },
+              "written_coordinate": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Written Coordinate"
+              }
+            },
+            "required": [
+              "status",
+              "cause"
+            ],
+            "title": "GateOutcome",
+            "type": "object"
+          },
           "HandEditInstruction": {
             "additionalProperties": false,
             "properties": {
@@ -40105,9 +41156,54 @@
                 "default": null,
                 "title": "Detail"
               },
+              "gate_outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/GateOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "obligation_state": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "pending",
+                      "proposal_open",
+                      "review_required",
+                      "failed",
+                      "settled",
+                      "no_changes",
+                      "reviewed",
+                      "closed"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Obligation State"
+              },
               "occurrence_id": {
                 "title": "Occurrence Id",
                 "type": "string"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Proposal Id"
               },
               "refusal": {
                 "anyOf": [
@@ -40146,6 +41242,18 @@
                 ],
                 "title": "Status",
                 "type": "string"
+              },
+              "written_coordinate": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Written Coordinate"
               }
             },
             "required": [
@@ -41251,6 +42359,20 @@
     },
     "LineEvaluateRequest": {
       "fields": {
+        "backfill": {
+          "default": false,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "backfill",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Include events and windows at or before the Trigger version's acceptance as a bounded explicit backfill (never enabled for automatic listening).",
+            "title": "Backfill",
+            "type": "boolean"
+          }
+        },
         "cursor": {
           "default": null,
           "default_json_serializable": true,
@@ -41349,6 +42471,12 @@
         "additionalProperties": false,
         "description": "Evaluate a Line's Triggers over a range: enqueue what they make eligible, or preview it.\n\nEvaluation records pending occurrences for explicit dispatch and never runs\nanything. ``dry_run`` only reads: it reports the occurrences without\nenqueueing them, so it needs no range and no governed write.",
         "properties": {
+          "backfill": {
+            "default": false,
+            "description": "Include events and windows at or before the Trigger version's acceptance as a bounded explicit backfill (never enabled for automatic listening).",
+            "title": "Backfill",
+            "type": "boolean"
+          },
           "cursor": {
             "anyOf": [
               {
@@ -41790,6 +42918,28 @@
                 "title": "Newly Enqueued",
                 "type": "boolean"
               },
+              "obligation_state": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "pending",
+                      "proposal_open",
+                      "review_required",
+                      "failed",
+                      "settled",
+                      "no_changes",
+                      "reviewed",
+                      "closed"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Obligation State"
+              },
               "occurrence_id": {
                 "title": "Occurrence Id",
                 "type": "string"
@@ -41798,6 +42948,18 @@
                 "default": false,
                 "title": "Pending",
                 "type": "boolean"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Proposal Id"
               }
             },
             "required": [
@@ -42310,6 +43472,36 @@
             "type": "boolean"
           }
         },
+        "obligation_state": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "obligation_state",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "enum": [
+                  "pending",
+                  "proposal_open",
+                  "review_required",
+                  "failed",
+                  "settled",
+                  "no_changes",
+                  "reviewed",
+                  "closed"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Obligation State"
+          }
+        },
         "occurrence_id": {
           "has_default": false,
           "has_default_factory": false,
@@ -42331,6 +43523,26 @@
             "default": false,
             "title": "Pending",
             "type": "boolean"
+          }
+        },
+        "proposal_id": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "proposal_id",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Proposal Id"
           }
         }
       },
@@ -42540,6 +43752,28 @@
             "title": "Newly Enqueued",
             "type": "boolean"
           },
+          "obligation_state": {
+            "anyOf": [
+              {
+                "enum": [
+                  "pending",
+                  "proposal_open",
+                  "review_required",
+                  "failed",
+                  "settled",
+                  "no_changes",
+                  "reviewed",
+                  "closed"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Obligation State"
+          },
           "occurrence_id": {
             "title": "Occurrence Id",
             "type": "string"
@@ -42548,6 +43782,18 @@
             "default": false,
             "title": "Pending",
             "type": "boolean"
+          },
+          "proposal_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Proposal Id"
           }
         },
         "required": [
@@ -59129,6 +60375,180 @@
             "additionalProperties": false,
             "properties": {
               "claims": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "$ref": "#/$defs/ClaimTemplate"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Claims"
+              },
+              "expect": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ClaimsExpectByEnd"
+                  },
+                  {},
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Expect"
+              },
+              "for_each": {
+                "anyOf": [
+                  {},
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "For Each"
+              },
+              "groups": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "$ref": "#/$defs/ClaimsTargetGroup"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Groups"
+              },
+              "kind": {
+                "const": "claims",
+                "default": "claims",
+                "title": "Kind",
+                "type": "string"
+              },
+              "node_id": {
+                "title": "Node Id",
+                "type": "string"
+              },
+              "subject": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ClaimsSubject"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "where": {
+                "anyOf": [
+                  {
+                    "discriminator": {
+                      "mapping": {
+                        "absent": "#/$defs/Presence",
+                        "all_of": "#/$defs/AllOf",
+                        "any_of": "#/$defs/AnyOf",
+                        "eq": "#/$defs/Comparison",
+                        "ge": "#/$defs/Comparison",
+                        "gt": "#/$defs/Comparison",
+                        "in": "#/$defs/Membership",
+                        "le": "#/$defs/Comparison",
+                        "lt": "#/$defs/Comparison",
+                        "ne": "#/$defs/Comparison",
+                        "not": "#/$defs/Not",
+                        "not_in": "#/$defs/Membership",
+                        "present": "#/$defs/Presence"
+                      },
+                      "propertyName": "op"
+                    },
+                    "oneOf": [
+                      {
+                        "$ref": "#/$defs/Comparison"
+                      },
+                      {
+                        "$ref": "#/$defs/Membership"
+                      },
+                      {
+                        "$ref": "#/$defs/Presence"
+                      },
+                      {
+                        "$ref": "#/$defs/AllOf"
+                      },
+                      {
+                        "$ref": "#/$defs/AnyOf"
+                      },
+                      {
+                        "$ref": "#/$defs/Not"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Where"
+              }
+            },
+            "required": [
+              "node_id"
+            ],
+            "title": "ClaimsNode",
+            "type": "object"
+          },
+          "ClaimsSubject": {
+            "additionalProperties": false,
+            "properties": {
+              "create": {
+                "default": "never",
+                "enum": [
+                  "never",
+                  "if_absent"
+                ],
+                "title": "Create",
+                "type": "string"
+              },
+              "key": {
+                "additionalProperties": true,
+                "minProperties": 1,
+                "title": "Key",
+                "type": "object"
+              },
+              "kind": {
+                "title": "Kind",
+                "type": "string"
+              },
+              "within": {
+                "anyOf": [
+                  {},
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Within"
+              }
+            },
+            "required": [
+              "kind",
+              "key"
+            ],
+            "title": "ClaimsSubject",
+            "type": "object"
+          },
+          "ClaimsTargetGroup": {
+            "additionalProperties": false,
+            "description": "One named target group inside a grouped-target ``ClaimsNode`` (graph format 9).\n\nEvery group keeps its own ``for_each``, ``where``, ``expect``, ``subject``,\nand ``claims`` templates, expanded together with sibling groups into one\natomic terminal delivery under one live ProcedureMandate.",
+            "properties": {
+              "claims": {
                 "items": {
                   "$ref": "#/$defs/ClaimTemplate"
                 },
@@ -59153,14 +60573,8 @@
               "for_each": {
                 "title": "For Each"
               },
-              "kind": {
-                "const": "claims",
-                "default": "claims",
-                "title": "Kind",
-                "type": "string"
-              },
-              "node_id": {
-                "title": "Node Id",
+              "name": {
+                "title": "Name",
                 "type": "string"
               },
               "subject": {
@@ -59217,52 +60631,12 @@
               }
             },
             "required": [
-              "node_id",
+              "name",
               "for_each",
               "subject",
               "claims"
             ],
-            "title": "ClaimsNode",
-            "type": "object"
-          },
-          "ClaimsSubject": {
-            "additionalProperties": false,
-            "properties": {
-              "create": {
-                "default": "never",
-                "enum": [
-                  "never",
-                  "if_absent"
-                ],
-                "title": "Create",
-                "type": "string"
-              },
-              "key": {
-                "additionalProperties": true,
-                "minProperties": 1,
-                "title": "Key",
-                "type": "object"
-              },
-              "kind": {
-                "title": "Kind",
-                "type": "string"
-              },
-              "within": {
-                "anyOf": [
-                  {},
-                  {
-                    "type": "null"
-                  }
-                ],
-                "default": null,
-                "title": "Within"
-              }
-            },
-            "required": [
-              "kind",
-              "key"
-            ],
-            "title": "ClaimsSubject",
+            "title": "ClaimsTargetGroup",
             "type": "object"
           },
           "Comparison": {
@@ -60745,8 +62119,11 @@
                 "title": "Description"
               },
               "graph_format": {
-                "const": 8,
                 "default": 8,
+                "enum": [
+                  8,
+                  9
+                ],
                 "title": "Graph Format",
                 "type": "integer"
               },
@@ -68207,6 +69584,25 @@
             "type": "integer"
           }
         },
+        "gate_outcome": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "gate_outcome",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/GateOutcome"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
         "head_at_admission": {
           "has_default": false,
           "has_default_factory": false,
@@ -69488,6 +70884,154 @@
               "complete"
             ],
             "title": "ExtractRunSummary",
+            "type": "object"
+          },
+          "GateOutcome": {
+            "additionalProperties": false,
+            "description": "Single top-level structured outcome for a Line or Runbook gate run.",
+            "properties": {
+              "affected_identities": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Affected Identities",
+                "type": "array"
+              },
+              "cause": {
+                "enum": [
+                  "settled",
+                  "no_changes",
+                  "proposal_pending",
+                  "outside_mandate_scope",
+                  "declared_domain_refusal",
+                  "policy_refusal",
+                  "attention_required",
+                  "halted",
+                  "operational_failure"
+                ],
+                "title": "Cause",
+                "type": "string"
+              },
+              "code": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Code"
+              },
+              "completed_steps": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Completed Steps"
+              },
+              "message": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Message"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Proposal Id"
+              },
+              "proposal_ids": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "title": "Proposal Ids",
+                "type": "array"
+              },
+              "repair": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Repair"
+              },
+              "retryable": {
+                "default": false,
+                "title": "Retryable",
+                "type": "boolean"
+              },
+              "status": {
+                "enum": [
+                  "settled",
+                  "no_changes",
+                  "review_required",
+                  "operational_failure"
+                ],
+                "title": "Status",
+                "type": "string"
+              },
+              "stopped_at_step": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Stopped At Step"
+              },
+              "tag": {
+                "const": "cruxible-gate-outcome-v1",
+                "default": "cruxible-gate-outcome-v1",
+                "title": "Tag",
+                "type": "string"
+              },
+              "written_coordinate": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Written Coordinate"
+              }
+            },
+            "required": [
+              "status",
+              "cause"
+            ],
+            "title": "GateOutcome",
             "type": "object"
           },
           "GetRunListMember": {
@@ -73292,6 +74836,17 @@
             "default": 0,
             "title": "Findings Count",
             "type": "integer"
+          },
+          "gate_outcome": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/GateOutcome"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "head_at_admission": {
             "$ref": "#/$defs/AcceptedCoordinate"
@@ -91859,6 +93414,180 @@
             "additionalProperties": false,
             "properties": {
               "claims": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "$ref": "#/$defs/ClaimTemplate"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Claims"
+              },
+              "expect": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ClaimsExpectByEnd"
+                  },
+                  {},
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Expect"
+              },
+              "for_each": {
+                "anyOf": [
+                  {},
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "For Each"
+              },
+              "groups": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "$ref": "#/$defs/ClaimsTargetGroup"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Groups"
+              },
+              "kind": {
+                "const": "claims",
+                "default": "claims",
+                "title": "Kind",
+                "type": "string"
+              },
+              "node_id": {
+                "title": "Node Id",
+                "type": "string"
+              },
+              "subject": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ClaimsSubject"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "where": {
+                "anyOf": [
+                  {
+                    "discriminator": {
+                      "mapping": {
+                        "absent": "#/$defs/Presence",
+                        "all_of": "#/$defs/AllOf",
+                        "any_of": "#/$defs/AnyOf",
+                        "eq": "#/$defs/Comparison",
+                        "ge": "#/$defs/Comparison",
+                        "gt": "#/$defs/Comparison",
+                        "in": "#/$defs/Membership",
+                        "le": "#/$defs/Comparison",
+                        "lt": "#/$defs/Comparison",
+                        "ne": "#/$defs/Comparison",
+                        "not": "#/$defs/Not",
+                        "not_in": "#/$defs/Membership",
+                        "present": "#/$defs/Presence"
+                      },
+                      "propertyName": "op"
+                    },
+                    "oneOf": [
+                      {
+                        "$ref": "#/$defs/Comparison"
+                      },
+                      {
+                        "$ref": "#/$defs/Membership"
+                      },
+                      {
+                        "$ref": "#/$defs/Presence"
+                      },
+                      {
+                        "$ref": "#/$defs/AllOf"
+                      },
+                      {
+                        "$ref": "#/$defs/AnyOf"
+                      },
+                      {
+                        "$ref": "#/$defs/Not"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Where"
+              }
+            },
+            "required": [
+              "node_id"
+            ],
+            "title": "ClaimsNode",
+            "type": "object"
+          },
+          "ClaimsSubject": {
+            "additionalProperties": false,
+            "properties": {
+              "create": {
+                "default": "never",
+                "enum": [
+                  "never",
+                  "if_absent"
+                ],
+                "title": "Create",
+                "type": "string"
+              },
+              "key": {
+                "additionalProperties": true,
+                "minProperties": 1,
+                "title": "Key",
+                "type": "object"
+              },
+              "kind": {
+                "title": "Kind",
+                "type": "string"
+              },
+              "within": {
+                "anyOf": [
+                  {},
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Within"
+              }
+            },
+            "required": [
+              "kind",
+              "key"
+            ],
+            "title": "ClaimsSubject",
+            "type": "object"
+          },
+          "ClaimsTargetGroup": {
+            "additionalProperties": false,
+            "description": "One named target group inside a grouped-target ``ClaimsNode`` (graph format 9).\n\nEvery group keeps its own ``for_each``, ``where``, ``expect``, ``subject``,\nand ``claims`` templates, expanded together with sibling groups into one\natomic terminal delivery under one live ProcedureMandate.",
+            "properties": {
+              "claims": {
                 "items": {
                   "$ref": "#/$defs/ClaimTemplate"
                 },
@@ -91883,14 +93612,8 @@
               "for_each": {
                 "title": "For Each"
               },
-              "kind": {
-                "const": "claims",
-                "default": "claims",
-                "title": "Kind",
-                "type": "string"
-              },
-              "node_id": {
-                "title": "Node Id",
+              "name": {
+                "title": "Name",
                 "type": "string"
               },
               "subject": {
@@ -91947,52 +93670,12 @@
               }
             },
             "required": [
-              "node_id",
+              "name",
               "for_each",
               "subject",
               "claims"
             ],
-            "title": "ClaimsNode",
-            "type": "object"
-          },
-          "ClaimsSubject": {
-            "additionalProperties": false,
-            "properties": {
-              "create": {
-                "default": "never",
-                "enum": [
-                  "never",
-                  "if_absent"
-                ],
-                "title": "Create",
-                "type": "string"
-              },
-              "key": {
-                "additionalProperties": true,
-                "minProperties": 1,
-                "title": "Key",
-                "type": "object"
-              },
-              "kind": {
-                "title": "Kind",
-                "type": "string"
-              },
-              "within": {
-                "anyOf": [
-                  {},
-                  {
-                    "type": "null"
-                  }
-                ],
-                "default": null,
-                "title": "Within"
-              }
-            },
-            "required": [
-              "kind",
-              "key"
-            ],
-            "title": "ClaimsSubject",
+            "title": "ClaimsTargetGroup",
             "type": "object"
           },
           "Comparison": {
@@ -93373,8 +95056,11 @@
                 "title": "Description"
               },
               "graph_format": {
-                "const": 8,
                 "default": 8,
+                "enum": [
+                  8,
+                  9
+                ],
                 "title": "Graph Format",
                 "type": "integer"
               },
@@ -100590,6 +102276,180 @@
             "additionalProperties": false,
             "properties": {
               "claims": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "$ref": "#/$defs/ClaimTemplate"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Claims"
+              },
+              "expect": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ClaimsExpectByEnd"
+                  },
+                  {},
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Expect"
+              },
+              "for_each": {
+                "anyOf": [
+                  {},
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "For Each"
+              },
+              "groups": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "$ref": "#/$defs/ClaimsTargetGroup"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Groups"
+              },
+              "kind": {
+                "const": "claims",
+                "default": "claims",
+                "title": "Kind",
+                "type": "string"
+              },
+              "node_id": {
+                "title": "Node Id",
+                "type": "string"
+              },
+              "subject": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ClaimsSubject"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "where": {
+                "anyOf": [
+                  {
+                    "discriminator": {
+                      "mapping": {
+                        "absent": "#/$defs/Presence",
+                        "all_of": "#/$defs/AllOf",
+                        "any_of": "#/$defs/AnyOf",
+                        "eq": "#/$defs/Comparison",
+                        "ge": "#/$defs/Comparison",
+                        "gt": "#/$defs/Comparison",
+                        "in": "#/$defs/Membership",
+                        "le": "#/$defs/Comparison",
+                        "lt": "#/$defs/Comparison",
+                        "ne": "#/$defs/Comparison",
+                        "not": "#/$defs/Not",
+                        "not_in": "#/$defs/Membership",
+                        "present": "#/$defs/Presence"
+                      },
+                      "propertyName": "op"
+                    },
+                    "oneOf": [
+                      {
+                        "$ref": "#/$defs/Comparison"
+                      },
+                      {
+                        "$ref": "#/$defs/Membership"
+                      },
+                      {
+                        "$ref": "#/$defs/Presence"
+                      },
+                      {
+                        "$ref": "#/$defs/AllOf"
+                      },
+                      {
+                        "$ref": "#/$defs/AnyOf"
+                      },
+                      {
+                        "$ref": "#/$defs/Not"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Where"
+              }
+            },
+            "required": [
+              "node_id"
+            ],
+            "title": "ClaimsNode",
+            "type": "object"
+          },
+          "ClaimsSubject": {
+            "additionalProperties": false,
+            "properties": {
+              "create": {
+                "default": "never",
+                "enum": [
+                  "never",
+                  "if_absent"
+                ],
+                "title": "Create",
+                "type": "string"
+              },
+              "key": {
+                "additionalProperties": true,
+                "minProperties": 1,
+                "title": "Key",
+                "type": "object"
+              },
+              "kind": {
+                "title": "Kind",
+                "type": "string"
+              },
+              "within": {
+                "anyOf": [
+                  {},
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Within"
+              }
+            },
+            "required": [
+              "kind",
+              "key"
+            ],
+            "title": "ClaimsSubject",
+            "type": "object"
+          },
+          "ClaimsTargetGroup": {
+            "additionalProperties": false,
+            "description": "One named target group inside a grouped-target ``ClaimsNode`` (graph format 9).\n\nEvery group keeps its own ``for_each``, ``where``, ``expect``, ``subject``,\nand ``claims`` templates, expanded together with sibling groups into one\natomic terminal delivery under one live ProcedureMandate.",
+            "properties": {
+              "claims": {
                 "items": {
                   "$ref": "#/$defs/ClaimTemplate"
                 },
@@ -100614,14 +102474,8 @@
               "for_each": {
                 "title": "For Each"
               },
-              "kind": {
-                "const": "claims",
-                "default": "claims",
-                "title": "Kind",
-                "type": "string"
-              },
-              "node_id": {
-                "title": "Node Id",
+              "name": {
+                "title": "Name",
                 "type": "string"
               },
               "subject": {
@@ -100678,52 +102532,12 @@
               }
             },
             "required": [
-              "node_id",
+              "name",
               "for_each",
               "subject",
               "claims"
             ],
-            "title": "ClaimsNode",
-            "type": "object"
-          },
-          "ClaimsSubject": {
-            "additionalProperties": false,
-            "properties": {
-              "create": {
-                "default": "never",
-                "enum": [
-                  "never",
-                  "if_absent"
-                ],
-                "title": "Create",
-                "type": "string"
-              },
-              "key": {
-                "additionalProperties": true,
-                "minProperties": 1,
-                "title": "Key",
-                "type": "object"
-              },
-              "kind": {
-                "title": "Kind",
-                "type": "string"
-              },
-              "within": {
-                "anyOf": [
-                  {},
-                  {
-                    "type": "null"
-                  }
-                ],
-                "default": null,
-                "title": "Within"
-              }
-            },
-            "required": [
-              "kind",
-              "key"
-            ],
-            "title": "ClaimsSubject",
+            "title": "ClaimsTargetGroup",
             "type": "object"
           },
           "Comparison": {
@@ -102104,8 +103918,11 @@
                 "title": "Description"
               },
               "graph_format": {
-                "const": 8,
                 "default": 8,
+                "enum": [
+                  8,
+                  9
+                ],
                 "title": "Graph Format",
                 "type": "integer"
               },

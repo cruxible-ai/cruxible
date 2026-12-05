@@ -382,6 +382,7 @@ def service_admit_source_capture(
     journal record so Triggers and ``source_input`` Lines discover it automatically.
     """
 
+    instance.require_writable()
     from cruxible_core.service.procedures.procedure_runs import (
         PROCEDURE_RUN_FENCING_TOKEN,
         _activate_writer,
@@ -389,7 +390,6 @@ def service_admit_source_capture(
         _stream,
     )
 
-    instance.require_writable()
     evaluation_time = ensure_utc(evaluation_time)
     coordinate = instance.accepted_coordinate()
     public_coordinate = AcceptedCoordinate.from_internal(coordinate)
@@ -866,27 +866,30 @@ def _read_verified_source_capture(
             f"Observation {cap_digest} exceeds max_bytes={effective_max_bytes}.",
         )
     try:
-        raw_body = bodies.read(parsed.commitment.digest, access=access)
+        body_meta = bodies.metadata(parsed.commitment.digest, access=access)
     except (CasError, CruxibleError, OSError, ValueError) as exc:
         raise TriggerCaptureRefused(
             "trigger_capture_unavailable",
             f"Admitted observation {cap_digest} body {parsed.commitment.digest} is unavailable.",
         ) from exc
-    if len(raw_body) > effective_max_bytes:
+    if not body_meta.present or body_meta.byte_length is None:
+        raise TriggerCaptureRefused(
+            "trigger_capture_unavailable",
+            f"Admitted observation {cap_digest} body {parsed.commitment.digest} is unavailable.",
+        )
+    if body_meta.byte_length > effective_max_bytes:
         raise TriggerCaptureRefused(
             "trigger_capture_over_budget",
-            f"Observation {cap_digest} body ({len(raw_body)} bytes) exceeds "
+            f"Observation {cap_digest} body ({body_meta.byte_length} bytes) exceeds "
             f"max_bytes={effective_max_bytes}.",
         )
-    if parsed.commitment.byte_length is not None and len(raw_body) != parsed.commitment.byte_length:
+    if (
+        parsed.commitment.byte_length is not None
+        and body_meta.byte_length != parsed.commitment.byte_length
+    ):
         raise TriggerCaptureRefused(
             "trigger_capture_invalid",
             f"Admitted observation {cap_digest} body length does not match commitment.",
-        )
-    if bodies.digest_bytes(raw_body).tagged != parsed.commitment.digest:
-        raise TriggerCaptureRefused(
-            "trigger_capture_invalid",
-            f"Admitted observation {cap_digest} body digest does not reproduce.",
         )
     if source_id is not None and parsed.run_coordinate.run_id != f"source:{source_id}":
         raise TriggerCaptureRefused(

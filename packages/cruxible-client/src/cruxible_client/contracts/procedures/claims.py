@@ -8,9 +8,7 @@ from typing import Any, Literal
 
 from pydantic import (
     Field,
-    SerializerFunctionWrapHandler,
     field_validator,
-    model_serializer,
     model_validator,
 )
 
@@ -174,7 +172,7 @@ class ClaimsNode(_StrictProcedureModel):
     kind: Literal["claims"] = "claims"
     node_id: str
     for_each: object | None = Field(default=None, exclude_if=lambda value: value is None)
-    where: Predicate | None = Field(default=None, exclude_if=lambda value: value is None)
+    where: Predicate | None = None
     #: The Subjects whose absence this run judges; the enumeration is never
     #: authored: it is the extract at the root of ``for_each``'s filter/dedupe chain.
     expect: ClaimsExpectByEnd | object | None = Field(
@@ -238,20 +236,6 @@ class ClaimsNode(_StrictProcedureModel):
         ):
             raise ValueError("claims_absence_invalid: when_absent requires expect")
         return self
-
-    @model_serializer(mode="wrap")
-    def _serialize_claims_node(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        raw = dict(handler(self))
-        if self.groups is not None:
-            for key in ("for_each", "where", "expect", "subject", "claims"):
-                raw.pop(key, None)
-            return raw
-        raw.pop("groups", None)
-        # Preserve exact format-8 serialization: ``where`` is always present on
-        # single-target ClaimsNode (even as null), while ``expect`` omits None.
-        if "where" not in raw:
-            raw["where"] = None
-        return raw
 
     @property
     def is_grouped(self) -> bool:

@@ -116,6 +116,12 @@ CLOCK_FIELD_DECLARATIONS: Mapping[tuple[str, str], ClockDomainV1] = {
     # Each timer's first and last instant inside that range.
     ("LineCoverageGap", "missed"): "VALIDITY WINDOW",
     ("LinePendingWork", "oldest_eligible_at"): "VALIDITY WINDOW",
+    ("LineOutstandingObligation", "eligible_at"): "VALIDITY WINDOW",
+    # Governed SourceRegistration capture admission: observed_at is the caller's
+    # or bound snapshot's assertion instant; max_age is the freshness validity bound.
+    ("SourceCaptureAdmissionRequest", "observed_at"): "ASSERTION TIME",
+    ("SourceCaptureAdmissionRequest", "max_age"): "VALIDITY WINDOW",
+    ("SourceCaptureAdmissionResult", "observed_at"): "ASSERTION TIME",
     ("FixedWindow", "starts_at"): "VALIDITY WINDOW",
     ("FixedWindow", "duration_seconds"): "VALIDITY WINDOW",
     ("CaptureEventWindow", "duration_seconds"): "VALIDITY WINDOW",

@@ -163,6 +163,10 @@ DECLARED_WRITE_GATES: dict[str, frozenset[str]] = {
             "service_run_playbill_line",
         }
     ),
+    # Source capture admission writes a durable CAS envelope/body and trigger event.
+    "cruxible_core/service/procedures/source_inputs.py": frozenset(
+        {"service_admit_source_capture"}
+    ),
     # A Runbook run is a sequence of Line runs and action fires.
     "cruxible_core/service/runbooks.py": frozenset({"service_run_runbook"}),
 }

@@ -164,7 +164,7 @@ def _ct(
     )
 
 
-def _multi_target_world(
+def _multi_target_fixture(
     tmp_path: Path,
     document: dict[str, Any],
     *,
@@ -469,7 +469,8 @@ def test_grouped_claims_lowers_to_format_9_roundtrips_and_preserves_format_8() -
     grouped_claims = [n for n in grouped_defn.nodes if isinstance(n, ClaimsNode)][0]
     assert grouped_claims.is_grouped
     dumped_grouped = grouped_claims.model_dump(mode="json")
-    assert set(dumped_grouped.keys()) == {"kind", "node_id", "groups"}
+    assert set(dumped_grouped.keys()) == {"kind", "node_id", "where", "groups"}
+    assert dumped_grouped["where"] is None
     assert [g["name"] for g in dumped_grouped["groups"]] == ["advisories", "ticks"]
 
     # Round-trip through JSON and decompile back to grouped ClaimsStep.
@@ -579,7 +580,7 @@ def test_rev_76_refuses_format_9_and_governed_upgrade_to_77_admits_it(
     from tests.test_ledger.test_activation import _instance as _ledger_instance
 
     # 1. Create a genuine rev-76 instance and verify rev-76 refuses graph_format=9.
-    instance, root, _cts = _multi_target_world(
+    instance, root, _cts = _multi_target_fixture(
         tmp_path / "rev76",
         {
             "advisories": [{"slug": "ADV-1", "status": "open"}],
@@ -681,7 +682,7 @@ def test_rev_76_refuses_format_9_and_governed_upgrade_to_77_admits_it(
     assert admits_revision_77(upg_inst.accepted_coordinate().compiler)
 
     # Confirm landing a format-9 Procedure succeeds on a rev-77 instance.
-    rev77_inst, _root77, _cts77 = _multi_target_world(
+    rev77_inst, _root77, _cts77 = _multi_target_fixture(
         tmp_path / "rev77",
         {
             "advisories": [{"slug": "ADV-1", "status": "open"}],
@@ -709,7 +710,7 @@ def test_grouped_claims_settles_both_targets_atomically_in_one_generation(tmp_pa
         "ticks": [{"tick_id": "TICK-01", "verdict": "pass"}],
         "tick_count": 1,
     }
-    instance, root, cts = _multi_target_world(tmp_path, doc)
+    instance, root, cts = _multi_target_fixture(tmp_path, doc)
     spec = _grouped_spec()
     author_procedure(instance, spec)
     line_name = "test.f61.atomic-settle"
@@ -771,7 +772,7 @@ def test_decisive_astra_out_of_scope_group2_never_settles_group1_alone_even_on_i
     # Case A: Group 1 fully authorized (ADV_STATUS + ADV_KIND creation), Group 2 predicate
     # (TICK_VERDICT) outside settle scope (tick Subject already exists) -> Group 1 MUST NOT
     # settle alone; ONE whole-candidate proposal opens with SETTLE_OUTSIDE_MANDATE_SCOPE.
-    inst_a, root_a, cts_a = _multi_target_world(tmp_path / "case_a", doc, seed_ticks=True)
+    inst_a, root_a, cts_a = _multi_target_fixture(tmp_path / "case_a", doc, seed_ticks=True)
     spec = _grouped_spec(tick_create="never")
     author_procedure(inst_a, spec)
     line_a = "test.f61.partial-fallback"
@@ -844,7 +845,7 @@ def test_decisive_astra_out_of_scope_group2_never_settles_group1_alone_even_on_i
 
     # Case B: Group 2 creates an unauthorized SubjectKind (neither in subject_creation nor in
     # mandate namespace) -> Group 1 MUST NOT settle alone AND NO proposal is opened!
-    inst_b, root_b, cts_b = _multi_target_world(tmp_path / "case_b", doc)
+    inst_b, root_b, cts_b = _multi_target_fixture(tmp_path / "case_b", doc)
     spec_create_both = _grouped_spec(adv_create="if_absent", tick_create="if_absent")
     author_procedure(inst_b, spec_create_both)
     line_b = "test.f61.partial-refuse"
@@ -889,7 +890,7 @@ def test_mandate_subjects_expected_enforces_within_on_every_group(tmp_path: Path
         "ticks": [{"tick_id": "TICK-03", "verdict": "pass"}],
         "tick_count": 1,
     }
-    instance, _root, _cts = _multi_target_world(
+    instance, _root, _cts = _multi_target_fixture(
         tmp_path, doc, seed_advisories=True, seed_ticks=True
     )
     # Group 1 has within=$params.adv_expected, Group 2 omits within!
@@ -1039,7 +1040,7 @@ def test_cross_group_write_conflict_is_refused_before_delivery(tmp_path: Path) -
         "ticks": [],
         "tick_count": 0,
     }
-    instance, root, cts = _multi_target_world(tmp_path, doc, seed_advisories=True)
+    instance, root, cts = _multi_target_fixture(tmp_path, doc, seed_advisories=True)
     spec = _grouped_spec(
         name="test.f61.conflict",
         extra_steps=[
@@ -1094,7 +1095,7 @@ def test_cross_group_shared_new_subject_deduplicates_creation(tmp_path: Path) ->
         "ticks": [],
         "tick_count": 0,
     }
-    instance, root, cts = _multi_target_world(tmp_path, doc)
+    instance, root, cts = _multi_target_fixture(tmp_path, doc)
     spec = _grouped_spec(
         name="test.f61.shared-subject",
         extra_steps=[
@@ -1162,7 +1163,7 @@ def test_grouped_claims_enforces_combined_max_items_budget_across_groups(tmp_pat
         ],
         "tick_count": 2,
     }
-    instance, root, cts = _multi_target_world(tmp_path, doc)
+    instance, root, cts = _multi_target_fixture(tmp_path, doc)
     # 2 rows in Group 1 + 2 rows in Group 2 = 4 > max_items=3!
     spec = _grouped_spec(name="test.f61.budget", max_items=3)
     author_procedure(instance, spec)
@@ -1198,7 +1199,7 @@ def test_cross_group_absence_mirror_retirement_conflicts_with_positive_write(
         "ticks": [],
         "tick_count": 0,
     }
-    instance, root, cts = _multi_target_world(tmp_path, doc_initial, seed_advisories=True)
+    instance, root, cts = _multi_target_fixture(tmp_path, doc_initial, seed_advisories=True)
     seed_spec = procedure_spec(
         "test.f61.seed-adv",
         reference_text=True,
