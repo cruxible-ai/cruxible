@@ -1562,8 +1562,7 @@ class _ProviderReferences:
 
 
 def _record_provider_refs(provider: ProviderAny, refs: _ProviderReferences) -> None:
-    if "/" in provider.identity.name:
-        refs.build_names.add(provider.identity.name)
+    refs.build_names.add(provider.identity.name)
     runtime = getattr(provider, "runtime_artifact", None)
     local_env = getattr(runtime, "local_env", None)
     if local_env is None:
