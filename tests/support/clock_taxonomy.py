@@ -611,6 +611,7 @@ CLOCK_FIELD_DECLARATIONS: Mapping[tuple[str, str], ClockDomainV1] = {
     ("SourceEffectiveTime", "effective_until"): "VALIDITY WINDOW",
     ("SubjectProfileV1", "evaluation_time"): "EVALUATION INSTANT",
     ("StaleProposal", "admitted_at"): "ASSERTION TIME",
+    ("StagedMVCCDelta", "sequence"): "SETTLEMENT ORDER",
     ("TerminalEgressRequestV1", "prepared_at"): "EVALUATION INSTANT",
     ("TerminalEgressRequestV1", "observation_calls"): "EVALUATION INSTANT",
     ("ReobservationRequest", "call"): "EVALUATION INSTANT",
