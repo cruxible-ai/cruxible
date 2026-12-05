@@ -422,3 +422,103 @@ def test_state_input_accepts_compact_query_spec_envelope(
         spec for name, _ver, spec, _desc in synth.contracts_to_author if name == "sec.compact_ok.in"
     )
     assert in_contract["baseline"].startswith("list<sec.compact_row@1>")
+
+
+def test_state_input_rejects_non_canonical_subject_at_construction_and_preview(
+    playbill_http: tuple[TestClient, str, Path],
+    tmp_path: Path,
+) -> None:
+    """cx.state_input and pipeline preview reject kind-prefixed and non-canonical subject IDs."""
+
+    from cruxible_client.authoring.pipeline import StatePipelineInput
+
+    # Kind-prefixed subject with subject_kind suggests the bare canonical id.
+    with pytest.raises(
+        PipelineError, match=r"pass the bare subject id 'w01' instead of 'waiver/w01'"
+    ):
+        Cruxible.state_input(
+            "waiver_state",
+            claim_type="waiver.status",
+            subject="waiver/w01",
+            subject_kind="waiver",
+        )
+
+    # Kind-prefixed subject without subject_kind also suggests subject_kind.
+    with pytest.raises(
+        PipelineError,
+        match=r"pass the bare subject id 'w01' with subject_kind='waiver' instead of 'waiver/w01'",
+    ):
+        Cruxible.state_input(
+            "waiver_state",
+            claim_type="waiver.status",
+            subject="waiver/w01",
+        )
+
+    # Qualified Subject:<kind>/<id> form suggests the bare canonical id.
+    with pytest.raises(
+        PipelineError,
+        match=r"pass the bare subject id 'w01' instead of 'Subject:waiver/w01'",
+    ):
+        Cruxible.state_input(
+            "waiver_state",
+            claim_type="waiver.status",
+            subject="Subject:waiver/w01",
+            subject_kind="waiver",
+        )
+
+    # Uppercase bare subject suggests the lowercase canonical id.
+    with pytest.raises(
+        PipelineError, match=r"pass the lowercase bare subject id 'adv-1' instead of 'ADV-1'"
+    ):
+        Cruxible.state_input(
+            "adv_state",
+            claim_type="sec.advisory.status",
+            subject="ADV-1",
+            subject_kind="sec.advisory",
+        )
+
+    # Leading digit / empty / overlong / unfixable strings refuse with canonical rules.
+    for bad in ("", "123", "-w01", "waiver/", "a" * 257, "w01 bad"):
+        with pytest.raises(PipelineError, match="not a canonical subject id"):
+            Cruxible.state_input(
+                "bad_state",
+                claim_type="waiver.status",
+                subject=bad,
+                subject_kind="waiver",
+            )
+
+    # Canonical bare subject ids are accepted.
+    ok = Cruxible.state_input(
+        "waiver_state",
+        claim_type="waiver.status",
+        subject="w01",
+        subject_kind="waiver",
+    )
+    assert ok.subject == "w01"
+
+    # Lowering / preview also defends against a bypassed StatePipelineInput instance.
+    client, instance_id, _key = playbill_http
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    cx = _connect(client, instance_id, workspace)
+    _seed_advisory_world(cx)
+    w: Any = cx.world()
+    bypassed = object.__new__(StatePipelineInput)
+    object.__setattr__(bypassed, "name", "adv_state")
+    object.__setattr__(bypassed, "query", None)
+    object.__setattr__(bypassed, "claim_type", "sec.advisory.status")
+    object.__setattr__(bypassed, "subject", "sec.advisory/adv-1")
+    object.__setattr__(bypassed, "subject_kind", "sec.advisory")
+    object.__setattr__(bypassed, "subject_param", None)
+    object.__setattr__(bypassed, "params", ())
+    object.__setattr__(bypassed, "all", None)
+    object.__setattr__(bypassed, "description", None)
+    with pytest.raises(
+        PipelineError,
+        match=r"pass the bare subject id 'adv-1' instead of 'sec\.advisory/adv-1'",
+    ):
+        cx.pipeline(
+            "sec.bad_subject_preview",
+            inputs=bypassed,
+            outputs=w.sec.advisory.emit(fields=("status",), create="if_absent"),
+        ).preview()

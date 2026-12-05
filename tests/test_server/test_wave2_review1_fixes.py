@@ -556,7 +556,7 @@ def test_p1_5_6_7_state_input_source_root_fidelity_and_governed_refusals(
             cx.state_input(
                 "single_claim",
                 claim_type="sec.advisory.status",
-                subject="ADV-1",
+                subject="adv-1",
                 subject_kind="sec.advisory",
             ),
             cx.state_input(

@@ -62,6 +62,7 @@ from cruxible_client.contracts.sources import (
     SourceRegistration,
     WorkspaceSourceSpec,
 )
+from cruxible_client.contracts.subjects import subject_path
 from cruxible_client.contracts.workspace_file import WORKSPACE_FILE_OPERATION
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -207,6 +208,61 @@ class SourcePipelineInput:
             raise PipelineError(f"source_input {self.name!r}: origins must not be empty")
 
 
+def _is_canonical_subject_id(value: str) -> bool:
+    try:
+        subject_path("a", value)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_canonical_subject_kind(value: str) -> bool:
+    try:
+        subject_path(value, "a")
+    except ValueError:
+        return False
+    return True
+
+
+def _check_state_input_subject(
+    value: str,
+    *,
+    name: str,
+    subject_kind: str | None = None,
+) -> None:
+    if _is_canonical_subject_id(value):
+        return
+    stripped = value.removeprefix("Subject:")
+    if "/" in stripped:
+        prefix, bare = stripped.rsplit("/", 1)
+        suggested = (
+            bare
+            if _is_canonical_subject_id(bare)
+            else (bare.lower() if _is_canonical_subject_id(bare.lower()) else None)
+        )
+        if suggested is not None:
+            kind_hint = (
+                f" with subject_kind={prefix!r}"
+                if subject_kind is None and _is_canonical_subject_kind(prefix)
+                else ""
+            )
+            raise PipelineError(
+                f"state_input {name!r}: subject {value!r} is not a canonical subject id; "
+                f"pass the bare subject id {suggested!r}{kind_hint} instead of {value!r}"
+            )
+    lowered = value.lower()
+    if lowered != value and _is_canonical_subject_id(lowered):
+        raise PipelineError(
+            f"state_input {name!r}: subject {value!r} is not a canonical subject id; "
+            f"pass the lowercase bare subject id {lowered!r} instead of {value!r}"
+        )
+    raise PipelineError(
+        f"state_input {name!r}: subject {value!r} is not a canonical subject id "
+        "(must start with a lowercase ASCII letter a-z and contain only a-z, 0-9, "
+        "'_', '.', or '-', max 256 chars, without a '<kind>/' prefix)"
+    )
+
+
 @dataclass(frozen=True)
 class StatePipelineInput:
     """One accepted-state read step fed into the pipeline reducer."""
@@ -227,6 +283,8 @@ class StatePipelineInput:
             raise PipelineError(
                 f"state_input {self.name!r}: pass exactly one of query= or claim_type="
             )
+        if self.subject is not None:
+            _check_state_input_subject(self.subject, name=self.name, subject_kind=self.subject_kind)
         if self.claim_type is not None and self.subject_param is not None:
             _check_field_identifier(self.subject_param, label="state_input subject_param")
         if self.all is not None and self.all < 1:
@@ -1005,6 +1063,10 @@ class PipelineDraft:
                         subj_param = inp.subject_param or f"{inp.name}_subject"
                         if subj_param not in proc_param_fields:
                             proc_param_fields[subj_param] = "string{min_len: 1, max_len: 256}"
+                    else:
+                        _check_state_input_subject(
+                            inp.subject, name=inp.name, subject_kind=resolved_sk
+                        )
                     state_step_specs.append((inp, subj_param, resolved_sk))
 
         state_only = not file_step_specs and not direct_capture_inputs

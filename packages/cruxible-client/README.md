@@ -1079,25 +1079,26 @@ Manages governed `SourceRegistration` artifacts (`workspace`, `remote`, and `sna
 [Source](src/cruxible_client/authoring/sdk.py)
 
 ```text
-snapshot(spec: str | Path, *, source_id: str | None = None,
-         anchor: str | None = None, lines: tuple[int, int] | None = None,
-         section: str | Sequence[str] | None = None,
-         media_type: str | None = None, replace: bool = False) -> SnapshotEvidence
+snapshot(spec_or_path: str | Path, *, source_id: str | None = None,
+         anchor: str | None = None, lines: tuple[int, int] | str | None = None,
+         section: str | tuple[str, ...] | None = None, whole: bool = False,
+         replace: bool = False, media_type: str | None = None) -> SnapshotEvidence
 ```
 
-Builds a `SnapshotEvidence` value for one-step inline external-file evidence (`cx.set(..., evidence=cx.snapshot("/path/to/file.md#Anchor"))` or `cx.snapshot("/path/to/invoice.pdf")`) or for citing an already-ingested snapshot slot (`cx.snapshot("brief-slot", section="Brief/Alpha")`).
+Builds a `SnapshotEvidence` value for one-step inline external-file evidence (`cx.set(..., evidence=cx.snapshot("/path/to/file.md#Anchor"))` or `cx.snapshot("/path/to/invoice.pdf", whole=True)`) or for citing an already-ingested snapshot slot (`cx.snapshot("brief-slot", section="Brief/Alpha")`).
 
-**Conditions and effects:** Does not upload bytes until the enclosing write executes; with `dry_run=True`, the write validates the snapshot source and selection without writing bytes to CAS. Binary snapshots support whole-file citations only; passing a text selector against binary bytes refuses with `cruxible.snapshot.binary_selector_unsupported`.
+**Conditions and effects:** Does not upload bytes until the enclosing write executes; with `dry_run=True`, the write validates the snapshot source and selection without writing bytes to CAS. Binary snapshots support whole-file citations only; passing a text selector against binary bytes refuses with `cruxible.snapshot.binary_selector_unsupported`. Passing `whole=True` together with `anchor`, `lines`, or `section` refuses with `cruxible.snapshot.selector_conflict`.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `spec` | Required | Local file path (with optional `#ANCHOR` or `:START-END` suffix) or registered snapshot `source_id`. |
+| `spec_or_path` | Required | Local file path (with optional `#ANCHOR` or `:START-END` suffix) or registered snapshot `source_id`. |
 | `source_id` | `None` | Explicit reusable snapshot slot name (otherwise derived from basename and content digest). |
 | `anchor` | `None` | Exact unique text anchor inside a UTF-8 snapshot. |
-| `lines` | `None` | Inclusive 1-based `(start, end)` line span inside a UTF-8 snapshot. |
+| `lines` | `None` | Inclusive 1-based `(start, end)` line span (or `"START"` / `"START-END"` string) inside a UTF-8 snapshot. |
 | `section` | `None` | Markdown heading path (`"Heading/Sub"` or tuple) inside a UTF-8 snapshot. |
-| `media_type` | `None` | Optional explicit media type recorded on the snapshot source. |
+| `whole` | `False` | When `True`, explicitly cites the whole snapshot file (mutually exclusive with `anchor`, `lines`, and `section`). |
 | `replace` | `False` | When `True`, advances an existing named snapshot slot to the new content. |
+| `media_type` | `None` | Optional explicit media type recorded on the snapshot source. |
 
 ## Reads and discovery
 
@@ -1691,7 +1692,7 @@ state_input(
 ) -> StatePipelineInput
 ```
 
-Declares one accepted-state input for `Cruxible.pipeline`, reading either an accepted `QueryDefinition` (`query`) or accepted Claims (`claim_type`) directly into the pipeline reducer without rebuilding or re-approving the pipeline when baseline data changes.
+Declares one accepted-state input for `Cruxible.pipeline`, reading either an accepted `QueryDefinition` (`query`) or accepted Claims (`claim_type`) directly into the pipeline reducer without rebuilding or re-approving the pipeline when baseline data changes. For `claim_type` reads, `subject` must be a bare canonical subject id (for example `"w01"`, not `"waiver/w01"`).
 
 <a id="api-cruxible-admit-source-capture"></a>
 
