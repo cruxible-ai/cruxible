@@ -60,7 +60,12 @@ from cruxible_client.contracts.provider_installation import (
 )
 from cruxible_client.contracts.repin import RepinOutcome, RepinRequest
 from cruxible_client.contracts.runbooks import RunbookPreview, RunbookRunResult
-from cruxible_client.contracts.sources import SourceClass, SourceListResponse
+from cruxible_client.contracts.sources import (
+    SourceCaptureAdmissionRequest,
+    SourceCaptureAdmissionResult,
+    SourceClass,
+    SourceListResponse,
+)
 from cruxible_client.contracts.uploads import (
     CaptureUploadCompleteRequest,
     CaptureUploadCompleteResult,
@@ -372,6 +377,22 @@ def list_sources(
         after=after,
         limit=limit,
         at=at,
+    )
+
+
+@router.post(
+    "/{instance_id}/sources/{source_id}/admit-capture",
+    response_model=SourceCaptureAdmissionResult,
+)
+def admit_source_capture(
+    instance_id: str,
+    source_id: str,
+    req: SourceCaptureAdmissionRequest,
+) -> SourceCaptureAdmissionResult:
+    return playbill_api.playbill_admit_source_capture(
+        resolve_server_instance_id(instance_id),
+        source_id,
+        req,
     )
 
 

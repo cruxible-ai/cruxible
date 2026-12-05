@@ -4729,9 +4729,27 @@ class Cruxible:
         param: str | None = None,
         logical_source: str | None = None,
         workspace: str | None = None,
+        max_age: str | timedelta | None = None,
+        on_stale: Literal["refuse", "omit"] | None = None,
+        on_unavailable: Literal["refuse", "omit"] | None = None,
+        on_oversized: Literal["refuse", "omit"] | None = None,
+        origins: Sequence[str] | None = None,
         description: str | None = None,
     ) -> SourcePipelineInput:
-        """Declare one governed Capture input (direct or workspace Source) for a pipeline."""
+        """Declare one governed Capture input (direct or workspace/snapshot/remote Source)."""
+
+        max_age_str: str | None = None
+        if isinstance(max_age, timedelta):
+            total_us = round(max_age.total_seconds() * 1_000_000)
+            if total_us <= 0:
+                raise ValueError("source_input max_age must be positive")
+            if total_us % 1_000_000 == 0:
+                max_age_str = f"PT{total_us // 1_000_000}S"
+            else:
+                frac = f"{total_us % 1_000_000:06d}".rstrip("0")
+                max_age_str = f"PT{total_us // 1_000_000}.{frac}S"
+        elif isinstance(max_age, str):
+            max_age_str = max_age
 
         return SourcePipelineInput(
             name=name,
@@ -4740,8 +4758,53 @@ class Cruxible:
             param=param,
             logical_source=logical_source,
             workspace=workspace,
+            max_age=max_age_str,
+            on_stale=on_stale,
+            on_unavailable=on_unavailable,
+            on_oversized=on_oversized,
+            origins=None if origins is None else tuple(origins),
             description=description,
         )
+
+    def admit_source_capture(
+        self,
+        source_id: str,
+        *,
+        capture_contract: str,
+        content: bytes | str | None = None,
+        logical_source: str | None = None,
+        observed_at: datetime | None = None,
+        uri: str | None = None,
+        workspace: str | None = None,
+        max_age: str | timedelta | None = None,
+    ) -> Any:
+        """Admit one verified external observation under a live governed SourceRegistration."""
+
+        import base64
+
+        from cruxible_client.contracts.captures import CanonicalDuration
+        from cruxible_client.contracts.sources import SourceCaptureAdmissionRequest
+
+        content_b64: str | None = None
+        if content is not None:
+            raw = content.encode("utf-8") if isinstance(content, str) else bytes(content)
+            content_b64 = base64.b64encode(raw).decode("ascii")
+        max_age_val: Any = max_age
+        if isinstance(max_age, timedelta):
+            total_us = round(max_age.total_seconds() * 1_000_000)
+            if total_us <= 0:
+                raise ValueError("max_age must be positive")
+            max_age_val = CanonicalDuration(microseconds=total_us)
+        req = SourceCaptureAdmissionRequest(
+            capture_contract=capture_contract.removeprefix("CaptureContract:"),
+            logical_source=logical_source,
+            content_base64=content_b64,
+            observed_at=observed_at,
+            uri=uri,
+            workspace=workspace,
+            max_age=max_age_val,
+        )
+        return self._client.admit_source_capture(self._instance_id, source_id, req)
 
     @staticmethod
     def state_input(

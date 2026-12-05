@@ -22,6 +22,7 @@ import json
 import re
 import unicodedata
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import PurePath, PurePosixPath
 from typing import Annotated, ClassVar, Final, Literal, TypeAlias
 from urllib.parse import parse_qsl, unquote, urlsplit
@@ -39,10 +40,13 @@ from cruxible_client.contracts.canonical import (
     pretty_canonical_bytes,
     typed_digest,
 )
+from cruxible_client.contracts.captures import CanonicalDuration
 from cruxible_client.contracts.diagnostics import CompilerDiagnostic
 from cruxible_client.contracts.errors import FormatError
 from cruxible_client.contracts.governance import PermissionTier
+from cruxible_client.contracts.procedures.windows import TriggerEventReference
 from cruxible_client.contracts.semantic import SemanticAddress
+from cruxible_client.contracts.temporal import ensure_utc, parse_iso_duration_microseconds
 
 SOURCE_ARTIFACT_FORMAT: Final = "cruxible-source-v1"
 SOURCE_DIGEST_DOMAIN: Final = "cruxible-source-artifact-v1"
@@ -581,6 +585,58 @@ class SourceListResponse(_StrictSourceRegistrationModel):
     next_cursor: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
+class SourceCaptureAdmissionRequest(_StrictSourceRegistrationModel):
+    """Admit one verified external observation under a governed SourceRegistration."""
+
+    capture_contract: str
+    logical_source: str | None = None
+    content_base64: str | None = None
+    observed_at: datetime | None = Field(
+        default=None,
+        description="Reads ASSERTION TIME. Observation timestamp for the admitted Capture.",
+    )
+    uri: str | None = None
+    workspace: str | None = None
+    max_age: CanonicalDuration | None = Field(
+        default=None,
+        description="Reads VALIDITY WINDOW. Maximum permitted observation age.",
+    )
+
+    @field_validator("observed_at")
+    @classmethod
+    def _observed_at(cls, value: datetime | None) -> datetime | None:
+        if value is not None:
+            if value.tzinfo is None or value.utcoffset() is None:
+                raise ValueError("observed_at requires a timezone-aware timestamp")
+            return ensure_utc(value)
+        return value
+
+    @field_validator("max_age", mode="before")
+    @classmethod
+    def _max_age(cls, value: object) -> object:
+        if isinstance(value, str):
+            return CanonicalDuration(microseconds=parse_iso_duration_microseconds(value))
+        return value
+
+
+class SourceCaptureAdmissionResult(_StrictSourceRegistrationModel):
+    """Result of admitting a governed SourceRegistration observation as a durable Capture."""
+
+    tag: Literal["cruxible-source-capture-admission-v1"] = "cruxible-source-capture-admission-v1"
+    source_id: str
+    source_class: SourceClass
+    source_digest: str
+    capture_digest: str
+    capture_contract: str
+    capture_contract_digest: str
+    logical_source: str
+    byte_length: int
+    observed_at: datetime = Field(
+        description="Reads ASSERTION TIME. Verified observation timestamp of the Capture."
+    )
+    event: TriggerEventReference
+
+
 __all__ = [
     "SNAPSHOT_SOURCE_HARD_MAX_BYTES",
     "SNAPSHOT_SOURCE_MAX_BYTES",
@@ -591,6 +647,8 @@ __all__ = [
     "AcceptedSource",
     "RemoteSourceSpec",
     "SnapshotSourceSpec",
+    "SourceCaptureAdmissionRequest",
+    "SourceCaptureAdmissionResult",
     "SourceClass",
     "SourceFormatError",
     "SourceLawResult",

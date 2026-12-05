@@ -1984,21 +1984,22 @@ def _line_external_occurrences(
     provider_runtime_operator: ProviderRuntimeOperatorProtocol | None,
     runtime_policy: ProcedureRuntimePolicy,
     budget: ProcedureBudget,
+    extra_supplied_source_inputs: frozenset[str] = frozenset(),
 ) -> tuple[ProviderExternalOccurrencePlan, ...]:
     """Plan a Line occurrence's Provider occurrences through the shared planner."""
 
+    trigger_supplied = (
+        frozenset({accepted_line.line.trigger_input.partition(".")[0]})
+        if accepted_line.line.trigger_input is not None
+        else frozenset()
+    )
     return _plan_external_occurrences(
         accepted_procedure,
         providers=providers,
         provider_runtime_operator=provider_runtime_operator,
         runtime_policy=runtime_policy,
         budget=budget,
-        supplied_source_inputs=(
-            # The substituted call's alias: a trigger names its one capture output.
-            frozenset({accepted_line.line.trigger_input.partition(".")[0]})
-            if accepted_line.line.trigger_input is not None
-            else frozenset()
-        ),
+        supplied_source_inputs=trigger_supplied | extra_supplied_source_inputs,
     )
 
 
@@ -3510,6 +3511,7 @@ def _direct_refusal_state(
     code: ProcedureAdmissionRefusalCode,
     message: str,
     details: object,
+    retryable: bool = False,
 ) -> ProcedureRunStateV2:
     return ProcedureRunStateV2(
         run_id=None,
@@ -3525,6 +3527,7 @@ def _direct_refusal_state(
         next_operation=ProcedureNextOperationV1(kind="terminal"),
         terminal=ProcedureAdmissionRefusal(
             code=code,
+            retryable=retryable,
             message=message,
             details=details,
             repair=served_repair_for_refusal(code),
@@ -3545,6 +3548,8 @@ def _plan_direct_external_run(
     ephemeral_spec_digest: str | None = None,
     all_bindings: Mapping[str, LineBinding] | None = None,
     pre_admitted_secret_plans: Mapping[str, ProviderSecretResolutionPlan] | None = None,
+    supplied_source_inputs: frozenset[str] = frozenset(),
+    extra_capture_contracts: Mapping[str, CaptureContract] | None = None,
 ) -> (
     tuple[
         ProcedureAcquisitionPlan,
@@ -3584,6 +3589,8 @@ def _plan_direct_external_run(
         policy_format = ACQUISITION_RULES_DIGEST_DOMAIN
     providers = _line_catalogs(instance, coordinate, accepted.procedure.pins)
     capture_contracts = _accepted_capture_contracts(instance, coordinate, accepted.procedure.pins)
+    if extra_capture_contracts:
+        capture_contracts.update(extra_capture_contracts)
     try:
         local_pre_admitted = (
             {k: v for k, v in pre_admitted_secret_plans.items() if "." not in k}
@@ -3597,6 +3604,7 @@ def _plan_direct_external_run(
             runtime_policy=runtime_policy,
             budget=budget,
             pre_admitted_secret_plans=local_pre_admitted,
+            supplied_source_inputs=supplied_source_inputs,
         )
         nested_secret_plans = _plan_nested_secret_plans(
             all_bindings,
@@ -3700,6 +3708,7 @@ def _prepare_direct_external_run(
     parameters: Mapping[str, object] | None = None,
     all_bindings: Mapping[str, LineBinding] | None = None,
     pre_admitted_secret_plans: Mapping[str, ProviderSecretResolutionPlan] | None = None,
+    can_read_restricted: bool = True,
 ) -> (
     tuple[
         PreparedProcedureRun,
@@ -3713,10 +3722,73 @@ def _prepare_direct_external_run(
     ``parameters`` are the run's values over the Procedure's defaults (an
     invoked child supplies none: it runs on its defaults).
     """
+    from cruxible_client.contracts.shapes import contract_ref_for_identity
+    from cruxible_core.service.procedures.source_inputs import (
+        bind_direct_input_captures,
+        bind_governed_source_captures,
+    )
+
     definition = accepted.procedure.definition
     effective_parameters = definition.effective_parameters(parameters or {})
     budget = effective_budget or caps_budget(definition.hard_caps)
     caps = effective_caps or definition.hard_caps
+    initial_contracts = _accepted_capture_contracts(instance, coordinate, accepted.procedure.pins)
+    initial_rules = (
+        procedure_acquisition_rules(accepted, acquisition)
+        if _source_input_names(accepted)
+        else None
+    )
+    landed_list: list[LandedCaptureRunMaterialV1] = []
+    try:
+        landed_list.extend(
+            bind_governed_source_captures(
+                instance,
+                procedure=accepted,
+                coordinate=coordinate,
+                contracts=initial_contracts,
+                rules=initial_rules,
+                evaluation_time=evaluation_time,
+                max_bytes=budget.max_capture_bytes,
+                actor_context=actor_context,
+                can_read_restricted=can_read_restricted,
+            )
+        )
+        in_contract = accepted_contract_resolver(instance, coordinate)(
+            contract_ref_for_identity(definition.contract_in.target)
+        )
+        if in_contract is not None:
+            landed_list.extend(
+                bind_direct_input_captures(
+                    instance,
+                    in_contract=in_contract,
+                    invocation_input=invocation_input,
+                    coordinate=coordinate,
+                    contracts=initial_contracts,
+                    evaluation_time=evaluation_time,
+                    max_bytes=budget.max_capture_bytes,
+                    actor_context=actor_context,
+                    can_read_restricted=can_read_restricted,
+                )
+            )
+    except TriggerCaptureRefused as exc:
+        return _direct_refusal_state(
+            accepted,
+            coordinate=coordinate,
+            head_at_admission=head_at_admission,
+            evaluation_time=evaluation_time,
+            code=exc.refusal_code,
+            message=str(exc),
+            retryable=exc.retryable,
+            details=exc.details,
+        )
+    landed_materials = tuple(
+        sorted(landed_list, key=lambda item: item.input.input_name.encode("utf-8"))
+    )
+    supplied_source_inputs = frozenset(
+        item.input.input_name.partition(".")[0]
+        for item in landed_materials
+        if not item.input.input_name.startswith("proc-input.")
+    )
     planned = _plan_direct_external_run(
         instance,
         accepted,
@@ -3729,6 +3801,8 @@ def _prepare_direct_external_run(
         ephemeral_spec_digest=ephemeral_spec_digest,
         all_bindings=all_bindings,
         pre_admitted_secret_plans=pre_admitted_secret_plans,
+        supplied_source_inputs=supplied_source_inputs,
+        extra_capture_contracts=initial_contracts,
     )
     if isinstance(planned, ProcedureRunStateV2):
         return planned
@@ -3737,7 +3811,39 @@ def _prepare_direct_external_run(
     external_occurrences = plan.external_occurrences
     policy_digest = plan.acquisition_policy_digest
     selection = plan.selection_decision
-    selection_digest = plan.selection_decision_digest
+    call_landed = tuple(
+        item for item in landed_materials if not item.input.input_name.startswith("proc-input.")
+    )
+    if call_landed:
+        selection = selection.model_copy(
+            update={
+                "decisions": tuple(
+                    sorted(
+                        (
+                            *selection.decisions,
+                            *(
+                                AcquisitionInputDecision(
+                                    input_name=item.input.input_name,
+                                    disposition="selected",
+                                    considered_capture_digests=(item.input.capture_digest,),
+                                    selected_capture_digests=(item.input.capture_digest,),
+                                )
+                                for item in call_landed
+                            ),
+                        ),
+                        key=lambda item: item.input_name.encode("utf-8"),
+                    )
+                )
+            }
+        )
+    selection_digest = procedure_selection_decision_digest(selection)
+    if call_landed:
+        plan = plan.model_copy(
+            update={
+                "selection_decision": selection,
+                "selection_decision_digest": selection_digest,
+            }
+        )
     plan_digest = procedure_acquisition_plan_digest(plan)
     materials = bind_accepted_state_materials(
         accepted,
@@ -3778,6 +3884,7 @@ def _prepare_direct_external_run(
             "invocation_input": invocation_input,
             "parameters": effective_parameters,
             "accepted_state_inputs": tuple(item.input for item in materials),
+            "landed_capture_inputs": tuple(item.input for item in landed_materials),
             "budget": budget,
             "hard_caps": caps,
             "actor_context": actor_context,
@@ -3795,10 +3902,37 @@ def _prepare_direct_external_run(
             "admitted_at": evaluation_time,
         }
     )
-    manifest, manifest_digest = empty_admission_material_manifest()
+    if landed_materials:
+        manifest = ProcedureAdmissionMaterialManifest(
+            members=tuple(
+                capture_admission_material_member(
+                    item.input,
+                    policy=capture_retention_policy(
+                        capture_contracts[item.input.capture_contract_digest]
+                    ),
+                    admitted_at=evaluation_time,
+                    body_digest=instance.body_store()
+                    .digest_bytes(canonical_bytes(item.material.value))
+                    .tagged,
+                )
+                for item in landed_materials
+            )
+        )
+        manifest_digest = procedure_admission_material_digest(manifest)
+    else:
+        manifest, manifest_digest = empty_admission_material_manifest()
     prepared = PreparedProcedureRun(
         admission=admission,
         accepted_state_materials=materials,
+        landed_capture_materials=landed_materials,
+        acquisition_outcomes=tuple(
+            AcquisitionInputOutcomeV1(
+                input_name=item.input.input_name,
+                disposition="selected",
+                capture_digests=(item.input.capture_digest,),
+            )
+            for item in landed_materials
+        ),
         admission_material_manifest=manifest,
         admission_material_manifest_digest=manifest_digest,
         acquisition_plan=plan,
@@ -3817,6 +3951,7 @@ def service_run_playbill_procedure(
     workspace_file_reader: WorkspaceFileReader | None = None,
     caller_rung: int | None = None,
     daemon_clock: ProcedureClockProtocol | None = None,
+    can_read_restricted: bool = True,
 ) -> ProcedureRunStateV2:
     """Run one accepted Procedure directly.
 
@@ -3938,11 +4073,14 @@ def service_run_playbill_procedure(
     acquisition_rules: Mapping[str, AcquisitionRule] | None = None
     capture_contracts: Mapping[str, CaptureContract] = {}
     try:
+        from cruxible_core.service.procedures.source_inputs import governed_source_bindings
+
         if (
             _source_input_names(accepted)
             or _provider_nodes(accepted.procedure.definition)
             or bool(spec_bindings)
             or bool(request.acquisition)
+            or bool(governed_source_bindings(accepted))
         ):
             planned = _prepare_direct_external_run(
                 instance,
@@ -3960,6 +4098,7 @@ def service_run_playbill_procedure(
                 ephemeral_spec_digest=ephemeral_spec_digest,
                 parameters=request.parameters,
                 all_bindings=spec_bindings,
+                can_read_restricted=can_read_restricted,
             )
             if isinstance(planned, ProcedureRunStateV2):
                 return planned
@@ -4044,7 +4183,28 @@ def service_run_playbill_procedure(
             ),
             proposal=ProposalTerminalEgressSink(instance=instance, accepted_mandates={}),
         )
+    direct_reservations = []
     try:
+        for item in prepared.landed_capture_materials:
+            direct_reservations.append(
+                reserve_admission_material_body(
+                    bodies=instance.body_store(),
+                    instance_id=instance.descriptor.instance_id,
+                    run_id=prepared.admission.run_id,
+                    admission_binding_digest=prepared.admission.admission_binding_digest,
+                    input_name=item.input.input_name,
+                    plane="landed_capture",
+                    content=canonical_bytes(item.material.value),
+                )
+            )
+        if direct_reservations:
+            prepared = prepared.model_copy(
+                update={
+                    "required_reservation_ids": tuple(
+                        sorted(item.reservation_id for item in direct_reservations)
+                    )
+                }
+            )
         result = service_execute_direct_procedure(
             prepared,
             accepted,
@@ -4112,6 +4272,11 @@ def service_run_playbill_procedure(
         if "current" in str(exc):
             raise ProcedureRunNotCurrent(f"{ProcedureRunNotCurrent.code}: {exc}") from exc
         raise
+    finally:
+        if direct_reservations:
+            res_store = ProcedureMaterialReservationStore(instance.body_store().reservation_root)
+            for reservation in direct_reservations:
+                res_store.release(reservation.reservation_id)
     return _state_from_records(instance, run_id=prepared.admission.run_id, receipt=result.receipt)
 
 
@@ -4868,6 +5033,45 @@ def _run_playbill_line(
                 message="The exact triggering Capture cannot be admitted as this Source input.",
                 details={"reason": str(exc), "input_name": accepted_line.line.trigger_input},
             )
+    from cruxible_core.service.procedures.source_inputs import bind_governed_source_captures
+
+    try:
+        governed_landed = bind_governed_source_captures(
+            instance,
+            procedure=accepted,
+            coordinate=coordinate,
+            contracts=capture_contracts,
+            rules=line_rules,
+            evaluation_time=evaluation_time,
+            max_bytes=budget.max_capture_bytes,
+            actor_context=actor_context.model_copy(update={"timestamp": evaluation_time}),
+            already_bound={item.input.input_name: item for item in landed_materials},
+            can_read_restricted=True,
+        )
+    except TriggerCaptureRefused as exc:
+        return _line_refusal_state(
+            accepted,
+            accepted_line,
+            coordinate=coordinate,
+            head_at_admission=head_at_admission,
+            evaluation_time=evaluation_time,
+            code=exc.refusal_code,
+            message=str(exc),
+            retryable=exc.retryable,
+            details=exc.details,
+        )
+    if governed_landed:
+        landed_materials = tuple(
+            sorted(
+                (*landed_materials, *governed_landed),
+                key=lambda item: item.input.input_name.encode("utf-8"),
+            )
+        )
+    extra_supplied = frozenset(
+        item.input.input_name.partition(".")[0]
+        for item in landed_materials
+        if not item.input.input_name.startswith("proc-input.")
+    )
     try:
         external_occurrences = _line_external_occurrences(
             accepted_line,
@@ -4876,6 +5080,7 @@ def _run_playbill_line(
             provider_runtime_operator=provider_runtime_operator,
             runtime_policy=runtime_policy,
             budget=budget,
+            extra_supplied_source_inputs=extra_supplied,
         )
         nested_secret_plans = _plan_nested_secret_plans(
             accepted_line.line.bindings,

@@ -968,11 +968,11 @@ class ProcedureRunAdmission(_StrictExecutionModel):
         if not self.plans_providers and (
             self.deployment_snapshot_digest is not None
             or self.acquisition_policy_digest is not None
+            or self.landed_capture_inputs
         ):
             raise ValueError("a direct run without Provider occurrences binds no deployment")
         if (
-            self.landed_capture_inputs
-            or self.exhaust_inputs
+            self.exhaust_inputs
             or self.selection_receipt_digest is not None
             or self.sensitivity_policy_digest is not None
             or self.taint_labels
@@ -3647,11 +3647,6 @@ class ProcedureExecutor:
                 taint_labels=(TAINT_ACCEPTED_STATE,),
             )
         for landed in prepared.landed_capture_materials:
-            # A landed Capture is one capture output, <alias>.<field>; the
-            # substituted call's alias holds its value.
-            name = landed.input.input_name.partition(".")[0]
-            state.outputs[name] = normalize_canonical(landed.material.value)
-            state.capture_bytes += len(canonical_bytes(landed.material.value))
             tokens = {
                 admitted_capture_token(landed.input.capture_digest),
                 policy_token(landed.input.capture_contract_digest),
@@ -3668,7 +3663,10 @@ class ProcedureExecutor:
                     else envelope.producer_receipt_digest
                 )
             )
-            state.provenance[name] = AliasProvenanceV1(whole=frozenset(tokens))
+            state.capture_bytes += len(canonical_bytes(landed.material.value))
+            state.capture_contracts[landed.input.capture_digest] = (
+                landed.input.capture_contract_digest
+            )
             contract = self.capture_contracts.get(landed.input.capture_contract_digest)
             state.facts[landed.input.capture_digest] = DependencyEvidenceFactsV1(
                 selector_privacy=(
@@ -3680,6 +3678,24 @@ class ProcedureExecutor:
                 provenance_grade=landed.material.provenance_grade,
                 acquisition_input_name=landed.input.input_name,
             )
+            if landed.input.input_name.startswith("proc-input."):
+                # Top-level capture<K> supplied in Procedure.input for direct runs:
+                # bind provenance under the synthetic input alias without colliding with steps.
+                field_name = landed.input.input_name.removeprefix("proc-input.").partition(".")[0]
+                alias_key = f"__input__:{field_name}"
+                existing_prov = state.provenance.get(alias_key)
+                merged_whole = (
+                    existing_prov.whole | frozenset(tokens)
+                    if existing_prov is not None
+                    else frozenset(tokens)
+                )
+                state.provenance[alias_key] = AliasProvenanceV1(whole=merged_whole)
+                continue
+            # A landed Capture is one capture output, <alias>.<field>; the
+            # substituted call's alias holds its value.
+            name = landed.input.input_name.partition(".")[0]
+            state.outputs[name] = normalize_canonical(landed.material.value)
+            state.provenance[name] = AliasProvenanceV1(whole=frozenset(tokens))
         for exhaust in prepared.exhaust_materials:
             digest = run_input_digest(exhaust.input)
             name = exhaust.input.input_name
@@ -3932,7 +3948,33 @@ class ProcedureExecutor:
             elif isinstance(node, CallNode):
                 for name in node.captures:
                     nodes[f"{node.as_}.{name}"] = (node, name)
+        in_capture_fields: dict[str, tuple[str, bool]] = {}
+        if self.contract_resolver is not None:
+            from cruxible_client.contracts.shapes import contract_ref_for_identity
+
+            in_contract = self.contract_resolver(
+                contract_ref_for_identity(accepted.procedure.definition.contract_in.target)
+            )
+            if in_contract is not None:
+                in_capture_fields = _capture_input_fields(in_contract)
         for run_input in admission.run_inputs:
+            if isinstance(run_input, LandedCaptureRunInputV1) and run_input.input_name.startswith(
+                "proc-input."
+            ):
+                field_name = run_input.input_name.removeprefix("proc-input.").partition(".")[0]
+                slot = in_capture_fields.get(field_name)
+                captured = self.capture_contracts.get(run_input.capture_contract_digest)
+                if (
+                    slot is None
+                    or captured is None
+                    or (slot[0] != ANY_CAPTURE_KIND and captured.identity.name != slot[0])
+                ):
+                    raise ProcedureBoundaryRefused(
+                        "input_material_mismatch",
+                        f"Admitted input {run_input.input_name!r} does not match a declared "
+                        "Procedure capture input.",
+                    )
+                continue
             found = nodes.get(run_input.input_name)
             if found is None:
                 raise ProcedureBoundaryRefused(
@@ -4724,6 +4766,24 @@ class ProcedureExecutor:
                 state, node.as_, _node_policy_tokens(node, self.references) | state.control
             )
             return
+        if self.plan is not None:
+            ann = getattr(self.plan.definition, "annotations", None)
+            meta = ann.get("cruxible_pipeline_v1") if isinstance(ann, Mapping) else None
+            raw_bindings = meta.get("source_bindings") if isinstance(meta, Mapping) else None
+            if isinstance(raw_bindings, list | tuple):
+                for entry in raw_bindings:
+                    if (
+                        isinstance(entry, Mapping)
+                        and entry.get("source_class") in {"snapshot", "remote"}
+                        and isinstance(entry.get("output_key"), str)
+                        and entry["output_key"].partition(".")[0] == node.as_
+                    ):
+                        raise _RunRefusal(
+                            "source_acquisition_unavailable",
+                            f"Governed {entry.get('source_class')} source binding "
+                            f"{node.as_!r} was not bound at admission.",
+                            node_id=node.node_id,
+                        )
         if not admission.plans_providers:
             raise _RunRefusal(
                 "provider_acquisition_plan_required",
@@ -8625,6 +8685,8 @@ def _referenced_aliases(value: object) -> frozenset[str]:
         if isinstance(item, str):
             if item.startswith(_STEP_PREFIX):
                 found.add(item[len(_STEP_PREFIX) :].split(".")[0])
+            elif item.startswith("$input."):
+                found.add("__input__:" + item[len("$input.") :].split(".")[0])
             return
         if isinstance(item, list | tuple):
             for member in item:

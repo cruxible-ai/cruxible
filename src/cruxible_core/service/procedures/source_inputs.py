@@ -1,0 +1,1457 @@
+"""Typed admission bridge from governed SourceRegistrations to Procedure Capture inputs (F6.4).
+
+Supports all three governed ``SourceRegistration`` classes:
+- ``workspace``: materialized via the daemon's ``WorkspaceFileReader`` (or natively
+  via ``workspace.file@1`` in pipeline Procedures).
+- ``snapshot``: materialized directly from universal CAS (``spec.body_digest``) with
+  full digest, length, budget, materialization, freshness, and access verification.
+- ``remote``: admitted via ``service_admit_source_capture`` with origin, freshness,
+  materialization, budget, and access verification, and resolved O(1) at Procedure/Line
+  admission from the indexed ``produced_capture`` journal.
+
+All three classes produce ``observed`` Captures that flow into pure reducers producing
+``derived`` Captures, strictly preserving the derived-Claim law.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+from collections.abc import Mapping, MutableMapping
+from datetime import datetime, timedelta
+from typing import Any, Literal
+from urllib.parse import urlsplit
+
+from cruxible_client.contracts.artifacts import ArtifactIdentity
+from cruxible_client.contracts.canonical import Sha256Value, typed_digest
+from cruxible_client.contracts.capture_reads import CaptureReadRequest
+from cruxible_client.contracts.captures import (
+    CanonicalDuration,
+    CaptureContractAny,
+    CaptureEnvelope,
+    CaptureEnvelopeAny,
+    CaptureEnvelopeV1,
+    CaptureRunCoordinateV1,
+    capture_body_access,
+    capture_components,
+    capture_contract_digest,
+    capture_contract_path,
+    capture_digest,
+    capture_retention_policy,
+    parse_capture_contract,
+    parse_capture_envelope,
+    render_capture_envelope,
+)
+from cruxible_client.contracts.errors import CasError, CruxibleError
+from cruxible_client.contracts.procedures.acquisition_rules import (
+    AcquisitionRule,
+    LineAcquisitionRule,
+    resolve_acquisition_rules,
+)
+from cruxible_client.contracts.procedures.artifacts import AcceptedProcedure
+from cruxible_client.contracts.procedures.models import CallNode
+from cruxible_client.contracts.procedures.results import ProcedureAdmissionRefusalCode
+from cruxible_client.contracts.procedures.windows import TriggerEventReference
+from cruxible_client.contracts.projection import AcceptedCoordinate
+from cruxible_client.contracts.shapes import Contract
+from cruxible_client.contracts.source_references import (
+    EvidenceCommitment,
+    ExternalSourceReference,
+)
+from cruxible_client.contracts.sources import (
+    WORKSPACE_ROOT_DEFAULT,
+    RemoteSourceSpec,
+    SnapshotSourceSpec,
+    SourceCaptureAdmissionRequest,
+    SourceCaptureAdmissionResult,
+    SourceRegistration,
+    WorkspaceSourceSpec,
+    validate_remote_uri,
+)
+from cruxible_client.contracts.temporal import (
+    ensure_utc,
+    format_datetime,
+    parse_iso_duration_microseconds,
+)
+from cruxible_client.contracts.workspace_file import WorkspaceFileSourceRequestV2
+from cruxible_core.documents.workspace_file import WorkspaceFileReader, WorkspaceFileReadRefused
+from cruxible_core.errors import RequestRefusedError
+from cruxible_core.exhaust import ProcedureExhaustWriter
+from cruxible_core.governance.actor_context import GovernedActorContext
+from cruxible_core.indexes.projection import AcceptedProjectionCoordinate
+from cruxible_core.procedures.acquisition import (
+    ACQUISITION_STALE,
+    ProcedureCaptureMaterialV1,
+    capture_provenance_grade,
+    capture_selection_failure,
+)
+from cruxible_core.procedures.execution import (
+    LandedCaptureRunMaterialV1,
+    _capture_input_fields,
+)
+from cruxible_core.procedures.input_planes import LandedCaptureRunInputV1
+from cruxible_core.procedures.reference_binding import resolved_pin
+from cruxible_core.runtime.instance import PlaybillInstance
+from cruxible_core.service.discovery.source_reads import source_by_id
+from cruxible_core.service.evidence.capture_reads import service_read_playbill_capture
+from cruxible_core.service.procedures.resolution_contracts import (
+    TriggerCaptureRefused,
+    capture_contract_name,
+)
+from cruxible_core.storage.cas import BodyAccessContext
+
+
+def _uri_origin(uri: str) -> str:
+    """Extract canonical ``scheme://host[:port]`` origin from a validated remote URI."""
+
+    parts = urlsplit(uri)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = parts.port
+    default_port = {"http": 80, "https": 443}.get(scheme)
+    if port is not None and port != default_port:
+        return f"{scheme}://{host}:{port}"
+    return f"{scheme}://{host}"
+
+
+def _origin_digest(origin: str) -> str:
+    """Canonical sha256 digest of a remote origin (keeps raw URLs out of coordinates)."""
+
+    return typed_digest(Sha256Value, "cruxible-source-origin-v1", {"origin": origin}).tagged
+
+
+def _uri_digest(uri: str) -> str:
+    """Canonical sha256 digest of a validated remote URI."""
+
+    return typed_digest(Sha256Value, "cruxible-source-uri-v1", {"uri": uri}).tagged
+
+
+def _binding_digest(*, actor_id: str, coordinate: AcceptedCoordinate, source_id: str) -> str:
+    return typed_digest(
+        Sha256Value,
+        "cruxible-source-admission-binding-v1",
+        {
+            "actor_id": actor_id,
+            "generation_root": coordinate.generation_root,
+            "source_id": source_id,
+        },
+    ).tagged
+
+
+def _resolve_live_source(
+    instance: PlaybillInstance,
+    source_id: str,
+    *,
+    coordinate: AcceptedProjectionCoordinate,
+) -> tuple[SourceRegistration, str]:
+    found = source_by_id(instance, coordinate, source_id=source_id, include_retired=True)
+    if found is None:
+        raise RequestRefusedError(
+            "cruxible.source.not_found",
+            f"Governed SourceRegistration {source_id!r} does not exist at this coordinate.",
+            repair=f"Register Source:{source_id} before admitting captures from it.",
+        )
+    source, digest = found
+    if source.lifecycle.state != "live":
+        raise RequestRefusedError(
+            "cruxible.source.retired",
+            f"Governed SourceRegistration {source_id!r} is retired and cannot supply observations.",
+            repair=f"Use a live SourceRegistration instead of retired Source:{source_id}.",
+        )
+    return source, digest
+
+
+def _resolve_capture_contract(
+    instance: PlaybillInstance,
+    name: str,
+    *,
+    coordinate: AcceptedProjectionCoordinate,
+) -> tuple[CaptureContractAny, str]:
+    clean = name.removeprefix("CaptureContract:")
+    path = capture_contract_path(clean)
+    try:
+        raw = instance.blob_at(coordinate.git_oid, path)
+    except (KeyError, OSError, ValueError) as exc:
+        raise RequestRefusedError(
+            "cruxible.capture_contract.not_found",
+            f"CaptureContract {clean!r} is not accepted at this coordinate.",
+            repair=f"Author and accept CaptureContract:{clean} first.",
+        ) from exc
+    if raw is None:
+        raise RequestRefusedError(
+            "cruxible.capture_contract.not_found",
+            f"CaptureContract {clean!r} is not accepted at this coordinate.",
+            repair=f"Author and accept CaptureContract:{clean} first.",
+        )
+    contract = parse_capture_contract(raw, path=path)
+    if contract.lifecycle.state != "live":
+        raise RequestRefusedError(
+            "cruxible.capture_contract.retired",
+            f"CaptureContract {clean!r} is retired.",
+            repair=f"Use a live CaptureContract instead of {clean!r}.",
+        )
+    return contract, capture_contract_digest(contract).tagged
+
+
+def _check_contract_admissible(
+    contract: CaptureContractAny,
+    *,
+    can_read_restricted: bool,
+) -> tuple[str, str, Literal["exact", "attested_only"]]:
+    if capture_retention_policy(contract).body_retention == "never_materialize":
+        raise RequestRefusedError(
+            "cruxible.source.materialization_forbidden",
+            f"CaptureContract {contract.identity.name!r} declares body_retention="
+            "'never_materialize' and cannot materialize source bytes for downstream reducers.",
+            repair="Use a CaptureContract that permits body materialization.",
+        )
+    if contract.epistemic_grade == "derived":
+        raise RequestRefusedError(
+            "cruxible.source.derived_contract_forbidden",
+            f"CaptureContract {contract.identity.name!r} declares epistemic_grade='derived'; "
+            "external source observations must use an observed CaptureContract so derived Claims "
+            "come only from pure reducers.",
+            repair="Bind an observed CaptureContract for external source inputs.",
+        )
+    if capture_body_access(contract) != "open" and not can_read_restricted:
+        raise RequestRefusedError(
+            "cruxible.source.access_denied",
+            f"CaptureContract {contract.identity.name!r} declares restricted body access.",
+            repair="Use a credential permitted to read restricted Capture bodies.",
+        )
+    components = capture_components(contract)
+    if not components.coordinate_schema_pins or not components.selector_schema_pins:
+        raise RequestRefusedError(
+            "cruxible.source.contract_incompatible",
+            f"CaptureContract {contract.identity.name!r} declares no external coordinate/selector "
+            "schemas and cannot carry an external source observation.",
+            repair=(
+                "Use an external CaptureContract shape (for example http_response or foreign_span)."
+            ),
+        )
+    coord_type = components.coordinate_schema_pins[0].target.name
+    sel_type = components.selector_schema_pins[0].target.name
+    replayability: Literal["exact", "attested_only"] = (
+        "exact" if getattr(contract, "replay", "attested_only") == "exact" else "attested_only"
+    )
+    return coord_type, sel_type, replayability
+
+
+def _build_source_capture_envelope(
+    instance: PlaybillInstance,
+    *,
+    source: SourceRegistration,
+    src_digest: str,
+    contract: CaptureContractAny,
+    contract_digest: str,
+    logical_source: str,
+    body_digest: str,
+    byte_length: int,
+    observed_at: datetime,
+    coordinate: AcceptedCoordinate,
+    actor_id: str,
+    coord_type: str,
+    sel_type: str,
+    replayability: Literal["exact", "attested_only"],
+    extra_coordinate: Mapping[str, Any] | None = None,
+) -> tuple[CaptureEnvelopeV1, str]:
+    binding = _binding_digest(actor_id=actor_id, coordinate=coordinate, source_id=source.source_id)
+    coord_payload: dict[str, Any] = {
+        "source_id": source.source_id,
+        "source_class": source.source_class,
+        "source_digest": src_digest,
+        "body_digest": body_digest,
+        "byte_length": byte_length,
+        **(dict(extra_coordinate) if extra_coordinate else {}),
+    }
+    selector_payload: dict[str, Any] = {
+        "source_id": source.source_id,
+        "logical_source": logical_source,
+    }
+    receipt_digest = typed_digest(
+        Sha256Value,
+        "cruxible-governed-source-capture-receipt-v1",
+        {
+            "actor_id": actor_id,
+            "body_digest": body_digest,
+            "byte_length": byte_length,
+            "capture_contract_digest": contract_digest,
+            "coordinate": coord_payload,
+            "logical_source": logical_source,
+            "observed_at": format_datetime(observed_at),
+            "source_digest": src_digest,
+            "source_id": source.source_id,
+        },
+    ).tagged
+    envelope = CaptureEnvelopeV1(
+        capture_contract_digest=contract_digest,
+        source=ExternalSourceReference(
+            source_identity=logical_source,
+            producer_binding_digest=binding,
+            coordinate_type=coord_type,
+            coordinate=coord_payload,
+            selector_type=sel_type,
+            selector=selector_payload,
+            replayability=replayability,
+        ),
+        commitment=EvidenceCommitment(
+            digest_kind="exact_bytes",
+            digest=body_digest,
+            byte_length=byte_length,
+            materialization="cas",
+        ),
+        run_coordinate=CaptureRunCoordinateV1(
+            run_kind="provider",
+            run_id=f"source:{source.source_id}",
+            bound_generation=coordinate.generation_root,
+            executable_identity=contract.identity,
+            executable_digest=contract_digest,
+        ),
+        run_receipt_digest=receipt_digest,
+        producer=ArtifactIdentity(kind="Principal", name=actor_id),
+        producer_binding_digest=binding,
+        observed_at=observed_at,
+    )
+    rendered = render_capture_envelope(envelope)
+    stored = instance.body_store().store(rendered)
+    expected = capture_digest(envelope).tagged
+    if stored.digest != expected:
+        raise CasError("Capture envelope CAS digest did not reproduce")
+    return envelope, expected
+
+
+def _snapshot_observed_at(
+    instance: PlaybillInstance,
+    *,
+    coordinate: AcceptedProjectionCoordinate,
+    evaluation_time: datetime,
+) -> datetime:
+    """Deterministic observation timestamp for a governed static snapshot Source."""
+
+    try:
+        accepted_at = instance.accepted_evaluation_time(coordinate.git_oid)
+    except (CruxibleError, OSError, ValueError):
+        return evaluation_time
+    return min(ensure_utc(accepted_at), evaluation_time)
+
+
+def service_admit_source_capture(
+    instance: PlaybillInstance,
+    source_id: str,
+    request: SourceCaptureAdmissionRequest,
+    *,
+    actor_context: GovernedActorContext,
+    evaluation_time: datetime,
+    workspace_file_reader: WorkspaceFileReader | None = None,
+    can_read_restricted: bool = False,
+) -> SourceCaptureAdmissionResult:
+    """Admit one verified external observation under a live governed SourceRegistration.
+
+    Enforces live source status, CaptureContract materialization/epistemic-grade/budget
+    laws, origin matching for remote Sources, workspace containment for workspace Sources,
+    CAS integrity for snapshot Sources, freshness (``max_age``), and body access checks.
+    Stores the Capture envelope and bytes in CAS and appends a durable ``produced_capture``
+    journal record so Triggers and ``source_input`` Lines discover it automatically.
+    """
+
+    from cruxible_core.service.procedures.procedure_runs import (
+        PROCEDURE_RUN_FENCING_TOKEN,
+        _activate_writer,
+        _journal_for_write,
+        _stream,
+    )
+
+    instance.require_writable()
+    evaluation_time = ensure_utc(evaluation_time)
+    coordinate = instance.accepted_coordinate()
+    public_coordinate = AcceptedCoordinate.from_internal(coordinate)
+    source, src_digest = _resolve_live_source(instance, source_id, coordinate=coordinate)
+    contract, contract_digest = _resolve_capture_contract(
+        instance, request.capture_contract, coordinate=coordinate
+    )
+    coord_type, sel_type, replayability = _check_contract_admissible(
+        contract, can_read_restricted=can_read_restricted
+    )
+    logical_source = (request.logical_source or source.source_id).strip()
+    if not logical_source:
+        raise RequestRefusedError(
+            "cruxible.source.invalid_logical_source",
+            "logical_source must be non-empty.",
+            repair="Provide a non-empty logical_source or omit it to use source_id.",
+        )
+    max_bytes = contract.selection_budget.max_bytes
+    bodies = instance.body_store()
+    extra_coord: dict[str, Any] = {}
+    body_digest: str
+    raw_len: int
+    observed_at: datetime
+
+    if isinstance(source.spec, SnapshotSourceSpec):
+        try:
+            raw = bodies.read(
+                source.spec.body_digest,
+                access=BodyAccessContext(
+                    principal_id=actor_context.actor_id,
+                    can_read_body=True,
+                    can_read_restricted=can_read_restricted,
+                ),
+            )
+        except (CasError, OSError, ValueError) as exc:
+            raise RequestRefusedError(
+                "cruxible.source.snapshot_unavailable",
+                f"Snapshot Source {source_id!r} body {source.spec.body_digest} is unavailable "
+                f"or failed integrity verification: {exc}",
+                repair="Restore the snapshot CAS body or register a new snapshot Source.",
+            ) from exc
+        if len(raw) != source.spec.byte_length:
+            raise RequestRefusedError(
+                "cruxible.source.snapshot_corrupt",
+                f"Snapshot Source {source_id!r} body length {len(raw)} differs from governed "
+                f"byte_length {source.spec.byte_length}.",
+                repair="Restore the snapshot CAS body or register a new snapshot Source.",
+            )
+        if request.content_base64 is not None:
+            try:
+                supplied = base64.b64decode(request.content_base64, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise RequestRefusedError(
+                    "cruxible.source.invalid_content",
+                    f"content_base64 is not valid base64: {exc}",
+                    repair="Pass valid base64 content or omit content_base64 for snapshot sources.",
+                ) from exc
+            if bodies.digest_bytes(supplied).tagged != source.spec.body_digest:
+                raise RequestRefusedError(
+                    "cruxible.source.snapshot_digest_mismatch",
+                    f"Supplied bytes do not match snapshot Source {source_id!r} governed "
+                    f"body_digest {source.spec.body_digest}.",
+                    repair="Omit content_base64 for snapshot sources or supply the exact bytes.",
+                )
+        if len(raw) > max_bytes:
+            raise RequestRefusedError(
+                "cruxible.source.over_budget",
+                f"Snapshot Source {source_id!r} is {len(raw)} bytes, exceeding "
+                f"CaptureContract {contract.identity.name!r} max_bytes={max_bytes}.",
+                repair="Raise the CaptureContract selection_budget.max_bytes or trim the snapshot.",
+            )
+        body_digest = source.spec.body_digest
+        raw_len = len(raw)
+        observed_at = (
+            request.observed_at
+            if request.observed_at is not None
+            else _snapshot_observed_at(
+                instance, coordinate=coordinate, evaluation_time=evaluation_time
+            )
+        )
+        if source.spec.label is not None:
+            extra_coord["label"] = source.spec.label
+
+    elif isinstance(source.spec, WorkspaceSourceSpec):
+        if workspace_file_reader is None:
+            raise RequestRefusedError(
+                "cruxible.source.workspace_unavailable",
+                f"Workspace Source {source_id!r} requires an attached authorized workspace root.",
+                repair="Attach the workspace root before admitting workspace source captures.",
+            )
+        effective_workspace = (
+            request.workspace
+            if request.workspace is not None
+            else (source.spec.root if source.spec.root != WORKSPACE_ROOT_DEFAULT else None)
+        )
+        try:
+            authored_ws_req = WorkspaceFileSourceRequestV2(
+                relative_path=source.spec.path,
+                logical_source=logical_source,
+                workspace=effective_workspace,
+                coordinate_type=coord_type,
+                coordinate={
+                    "source_id": source.source_id,
+                    "workspace_root": source.spec.root,
+                    "workspace_path": source.spec.path,
+                },
+                selector_type=sel_type,
+                selector={
+                    "source_id": source.source_id,
+                    "logical_source": logical_source,
+                },
+            )
+            executed_ws_req = workspace_file_reader.resolve(authored_ws_req)
+            admission_digest = _binding_digest(
+                actor_id=actor_context.actor_id,
+                coordinate=public_coordinate,
+                source_id=source.source_id,
+            )
+            derived_req_digest = typed_digest(
+                Sha256Value,
+                "cruxible-source-workspace-read-request-v1",
+                executed_ws_req.model_dump(mode="json"),
+            ).tagged
+            read = workspace_file_reader.read(
+                executed_ws_req,
+                run_id=f"SRC-{source.source_id}",
+                admission_binding_digest=admission_digest,
+                occurrence_path=f"source:{source.source_id}",
+                policy_coordinate=public_coordinate,
+                resolved_max_bytes=max_bytes,
+                derived_request_digest=derived_req_digest,
+                read_at=evaluation_time,
+            )
+        except WorkspaceFileReadRefused as exc:
+            raise RequestRefusedError(
+                "cruxible.source.workspace_read_refused",
+                str(exc),
+                repair="Ensure the Source path is a regular file inside an authorized root.",
+            ) from exc
+        assert isinstance(read.provider_input, Mapping)
+        raw_b64 = read.provider_input.get("bytes")
+        assert isinstance(raw_b64, str)
+        raw = base64.b64decode(raw_b64, validate=True)
+        if len(raw) > max_bytes:
+            raise RequestRefusedError(
+                "cruxible.source.over_budget",
+                f"Workspace Source {source_id!r} exceeds CaptureContract max_bytes={max_bytes}.",
+                repair="Raise CaptureContract selection_budget.max_bytes or narrow the file.",
+            )
+        stored_body = bodies.store(raw)
+        body_digest = stored_body.digest
+        raw_len = len(raw)
+        observed_at = request.observed_at if request.observed_at is not None else evaluation_time
+        extra_coord["workspace_root"] = source.spec.root
+        extra_coord["workspace_path"] = source.spec.path
+
+    else:
+        assert isinstance(source.spec, RemoteSourceSpec)
+        if request.content_base64 is None:
+            raise RequestRefusedError(
+                "cruxible.source.content_required",
+                f"Admitting an observation for remote Source {source_id!r} requires "
+                "content_base64.",
+                repair="Supply base64-encoded observed bytes for the remote Source.",
+            )
+        try:
+            raw = base64.b64decode(request.content_base64, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise RequestRefusedError(
+                "cruxible.source.invalid_content",
+                f"content_base64 is not valid base64: {exc}",
+                repair="Supply valid base64-encoded bytes.",
+            ) from exc
+        if not raw:
+            raise RequestRefusedError(
+                "cruxible.source.empty_content",
+                f"Remote Source {source_id!r} observation must be non-empty.",
+                repair="Supply non-empty observed bytes.",
+            )
+        if len(raw) > max_bytes:
+            raise RequestRefusedError(
+                "cruxible.source.over_budget",
+                f"Remote Source {source_id!r} observation is {len(raw)} bytes, exceeding "
+                f"CaptureContract {contract.identity.name!r} max_bytes={max_bytes}.",
+                repair="Raise CaptureContract selection_budget.max_bytes or narrow the payload.",
+            )
+        effective_uri = source.spec.uri
+        if request.uri is not None:
+            try:
+                effective_uri = validate_remote_uri(request.uri)
+            except ValueError as exc:
+                raise RequestRefusedError(
+                    "cruxible.source.invalid_uri",
+                    f"Remote observation URI is invalid: {exc}",
+                    repair="Supply a valid credential-free remote URI matching Source.spec.uri.",
+                ) from exc
+            if _uri_origin(effective_uri) != _uri_origin(source.spec.uri):
+                raise RequestRefusedError(
+                    "cruxible.source.origin_mismatch",
+                    f"Remote observation URI origin {_uri_origin(effective_uri)!r} does not match "
+                    f"governed Source {source_id!r} origin {_uri_origin(source.spec.uri)!r}.",
+                    repair=(
+                        "Observe from the origin declared on the governed remote "
+                        "SourceRegistration."
+                    ),
+                )
+        stored_body = bodies.store(raw)
+        body_digest = stored_body.digest
+        raw_len = len(raw)
+        observed_at = request.observed_at if request.observed_at is not None else evaluation_time
+        extra_coord["uri_digest"] = _uri_digest(effective_uri)
+        extra_coord["origin_digest"] = _origin_digest(_uri_origin(effective_uri))
+        if source.spec.provider is not None:
+            extra_coord["provider"] = source.spec.provider
+
+    if observed_at > evaluation_time:
+        raise RequestRefusedError(
+            "cruxible.source.not_yet_observed",
+            f"Observation timestamp {format_datetime(observed_at)} is in the future "
+            f"(daemon time {format_datetime(evaluation_time)}).",
+            repair="Supply an observation timestamp at or before daemon time.",
+        )
+    if request.max_age is not None:
+        age = evaluation_time - observed_at
+        if age > timedelta(microseconds=request.max_age.microseconds):
+            raise RequestRefusedError(
+                "cruxible.source.stale",
+                f"Observation age {age.total_seconds()}s exceeds max_age "
+                f"{request.max_age.microseconds / 1_000_000}s for Source {source_id!r}.",
+                repair=f"Acquire a fresh observation for Source:{source_id}.",
+            )
+
+    envelope, cap_digest = _build_source_capture_envelope(
+        instance,
+        source=source,
+        src_digest=src_digest,
+        contract=contract,
+        contract_digest=contract_digest,
+        logical_source=logical_source,
+        body_digest=body_digest,
+        byte_length=raw_len,
+        observed_at=observed_at,
+        coordinate=public_coordinate,
+        actor_id=actor_context.actor_id,
+        coord_type=coord_type,
+        sel_type=sel_type,
+        replayability=replayability,
+        extra_coordinate=extra_coord,
+    )
+    partition = f"source:{source.source_id}"
+    run_id = f"source:{source.source_id}"
+    journal, _ = _journal_for_write(instance)
+    stream = _stream(instance)
+    _activate_writer(journal, stream, partition)
+    stored_event = ProcedureExhaustWriter(
+        journal=journal,
+        bodies=bodies,
+        fencing_token=PROCEDURE_RUN_FENCING_TOKEN,
+    ).append(
+        stream=stream,
+        partition_id=partition,
+        event_kind="produced_capture",
+        accepted_coordinate=public_coordinate,
+        definition_digest=src_digest,
+        procedure_artifact_digest=src_digest,
+        actor_context=actor_context.model_copy(update={"timestamp": evaluation_time}),
+        recorded_at=evaluation_time,
+        run_id=run_id,
+        payload={
+            "tag": "playbill-procedure-produced-capture-v1",
+            "capture_contract_digest": contract_digest,
+            "capture_digest": cap_digest,
+            "logical_source": logical_source,
+            "observed_at": format_datetime(observed_at),
+            "source_id": source.source_id,
+            "source_class": source.source_class,
+            "source_digest": src_digest,
+        },
+    )
+    event_ref = TriggerEventReference(
+        run_id=stored_event.record.run_id or run_id,
+        partition_id=stored_event.record.partition_id,
+        sequence=stored_event.record.sequence,
+        record_digest=stored_event.record_digest,
+    )
+    return SourceCaptureAdmissionResult(
+        source_id=source.source_id,
+        source_class=source.source_class,
+        source_digest=src_digest,
+        capture_digest=cap_digest,
+        capture_contract=contract.identity.name,
+        capture_contract_digest=contract_digest,
+        logical_source=logical_source,
+        byte_length=raw_len,
+        observed_at=envelope.observed_at,
+        event=event_ref,
+    )
+
+
+def governed_source_bindings(procedure: AcceptedProcedure) -> tuple[dict[str, Any], ...]:
+    """Return declared governed ``source_bindings`` from ``cruxible_pipeline_v1`` metadata."""
+
+    annotations = getattr(procedure.procedure.definition, "annotations", None)
+    if not isinstance(annotations, Mapping):
+        return ()
+    meta = annotations.get("cruxible_pipeline_v1")
+    if not isinstance(meta, Mapping):
+        return ()
+    raw = meta.get("source_bindings")
+    if not isinstance(raw, list | tuple):
+        return ()
+    return tuple(dict(item) for item in raw if isinstance(item, Mapping))
+
+
+def _effective_binding_rule(
+    rules: Mapping[str, AcquisitionRule] | None,
+    output_key: str,
+    binding: Mapping[str, Any],
+) -> AcquisitionRule:
+    existing = None if rules is None else rules.get(output_key)
+    raw_max_age = binding.get("max_age")
+    raw_origins = binding.get("origins")
+    raw_on_stale = binding.get("on_stale")
+    raw_on_unavailable = binding.get("on_unavailable")
+    raw_on_oversized = binding.get("on_oversized")
+    if existing is not None:
+        updates: dict[str, Any] = {}
+        if existing.max_age is None and isinstance(raw_max_age, str):
+            updates["max_age"] = CanonicalDuration(
+                microseconds=parse_iso_duration_microseconds(raw_max_age)
+            )
+        if existing.origins is None and isinstance(raw_origins, list | tuple) and raw_origins:
+            updates["origins"] = tuple(str(o) for o in raw_origins)
+        if existing.declared_by == "core_default":
+            if raw_on_stale in {"refuse", "omit"}:
+                updates["on_stale"] = raw_on_stale
+            if raw_on_unavailable in {"refuse", "omit"}:
+                updates["on_unavailable"] = raw_on_unavailable
+            if raw_on_oversized in {"refuse", "omit"}:
+                updates["on_oversized"] = raw_on_oversized
+        return existing.model_copy(update=updates) if updates else existing
+    decl_kwargs: dict[str, Any] = {}
+    if isinstance(raw_max_age, str):
+        decl_kwargs["max_age"] = raw_max_age
+    if isinstance(raw_origins, list | tuple) and raw_origins:
+        decl_kwargs["origins"] = tuple(str(o) for o in raw_origins)
+    if raw_on_stale in {"refuse", "omit"}:
+        decl_kwargs["on_stale"] = raw_on_stale
+    if raw_on_unavailable in {"refuse", "omit"}:
+        decl_kwargs["on_unavailable"] = raw_on_unavailable
+    if raw_on_oversized in {"refuse", "omit"}:
+        decl_kwargs["on_oversized"] = raw_on_oversized
+    line_rules = (
+        {output_key: LineAcquisitionRule.model_validate(decl_kwargs)} if decl_kwargs else {}
+    )
+    return resolve_acquisition_rules((output_key,), line_rules=line_rules)[output_key]
+
+
+def _latest_source_capture_record(
+    instance: PlaybillInstance,
+    *,
+    source_id: str,
+    logical_source: str,
+    contract_identity_qualified: str,
+    contract_digest: str,
+    evaluation_time: datetime,
+    can_read_restricted: bool,
+) -> tuple[Any, dict[str, Any]] | None:
+    """Return the latest durable ``produced_capture`` record in partition ``source:<id>``."""
+
+    from cruxible_core.exhaust.payloads import UnavailablePayload, read_payload
+    from cruxible_core.service.procedures.procedure_runs import _journal, _stream
+
+    journal, _ = _journal(instance)
+    stream = _stream(instance)
+    partition_id = f"source:{source_id}"
+    bodies = instance.body_store()
+    access = BodyAccessContext(
+        principal_id="source-input-bridge",
+        can_read_body=True,
+        can_read_restricted=can_read_restricted,
+    )
+    last_seq: int | None = None
+    while True:
+        batch = journal.index.select(
+            stream,
+            partition_id=partition_id,
+            event_kind="produced_capture",
+            last_sequence=last_seq,
+            descending=True,
+            limit=32,
+        )
+        if not batch:
+            return None
+        for rec in batch:
+            if ensure_utc(rec.record.recorded_at) > evaluation_time:
+                continue
+            payload = read_payload(bodies, rec.record.payload_digest, access=access)
+            if isinstance(payload, UnavailablePayload) or not isinstance(payload, dict):
+                continue
+            if payload.get("source_id") != source_id:
+                continue
+            if payload.get("logical_source") != logical_source:
+                continue
+            rec_cc_digest = payload.get("capture_contract_digest")
+            if not isinstance(rec_cc_digest, str):
+                continue
+            if (
+                rec_cc_digest != contract_digest
+                and capture_contract_name(instance, rec_cc_digest) != contract_identity_qualified
+            ):
+                continue
+            return rec, payload
+        if len(batch) < 32:
+            return None
+        next_seq = batch[-1].record.sequence - 1
+        if next_seq < 1:
+            return None
+        last_seq = next_seq
+
+
+def _read_verified_source_capture(
+    instance: PlaybillInstance,
+    *,
+    cap_digest: str,
+    effective_max_bytes: int,
+    actor_context: GovernedActorContext,
+    can_read_restricted: bool,
+    source_id: str | None = None,
+) -> CaptureEnvelopeV1:
+    """Read and verify CAS envelope + body integrity for an admitted governed-source Capture."""
+
+    bodies = instance.body_store()
+    access = BodyAccessContext(
+        principal_id=actor_context.actor_id,
+        can_read_body=True,
+        can_read_restricted=can_read_restricted,
+    )
+    try:
+        raw_env = bodies.read(cap_digest, access=access)
+        parsed = parse_capture_envelope(raw_env)
+    except (CasError, CruxibleError, OSError, ValueError) as exc:
+        raise TriggerCaptureRefused(
+            "trigger_capture_unavailable",
+            f"Admitted observation {cap_digest} is unavailable or corrupt: {exc}",
+        ) from exc
+    if not isinstance(parsed, CaptureEnvelopeV1):
+        raise TriggerCaptureRefused(
+            "trigger_capture_invalid",
+            f"Admitted source observation {cap_digest} has unexpected envelope format.",
+        )
+    if capture_digest(parsed).tagged != cap_digest:
+        raise TriggerCaptureRefused(
+            "trigger_capture_invalid",
+            f"Admitted observation {cap_digest} envelope digest does not reproduce.",
+        )
+    if parsed.commitment.materialization != "cas":
+        raise TriggerCaptureRefused(
+            "trigger_capture_unavailable",
+            f"Admitted observation {cap_digest} body is not materialized in CAS.",
+        )
+    if (
+        parsed.commitment.byte_length is not None
+        and parsed.commitment.byte_length > effective_max_bytes
+    ):
+        raise TriggerCaptureRefused(
+            "trigger_capture_over_budget",
+            f"Observation {cap_digest} exceeds max_bytes={effective_max_bytes}.",
+        )
+    try:
+        raw_body = bodies.read(parsed.commitment.digest, access=access)
+    except (CasError, CruxibleError, OSError, ValueError) as exc:
+        raise TriggerCaptureRefused(
+            "trigger_capture_unavailable",
+            f"Admitted observation {cap_digest} body {parsed.commitment.digest} is unavailable.",
+        ) from exc
+    if len(raw_body) > effective_max_bytes:
+        raise TriggerCaptureRefused(
+            "trigger_capture_over_budget",
+            f"Observation {cap_digest} body ({len(raw_body)} bytes) exceeds "
+            f"max_bytes={effective_max_bytes}.",
+        )
+    if parsed.commitment.byte_length is not None and len(raw_body) != parsed.commitment.byte_length:
+        raise TriggerCaptureRefused(
+            "trigger_capture_invalid",
+            f"Admitted observation {cap_digest} body length does not match commitment.",
+        )
+    if bodies.digest_bytes(raw_body).tagged != parsed.commitment.digest:
+        raise TriggerCaptureRefused(
+            "trigger_capture_invalid",
+            f"Admitted observation {cap_digest} body digest does not reproduce.",
+        )
+    if source_id is not None and parsed.run_coordinate.run_id != f"source:{source_id}":
+        raise TriggerCaptureRefused(
+            "trigger_capture_forbidden",
+            f"Admitted observation {cap_digest} does not belong to Source:{source_id}.",
+        )
+    return parsed
+
+
+def _verify_remote_envelope_origin(
+    envelope: Any,
+    *,
+    source_id: str,
+    expected_origin: str,
+) -> None:
+    """Fail closed unless an external Capture envelope carries the remote Source's exact origin."""
+
+    if not isinstance(envelope.source, ExternalSourceReference) or not isinstance(
+        envelope.source.coordinate, Mapping
+    ):
+        raise TriggerCaptureRefused(
+            "trigger_capture_forbidden",
+            f"Observation for remote Source {source_id!r} lacks external origin metadata.",
+        )
+    expected_digest = _origin_digest(expected_origin)
+    actual_digest = envelope.source.coordinate.get("origin_digest")
+    if isinstance(actual_digest, str) and actual_digest == expected_digest:
+        return
+    raise TriggerCaptureRefused(
+        "trigger_capture_forbidden",
+        f"Observation origin digest {actual_digest!r} does not match governed remote "
+        f"Source {source_id!r} origin {expected_origin!r}.",
+    )
+
+
+def bind_governed_source_captures(
+    instance: PlaybillInstance,
+    *,
+    procedure: AcceptedProcedure,
+    coordinate: AcceptedProjectionCoordinate,
+    contracts: MutableMapping[str, CaptureContractAny],
+    rules: Mapping[str, AcquisitionRule] | None,
+    evaluation_time: datetime,
+    max_bytes: int,
+    actor_context: GovernedActorContext,
+    already_bound: Mapping[str, LandedCaptureRunMaterialV1] | None = None,
+    can_read_restricted: bool = True,
+) -> tuple[LandedCaptureRunMaterialV1, ...]:
+    """Bind governed ``snapshot`` and ``remote`` ``SourceRegistration`` inputs for one run.
+
+    Runs at admission time in both ``service_run_playbill_line`` and direct Procedure runs.
+    Enforces live ``SourceRegistration`` status, CAS/materialization integrity, budget,
+    origin containment, freshness (``max_age``), and body access checks.
+    """
+
+    bindings = governed_source_bindings(procedure)
+    if not bindings:
+        return ()
+    already = {} if already_bound is None else dict(already_bound)
+    public_coordinate = AcceptedCoordinate.from_internal(coordinate)
+    nodes_by_alias: dict[str, CallNode] = {
+        node.as_: node
+        for node in procedure.procedure.definition.nodes
+        if isinstance(node, CallNode) and node.as_ is not None
+    }
+    bound_materials: list[LandedCaptureRunMaterialV1] = []
+    for binding in bindings:
+        source_class = binding.get("source_class")
+        if source_class not in {"workspace", "snapshot", "remote"}:
+            continue
+        output_key = str(binding.get("output_key", ""))
+        if not output_key:
+            continue
+        source_id = str(binding.get("source_id", ""))
+        if source_class == "workspace":
+            # Workspace sources are acquired by workspace.file@1; still verify the
+            # governed SourceRegistration remains live at the run's coordinate.
+            try:
+                ws_source, _ws_digest = _resolve_live_source(
+                    instance, source_id, coordinate=coordinate
+                )
+            except RequestRefusedError as exc:
+                raise TriggerCaptureRefused("trigger_capture_unavailable", str(exc)) from exc
+            if ws_source.source_class != "workspace":
+                raise TriggerCaptureRefused(
+                    "trigger_capture_invalid",
+                    f"Source:{source_id} changed source_class from 'workspace' to "
+                    f"{ws_source.source_class!r}; re-author the pipeline for the new source class.",
+                )
+            continue
+        alias, _, capture_field = output_key.partition(".")
+        node = nodes_by_alias.get(alias)
+        if node is None or capture_field not in getattr(node, "captures", {}):
+            raise TriggerCaptureRefused(
+                "trigger_capture_invalid",
+                f"governed source binding {output_key!r} does not match a CallNode capture output",
+            )
+        contract_pin = resolved_pin(procedure, node.captures[capture_field])
+        contract = contracts.get(contract_pin.artifact_digest)
+        if contract is None:
+            raise TriggerCaptureRefused(
+                "trigger_capture_invalid",
+                f"exact accepted CaptureContract missing for source binding {output_key!r}",
+            )
+        try:
+            source, src_digest = _resolve_live_source(instance, source_id, coordinate=coordinate)
+            coord_type, sel_type, replayability = _check_contract_admissible(
+                contract, can_read_restricted=can_read_restricted
+            )
+        except RequestRefusedError as exc:
+            refusal_code: ProcedureAdmissionRefusalCode = (
+                "trigger_capture_forbidden"
+                if exc.error_code
+                in {
+                    "cruxible.source.materialization_forbidden",
+                    "cruxible.source.access_denied",
+                }
+                else "trigger_capture_unavailable"
+            )
+            raise TriggerCaptureRefused(refusal_code, str(exc)) from exc
+        if source.source_class != source_class:
+            raise TriggerCaptureRefused(
+                "trigger_capture_invalid",
+                f"Source:{source_id} changed source_class from {source_class!r} to "
+                f"{source.source_class!r}; re-author the pipeline for the new source class.",
+            )
+        rule = _effective_binding_rule(rules, output_key, binding)
+        if output_key in already:
+            # Already bound via trigger_input: still enforce live SourceRegistration + origin law.
+            if isinstance(source.spec, RemoteSourceSpec):
+                expected_origin = _uri_origin(source.spec.uri)
+                if rule.origins is not None and expected_origin not in rule.origins:
+                    raise TriggerCaptureRefused(
+                        "trigger_capture_forbidden",
+                        f"Governed remote Source {source_id!r} origin {expected_origin!r} is "
+                        f"outside permitted origins {rule.origins!r}.",
+                    )
+                _verify_remote_envelope_origin(
+                    already[output_key].material.envelope,
+                    source_id=source_id,
+                    expected_origin=expected_origin,
+                )
+            continue
+        logical_source = str(binding.get("logical_source") or source.source_id)
+        effective_max_bytes = min(max_bytes, contract.selection_budget.max_bytes)
+
+        if isinstance(source.spec, SnapshotSourceSpec):
+            bodies = instance.body_store()
+            try:
+                raw = bodies.read(
+                    source.spec.body_digest,
+                    access=BodyAccessContext(
+                        principal_id=actor_context.actor_id,
+                        can_read_body=True,
+                        can_read_restricted=can_read_restricted,
+                    ),
+                )
+            except (CasError, OSError, ValueError) as exc:
+                raise TriggerCaptureRefused(
+                    "trigger_capture_unavailable",
+                    f"Snapshot Source {source_id!r} body {source.spec.body_digest} is unavailable.",
+                ) from exc
+            if len(raw) != source.spec.byte_length:
+                raise TriggerCaptureRefused(
+                    "trigger_capture_invalid",
+                    f"Snapshot Source {source_id!r} byte length mismatch.",
+                )
+            if len(raw) > effective_max_bytes:
+                raise TriggerCaptureRefused(
+                    "trigger_capture_over_budget",
+                    f"Snapshot Source {source_id!r} ({len(raw)} bytes) exceeds effective budget "
+                    f"({effective_max_bytes} bytes).",
+                )
+            observed_at = _snapshot_observed_at(
+                instance, coordinate=coordinate, evaluation_time=evaluation_time
+            )
+            extra = {"label": source.spec.label} if source.spec.label is not None else None
+            envelope, cap_digest = _build_source_capture_envelope(
+                instance,
+                source=source,
+                src_digest=src_digest,
+                contract=contract,
+                contract_digest=contract_pin.artifact_digest,
+                logical_source=logical_source,
+                body_digest=source.spec.body_digest,
+                byte_length=len(raw),
+                observed_at=observed_at,
+                coordinate=public_coordinate,
+                actor_id=actor_context.actor_id,
+                coord_type=coord_type,
+                sel_type=sel_type,
+                replayability=replayability,
+                extra_coordinate=extra,
+            )
+            failure = capture_selection_failure(rule, envelope, evaluation_time=evaluation_time)
+            if failure is not None:
+                raise TriggerCaptureRefused(
+                    "trigger_capture_stale"
+                    if failure == ACQUISITION_STALE
+                    else "trigger_capture_forbidden",
+                    f"Snapshot Source {source_id!r} observation is stale or forbidden by rule "
+                    f"({failure}).",
+                )
+            bound_materials.append(
+                LandedCaptureRunMaterialV1(
+                    input=LandedCaptureRunInputV1(
+                        input_name=output_key,
+                        capture_digest=cap_digest,
+                        capture_contract_digest=contract_pin.artifact_digest,
+                        landing_cursor=f"source-snapshot:{source.source_id}:{src_digest}",
+                    ),
+                    material=ProcedureCaptureMaterialV1(
+                        capture_digest=cap_digest,
+                        capture_contract_digest=contract_pin.artifact_digest,
+                        envelope=envelope,
+                        value={capture_field: cap_digest},
+                        epistemic_grade=contract.epistemic_grade,
+                        provenance_grade=capture_provenance_grade(contract),
+                    ),
+                )
+            )
+        else:
+            assert isinstance(source.spec, RemoteSourceSpec)
+            expected_origin = _uri_origin(source.spec.uri)
+            if rule.origins is not None and expected_origin not in rule.origins:
+                raise TriggerCaptureRefused(
+                    "trigger_capture_forbidden",
+                    f"Governed remote Source {source_id!r} origin {expected_origin!r} is outside "
+                    f"permitted origins {rule.origins!r}.",
+                )
+            found_rec = _latest_source_capture_record(
+                instance,
+                source_id=source.source_id,
+                logical_source=logical_source,
+                contract_identity_qualified=contract.identity.qualified,
+                contract_digest=contract_pin.artifact_digest,
+                evaluation_time=evaluation_time,
+                can_read_restricted=can_read_restricted,
+            )
+            if found_rec is None:
+                raise TriggerCaptureRefused(
+                    "trigger_capture_unavailable",
+                    f"No admitted observation exists for governed remote Source {source_id!r} "
+                    f"(logical_source={logical_source!r}, contract={contract.identity.name!r}); "
+                    "admit one via cx.admit_source_capture(...) first.",
+                )
+            stored_rec, rec_payload = found_rec
+            raw_cap_digest = rec_payload.get("capture_digest")
+            if not isinstance(raw_cap_digest, str):
+                raise TriggerCaptureRefused(
+                    "trigger_capture_invalid",
+                    f"Latest observation record for remote Source {source_id!r} names no Capture.",
+                )
+            remote_envelope = _read_verified_source_capture(
+                instance,
+                cap_digest=raw_cap_digest,
+                effective_max_bytes=effective_max_bytes,
+                actor_context=actor_context,
+                can_read_restricted=can_read_restricted,
+                source_id=source.source_id,
+            )
+            if remote_envelope.observed_at > evaluation_time:
+                raise TriggerCaptureRefused(
+                    "trigger_capture_not_yet_observed",
+                    f"Remote Source {source_id!r} observation is stamped in the future.",
+                    retryable=True,
+                )
+            _verify_remote_envelope_origin(
+                remote_envelope, source_id=source_id, expected_origin=expected_origin
+            )
+            failure = capture_selection_failure(
+                rule, remote_envelope, evaluation_time=evaluation_time
+            )
+            if failure is not None:
+                raise TriggerCaptureRefused(
+                    "trigger_capture_stale"
+                    if failure == ACQUISITION_STALE
+                    else "trigger_capture_forbidden",
+                    f"Remote Source {source_id!r} observation age exceeds max_age; "
+                    f"admit a fresh observation for Source:{source_id}."
+                    if failure == ACQUISITION_STALE
+                    else (
+                        f"Acquisition rule forbids remote Source {source_id!r} "
+                        f"observation ({failure})."
+                    ),
+                )
+            exact = instance.accepted_capture_contract_version(
+                stored_rec.record.accepted_coordinate, remote_envelope.capture_contract_digest
+            )
+            if exact is None or exact.contract.identity != contract.identity:
+                raise TriggerCaptureRefused(
+                    "trigger_capture_invalid",
+                    f"Observation {raw_cap_digest} does not match CaptureContract "
+                    f"{contract.identity.name!r}.",
+                )
+            contracts[exact.artifact_digest] = exact.contract
+            bound_materials.append(
+                LandedCaptureRunMaterialV1(
+                    input=LandedCaptureRunInputV1(
+                        input_name=output_key,
+                        capture_digest=raw_cap_digest,
+                        capture_contract_digest=remote_envelope.capture_contract_digest,
+                        landing_cursor=f"source-remote:{source.source_id}:{stored_rec.record_digest}",
+                    ),
+                    material=ProcedureCaptureMaterialV1(
+                        capture_digest=raw_cap_digest,
+                        capture_contract_digest=remote_envelope.capture_contract_digest,
+                        envelope=remote_envelope,
+                        value={capture_field: raw_cap_digest},
+                        epistemic_grade=exact.contract.epistemic_grade,
+                        provenance_grade=capture_provenance_grade(exact.contract),
+                    ),
+                )
+            )
+    return tuple(bound_materials)
+
+
+def _has_admitted_source_record(
+    instance: PlaybillInstance,
+    *,
+    source_id: str,
+    cap_digest: str,
+    can_read_restricted: bool,
+) -> bool:
+    """Confirm that a v1 source Capture was durably admitted via service_admit_source_capture."""
+
+    from cruxible_core.exhaust.payloads import UnavailablePayload, read_payload
+    from cruxible_core.service.procedures.procedure_runs import _journal, _stream
+
+    journal, _ = _journal(instance)
+    stream = _stream(instance)
+    partition_id = f"source:{source_id}"
+    bodies = instance.body_store()
+    access = BodyAccessContext(
+        principal_id="source-input-bridge",
+        can_read_body=True,
+        can_read_restricted=can_read_restricted,
+    )
+    last_seq: int | None = None
+    while True:
+        batch = journal.index.select(
+            stream,
+            partition_id=partition_id,
+            event_kind="produced_capture",
+            last_sequence=last_seq,
+            descending=True,
+            limit=32,
+        )
+        if not batch:
+            return False
+        for rec in batch:
+            payload = read_payload(bodies, rec.record.payload_digest, access=access)
+            if (
+                not isinstance(payload, UnavailablePayload)
+                and isinstance(payload, dict)
+                and payload.get("source_id") == source_id
+                and payload.get("capture_digest") == cap_digest
+            ):
+                return True
+        if len(batch) < 32:
+            return False
+        next_seq = batch[-1].record.sequence - 1
+        if next_seq < 1:
+            return False
+        last_seq = next_seq
+
+
+def _admit_one_direct_capture(
+    instance: PlaybillInstance,
+    *,
+    input_name: str,
+    field_name: str,
+    digest: object,
+    kind: str,
+    coordinate: AcceptedProjectionCoordinate,
+    public_coordinate: AcceptedCoordinate,
+    contracts: MutableMapping[str, CaptureContractAny],
+    evaluation_time: datetime,
+    max_bytes: int,
+    actor_context: GovernedActorContext,
+    can_read_restricted: bool,
+) -> LandedCaptureRunMaterialV1:
+    if not isinstance(digest, str) or not digest.startswith("sha256:"):
+        raise TriggerCaptureRefused(
+            "trigger_capture_invalid",
+            f"Input Capture field {field_name!r} must be a sha256 Capture digest.",
+        )
+    bodies = instance.body_store()
+    access = BodyAccessContext(
+        principal_id=actor_context.actor_id,
+        can_read_body=True,
+        can_read_restricted=can_read_restricted,
+    )
+    try:
+        peeked = parse_capture_envelope(bodies.read(digest, access=access))
+    except (CasError, CruxibleError, OSError, ValueError) as exc:
+        raise TriggerCaptureRefused(
+            "trigger_capture_unavailable",
+            f"Input Capture {digest} for field {field_name!r} is unavailable or unverified: {exc}",
+        ) from exc
+
+    envelope: CaptureEnvelopeAny
+    if isinstance(peeked, CaptureEnvelope):
+        read = service_read_playbill_capture(
+            instance,
+            request=CaptureReadRequest(
+                capture_digest=digest,
+                at=public_coordinate,
+                max_bytes=max_bytes,
+            ),
+            access=access,
+        )
+        material = read.material
+        if material is not None and "resource_budget_exceeded" in material.coverage.reason_codes:
+            raise TriggerCaptureRefused(
+                "trigger_capture_over_budget",
+                f"Input Capture {field_name!r} exceeds max_bytes={max_bytes}.",
+            )
+        if (
+            read.status != "verified"
+            or read.envelope is None
+            or material is None
+            or material.status != "verified"
+            or material.material_kind != "bytes"
+        ):
+            raise TriggerCaptureRefused(
+                "trigger_capture_unavailable",
+                f"Input Capture {digest} for field {field_name!r} is unavailable or unverified.",
+            )
+        envelope = read.envelope
+    else:
+        run_id = peeked.run_coordinate.run_id
+        if not run_id.startswith("source:"):
+            raise TriggerCaptureRefused(
+                "trigger_capture_forbidden",
+                f"Input Capture {digest} for field {field_name!r} lacks daemon admission proof.",
+            )
+        src_id = run_id.removeprefix("source:")
+        try:
+            _resolve_live_source(instance, src_id, coordinate=coordinate)
+        except RequestRefusedError as exc:
+            raise TriggerCaptureRefused("trigger_capture_unavailable", str(exc)) from exc
+        if not _has_admitted_source_record(
+            instance,
+            source_id=src_id,
+            cap_digest=digest,
+            can_read_restricted=can_read_restricted,
+        ):
+            raise TriggerCaptureRefused(
+                "trigger_capture_forbidden",
+                f"Input Capture {digest} for field {field_name!r} has no admitted Source record.",
+            )
+        envelope = _read_verified_source_capture(
+            instance,
+            cap_digest=digest,
+            effective_max_bytes=max_bytes,
+            actor_context=actor_context,
+            can_read_restricted=can_read_restricted,
+            source_id=src_id,
+        )
+
+    if not isinstance(envelope.source, ExternalSourceReference):
+        raise TriggerCaptureRefused(
+            "trigger_capture_invalid",
+            f"Input Capture {digest} for field {field_name!r} is not an external observation.",
+        )
+    exact = instance.accepted_capture_contract_version(
+        public_coordinate, envelope.capture_contract_digest
+    )
+    if exact is None or (kind != "*" and exact.contract.identity.name != kind):
+        raise TriggerCaptureRefused(
+            "trigger_capture_invalid",
+            f"Input Capture {digest} for field {field_name!r} does not match "
+            f"CaptureContract {kind!r}.",
+        )
+    if capture_retention_policy(exact.contract).body_retention == "never_materialize":
+        raise TriggerCaptureRefused(
+            "trigger_capture_forbidden",
+            f"CaptureContract {exact.contract.identity.name!r} forbids materialization.",
+        )
+    if exact.contract.epistemic_grade == "derived":
+        raise TriggerCaptureRefused(
+            "trigger_capture_forbidden",
+            f"CaptureContract {exact.contract.identity.name!r} is derived; direct capture inputs "
+            "must reference observed external Captures.",
+        )
+    if capture_body_access(exact.contract) != "open" and not can_read_restricted:
+        raise TriggerCaptureRefused(
+            "trigger_capture_forbidden",
+            f"CaptureContract {exact.contract.identity.name!r} requires restricted body access.",
+        )
+    effective_max_bytes = min(max_bytes, exact.contract.selection_budget.max_bytes)
+    if (
+        envelope.commitment.byte_length is not None
+        and envelope.commitment.byte_length > effective_max_bytes
+    ):
+        raise TriggerCaptureRefused(
+            "trigger_capture_over_budget",
+            f"Input Capture {field_name!r} exceeds CaptureContract "
+            f"max_bytes={effective_max_bytes}.",
+        )
+    if envelope.observed_at > evaluation_time:
+        raise TriggerCaptureRefused(
+            "trigger_capture_not_yet_observed",
+            f"Input Capture {digest} observation timestamp is in the future.",
+            retryable=True,
+        )
+    contracts[exact.artifact_digest] = exact.contract
+    return LandedCaptureRunMaterialV1(
+        input=LandedCaptureRunInputV1(
+            input_name=input_name,
+            capture_digest=digest,
+            capture_contract_digest=envelope.capture_contract_digest,
+            landing_cursor=f"direct-input:{field_name}:{digest}",
+        ),
+        material=ProcedureCaptureMaterialV1(
+            capture_digest=digest,
+            capture_contract_digest=envelope.capture_contract_digest,
+            envelope=envelope,
+            value={"capture": digest},
+            epistemic_grade=exact.contract.epistemic_grade,
+            provenance_grade=capture_provenance_grade(exact.contract),
+        ),
+    )
+
+
+def bind_direct_input_captures(
+    instance: PlaybillInstance,
+    *,
+    in_contract: Contract,
+    invocation_input: object,
+    coordinate: AcceptedProjectionCoordinate,
+    contracts: MutableMapping[str, CaptureContractAny],
+    evaluation_time: datetime,
+    max_bytes: int,
+    actor_context: GovernedActorContext,
+    can_read_restricted: bool = True,
+) -> tuple[LandedCaptureRunMaterialV1, ...]:
+    """Admit top-level ``capture<K>`` digests supplied in ``Procedure.input`` for direct runs."""
+
+    if not isinstance(invocation_input, Mapping):
+        return ()
+    slots = _capture_input_fields(in_contract)
+    if not slots:
+        return ()
+    public_coordinate = AcceptedCoordinate.from_internal(coordinate)
+    bound: list[LandedCaptureRunMaterialV1] = []
+    for field_name, (kind, listed) in sorted(slots.items()):
+        value = invocation_input.get(field_name)
+        if value is None:
+            continue
+        if listed:
+            if not isinstance(value, list | tuple):
+                raise TriggerCaptureRefused(
+                    "trigger_capture_invalid",
+                    f"Input Capture list field {field_name!r} must be a list of Capture digests.",
+                )
+            for idx, member in enumerate(value):
+                bound.append(
+                    _admit_one_direct_capture(
+                        instance,
+                        input_name=f"proc-input.{field_name}.{idx}",
+                        field_name=field_name,
+                        digest=member,
+                        kind=kind,
+                        coordinate=coordinate,
+                        public_coordinate=public_coordinate,
+                        contracts=contracts,
+                        evaluation_time=evaluation_time,
+                        max_bytes=max_bytes,
+                        actor_context=actor_context,
+                        can_read_restricted=can_read_restricted,
+                    )
+                )
+        else:
+            bound.append(
+                _admit_one_direct_capture(
+                    instance,
+                    input_name=f"proc-input.{field_name}",
+                    field_name=field_name,
+                    digest=value,
+                    kind=kind,
+                    coordinate=coordinate,
+                    public_coordinate=public_coordinate,
+                    contracts=contracts,
+                    evaluation_time=evaluation_time,
+                    max_bytes=max_bytes,
+                    actor_context=actor_context,
+                    can_read_restricted=can_read_restricted,
+                )
+            )
+    return tuple(bound)
+
+
+__all__ = [
+    "bind_direct_input_captures",
+    "bind_governed_source_captures",
+    "governed_source_bindings",
+    "service_admit_source_capture",
+]

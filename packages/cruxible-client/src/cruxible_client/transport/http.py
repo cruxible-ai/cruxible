@@ -8,6 +8,7 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, TypeVar
+from urllib.parse import quote
 
 import httpx
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -721,6 +722,30 @@ class CruxibleClient:
             params["at"] = at
         response = self._client.get(f"/api/v1/{instance_id}/sources", params=params)
         return self._parse_model(response, SourceListResponse)
+
+    def admit_source_capture(
+        self,
+        instance_id: str,
+        source_id: str,
+        request: Any,
+    ) -> Any:
+        """Admit one verified external observation under a live governed SourceRegistration."""
+
+        from cruxible_client.contracts.sources import (
+            SourceCaptureAdmissionRequest,
+            SourceCaptureAdmissionResult,
+        )
+
+        payload = (
+            request.model_dump(mode="json", exclude_none=True)
+            if isinstance(request, SourceCaptureAdmissionRequest)
+            else dict(request)
+        )
+        response = self._client.post(
+            f"/api/v1/{instance_id}/sources/{quote(source_id, safe='')}/admit-capture",
+            json=payload,
+        )
+        return self._parse_model(response, SourceCaptureAdmissionResult)
 
     def upload_capture(
         self,

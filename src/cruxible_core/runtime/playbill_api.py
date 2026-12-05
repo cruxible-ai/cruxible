@@ -102,7 +102,12 @@ from cruxible_client.contracts.query.definitions import query_definition_path
 from cruxible_client.contracts.repairs import RepairOperation
 from cruxible_client.contracts.repin import RepinOutcome, RepinRequest
 from cruxible_client.contracts.runbooks import RunbookPreview, RunbookRunRequest, RunbookRunResult
-from cruxible_client.contracts.sources import SourceClass, SourceListResponse
+from cruxible_client.contracts.sources import (
+    SourceCaptureAdmissionRequest,
+    SourceCaptureAdmissionResult,
+    SourceClass,
+    SourceListResponse,
+)
 from cruxible_client.contracts.temporal import format_datetime, utc_now
 from cruxible_client.contracts.types import (
     CompilerCoordinate,
@@ -1170,6 +1175,34 @@ def playbill_list_sources(
         git_oid=coordinate.git_oid,
         items=tuple(SourceListItem(source=src, artifact_digest=digest) for src, digest in rows),
         next_cursor=next_cursor,
+    )
+
+
+def playbill_admit_source_capture(
+    instance_id: str,
+    source_id: str,
+    request: SourceCaptureAdmissionRequest,
+) -> SourceCaptureAdmissionResult:
+    """Admit one verified external observation under a live governed SourceRegistration."""
+
+    from cruxible_core.service.procedures.source_inputs import service_admit_source_capture
+
+    check_permission("cruxible_body_store", instance_id=instance_id)
+    _require_writer(instance_id)
+    actor = _attributed_actor(instance_id, "Source capture admission")
+    manager = get_playbill_manager()
+    try:
+        workspace_file_reader = manager.workspace_file_reader(instance_id)
+    except WorkspaceFileReadRefused:
+        workspace_file_reader = None
+    return service_admit_source_capture(
+        manager.get(instance_id),
+        source_id,
+        request,
+        actor_context=actor,
+        evaluation_time=utc_now(),
+        workspace_file_reader=workspace_file_reader,
+        can_read_restricted=_permits("cruxible_body_read_restricted", instance_id=instance_id),
     )
 
 
@@ -2652,6 +2685,7 @@ def _run_procedure(
         provider_runtime_operator=manager.provider_runtime_operator(),
         workspace_file_reader=workspace_file_reader,
         caller_rung=get_current_mode().value - 1,
+        can_read_restricted=_permits("cruxible_body_read_restricted", instance_id=instance_id),
     )
     instance = manager.get(instance_id)
     consumption_context = ConsumptionContextV1(

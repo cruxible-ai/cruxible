@@ -34,7 +34,7 @@ from cruxible_client.contracts.capture_contract_inputs import (
     CaptureContractInputRecord,
     lower_capture_contract_input,
 )
-from cruxible_client.contracts.captures import CaptureContractAny
+from cruxible_client.contracts.captures import CaptureContractAny, capture_retention_policy
 from cruxible_client.contracts.claim_types import (
     ClaimType,
     EvidenceRequirement,
@@ -56,6 +56,8 @@ from cruxible_client.contracts.query.definitions import QueryDefinition
 from cruxible_client.contracts.shapes import Contract, render_type
 from cruxible_client.contracts.sources import (
     WORKSPACE_ROOT_DEFAULT,
+    RemoteSourceSpec,
+    SnapshotSourceSpec,
     SourceRegistration,
     WorkspaceSourceSpec,
 )
@@ -158,7 +160,7 @@ class FilePipelineInput:
 
 @dataclass(frozen=True)
 class SourcePipelineInput:
-    """One governed Capture input, either passed directly or backed by a registered Source."""
+    """One governed Capture input, passed directly or backed by a registered Source."""
 
     name: str
     capture_contract: str
@@ -166,6 +168,11 @@ class SourcePipelineInput:
     param: str | None = None
     logical_source: str | None = None
     workspace: str | None = None
+    max_age: str | None = None
+    on_stale: Literal["refuse", "omit"] | None = None
+    on_unavailable: Literal["refuse", "omit"] | None = None
+    on_oversized: Literal["refuse", "omit"] | None = None
+    origins: tuple[str, ...] | None = None
     description: str | None = None
 
     def __post_init__(self) -> None:
@@ -174,6 +181,15 @@ class SourcePipelineInput:
             _check_field_identifier(self.param, label="source_input param")
         if not self.capture_contract or not self.capture_contract.strip():
             raise PipelineError("source_input requires a non-empty capture_contract name")
+        if self.max_age is not None:
+            from cruxible_client.contracts.temporal import parse_iso_duration_microseconds
+
+            try:
+                parse_iso_duration_microseconds(self.max_age)
+            except ValueError as exc:
+                raise PipelineError(f"source_input {self.name!r}: invalid max_age: {exc}") from exc
+        if self.origins is not None and not self.origins:
+            raise PipelineError(f"source_input {self.name!r}: origins must not be empty")
 
 
 @dataclass(frozen=True)
@@ -684,6 +700,7 @@ class PipelineDraft:
         )
 
         used_path_params: set[str] = set()
+        source_bindings_meta: list[dict[str, object]] = []
         for inp in self.inputs:
             if isinstance(inp, FilePipelineInput):
                 needs_workspace_file = True
@@ -720,6 +737,29 @@ class PipelineDraft:
                     )
             elif isinstance(inp, SourcePipelineInput):
                 cc_clean = inp.capture_contract.removeprefix("CaptureContract:")
+                cc_proof = self._fetch_proof(reader, f"CaptureContract:{cc_clean}")
+                cc_env = cc_proof.get("envelope") if isinstance(cc_proof, Mapping) else None
+                if not isinstance(cc_env, Mapping):
+                    raise PipelineError(
+                        f"pipeline {self.name!r}: CaptureContract {cc_clean!r} "
+                        "is not accepted at this coordinate"
+                    )
+                src_cc = _CAPTURE_CONTRACT_ADAPTER.validate_python(cc_env)
+                if src_cc.lifecycle.state != "live":
+                    raise PipelineError(
+                        f"pipeline {self.name!r}: CaptureContract {cc_clean!r} is retired"
+                    )
+                if capture_retention_policy(src_cc).body_retention == "never_materialize":
+                    raise PipelineError(
+                        f"pipeline {self.name!r}: CaptureContract {cc_clean!r} declares "
+                        "body_retention='never_materialize' and cannot supply bytes to a reducer"
+                    )
+                if src_cc.epistemic_grade == "derived":
+                    raise PipelineError(
+                        f"pipeline {self.name!r}: CaptureContract {cc_clean!r} declares "
+                        "epistemic_grade='derived'; source_input requires an observed "
+                        "CaptureContract so derived Claims come only from pure reducers"
+                    )
                 reduce_in_fields[inp.name] = f"capture<{cc_clean}>"
                 if inp.source_id is not None:
                     src_proof = self._fetch_proof(reader, f"Source:{inp.source_id}")
@@ -730,65 +770,120 @@ class PipelineDraft:
                             "is not accepted at this coordinate"
                         )
                     src_reg = SourceRegistration.model_validate(src_env)
-                    if not isinstance(src_reg.spec, WorkspaceSourceSpec):
+                    if src_reg.lifecycle.state != "live":
                         raise PipelineError(
                             f"pipeline {self.name!r}: SourceRegistration {inp.source_id!r} "
-                            f"has source_class={src_reg.source_class!r}; pass a workspace Source "
-                            "or omit source_id= to supply the Capture directly at run time"
+                            "is retired; bind a live SourceRegistration"
                         )
-                    workspace_selector = inp.workspace
-                    if workspace_selector is None and src_reg.spec.root != WORKSPACE_ROOT_DEFAULT:
-                        from cruxible_client.authoring.source_file import load_local_root_aliases
-
-                        aliases = (
-                            load_local_root_aliases(self._cx._workspace)
-                            if self._cx._workspace is not None
-                            else {}
-                        )
-                        mapped_dir = aliases.get(src_reg.spec.root)
-                        if mapped_dir is None or not mapped_dir.name:
-                            raise PipelineError(
-                                f"pipeline {self.name!r}: SourceRegistration {inp.source_id!r} "
-                                f"targets non-default workspace root {src_reg.spec.root!r}, "
-                                "which cannot be resolved faithfully; map that root alias "
-                                "locally or pass workspace='<authorized_root_name>' on "
-                                "source_input(...)"
-                            )
-                        canonical_mapped = mapped_dir.resolve()
-                        daemon_workspace_path: str | None = None
-                        try:
-                            reg = self._cx._client.host_workspace_registration(
-                                self._cx._instance_id
-                            )
-                            daemon_workspace_path = reg.workspace_path
-                        except Exception:
-                            daemon_workspace_path = None
-                        if (
-                            daemon_workspace_path is None
-                            or Path(daemon_workspace_path).resolve() != canonical_mapped
-                        ):
-                            raise PipelineError(
-                                f"pipeline {self.name!r}: SourceRegistration {inp.source_id!r} "
-                                f"targets non-default workspace root {src_reg.spec.root!r} "
-                                f"(local alias -> {canonical_mapped}), which could not be "
-                                "verified as the daemon's authorized workspace root for selector "
-                                f"{mapped_dir.name!r}; pass an explicit "
-                                "workspace='<authorized_root_name>' on source_input(...)"
-                            )
-                        workspace_selector = mapped_dir.name
-                    needs_workspace_file = True
                     logical = inp.logical_source or inp.source_id
-                    file_step_specs.append(
-                        (
-                            f"fetch_{inp.name}",
-                            inp.name,
-                            None,
-                            src_reg.spec.path,
-                            logical,
-                            cc_clean,
-                            workspace_selector,
+                    step_name = f"fetch_{inp.name}"
+                    rule_meta: dict[str, object] = {}
+                    if inp.max_age is not None:
+                        rule_meta["max_age"] = inp.max_age
+                    if inp.on_stale is not None:
+                        rule_meta["on_stale"] = inp.on_stale
+                    if inp.on_unavailable is not None:
+                        rule_meta["on_unavailable"] = inp.on_unavailable
+                    if inp.on_oversized is not None:
+                        rule_meta["on_oversized"] = inp.on_oversized
+                    if inp.origins is not None:
+                        rule_meta["origins"] = list(inp.origins)
+                    if isinstance(src_reg.spec, WorkspaceSourceSpec):
+                        workspace_selector = inp.workspace
+                        if (
+                            workspace_selector is None
+                            and src_reg.spec.root != WORKSPACE_ROOT_DEFAULT
+                        ):
+                            from cruxible_client.authoring.source_file import (
+                                load_local_root_aliases,
+                            )
+
+                            aliases = (
+                                load_local_root_aliases(self._cx._workspace)
+                                if self._cx._workspace is not None
+                                else {}
+                            )
+                            mapped_dir = aliases.get(src_reg.spec.root)
+                            if mapped_dir is None or not mapped_dir.name:
+                                raise PipelineError(
+                                    f"pipeline {self.name!r}: SourceRegistration {inp.source_id!r} "
+                                    f"targets non-default workspace root {src_reg.spec.root!r}, "
+                                    "which cannot be resolved faithfully; map that root alias "
+                                    "locally or pass workspace='<authorized_root_name>' on "
+                                    "source_input(...)"
+                                )
+                            canonical_mapped = mapped_dir.resolve()
+                            daemon_workspace_path: str | None = None
+                            try:
+                                reg = self._cx._client.host_workspace_registration(
+                                    self._cx._instance_id
+                                )
+                                daemon_workspace_path = reg.workspace_path
+                            except Exception:
+                                daemon_workspace_path = None
+                            if (
+                                daemon_workspace_path is None
+                                or Path(daemon_workspace_path).resolve() != canonical_mapped
+                            ):
+                                raise PipelineError(
+                                    f"pipeline {self.name!r}: SourceRegistration {inp.source_id!r} "
+                                    f"targets non-default workspace root {src_reg.spec.root!r} "
+                                    f"(local alias -> {canonical_mapped}), which could not be "
+                                    "verified as the daemon's authorized workspace root for "
+                                    f"selector {mapped_dir.name!r}; pass an explicit "
+                                    "workspace='<authorized_root_name>' on source_input(...)"
+                                )
+                            workspace_selector = mapped_dir.name
+                        needs_workspace_file = True
+                        file_step_specs.append(
+                            (
+                                step_name,
+                                inp.name,
+                                None,
+                                src_reg.spec.path,
+                                logical,
+                                cc_clean,
+                                workspace_selector,
+                            )
                         )
-                    )
+                        source_bindings_meta.append(
+                            {
+                                "source_id": inp.source_id,
+                                "source_class": "workspace",
+                                "output_key": f"{step_name}.capture",
+                                "logical_source": logical,
+                                **rule_meta,
+                            }
+                        )
+                    elif isinstance(src_reg.spec, SnapshotSourceSpec | RemoteSourceSpec):
+                        # Non-workspace governed SourceRegistration: bound into
+                        # landed_capture_inputs at admission time; never reads disk.
+                        needs_workspace_file = True
+                        file_step_specs.append(
+                            (
+                                step_name,
+                                inp.name,
+                                None,
+                                f"__cruxible_source__/{inp.source_id}",
+                                logical,
+                                cc_clean,
+                                None,
+                            )
+                        )
+                        source_bindings_meta.append(
+                            {
+                                "source_id": inp.source_id,
+                                "source_class": src_reg.source_class,
+                                "output_key": f"{step_name}.capture",
+                                "logical_source": logical,
+                                **rule_meta,
+                            }
+                        )
+                    else:
+                        raise PipelineError(
+                            f"pipeline {self.name!r}: unsupported SourceRegistration class "
+                            f"{src_reg.source_class!r}"
+                        )
                 else:
                     param_name = inp.param or inp.name
                     if param_name in proc_input_fields:
@@ -1063,6 +1158,8 @@ class PipelineDraft:
             "state_only": state_only,
             "observed_at_field": observed_at_field,
         }
+        if source_bindings_meta:
+            pipeline_binding_meta["source_bindings"] = source_bindings_meta
         seq = ProcedureSequence(
             self.name,
             input=proc_input_fields or None,
@@ -1396,13 +1493,32 @@ class PipelineDraft:
             if head.coordinate is not None
             else self._cx
         )
+        merged_acquisition: dict[str, Mapping[str, object]] = {}
+        for inp in self.inputs:
+            if isinstance(inp, SourcePipelineInput) and inp.source_id is not None:
+                rule_entry: dict[str, object] = {}
+                if inp.max_age is not None:
+                    rule_entry["max_age"] = inp.max_age
+                if inp.on_stale is not None:
+                    rule_entry["on_stale"] = inp.on_stale
+                if inp.on_unavailable is not None:
+                    rule_entry["on_unavailable"] = inp.on_unavailable
+                if inp.on_oversized is not None:
+                    rule_entry["on_oversized"] = inp.on_oversized
+                if inp.origins is not None:
+                    rule_entry["origins"] = list(inp.origins)
+                if rule_entry:
+                    merged_acquisition[f"fetch_{inp.name}.capture"] = rule_entry
+        if acquisition is not None:
+            merged_acquisition.update(acquisition)
+
         draft = ctx.change_set(rationale=rationale or f"Bind line {line_name} to {self.name}.")
         draft.line(
             name=line_name,
             procedure=self.name,
             bindings=line_bindings or None,
             findings=findings,
-            acquisition=acquisition,
+            acquisition=merged_acquisition or None,
             max_authority=max_authority,
             trigger_input=trigger_input,
             parameters=parameters,
