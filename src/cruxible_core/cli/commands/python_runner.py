@@ -82,6 +82,19 @@ def child_environment(
             env[_URL_ENV] = str(server_url)
         else:
             env[_SOCKET_ENV] = str(server_socket)
+    from cruxible_client.compatibility import PROBED_VERSION_ENV, encode_probed_version_env
+
+    env.pop(PROBED_VERSION_ENV, None)
+    probed = obj.get("_probed_version")
+    probed_transport = obj.get("_probed_version_transport")
+    if isinstance(probed, Mapping) and probed_transport == (server_url, server_socket):
+        encoded = encode_probed_version_env(
+            probed,
+            server_url=str(server_url) if server_url else None,
+            server_socket=str(server_socket) if server_socket else None,
+        )
+        if encoded is not None:
+            env[PROBED_VERSION_ENV] = encoded
     if obj.get("instance_id"):
         env[_INSTANCE_ENV] = str(obj["instance_id"])
     if obj.get("principal_id"):
