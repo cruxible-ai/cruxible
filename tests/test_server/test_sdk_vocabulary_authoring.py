@@ -687,12 +687,12 @@ def test_file_without_a_catalog_names_the_call_that_creates_it(
     assert cx.file("notes.md").anchor("Ships Friday").source_id == "doc-notes.md"
 
 
-def test_draft_field_caches_accepted_predicates_without_404_storm(
+def test_draft_field_uses_keyed_bounded_lookups_and_handles_retired_claim_types(
     playbill_http: tuple[TestClient, str, Path],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """L2: declaring many new fields issues one orient lookup and zero GET 404 probes."""
+    """D1: keyed ClaimType lookups avoid orient scans, bound cache, and see retired types."""
 
     http, instance_id, _ = playbill_http
     cx = _cx(http, instance_id, tmp_path)
@@ -717,25 +717,63 @@ def test_draft_field_caches_accepted_predicates_without_404_storm(
     monkeypatch.setattr(cx._client, "get", tracked_get)
     monkeypatch.setattr(cx._client, "orient", tracked_orient)
 
-    draft = cx.changes(rationale="Seed 25 fields cleanly.")
+    # 1. Declaring fields uses exact keyed lookups (zero orient scans) and caches
+    #    both hits and misses at the same coordinate.
+    draft = cx.changes(rationale="Seed fields via keyed lookups.")
     draft.field("dev.batch", "slug", "string{max_len: 32}", key=True)
-    for idx in range(24):
-        draft.field("dev.batch", f"attr_{idx}", "string{max_len: 64}")
+    draft.field("dev.batch", "attr_0", "string{max_len: 64}")
+    draft.field("dev.batch", "attr_retire", "string{max_len: 64}")
     draft.subject_kind(name="dev.batch", description="Batched kind.")
 
-    assert orient_calls == ["claim_types"]
-    assert get_calls == []
+    assert orient_calls == []
+    assert get_calls == [
+        "ClaimType:dev.batch.slug",
+        "ClaimType:dev.batch.attr_0",
+        "ClaimType:dev.batch.attr_retire",
+    ]
+    # Repeated check of an already-checked absent predicate at the same head hits LRU cache.
+    assert cx._accepted_field("dev.batch.attr_0") is None
+    assert len(get_calls) == 3
 
     landed = draft.submit()
     assert landed.outcome.status == "landed"
 
-    # After coordinate advances, editing an accepted field sees it as a predecessor
-    # while a brand-new field still emits no 404 probe.
+    # 2. An unrelated write advancing the head does NOT trigger orient(section="claim_types").
+    cx.refresh()
+    unrelated = cx.set("dev.batch/item-1", "dev.batch.attr_0", "hello", because="Unrelated write.")
+    assert unrelated.status == "accepted"
     cx.refresh()
     orient_calls.clear()
     get_calls.clear()
+
     edit_draft = cx.changes(rationale="Edit one existing field and add one new field.")
     edit_draft.field("dev.batch", "attr_0", "string{max_len: 128}", description="Widened.")
     edit_draft.field("dev.batch", "attr_new", "int")
-    assert orient_calls == ["claim_types"]
-    assert get_calls == ["ClaimType:dev.batch.attr_0"]
+    assert orient_calls == []
+    assert get_calls == ["ClaimType:dev.batch.attr_0", "ClaimType:dev.batch.attr_new"]
+
+    # 3. A retired ClaimType is still returned with lifecycle.state == "retired"
+    #    (never misreported as absent by orient(section="claim_types")).
+    retire_draft = cx.changes(rationale="Retire attr_retire.")
+    retire_draft.retire_claim_type("dev.batch.attr_retire")
+    assert retire_draft.submit().outcome.status == "landed"
+    cx.refresh()
+    orient_calls.clear()
+    get_calls.clear()
+
+    retired = cx._accepted_field("dev.batch.attr_retire")
+    assert retired is not None
+    assert retired.lifecycle.state == "retired"
+    assert orient_calls == []
+    assert get_calls == ["ClaimType:dev.batch.attr_retire"]
+    # Second lookup at same coordinate hits cache without another get.
+    retired_again = cx._accepted_field("dev.batch.attr_retire")
+    assert retired_again is not None
+    assert retired_again.lifecycle.state == "retired"
+    assert len(get_calls) == 1
+
+    # 4. Connection ClaimType cache is strictly bounded by _CLAIM_TYPE_CACHE_MAX.
+    for idx in range(cx._CLAIM_TYPE_CACHE_MAX + 32):
+        cx._cache_claim_type_envelope((f"synthetic.pred_{idx}", f"{idx:040x}"), None)
+    assert len(cx._claim_type_envelopes) == cx._CLAIM_TYPE_CACHE_MAX
+    assert ("synthetic.pred_0", f"{0:040x}") not in cx._claim_type_envelopes

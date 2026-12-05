@@ -477,3 +477,341 @@ def test_install_settlement_triggers_gc_for_superseded_build(
     assert not old_env.exists()
     assert not old_inst.exists()
     assert new_env.is_dir()
+
+
+def test_concurrent_gc_during_active_install_and_batched_kit_preserves_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B3: shared use-pin preserves environments between preparation and admission."""
+    state_root = tmp_path / "state"
+    instance = _init(tmp_path / "inst-inflight")
+    operator = _fake_operator(state_root)
+
+    # 1. Lone install: run full GC right inside _register_deployment (after preparation,
+    #    before proposal admission, with zero accepted refs and zero process leases).
+    build1, lock1, mat1, dep1 = _distinct_build(tag_char="9", version="1.0.0", provider_id="p-one")
+    env1, _ = _materialize_fake_custody(
+        instance,
+        state_root,
+        build=build1,
+        lock_hex=lock1,
+        mat_hex=mat1,
+        deployment_digest=dep1,
+        install_id="9" * 64,
+    )
+    nothing = SimpleNamespace(
+        manifest=SimpleNamespace(implementations=()), runtime_requirements=(), operations=()
+    )
+    prepared1 = service._PreparedInstallation(
+        document=nothing,  # type: ignore[arg-type]
+        provider=build1,  # type: ignore[arg-type]
+        configured=SimpleNamespace(  # type: ignore[arg-type]
+            environment_path=f"provider-environments/raw-locks/{lock1}/sha256-{mat1}",
+            deployment_digest=dep1,
+        ),
+        deployment=None,
+        rewrite_prepared=False,
+    )
+
+    gc_reports: list[service.ProviderCustodyGcReport] = []
+
+    def register_and_race_gc(*_args: Any) -> None:
+        # Simulate a concurrent GC sweep firing between prepare and proposal submit.
+        report = service.service_gc_provider_custody(instance, operator=operator)
+        gc_reports.append(report)
+        assert env1.is_dir(), "concurrent GC deleted in-flight environment before admission"
+
+    def definition_changes(inst: Any, *_args: Any) -> Any:
+        oid = _args[-1]
+        tree = fork_tree(inst.immutable_tree_at(oid))
+        path = provider_path(build1.identity.name)
+        tree[path] = render_provider(build1)
+        return tree, (path,), build1
+
+    monkeypatch.setattr(service, "_definition_changes", definition_changes)
+    monkeypatch.setattr(service, "_prepare_installation", lambda *_a, **_k: prepared1)
+    monkeypatch.setattr(service, "_register_deployment", register_and_race_gc)
+
+    result = service.service_install_provider(
+        instance,
+        operator=operator,
+        request=ProviderInstallRequest(
+            wheel=ProviderWheelObject(
+                filename="p_one-1.0.0-py3-none-any.whl",
+                digest="sha256:" + "9" * 64,
+            ),
+            lock_digest=f"sha256:{lock1}",
+        ),
+        actor_id="owner",
+        timestamp=TIMESTAMP,
+    )
+    assert result.status == "ready", result
+    assert len(gc_reports) == 1
+    assert gc_reports[0].environments.removed_environments == ()
+    assert env1.is_dir()
+    monkeypatch.undo()
+
+    # 2. Batched kit preparation: pins remain held AFTER collect_provider_preparations
+    #    exits, across kit checks and register_all(), until batch.release_pins().
+    build2, lock2, mat2, dep2 = _distinct_build(tag_char="c", version="1.0.0", provider_id="p-kit")
+    env2, _ = _materialize_fake_custody(
+        instance,
+        state_root,
+        build=build2,
+        lock_hex=lock2,
+        mat_hex=mat2,
+        deployment_digest=dep2,
+        install_id="c" * 64,
+    )
+    prepared2 = service._PreparedInstallation(
+        document=nothing,  # type: ignore[arg-type]
+        provider=build2,  # type: ignore[arg-type]
+        configured=SimpleNamespace(  # type: ignore[arg-type]
+            environment_path=f"provider-environments/raw-locks/{lock2}/sha256-{mat2}",
+            deployment_digest=dep2,
+        ),
+        deployment=None,
+        rewrite_prepared=False,
+    )
+
+    def definition_changes_kit(inst: Any, *_args: Any) -> Any:
+        oid = _args[-1]
+        tree = fork_tree(inst.immutable_tree_at(oid))
+        path = provider_path(build2.identity.name)
+        tree[path] = render_provider(build2)
+        return tree, (path,), build2
+
+    monkeypatch.setattr(service, "_definition_changes", definition_changes_kit)
+    monkeypatch.setattr(service, "_prepare_installation", lambda *_a, **_k: prepared2)
+    monkeypatch.setattr(service, "_register_deployment", lambda *_a: None)
+
+    head = instance.accepted_coordinate()
+    with service.collect_provider_preparations(base_oid=head.git_oid) as batch:
+        batched_res = service.service_install_provider(
+            instance,
+            operator=operator,
+            request=ProviderInstallRequest(
+                wheel=ProviderWheelObject(
+                    filename="p_kit-1.0.0-py3-none-any.whl",
+                    digest="sha256:" + "c" * 64,
+                ),
+                lock_digest=f"sha256:{lock2}",
+            ),
+            actor_id="owner",
+            timestamp=TIMESTAMP,
+        )
+        assert batched_res.status == "ready"
+    # Even after collect_provider_preparations exits (before kit admission), the batch
+    # still holds LOCK_SH on env2's stable use-pin, so concurrent GC preserves env2.
+    mid_kit_report = service.service_gc_provider_custody(instance, operator=operator)
+    assert env2.is_dir()
+    assert env2 not in mid_kit_report.environments.removed_environments
+
+    # Once the batch releases its pins without admitting a proposal, GC can reclaim env2.
+    batch.release_pins()
+    after_release = service.service_gc_provider_custody(instance, operator=operator)
+    assert not env2.exists()
+    assert env2 in after_release.environments.removed_environments
+
+
+def test_sweep_never_unlinks_builder_lock_while_parent_dir_lock_is_held(tmp_path: Path) -> None:
+    """B3(b): per-digest lock file keeps inode identity while a builder holds .dir.lock."""
+    from cruxible_core.providers.package_materialization import _pin_lock_dir
+
+    cache_root = tmp_path / "provider-environments"
+    lock_a = "a" * 64
+    env_a = cache_root / "raw-locks" / lock_a / ("sha256-" + "1" * 64)
+    env_a.mkdir(parents=True)
+    (env_a / "f.bin").write_bytes(b"x" * 64)
+    builder_lock = env_a.parent / f"{env_a.name}.lock"
+    builder_lock.write_bytes(b"")
+    orig_inode = builder_lock.stat().st_ino
+
+    # While a builder holds the shared parent dir lock, GC may remove the unreferenced
+    # env directory, but MUST NOT unlink builder_lock or rmdir raw-locks/<lock_a>.
+    with _pin_lock_dir(cache_root, lock_a):
+        report = sweep_unreferenced_provider_environments(
+            cache_root,
+            candidate_lock_hashes=(lock_a,),
+        )
+        assert not env_a.exists()
+        assert builder_lock.is_file()
+        assert builder_lock.stat().st_ino == orig_inode
+        assert report.removed_lock_dirs == ()
+
+    # After the builder releases .dir.lock, a subsequent sweep safely cleans up the
+    # empty lock directory and its residual .lock file.
+    report2 = sweep_unreferenced_provider_environments(
+        cache_root,
+        candidate_lock_hashes=(lock_a,),
+    )
+    assert not builder_lock.exists()
+    assert not env_a.parent.exists()
+    assert report2.removed_lock_dirs == (env_a.parent,)
+
+
+def test_settlement_gc_is_bounded_to_affected_provider_and_caches_non_provider_proposals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B4: automatic post-install GC only inspects affected candidate keys, not unrelated ones."""
+    from cruxible_core.proposals.proposal_evidence import ProposalEvidenceStore
+
+    state_root = tmp_path / "state"
+    instance = _init(tmp_path / "inst-bounded")
+    operator = _fake_operator(state_root)
+
+    # Provider A: v1 retired, v2 will be installed.
+    a_old, a_old_lock, a_old_mat, a_old_dep = _distinct_build(
+        tag_char="1", version="1.0.0", provider_id="alpha"
+    )
+    a_new, a_new_lock, a_new_mat, a_new_dep = _distinct_build(
+        tag_char="2", version="2.0.0", provider_id="alpha"
+    )
+    # Provider B (unrelated): retired build with unreferenced custody and env.
+    b_old, b_old_lock, b_old_mat, b_old_dep = _distinct_build(
+        tag_char="3", version="1.0.0", provider_id="beta"
+    )
+
+    _propose_build(instance, a_old, suffix="a1", activate=True)
+    _propose_build(instance, b_old, suffix="b1", activate=True)
+    for retired_build in (a_old, b_old):
+        res = service_retire_provider(
+            instance,
+            ProviderRetireRequest(build=retired_build.identity.name, dry_run=False),
+            actor_id="owner",
+            timestamp=TIMESTAMP,
+        )
+        assert res.status == "retired", res
+
+    a_old_env, a_old_inst = _materialize_fake_custody(
+        instance,
+        state_root,
+        build=a_old,
+        lock_hex=a_old_lock,
+        mat_hex=a_old_mat,
+        deployment_digest=a_old_dep,
+        install_id="1" * 64,
+    )
+    a_new_env, _ = _materialize_fake_custody(
+        instance,
+        state_root,
+        build=a_new,
+        lock_hex=a_new_lock,
+        mat_hex=a_new_mat,
+        deployment_digest=a_new_dep,
+        install_id="2" * 64,
+    )
+    b_old_env, b_old_inst = _materialize_fake_custody(
+        instance,
+        state_root,
+        build=b_old,
+        lock_hex=b_old_lock,
+        mat_hex=b_old_mat,
+        deployment_digest=b_old_dep,
+        install_id="3" * 64,
+    )
+
+    # Add an unrelated open non-provider proposal (SubjectKind) to verify GC does
+    # not call full read_candidate() on non-provider open proposals.
+    from cruxible_client.contracts.artifacts import ArtifactIdentity
+    from cruxible_client.contracts.subject_kinds import (
+        SubjectKind,
+        render_subject_kind,
+        subject_kind_path,
+    )
+
+    head = instance.accepted_coordinate()
+    non_prov_tree = fork_tree(instance.immutable_tree_at(head.git_oid))
+    sk = SubjectKind.model_validate(
+        {
+            "identity": ArtifactIdentity(kind="SubjectKind", name="gc.sample").model_dump(
+                mode="json"
+            ),
+            "identity_rule": {"rule": "minted"},
+            "description": "Sample kind for open proposal.",
+        }
+    )
+    non_prov_tree[subject_kind_path(sk.identity.name)] = render_subject_kind(sk)
+    non_prov_sub = instance.proposal_service().submit(
+        actor=AuthenticatedActor(actor_id="owner"),
+        request=ProposalAdmissionRequest(
+            target_ref="refs/proposals/owner/non-provider-open",
+            proposed_base_oid=head.git_oid,
+        ),
+        candidate_tree=non_prov_tree,
+        timestamp=TIMESTAMP,
+    )
+    assert non_prov_sub.evaluation.verdict == "candidate"
+    non_prov_digest = non_prov_sub.evaluation.candidate_digest
+    assert non_prov_digest is not None
+
+    seen_candidate_locks: list[Any] = []
+    orig_sweep = service.sweep_unreferenced_provider_environments
+
+    def spy_sweep(*args: Any, **kwargs: Any) -> Any:
+        seen_candidate_locks.append(kwargs.get("candidate_lock_hashes"))
+        return orig_sweep(*args, **kwargs)
+
+    full_reads: list[str] = []
+    orig_read_candidate = ProposalEvidenceStore.read_candidate
+
+    def spy_read_candidate(self: Any, digest: str) -> Any:
+        full_reads.append(digest)
+        return orig_read_candidate(self, digest)
+
+    nothing = SimpleNamespace(
+        manifest=SimpleNamespace(implementations=()), runtime_requirements=(), operations=()
+    )
+    prepared_a = service._PreparedInstallation(
+        document=nothing,  # type: ignore[arg-type]
+        provider=a_new,  # type: ignore[arg-type]
+        configured=SimpleNamespace(  # type: ignore[arg-type]
+            environment_path=f"provider-environments/raw-locks/{a_new_lock}/sha256-{a_new_mat}",
+            deployment_digest=a_new_dep,
+        ),
+        deployment=None,
+        rewrite_prepared=False,
+    )
+
+    def definition_changes_a(inst: Any, *_args: Any) -> Any:
+        oid = _args[-1]
+        tree = fork_tree(inst.immutable_tree_at(oid))
+        path = provider_path(a_new.identity.name)
+        tree[path] = render_provider(a_new)
+        return tree, (path,), a_new
+
+    monkeypatch.setattr(service, "sweep_unreferenced_provider_environments", spy_sweep)
+    monkeypatch.setattr(ProposalEvidenceStore, "read_candidate", spy_read_candidate)
+    monkeypatch.setattr(service, "_definition_changes", definition_changes_a)
+    monkeypatch.setattr(service, "_prepare_installation", lambda *_a, **_k: prepared_a)
+    monkeypatch.setattr(service, "_register_deployment", lambda *_a: None)
+
+    installed = service.service_install_provider(
+        instance,
+        operator=operator,
+        request=ProviderInstallRequest(
+            wheel=ProviderWheelObject(
+                filename="alpha-2.0.0-py3-none-any.whl",
+                digest="sha256:" + "2" * 64,
+            ),
+            lock_digest=f"sha256:{a_new_lock}",
+        ),
+        actor_id="owner",
+        timestamp=TIMESTAMP,
+    )
+    assert installed.status == "ready", installed
+
+    # Settlement GC passed bounded candidate_lock_hashes for alpha's retired build only.
+    assert seen_candidate_locks == [(f"sha256:{a_old_lock}", a_old_lock)] or (
+        len(seen_candidate_locks) == 1
+        and seen_candidate_locks[0] is not None
+        and {h.removeprefix("sha256:") for h in seen_candidate_locks[0]} == {a_old_lock}
+    )
+    # Alpha's superseded custody & env were reclaimed; beta's unrelated custody & env stayed.
+    assert not a_old_env.exists()
+    assert not a_old_inst.exists()
+    assert a_new_env.is_dir()
+    assert b_old_env.is_dir()
+    assert b_old_inst.is_dir()
+    # Non-provider open proposal did NOT trigger full read_candidate() parsing.
+    assert non_prov_digest not in full_reads

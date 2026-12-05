@@ -9,6 +9,7 @@ import os
 import re
 import time
 import unicodedata
+from collections import OrderedDict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -3661,9 +3662,12 @@ class Cruxible:
         self._context_path: Path | None = None
         # Connection-scoped environment layered from an env file (None reads live os.environ).
         self._environ: Mapping[str, str] | None = None
-        # An accepted ClaimType at an exact coordinate never changes, so one read
-        # answers every Claim this connection drafts under that predicate there.
-        self._claim_type_envelopes: dict[tuple[str, str], Mapping[str, object]] = {}
+        # Bounded LRU cache of exact ClaimType lookups at (predicate, git_oid).
+        # An accepted ClaimType at an exact coordinate never changes; None records
+        # a confirmed absence so repeated checks at that coordinate avoid extra reads.
+        self._claim_type_envelopes: OrderedDict[tuple[str, str], Mapping[str, object] | None] = (
+            OrderedDict()
+        )
 
     @classmethod
     def connect(
@@ -3917,9 +3921,11 @@ class Cruxible:
         result._coordinate = AcceptedCoordinate.model_validate(coordinate.model_dump(mode="json"))
         result._pinned = True
         result._owns_client = False
-        # The pinned context is the same connection: the same remembered context.
+        # The pinned context is the same connection: the same remembered context
+        # and bounded ClaimType lookup cache.
         result._context_path = self._context_path
         result._environ = self._environ
+        result._claim_type_envelopes = self._claim_type_envelopes
         return result
 
     def _read_at(
@@ -6021,62 +6027,53 @@ class Cruxible:
             ),
         )
 
-    def _accepted_claim_type_predicates(
-        self, coordinate: AcceptedCoordinate
-    ) -> frozenset[str] | None:
-        """Cached set of live accepted ClaimType predicates at ``coordinate``."""
+    _CLAIM_TYPE_CACHE_MAX = 256
 
-        orient = getattr(self._client, "orient", None)
-        if not callable(orient):
-            return None
-        cache = cast(
-            dict[str, frozenset[str]],
-            self.__dict__.setdefault("_claim_type_predicates", {}),
-        )
-        known = cache.get(coordinate.git_oid)
-        if known is not None:
-            return known
-        found: list[str] = []
-        cursor: str | None = None
-        while True:
-            page = self._client.orient(
-                self._instance_id,
-                section="claim_types",
-                limit=api.ORIENT_MAX_LIMIT,
-                cursor=cursor,
-                at=_api_coordinate(coordinate),
-                surface="sdk",
-            )
-            found.extend(item.predicate for item in page.claim_types or ())
-            if not page.truncated or page.next_cursor is None:
-                break
-            cursor = page.next_cursor
-        known = frozenset(found)
-        cache[coordinate.git_oid] = known
-        return known
+    def _cache_claim_type_envelope(
+        self,
+        key: tuple[str, str],
+        envelope: Mapping[str, object] | None,
+    ) -> None:
+        """Store one keyed ClaimType lookup in the bounded connection LRU."""
+
+        self._claim_type_envelopes[key] = envelope
+        self._claim_type_envelopes.move_to_end(key)
+        while len(self._claim_type_envelopes) > self._CLAIM_TYPE_CACHE_MAX:
+            self._claim_type_envelopes.popitem(last=False)
 
     def _accepted_field(self, predicate: str) -> ClaimType | None:
-        """The accepted ClaimType for ``predicate`` at this context's coordinate, if any."""
+        """The accepted ClaimType for ``predicate`` at this context's coordinate, if any.
+
+        Uses exact keyed ``get`` lookups (preserving both live and retired
+        definitions) with a bounded per-connection LRU cache rather than paging
+        through ``orient(section="claim_types")`` on every new head.
+        """
 
         coordinate = self.coordinate
-        cached = self._claim_type_envelopes.get((predicate, coordinate.git_oid))
-        if cached is not None:
-            return ClaimType.model_validate(cached)
-        known = self._accepted_claim_type_predicates(coordinate)
-        if known is not None and predicate not in known:
-            return None
+        key = (predicate, coordinate.git_oid)
+        if key in self._claim_type_envelopes:
+            self._claim_type_envelopes.move_to_end(key)
+            cached = self._claim_type_envelopes[key]
+            return None if cached is None else ClaimType.model_validate(cached)
         try:
-            envelope = self._accepted_claim_type_envelope(predicate, predicate)
+            proof = self._get(f"ClaimType:{predicate}", "proof", None, coordinate).proof
         except CoreError as error:
             if getattr(error, "error_code", None) == "cruxible.get.ref_not_found":
+                self._cache_claim_type_envelope(key, None)
                 return None
             raise
+        assert proof is not None
+        envelope = proof["envelope"]
+        if not isinstance(envelope, Mapping) or envelope.get("predicate") != predicate:
+            self._cache_claim_type_envelope(key, None)
+            return None
+        self._cache_claim_type_envelope(key, envelope)
         return ClaimType.model_validate(envelope)
 
     def _accepted_claim_type_envelope(
         self, predicate_name: str, predicate: str | ClaimTypeRef
     ) -> Mapping[str, object]:
-        """Read one accepted ClaimType at the draft's coordinate, once per connection."""
+        """Read one accepted ClaimType at the draft's coordinate, cached in a bounded LRU."""
 
         coordinate = (
             predicate.coordinate if isinstance(predicate, ClaimTypeRef) else self.coordinate
@@ -6085,11 +6082,13 @@ class Cruxible:
             self._assert_coordinate(coordinate)
         key = (predicate_name, coordinate.git_oid)
         envelope = self._claim_type_envelopes.get(key)
-        if envelope is None:
-            proof = self._get(f"ClaimType:{predicate_name}", "proof", None, coordinate).proof
-            assert proof is not None
-            envelope = proof["envelope"]
-            self._claim_type_envelopes[key] = envelope
+        if envelope is not None:
+            self._claim_type_envelopes.move_to_end(key)
+            return envelope
+        proof = self._get(f"ClaimType:{predicate_name}", "proof", None, coordinate).proof
+        assert proof is not None
+        envelope = cast(Mapping[str, object], proof["envelope"])
+        self._cache_claim_type_envelope(key, envelope)
         return envelope
 
     def _claim_type_permitted_roles(

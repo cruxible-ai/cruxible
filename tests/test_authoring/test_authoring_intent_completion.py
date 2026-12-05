@@ -108,15 +108,31 @@ def test_finished_receipt_is_compact_and_omits_full_payload(tmp_path: Path) -> N
     assert receipt.intent_id == intent_id
     assert receipt.candidate_status.state == "accepted"
 
-    # Rehydrated intent supports status, get, retry submit, and zero-warning JSON dump.
+    # Rehydrated intent passes full wire validation on both get and retry submit.
+    from cruxible_client.contracts.authoring.models import (
+        AuthoringIntent,
+        AuthoringIntentView,
+        AuthoringSubmitResult,
+    )
+
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         view = coordinator.get(intent_id, actor=ACTOR)
         assert view.intent.payload_digest == receipt.payload_digest
-        assert view.model_dump(mode="json")["intent"]["intent_id"] == intent_id
+        dumped_view = view.model_dump(mode="json")
+        assert dumped_view["intent"]["intent_id"] == intent_id
+        validated_view = AuthoringIntentView.model_validate(dumped_view)
+        assert validated_view.intent.payload_digest == receipt.payload_digest
+        assert validated_view.intent.create_fingerprint == receipt.create_fingerprint
+        assert validated_view.intent.candidate_status.state == "accepted"
+
         retry = coordinator.submit(intent_id, actor=ACTOR)
         assert retry.status.state == "accepted"
-        assert retry.model_dump(mode="json")["status"]["state"] == "accepted"
+        dumped_retry = retry.model_dump(mode="json")
+        assert dumped_retry["status"]["state"] == "accepted"
+        validated_retry = AuthoringSubmitResult.model_validate(dumped_retry)
+        assert validated_retry.intent.payload_digest == receipt.payload_digest
+        assert AuthoringIntent.model_validate(dumped_retry["intent"]).intent_id == intent_id
 
     # Tampering with a compact receipt is refused.
     tampered = dict(decoded)
