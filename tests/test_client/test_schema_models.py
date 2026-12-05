@@ -261,6 +261,78 @@ def test_ten_kind_schema_stub_is_under_three_kb_and_runnable(tmp_path: Path) -> 
     assert d.depends_on == [Ref("sec.premise/p4")]
 
 
+def test_generated_schema_round_trips_minted_description_field_and_custom_descriptions(
+    tmp_path: Path,
+) -> None:
+    """Review 1B P1 #6: generated schema preserves minted rule, description field, and metadata."""
+    sks = [OrientSubjectKind(kind="ops.note", rule="minted", keys=())]
+    ct_desc = lower_claim_type_input(
+        ClaimTypeInputRecord(
+            predicate="ops.note.description",
+            cardinality="one",
+            allowed_subject_kinds=("ops.note",),
+            value="string",
+            description="Custom accepted description prose for note body.",
+        ),
+        tree={},
+    )
+    ct_tag = lower_claim_type_input(
+        ClaimTypeInputRecord(
+            predicate="ops.note.tag",
+            cardinality="one",
+            allowed_subject_kinds=("ops.note",),
+            value="string",
+            description="Custom accepted tag summary.",
+            evidence_requirement="none",
+        ),
+        tree={},
+    )
+    rendered = render_schema_stub(
+        [ct_desc.model_dump(mode="json"), ct_tag.model_dump(mode="json")],
+        subject_kinds=sks,
+    )
+    ns: dict[str, object] = {}
+    exec(compile(rendered, str(tmp_path / "schema.py"), "exec"), ns)
+    note_cls = ns["Note"]
+    assert isinstance(note_cls, type) and issubclass(note_cls, Subject)
+    assert note_cls.minted is True
+    fields = note_cls.subject_fields()
+    assert "description_" in fields
+    assert fields["description_"].predicate == "ops.note.description"
+    assert "tag" in fields
+
+    # Reapplying generated schema against accepted vocabulary produces ZERO changes.
+    reapplied = subject_schema_inputs(
+        [note_cls],
+        existing_kinds={"ops.note": sks[0]},
+        existing_claim_types={"ops.note.description": ct_desc, "ops.note.tag": ct_tag},
+    )
+    assert reapplied == []
+
+
+def test_shared_predicate_across_models_unions_allowed_subject_kinds_and_checks_agreement() -> None:
+    """Review 1B P1 #7: shared predicate across multiple Subject classes emits union once."""
+
+    class Team(Subject):
+        status: Annotated[Literal["active", "archived"], Field(predicate="shared.status")]
+
+    class Project(Subject):
+        status: Annotated[Literal["active", "archived"], Field(predicate="shared.status")]
+
+    members = subject_schema_inputs([Team, Project])
+    ct_inputs = [
+        m for m in members if m.kind == "claim_type" and m.claim_type.predicate == "shared.status"
+    ]
+    assert len(ct_inputs) == 1
+    assert ct_inputs[0].claim_type.allowed_subject_kinds == ("project", "team")
+
+    class ConflictingProject(Subject):
+        status: Annotated[str, Field(predicate="shared.status")]
+
+    with pytest.raises(SchemaDefinitionError, match="incompatible definitions"):
+        subject_schema_inputs([Team, ConflictingProject])
+
+
 @pytest.mark.skipif(not _HAS_PYRIGHT, reason="pyright is not installed")
 def test_pyright_checks_generated_schema_and_same_script_subject_models(tmp_path: Path) -> None:
     envelopes = [

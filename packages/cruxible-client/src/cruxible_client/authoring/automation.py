@@ -754,26 +754,7 @@ class AutomationSuccessionDraft:
             prev_seconds = max(1, int((mandate.expires_at - mandate.valid_from).total_seconds()))
             expires_str = f"PT{prev_seconds}S"
         scope_items = list(_mandate_scope_to_authoring(mandate.scope))
-        existing_preds = {item.claim_type for item in scope_items}
         subject_creation = list(mandate.subject_creation)
-        if isinstance(self._procedure, PipelineDraft):
-            for _rs, target in self._procedure.outputs:
-                if target.create == "if_absent" and target.subject_kind not in subject_creation:
-                    subject_creation.append(target.subject_kind)
-                for field_spec in target.fields:
-                    if field_spec.predicate not in existing_preds:
-                        existing_preds.add(field_spec.predicate)
-                        scope_items.append(
-                            MandateScopeAuthoring.model_validate(
-                                {
-                                    "claim_type": field_spec.predicate,
-                                    "changes": {
-                                        "create": {"basis": ["extracted", "derived"]},
-                                        "revise": {"basis": ["extracted", "derived"]},
-                                    },
-                                }
-                            )
-                        )
         now = self._cx._clock()  # noqa: SLF001
         valid_from = (
             mandate.valid_from + timedelta(microseconds=1) if now <= mandate.valid_from else None

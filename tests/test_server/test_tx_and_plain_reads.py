@@ -241,3 +241,80 @@ def test_minted_subject_ref_resolves_and_raw_escape_hatch(
     with cx.tx(because="Update via update_raw escape hatch") as tx_raw:
         tx_raw.update_raw("minted_ticket", t_ref, {"title": "Rotated signing key"})
     assert cx.get(MintedTicket, t_ref).title == "Rotated signing key"
+
+
+def test_review1b_put_clears_optional_and_many_list_prefix_proof_verdict_dry_run_and_o1_vocab(
+    playbill_http: tuple[TestClient, str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review 1B P1 #3, #4, #5, #9, #10, #11 regressions."""
+    ws = tmp_path / "ws"
+    ws.mkdir(parents=True)
+    (ws / "policy.md").write_text("# Policy\n\nTLS is mandatory.\n", encoding="utf-8")
+    client, instance_id, _key = playbill_http
+    cx = _make_sdk(client, instance_id, ws)
+
+    with cx.tx(because="Seed mitigation and decision with optional note and dep") as tx1:
+        tx1.schema(Mitigation, Decision)
+        m1 = tx1.put(Mitigation(id="m1", owner="sec", active=True), cite=cite("policy.md:3"))
+        d1 = tx1.put(
+            Decision(id="d1", status="active", note="old", depends_on=[m1]),
+            cite=cite("policy.md:3"),
+            based_on=[(m1, "owner")],
+        )
+    assert tx1.receipt is not None and tx1.receipt.coordinate is not None
+    v1_prefix = tx1.receipt.coordinate.git_oid[:12]
+    assert d1 == Ref("decision/d1")
+
+    # P1 #5: typed proof(field) verdict and capture contract address match direct claim read.
+    read_v1 = cx.get(Decision, "d1")
+    proof_view = read_v1.proof("status")
+    assert proof_view is not None
+    direct_card = cx._get(proof_view.claim_id, "proof", None, None)  # noqa: SLF001
+    assert direct_card.proof is not None
+    direct_verdict = next(
+        f["value"]["verdict"]
+        for f in direct_card.proof["facts"]
+        if f.get("schema_id") == "cruxible.claim.current_verdict"
+    )
+    assert proof_view.verdict == direct_verdict
+    assert proof_view.verdict != "unknown"
+    assert proof_view.verdict != ""
+    assert proof_view.captures
+    assert proof_view.captures[0].contract_address.startswith("capture-contracts/")
+
+    # P1 #3: tx.put() with note=None and depends_on=[] clears prior values on existing subject.
+    with cx.tx(because="Replace decision clearing optional note and dependencies") as tx2:
+        tx2.put(
+            Decision(id="d1", status="waived_temporary", note=None, depends_on=[]),
+            cite=cite("policy.md:3"),
+        )
+    assert tx2.receipt is not None and tx2.receipt.status == "accepted"
+    read_v2 = cx.get(Decision, "d1")
+    assert read_v2.status == "waived_temporary"
+    assert read_v2.note is None
+    assert read_v2.depends_on == []
+
+    # P1 #4: cx.list() with a 12-char historical prefix hydrates at the historical coordinate.
+    hist_list = cx.list(Decision, at=v1_prefix)
+    assert len(hist_list) == 1
+    assert hist_list[0].status == "active"
+    assert hist_list[0].note == "old"
+    assert hist_list[0].depends_on == [Ref("mitigation/m1")]
+
+    # P1 #9: dry_run=True + accept="never" returns distinct would_await_approval (not proposed).
+    cx.refresh()
+    with cx.tx(because="Dry run proposal check", dry_run=True, accept="never") as dry_prop:
+        dry_prop.update(Decision, "d1", status="active", cite=cite("policy.md:3"))
+    assert dry_prop.receipt is not None
+    assert dry_prop.receipt.status == "would_await_approval"
+    assert dry_prop.receipt.proposal_id is None
+
+    # P1 #11: routine tx.put() and tx.schema() do NOT scan vocabulary via orient.
+    def fail_orient(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("tx must use keyed lookups instead of scanning vocabulary via orient")
+
+    monkeypatch.setattr(cx._client, "orient", fail_orient)
+    with cx.tx(because="Keyed lookup only") as tx3:
+        tx3.schema(Mitigation)
+        tx3.put(Mitigation(id="m2", owner="secops", active=False), cite=cite("policy.md:3"))
+    assert tx3.receipt is not None and tx3.receipt.status == "accepted"

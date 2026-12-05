@@ -591,6 +591,19 @@ class GateFunction(Generic[P, R]):
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R:
         return self._fn(*args, **kwargs)
 
+    def _output_record_set_names(self) -> dict[str, str]:
+        """Compute deterministic, collision-free record-set names per output kind."""
+        mapping: dict[str, str] = {}
+        used: set[str] = set()
+        for model in self.spec.outputs:
+            kind = model.subject_kind()
+            rec_name = _default_record_set_name(kind)
+            if rec_name in used:
+                rec_name = kind.replace(".", "_")
+            used.add(rec_name)
+            mapping[kind] = rec_name
+        return mapping
+
     def invoke(
         self, *args: P.args, **kwargs: P.kwargs
     ) -> tuple[dict[str, list[dict[str, Any]]] | None, GateOutcome]:
@@ -604,7 +617,7 @@ class GateFunction(Generic[P, R]):
             items: list[Subject] = []
         elif isinstance(raw, Subject):
             items = [raw]
-        elif isinstance(raw, Sequence):
+        elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
             items = list(raw)
         else:
             raise TypeError(
@@ -612,10 +625,9 @@ class GateFunction(Generic[P, R]):
                 "expected Subject or list[Subject]"
             )
 
-        grouped: dict[str, list[dict[str, Any]]] = {
-            _default_record_set_name(model.subject_kind()): [] for model in self.spec.outputs
-        }
-        allowed_kinds = {model.subject_kind() for model in self.spec.outputs}
+        kind_to_rs = self._output_record_set_names()
+        grouped: dict[str, list[dict[str, Any]]] = {rs: [] for rs in kind_to_rs.values()}
+        allowed_kinds = set(kind_to_rs)
         for item in items:
             if not isinstance(item, Subject):
                 raise TypeError(
@@ -634,7 +646,7 @@ class GateFunction(Generic[P, R]):
                 val = getattr(item, fname)
                 if val is not None:
                     row[fname] = to_wire_claim_value(info, val)
-            rs_name = _default_record_set_name(kind)
+            rs_name = kind_to_rs[kind]
             grouped.setdefault(rs_name, []).append(row)
 
         total_rows = sum(len(rows) for rows in grouped.values())
@@ -737,11 +749,10 @@ class GateFunction(Generic[P, R]):
         if len(targets) == 1:
             outputs_arg = targets[0]
         else:
+            kind_to_rs = self._output_record_set_names()
             output_map: dict[str, PipelineTarget] = {}
             for target in targets:
-                rec_name = target.records_name or _default_record_set_name(target.subject_kind)
-                if rec_name in output_map:
-                    rec_name = target.subject_kind.replace(".", "_")
+                rec_name = target.records_name or kind_to_rs[target.subject_kind]
                 output_map[rec_name] = target
             outputs_arg = output_map
         inputs = self._resolve_inputs(client_cx)

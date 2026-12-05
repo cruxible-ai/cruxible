@@ -27,7 +27,11 @@ from cruxible_client.authoring.schema import (
 )
 from cruxible_client.contracts.claim_reads import MAX_CLAIM_READ_BATCH, ClaimReadBatchRequest
 from cruxible_client.contracts.claim_types import ClaimType
-from cruxible_client.contracts.errors import CruxibleError, WriteRefusalError
+from cruxible_client.contracts.errors import (
+    CruxibleError,
+    ReadRefusalError,
+    WriteRefusalError,
+)
 from cruxible_client.contracts.get_reads import GetCoordinate
 from cruxible_client.contracts.orient import OrientSubjectKind
 from cruxible_client.contracts.projection import AcceptedCoordinate
@@ -55,7 +59,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from cruxible_client.authoring.sdk import ClaimView, Cruxible
 
 S = TypeVar("S", bound=Subject)
-TxStatus = Literal["accepted", "proposed", "would_accept", "unchanged"]
+TxStatus = Literal["accepted", "proposed", "would_accept", "would_await_approval", "unchanged"]
 
 
 class TxRefusalError(WriteRefusalError):
@@ -131,17 +135,41 @@ def _normalize_based_on(
     value: Any,
     *,
     pending_refs: Mapping[str, CreatedSubject],
+    created_labels: Mapping[tuple[str, str], str] | None = None,
 ) -> tuple[Any, ...] | None:
     if value is None:
         return None
+    labels = created_labels or {}
     items = (
         (value,)
-        if isinstance(value, (str, Ref)) or not isinstance(value, Iterable)
+        if isinstance(value, (str, Ref))
+        or (
+            isinstance(value, tuple)
+            and len(value) == 2
+            and isinstance(value[0], Ref)
+            and isinstance(value[1], str)
+        )
+        or not isinstance(value, Iterable)
         else tuple(value)
     )
     out: list[Any] = []
     for item in items:
-        if isinstance(item, Ref):
+        if (
+            isinstance(item, tuple)
+            and len(item) == 2
+            and isinstance(item[0], Ref)
+            and isinstance(item[1], str)
+        ):
+            ref_obj, field_name = item
+            if ref_obj._target is not None and isinstance(ref_obj._target, CreatedSubject):
+                out.append(f"{ref_obj._target.created}#{field_name}")
+            elif ref_obj._pending_key is not None and ref_obj._pending_key in pending_refs:
+                out.append(f"{pending_refs[ref_obj._pending_key].created}#{field_name}")
+            elif (ref_obj.kind, ref_obj.id) in labels:
+                out.append(f"{labels[(ref_obj.kind, ref_obj.id)]}#{field_name}")
+            else:
+                out.append(f"{ref_obj.canonical}#{field_name}")
+        elif isinstance(item, Ref):
             if item._pending_key is not None and item._pending_key in pending_refs:
                 raise ValueError(
                     "based_on needs a Claim id or 'kind/id#field' slot, "
@@ -178,121 +206,9 @@ def _bare_subject_id(kind: str, subject_id: str | Ref[Any]) -> str:
 
 
 def _claim_view_from_record(record: Any) -> ClaimView:
-    from cruxible_client.authoring.sdk import ClaimView
-    from cruxible_client.authoring.sdk_types import CaptureRef
+    from cruxible_client.authoring.sdk import Cruxible
 
-    statement: Any = next(
-        (
-            fact.get("value")
-            for fact in record.facts
-            if isinstance(fact, Mapping) and fact.get("schema_id") == "cruxible.claim.statement"
-        ),
-        {},
-    )
-    if not isinstance(statement, Mapping):
-        statement = {}
-    verdict_fact = next(
-        (
-            fact.get("value")
-            for fact in record.facts
-            if isinstance(fact, Mapping) and fact.get("schema_id") == "cruxible.claim.verdict"
-        ),
-        None,
-    )
-    verdict = "unknown"
-    if isinstance(verdict_fact, Mapping):
-        verdict = str(verdict_fact.get("verdict") or verdict_fact.get("status") or "unknown")
-    elif isinstance(verdict_fact, str):
-        verdict = verdict_fact
-
-    lifecycle = next(
-        (
-            fact.get("value")
-            for fact in record.facts
-            if isinstance(fact, Mapping) and fact.get("schema_id") == "cruxible.claim.lifecycle"
-        ),
-        None,
-    )
-    state = "live"
-    if isinstance(lifecycle, Mapping):
-        inner = lifecycle.get("lifecycle")
-        if isinstance(inner, Mapping) and "state" in inner:
-            state = str(inner["state"])
-        elif "state" in lifecycle:
-            state = str(lifecycle["state"])
-    elif isinstance(record.envelope.get("lifecycle"), Mapping):
-        state = str(record.envelope["lifecycle"].get("state", "live"))
-
-    subj = record.statement.subject
-    subj_path = getattr(subj, "artifact_path", None) or str(statement.get("subject", ""))
-    obj = record.statement.object
-    obj_kind = getattr(obj, "kind", "literal")
-    raw_value: object
-    if obj_kind == "literal":
-        raw_value = getattr(obj, "value", None)
-    elif obj_kind == "subject":
-        target = getattr(obj, "address", None) or getattr(obj, "subject", None)
-        path = getattr(target, "artifact_path", None)
-        raw_value = path if isinstance(path, str) else str(target)
-    else:
-        raw_value = None
-
-    capture_refs: list[CaptureRef] = []
-    seen_digests: set[str] = set()
-    for acct in record.admission_accounts or ():
-        digest = getattr(acct, "capture_digest", None)
-        if isinstance(digest, str) and digest not in seen_digests:
-            seen_digests.add(digest)
-            contract_addr = str(
-                getattr(acct, "contract_address", None)
-                or getattr(acct, "capture_contract_digest", None)
-                or ""
-            )
-            raw_role = getattr(acct, "citation_role", "evidence")
-            cit_role: Literal["evidence", "copy", "legacy"]
-            if raw_role == "copy":
-                cit_role = "copy"
-            elif raw_role == "legacy":
-                cit_role = "legacy"
-            else:
-                cit_role = "evidence"
-            capture_refs.append(
-                CaptureRef(
-                    capture_digest=digest,
-                    contract_address=contract_addr,
-                    coordinate=record.coordinate,
-                    citation_role=cit_role,
-                )
-            )
-    backing = record.envelope.get("backing")
-    if isinstance(backing, Mapping):
-        for digest in backing.get("capture_digests", ()) or ():
-            if isinstance(digest, str) and digest not in seen_digests:
-                seen_digests.add(digest)
-                capture_refs.append(
-                    CaptureRef(
-                        capture_digest=digest,
-                        contract_address="",
-                        coordinate=record.coordinate,
-                        citation_role="evidence",
-                    )
-                )
-
-    return ClaimView(
-        claim_id=str(record.envelope.get("identity", "")),
-        revision=int(record.envelope.get("revision", 0)),
-        subject=str(subj_path),
-        predicate=str(record.statement.predicate),
-        qualifier=statement.get("qualifier")
-        if isinstance(statement.get("qualifier"), str)
-        else None,
-        role=str(statement.get("role", "normative")),
-        object_kind=str(obj_kind),
-        value=raw_value,
-        lifecycle_state=state,
-        verdict=verdict,
-        captures=tuple(capture_refs),
-    )
+    return Cruxible._typed_claim_view(record)  # noqa: SLF001
 
 
 def _fetch_live_claims_for_subjects(
@@ -300,6 +216,7 @@ def _fetch_live_claims_for_subjects(
     subject_paths: Sequence[str],
     *,
     at: AcceptedCoordinate | str | None = None,
+    evaluation_time: Any = None,
     predicates: tuple[str, ...] = (),
 ) -> tuple[dict[str, list[ClaimView]], AcceptedCoordinate | None]:
     by_subject: dict[str, list[ClaimView]] = {path: [] for path in subject_paths}
@@ -321,6 +238,7 @@ def _fetch_live_claims_for_subjects(
                     include_retired=False,
                     limit=MAX_CLAIM_READ_BATCH,
                     cursor=cursor,
+                    evaluation_time=evaluation_time,
                 ),
             )
             if resolved_coord is None:
@@ -405,6 +323,23 @@ def _resolve_read_at(
     return at
 
 
+def _resolve_full_coordinate_for_prefix(
+    cx: Cruxible,
+    at: AcceptedCoordinate | str | None,
+    *,
+    sample_ref: str,
+) -> AcceptedCoordinate | str | None:
+    if not isinstance(at, str) or len(at) >= 40:
+        return at
+    from cruxible_client.contracts.get_reads import GetBatchRequest
+
+    batch = cx._client.get_batch(
+        cx._instance_id,
+        request=GetBatchRequest(refs=(sample_ref,), detail="summary", at=at, surface="sdk"),
+    )
+    return batch.coordinate
+
+
 def read_subject(
     cx: Cruxible,
     model: type[S],
@@ -417,12 +352,8 @@ def read_subject(
     sid = _bare_subject_id(kind, subject_id)
     path = f"subjects/{kind}/{sid}.json"
     read_at = _resolve_read_at(cx, at)
-    # Use summary card when `at` is a short prefix or to verify subject existence cleanly.
     if isinstance(read_at, str) and len(read_at) < 40:
-        card = cx.get(f"{kind}/{sid}", at=at)
-        read_at = getattr(card, "coordinate", None)
-        if isinstance(read_at, GetCoordinate):
-            read_at = None
+        read_at = _resolve_full_coordinate_for_prefix(cx, read_at, sample_ref=f"{kind}/{sid}")
     claims_map, coord = _fetch_live_claims_for_subjects(cx, (path,), at=read_at)
     views = claims_map.get(path, [])
     if not views:
@@ -479,10 +410,22 @@ def list_subjects(
     if not subject_ids:
         return []
     paths = [f"subjects/{kind}/{sid}.json" for sid in subject_ids]
-    read_at = getattr(result, "coordinate", None)
+    receipt = getattr(result, "receipt", None)
+    read_at: Any = (
+        getattr(receipt, "coordinate", None)
+        if receipt is not None
+        else getattr(result, "coordinate", None)
+    )
+    read_eval_time = getattr(receipt, "evaluation_time", None) if receipt is not None else None
     if not isinstance(read_at, AcceptedCoordinate):
         read_at = _resolve_read_at(cx, at)
-    claims_map, coord = _fetch_live_claims_for_subjects(cx, paths, at=read_at)
+        if isinstance(read_at, str) and len(read_at) < 40:
+            read_at = _resolve_full_coordinate_for_prefix(
+                cx, read_at, sample_ref=f"{kind}/{subject_ids[0]}"
+            )
+    claims_map, coord = _fetch_live_claims_for_subjects(
+        cx, paths, at=read_at, evaluation_time=read_eval_time
+    )
     return [
         _build_subject_instance(
             model,
@@ -520,11 +463,12 @@ class Tx:
         self._gates: list[str] = []
         self._label_counter = 0
         self._created_labels: dict[tuple[str, str], str] = {}
+        self._freshly_created: set[tuple[str, str]] = set()
         self._pending_refs: dict[str, CreatedSubject] = {}
         self._minted_ref_objects: list[tuple[str, Ref[Any]]] = []
         self._declared_kinds: dict[str, OrientSubjectKind] = {}
-        self._accepted_kinds: dict[str, OrientSubjectKind] | None = None
-        self._accepted_claim_types: dict[str, ClaimType] | None = None
+        self._accepted_kinds: dict[str, OrientSubjectKind | None] = {}
+        self._accepted_claim_types: dict[str, ClaimType | None] = {}
         self._existing_claims_cache: dict[str, list[ClaimView]] = {}
         self._closed = False
         self.receipt: TxReceipt | None = None
@@ -558,70 +502,71 @@ class Tx:
         )
         return f"tx_{clean}_{self._label_counter}"
 
-    def _load_accepted_kinds(self) -> dict[str, OrientSubjectKind]:
-        if self._accepted_kinds is not None:
-            return self._accepted_kinds
-        from cruxible_client.contracts import ORIENT_MAX_LIMIT
-
-        kinds: dict[str, OrientSubjectKind] = {}
-        cursor: str | None = None
-        while True:
-            page = self._cx._client.orient(
-                self._cx._instance_id,
-                section="subject_kinds",
-                limit=ORIENT_MAX_LIMIT,
-                cursor=cursor,
-                surface="sdk",
-            )
-            for row in page.subject_kinds or ():
-                kinds[row.kind] = row
-            if not page.truncated or page.next_cursor is None:
-                break
-            cursor = page.next_cursor
-        self._accepted_kinds = kinds
-        return kinds
-
-    def _load_accepted_claim_types(self, wanted_predicates: Iterable[str]) -> dict[str, ClaimType]:
-        from cruxible_client.contracts import ORIENT_MAX_LIMIT
+    def _lookup_accepted_kind(self, kind: str) -> OrientSubjectKind | None:
+        if kind in self._accepted_kinds:
+            return self._accepted_kinds[kind]
         from cruxible_client.contracts.get_reads import GetRequest
+        from cruxible_client.contracts.subject_kinds import SubjectKind
 
-        if self._accepted_claim_types is None:
-            self._accepted_claim_types = {}
-        wanted = {pred for pred in wanted_predicates if pred not in self._accepted_claim_types}
-        if not wanted:
-            return self._accepted_claim_types
-
-        existing_names: set[str] = set()
-        cursor: str | None = None
-        while True:
-            page = self._cx._client.orient(
-                self._cx._instance_id,
-                section="claim_types",
-                limit=ORIENT_MAX_LIMIT,
-                cursor=cursor,
-                surface="sdk",
-            )
-            for row in page.claim_types or ():
-                if row.predicate in wanted:
-                    existing_names.add(row.predicate)
-            if not page.truncated or page.next_cursor is None:
-                break
-            cursor = page.next_cursor
-
-        for pred in sorted(existing_names):
+        try:
             got = self._cx._client.get(
                 self._cx._instance_id,
-                request=GetRequest(ref=f"ClaimType:{pred}", detail="proof", surface="sdk"),
+                request=GetRequest(ref=f"SubjectKind:{kind}", detail="proof", surface="sdk"),
             )
+        except (ReadRefusalError, CruxibleError) as exc:
+            if getattr(exc, "error_code", None) == "cruxible.get.ref_not_found":
+                self._accepted_kinds[kind] = None
+                return None
+            raise
+        proof = got.proof
+        if isinstance(proof, Mapping) and isinstance(proof.get("envelope"), Mapping):
+            sk = SubjectKind.model_validate(proof["envelope"])
+            rule = sk.identity_rule
+            info = OrientSubjectKind(
+                kind=kind,
+                rule="minted" if rule.rule == "minted" else "keys",
+                keys=tuple(getattr(rule, "keys", ()) or ()),
+            )
+            self._accepted_kinds[kind] = info
+            return info
+        self._accepted_kinds[kind] = None
+        return None
+
+    def _load_accepted_kinds(self, wanted_kinds: Iterable[str]) -> dict[str, OrientSubjectKind]:
+        out: dict[str, OrientSubjectKind] = {}
+        for kind in dict.fromkeys(wanted_kinds):
+            info = self._lookup_accepted_kind(kind)
+            if info is not None:
+                out[kind] = info
+        return out
+
+    def _load_accepted_claim_types(self, wanted_predicates: Iterable[str]) -> dict[str, ClaimType]:
+        from cruxible_client.contracts.get_reads import GetRequest
+
+        for pred in sorted(set(wanted_predicates)):
+            if pred in self._accepted_claim_types:
+                continue
+            try:
+                got = self._cx._client.get(
+                    self._cx._instance_id,
+                    request=GetRequest(ref=f"ClaimType:{pred}", detail="proof", surface="sdk"),
+                )
+            except (ReadRefusalError, CruxibleError) as exc:
+                if getattr(exc, "error_code", None) == "cruxible.get.ref_not_found":
+                    self._accepted_claim_types[pred] = None
+                    continue
+                raise
             proof = got.proof
             if isinstance(proof, Mapping) and isinstance(proof.get("envelope"), Mapping):
                 self._accepted_claim_types[pred] = ClaimType.model_validate(proof["envelope"])
-        return self._accepted_claim_types
+            else:
+                self._accepted_claim_types[pred] = None
+        return {k: v for k, v in self._accepted_claim_types.items() if v is not None}
 
     def _kind_info(self, kind: str) -> OrientSubjectKind | None:
         if kind in self._declared_kinds:
             return self._declared_kinds[kind]
-        return self._load_accepted_kinds().get(kind)
+        return self._lookup_accepted_kind(kind)
 
     def _resolve_evidence(self, cite_arg: Any) -> Evidence | tuple[Evidence, ...] | None:
         from cruxible_client.authoring.section_evidence import AuthoredSection
@@ -648,16 +593,47 @@ class Tx:
         path = f"subjects/{kind}/{sid}.json"
         if path in self._existing_claims_cache:
             return self._existing_claims_cache[path]
-        if (kind, sid) in self._created_labels:
+        if (kind, sid) in self._freshly_created:
             return []
         try:
             claims_map, _coord = _fetch_live_claims_for_subjects(self._cx, (path,))
-        except CruxibleError:
+        except (ReadRefusalError, CruxibleError):
             self._existing_claims_cache[path] = []
             return []
         rows = claims_map.get(path, [])
         self._existing_claims_cache[path] = rows
         return rows
+
+    def _resolve_existing_subject_id(
+        self,
+        kind: str,
+        resolved_sid: str | None,
+        key_parts: Sequence[CreateKeyPart],
+    ) -> str | None:
+        """Resolve an existing accepted Subject ID for ``tx.put()`` slot reconciliation."""
+        if resolved_sid is not None:
+            if (kind, resolved_sid) in self._freshly_created:
+                return None
+            if self._existing_claims(kind, resolved_sid):
+                return resolved_sid
+            return None
+        if len(key_parts) == 1 and isinstance(key_parts[0].value, str):
+            raw_key = key_parts[0].value
+            from cruxible_client.contracts.get_reads import GetRequest
+
+            try:
+                got = self._cx._client.get(
+                    self._cx._instance_id,
+                    request=GetRequest(ref=f"{kind}/{raw_key}", detail="summary", surface="sdk"),
+                )
+            except (ReadRefusalError, CruxibleError):
+                return None
+            ref_text = getattr(got, "ref", None)
+            if isinstance(ref_text, str) and "/" in ref_text:
+                _, existing_sid = normalize_subject_ref(ref_text)
+                if (kind, existing_sid) not in self._freshly_created:
+                    return existing_sid
+        return None
 
     def schema(self, *models: type[Subject]) -> Tx:
         """Register or evolve ``SubjectKind`` and ``ClaimType`` definitions in this proposal."""
@@ -665,6 +641,7 @@ class Tx:
         if not models:
             return self
         namespace = {m.__name__: m for m in models if isinstance(m, type)}
+        wanted_kinds: list[str] = []
         wanted_preds: list[str] = []
         for model in models:
             if not (
@@ -674,12 +651,13 @@ class Tx:
                     f"tx.schema() expects Subject subclasses, got {model!r}"
                 )
             kind_name = model.subject_kind()
+            wanted_kinds.append(kind_name)
             fields = model.subject_fields(localns=namespace)
             wanted_preds.extend(info.predicate for info in fields.values())
             if not model.minted and not model.key_fields():
                 wanted_preds.append(f"{kind_name}.id")
 
-        existing_kinds: dict[str, Any] = dict(self._load_accepted_kinds())
+        existing_kinds: dict[str, Any] = dict(self._load_accepted_kinds(wanted_kinds))
         existing_kinds.update(self._declared_kinds)
         existing_cts = self._load_accepted_claim_types(wanted_preds)
 
@@ -747,7 +725,7 @@ class Tx:
                     role=role,
                 )
             )
-        if sync_removals and sid is not None and (kind, sid) not in self._created_labels:
+        if sync_removals and sid is not None and (kind, sid) not in self._freshly_created:
             existing = self._existing_claims(kind, sid)
             for view in existing:
                 if view.predicate != info.predicate or view.object_kind == "none":
@@ -775,11 +753,14 @@ class Tx:
         key_infos = model.key_fields()
         kind_info = self._kind_info(kind)
         evidence = self._resolve_evidence(cite)
-        pins = _normalize_based_on(based_on, pending_refs=self._pending_refs)
+        pins = _normalize_based_on(
+            based_on, pending_refs=self._pending_refs, created_labels=self._created_labels
+        )
 
         target: SubjectTarget
         returned_ref: Ref[S]
         resolved_sid: str | None = record.id or None
+        existing_sid: str | None = None
         skip_key_preds: set[str] = set()
 
         if key_infos:
@@ -791,6 +772,7 @@ class Tx:
                 )
                 for kf in key_infos
             )
+            existing_sid = self._resolve_existing_subject_id(kind, resolved_sid, key_parts)
             self._changes.append(
                 CreateChange(
                     subject_kind=kind,
@@ -803,6 +785,8 @@ class Tx:
             skip_key_preds = {kf.predicate for kf in key_infos}
             if resolved_sid is not None:
                 self._created_labels[(kind, resolved_sid)] = label
+                if existing_sid is None:
+                    self._freshly_created.add((kind, resolved_sid))
                 returned_ref = Ref(kind, resolved_sid, target=created_target)
             else:
                 self._pending_refs[label] = created_target
@@ -810,6 +794,7 @@ class Tx:
                 self._minted_ref_objects.append((label, returned_ref))
         elif resolved_sid is not None:
             is_minted = model.minted or (kind_info is not None and kind_info.rule == "minted")
+            existing_sid = self._resolve_existing_subject_id(kind, resolved_sid, ())
             if is_minted:
                 target = f"{kind}/{resolved_sid}"
                 returned_ref = Ref(kind, resolved_sid)
@@ -830,6 +815,8 @@ class Tx:
                 )
                 created_target = CreatedSubject(created=label)
                 self._created_labels[(kind, resolved_sid)] = label
+                if existing_sid is None:
+                    self._freshly_created.add((kind, resolved_sid))
                 target = created_target
                 skip_key_preds.add(key_pred)
                 returned_ref = Ref(kind, resolved_sid, target=created_target)
@@ -848,6 +835,8 @@ class Tx:
                 )
                 created_target = CreatedSubject(created=label)
                 self._created_labels[(kind, resolved_sid)] = label
+                if existing_sid is None:
+                    self._freshly_created.add((kind, resolved_sid))
                 target = created_target
                 returned_ref = Ref(kind, resolved_sid, target=created_target)
         else:
@@ -859,6 +848,7 @@ class Tx:
             returned_ref = Ref(kind, label, pending_key=label, target=created_target)
             self._minted_ref_objects.append((label, returned_ref))
 
+        reconcile_sid = existing_sid
         for name, info in fields.items():
             if info.predicate in skip_key_preds:
                 continue
@@ -869,7 +859,7 @@ class Tx:
                 self._emit_many_field(
                     target=target,
                     kind=kind,
-                    sid=resolved_sid,
+                    sid=reconcile_sid,
                     info=info,
                     items=list(val) if val else [],
                     evidence=evidence,
@@ -879,8 +869,8 @@ class Tx:
                 )
                 continue
             if val is None:
-                if resolved_sid is not None and (kind, resolved_sid) not in self._created_labels:
-                    for view in self._existing_claims(kind, resolved_sid):
+                if reconcile_sid is not None and (kind, reconcile_sid) not in self._freshly_created:
+                    for view in self._existing_claims(kind, reconcile_sid):
                         if view.predicate == info.predicate:
                             self._changes.append(
                                 RetireChange(target=view.claim, reason="was-rescinded")
@@ -943,7 +933,9 @@ class Tx:
             out_ref = Ref(kind, sid)
 
         evidence = self._resolve_evidence(cite)
-        pins = _normalize_based_on(based_on, pending_refs=self._pending_refs)
+        pins = _normalize_based_on(
+            based_on, pending_refs=self._pending_refs, created_labels=self._created_labels
+        )
 
         for name, raw_val in merged.items():
             info = schema_fields[name]
@@ -1043,7 +1035,9 @@ class Tx:
     ) -> Ref[Any]:
         self._ensure_open()
         evidence = self._resolve_evidence(cite)
-        pins = _normalize_based_on(based_on, pending_refs=self._pending_refs)
+        pins = _normalize_based_on(
+            based_on, pending_refs=self._pending_refs, created_labels=self._created_labels
+        )
         target: SubjectTarget
         out_ref: Ref[Any]
         skip_key_preds: set[str] = set()
@@ -1363,8 +1357,10 @@ def _map_status(wire_status: str) -> TxStatus:
         return "accepted"
     if wire_status == "unchanged":
         return "unchanged"
-    if wire_status in ("awaiting_approval", "would_await_approval"):
+    if wire_status == "awaiting_approval":
         return "proposed"
+    if wire_status == "would_await_approval":
+        return "would_await_approval"
     return "would_accept"
 
 

@@ -198,10 +198,12 @@ def render_schema_stub(
     parsed_types.sort(key=lambda item: item.predicate.encode("utf-8"))
 
     kind_meta: dict[str, tuple[str, ...]] = {}
+    kind_rules: dict[str, str] = {}
     all_kinds: set[str] = set()
     for sk in subject_kinds:
         all_kinds.add(sk.kind)
         kind_meta[sk.kind] = tuple(sk.keys)
+        kind_rules[sk.kind] = sk.rule
 
     fields_by_kind: dict[str, list[ClaimType]] = {}
     for ct in parsed_types:
@@ -252,6 +254,8 @@ def render_schema_stub(
         if _default_kind_for_class(cls_name) != kind:
             imports.add("ClassVar")
             cls_lines.append(f"    kind: ClassVar[str] = {json.dumps(kind)}")
+        if kind_rules.get(kind) == "minted":
+            cls_lines.append("    minted = True")
 
         patch_lines: list[str] = []
         taken: set[str] = set()
@@ -279,6 +283,22 @@ def render_schema_stub(
             )
             if effective_role is not None and effective_role != "normative":
                 field_kwargs.append(f"role={json.dumps(effective_role)}")
+            implicit_permitted = (effective_role,) if effective_role is not None else ("normative",)
+            if tuple(ct.permitted_roles) != implicit_permitted:
+                roles_tuple = ", ".join(json.dumps(r) for r in ct.permitted_roles)
+                if len(ct.permitted_roles) == 1:
+                    roles_tuple += ","
+                field_kwargs.append(f"permitted_roles=({roles_tuple})")
+            if ct.evidence_requirement != "self":
+                field_kwargs.append(f"evidence={json.dumps(ct.evidence_requirement)}")
+            default_cf = ("nfc", "trim") if isinstance(ct.value, (StringType, EnumType)) else ()
+            if tuple(ct.canonical_form) != default_cf:
+                cf_tuple = ", ".join(json.dumps(c) for c in ct.canonical_form)
+                if len(ct.canonical_form) == 1:
+                    cf_tuple += ","
+                field_kwargs.append(f"canonical_form=({cf_tuple})")
+            if ct.referent_sensitivity != "identity":
+                field_kwargs.append(f"referent_sensitivity={json.dumps(ct.referent_sensitivity)}")
             if ct.predicate != f"{kind}.{attr}":
                 field_kwargs.append(f"predicate={json.dumps(ct.predicate)}")
 

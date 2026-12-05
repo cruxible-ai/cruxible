@@ -240,7 +240,7 @@ class FieldSpec:
     max_items: int | None = None
     list_value: bool = False
     canonical_form: tuple[str, ...] | None = None
-    referent_sensitivity: Literal["identity", "version"] | None = None
+    referent_sensitivity: Literal["identity", "shell"] | None = None
 
     def merge(self, other: FieldSpec) -> FieldSpec:
         """Combine two ``FieldSpec`` objects; explicit attributes in ``other`` win."""
@@ -295,7 +295,7 @@ def Field(
     max_items: int | None = None,
     list_value: bool = False,
     canonical_form: tuple[str, ...] | None = None,
-    referent_sensitivity: Literal["identity", "version"] | None = None,
+    referent_sensitivity: Literal["identity", "shell"] | None = None,
 ) -> Any:
     """Declare field constraints or ClaimType metadata on a ``Subject`` subclass.
 
@@ -1088,7 +1088,12 @@ def from_wire_claim_value(info: SubjectFieldInfo, value: Any) -> Any:
     return value
 
 
-def _claim_type_matches(existing: ClaimType, desired: ClaimTypeInputRecord) -> bool:
+def _claim_type_matches(
+    existing: ClaimType,
+    desired: ClaimTypeInputRecord,
+    *,
+    explicit_description: bool = False,
+) -> bool:
     """Return True when the desired declarative schema matches the accepted ClaimType."""
     if desired.cardinality is not None and existing.cardinality != desired.cardinality:
         return False
@@ -1112,9 +1117,34 @@ def _claim_type_matches(existing: ClaimType, desired: ClaimTypeInputRecord) -> b
         and existing.evidence_requirement != desired.evidence_requirement
     ):
         return False
-    if desired.description is not None and existing.description != desired.description:
+    if desired.canonical_form is not None and tuple(existing.canonical_form) != tuple(
+        desired.canonical_form
+    ):
+        return False
+    if (
+        desired.referent_sensitivity is not None
+        and existing.referent_sensitivity != desired.referent_sensitivity
+    ):
+        return False
+    if (
+        explicit_description
+        and desired.description is not None
+        and (existing.description != desired.description)
+    ):
         return False
     return True
+
+
+def _shared_predicate_signature(info: SubjectFieldInfo) -> tuple[Any, ...]:
+    return (
+        info.cardinality,
+        info.field_type.model_dump(mode="json"),
+        info.spec.role,
+        info.spec.permitted_roles,
+        info.spec.evidence,
+        info.spec.canonical_form,
+        info.spec.referent_sensitivity,
+    )
 
 
 def subject_schema_inputs(
@@ -1126,7 +1156,9 @@ def subject_schema_inputs(
 ) -> list[SubjectKindInput | ClaimTypeInput | ClaimTypeSuccessionInput]:
     """Compile declarative ``Subject`` classes into canonical authoring input members.
 
-    Skips kinds and ClaimTypes that already match accepted state. Emits
+    Skips kinds and ClaimTypes that already match accepted state. Groups shared
+    predicates declared across multiple models, checks structural agreement, and
+    emits their union of ``allowed_subject_kinds`` once. Emits
     ``ClaimTypeSuccessionInput(carry_all=True)`` when an accepted ClaimType
     changes structurally.
     """
@@ -1140,6 +1172,10 @@ def subject_schema_inputs(
     members: list[SubjectKindInput | ClaimTypeInput | ClaimTypeSuccessionInput] = []
     emitted_kinds: set[str] = set()
     emitted_predicates: set[str] = set()
+
+    # Pass 1: emit SubjectKind declarations and collect field declarations grouped by predicate.
+    grouped_fields: dict[str, list[tuple[str, SubjectFieldInfo]]] = {}
+    predicate_order: list[str] = []
 
     for model in model_list:
         if not (isinstance(model, type) and issubclass(model, Subject) and model is not Subject):
@@ -1204,29 +1240,64 @@ def subject_schema_inputs(
             emitted_kinds.add(kind_name)
 
         for info in fields.values():
-            if info.predicate in emitted_predicates:
-                continue
-            emitted_predicates.add(info.predicate)
-            record = info.claim_type_input_record(kind_name)
-            existing = known_types.get(info.predicate)
-            if existing is None:
-                lowered = lower_claim_type_input(record, tree={})
-                members.append(ClaimTypeInput(kind="claim_type", claim_type=lowered))
-            elif not _claim_type_matches(existing, record):
-                # Preserve existing allowed_subject_kinds unioned with this kind.
-                merged_kinds = tuple(sorted(set(existing.allowed_subject_kinds) | {kind_name}))
-                evolved = record.model_copy(update={"allowed_subject_kinds": merged_kinds})
-                pred_tree = {claim_type_path(existing.predicate): render_claim_type(existing)}
-                successor = lower_claim_type_input(evolved, tree=pred_tree)
-                members.append(
-                    ClaimTypeSuccessionInput(
-                        kind="claim_type_succession",
-                        successor=successor,
-                        carry_all=True,
-                    )
+            if info.predicate not in grouped_fields:
+                grouped_fields[info.predicate] = []
+                predicate_order.append(info.predicate)
+            grouped_fields[info.predicate].append((kind_name, info))
+
+    # Pass 2: validate shared predicates and emit one ClaimType / succession per predicate.
+    for predicate in predicate_order:
+        if predicate in emitted_predicates:
+            continue
+        emitted_predicates.add(predicate)
+        group = grouped_fields[predicate]
+        first_kind, first_info = group[0]
+        first_sig = _shared_predicate_signature(first_info)
+        for other_kind, other_info in group[1:]:
+            if _shared_predicate_signature(other_info) != first_sig:
+                raise SchemaDefinitionError(
+                    f"shared predicate {predicate!r} declared with incompatible definitions on "
+                    f"{first_kind!r} and {other_kind!r}"
                 )
+        declared_kinds = tuple(sorted({k for k, _ in group}))
+        explicit_descriptions = [
+            info.spec.description for _, info in group if info.spec.description is not None
+        ]
+        explicit_desc = bool(explicit_descriptions)
+        record = first_info.claim_type_input_record(first_kind).model_copy(
+            update={
+                "allowed_subject_kinds": declared_kinds,
+                **({"description": explicit_descriptions[0]} if explicit_descriptions else {}),
+            }
+        )
+        existing = known_types.get(predicate)
+        if existing is None:
+            lowered = lower_claim_type_input(record, tree={})
+            members.append(ClaimTypeInput(kind="claim_type", claim_type=lowered))
+        elif not _claim_type_matches(existing, record, explicit_description=explicit_desc):
+            merged_kinds = tuple(sorted(set(existing.allowed_subject_kinds) | set(declared_kinds)))
+            update_fields: dict[str, Any] = {"allowed_subject_kinds": merged_kinds}
+            if not explicit_desc and existing.description is not None:
+                update_fields["description"] = existing.description
+            evolved = record.model_copy(update=update_fields)
+            pred_tree = {claim_type_path(existing.predicate): render_claim_type(existing)}
+            successor = lower_claim_type_input(evolved, tree=pred_tree)
+            members.append(
+                ClaimTypeSuccessionInput(
+                    kind="claim_type_succession",
+                    successor=successor,
+                    carry_all=True,
+                )
+            )
 
     return members
+
+
+_SUBJECT_RESERVED_FIELD_NAMES = (
+    frozenset(name for name in dir(Subject) if not name.startswith("_"))
+    | _RESERVED_CLASS_ATTRS
+    | {"id", "ref", "claims", "proof", "conflicts"}
+)
 
 
 def safe_python_field_name(leaf: str) -> str:
@@ -1234,7 +1305,7 @@ def safe_python_field_name(leaf: str) -> str:
     cleaned = re.sub(r"[^0-9a-zA-Z_]", "_", leaf)
     if not cleaned or cleaned[0].isdigit():
         cleaned = f"f_{cleaned}"
-    if keyword.iskeyword(cleaned) or cleaned in {"id", "ref", "claims", "proof", "conflicts"}:
+    if keyword.iskeyword(cleaned) or cleaned in _SUBJECT_RESERVED_FIELD_NAMES:
         cleaned = f"{cleaned}_"
     return cleaned
 

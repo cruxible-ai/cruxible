@@ -64,11 +64,11 @@ Fields with 2+ live contending Claims raise `ContendedClaimError` on attribute a
 ## Deterministic gates (`@cx.gate`)
 
 ```python
-@cx.gate(name="sec.check_mfa", on="sec.raw_scan", emits=Decision, fields=("status",))
-def check_mfa(scan: dict) -> dict | NeedsReview:
+@cx.gate(name="sec.check_mfa", inputs={"scan": cx.source_input("scan", capture_contract="sec.raw_scan")})
+def check_mfa(scan: dict) -> Decision:
     if scan.get("ambiguous"):
-        return NeedsReview("ambiguous_scan", "Manual review required")
-    return {"id": scan["id"], "status": "active"}
+        raise NeedsReview("Manual review required", code="ambiguous_scan")
+    return Decision(id=scan["id"], status="active")
 
 with cx.tx(because="Register or succeed gate", accept="never") as tx:
     tx.gate(check_mfa, mandate="settle", expires="P30D", renew_mandate=True)

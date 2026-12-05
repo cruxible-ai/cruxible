@@ -321,6 +321,75 @@ def test_single_tx_gate_succession_renews_settle_mandate_without_demotion(
         assert len(mandate_inputs) == 1
         assert mandate_inputs[0].name == "sec.ingest.mandate"
         assert mandate_inputs[0].grants == "settle"
+
+        # Review 1B P1 #8: renewing a settle Mandate on a successor gate that adds a new
+        # output kind/predicate must NOT silently widen scope or subject_creation.
+        class ExtraFinding(Subject):
+            kind: ClassVar[str] = "sec.extra_finding"
+            key: ClassVar[tuple[str, ...]] = ("slug",)
+            slug: str
+            note: str
+
+        @cx.gate("sec.ingest", inputs={"feed": feed_input}, mandate="settle")
+        def gate_v4(feed: dict[str, Any]) -> list[SeededAdvisory | ExtraFinding]:
+            """Gate v4 adding an extra output."""
+            del feed
+            return []
+
+        _n4, members_v4 = compile_gate_definitions(
+            cx,
+            gate_v4,
+            bindings={"reduce": "triage_prov/2.0.0#reduce"},
+            renew_mandate=True,
+            expires="P45D",
+        )
+        m_v4 = [m for m in members_v4 if isinstance(m, ProcedureMandateInput)]
+        assert len(m_v4) == 1
+        assert [s.claim_type for s in (m_v4[0].scope or ())] == ["sec.advisory.status"]
+        assert m_v4[0].subject_creation == ("sec.advisory",)
     finally:
         for _ in gen:
             pass
+
+
+def test_review1b_gate_colliding_output_names_and_readme_example() -> None:
+    """Review 1B P2 #2 & P2 #3: colliding output record sets match; README example runs."""
+    from cruxible_client import NeedsReview, gate
+
+    class OpsTicket(Subject):
+        kind: ClassVar[str] = "ops.ticket"
+        title: str
+
+    class SecTicket(Subject):
+        kind: ClassVar[str] = "sec.ticket"
+        title: str
+
+    @gate("dual.tickets")
+    def emit_both(raw: dict[str, Any]) -> list[OpsTicket | SecTicket]:
+        del raw
+        return [OpsTicket(id="o1", title="ops"), SecTicket(id="s1", title="sec")]
+
+    rs_map = emit_both._output_record_set_names()  # noqa: SLF001
+    assert len(set(rs_map.values())) == 2
+    records, outcome = emit_both.invoke({})
+    assert outcome.status == "settled"
+    assert records is not None
+    assert set(records.keys()) == set(rs_map.values())
+    assert len(records[rs_map["ops.ticket"]]) == 1
+    assert len(records[rs_map["sec.ticket"]]) == 1
+
+    # README gate pattern: raises NeedsReview(reason, code=...) or returns Subject.
+    class ReadmeDecision(Subject):
+        kind: ClassVar[str] = "sec.decision"
+        status: Literal["active", "waived"]
+
+    @gate(name="sec.check_mfa")
+    def check_mfa(scan: dict[str, Any]) -> ReadmeDecision:
+        if scan.get("ambiguous"):
+            raise NeedsReview("Manual review required", code="ambiguous_scan")
+        return ReadmeDecision(id=scan["id"], status="active")
+
+    rec_ok, out_ok = check_mfa.invoke({"id": "d1", "ambiguous": False})
+    assert out_ok.status == "settled" and rec_ok is not None
+    rec_nr, out_nr = check_mfa.invoke({"id": "d2", "ambiguous": True})
+    assert rec_nr is None and out_nr.status == "review_required" and out_nr.code == "ambiguous_scan"

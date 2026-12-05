@@ -101,7 +101,12 @@ def child_environment(
         env[PRINCIPAL_ID_ENV] = str(obj["principal_id"])
     if obj.get("no_workspace"):
         env[_NO_WORKSPACE_ENV] = "1"
-    roots = [root for root in _package_roots() if root]
+    roots = list(_package_roots())
+    local_schema_dir = Path.cwd() / ".cruxible"
+    if (local_schema_dir / "schema.py").is_file():
+        resolved_schema_dir = str(local_schema_dir.resolve())
+        if resolved_schema_dir not in roots:
+            roots.append(resolved_schema_dir)
     existing = [item for item in env.get("PYTHONPATH", "").split(os.pathsep) if item]
     merged = roots + [item for item in existing if item not in roots]
     if merged:

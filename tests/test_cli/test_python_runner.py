@@ -307,3 +307,16 @@ def test_check_reads_the_stub_through_the_per_instance_cache(
     assert second.output.splitlines()[0] == f"stub: {cache} (reused)"
     assert second.output.splitlines()[-1] == "check: ok, files: 1"
     assert renders == ["inst_world"]
+
+
+def test_python_runner_adds_workspace_cruxible_schema_dir_to_pythonpath(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review 1B P1 #10: scripts importing `from schema import ...` run from workspace root."""
+    schema_dir = tmp_path / ".cruxible"
+    schema_dir.mkdir()
+    (schema_dir / "schema.py").write_text("SAMPLE_FLAG = 'schema-loaded'\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    env = python_runner.child_environment({"server_url": "http://127.0.0.1:9"}, environ={})
+    entries = env.get("PYTHONPATH", "").split(os.pathsep)
+    assert str(schema_dir.resolve()) in entries
