@@ -38,7 +38,6 @@ from cruxible_core.runtime.instance import PlaybillInstance
 from cruxible_core.service.read_refusals import resolve_read_coordinate
 
 _SQLITE_RECURSIVE = getattr(sqlite3, "SQLITE_RECURSIVE", 33)
-_WORD_RE = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*")
 _SAFE_KIND_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
 _NON_IDENT_RE = re.compile(r"[^a-z0-9]+")
 
@@ -184,6 +183,10 @@ _KIND_VIEW_COLUMNS = frozenset(
 )
 
 # Logical projection table names that may themselves be TEMP VIEWs under MVCC.
+# Raw evidence tables (citation_uses, captures, source_references) are deliberately
+# excluded so direct queries like `SELECT count(*) FROM captures` cannot bypass the
+# authorizer via MVCC TEMP VIEW expansion; the `citations` TEMP VIEW inlines their
+# pinned TEMP VIEW SELECT definitions directly.
 _TRUSTED_INNER_VIEWS = frozenset(
     {
         "claims",
@@ -193,10 +196,6 @@ _TRUSTED_INNER_VIEWS = frozenset(
         "pins",
         "sources",
         "capture_contracts",
-        "citation_uses",
-        "captures",
-        "source_references",
-        "citations",
     }
 )
 
@@ -205,7 +204,10 @@ _RESERVED_VIEW_NAMES = _TRUSTED_INNER_VIEWS | frozenset(
         "attestations",
         "backlinks",
         "capabilities",
+        "captures",
         "citation_group_members",
+        "citation_uses",
+        "citations",
         "contracts",
         "documents",
         "exhaust_promotions",
@@ -220,6 +222,7 @@ _RESERVED_VIEW_NAMES = _TRUSTED_INNER_VIEWS | frozenset(
         "query_definitions",
         "resolution_contracts",
         "runbooks",
+        "source_references",
         "triggers",
     }
 )
@@ -304,6 +307,124 @@ _ALLOWED_FUNCTIONS = frozenset(
     }
 )
 
+_CREATE_VIEW_PREFIX_RE = re.compile(
+    r"^\s*CREATE\s+(?:TEMP(?:ORARY)?\s+)?VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"(?:(?:\"[^\"]+\"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_]*)\s*\.\s*)?"
+    r"(?:\"[^\"]+\"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_]*)\s+AS\s+",
+    re.IGNORECASE,
+)
+
+
+def _extract_sql_identifiers(sql: str) -> frozenset[str]:
+    """Extract lowercase SQLite identifiers, skipping string literals and comments."""
+    idents: set[str] = set()
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        # Line comment: -- ...\n
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            nl = sql.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            continue
+        # Block comment: /* ... */
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            end = sql.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            continue
+        # Single-quoted string literal (including '' escapes)
+        if ch == "'":
+            i += 1
+            while i < n:
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        # Double-quoted or backtick-quoted identifier (doubled delimiter escapes)
+        if ch in ('"', "`"):
+            quote = ch
+            i += 1
+            buf: list[str] = []
+            while i < n:
+                if sql[i] == quote:
+                    if i + 1 < n and sql[i + 1] == quote:
+                        buf.append(quote)
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                buf.append(sql[i])
+                i += 1
+            if buf:
+                idents.add("".join(buf).lower())
+            continue
+        # Bracket-quoted identifier: [...]
+        if ch == "[":
+            end = sql.find("]", i + 1)
+            if end == -1:
+                ident = sql[i + 1 :]
+                i = n
+            else:
+                ident = sql[i + 1 : end]
+                i = end + 1
+            if ident:
+                idents.add(ident.lower())
+            continue
+        # Bare SQLite identifier
+        if ch.isalpha() or ch == "_" or ord(ch) >= 0x80:
+            start = i
+            i += 1
+            while i < n and (sql[i].isalnum() or sql[i] in ("_", "$") or ord(sql[i]) >= 0x80):
+                i += 1
+            idents.add(sql[start:i].lower())
+            continue
+        i += 1
+    return frozenset(idents)
+
+
+def _inline_temp_view_sources(
+    conn: sqlite3.Connection,
+    names: Sequence[str],
+) -> dict[str, str]:
+    """Return ``(SELECT ...)`` subquery text for MVCC TEMP VIEWs, or bare table names."""
+    placeholders = ", ".join("?" for _ in names)
+    rows = conn.execute(
+        "SELECT name, sql FROM sqlite_temp_master "
+        f"WHERE type = 'view' AND name IN ({placeholders})",
+        tuple(names),
+    ).fetchall()
+    sources: dict[str, str] = {name: name for name in names}
+    for raw_name, raw_sql in rows:
+        name = str(raw_name)
+        if not isinstance(raw_sql, str):
+            continue
+        match = _CREATE_VIEW_PREFIX_RE.match(raw_sql)
+        if match is not None:
+            select_sql = raw_sql[match.end() :].strip().rstrip(";")
+            if select_sql:
+                sources[name] = f"({select_sql})"
+    return sources
+
+
+def _build_citations_view_sql(
+    conn: sqlite3.Connection,
+    *,
+    can_read_restricted: bool,
+) -> str:
+    """Build the ``citations`` TEMP VIEW, inlining MVCC raw evidence views."""
+    src = _inline_temp_view_sources(conn, ("citation_uses", "captures", "source_references"))
+    template = _CITATIONS_OPEN_SQL if can_read_restricted else _CITATIONS_REDACTED_SQL
+    return template.format(
+        citation_uses_src=src["citation_uses"],
+        captures_src=src["captures"],
+        source_references_src=src["source_references"],
+    )
+
+
 _CITATIONS_OPEN_SQL = """
 CREATE TEMP VIEW citations AS
 SELECT
@@ -335,9 +456,9 @@ SELECT
   sr.cas_content_digest,
   sr.replayability,
   0 AS redacted
-FROM citation_uses u
-JOIN captures c ON c.capture_digest = u.capture_digest
-JOIN source_references sr ON sr.source_ref_key = c.source_ref_key
+FROM {citation_uses_src} u
+JOIN {captures_src} c ON c.capture_digest = u.capture_digest
+JOIN {source_references_src} sr ON sr.source_ref_key = c.source_ref_key
 LEFT JOIN capture_contracts cc ON cc.artifact_digest = c.contract_digest
 """
 
@@ -376,9 +497,9 @@ SELECT
   CASE WHEN {_OPEN_PRED} THEN sr.cas_content_digest ELSE NULL END AS cas_content_digest,
   sr.replayability,
   CASE WHEN {_OPEN_PRED} THEN 0 ELSE 1 END AS redacted
-FROM citation_uses u
-JOIN captures c ON c.capture_digest = u.capture_digest
-JOIN source_references sr ON sr.source_ref_key = c.source_ref_key
+FROM {{citation_uses_src}} u
+JOIN {{captures_src}} c ON c.capture_digest = u.capture_digest
+JOIN {{source_references_src}} sr ON sr.source_ref_key = c.source_ref_key
 LEFT JOIN capture_contracts cc ON cc.artifact_digest = c.contract_digest
 """
 
@@ -485,26 +606,40 @@ def execute_bounded_sql(
 ) -> tuple[tuple[str, ...], tuple[dict[str, Any], ...], bool]:
     """Execute one authorizer-confined read-only SQL query on a projection connection."""
     statement = _normalize_single_sql(sql)
-    tokens = frozenset(m.group(0).lower() for m in _WORD_RE.finditer(statement))
+    tokens = _extract_sql_identifiers(statement)
+    user_refs_str_dict = "_str_dict" in tokens
+    # Execute directly on the underlying sqlite3.Connection when given an
+    # MVCCReadConnection so read-time SQL rewriting (such as rewriting LEFT JOIN
+    # claims to _lj_claims) never runs behind the authorizer's back.
+    raw_conn: sqlite3.Connection = getattr(conn, "raw_connection", conn)
     created_views: list[str] = []
     timed_out = threading.Event()
     timer: threading.Timer | None = None
 
     def _interrupt() -> None:
         timed_out.set()
-        conn.interrupt()
+        raw_conn.interrupt()
 
     try:
-        if "citations" in tokens:
-            conn.execute(_CITATIONS_OPEN_SQL if can_read_restricted else _CITATIONS_REDACTED_SQL)
+        has_citations_view = "citations" in tokens
+        if has_citations_view:
+            raw_conn.execute(
+                _build_citations_view_sql(raw_conn, can_read_restricted=can_read_restricted)
+            )
             created_views.append("citations")
-        kind_views = _create_kind_views(conn, tokens)
+        kind_views = _create_kind_views(raw_conn, tokens)
         created_views.extend(kind_views)
+        if created_views and hasattr(conn, "_dirty_temp"):
+            conn._dirty_temp = True  # noqa: SLF001
 
-        allowed_direct: dict[str, frozenset[str]] = dict(_ALLOWED_DIRECT_COLUMNS)
+        allowed_direct: dict[str, frozenset[str]] = {
+            k: v for k, v in _ALLOWED_DIRECT_COLUMNS.items() if k != "citations"
+        }
+        if has_citations_view:
+            allowed_direct["citations"] = _ALLOWED_DIRECT_COLUMNS["citations"]
         for vname in kind_views:
             allowed_direct[vname] = _KIND_VIEW_COLUMNS
-        trusted_views = _TRUSTED_INNER_VIEWS | frozenset(kind_views)
+        trusted_views = _TRUSTED_INNER_VIEWS | frozenset(created_views)
 
         denied = False
 
@@ -531,20 +666,31 @@ def execute_bounded_sql(
                 if dbname not in ("main", "temp", None):
                     return _deny()
                 table = (arg1 or "").lower()
+                col = (arg2 or "").lower()
+                # SQLite's omit-noop-join optimizer emits SQLITE_READ("_str_dict", "",
+                # "main", None) when flattening an MVCC TEMP VIEW's unused LEFT JOIN
+                # main._str_dict arm. Allow that empty-column probe ONLY when the user
+                # SQL never references _str_dict as an identifier.
+                if (
+                    table == "_str_dict"
+                    and col == ""
+                    and dbname == "main"
+                    and not user_refs_str_dict
+                ):
+                    return sqlite3.SQLITE_OK
                 allowed_cols = allowed_direct.get(table)
                 if allowed_cols is None:
                     return _deny()
-                col = (arg2 or "").lower()
                 return sqlite3.SQLITE_OK if (col == "" or col in allowed_cols) else _deny()
             return _deny()
 
         timer = threading.Timer(timeout_ms / 1000.0, _interrupt)
         timer.daemon = True
-        conn.set_authorizer(_authorizer)
+        raw_conn.set_authorizer(_authorizer)
         timer.start()
 
         try:
-            cursor = conn.execute(statement, tuple(params))
+            cursor = raw_conn.execute(statement, tuple(params))
             if cursor.description is None:
                 raise ReadRefusalError(
                     "cruxible.sql.disallowed",
@@ -623,10 +769,10 @@ def execute_bounded_sql(
     finally:
         if timer is not None:
             timer.cancel()
-        conn.set_authorizer(None)
+        raw_conn.set_authorizer(None)
         for view_name in reversed(created_views):
             try:
-                conn.execute(f'DROP VIEW IF EXISTS temp."{view_name}"')
+                raw_conn.execute(f'DROP VIEW IF EXISTS temp."{view_name}"')
             except sqlite3.Error:
                 pass
 

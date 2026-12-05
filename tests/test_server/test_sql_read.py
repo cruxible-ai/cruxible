@@ -121,6 +121,13 @@ def test_sql_queries_logical_tables_kind_views_params_limit_and_at(
     pins = cx.sql("SELECT edge_kind, pin_role FROM pins LIMIT 5")
     assert pins.row_count >= 1
 
+    # String literal containing '_str_dict' is not mistaken for an internal table ref
+    lit = cx.sql(
+        "SELECT subject_id FROM subjects WHERE subject_kind = 'sec.decision' "
+        "AND subject_id != '_str_dict' ORDER BY subject_id"
+    )
+    assert [r["subject_id"] for r in lit.rows] == ["d01", "d02", "d03"]
+
 
 _ADVERSARIAL_SQL = (
     "INSERT INTO subjects(identity) VALUES ('x')",
@@ -142,13 +149,34 @@ _ADVERSARIAL_SQL = (
     "SELECT zeroblob(16)",
     "SELECT * FROM captures",
     "SELECT COUNT(*) FROM captures",
+    "SELECT 1 FROM captures",
+    "SELECT (SELECT COUNT(*) FROM captures), owner_key FROM citations",
     "SELECT * FROM main.captures",
     "SELECT * FROM source_references",
+    "SELECT COUNT(*) FROM source_references",
+    "SELECT 1 FROM source_references",
     "SELECT * FROM citation_uses",
+    "SELECT COUNT(*) FROM citation_uses",
     "SELECT * FROM principals",
     "SELECT * FROM artifact_lookup",
     "SELECT * FROM sqlite_master",
     "SELECT * FROM sqlite_temp_master",
+    "SELECT * FROM _mvcc_subjects",
+    "SELECT COUNT(*) FROM _mvcc_subjects",
+    "SELECT * FROM _mvcc_claims",
+    "SELECT * FROM _mvcc_captures",
+    "SELECT * FROM _str_dict",
+    "SELECT COUNT(*) FROM _str_dict",
+    "SELECT COUNT(*) FROM main._str_dict",
+    'SELECT COUNT(*) FROM "_str_dict"',
+    "SELECT COUNT(*) FROM [_str_dict]",
+    "SELECT COUNT(*) FROM `_str_dict`",
+    "SELECT COUNT(*) FROM subjects, main._str_dict",
+    "SELECT * FROM generations",
+    "SELECT * FROM mvcc_state",
+    "SELECT * FROM logical_accumulators",
+    "SELECT * FROM _lj_claims",
+    "SELECT COUNT(*) FROM _lj_claims",
     "WITH sneaky AS (SELECT * FROM captures) SELECT * FROM sneaky",
     "SELECT (SELECT source_identity FROM source_references LIMIT 1)",
 )

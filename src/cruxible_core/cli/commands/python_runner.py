@@ -9,9 +9,9 @@ environment. The connection the CLI resolved (``--env-file`` /
 child through its environment only: never on its command line, never printed.
 
 ``--check`` type-checks instead of running, with pyright, against the instance's
-world stub cached in the per-user Cruxible directory
-(`cruxible_client.authoring.world_stub_cache`), imported as
-``from world import World``; no pyright configuration is needed.
+schema stub cached in the per-user Cruxible directory
+(`cruxible_client.authoring.world_stub_cache`), written as ``schema.py``; no
+pyright configuration is needed.
 """
 
 from __future__ import annotations
@@ -227,7 +227,7 @@ def _check(targets: Sequence[Path], labels: Mapping[str, str], scratch: Path) ->
     "--check",
     is_flag=True,
     default=False,
-    help="Type-check with pyright against the instance's world stub instead of running.",
+    help="Type-check with pyright against the instance's schema stub instead of running.",
 )
 @click.argument("args", nargs=-1, type=click.UNPROCESSED)
 @handle_errors
@@ -249,16 +249,15 @@ def python_cmd(code: str | None, check: bool, args: tuple[str, ...]) -> None:
     cruxible python - <<'PY'
     from cruxible_client import Cruxible
     with Cruxible.connect() as cx:
-        w = cx.world()
+        print(cx.orient())
     PY
 
-    .cruxible/world.pyi types the instance's vocabulary (its kinds, fields and
-    enums) for an editor or pyright: floor delivery keeps it current, and
-    `cruxible stub --out .cruxible/world.pyi` writes it. --check type-checks
+    .cruxible/schema.py types the instance's Subject kinds, fields and enums for
+    an editor or pyright: floor delivery keeps it current, and
+    `cruxible stub --out .cruxible/schema.py` writes it. --check type-checks
     the script (or CODE, or standard input) with pyright against this
-    instance's world stub, cached per instance in the per-user Cruxible
-    directory and refreshed when the vocabulary moves; import it as `from
-    world import World` under TYPE_CHECKING. Needs pyright on PATH.
+    instance's schema stub, cached per instance in the per-user Cruxible
+    directory and refreshed when the vocabulary moves. Needs pyright on PATH.
     """
 
     obj = _root_ctx_obj()

@@ -320,4 +320,4 @@ def test_cruxible_python_help_shows_the_ways_to_run_and_the_stub() -> None:
     assert result.exit_code == 0
     assert "cruxible python -c" in result.output
     assert "cruxible python - <<'PY'" in result.output
-    assert ".cruxible/world.pyi" in result.output
+    assert ".cruxible/schema.py" in result.output
