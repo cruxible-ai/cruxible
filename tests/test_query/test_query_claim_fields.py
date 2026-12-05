@@ -86,7 +86,9 @@ def _now() -> datetime:
 
 
 def _write(instance: PlaybillInstance, *changes: dict[str, Any]) -> WriteOutcome:
-    request = WriteRequest.model_validate({"because": "The writer checked it.", "changes": changes})
+    request = WriteRequest.model_validate(
+        {"because": "The writer checked it.", "changes": changes, "full_ids": True}
+    )
     outcome = service_playbill_write(instance, request=request, caller=caller())
     assert outcome.status == "accepted", outcome
     return outcome

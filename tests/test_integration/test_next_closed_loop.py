@@ -166,8 +166,8 @@ EXPECTED_OPERATIONS = {
     # A marker the page has lost is repaired by releasing the registration that
     # demands it; a marker the page has mangled is repaired by restoring it.
     "projection_marker_invalid": frozenset({"cruxible.block.repin", "cruxible.block.depublish"}),
-    # Retire the judgment (reads of what changed beside it), or revise it.
-    "claim_dependency_stale": "cruxible.claim.retire",
+    # Read what changed first to judge/revise the dependent; retire stays secondary.
+    "claim_dependency_stale": "cruxible.get",
     "claim_attestation_threshold_met": "cruxible.set",
     "claim_contradicting_evidence_available": "cruxible.authoring.example",
     "claim_new_evidence_supporting": "cruxible.authoring.example",
@@ -779,10 +779,11 @@ def _citation_drifted_changed(root: Path, _monkeypatch: pytest.MonkeyPatch) -> N
 
     assert row.detail["predicate"] == current.statement.predicate
     assert current.statement.subject.artifact_path in row.related_identities
-    subject_ref = current.statement.subject.artifact_path.removeprefix("subjects/")
-    assert next_claim_about(row) == (
-        f"{subject_ref.removesuffix('.json')} {current.statement.predicate}"
+    subject_ref = current.statement.subject.artifact_path.removeprefix("subjects/").removesuffix(
+        ".json"
     )
+    assert row.subject_identity == f"{subject_ref}#status"
+    assert next_claim_about(row) is None
     assert row.repair.required_change == "rebind_or_retire_drifted_claim"
     assert [item.operation for item in row.repair.alternatives] == [
         "cruxible.set",
@@ -1237,6 +1238,7 @@ def _claim_dependency_stale(root: Path, monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setattr("cruxible_core.service.discovery.next._bounded_claim_lineages", lineages)
     row = _row(instance, "claim_dependency_stale", _request(instance))
     assert row.repair.operation == EXPECTED_OPERATIONS["claim_dependency_stale"]
+    assert any(alt.operation == "cruxible.claim.retire" for alt in row.repair.alternatives)
 
     repaired = True
     _assert_gone(instance, "claim_dependency_stale", _request(instance))
@@ -1891,7 +1893,7 @@ def _evidence_unavailable(root: Path, _monkeypatch: pytest.MonkeyPatch) -> None:
     assert row.subject_identity == f"Capture:{capture}"
     assert row.detail["part"] == "envelope" and row.detail["state"] == "missing"
     assert row.related_identities and all(
-        item.startswith("Claim:") for item in row.related_identities
+        item.startswith("CLM-") or "#" in item for item in row.related_identities
     )
     assert row.repair.operation == EXPECTED_OPERATIONS["evidence_unavailable"]
     hidden = NextRequest(
@@ -1930,12 +1932,17 @@ def _claim_evidence_erased(root: Path, _monkeypatch: pytest.MonkeyPatch) -> None
     _erase(world, dry_run=False, at=_erase(world).coordinate.digest)
     _drain(instance, now=WORLD_NOW + timedelta(minutes=1))
 
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
     row = _row(instance, "claim_evidence_erased", request())
-    assert row.subject_identity == f"Claim:{world.claim}"
+    assert row.subject_identity == "project.work_item/wi-1#severity"
+    assert row.detail.get("claim") == world.claim
     assert row.related_identities == (f"Capture:{world.capture}",)
     assert row.severity == "warning"
     assert row.repair.operation == EXPECTED_OPERATIONS["claim_evidence_erased"]
-    assert row.repair.command.startswith(f"cruxible rebind {world.claim} --citation ")
+    assert row.repair.command.startswith(
+        f"cruxible rebind {short_claim_id(world.claim)} --citation "
+    )
 
     # The named repair, with the fresh observation the re-binder chooses.
     assert rebind(instance, world.claim, rescan(world)).refusal is None
@@ -2471,7 +2478,9 @@ def _prediction_settleable(root: Path, _monkeypatch: pytest.MonkeyPatch) -> None
         _request(instance).model_copy(update={"evaluation_time": worker.FIXED_CLOSES}),
     )
     assert row.subject_identity == contract.identity.qualified
-    assert row.related_identities and row.related_identities[0].startswith("Claim:")
+    assert row.related_identities and (
+        row.related_identities[0].startswith("CLM-") or "#" in row.related_identities[0]
+    )
     assert row.detail["anchor_event"] is None and row.detail["bound_contract_id"]
     assert row.repair.operation == EXPECTED_OPERATIONS["prediction_settleable"]
     hidden = NextRequest(

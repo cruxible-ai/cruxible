@@ -35,6 +35,7 @@ def install_provider_wheel(
     reverify: bool = False,
     move: bool = False,
     move_only: tuple[str, ...] = (),
+    offline: bool = False,
     dry_run: bool | None = None,
     at: str | None = None,
 ) -> ProviderInstallResult:
@@ -64,6 +65,7 @@ def install_provider_wheel(
             reverify=reverify,
             move=move,
             move_only=tuple(sorted(set(move_only))),
+            offline=offline,
             dry_run=dry_run,
             at=at,
         ),

@@ -140,7 +140,7 @@ def test_cli_commands_that_need_a_workspace_name_why_home_is_refused(
     monkeypatch.chdir(home)
     for command in (
         ["--server-socket", str(home.parent / "d.sock"), "workspace", "attach"],
-        ["files", "add", "x", "notes.md"],
+        ["source", "add", "--id", "x", "notes.md"],
     ):
         result = CliRunner().invoke(cli, command)
         assert result.exit_code == 2, result.output
@@ -290,13 +290,15 @@ def test_first_run_from_an_empty_folder_needs_no_git_and_no_flags(
     assert first_run["context"].read_bytes() == context_before
     assert _json("whoami")["actor_id"] == "owner"
 
-    # 3. The floor and the file catalog work in the plain folder.
+    # 3. The floor and the governed source registry work in the plain folder.
     exported = _run("floor", "export")
     assert (folder / ".cruxible" / "floor" / "manifest.json").is_file(), exported.output
     source_file = folder / "claim-status.md"
     source_file.write_text("status: ready\n", encoding="utf-8")
-    _run("files", "add", CLAIM_SOURCE_ID, "claim-status.md")
-    assert CLAIM_SOURCE_ID in (folder / ".cruxible" / "files.yaml").read_text(encoding="utf-8")
+    _run("source", "add", "--id", CLAIM_SOURCE_ID, "claim-status.md")
+    listed = _json("source", "list")
+    assert CLAIM_SOURCE_ID in {item["source"]["identity"]["name"] for item in listed["items"]}
+    assert not (folder / ".cruxible" / "files.yaml").exists()
 
     # 4. A Claim cites the catalogued file.
     claim_type = _claim_type().model_copy(

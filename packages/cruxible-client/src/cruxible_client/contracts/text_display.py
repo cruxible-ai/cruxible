@@ -459,18 +459,68 @@ def awaiting_text(approval: ApprovalNeeded) -> str:
     return f"independent approval; approvers: {', '.join(approval.eligible_approvers)}"
 
 
-def change_outcome_line(
+#: Accepted writes with more changes than this omit per-change value prose in text display.
+_LARGE_ACCEPTED_WRITE_CHANGES = 10
+
+
+def _compact_change_outcome_line(
     change: ChangeOutcome,
     *,
     extra: Sequence[str] = (),
     file_paths: Mapping[str, str] | None = None,
 ) -> str:
+    """Concise change line for large accepted bulk writes, omitting verbose value prose."""
+
+    target = " ".join(part for part in (change.subject, change.field or change.predicate) if part)
+    if change.op == "create":
+        line = f"create {change.subject or '(id assigned on submit)'}: {change.resolved}"
+    elif change.op == "retire" and change.field is None:
+        line = f"retire Subject {change.subject}"
+    elif change.op == "about":
+        file = "-" if change.file is None else file_shown(change.file, file_paths)
+        where = f"{file}#{'/'.join(change.section or ())}"
+        about = (
+            "(id assigned on submit)"
+            if change.about is None
+            else ", ".join(change.about) or "(unlinked: retired)"
+        )
+        line = f"note {where} about {about} [{change.note}]"
+    elif change.op in ("retire", "add", "rebind"):
+        line = f"{change.op} {target}"
+    elif change.before is not None and change.before == change.after and not change.already_live:
+        line = f"reobserve {target}"
+    else:
+        line = f"set {target}"
+    details = [item for item in (change.claim,) if item]
+    if change.already_live:
+        details.append("already live")
+    if change.verdict is not None and change.verdict != "supported":
+        details.append(f"verdict {change.verdict}")
+    if change.retired:
+        details.append(f"also retires {', '.join(change.retired)}")
+    if change.contenders_created:
+        details.append(f"contends with {', '.join(change.contenders_created)}")
+    details.extend(extra)
+    return line + (f" [{'; '.join(details)}]" if details else "")
+
+
+def change_outcome_line(
+    change: ChangeOutcome,
+    *,
+    extra: Sequence[str] = (),
+    file_paths: Mapping[str, str] | None = None,
+    compact: bool = False,
+) -> str:
     """One change as a write outcome (and a proposal review) prints it, unindented.
 
     ``extra`` are further bracketed details, after the outcome's own. A note's
     file reads as its workspace path when ``file_paths`` maps it (``file_shown``).
+    When ``compact`` is True (large accepted bulk writes), ``before``/``after``
+    value prose and default metadata are omitted.
     """
 
+    if compact:
+        return _compact_change_outcome_line(change, extra=extra, file_paths=file_paths)
     target = " ".join(part for part in (change.subject, change.field) if part)
     if change.op == "create":
         line = f"create {change.subject or '(id assigned on submit)'}: {change.resolved}"
@@ -485,7 +535,11 @@ def change_outcome_line(
     elif change.op == "about":
         file = "-" if change.file is None else file_shown(change.file, file_paths)
         where = f"{file}#{'/'.join(change.section or ())}"
-        about = ", ".join(change.about or ()) or "(unlinked: retired)"
+        about = (
+            "(id assigned on submit)"
+            if change.about is None
+            else ", ".join(change.about) or "(unlinked: retired)"
+        )
         line = f"note {where} about {about}  [{change.note}]"
     elif change.before is None:
         line = f"set {target}: {_value_text(change.after)}"
@@ -545,10 +599,18 @@ def write_outcome_lines(
     for item in outcome.catalogued:
         done = "catalogued" if item.written else "would catalogue"
         out(f"  {done} {item.file} (as {item.name})")
+    compact_changes = (
+        outcome.status == "accepted" and len(outcome.changes) > _LARGE_ACCEPTED_WRITE_CHANGES
+    )
     for change in outcome.changes:
-        out(f"  {change_outcome_line(change, file_paths=file_paths)}")
+        out(f"  {change_outcome_line(change, file_paths=file_paths, compact=compact_changes)}")
     for subject in outcome.subjects_added:
         out(f"  + subject {subject}")
+    if outcome.blast_radius is not None:
+        from cruxible_client.contracts.get_text import blast_radius_lines
+
+        for line in blast_radius_lines(outcome.blast_radius):
+            out(line)
     if outcome.proposal is not None and outcome.status != "accepted":
         out(f"proposal: {outcome.proposal.proposal_id} ({outcome.proposal.state})")
     if outcome.approval is not None:
@@ -692,8 +754,10 @@ def review_definition_lines(
         ReviewLineDefinition,
         ReviewMandateDefinition,
         ReviewNoteDefinition,
+        ReviewProcedureDefinition,
         ReviewProviderDefinition,
         ReviewRunbookDefinition,
+        ReviewSourceDefinition,
         ReviewTriggerDefinition,
     )
 
@@ -706,10 +770,10 @@ def review_definition_lines(
     if isinstance(detail, ReviewLineDefinition):
         rows.append(("procedure", detail.procedure))
         rows.append(("authority", detail.authority))
-        rows.extend(
-            ("binding", f"{binding.slot} -> {binding.provider}#{binding.operation}")
-            for binding in detail.bindings
-        )
+        for binding in detail.bindings:
+            rows.append(("binding", f"{binding.slot} -> {binding.provider}#{binding.operation}"))
+            for secret_slot, secret_ref in binding.secrets.items():
+                rows.append(("secret", f"{binding.slot}.{secret_slot} -> {secret_ref}"))
         rows.extend(
             ("parameter", f"{name} = {_summary_value_text(value)}")
             for name, value in detail.parameters.items()
@@ -726,6 +790,24 @@ def review_definition_lines(
             rows.append(("inbox", ", ".join(detail.inbox)))
         if detail.trigger_input:
             rows.append(("trigger input", detail.trigger_input))
+    elif isinstance(detail, ReviewProcedureDefinition):
+        if detail.description:
+            lines.append(f"    {printable(detail.description)}")
+        rows.append(("authority", detail.authority))
+        for slot in detail.slots:
+            rows.append(("slot", slot))
+        for emission in detail.emissions:
+            parts = [f"create={emission.create}"]
+            if emission.keys:
+                parts.append("keys=" + ",".join(emission.keys))
+            if emission.fields:
+                parts.append("fields=" + ",".join(emission.fields))
+            if emission.evidence_captures:
+                grade = f" [{emission.evidence_grade}]" if emission.evidence_grade else ""
+                parts.append("evidence=" + ",".join(emission.evidence_captures) + grade)
+            elif emission.evidence_grade:
+                parts.append(f"grade={emission.evidence_grade}")
+            rows.append(("emit", f"{emission.subject_kind} ({'; '.join(parts)})"))
     elif isinstance(detail, ReviewMandateDefinition):
         rows.append(("line", detail.line))
         rows.append(("grants", detail.grants))
@@ -748,6 +830,13 @@ def review_definition_lines(
         rows.extend(
             (str(index), _public_name(step)) for index, step in enumerate(detail.steps, start=1)
         )
+    elif isinstance(detail, ReviewSourceDefinition):
+        rows.append(("class", f"{detail.source_class} ({detail.observation})"))
+        rows.append(("locator", detail.locator))
+        if detail.media_type:
+            rows.append(("media type", detail.media_type))
+        if detail.document_id:
+            rows.append(("document", detail.document_id))
     elif isinstance(detail, ReviewTriggerDefinition):
         rows.append(("schedule", detail.schedule))
         rows.append(("target", _public_name(detail.target)))
@@ -797,6 +886,8 @@ def review_definition_lines(
                 facts.append(("endpoints", ", ".join(operation.declared_endpoints)))
             if operation.requires_extras:
                 facts.append(("extras", ", ".join(operation.requires_extras)))
+            if operation.secrets:
+                facts.append(("secrets", ", ".join(operation.secrets)))
             lines.extend(_table([(label, printable(value)) for label, value in facts], "      "))
     if isinstance(detail, ReviewMandateDefinition) and detail.scope:
         moves = any(scope.value is not None for scope in detail.scope)
@@ -906,6 +997,10 @@ def render_review_summary(
         lines.append(
             f"Guidance for {_public_name(guide.definition)}: {_public_name(guide.document)}{title}"
         )
+    if review.blast_radius is not None:
+        from cruxible_client.contracts.get_text import blast_radius_lines
+
+        lines.extend(blast_radius_lines(review.blast_radius, header="Blast radius"))
     for finding in review.findings:
         value = finding.value
         if isinstance(value, Mapping) and "code" in value:
@@ -999,7 +1094,7 @@ def render_review_summary(
     if review.next_cursor:
         lines.append(f"More groups: {run}--summary-after {review.next_cursor}")
     lines.append(
-        f"Stored fields grouped by kind: {run}--json. "
+        f"Stored fields grouped by kind: {run}--json --include-groups. "
         f"Every member's artifact and delta: {run}--detail"
     )
     return "\n".join(lines)
@@ -1240,7 +1335,10 @@ def next_claim_about(item: NextItem) -> str | None:
     subject = next((ref for ref in item.related_identities if ref.startswith("subjects/")), None)
     if not isinstance(predicate, str) or subject is None:
         return None
-    return f"{subject.removeprefix('subjects/').removesuffix('.json')} {predicate}"
+    subject_name = subject.removeprefix("subjects/").removesuffix(".json")
+    if "#" in item.subject_identity and item.subject_identity.partition("#")[0] == subject_name:
+        return None
+    return f"{subject_name} {predicate}"
 
 
 def next_requirement_hint(
@@ -1705,7 +1803,8 @@ def run_counts_text(counts: Any) -> str:
 
 
 def runbook_run_lines(result: Any) -> list[str]:
-    """A Runbook run: how it ended, then each step's status, handles and counts."""
+    """A Runbook run: how it ended, top-level gate outcome, then each step's details."""
+    from cruxible_client.contracts.gate_outcome import gate_outcome_summary_line
 
     stopped = (
         f"stopped at step {result.stopped_at_step} ({result.stop_reason})"
@@ -1718,11 +1817,16 @@ def runbook_run_lines(result: Any) -> list[str]:
             f"; needs attention: step{'s' if len(result.attention_steps) > 1 else ''} {listed}"
         )
     lines = [f"Runbook {result.runbook}: {stopped}  [{result.run_id}]"]
+    gate = getattr(result, "gate_outcome", None)
+    if gate is not None:
+        lines.append(gate_outcome_summary_line(gate))
     for step in result.steps:
         from_proc = getattr(step, "from_procedure", None)
+        accepted_oid = getattr(step, "accepted_git_oid", None)
         extra = [
             *([f"via Procedure:{from_proc}"] if from_proc else []),
             *([step.run_id] if step.run_id else []),
+            *([f"accepted {accepted_oid[:12]}"] if accepted_oid else []),
             *(f"proposal {item}" for item in step.proposal_ids),
             *([f"event {step.event_id}"] if step.event_id is not None else []),
             *([step.code] if step.code else []),
@@ -1731,8 +1835,17 @@ def runbook_run_lines(result: Any) -> list[str]:
             f"  {step.step:>2}  {step.status:<11} {runbook_target_text(step.target)}"
             + (f"  ({', '.join(extra)})" if extra else "")
         )
-        if step.status == "skipped" and step.message:
+        if step.status in {"skipped", "failed"} and step.message:
             lines.append(f"      {step.message}")
+        affected = tuple(getattr(step, "affected_identities", ()) or ())
+        if affected:
+            shown = ", ".join(affected[:8])
+            if len(affected) > 8:
+                shown += f" (+{len(affected) - 8} more)"
+            lines.append(f"      affected: {shown}")
+        step_repair = getattr(step, "repair", None)
+        if step_repair and step.status in {"failed", "proposed"}:
+            lines.append(f"      repair: {step_repair}")
         if step.counts is not None:
             mark = "!" if step.counts.needs_attention else " "
             lines.append(f"    {mark} {run_counts_text(step.counts)}")

@@ -887,6 +887,7 @@ _DETAILED_TERMINALS = frozenset(
         "playbill-procedure-admission-refusal-v1",
         "playbill-procedure-operational-failure-v1",
         "playbill-procedure-internal-failure-v1",
+        "playbill-procedure-halt-terminal-v1",
     }
 )
 
@@ -927,6 +928,7 @@ def _withheld_dump(dump: dict[str, object], notice: BodyRestricted) -> dict[str,
         ],
         withheld=notice.model_dump(mode="json"),
     )
+    dump.pop("gate_outcome", None)
     return dump
 
 
@@ -1008,6 +1010,9 @@ def procedure_run_proof(
     )
     if notice is not None:
         proof = _withheld_dump(proof, notice)
+        redacted_gate = ProcedureRunState.model_validate(proof).gate_outcome
+        if redacted_gate is not None:
+            proof["gate_outcome"] = redacted_gate.model_dump(mode="json")
     if run_arming_withheld(instance, run_id, viewer=viewer):
         if state.attribution is not None:
             proof["attribution"] = ProcedureRunAttributionWithheld.of(state.attribution).model_dump(

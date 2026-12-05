@@ -133,6 +133,7 @@ class ArtifactDependencyStateV1(_StrictClosureModel):
         "trigger",
         "note",
         "runbook",
+        "source",
         "subject-kind",
         "query-definition",
         "exhaust-promotion",
@@ -286,6 +287,25 @@ def _parse_dependency_artifact(
                 artifact_digest=runbook_digest(runbook).tagged,
                 pins=(),
                 lifecycle=runbook.lifecycle,
+            )
+        if path.startswith("sources/"):
+            from cruxible_client.contracts.sources import (
+                SOURCE_PATH_RE,
+                parse_source,
+                source_digest,
+            )
+
+            if not SOURCE_PATH_RE.fullmatch(path):
+                return None
+            source = parse_source(content, path=path)
+            return ArtifactDependencyStateV1(
+                path=path,
+                artifact_kind="source",
+                artifact_tag=source.artifact_format,
+                identity=source.identity,
+                artifact_digest=source_digest(source).tagged,
+                pins=(),
+                lifecycle=source.lifecycle,
             )
         if path.startswith("triggers/"):
             from cruxible_client.contracts.triggers import parse_trigger, trigger_digest
@@ -964,6 +984,7 @@ def reverse_pin_closure(
     claim_identity_by_digest: Mapping[str, ArtifactIdentity] | None = None,
     resolve_claim_digest: Callable[[str], ArtifactIdentity | None] | None = None,
     by_name: bool = False,
+    selected: SelectedReverseNeighbors | None = None,
 ) -> tuple[ReversePinClosureItem, ...]:
     """Return the complete included reverse-dependency closure of ``root``.
 
@@ -980,12 +1001,15 @@ def reverse_pin_closure(
     silently discover dependencies beyond an excluded member.
     """
 
-    selected = selected_reverse_neighbors(tree)
     if selected is not None:
+        return _walk_reverse_pin_closure(root, include, selected, by_name=by_name)
+
+    owned = selected_reverse_neighbors(tree)
+    if owned is not None:
         try:
-            return _walk_reverse_pin_closure(root, include, selected, by_name=by_name)
+            return _walk_reverse_pin_closure(root, include, owned, by_name=by_name)
         finally:
-            selected.close()
+            owned.close()
 
     index = build_dependency_index(tree)
     digest_identities = dict(claim_identity_by_digest or {})

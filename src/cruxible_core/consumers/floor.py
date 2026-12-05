@@ -23,7 +23,7 @@ from cruxible_client.authoring.workspace import (
     configured_floor_output,
     ensure_workspace_directory,
     sync_floor_directory,
-    write_projection_index,
+    write_projection_index_for_delta,
 )
 from cruxible_client.authoring.world_stub import (
     render_vocabulary_stub,
@@ -31,6 +31,10 @@ from cruxible_client.authoring.world_stub import (
     write_world_stub,
 )
 from cruxible_client.contracts.floor import (
+    FLOOR_CHECKSUMS_PATH,
+    FLOOR_FORMAT,
+    FLOOR_MANIFEST_PATH,
+    FloorChecksums,
     FloorHead,
     FloorManifest,
     floor_manifest_digest,
@@ -111,17 +115,18 @@ def _floor_directory(workspace: str, *, state_root: Path) -> tuple[Path, Path]:
     return root, floor
 
 
-def _post_apply_joins(workspace: Path) -> None:
+def _post_apply_joins(workspace: Path, *, delta: Any, applied: Any) -> None:
     """The workspace joins the client writes after it applies a floor, in its order.
 
-    ``write_projection_index`` joins the workspace's file catalogs into
+    ``write_projection_index_for_delta`` joins the workspace's file catalogs into
     ``sources/INDEX`` (the daemon's ``sources/LEDGER`` with workspace locators)
-    and binds workspace files into ``projections/INDEX``. Both stay outside the
-    coordinate-pure manifest, so a daemon-delivered floor and a client-applied
-    one leave the same local files.
+    and binds workspace files into ``projections/INDEX`` only when ``sources/LEDGER``
+    changed or local index/config inputs moved. Both stay outside the coordinate-pure
+    manifest, so a daemon-delivered floor and a client-applied one leave the same
+    local files.
     """
 
-    write_projection_index(workspace)
+    write_projection_index_for_delta(workspace, delta=delta, applied=applied)
 
 
 def _deliver_world_stub(instance: Any, render: FloorRender, root: Path) -> None:
@@ -228,7 +233,8 @@ def _included_floor(
     files = service_export_playbill_floor(
         instance, at=AcceptedCoordinate.from_internal(head), include=include
     )
-    manifest = FloorManifest.model_validate_json(files["manifest.json"])
+    manifest = FloorManifest.model_validate_json(files[FLOOR_MANIFEST_PATH])
+    checksums = FloorChecksums.model_validate_json(files[FLOOR_CHECKSUMS_PATH])
     delta = seal_floor_delta(
         {
             "kind": "full",
@@ -246,12 +252,12 @@ def _included_floor(
                     "sha256": row.content_digest,
                     "changed_at": row.changed_at,
                 }
-                for row in manifest.files
+                for row in checksums.files
             ],
         }
     )
     export = contracts.FloorExport(
-        tag="playbill-floor-export-v6",
+        tag=FLOOR_FORMAT,
         coordinate=contracts.AcceptedCoordinate.model_validate(
             AcceptedCoordinate.from_internal(head).model_dump(mode="json")
         ),
@@ -355,7 +361,7 @@ def _refresh_floor_admitted(
                     ),
                     floor,
                 )
-            _post_apply_joins(root)
+            _post_apply_joins(root, delta=delta, applied=applied)
             _deliver_world_stub(instance, render, root)
             assert applied.floor_digest is not None
             receipt = contracts.WorkspaceFloorWriteResult(
@@ -366,7 +372,7 @@ def _refresh_floor_admitted(
                 coordinate=contracts.AcceptedCoordinate.model_validate(
                     delta.head.coordinate().model_dump(mode="json")
                 ),
-                file_count=applied.file_count + 1,
+                file_count=applied.file_count + 2,
             )
             written = contracts.FloorDeliveryResult(delta=delta, written=receipt, export=export)
         outcome = contracts.FloorConsumerOutcome(

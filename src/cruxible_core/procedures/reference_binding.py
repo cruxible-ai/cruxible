@@ -32,6 +32,7 @@ from cruxible_client.contracts.procedures.line_specs import (
     SlotFitter,
     SlotNeed,
     binding_problem_repair,
+    binding_secret_problem,
     builtin_binding_problem,
     judge_slot_binding,
     operation_spelling,
@@ -46,6 +47,7 @@ from cruxible_client.contracts.procedures.models import (
 from cruxible_client.contracts.procedures.slots import ProcedureSlot
 from cruxible_client.contracts.provider_operations import (
     LineBinding,
+    LineSecretRef,
     contract_closure,
     operation_signature_digest,
 )
@@ -109,6 +111,9 @@ class ResolvedSlotBinding(BaseModel):
     capability: CapabilityRef
     fit: FitKind | None = None
     contracts: tuple[Contract, ...] = ()
+    secrets: dict[str, LineSecretRef] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
 
     @property
     def build_digest(self) -> str:
@@ -378,6 +383,26 @@ def bind_procedure_references(
                     )
                 ),
             )
+        if frozen_pins is None:
+            secret_problem = binding_secret_problem(name, binding, operation, builtin=builtin)
+            if secret_problem is not None:
+                from cruxible_client.contracts.repairs import HandEditInstruction, HandEditRepair
+                from cruxible_core.errors import RequestRefusedError
+
+                code, message = secret_problem
+                required_change = (
+                    f"Bind each required secret slot on `{name}` to a logical `<realm>/<name>` "
+                    "custody reference, and omit undeclared secret slots."
+                )
+                raise RequestRefusedError(
+                    code,
+                    with_repair(message, required_change),
+                    repair=HandEditRepair(
+                        hand_edit=HandEditInstruction(
+                            target="secrets", required_change=required_change
+                        )
+                    ),
+                )
         closure: tuple[Contract, ...] = ()
         if frozen_pins is None:
             found = carried_closure(provider, digest, operation)
@@ -396,6 +421,7 @@ def bind_procedure_references(
                 capability=slot.capability,
                 fit=verdict.fit if frozen_pins is None else None,
                 contracts=closure,
+                secrets=dict(binding.secrets),
             )
         )
     if frozen_pins is not None:

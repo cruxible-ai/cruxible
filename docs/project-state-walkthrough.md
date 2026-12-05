@@ -247,6 +247,11 @@ changes and a second principal approves them, enable cosign as shown in
 
 ## Where to go next
 
+- For a project Claim such as “the retired helper has no callers in `src/`,”
+  use a [scope-backed scan Capture](evidence-and-admission.md#scope-backed-scans-for-negative-claims).
+  A complete empty result supports `none`. An unrun or incomplete scan leaves
+  the answer `unknown`. A later matching Capture can bring the Claim to
+  `next` for review when cited in a contradiction.
 - [Building team knowledge](building-team-knowledge.md): deciding what belongs
   in typed fields versus prose documents, and lessons from running Cruxible's
   own project state on this kit.

@@ -285,8 +285,9 @@ def test_two_writes_defining_one_identical_contract_do_not_conflict(tmp_path: Pa
     first = cite(f"{KIND}/wi-1", "first anchor")
     second = cite(f"{KIND}/wi-2", "second anchor")
     shared = _proposal_paths(instance, first) & _proposal_paths(instance, second)
-    (contract,) = shared
-    assert contract.startswith("capture-contracts/")
+    assert len(shared) == 2
+    assert any(path.startswith("capture-contracts/") for path in shared)
+    assert any(path.startswith("sources/") for path in shared)
 
     assert _approve(instance, reviewer, first).activation.status == "accepted"  # type: ignore[union-attr]
 
@@ -312,7 +313,9 @@ def test_two_writes_defining_one_identical_contract_do_not_conflict(tmp_path: Pa
     # The contract is already live, so the landed change set no longer adds it;
     # that is a different member roll, and the reviewer is shown it.
     assert landed.status == "pending_review" and not landed.members_identical
-    assert [(item.path, item.change) for item in landed.changed_members] == [(contract, "removed")]
+    assert [(item.path, item.change) for item in landed.changed_members] == [
+        (path, "removed") for path in sorted(shared)
+    ]
     assert _approve(instance, reviewer, landed.proposal_id).activation.status == "accepted"  # type: ignore[union-attr]
 
 

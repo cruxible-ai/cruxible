@@ -209,6 +209,9 @@ def service_propose_playbill_claim_type_input(
                 ClaimTypeDependentDisposition(identity=item.identity, disposition="successor")
                 for item in inventory
             ),
+            historical_procedure_provider=lambda digest: instance.accepted_artifact_version(
+                AcceptedCoordinate.from_internal(coordinate), digest, family="procedures/"
+            ),
         )
     else:
         forked = tree.fork()

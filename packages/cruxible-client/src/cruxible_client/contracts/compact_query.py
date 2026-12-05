@@ -31,6 +31,15 @@ from typing import Annotated, ClassVar, Literal, Union
 from pydantic import BaseModel, ConfigDict, Discriminator, Field, Tag, field_validator
 from typing_extensions import TypeAliasType
 
+from cruxible_client.contracts._read_limits import (
+    QUERY_ANSWER_MAX_RESULTS as QUERY_ANSWER_MAX_RESULTS,
+)
+from cruxible_client.contracts._read_limits import (
+    QUERY_DEFAULT_LIMIT as QUERY_DEFAULT_LIMIT,
+)
+from cruxible_client.contracts._read_limits import (
+    QUERY_MAX_LIMIT as QUERY_MAX_LIMIT,
+)
 from cruxible_client.contracts.claim_type_structure import ClaimRole
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.query.definitions import (
@@ -44,12 +53,6 @@ from cruxible_client.contracts.read_values import (
     TruncatedText,
 )
 
-QUERY_DEFAULT_LIMIT = 50
-#: The most rows one page answers; ``next_cursor`` continues the answer.
-QUERY_MAX_LIMIT = 500
-#: The most rows one compact query answer holds across all of its pages (the
-#: server cap); past it the answer is ``capped`` and names the cap in a note.
-QUERY_ANSWER_MAX_RESULTS = 5000
 QUERY_MAX_FILTERS = 32
 QUERY_MAX_FOLLOWS = 4
 QUERY_MAX_SELECT = 64
@@ -342,6 +345,7 @@ class QueryRequest(BaseModel):
     evaluation_time: datetime | None = Field(
         default=None, description="ISO-8601 instant; the default is now."
     )
+    full_ids: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @field_validator("status")
     @classmethod

@@ -1,17 +1,19 @@
-"""Backlink reads: one service function per target kind, over the backlink index.
+"""Backlink reads: one service function per target kind, over the backlink and citation indexes.
 
 - ``service_subject_backlinks``: the notes about a Subject, the Documents
   linked ``about`` it, and the workspace sections its live Claims cite;
 - ``service_definition_guidance``: the governed Documents that ``guides`` a
   ClaimType or Procedure (review guidance);
-- ``service_section_backlinks``: the live Claims resting on one workspace section.
+- ``service_section_backlinks``: the live Claims resting on one workspace section;
+- ``service_file_backlinks``: the live Claims citing one governed source or file
+  (whole-file, line-span, anchor, snapshot, and section citations).
 
-Every read is a keyset range of ``backlinks`` (indexes/evidence/backlinks.py)
-bounded by ``limit``: a page costs its rows plus one, a title or predicate per
-row, and one latest-observation probe per distinct section on the page --
-never the target's whole link set. A section row reads ``changed_since_cited``
-when accepted state holds a later observation of that section with other
-bytes; whether the workspace file moved is the writer-side adapter's to say.
+Every read is a keyset range bounded by ``limit``: a page costs its rows plus
+one, a title or predicate per row, and one latest-observation probe per distinct
+section on the page -- never the target's whole link set. A section row reads
+``changed_since_cited`` when accepted state holds a later observation of that
+section with other bytes; whether the workspace file moved is the writer-side
+adapter's to say.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ import json
 import sqlite3
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import Any
 
 from cruxible_client.contracts import AcceptedCoordinate
@@ -77,21 +80,29 @@ def _read_coordinate(
     return coordinate
 
 
+def _cursor_key(
+    request: BacklinksRequest, selection: dict[str, Any], *, key_len: int = 3
+) -> tuple[str, ...]:
+    """Decode and validate the keyset continuation tuple for ``selection``."""
+
+    if request.cursor is None:
+        return ()
+    continuation = decode_list_cursor(request.cursor, list_name=_LIST, selection=selection)
+    if continuation.snapshot != _KEYSET or len(continuation.last_key) != key_len:
+        raise ListCursorMismatch(
+            f"{ListCursorMismatch.error_code}: the cursor does not continue this listing; "
+            "read backlinks again without a cursor"
+        )
+    return continuation.last_key
+
+
 def _continuation(
     instance: PlaybillInstance, request: BacklinksRequest, selection: dict[str, Any]
 ) -> tuple[tuple[str, ...], AcceptedProjectionCoordinate]:
     """The key after which this page starts, and the coordinate the listing is read at."""
 
     coordinate = _read_coordinate(instance, request)
-    if request.cursor is None:
-        return (), coordinate
-    continuation = decode_list_cursor(request.cursor, list_name=_LIST, selection=selection)
-    if continuation.snapshot != _KEYSET or len(continuation.last_key) != 3:
-        raise ListCursorMismatch(
-            f"{ListCursorMismatch.error_code}: the cursor does not continue this listing; "
-            "read backlinks again without a cursor"
-        )
-    return continuation.last_key, coordinate
+    return _cursor_key(request, selection), coordinate
 
 
 def _subject_ref(identity: str) -> str:
@@ -108,6 +119,8 @@ def _page(
     limit: int,
     connection: sqlite3.Connection,
     access: BodyAccessContext | None = None,
+    truncated_override: bool | None = None,
+    last_key_override: tuple[str, ...] | None = None,
 ) -> BacklinksResult:
     """One page; a row whose Capture is withheld from ``access`` loses its section (C14).
 
@@ -121,7 +134,7 @@ def _page(
         capture_access_resolver,
     )
 
-    truncated = len(rows) > limit
+    truncated = (len(rows) > limit) if truncated_override is None else truncated_override
     page = list(rows[:limit])
     withheld, notice = capture_access_resolver(instance, coordinate).withheld(
         sorted({str(row[9]) for row in page if row[9] is not None}),
@@ -151,7 +164,12 @@ def _page(
     )
     latest: dict[tuple[str, str], str | None] = {}
     for row in page:
-        if row[4] is not None and (row[4], row[5]) not in latest:
+        if (
+            row[4] is not None
+            and row[5] is not None
+            and (row[9] is None or str(row[9]) not in withheld)
+            and (row[4], row[5]) not in latest
+        ):
             found = connection.execute(
                 "SELECT cited_digest FROM backlinks INDEXED BY backlinks_by_section "
                 "WHERE source_id=? AND section=? AND observed_at_us IS NOT NULL "
@@ -163,7 +181,7 @@ def _page(
     for relation, kind, identity, _key, source_id, section, digest, role, subject, capture in page:
         if capture is not None and capture in withheld:
             source_id, section, digest = None, None, None
-        newest = None if source_id is None else latest.get((source_id, section))
+        newest = None if source_id is None or section is None else latest.get((source_id, section))
         links.append(
             Backlink(
                 relation=relation,
@@ -177,7 +195,7 @@ def _page(
                 section=None if section is None else tuple(json.loads(section)),
                 cited_digest=digest,
                 drift=None
-                if source_id is None
+                if source_id is None or section is None
                 else "changed_since_cited"
                 if newest is not None and newest != digest
                 else "unknown",
@@ -186,15 +204,20 @@ def _page(
     served = AcceptedCoordinate.from_internal(coordinate)
     with instance.accepted_history_reader(at=served) as history:
         generation = int(history.sequence)
+    cursor_last_key = (
+        last_key_override
+        if last_key_override is not None
+        else ((str(page[-1][0]), str(page[-1][2]), str(page[-1][3])) if page else None)
+    )
     next_cursor = (
         encode_list_cursor(
             list_name=_LIST,
             coordinate=served.model_dump(mode="json"),
             selection=selection,
             snapshot=_KEYSET,
-            last_key=(str(page[-1][0]), str(page[-1][2]), str(page[-1][3])),
+            last_key=cursor_last_key,
         )
-        if truncated and page
+        if truncated and cursor_last_key is not None
         else None
     )
     return BacklinksResult(
@@ -547,6 +570,195 @@ def service_definition_guidance(
         )
 
 
+def _resolve_file_source_ids(
+    connection: sqlite3.Connection, file: str
+) -> tuple[str, tuple[str, ...]]:
+    """Resolve ``file`` to ``(target_label, source_ids)`` at the bound coordinate.
+
+    Matches an exact governed ``source_id`` first; otherwise resolves every live
+    default-root workspace registration at that normalized path so multiple
+    registrations sharing one file never silently drop citations. Falls back to
+    the candidate name unchanged for legacy / unregistered logical source IDs.
+    """
+
+    raw = file.strip()
+    candidate = raw.removeprefix("Source:")
+    found = connection.execute(
+        "SELECT identity FROM sources WHERE identity=? LIMIT 1",
+        (f"Source:{candidate}",),
+    ).fetchone()
+    if found is not None:
+        sid = str(found[0]).removeprefix("Source:")
+        return sid, (sid,)
+    if raw and not raw.startswith("/"):
+        normalized = PurePosixPath(raw).as_posix()
+        if normalized and normalized != "." and not normalized.startswith(".."):
+            rows = connection.execute(
+                "SELECT identity FROM sources INDEXED BY sources_by_workspace_locator "
+                "WHERE source_class='workspace' AND lifecycle='live' "
+                "AND workspace_root='default' AND workspace_path=? "
+                "ORDER BY identity",
+                (normalized,),
+            ).fetchall()
+            if rows:
+                sids = tuple(str(row[0]).removeprefix("Source:") for row in rows)
+                target = sids[0] if len(sids) == 1 else normalized
+                return target, sids
+    return candidate, (candidate,)
+
+
+def service_file_backlinks(
+    instance: PlaybillInstance,
+    *,
+    file: str,
+    request: BacklinksRequest,
+    access: BodyAccessContext | None = None,
+) -> BacklinksResult:
+    """Live Claims citing one governed source or file across all citation kinds.
+
+    Keyset-paginated in ``(logical_source_id, capture_digest, claim_identity)``
+    order over the maintained ``live_file_citations`` index (live Claims only,
+    zero retired-claim scanning, zero full-table scans, zero temp B-trees).
+    When multiple live registrations share one workspace path, all matching
+    source IDs are paged in deterministic order. Section citations are enriched
+    from ``backlinks`` on the page's Claims alone.
+    """
+
+    coordinate = _read_coordinate(instance, request)
+    limit = request.limit
+    with instance.bind_accepted_projection(coordinate) as projection:
+        connection = projection.typed.connection
+        target_label, source_ids = _resolve_file_source_ids(connection, file)
+        selection = {"file": target_label}
+        after = _cursor_key(request, selection, key_len=4)
+        if after and after[0] != "cites":
+            raise ListCursorMismatch(
+                f"{ListCursorMismatch.error_code}: the cursor does not continue this listing; "
+                "read backlinks again without a cursor"
+            )
+
+        collected: list[tuple[str, str, str, str, str, str]] = []
+        truncated = False
+        after_source = after[1] if after else None
+        after_capture = after[2] if after else ""
+        after_claim = after[3] if after else ""
+
+        for sid in source_ids:
+            if after_source is not None and sid < after_source:
+                continue
+            need = (limit + 1) - len(collected)
+            if need <= 0:
+                truncated = True
+                break
+            if after_source is not None and sid == after_source:
+                fetched = connection.execute(
+                    "SELECT logical_source_id, capture_digest, claim_identity, role, "
+                    "subject_path, commitment_digest "
+                    "FROM live_file_citations "
+                    "WHERE logical_source_id = ? "
+                    "AND (capture_digest, claim_identity) > (?, ?) "
+                    "ORDER BY capture_digest, claim_identity LIMIT ?",
+                    (sid, after_capture, after_claim, need),
+                ).fetchall()
+            else:
+                fetched = connection.execute(
+                    "SELECT logical_source_id, capture_digest, claim_identity, role, "
+                    "subject_path, commitment_digest "
+                    "FROM live_file_citations "
+                    "WHERE logical_source_id = ? "
+                    "ORDER BY capture_digest, claim_identity LIMIT ?",
+                    (sid, need),
+                ).fetchall()
+            for row in fetched:
+                if len(collected) == limit:
+                    truncated = True
+                    break
+                collected.append(
+                    (
+                        str(row[0]),
+                        str(row[1]),
+                        str(row[2]),
+                        str(row[3]),
+                        str(row[4]),
+                        str(row[5]),
+                    )
+                )
+            if truncated:
+                break
+
+        sections_by_key: dict[tuple[str, str, str], tuple[str, str]] = {}
+        if collected:
+            claim_ids = sorted({item[2] for item in collected})
+            page_sources = sorted({item[0] for item in collected})
+            claim_placeholders = ",".join("?" * len(claim_ids))
+            src_placeholders = ",".join("?" * len(page_sources))
+            for src_id, cap_dig, cited_src, sec_json, sec_dig in connection.execute(
+                "SELECT source_identity, capture_digest, source_id, section, cited_digest "
+                "FROM backlinks INDEXED BY backlinks_by_source "
+                f"WHERE source_identity IN ({claim_placeholders}) "
+                f"AND relation='cites' AND source_id IN ({src_placeholders})",
+                (*claim_ids, *page_sources),
+            ):
+                if (
+                    cap_dig is not None
+                    and cited_src is not None
+                    and sec_json is not None
+                    and sec_dig is not None
+                ):
+                    sections_by_key[(str(src_id), str(cap_dig), str(cited_src))] = (
+                        str(sec_json),
+                        str(sec_dig),
+                    )
+
+        rows = []
+        for (
+            row_source_id,
+            capture_digest,
+            claim_identity,
+            role,
+            subject_path,
+            commitment_digest,
+        ) in collected:
+            sec_entry = sections_by_key.get((claim_identity, capture_digest, row_source_id))
+            section_json = None if sec_entry is None else sec_entry[0]
+            cited_digest = commitment_digest if sec_entry is None else sec_entry[1]
+            claim_subject = "Subject:" + subject_path.removeprefix("subjects/").removesuffix(
+                ".json"
+            )
+            rows.append(
+                (
+                    "cites",
+                    "Claim",
+                    claim_identity,
+                    capture_digest,
+                    row_source_id,
+                    section_json,
+                    cited_digest,
+                    role,
+                    claim_subject,
+                    capture_digest,
+                )
+            )
+
+        last_key = (
+            ("cites", collected[-1][0], collected[-1][1], collected[-1][2])
+            if truncated and collected
+            else None
+        )
+        return _page(
+            instance,
+            coordinate,
+            target=target_label,
+            selection=selection,
+            rows=rows,
+            limit=limit,
+            connection=connection,
+            access=access,
+            truncated_override=truncated,
+            last_key_override=last_key,
+        )
+
+
 def service_section_backlinks(
     instance: PlaybillInstance,
     *,
@@ -735,17 +947,23 @@ def backlinks_of_resolved(
 ) -> BacklinksResult:
     """One backlinks page of a resolved Subject, ClaimType or Procedure reference."""
 
+    from cruxible_core.service.claims.shorten_payloads import shorten_backlinks_result
+
+    if getattr(resolved, "slot_predicate", None) is not None:
+        raise _not_backlinkable(str(request.ref), "subject field")
     if resolved.kind == "subject":
-        return service_subject_backlinks(
+        res = service_subject_backlinks(
             instance,
             subject=resolved.identity.removeprefix("Subject:"),
             request=request,
             access=access,
         )
+        return res if request.full_ids else shorten_backlinks_result(res)
     if resolved.kind in ("claim_type", "procedure"):
-        return service_definition_guidance(
+        res = service_definition_guidance(
             instance, definition=resolved.identity, request=request, access=access
         )
+        return res if request.full_ids else shorten_backlinks_result(res)
     raise _not_backlinkable(str(request.ref), resolved.kind)
 
 
@@ -757,15 +975,25 @@ def service_playbill_backlinks(
 ) -> BacklinksResult:
     """Resolve the target the way ``get`` resolves a reference, then read its backlinks."""
 
+    from cruxible_core.service.claims.shorten_payloads import shorten_backlinks_result
+
     if request.file is not None:
-        assert request.section is not None
-        return service_section_backlinks(
-            instance,
-            source_id=request.file,
-            section=request.section,
-            request=request,
-            access=access,
-        )
+        if request.section is not None:
+            res = service_section_backlinks(
+                instance,
+                source_id=request.file,
+                section=request.section,
+                request=request,
+                access=access,
+            )
+        else:
+            res = service_file_backlinks(
+                instance,
+                file=request.file,
+                request=request,
+                access=access,
+            )
+        return res if request.full_ids else shorten_backlinks_result(res)
     resolved, _coordinate = resolve_backlink_target(instance, request, access=access)
     return backlinks_of_resolved(instance, resolved, request=request, access=access)
 
@@ -779,6 +1007,7 @@ __all__ = [
     "resolve_backlink_target",
     "review_guidance",
     "service_definition_guidance",
+    "service_file_backlinks",
     "service_playbill_backlinks",
     "service_section_backlinks",
     "service_subject_backlinks",

@@ -116,6 +116,8 @@ DECLARED_WRITE_GATES: dict[str, frozenset[str]] = {
     ),
     # set, retire and write: one door that lowers onto the coordinator above.
     "cruxible_core/service/authoring/write_verbs.py": frozenset({"service_playbill_write"}),
+    # repin: classified batch-repin door that lowers onto the coordinator above.
+    "cruxible_core/service/authoring/repin.py": frozenset({"service_playbill_repin"}),
     # Both roads that register a block are writes: declaring one records that
     # this instance stands behind a marker, and releasing one withdraws that.
     "cruxible_core/service/proposals/publications.py": frozenset(
@@ -160,6 +162,10 @@ DECLARED_WRITE_GATES: dict[str, frozenset[str]] = {
             "service_run_playbill_procedure",
             "service_run_playbill_line",
         }
+    ),
+    # Source capture admission writes a durable CAS envelope/body and trigger event.
+    "cruxible_core/service/procedures/source_inputs.py": frozenset(
+        {"service_admit_source_capture"}
     ),
     # A Runbook run is a sequence of Line runs and action fires.
     "cruxible_core/service/runbooks.py": frozenset({"service_run_runbook"}),

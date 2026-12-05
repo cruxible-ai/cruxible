@@ -560,8 +560,8 @@ class AuthoringIntentStore:
         )
 
     def get(self, intent_id: str, *, actor_id: str) -> AuthoringIntent:
-        intent_id = self.resolve_intent_id(intent_id)
         with self._locked():
+            intent_id = self.resolve_intent_id(intent_id)
             directory = self.root / intent_id
             receipt = self._finished_receipt(intent_id) if not directory.exists() else None
             intent = (
@@ -643,6 +643,7 @@ class AuthoringIntentStore:
         """Return the exact predecessor and latest event for protocol retry checks."""
 
         with self._locked():
+            intent_id = self.resolve_intent_id(intent_id)
             events = self._validated_events(self.root / intent_id)
             latest = events[-1]
             if latest.intent.actor_id != actor_id:
@@ -696,6 +697,7 @@ class AuthoringIntentStore:
         """
 
         with self._locked():
+            intent_id = self.resolve_intent_id(intent_id)
             if self._retention == "off" and not (self.root / intent_id).exists():
                 receipt = self._finished_receipt(intent_id)
                 if (
@@ -725,6 +727,7 @@ class AuthoringIntentStore:
     ) -> AuthoringIntent:
         if recover_creates:
             self._recover_creating_directories()
+        intent_id = self.resolve_intent_id(intent_id)
         directory = self.root / intent_id
         events = self._validated_events(directory)
         for event in events:
@@ -757,13 +760,14 @@ class AuthoringIntentStore:
         program_stamp: AuthoringProgramStamp,
     ) -> AuthoringIntent:
         current = self.get(intent_id, actor_id=actor_id)
+        resolved_id = current.intent_id
         operation_key = authoring_program_stamp_operation_key(
-            intent_id=intent_id,
+            intent_id=resolved_id,
             intent_revision=current.intent_revision,
             program_stamp=program_stamp,
         )
         return self.transition(
-            intent_id,
+            resolved_id,
             actor_id=actor_id,
             operation_key=operation_key,
             transform=lambda intent: intent,

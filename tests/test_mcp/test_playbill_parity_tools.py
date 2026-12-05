@@ -134,7 +134,7 @@ def test_flow_a_bind_reads_workspace_and_sends_only_the_lowered_payload(
     misnamed = payload.model_copy(
         update={"source": payload.source.model_copy(update={"source_id": "corpus.typo"})}
     )
-    with pytest.raises(AuthoringBindError, match="file catalog names"):
+    with pytest.raises(AuthoringBindError, match="workspace source registry names"):
         handlers.handle_playbill_authoring_bind(
             "inst_test",
             source_path="corpus/decision.md",

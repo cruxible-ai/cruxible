@@ -2,89 +2,28 @@
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Literal, TypeVar
+from pathlib import Path
+from typing import Any, Literal, TypeVar
+from urllib.parse import quote
 
 import httpx
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from cruxible_client import contracts
-from cruxible_client.contracts.attestation_evidence import (
-    ClaimAttestationEvidenceRequest,
-    ClaimAttestationEvidenceResult,
-)
-from cruxible_client.contracts.authoring.models import (
-    AuthoringCompileSubmitRequest,
-    AuthoringIntentCompileRequest,
-)
-from cruxible_client.contracts.authoring_landing import AuthoringAccept
-from cruxible_client.contracts.backlinks import BacklinksRequest, BacklinksResult
-from cruxible_client.contracts.builtin_claim_types import BuiltinClaimTypeName
-from cruxible_client.contracts.capture_erasure import CaptureEraseRequest, CaptureEraseResult
-from cruxible_client.contracts.capture_reads import CaptureRead, CaptureReadRequest
-from cruxible_client.contracts.claim_attestations import (
-    ClaimAttestationAppendRequest,
-    ClaimAttestationAppendResult,
-)
-from cruxible_client.contracts.claim_reads import (
-    ClaimBackingsRequest,
-    ClaimBackingsResult,
-    ClaimReadBatchRequest,
-    ClaimReadBatchResult,
-)
-from cruxible_client.contracts.declared_blocks import DeclaredBlockPageObservation
-from cruxible_client.contracts.duplicates import DuplicatesAuditRequest, DuplicatesAuditResult
 from cruxible_client.contracts.errors import (
+    ProposalStale,
     ReviewedBindingUnsupported,
     SinceRequestInvalid,
-)
-from cruxible_client.contracts.floor import FloorDelta
-from cruxible_client.contracts.get_reads import (
-    GetBatchRequest,
-    GetBatchResult,
-    GetRequest,
-    GetResult,
-)
-from cruxible_client.contracts.kits import (
-    KitAddRequest,
-    KitBuildRequest,
-    KitBuildResult,
-    KitChangeResult,
-    KitRemoveRequest,
-    KitStatus,
 )
 from cruxible_client.contracts.principals import (
     EFFECTIVE_PERMISSION_MODE_HEADER,
     PRINCIPAL_ID_ENV,
     PRINCIPAL_ID_HEADER,
     is_canonical_principal_id,
-)
-from cruxible_client.contracts.projection import AcceptedCoordinate
-from cruxible_client.contracts.provider_installation import (
-    ProviderCatalog,
-    ProviderInstallRequest,
-    ProviderInstallResult,
-    ProviderMoveRequest,
-    ProviderMoveResult,
-    ProviderRetireRequest,
-    ProviderRetireResult,
-)
-from cruxible_client.contracts.runbooks import RunbookPreview, RunbookRunResult
-from cruxible_client.contracts.runtime_credentials import RuntimeCredentialPrincipalProof
-from cruxible_client.contracts.types import CompilerCoordinate
-from cruxible_client.contracts.uploads import (
-    CaptureUploadCompleteRequest,
-    CaptureUploadCompleteResult,
-    CaptureUploadOpenRequest,
-    CaptureUploadSession,
-)
-from cruxible_client.contracts.write import (
-    RetireRequest,
-    SetRequest,
-    WriteOutcome,
-    WriteRequest,
 )
 from cruxible_client.errors import (
     ConfigError,
@@ -93,18 +32,19 @@ from cruxible_client.errors import (
     ServerUnreachableError,
     response_to_error,
 )
+from cruxible_client.transport import _http_types as _t
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
-_PROPOSAL_REVIEW_RESPONSE: TypeAdapter[contracts.ProposalReviewResponse] = TypeAdapter(
-    contracts.ProposalReviewResponse
-)
 
-_CLAIM_TYPE_MIGRATION_RESPONSE: TypeAdapter[contracts.ClaimTypeMigrationResponse] = TypeAdapter(
-    contracts.ClaimTypeMigrationResponse
-)
 
-if TYPE_CHECKING:
-    from cruxible_client.authoring.sdk_types import IncompatibleDaemonVersion
+@functools.cache
+def _proposal_review_response_adapter() -> TypeAdapter[contracts.ProposalReviewResponse]:
+    return TypeAdapter(contracts.ProposalReviewResponse)
+
+
+@functools.cache
+def _claim_type_migration_response_adapter() -> TypeAdapter[contracts.ClaimTypeMigrationResponse]:
+    return TypeAdapter(contracts.ClaimTypeMigrationResponse)
 
 
 def validate_principal_id(principal_id: str) -> str:
@@ -156,7 +96,7 @@ class _TransportGuard:
         self._target = target
         #: Set by the compatibility probe when the daemon's authoring contract
         #: differs within one release series: reads proceed, writes refuse here.
-        self.write_refusal: IncompatibleDaemonVersion | None = None
+        self.write_refusal: _t.IncompatibleDaemonVersion | None = None
 
     def _guard(self, method: str, *args: Any, **kwargs: Any) -> httpx.Response:
         try:
@@ -311,9 +251,9 @@ class CruxibleClient:
             body = ErrorResponse.model_validate(response.json())
         except Exception as exc:
             detail = response.text[:500]
-            raise CoreError(
-                f"Server request failed with status {response.status_code}: {detail}"
-            ) from exc
+            err = CoreError(f"Server request failed with status {response.status_code}: {detail}")
+            setattr(err, "http_status", response.status_code)
+            raise err from exc
         raise response_to_error(response.status_code, body)
 
     def _parse_model(self, response: httpx.Response, model_cls: type[ModelT]) -> ModelT:
@@ -426,7 +366,7 @@ class CruxibleClient:
         self,
         instance_id: str,
         *,
-        pages: Sequence[DeclaredBlockPageObservation],
+        pages: Sequence[_t.DeclaredBlockPageObservation],
         dry_run: bool | None = None,
         at: str | None = None,
     ) -> contracts.BlockObserveResult:
@@ -543,7 +483,7 @@ class CruxibleClient:
         principal_id: str,
         permission_mode: contracts.RuntimeCredentialPermissionMode,
         label: str | None = None,
-        principal_proof: RuntimeCredentialPrincipalProof | None = None,
+        principal_proof: _t.RuntimeCredentialPrincipalProof | None = None,
         dry_run: bool | None = None,
         at: str | None = None,
     ) -> contracts.RuntimeCredentialResult:
@@ -593,7 +533,7 @@ class CruxibleClient:
         instance_id: str,
         credential_id: str,
         *,
-        principal_proof: RuntimeCredentialPrincipalProof | None = None,
+        principal_proof: _t.RuntimeCredentialPrincipalProof | None = None,
         dry_run: bool | None = None,
         at: str | None = None,
     ) -> contracts.RuntimeCredentialResult:
@@ -661,26 +601,38 @@ class CruxibleClient:
         return self._parse_model(response, contracts.CasObjectResult)
 
     def open_capture_upload(
-        self, instance_id: str, *, byte_length: int, sha256: str, filename: str
-    ) -> CaptureUploadSession:
+        self,
+        instance_id: str,
+        *,
+        byte_length: int,
+        sha256: str,
+        filename: str,
+        target: Literal["procedure", "cas"] = "procedure",
+    ) -> _t.CaptureUploadSession:
         """Open an upload session for one file of exactly these bytes."""
 
+        from cruxible_client.contracts.uploads import CaptureUploadOpenRequest, CaptureUploadSession
+
         request = CaptureUploadOpenRequest(
-            byte_length=byte_length, sha256=sha256, filename=filename
+            byte_length=byte_length, sha256=sha256, filename=filename, target=target
         )
         response = self._client.post(
             f"/api/v1/{instance_id}/uploads", json=request.model_dump(mode="json")
         )
         return self._parse_model(response, CaptureUploadSession)
 
-    def capture_upload_status(self, instance_id: str, upload_id: str) -> CaptureUploadSession:
+    def capture_upload_status(self, instance_id: str, upload_id: str) -> _t.CaptureUploadSession:
+        from cruxible_client.contracts.uploads import CaptureUploadSession
+
         response = self._client.get(f"/api/v1/{instance_id}/uploads/{upload_id}")
         return self._parse_model(response, CaptureUploadSession)
 
     def put_capture_upload_part(
         self, instance_id: str, upload_id: str, part: int, content: bytes
-    ) -> CaptureUploadSession:
+    ) -> _t.CaptureUploadSession:
         """Send one part as raw octets (at most ``UPLOAD_PART_SIZE`` bytes)."""
+
+        from cruxible_client.contracts.uploads import CaptureUploadSession
 
         response = self._client.post(
             f"/api/v1/{instance_id}/uploads/{upload_id}/parts/{part}",
@@ -690,13 +642,110 @@ class CruxibleClient:
         return self._parse_model(response, CaptureUploadSession)
 
     def complete_capture_upload(
-        self, instance_id: str, upload_id: str, request: CaptureUploadCompleteRequest
-    ) -> CaptureUploadCompleteResult:
+        self, instance_id: str, upload_id: str, request: _t.CaptureUploadCompleteRequest
+    ) -> _t.CaptureUploadCompleteResult:
+        from cruxible_client.contracts.uploads import CaptureUploadCompleteResult
+
         response = self._client.post(
             f"/api/v1/{instance_id}/uploads/{upload_id}/complete",
             json=request.model_dump(mode="json", exclude_none=True),
         )
         return self._parse_model(response, CaptureUploadCompleteResult)
+
+    def complete_capture_upload_cas(
+        self, instance_id: str, upload_id: str
+    ) -> contracts.CasObjectResult:
+        """Complete a CAS-targeted chunked upload and store its verified bytes in CAS."""
+
+        response = self._client.post(f"/api/v1/{instance_id}/uploads/{upload_id}/complete-cas")
+        return self._parse_model(response, contracts.CasObjectResult)
+
+    def upload_cas_bytes(
+        self, instance_id: str, content: bytes, *, filename: str = "snapshot.bin"
+    ) -> contracts.CasObjectResult:
+        """Store raw bytes in CAS: inline for <= 512 KiB, chunked /uploads for larger bodies."""
+
+        import hashlib
+
+        from cruxible_client.contracts.uploads import UPLOAD_PART_SIZE, sanitize_upload_filename
+
+        if len(content) <= UPLOAD_PART_SIZE:
+            return self.store_body(instance_id, content)
+        digest = "sha256:" + hashlib.sha256(content).hexdigest()
+        session = self.open_capture_upload(
+            instance_id,
+            byte_length=len(content),
+            sha256=digest,
+            filename=sanitize_upload_filename(filename),
+            target="cas",
+        )
+        for part in range(session.part_count):
+            start = part * session.part_size
+            end = min(len(content), start + session.part_size)
+            self.put_capture_upload_part(instance_id, session.upload_id, part, content[start:end])
+        return self.complete_capture_upload_cas(instance_id, session.upload_id)
+
+    def list_sources(
+        self,
+        instance_id: str,
+        *,
+        source_class: Literal["workspace", "remote", "snapshot"] | None = None,
+        include_retired: bool = False,
+        cited_only: bool = False,
+        source_id: str | None = None,
+        root: str | None = None,
+        path: str | None = None,
+        after: str | None = None,
+        limit: int = 200,
+        at: str | None = None,
+    ) -> Any:
+        """List governed SourceRegistrations (keyset-paged or O(1) id/locator seek)."""
+
+        from cruxible_client.contracts.sources import SourceListResponse
+
+        params: dict[str, Any] = {"limit": limit}
+        if source_class is not None:
+            params["source_class"] = source_class
+        if include_retired:
+            params["include_retired"] = "true"
+        if cited_only:
+            params["cited_only"] = "true"
+        if source_id is not None:
+            params["source_id"] = source_id
+        if root is not None:
+            params["root"] = root
+        if path is not None:
+            params["path"] = path
+        if after is not None:
+            params["after"] = after
+        if at is not None:
+            params["at"] = at
+        response = self._client.get(f"/api/v1/{instance_id}/sources", params=params)
+        return self._parse_model(response, SourceListResponse)
+
+    def admit_source_capture(
+        self,
+        instance_id: str,
+        source_id: str,
+        request: Any,
+    ) -> Any:
+        """Admit one verified external observation under a live governed SourceRegistration."""
+
+        from cruxible_client.contracts.sources import (
+            SourceCaptureAdmissionRequest,
+            SourceCaptureAdmissionResult,
+        )
+
+        payload = (
+            request.model_dump(mode="json", exclude_none=True)
+            if isinstance(request, SourceCaptureAdmissionRequest)
+            else dict(request)
+        )
+        response = self._client.post(
+            f"/api/v1/{instance_id}/sources/{quote(source_id, safe='')}/admit-capture",
+            json=payload,
+        )
+        return self._parse_model(response, SourceCaptureAdmissionResult)
 
     def upload_capture(
         self,
@@ -708,7 +757,7 @@ class CruxibleClient:
         input: Mapping[str, object] | None = None,
         input_path_field: str = "relative_path",
         at: contracts.AcceptedCoordinate | None = None,
-    ) -> CaptureUploadCompleteResult:
+    ) -> _t.CaptureUploadCompleteResult:
         """Upload a scan or log and read it as a Capture through ``procedure``.
 
         Opens a session, sends each part of at most ``UPLOAD_PART_SIZE`` bytes,
@@ -717,6 +766,8 @@ class CruxibleClient:
         """
 
         import hashlib
+
+        from cruxible_client.contracts.uploads import CaptureUploadCompleteRequest
 
         session = self.open_capture_upload(
             instance_id,
@@ -804,15 +855,19 @@ class CruxibleClient:
         )
         return self._parse_model(response, contracts.LedgerMirror)
 
-    def list_provider_packages(self, instance_id: str) -> ProviderCatalog:
+    def list_provider_packages(self, instance_id: str) -> _t.ProviderCatalog:
+        from cruxible_client.contracts.provider_installation import ProviderCatalog
+
         response = self._client.get(f"/api/v1/{instance_id}/providers")
         return self._parse_model(response, ProviderCatalog)
 
     def install_provider(
         self,
         instance_id: str,
-        request: ProviderInstallRequest,
-    ) -> ProviderInstallResult:
+        request: _t.ProviderInstallRequest,
+    ) -> _t.ProviderInstallResult:
+        from cruxible_client.contracts.provider_installation import ProviderInstallResult
+
         response = self._client.post(
             f"/api/v1/{instance_id}/providers/install",
             json=request.model_dump(mode="json"),
@@ -821,39 +876,53 @@ class CruxibleClient:
         return self._parse_model(response, ProviderInstallResult)
 
     def retire_provider(
-        self, instance_id: str, request: ProviderRetireRequest
-    ) -> ProviderRetireResult:
+        self, instance_id: str, request: _t.ProviderRetireRequest
+    ) -> _t.ProviderRetireResult:
+        from cruxible_client.contracts.provider_installation import ProviderRetireResult
+
         response = self._client.post(
             f"/api/v1/{instance_id}/providers/retire", json=request.model_dump(mode="json")
         )
         return self._parse_model(response, ProviderRetireResult)
 
-    def move_provider(self, instance_id: str, request: ProviderMoveRequest) -> ProviderMoveResult:
+    def move_provider(
+        self, instance_id: str, request: _t.ProviderMoveRequest
+    ) -> _t.ProviderMoveResult:
+        from cruxible_client.contracts.provider_installation import ProviderMoveResult
+
         response = self._client.post(
             f"/api/v1/{instance_id}/providers/move", json=request.model_dump(mode="json")
         )
         return self._parse_model(response, ProviderMoveResult)
 
-    def build_kit(self, instance_id: str, request: KitBuildRequest) -> KitBuildResult:
+    def build_kit(self, instance_id: str, request: _t.KitBuildRequest) -> _t.KitBuildResult:
+        from cruxible_client.contracts.kits import KitBuildResult
+
         response = self._client.post(
             f"/api/v1/{instance_id}/kits/build", json=request.model_dump(mode="json")
         )
         return self._parse_model(response, KitBuildResult)
 
-    def kit_status(self, instance_id: str, *, kit_id: str | None = None) -> KitStatus:
+    def kit_status(self, instance_id: str, *, kit_id: str | None = None) -> _t.KitStatus:
         """Installed kits; with ``kit_id``, only that kit (its receipt read directly)."""
+
+        from cruxible_client.contracts.kits import KitStatus
 
         params = None if kit_id is None else {"kit_id": kit_id}
         response = self._client.get(f"/api/v1/{instance_id}/kits", params=params)
         return self._parse_model(response, KitStatus)
 
-    def add_kit(self, instance_id: str, request: KitAddRequest) -> KitChangeResult:
+    def add_kit(self, instance_id: str, request: _t.KitAddRequest) -> _t.KitChangeResult:
+        from cruxible_client.contracts.kits import KitChangeResult
+
         response = self._client.post(
             f"/api/v1/{instance_id}/kits", json=request.model_dump(mode="json")
         )
         return self._parse_model(response, KitChangeResult)
 
-    def remove_kit(self, instance_id: str, request: KitRemoveRequest) -> KitChangeResult:
+    def remove_kit(self, instance_id: str, request: _t.KitRemoveRequest) -> _t.KitChangeResult:
+        from cruxible_client.contracts.kits import KitChangeResult
+
         response = self._client.post(
             f"/api/v1/{instance_id}/kits/remove", json=request.model_dump(mode="json")
         )
@@ -869,7 +938,7 @@ class CruxibleClient:
         base: contracts.AcceptedCoordinate | Mapping[str, Any] | None = None,
         dry_run: bool | None = None,
         at: str | None = None,
-        accept: AuthoringAccept = "if_allowed",
+        accept: _t.AuthoringAccept = "if_allowed",
     ) -> contracts.ProposalInspection:
         """Propose one Document; it lands when policy and the caller allow it.
 
@@ -893,8 +962,8 @@ class CruxibleClient:
         self,
         instance_id: str,
         *,
-        target: CompilerCoordinate | None = None,
-        base: AcceptedCoordinate | contracts.AcceptedCoordinate | None = None,
+        target: _t.CompilerCoordinate | None = None,
+        base: _t.AcceptedCoordinate | contracts.AcceptedCoordinate | None = None,
         proposal_name: str | None = None,
         dry_run: bool | None = None,
         at: str | None = None,
@@ -967,6 +1036,7 @@ class CruxibleClient:
         surface: contracts.OrientSurface = "sdk",
         caller_tools: Sequence[str] | None = None,
         vocabulary_at: str | None = None,
+        full_ids: bool = False,
     ) -> contracts.OrientResult:
         """The orient map: kinds, artifacts, you, attention and next calls for ``surface``.
 
@@ -992,6 +1062,8 @@ class CruxibleClient:
         ):
             if value is not None:
                 params[name] = value
+        if full_ids:
+            params["full_ids"] = "true"
         response = self._client.get(f"/api/v1/{instance_id}/orient", params=params)
         return self._parse_model(response, contracts.OrientResult)
 
@@ -1097,30 +1169,37 @@ class CruxibleClient:
         changes_from: int = 0,
         definitions_from: int = 0,
         groups: bool = True,
+        include_changes: bool = True,
+        include_blast_radius: bool = True,
     ) -> contracts.ProposalReviewResponse:
+        payload: dict[str, Any] = {
+            "detail": detail,
+            "changes_from": changes_from,
+            "definitions_from": definitions_from,
+            "groups": groups,
+            "summary_after": summary_after,
+            "summary_group": summary_group,
+            "rows_after": rows_after,
+            "rows_limit": rows_limit,
+            "groups_limit": groups_limit,
+            "findings_after": findings_after,
+            "include_body": include_body,
+            "workspace_observation": (
+                None if workspace_observation is None else dict(workspace_observation)
+            ),
+            "item_reasons_after": item_reasons_after,
+            "item_reasons_limit": item_reasons_limit,
+        }
+        if not include_changes:
+            payload["include_changes"] = False
+        if not include_blast_radius:
+            payload["include_blast_radius"] = False
         response = self._client.post(
             f"/api/v1/{instance_id}/proposals/{proposal_id}/review",
-            json={
-                "detail": detail,
-                "changes_from": changes_from,
-                "definitions_from": definitions_from,
-                "groups": groups,
-                "summary_after": summary_after,
-                "summary_group": summary_group,
-                "rows_after": rows_after,
-                "rows_limit": rows_limit,
-                "groups_limit": groups_limit,
-                "findings_after": findings_after,
-                "include_body": include_body,
-                "workspace_observation": (
-                    None if workspace_observation is None else dict(workspace_observation)
-                ),
-                "item_reasons_after": item_reasons_after,
-                "item_reasons_limit": item_reasons_limit,
-            },
+            json=payload,
         )
         self._check_error(response)
-        return _PROPOSAL_REVIEW_RESPONSE.validate_json(response.content)
+        return _proposal_review_response_adapter().validate_json(response.content)
 
     def prepare_approval(
         self,
@@ -1130,16 +1209,20 @@ class CruxibleClient:
         signer_id: str,
         include_body: bool = False,
         reviewed_candidate_digest: str | None = None,
+        workspace_observation: Mapping[str, Any] | None = None,
     ) -> contracts.ApprovalChallenge:
         """The statement to sign. ``reviewed_candidate_digest`` binds it to the
         candidate the signer reviewed: any other candidate is refused."""
+        payload: dict[str, Any] = {
+            "signer_id": signer_id,
+            "include_body": include_body,
+            **_reviewed(reviewed_candidate_digest),
+        }
+        if workspace_observation is not None:
+            payload["workspace_observation"] = dict(workspace_observation)
         response = self._client.post(
             f"/api/v1/{instance_id}/proposals/{proposal_id}/approval-challenge",
-            json={
-                "signer_id": signer_id,
-                "include_body": include_body,
-                **_reviewed(reviewed_candidate_digest),
-            },
+            json=payload,
         )
         _refuse_unbindable(response, proposal_id, reviewed_candidate_digest)
         return self._parse_model(response, contracts.ApprovalChallenge)
@@ -1152,6 +1235,7 @@ class CruxibleClient:
         attestation: Mapping[str, Any],
         hold: bool = False,
         reviewed_candidate_digest: str | None = None,
+        workspace_observation: Mapping[str, Any] | None = None,
     ) -> contracts.ProposalApprovalResult:
         """Submit one approval; the daemon activates a candidate it completes.
 
@@ -1162,13 +1246,16 @@ class CruxibleClient:
         and whether its members are identical. Without it the successor comes
         back as a ``ProposalRecompiled``, which records no approval.
         """
+        payload: dict[str, Any] = {
+            "attestation": dict(attestation),
+            "hold": hold,
+            **_reviewed(reviewed_candidate_digest),
+        }
+        if workspace_observation is not None:
+            payload["workspace_observation"] = dict(workspace_observation)
         response = self._client.post(
             f"/api/v1/{instance_id}/proposals/{proposal_id}/approvals",
-            json={
-                "attestation": dict(attestation),
-                "hold": hold,
-                **_reviewed(reviewed_candidate_digest),
-            },
+            json=payload,
         )
         _refuse_unbindable(response, proposal_id, reviewed_candidate_digest)
         if response.is_success and response.json().get("tag") == "cruxible-proposal-recompiled-v1":
@@ -1186,38 +1273,131 @@ class CruxibleClient:
         signer: Callable[[dict[str, Any]], Mapping[str, Any]],
         include_body: bool = False,
         hold: bool = False,
+        workspace_observation: Mapping[str, Any] | None = None,
+        workspace: str | Path | None = None,
+        observe_workspace: Callable[[tuple[str, ...]], Mapping[str, Any]] | None = None,
     ) -> contracts.ProposalApprovalResult:
-        challenge = self.prepare_approval(
-            instance_id,
-            proposal_id,
-            signer_id=signer_id,
-            include_body=include_body,
-        )
-        return self.submit_approval(
-            instance_id,
-            proposal_id,
-            attestation=signer(dict(challenge.statement)),
-            hold=hold,
-        )
+        """Prepare, sign, and submit an approval for ``proposal_id``.
+
+        When a late signer lands a proposal at the head during challenge
+        preparation, the signature is submitted to the landed
+        ``challenge.proposal_id`` rather than the superseded input id. For
+        workspace-backed repin proposals that require fresh per-phase coverage
+        observations, supply ``workspace`` or ``observe_workspace`` so
+        ``prepare_approval`` and ``submit_approval`` each receive an independent
+        single-use receipt; a static ``workspace_observation`` is never replayed
+        across both phases.
+        """
+
+        def _fresh_observation(required_sources: tuple[str, ...]) -> Mapping[str, Any] | None:
+            if observe_workspace is not None:
+                return observe_workspace(required_sources)
+            if workspace is not None:
+                from cruxible_client.authoring.workspace import (
+                    observe_next_workspace_with_coverage,
+                )
+
+                observed, _scanned = observe_next_workspace_with_coverage(
+                    self,
+                    instance_id,
+                    Path(workspace),
+                    only_source_ids=frozenset(required_sources),
+                )
+                return observed
+            return None
+
+        has_observer = observe_workspace is not None or workspace is not None
+        remaining_static_obs = None if has_observer else workspace_observation
+        try:
+            challenge = self.prepare_approval(
+                instance_id,
+                proposal_id,
+                signer_id=signer_id,
+                include_body=include_body,
+            )
+        except ProposalStale as exc:
+            if (
+                exc.reason != "cruxible.repin.workspace_observation_required"
+                or not exc.required_workspace_sources
+            ):
+                raise
+            prep_obs = _fresh_observation(exc.required_workspace_sources)
+            if prep_obs is None:
+                if remaining_static_obs is None:
+                    raise
+                prep_obs = remaining_static_obs
+                remaining_static_obs = None
+            challenge = self.prepare_approval(
+                instance_id,
+                proposal_id,
+                signer_id=signer_id,
+                include_body=include_body,
+                workspace_observation=prep_obs,
+            )
+        target_proposal_id = challenge.proposal_id
+        if target_proposal_id != proposal_id:
+            # Any pre-landing static observation predates the landed successor.
+            remaining_static_obs = None
+        attestation = signer(dict(challenge.statement))
+        try:
+            return self.submit_approval(
+                instance_id,
+                target_proposal_id,
+                attestation=attestation,
+                hold=hold,
+                workspace_observation=remaining_static_obs,
+            )
+        except ProposalStale as exc:
+            if (
+                exc.reason != "cruxible.repin.workspace_observation_required"
+                or not exc.required_workspace_sources
+            ):
+                raise
+            submit_obs = _fresh_observation(exc.required_workspace_sources)
+            if submit_obs is None:
+                raise
+            return self.submit_approval(
+                instance_id,
+                target_proposal_id,
+                attestation=attestation,
+                hold=hold,
+                workspace_observation=submit_obs,
+            )
 
     def activate_proposal(
-        self, instance_id: str, proposal_id: str
+        self,
+        instance_id: str,
+        proposal_id: str,
+        *,
+        workspace_observation: Mapping[str, Any] | None = None,
     ) -> contracts.ProposalActivationResult:
-        response = self._client.post(f"/api/v1/{instance_id}/proposals/{proposal_id}/activate")
+        kwargs: dict[str, Any] = {}
+        if workspace_observation is not None:
+            kwargs["json"] = {"workspace_observation": dict(workspace_observation)}
+        response = self._client.post(
+            f"/api/v1/{instance_id}/proposals/{proposal_id}/activate",
+            **kwargs,
+        )
         if response.is_success and response.json().get("tag") == "cruxible-proposal-recompiled-v1":
             return self._parse_model(response, contracts.ProposalRecompiled)
         return self._parse_model(response, contracts.ActivationReceipt)
 
-    def read_capture(self, instance_id: str, request: CaptureReadRequest) -> CaptureRead:
+    def read_capture(self, instance_id: str, request: _t.CaptureReadRequest) -> _t.CaptureRead:
+        from cruxible_client.contracts.capture_reads import CaptureRead
+
         response = self._client.post(
             f"/api/v1/{instance_id}/captures/read",
             json=request.model_dump(mode="json"),
         )
         return self._parse_model(response, CaptureRead)
 
-    def erase_capture(self, instance_id: str, request: CaptureEraseRequest) -> CaptureEraseResult:
+    def erase_capture(
+        self, instance_id: str, request: _t.CaptureEraseRequest
+    ) -> _t.CaptureEraseResult:
         """Erase one Capture's retained body. It cannot be undone: it previews unless
         ``request.dry_run`` is false, and then commits only with ``request.at``."""
+
+        from cruxible_client.contracts.capture_erasure import CaptureEraseResult
 
         response = self._client.post(
             f"/api/v1/{instance_id}/captures/erase",
@@ -1254,7 +1434,7 @@ class CruxibleClient:
         proposal_name: str,
         dry_run: bool | None = None,
         at: str | None = None,
-        accept: AuthoringAccept = "if_allowed",
+        accept: _t.AuthoringAccept = "if_allowed",
     ) -> contracts.ProposalInspection:
         """Propose one catalogued file's change; it lands when policy and caller allow.
 
@@ -1297,12 +1477,12 @@ class CruxibleClient:
         self,
         instance_id: str,
         *,
-        builtin: BuiltinClaimTypeName,
+        builtin: _t.BuiltinClaimTypeName,
         proposal_name: str,
         base: contracts.AcceptedCoordinate | Mapping[str, Any] | None = None,
         dry_run: bool | None = None,
         at: str | None = None,
-        accept: AuthoringAccept = "if_allowed",
+        accept: _t.AuthoringAccept = "if_allowed",
     ) -> contracts.ClaimTypeInputProposalResult:
         """Adopt a built-in this instance does not hold yet; lands when allowed."""
         response = self._client.post(
@@ -1326,7 +1506,7 @@ class CruxibleClient:
         base: contracts.AcceptedCoordinate | Mapping[str, Any] | None = None,
         dry_run: bool | None = None,
         at: str | None = None,
-        accept: AuthoringAccept = "if_allowed",
+        accept: _t.AuthoringAccept = "if_allowed",
     ) -> contracts.ProposalInspection:
         """Propose a CaptureContract input or merge patch; lands when allowed."""
         response = self._client.post(
@@ -1349,7 +1529,7 @@ class CruxibleClient:
         base: contracts.AcceptedCoordinate | Mapping[str, Any] | None = None,
         dry_run: bool | None = None,
         at: str | None = None,
-        accept: AuthoringAccept = "if_allowed",
+        accept: _t.AuthoringAccept = "if_allowed",
     ) -> contracts.ClaimTypeInputProposalResult:
         """Propose one ClaimType (state what differs from the defaults); lands when allowed.
 
@@ -1378,15 +1558,17 @@ class CruxibleClient:
             json=dict(request),
         )
         self._check_error(response)
-        return _CLAIM_TYPE_MIGRATION_RESPONSE.validate_python(response.json())
+        return _claim_type_migration_response_adapter().validate_python(response.json())
 
     def prepare_claim_attestation_evidence(
         self,
         instance_id: str,
         *,
-        request: ClaimAttestationEvidenceRequest,
-    ) -> ClaimAttestationEvidenceResult:
+        request: _t.ClaimAttestationEvidenceRequest,
+    ) -> _t.ClaimAttestationEvidenceResult:
         """The Captures an attestation will cite, made from write's evidence options."""
+
+        from cruxible_client.contracts.attestation_evidence import ClaimAttestationEvidenceResult
 
         response = self._client.post(
             f"/api/v1/{instance_id}/claim-attestations/evidence",
@@ -1399,8 +1581,10 @@ class CruxibleClient:
         self,
         instance_id: str,
         *,
-        request: ClaimAttestationAppendRequest,
-    ) -> ClaimAttestationAppendResult:
+        request: _t.ClaimAttestationAppendRequest,
+    ) -> _t.ClaimAttestationAppendResult:
+        from cruxible_client.contracts.claim_attestations import ClaimAttestationAppendResult
+
         response = self._client.post(
             f"/api/v1/{instance_id}/claim-attestations",
             json=request.model_dump(mode="json"),
@@ -1480,6 +1664,8 @@ class CruxibleClient:
         reference_expectations: Sequence[Mapping[str, Any]] | None = None,
         program_stamp: Mapping[str, Any] | None = None,
     ) -> contracts.AuthoringPreflightResult:
+        from cruxible_client.contracts.authoring.models import AuthoringIntentCompileRequest
+
         if (reference_expectations is None) != (program_stamp is None):
             raise ValueError("reference_expectations and program_stamp travel together")
         request = AuthoringIntentCompileRequest.model_validate(
@@ -1508,9 +1694,11 @@ class CruxibleClient:
         reference_expectations: Sequence[Mapping[str, Any]],
         program_stamp: Mapping[str, Any],
         intent_id: str | None = None,
-        accept: AuthoringAccept = "if_allowed",
+        accept: _t.AuthoringAccept = "if_allowed",
     ) -> contracts.AuthoringSubmitResultRecord:
         """Compile, preflight and land when allowed; accept="never" keeps the proposal."""
+        from cruxible_client.contracts.authoring.models import AuthoringCompileSubmitRequest
+
         request = AuthoringCompileSubmitRequest.model_validate(
             {
                 "payload": dict(payload),
@@ -1549,7 +1737,7 @@ class CruxibleClient:
         *,
         input: Mapping[str, Any],
         intent_id: str | None = None,
-        accept: AuthoringAccept = "if_allowed",
+        accept: _t.AuthoringAccept = "if_allowed",
     ) -> contracts.AuthoringSubmitResultRecord:
         """Submit tagless input and land when allowed; accept="never" keeps the proposal."""
 
@@ -1598,7 +1786,7 @@ class CruxibleClient:
         instance_id: str,
         intent_id: str,
         *,
-        accept: AuthoringAccept = "if_allowed",
+        accept: _t.AuthoringAccept = "if_allowed",
     ) -> contracts.AuthoringSubmitResultRecord:
         response = self._client.post(
             f"/api/v1/{instance_id}/authoring/intents/{intent_id}/submit",
@@ -1618,16 +1806,20 @@ class CruxibleClient:
         self,
         instance_id: str,
         *,
-        request: ClaimReadBatchRequest,
-    ) -> ClaimReadBatchResult:
+        request: _t.ClaimReadBatchRequest,
+    ) -> _t.ClaimReadBatchResult:
+        from cruxible_client.contracts.claim_reads import ClaimReadBatchResult
+
         response = self._client.post(
             f"/api/v1/{instance_id}/claims/read-batch",
             json=request.model_dump(mode="json"),
         )
         return self._parse_model(response, ClaimReadBatchResult)
 
-    def backlinks(self, instance_id: str, *, request: BacklinksRequest) -> BacklinksResult:
+    def backlinks(self, instance_id: str, *, request: _t.BacklinksRequest) -> _t.BacklinksResult:
         """Every pointer into one Subject, ClaimType, Procedure or workspace section."""
+        from cruxible_client.contracts.backlinks import BacklinksResult
+
         response = self._client.post(
             f"/api/v1/{instance_id}/backlinks",
             json=request.model_dump(mode="json", exclude_none=True),
@@ -1638,9 +1830,11 @@ class CruxibleClient:
         self,
         instance_id: str,
         *,
-        request: GetRequest,
-    ) -> GetResult:
+        request: _t.GetRequest,
+    ) -> _t.GetResult:
         """One governed thing by any reference form, values first; see ``detail``."""
+        from cruxible_client.contracts.get_reads import GetResult
+
         response = self._client.post(
             f"/api/v1/{instance_id}/get",
             json=request.model_dump(mode="json", exclude_none=True),
@@ -1651,38 +1845,56 @@ class CruxibleClient:
         self,
         instance_id: str,
         *,
-        request: GetBatchRequest,
-    ) -> GetBatchResult:
+        request: _t.GetBatchRequest,
+    ) -> _t.GetBatchResult:
         """SDK-internal: several references at one coordinate and one detail."""
+        from cruxible_client.contracts.get_reads import GetBatchResult
+
         response = self._client.post(
             f"/api/v1/{instance_id}/get-batch",
             json=request.model_dump(mode="json", exclude_none=True),
         )
         return self._parse_model(response, GetBatchResult)
 
-    def set(self, instance_id: str, *, request: SetRequest) -> WriteOutcome:
+    def set(self, instance_id: str, *, request: _t.SetRequest) -> _t.WriteOutcome:
         """Put one value in one field of one Subject; a refused write is an outcome."""
+        from cruxible_client.contracts.write import WriteOutcome
+
         response = self._client.post(
             f"/api/v1/{instance_id}/set",
             json=request.model_dump(mode="json", exclude_none=True),
         )
         return self._parse_model(response, WriteOutcome)
 
-    def retire(self, instance_id: str, *, request: RetireRequest) -> WriteOutcome:
+    def retire(self, instance_id: str, *, request: _t.RetireRequest) -> _t.WriteOutcome:
         """End one live Claim, named by ID or by its Subject and field."""
+        from cruxible_client.contracts.write import WriteOutcome
+
         response = self._client.post(
             f"/api/v1/{instance_id}/retire",
             json=request.model_dump(mode="json", exclude_none=True),
         )
         return self._parse_model(response, WriteOutcome)
 
-    def write(self, instance_id: str, *, request: WriteRequest) -> WriteOutcome:
+    def write(self, instance_id: str, *, request: _t.WriteRequest) -> _t.WriteOutcome:
         """Apply create, set, add and retire changes as one change set."""
+        from cruxible_client.contracts.write import WriteOutcome
+
         response = self._client.post(
             f"/api/v1/{instance_id}/write",
             json=request.model_dump(mode="json", exclude_none=True),
         )
         return self._parse_model(response, WriteOutcome)
+
+    def repin(self, instance_id: str, *, request: _t.RepinRequest) -> _t.RepinOutcome:
+        """Re-pin stale based-on Claims onto current upstream versions."""
+        from cruxible_client.contracts.repin import RepinOutcome
+
+        response = self._client.post(
+            f"/api/v1/{instance_id}/repin",
+            json=request.model_dump(mode="json", exclude_none=True),
+        )
+        return self._parse_model(response, RepinOutcome)
 
     def get_claim_backings(
         self,
@@ -1690,7 +1902,9 @@ class CruxibleClient:
         *,
         claim_ids: Sequence[str],
         at: contracts.AcceptedCoordinate | Mapping[str, Any],
-    ) -> ClaimBackingsResult:
+    ) -> _t.ClaimBackingsResult:
+        from cruxible_client.contracts.claim_reads import ClaimBackingsRequest, ClaimBackingsResult
+
         request = ClaimBackingsRequest.model_validate(
             {
                 "at": self._coordinate_body(at),
@@ -1742,9 +1956,23 @@ class CruxibleClient:
         input: Any,
         parameters: Mapping[str, Any] | None = None,
         bindings: Mapping[str, str] | None = None,
+        secrets: Mapping[str, Mapping[str, Any]] | None = None,
         resolution_contract: contracts.ResolutionContractReference | None = None,
         trigger_event: contracts.TriggerEventReference | None = None,
     ) -> contracts.ProcedureRunState:
+        serialized_secrets = (
+            {
+                slot: {
+                    secret_slot: (
+                        ref.model_dump(mode="json") if isinstance(ref, BaseModel) else ref
+                    )
+                    for secret_slot, ref in slot_secrets.items()
+                }
+                for slot, slot_secrets in secrets.items()
+            }
+            if secrets
+            else None
+        )
         response = self._client.post(
             f"/api/v1/{instance_id}/procedures/{name}/runs",
             json={
@@ -1764,6 +1992,7 @@ class CruxibleClient:
                 "input": input,
                 **({"parameters": dict(parameters)} if parameters else {}),
                 **({"bindings": dict(bindings)} if bindings else {}),
+                **({"secrets": serialized_secrets} if serialized_secrets else {}),
             },
         )
         return self._parse_model(response, contracts.ProcedureRunState)
@@ -1932,14 +2161,18 @@ class CruxibleClient:
         )
         return self._parse_model(response, contracts.ProcedureRunState)
 
-    def run_runbook(self, instance_id: str, runbook: str) -> RunbookRunResult:
+    def run_runbook(self, instance_id: str, runbook: str) -> _t.RunbookRunResult:
         """Run an accepted Runbook now; the result lists every step's outcome."""
+
+        from cruxible_client.contracts.runbooks import RunbookRunResult
 
         response = self._client.post(f"/api/v1/{instance_id}/runbooks/{runbook}/runs")
         return self._parse_model(response, RunbookRunResult)
 
-    def preview_runbook(self, instance_id: str, runbook: str) -> RunbookPreview:
+    def preview_runbook(self, instance_id: str, runbook: str) -> _t.RunbookPreview:
         """A Runbook's static preview, from accepted definitions only."""
+
+        from cruxible_client.contracts.runbooks import RunbookPreview
 
         response = self._client.get(f"/api/v1/{instance_id}/runbooks/{runbook}/preview")
         return self._parse_model(response, RunbookPreview)
@@ -1959,6 +2192,7 @@ class CruxibleClient:
         cursor: str | None = None,
         caller_surface: Literal["cli", "mcp", "sdk"] | None = None,
         caller_tools: Sequence[str] | None = None,
+        full_ids: bool = False,
     ) -> contracts.NextResult:
         payload: dict[str, Any] = {
             "tag": "playbill-next-request-v2",
@@ -1983,6 +2217,8 @@ class CruxibleClient:
             payload["caller_surface"] = caller_surface
         if caller_tools is not None:
             payload["caller_tools"] = list(caller_tools)
+        if full_ids:
+            payload["full_ids"] = True
         response = self._client.post(f"/api/v1/{instance_id}/next", json=payload)
         return self._parse_model(response, contracts.NextResult)
 
@@ -2030,8 +2266,13 @@ class CruxibleClient:
         kind: str,
         limit: int | None = None,
         cursor: str | None = None,
-    ) -> DuplicatesAuditResult:
+    ) -> _t.DuplicatesAuditResult:
         """One page of possible duplicates of ``kind``; follow ``next_cursor`` while truncated."""
+        from cruxible_client.contracts.duplicates import (
+            DuplicatesAuditRequest,
+            DuplicatesAuditResult,
+        )
+
         request = DuplicatesAuditRequest.model_validate(
             {
                 "kind": kind,
@@ -2101,6 +2342,7 @@ class CruxibleClient:
         at: contracts.AcceptedCoordinate | Mapping[str, Any] | None = None,
         budget: Mapping[str, Any] | None = None,
         scan_budget: Mapping[str, Any] | None = None,
+        only_observed_sources: bool = False,
     ) -> contracts.CoverageResult:
         """Resolve coverage for a batch of already-observed working sources.
 
@@ -2118,6 +2360,8 @@ class CruxibleClient:
             payload["budget"] = dict(budget)
         if scan_budget is not None:
             payload["scan_budget"] = dict(scan_budget)
+        if only_observed_sources:
+            payload["only_observed_sources"] = True
         response = self._client.post(
             f"/api/v1/{instance_id}/coverage/resolve",
             json=payload,
@@ -2131,12 +2375,14 @@ class CruxibleClient:
         at: contracts.AcceptedCoordinate | Mapping[str, Any] | None = None,
         base_generation: int | None = None,
         base_renderer: str | None = None,
-    ) -> FloorDelta:
+    ) -> _t.FloorDelta:
         """What brings a floor at ``base_generation`` to ``at`` (default: head).
 
         Pass the generation and renderer of the floor you hold (from its
         ``manifest.json``); apply the answer with ``apply_floor_delta``.
         """
+
+        from cruxible_client.contracts.floor import FloorDelta
 
         response = self._client.post(
             f"/api/v1/{instance_id}/floor/delta",

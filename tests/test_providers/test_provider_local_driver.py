@@ -189,7 +189,7 @@ def test_secret_identity_is_epoch_and_resolver_independent_and_file_store_is_pri
     store.put(reference, "not-in-any-receipt")
     assert store.resolve(reference) == "not-in-any-receipt"
     assert stat.S_IMODE(store.root.stat().st_mode) == 0o700
-    assert stat.S_IMODE((store.root / "billing/api/1").stat().st_mode) == 0o600
+    assert stat.S_IMODE(store.material_path(reference).stat().st_mode) == 0o600
 
 
 def _fake_interpreter(path: Path) -> Path:

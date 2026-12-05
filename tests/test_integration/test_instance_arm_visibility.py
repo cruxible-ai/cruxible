@@ -137,7 +137,7 @@ def test_the_cli_shows_stopped_arms_in_orient_and_next(stopped, monkeypatch, tmp
     monkeypatch.setenv("CRUXIBLE_CLI_CONTEXT_PATH", str(tmp_path / "context.json"))
     monkeypatch.setattr("cruxible_core.cli.commands._common._get_client", lambda: stub)
     monkeypatch.setattr(
-        "cruxible_core.cli.commands.playbill.observe_next_workspace", lambda _root: {}
+        "cruxible_core.cli.commands.read_commands.observe_next_workspace", lambda _root: {}
     )
     prefix = ["--server-url", "http://server", "--instance-id", "inst"]
     stamp = when.isoformat()

@@ -7,6 +7,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
+from cruxible_client.contracts.blast_radius import BlastRadius
 from cruxible_client.contracts.capture_reads import BodyRestricted
 from cruxible_client.contracts.doc_sections import SectionPath
 from cruxible_client.contracts.governance import (
@@ -158,12 +159,34 @@ class ReviewChangeCount(_SummaryModel):
     count: int = Field(ge=1)
 
 
+class ReviewProcedureEmission(_SummaryModel):
+    """One target SubjectKind a Procedure's Claims terminal emits."""
+
+    subject_kind: str
+    create: str
+    keys: tuple[str, ...] = ()
+    fields: tuple[str, ...] = ()
+    evidence_captures: tuple[str, ...] = Field(default=(), exclude_if=_omit_empty)
+    evidence_grade: str | None = Field(default=None, exclude_if=_omit_none)
+
+
+class ReviewProcedureDefinition(_SummaryModel):
+    """A Procedure as it would stand: its authority, slots, and emitted Claims."""
+
+    kind: Literal["procedure"] = "procedure"
+    description: str | None = Field(default=None, exclude_if=_omit_none)
+    authority: str
+    slots: tuple[str, ...] = Field(default=(), exclude_if=_omit_empty)
+    emissions: tuple[ReviewProcedureEmission, ...] = Field(default=(), exclude_if=_omit_empty)
+
+
 class ReviewLineBinding(_SummaryModel):
-    """One Line slot: the provider build (``name/<12 hex>``) and operation it is bound to."""
+    """One Line slot: the provider build (``name/<12 hex>``), operation, and secret bindings."""
 
     slot: str
     provider: str
     operation: str
+    secrets: dict[str, str] = Field(default_factory=dict, exclude_if=_omit_empty)
 
 
 class ReviewLineDefinition(_SummaryModel):
@@ -202,6 +225,17 @@ class ReviewRunbookDefinition(_SummaryModel):
     description: str | None = Field(default=None, exclude_if=_omit_none)
     #: In order: ``Line:<name>`` or ``action:<name>``.
     steps: tuple[str, ...]
+
+
+class ReviewSourceDefinition(_SummaryModel):
+    """A governed SourceRegistration as it would stand."""
+
+    kind: Literal["source"] = "source"
+    source_class: Literal["workspace", "remote", "snapshot"]
+    observation: Literal["live", "static"]
+    locator: str
+    media_type: str | None = Field(default=None, exclude_if=_omit_none)
+    document_id: str | None = Field(default=None, exclude_if=_omit_none)
 
 
 class ReviewTriggerDefinition(_SummaryModel):
@@ -279,6 +313,7 @@ class ReviewProviderOperation(_SummaryModel):
     entrypoint: str
     declared_endpoints: tuple[str, ...] = Field(default=(), exclude_if=_omit_empty)
     requires_extras: tuple[str, ...] = Field(default=(), exclude_if=_omit_empty)
+    secrets: tuple[str, ...] = Field(default=(), exclude_if=_omit_empty)
 
 
 class ReviewProviderDefinition(_SummaryModel):
@@ -307,8 +342,10 @@ class ReviewProviderDefinition(_SummaryModel):
 
 ReviewDefinitionDetail = Annotated[
     ReviewLineDefinition
+    | ReviewProcedureDefinition
     | ReviewMandateDefinition
     | ReviewRunbookDefinition
+    | ReviewSourceDefinition
     | ReviewTriggerDefinition
     | ReviewClaimTypeDefinition
     | ReviewDocumentDefinition
@@ -382,6 +419,9 @@ class ProposalReviewSummary(_SummaryModel):
     # Review guidance for the ClaimTypes and Procedure this proposal touches,
     # read from the backlink index at the current head (bounded).
     guidance: tuple[ReviewGuidance, ...] = Field(default=(), exclude_if=lambda value: not value)
+    # Bounded transitive downstream Claims pinned to any Claim this proposal
+    # revises, retires, or contends with, read live at the current head.
+    blast_radius: BlastRadius | None = Field(default=None, exclude_if=_omit_none)
     groups: tuple[ReviewSummaryGroup, ...]
     group_count: int = Field(ge=0)
     next_cursor: str | None = None

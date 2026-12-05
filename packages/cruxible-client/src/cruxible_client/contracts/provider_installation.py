@@ -60,6 +60,9 @@ class ProviderInstallRequest(_Strict):
     move: bool = False
     #: With ``move``, only these Lines (``Line:<name>``, sorted unique).
     move_only: tuple[str, ...] = ()
+    #: Refuse network fetches during installation; every required artifact must
+    #: come from transferred local wheels, local file indexes, or retained cache.
+    offline: bool = False
     #: Preview: resolve the package and, for one already prepared here, evaluate
     #: the registration it would propose; fetch, build and register nothing.
     dry_run: DryRun = None
@@ -253,6 +256,7 @@ SettleDemotion = Literal[
     "effect_widened",
     "endpoints_widened",
     "may_truncate_widened",
+    "secrets_widened",
     "judgment_claim_type",
     "subject_creation",
     "condition_coupling",

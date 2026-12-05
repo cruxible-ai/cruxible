@@ -31,6 +31,7 @@ def test_cli_review_sends_bounded_coordinate_bound_projection_observation(
     }
 
     grouped: list[object] = []
+    compact_flags: list[tuple[object, object]] = []
 
     class StubClient:
         def resolve_proposal_selector(
@@ -57,6 +58,9 @@ def test_cli_review_sends_bounded_coordinate_bound_projection_observation(
             observation = values["workspace_observation"]
             assert values["detail"] == detail
             grouped.append(values["groups"])
+            compact_flags.append(
+                (values.get("include_changes", True), values.get("include_blast_radius", True))
+            )
             if detail:
                 assert isinstance(observation, dict)
                 assert "source_observations" not in observation
@@ -158,5 +162,22 @@ def test_cli_review_sends_bounded_coordinate_bound_projection_observation(
         assert text.exit_code == 0, text.output
         assert "Changes: 1000 created / 0 revised / 0 retired" in text.output
         assert "Every member's artifact and delta: --detail" in text.output
-        # --json keeps the grouped rows; the text view asks only for the reviewer's view.
-        assert grouped == [True, False]
+        # --json defaults to compact summary (no groups, no changes page, blast-radius counts only);
+        # --include-groups asks for the grouped rows explicitly.
+        with_groups = CliRunner().invoke(
+            cli,
+            [
+                "--server-url",
+                "https://review.example.test",
+                "--instance-id",
+                "inst_review",
+                "proposal",
+                "review",
+                "sha256:" + "a" * 64,
+                "--json",
+                "--include-groups",
+            ],
+        )
+        assert with_groups.exit_code == 0, with_groups.output
+        assert grouped == [False, False, True]
+        assert compact_flags == [(False, False), (True, True), (False, False)]

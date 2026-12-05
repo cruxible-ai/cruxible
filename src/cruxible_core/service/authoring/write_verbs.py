@@ -65,6 +65,8 @@ from cruxible_client.contracts.authoring.models import (
     NoteAuthoringPayload,
     PreflightResult,
     SelfSourceBody,
+    SnapshotSelectionObservation,
+    SourceAuthoringPayload,
     SubjectAuthoringPayload,
     SubjectCreationAuthoringPayload,
     WorkingSelectionObservation,
@@ -85,9 +87,20 @@ from cruxible_client.contracts.captures import (
     DIRECT_SELF_ASSERTED_CONTRACT_ID,
     FOREIGN_SOURCE_CONTRACT_PREFIX,
     FOREIGN_SOURCE_COORDINATE_TYPE,
+    SNAPSHOT_SOURCE_CONTRACT_PREFIX,
+    SNAPSHOT_SOURCE_COORDINATE_TYPE,
     classify_capture_reuse,
+    coordinator_location_valid,
     foreign_source_capture_contract,
     observed_content,
+    snapshot_source_capture_contract,
+)
+from cruxible_client.contracts.claim_handles import (
+    CLAIM_FULL_RE,
+    CLAIM_PREFIX_RE,
+    distinguishing_claim_handles,
+    parse_claim_slot_ref,
+    short_claim_id,
 )
 from cruxible_client.contracts.claim_type_structure import ClaimRole
 from cruxible_client.contracts.claim_types import (
@@ -99,6 +112,7 @@ from cruxible_client.contracts.claim_types import (
 )
 from cruxible_client.contracts.claims import (
     ClaimArtifact,
+    ClaimCitation,
     ClaimRetireDependent,
     LiteralClaimObject,
     SubjectClaimObject,
@@ -131,12 +145,23 @@ from cruxible_client.contracts.recompilation import ProposalRecompiled
 from cruxible_client.contracts.repairs import hand_edit_repair
 from cruxible_client.contracts.semantic import SemanticAddress
 from cruxible_client.contracts.shapes import (
+    ListType,
     claim_literal_detail,
     claim_literal_problem,
     claim_value_kind,
     subject_value_kinds,
 )
+from cruxible_client.contracts.snapshot_selectors import (
+    SnapshotSelectionError,
+    select_snapshot_observation,
+)
 from cruxible_client.contracts.source_references import ExternalSourceReference
+from cruxible_client.contracts.sources import (
+    SnapshotSourceSpec,
+    SourceFormatError,
+    parse_source,
+    source_path,
+)
 from cruxible_client.contracts.subject_kinds import (
     SubjectEnd,
     SubjectKeyPart,
@@ -167,12 +192,15 @@ from cruxible_client.contracts.write import (
     CaptureEvidence,
     Change,
     ChangeOutcome,
+    CitationsRetainedWarning,
+    ClaimValue,
     ContractEvidence,
     CreateChange,
     CreatedSubject,
     CreateKeyPart,
     DocEditObservation,
     DocOutcome,
+    Evidence,
     ExpectedValue,
     FileEvidence,
     NewerCaptureNotCitableWarning,
@@ -183,11 +211,14 @@ from cruxible_client.contracts.write import (
     SelfEvidence,
     SetChange,
     SlotRef,
+    SnapshotEvidence,
+    SubjectTarget,
     VerdictNotSupportedWarning,
     WriteOutcome,
     WriteProposalRef,
     WriteRefusal,
     WriteRequest,
+    WriteSourceRegistration,
     WriteStatus,
     WriteWarning,
     based_on_created_slot,
@@ -391,6 +422,9 @@ def _option(surface: ReadSurface, name: str, value: object = True) -> str:
 _TEXT = placeholder("TEXT")
 _ID = placeholder("ID")
 _CAP = placeholder("CAP")
+_FILE_ANCHOR = placeholder("FILE#ANCHOR")
+_FILE = placeholder("FILE")
+_ANCHOR = placeholder("ANCHOR")
 
 
 def _render_rebind_citation(surface: ReadSurface, claim_id: str, capture: str | None) -> str:
@@ -412,6 +446,155 @@ def _render_rebind_citation(surface: ReadSurface, claim_id: str, capture: str | 
         "target": claim_id,
         "citation": _ID,
         "evidence": {"kind": "capture", "capture": fresh},
+    }
+    return f"cruxible_write(changes=[{json.dumps(change)}], because={json.dumps(_TEXT)})"
+
+
+def _render_retained_rebind(
+    surface: ReadSurface,
+    claim_id: str,
+    *,
+    citation: str,
+    evidence: Any,
+    added_capture: str | None,
+    matching: bool,
+    retained_kind: Literal["file", "section", "capture"],
+) -> str:
+    """Render the exact re-bind call for a same-value write that retained earlier citations."""
+
+    if matching and isinstance(evidence, FileEvidence):
+        file_spec = (
+            f"{evidence.file}:{evidence.lines[0]}-{evidence.lines[1]}"
+            if evidence.lines is not None
+            else evidence.file
+        )
+        if surface == "cli":
+            return (
+                f"cruxible rebind {claim_id} --citation {shlex.quote(citation)} "
+                f"--file {shlex.quote(file_spec)} --because {shlex.quote(_TEXT)}"
+            )
+        if surface == "sdk":
+            return (
+                f"cx.rebind({json.dumps(claim_id)}, citation={json.dumps(citation)}, "
+                f"file={json.dumps(file_spec)}, because={json.dumps(_TEXT)})"
+            )
+        mcp_ev: dict[str, Any] = {"kind": "file", "file": evidence.file}
+        if evidence.lines is not None:
+            mcp_ev["lines"] = [evidence.lines[0], evidence.lines[1]]
+        change: dict[str, Any] = {
+            "op": "rebind",
+            "target": claim_id,
+            "citation": citation,
+            "evidence": mcp_ev,
+        }
+        return f"cruxible_write(changes=[{json.dumps(change)}], because={json.dumps(_TEXT)})"
+
+    if matching and isinstance(evidence, SectionEvidence):
+        sec_file = evidence.file or (
+            "" if evidence.observation is None else evidence.observation.source_id
+        )
+        sec_path = evidence.section or (
+            ()
+            if evidence.observation is None or evidence.observation.selector.section is None
+            else evidence.observation.selector.section.path
+        )
+        sec_spec = f"{sec_file}#{'/'.join(sec_path)}" if sec_file else _FILE_ANCHOR
+        if surface == "cli":
+            return (
+                f"cruxible rebind {claim_id} --citation {shlex.quote(citation)} "
+                f"--section {shlex.quote(sec_spec)} --because {shlex.quote(_TEXT)}"
+            )
+        if surface == "sdk":
+            return (
+                f"cx.rebind({json.dumps(claim_id)}, citation={json.dumps(citation)}, "
+                f"section={json.dumps(sec_spec)}, because={json.dumps(_TEXT)})"
+            )
+        mcp_sec: dict[str, Any] = {
+            "kind": "section",
+            "file": sec_file or _FILE,
+            "section": list(sec_path) if sec_file else [_ANCHOR],
+        }
+        change = {
+            "op": "rebind",
+            "target": claim_id,
+            "citation": citation,
+            "evidence": mcp_sec,
+        }
+        return f"cruxible_write(changes=[{json.dumps(change)}], because={json.dumps(_TEXT)})"
+
+    if matching and added_capture is not None:
+        fresh = capture_handle(added_capture)
+        if surface == "cli":
+            return (
+                f"cruxible rebind {claim_id} --citation {shlex.quote(citation)} "
+                f"--capture {shlex.quote(fresh)} --because {shlex.quote(_TEXT)}"
+            )
+        if surface == "sdk":
+            return (
+                f"cx.rebind({json.dumps(claim_id)}, citation={json.dumps(citation)}, "
+                f"capture={json.dumps(fresh)}, because={json.dumps(_TEXT)})"
+            )
+        change = {
+            "op": "rebind",
+            "target": claim_id,
+            "citation": citation,
+            "evidence": {"kind": "capture", "capture": fresh},
+        }
+        return f"cruxible_write(changes=[{json.dumps(change)}], because={json.dumps(_TEXT)})"
+
+    if retained_kind == "file":
+        if surface == "cli":
+            return (
+                f"cruxible rebind {claim_id} --citation {shlex.quote(citation)} "
+                f"--file {shlex.quote(_FILE_ANCHOR)} --because {shlex.quote(_TEXT)}"
+            )
+        if surface == "sdk":
+            return (
+                f"cx.rebind({json.dumps(claim_id)}, citation={json.dumps(citation)}, "
+                f"file={json.dumps(_FILE_ANCHOR)}, because={json.dumps(_TEXT)})"
+            )
+        change = {
+            "op": "rebind",
+            "target": claim_id,
+            "citation": citation,
+            "evidence": {"kind": "file", "file": _FILE_ANCHOR},
+        }
+        return f"cruxible_write(changes=[{json.dumps(change)}], because={json.dumps(_TEXT)})"
+
+    if retained_kind == "section":
+        if surface == "cli":
+            return (
+                f"cruxible rebind {claim_id} --citation {shlex.quote(citation)} "
+                f"--section {shlex.quote(_FILE_ANCHOR)} --because {shlex.quote(_TEXT)}"
+            )
+        if surface == "sdk":
+            return (
+                f"cx.rebind({json.dumps(claim_id)}, citation={json.dumps(citation)}, "
+                f"section={json.dumps(_FILE_ANCHOR)}, because={json.dumps(_TEXT)})"
+            )
+        change = {
+            "op": "rebind",
+            "target": claim_id,
+            "citation": citation,
+            "evidence": {"kind": "section", "file": _FILE, "section": [_ANCHOR]},
+        }
+        return f"cruxible_write(changes=[{json.dumps(change)}], because={json.dumps(_TEXT)})"
+
+    if surface == "cli":
+        return (
+            f"cruxible rebind {claim_id} --citation {shlex.quote(citation)} "
+            f"--capture {shlex.quote(_CAP)} --because {shlex.quote(_TEXT)}"
+        )
+    if surface == "sdk":
+        return (
+            f"cx.rebind({json.dumps(claim_id)}, citation={json.dumps(citation)}, "
+            f"capture={json.dumps(_CAP)}, because={json.dumps(_TEXT)})"
+        )
+    change = {
+        "op": "rebind",
+        "target": claim_id,
+        "citation": citation,
+        "evidence": {"kind": "capture", "capture": _CAP},
     }
     return f"cruxible_write(changes=[{json.dumps(change)}], because={json.dumps(_TEXT)})"
 
@@ -697,6 +880,8 @@ class _Planned:
     # submission: the label, so the outcome names the id once it is known.
     pending_subject: str | None = None
     pending_value: str | None = None
+    # An about change referencing Subjects created in the same write: their labels.
+    pending_about: tuple[str, ...] = ()
     # A Subject's retirement: the Claims it retires with the Subject (its own,
     # under with_claims, and its key Claims, which core retires), and the
     # retirement members beside the Subject's own.
@@ -723,6 +908,8 @@ class _Plan:
     retire_notes: list[str] = field(default_factory=list)
     # What planning chose for the writer and says so: see WriteWarning.
     notes: list[WriteWarning] = field(default_factory=list)
+    #: Governed SourceRegistrations authored atomically with this write.
+    source_members: list[SourceAuthoringPayload] = field(default_factory=list)
 
 
 class _Planner:
@@ -771,6 +958,7 @@ class _Planner:
         # The paths of live Subjects a create change landed on, by label.
         self._landed_paths: set[str] = set()
         self._head_tree: SnapshotTree | None = None
+        self._pending_sources: dict[str, WriteSourceRegistration] = {}
 
     # -- accepted state ----------------------------------------------------------
 
@@ -881,7 +1069,7 @@ class _Planner:
         subject_path_value: str,
         predicate: str,
         live: tuple[_SlotClaim, ...],
-        verb: Literal["set", "retire"] = "set",
+        verb: Literal["set", "retire", "rebind"] = "set",
     ) -> None:
         """Refuse when the slot moved after the writer's read coordinate (decision a, Q05)."""
 
@@ -916,7 +1104,7 @@ class _Planner:
             repair=self._slot_changed_repair(verb, subject),
         )
 
-    def _slot_changed_repair(self, verb: Literal["set", "retire"], subject: str) -> str:
+    def _slot_changed_repair(self, verb: Literal["set", "retire", "rebind"], subject: str) -> str:
         """Read the slot again and repeat the change at the new head; a set may contest."""
 
         surface = self.request.surface
@@ -930,6 +1118,8 @@ class _Planner:
         read = _render_get(surface, subject)
         if verb == "retire":
             return f"Read it again ({read}); if it should still end, {again}"
+        if verb == "rebind":
+            return f"Read it again ({read}); if it should still be re-bound, {again}"
         return (
             f"Read it again ({read}); to replace what it holds now, {again}, or set it "
             f"with {_option(surface, 'contend')} to contest it"
@@ -938,7 +1128,7 @@ class _Planner:
     def expected_keys(
         self,
         info: PredicateInfo,
-        expect: ExpectedValue,
+        expect: ExpectedValue | ClaimValue,
         *,
         index: int,
         field_name: str,
@@ -947,7 +1137,18 @@ class _Planner:
         """The values ``expect`` names, checked like values and keyed for comparison."""
 
         path = path or f"changes[{index}].expect"
-        items = expect if isinstance(expect, tuple) else (expect,)
+        items: tuple[object, ...]
+        if isinstance(expect, tuple):
+            if (
+                isinstance(info.claim_type.value, ListType)
+                and expect
+                and not all(isinstance(item, list) for item in expect)
+            ):
+                items = (list(expect),)
+            else:
+                items = expect
+        else:
+            items = (expect,)
         found: dict[str, object] = {}
         for item in items:
             shown: object
@@ -1032,7 +1233,13 @@ class _Planner:
         )
         expected = [summary_value(value) for value in wanted.values()]
         spelled = expected[0] if isinstance(expect, str | int | float | bool) else expected
-        repair_value: object = None if not current else current[0] if len(current) == 1 else current
+        repair_value: object = (
+            None
+            if not current
+            else ([[]] if current[0] == [] else current[0])
+            if len(current) == 1
+            else current
+        )
         # A preview or a marker is never a value to expect: name the whole read.
         cut = [
             item.claim_id for item, shown in zip(live, current, strict=True) if _not_whole(shown)
@@ -1782,7 +1989,15 @@ class _Planner:
             created = based_on_created_slot(name)
             slot = None if created is not None else based_on_slot(name)
             if created is None and slot is None:
-                resolved.add(name)
+                resolved.add(
+                    self._resolve_claim_prefix(
+                        name,
+                        index=index,
+                        path=path,
+                        not_found_code="cruxible.write.based_on_not_found",
+                        ambiguous_code="cruxible.write.based_on_ambiguous",
+                    )
+                )
                 continue
             landing: _Bound | None
             if created is not None:
@@ -2033,6 +2248,28 @@ class _Planner:
         path: str | None = None,
     ) -> LiteralClaimObject:
         path = path or f"changes[{index}].value"
+        is_list_field = isinstance(info.claim_type.value, ListType)
+        if is_list_field and isinstance(value, str) and self.request.surface == "cli":
+            # Schema-aware JSON array parsing for CLI set/add/expect: ONLY when the
+            # target ClaimType is a collection, so ordinary string fields preserve
+            # values starting with "[" verbatim.
+            try:
+                parsed = json.loads(value)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, list):
+                value = parsed
+        if isinstance(value, list) and not is_list_field:
+            scalar_expected = info.value_type if info.value_type != "json" else "value"
+            scalar_violated = claim_literal_detail(value, info.claim_type.value, "type_mismatch")
+            raise _refuse(
+                "cruxible.write.value_type_mismatch",
+                f"{_brief(value)} is not a valid {scalar_expected} for {field_name}: "
+                f"{scalar_violated}",
+                change=index,
+                repair=f"Pass a single {scalar_expected} value, not a list ({scalar_violated})",
+                field_path=path,
+            )
         value = coerce_text_spelling(value, info.value_type)
         fractional = isinstance(value, float) and not value.is_integer()
         if fractional or (
@@ -2097,12 +2334,24 @@ class _Planner:
         violated = claim_literal_problem(value, info.claim_type.value, keys=self.key_rules)
         if violated is not None:
             violated = claim_literal_detail(value, info.claim_type.value, violated)
-            expected = info.value_type if info.value_type != "json" else "value"
+            expected = (
+                "list"
+                if is_list_field
+                else info.value_type
+                if info.value_type != "json"
+                else "value"
+            )
+            repair = (
+                f'Pass a JSON array (for example \'["a", "b"]\') that the field\'s schema admits '
+                f"({violated})"
+                if is_list_field and self.request.surface == "cli" and isinstance(value, str)
+                else f"Pass a {expected} that the field's schema admits ({violated})"
+            )
             raise _refuse(
                 "cruxible.write.value_type_mismatch",
                 f"{_brief(value)} is not a valid {expected} for {field_name}: {violated}",
                 change=index,
-                repair=f"Pass a {expected} that the field's schema admits ({violated})",
+                repair=repair,
                 field_path=path,
             )
         try:
@@ -2335,6 +2584,42 @@ class _Planner:
 
     # -- evidence ----------------------------------------------------------------
 
+    def _creation_evidence_item(
+        self,
+        evidence: Evidence,
+        *,
+        index: int,
+        path: str,
+    ) -> tuple[Any, WorkingSelectionObservation | None]:
+        """Resolve one CreateChange evidence item to (source, located_at)."""
+
+        if isinstance(evidence, ContractEvidence):
+            raise _refuse(
+                "cruxible.write.create_contract_evidence",
+                "contract evidence finds a Capture by the Subject it is about, and this "
+                "Subject does not exist until the write lands",
+                change=index,
+                repair="Cite the Capture by its handle (--capture CAP-...), or a section or file",
+                field_path=f"{path}.contract",
+            )
+        if isinstance(evidence, CaptureEvidence):
+            digest = (
+                evidence.capture
+                if evidence.capture.startswith("sha256:")
+                else self.capture_by_handle(evidence.capture, index=index, path=f"{path}.capture")
+            )
+            return ExistingCaptureCitationSource(capture_digest=digest), None
+        if isinstance(evidence, SelfEvidence):
+            body = evidence.self.encode("utf-8")
+            return SelfSourceBody(content_base64=base64.b64encode(body).decode("ascii")), None
+        if isinstance(evidence, SnapshotEvidence):
+            return self._observed_snapshot(evidence, index=index), None
+        observation = self._observed(evidence, index=index)
+        if isinstance(evidence, SectionEvidence) and evidence.own_words:
+            # Located own words, as a set's: one Capture sourced at the section.
+            return SelfSourceBody(content_base64=observation.selected_content_base64), observation
+        return observation, None
+
     def creation_backing(self, change: CreateChange, *, index: int) -> dict[str, Any]:
         """What a create's key Claims cite, and their role: the creation member's fields.
 
@@ -2351,41 +2636,180 @@ class _Planner:
         path = f"changes[{index}].evidence"
         if evidence is None:
             return backing
-        if isinstance(evidence, ContractEvidence):
-            raise _refuse(
-                "cruxible.write.create_contract_evidence",
-                "contract evidence finds a Capture by the Subject it is about, and this "
-                "Subject does not exist until the write lands",
-                change=index,
-                repair="Cite the Capture by its handle (--capture CAP-...), or a section or file",
-                field_path=f"{path}.contract",
-            )
-        if isinstance(evidence, CaptureEvidence):
-            digest = (
-                evidence.capture
-                if evidence.capture.startswith("sha256:")
-                else self.capture_by_handle(evidence.capture, index=index, path=f"{path}.capture")
-            )
-            return {
+        if isinstance(evidence, tuple):
+            own_words: tuple[SelfSourceBody, WorkingSelectionObservation] | None = None
+            independent: list[Any] = []
+            for item_idx, item in enumerate(evidence):
+                item_source, item_located = self._creation_evidence_item(
+                    item, index=index, path=f"{path}[{item_idx}]"
+                )
+                if isinstance(item_source, SelfSourceBody) and item_located is not None:
+                    own_words = (item_source, item_located)
+                else:
+                    independent.append(item_source)
+            if own_words is not None:
+                result: dict[str, Any] = {
+                    **backing,
+                    "source": own_words[0],
+                    "located_at": own_words[1],
+                }
+                if independent:
+                    result["additional_sources"] = tuple(independent)
+                return result
+            result = {
                 **backing,
-                "source": ExistingCaptureCitationSource(capture_digest=digest),
+                "source": independent[0],
                 "citation_role": "evidence",
             }
-        if isinstance(evidence, SelfEvidence):
-            body = evidence.self.encode("utf-8")
-            return {
-                **backing,
-                "source": SelfSourceBody(content_base64=base64.b64encode(body).decode("ascii")),
-            }
-        observation = self._observed(evidence, index=index)
-        if isinstance(evidence, SectionEvidence) and evidence.own_words:
-            # Located own words, as a set's: one Capture sourced at the section.
-            return {
-                **backing,
-                "source": SelfSourceBody(content_base64=observation.selected_content_base64),
-                "located_at": observation,
-            }
-        return {**backing, "source": observation, "citation_role": "evidence"}
+            if len(independent) > 1:
+                result["additional_sources"] = tuple(independent[1:])
+            return result
+        item_source, item_located = self._creation_evidence_item(evidence, index=index, path=path)
+        if isinstance(item_source, SelfSourceBody):
+            return (
+                {**backing, "source": item_source, "located_at": item_located}
+                if item_located is not None
+                else {**backing, "source": item_source}
+            )
+        return {**backing, "source": item_source, "citation_role": "evidence"}
+
+    def _plan_sources(self) -> None:
+        """Lower ``request.sources`` into atomic SourceAuthoringPayload members."""
+
+        seen: dict[str, WriteSourceRegistration] = {}
+        for idx, reg in enumerate(self.request.sources):
+            prior = seen.get(reg.source_id)
+            if prior is not None:
+                if (
+                    prior.spec == reg.spec
+                    and prior.media_type == reg.media_type
+                    and prior.document_id == reg.document_id
+                ):
+                    continue
+                raise _refuse(
+                    "cruxible.source.conflict",
+                    f"Source {reg.source_id!r} is declared twice with conflicting definitions.",
+                    field_path=f"sources[{idx}]",
+                    repair="Keep one consistent definition per source_id in the same write.",
+                )
+            seen[reg.source_id] = reg
+            self._pending_sources[reg.source_id] = reg
+            path = source_path(reg.source_id)
+            raw = self.instance.blob_at(self.head.git_oid, path)
+            existing = None
+            if raw is not None:
+                try:
+                    existing = parse_source(raw, path=path)
+                except SourceFormatError:
+                    existing = None
+            if (
+                existing is not None
+                and existing.lifecycle.state == "live"
+                and existing.spec == reg.spec
+                and existing.media_type == reg.media_type
+                and existing.document_id == reg.document_id
+            ):
+                continue
+            self.plan.source_members.append(
+                SourceAuthoringPayload(
+                    source_id=reg.source_id,
+                    spec=reg.spec,
+                    media_type=reg.media_type,
+                    document_id=reg.document_id,
+                    replace=reg.replace,
+                )
+            )
+
+    def _observed_snapshot(
+        self, evidence: SnapshotEvidence, *, index: int
+    ) -> SnapshotSelectionObservation:
+        """Use client-supplied snapshot observation, or resolve an already-registered snapshot."""
+
+        if evidence.observation is not None:
+            if (
+                evidence.source_id is not None
+                and evidence.observation.source_id != evidence.source_id
+            ):
+                raise _refuse(
+                    "cruxible.write.snapshot_source_mismatch",
+                    f"snapshot evidence source_id {evidence.source_id!r} does not match "
+                    f"observation source_id {evidence.observation.source_id!r}",
+                    change=index,
+                    repair="Pass matching source_id and observation.",
+                    field_path=f"changes[{index}].evidence",
+                )
+            return evidence.observation
+        field_path = f"changes[{index}].evidence"
+        if evidence.snapshot is not None or evidence.source_id is None:
+            raise _refuse(
+                "cruxible.write.snapshot_evidence_unobserved",
+                f"snapshot evidence {evidence.snapshot or ''!r} was not uploaded on the "
+                "writer's side; the daemon never reads local files",
+                change=index,
+                repair=(
+                    "Pass it through CLI --evidence-snapshot, the SDK SnapshotEvidence, or "
+                    "ingest it first with `cruxible source ingest PATH --id NAME` and cite "
+                    "source_id."
+                ),
+                field_path=field_path,
+            )
+        sid = evidence.source_id
+        pending = self._pending_sources.get(sid)
+        spec: SnapshotSourceSpec | None = None
+        if pending is not None:
+            if isinstance(pending.spec, SnapshotSourceSpec):
+                spec = pending.spec
+        else:
+            raw = self.instance.blob_at(self.head.git_oid, source_path(sid))
+            if raw is not None:
+                try:
+                    parsed = parse_source(raw, path=source_path(sid))
+                except SourceFormatError:
+                    parsed = None
+                if (
+                    parsed is not None
+                    and parsed.lifecycle.state == "live"
+                    and isinstance(parsed.spec, SnapshotSourceSpec)
+                ):
+                    spec = parsed.spec
+        if spec is None:
+            raise _refuse(
+                "cruxible.write.snapshot_source_not_found",
+                f"Snapshot source {sid!r} is not registered as a live snapshot.",
+                change=index,
+                repair=f"Ingest it first with `cruxible source ingest PATH --id {sid}`.",
+                field_path=field_path,
+            )
+        store = self.instance.body_store()
+        if not store.verify(spec.body_digest):
+            raise _refuse(
+                "cruxible.write.snapshot_body_missing",
+                f"Snapshot {sid!r} body {spec.body_digest} is unavailable in CAS.",
+                change=index,
+                repair=(
+                    f"Re-ingest the snapshot with `cruxible source ingest PATH --id {sid} "
+                    "--replace`."
+                ),
+                field_path=field_path,
+            )
+        content = store.read(spec.body_digest, access=_VALUE_READ_ACCESS)
+        try:
+            return select_snapshot_observation(
+                content,
+                source_id=sid,
+                anchor=evidence.resolved_anchor,
+                lines=evidence.lines,
+                section=evidence.section,
+                whole=evidence.whole,
+            )
+        except SnapshotSelectionError as exc:
+            raise _refuse(
+                exc.code,
+                str(exc),
+                change=index,
+                repair=exc.repair_line,
+                field_path=field_path,
+            ) from exc
 
     def _observed(
         self, evidence: FileEvidence | SectionEvidence, *, index: int
@@ -2429,7 +2853,9 @@ class _Planner:
             return
         rules = info.claim_type.evidence_admission_policy.rules
         if any(rule.capture_contract_families for rule in rules) or any(
-            item.target.name.startswith(FOREIGN_SOURCE_CONTRACT_PREFIX)
+            item.target.name.startswith(
+                (FOREIGN_SOURCE_CONTRACT_PREFIX, SNAPSHOT_SOURCE_CONTRACT_PREFIX)
+            )
             for rule in rules
             for item in rule.capture_contracts
         ):
@@ -2448,30 +2874,54 @@ class _Planner:
             field_path=path,
         )
 
-    def source(
+    def _cited_capture_item(
+        self,
+        evidence: Evidence | None,
+        *,
+        subject: str,
+        subject_path_value: str,
+        index: int,
+        path: str,
+    ) -> str | None:
+        if isinstance(evidence, CaptureEvidence):
+            if evidence.capture.startswith("sha256:"):
+                return evidence.capture
+            return self.capture_by_handle(evidence.capture, index=index, path=f"{path}.capture")
+        if isinstance(evidence, ContractEvidence):
+            return self.capture_by_contract(
+                evidence.contract,
+                subject=subject,
+                subject_path_value=subject_path_value,
+                index=index,
+                path=f"{path}.contract",
+            )
+        return None
+
+    def _source_item(
         self,
         info: PredicateInfo,
-        change: SetChange | AddChange,
+        evidence: Evidence | None,
         *,
-        role: str,
         index: int,
         field_name: str,
         capture: str | None,
-    ) -> tuple[Any, Literal["evidence", "copy"] | None]:
-        """The Claim's source and citation role for this change's evidence."""
+        path: str,
+    ) -> tuple[Any, Literal["evidence", "copy"] | None, WorkingSelectionObservation | None]:
+        """Resolve one evidence item to (source, citation_role, located_at)."""
 
-        evidence = change.evidence
-        path = f"changes[{index}].evidence"
         if capture is not None:
-            return ExistingCaptureCitationSource(capture_digest=capture), "evidence"
+            return ExistingCaptureCitationSource(capture_digest=capture), "evidence", None
         if isinstance(evidence, FileEvidence):
             self._refuse_file_quote_for_captured(info, field_name, index=index, path=path)
-            return self._observed(evidence, index=index), "evidence"
+            return self._observed(evidence, index=index), "evidence", None
+        if isinstance(evidence, SnapshotEvidence):
+            self._refuse_file_quote_for_captured(info, field_name, index=index, path=path)
+            return self._observed_snapshot(evidence, index=index), "evidence", None
         if isinstance(evidence, SectionEvidence):
             observation = self._observed(evidence, index=index)
             if not evidence.own_words:
                 self._refuse_file_quote_for_captured(info, field_name, index=index, path=path)
-                return observation, "evidence"
+                return observation, "evidence", None
             if requires_captured_evidence(info.claim_type):
                 raise _refuse(
                     "cruxible.write.evidence_required",
@@ -2480,7 +2930,11 @@ class _Planner:
                     field_path=path,
                     repair="Cite a produced Capture under a ClaimType-admitted contract",
                 )
-            return SelfSourceBody(content_base64=observation.selected_content_base64), None
+            return (
+                SelfSourceBody(content_base64=observation.selected_content_base64),
+                None,
+                observation,
+            )
         text = evidence.self if isinstance(evidence, SelfEvidence) else self.request.because
         body = text.encode("utf-8")
         if requires_captured_evidence(info.claim_type):
@@ -2497,7 +2951,9 @@ class _Planner:
             shown = tuple(
                 public_name(name)
                 for name in admitted
-                if not name.startswith(FOREIGN_SOURCE_CONTRACT_PREFIX)
+                if not name.startswith(
+                    (FOREIGN_SOURCE_CONTRACT_PREFIX, SNAPSHOT_SOURCE_CONTRACT_PREFIX)
+                )
             )
             raise _refuse(
                 "cruxible.write.evidence_required",
@@ -2509,7 +2965,137 @@ class _Planner:
                 repair=_captured_repair(field_name, shown),
                 field_path=path,
             )
-        return SelfSourceBody(content_base64=base64.b64encode(body).decode("ascii")), None
+        return SelfSourceBody(content_base64=base64.b64encode(body).decode("ascii")), None, None
+
+    def source(
+        self,
+        info: PredicateInfo,
+        change: SetChange | AddChange,
+        *,
+        role: str,
+        index: int,
+        field_name: str,
+        capture: str | None,
+    ) -> tuple[Any, Literal["evidence", "copy"] | None]:
+        """The Claim's source and citation role for a single-evidence change."""
+
+        evidence = change.evidence
+        assert not isinstance(evidence, tuple)
+        resolved, citation_role, _located = self._source_item(
+            info,
+            evidence,
+            index=index,
+            field_name=field_name,
+            capture=capture,
+            path=f"changes[{index}].evidence",
+        )
+        return resolved, citation_role
+
+    def resolve_claim_evidence(
+        self,
+        info: PredicateInfo,
+        change: SetChange | AddChange,
+        *,
+        subject: str,
+        subject_path_value: str,
+        role: str,
+        index: int,
+        field_name: str,
+    ) -> tuple[
+        Any,
+        Literal["evidence", "copy"] | None,
+        tuple[Any, ...],
+        WorkingSelectionObservation | None,
+        str | None,
+        str | None,
+    ]:
+        """Resolve single or multi-citation evidence for a SetChange/AddChange."""
+
+        evidence = change.evidence
+        base_path = f"changes[{index}].evidence"
+        if not isinstance(evidence, tuple):
+            capture = self._cited_capture_item(
+                evidence,
+                subject=subject,
+                subject_path_value=subject_path_value,
+                index=index,
+                path=base_path,
+            )
+            resolved, citation_role, located_at = self._source_item(
+                info,
+                evidence,
+                index=index,
+                field_name=field_name,
+                capture=capture,
+                path=base_path,
+            )
+            used_contract = (
+                COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT.identity.name
+                if isinstance(resolved, SelfSourceBody)
+                else foreign_source_capture_contract(resolved.source_id).identity.name
+                if isinstance(evidence, FileEvidence)
+                else snapshot_source_capture_contract(resolved.source_id).identity.name
+                if isinstance(evidence, SnapshotEvidence)
+                else None
+            )
+            return resolved, citation_role, (), located_at, capture, used_contract
+
+        own_words: tuple[SelfSourceBody, WorkingSelectionObservation] | None = None
+        independent_sources: list[Any] = []
+        captures: list[str] = []
+        used_contracts: list[str] = []
+        for item_idx, item in enumerate(evidence):
+            item_path = f"{base_path}[{item_idx}]"
+            item_capture = self._cited_capture_item(
+                item,
+                subject=subject,
+                subject_path_value=subject_path_value,
+                index=index,
+                path=item_path,
+            )
+            if item_capture is not None:
+                captures.append(item_capture)
+            if isinstance(item, SectionEvidence) and item.own_words:
+                obs = self._observed(item, index=index)
+                own_words = (SelfSourceBody(content_base64=obs.selected_content_base64), obs)
+                continue
+            item_source, _item_role, _item_loc = self._source_item(
+                info,
+                item,
+                index=index,
+                field_name=field_name,
+                capture=item_capture,
+                path=item_path,
+            )
+            independent_sources.append(item_source)
+            if isinstance(item, FileEvidence):
+                used_contracts.append(
+                    foreign_source_capture_contract(item_source.source_id).identity.name
+                )
+            elif isinstance(item, SnapshotEvidence):
+                used_contracts.append(
+                    snapshot_source_capture_contract(item_source.source_id).identity.name
+                )
+
+        first_capture = captures[0] if captures else None
+        first_contract = used_contracts[0] if used_contracts else None
+        if own_words is not None:
+            return (
+                own_words[0],
+                None,
+                tuple(independent_sources),
+                own_words[1],
+                first_capture,
+                first_contract or COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT.identity.name,
+            )
+        return (
+            independent_sources[0],
+            "evidence",
+            tuple(independent_sources[1:]),
+            None,
+            first_capture,
+            first_contract,
+        )
 
     # -- Captures by handle or by contract ----------------------------------------
 
@@ -2519,20 +3105,15 @@ class _Planner:
         """The digest of the Capture this change's evidence cites, if it cites one."""
 
         evidence = change.evidence
-        path = f"changes[{index}].evidence"
-        if isinstance(evidence, CaptureEvidence):
-            if evidence.capture.startswith("sha256:"):
-                return evidence.capture
-            return self.capture_by_handle(evidence.capture, index=index, path=f"{path}.capture")
-        if isinstance(evidence, ContractEvidence):
-            return self.capture_by_contract(
-                evidence.contract,
-                subject=subject,
-                subject_path_value=subject_path_value,
-                index=index,
-                path=f"{path}.contract",
-            )
-        return None
+        if isinstance(evidence, tuple):
+            return None
+        return self._cited_capture_item(
+            evidence,
+            subject=subject,
+            subject_path_value=subject_path_value,
+            index=index,
+            path=f"changes[{index}].evidence",
+        )
 
     def _verified_capture(self, digest: str) -> bool:
         """Whether ``digest`` is a Capture this instance holds that verifies at the head."""
@@ -2932,11 +3513,27 @@ class _Planner:
                 )
                 if pending_bound is not None:
                     pending_value = pending_bound.label
-        capture = self.cited_capture(change, subject=subject, subject_path_value=path, index=index)
-        source, citation_role = self.source(
-            info, change, role=role, index=index, field_name=name, capture=capture
+        (
+            source,
+            citation_role,
+            additional_sources,
+            located_at,
+            capture,
+            used_contract,
+        ) = self.resolve_claim_evidence(
+            info,
+            change,
+            subject=subject,
+            subject_path_value=path,
+            role=role,
+            index=index,
+            field_name=name,
         )
-        if isinstance(change.value, NoneValue) and isinstance(source, SelfSourceBody):
+        if (
+            isinstance(change.value, NoneValue)
+            and isinstance(source, SelfSourceBody)
+            and not additional_sources
+        ):
             unit = "nothing" if change.value.none is None else f"no {_brief(change.value.none)}"
             self.none_evidence(info, index=index, field_name=name, unit=unit)
         live = (
@@ -2985,7 +3582,10 @@ class _Planner:
                 if remaining:
                     revises = remaining[0].claim_id
                     before = remaining[0].value
-                    if remaining[0].value == shown_after and remaining[0].role == role:
+                    if (
+                        _value_key(remaining[0].value) == _value_key(shown_after)
+                        and remaining[0].role == role
+                    ):
                         # S2: setting the value a slot already holds restates
                         # its Claim; lowering's re-observation comparison
                         # decides whether anything changed.
@@ -3012,7 +3612,7 @@ class _Planner:
                 (
                     item
                     for item in live
-                    if item.value == shown_after
+                    if _value_key(item.value) == _value_key(shown_after)
                     and item.role == role
                     and item.claim_id not in retiring
                 ),
@@ -3068,17 +3668,12 @@ class _Planner:
             "revises": revises,
             "dependency_drafts": ClaimDependencyDrafts(),
         }
-        if isinstance(change.evidence, SectionEvidence) and change.evidence.own_words:
-            values["located_at"] = change.evidence.observation
+        if additional_sources:
+            values["additional_sources"] = additional_sources
+        if located_at is not None:
+            values["located_at"] = located_at
         # ``based_on`` resolves once the whole write is planned (resolve_based_on).
         member = ClaimAuthoringPayload(**values)
-        used_contract = (
-            COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT.identity.name
-            if isinstance(source, SelfSourceBody)
-            else foreign_source_capture_contract(source.source_id).identity.name
-            if isinstance(change.evidence, FileEvidence)
-            else None
-        )
         return _Planned(
             change=change,
             claim_type=claim_type,
@@ -3244,6 +3839,128 @@ class _Planner:
 
         return self._revising_claims
 
+    def _resolve_claim_prefix(
+        self,
+        raw_id: str,
+        *,
+        index: int,
+        path: str,
+        not_found_code: str = "cruxible.write.claim_not_found",
+        ambiguous_code: str = "cruxible.write.claim_ambiguous",
+    ) -> str:
+        """Resolve a full ``CLM-<32 hex>`` or unique ``CLM-<4..31 hex>`` prefix to 32-hex."""
+
+        bare = _bare(raw_id)
+        if CLAIM_FULL_RE.fullmatch(bare):
+            return bare
+        if not CLAIM_PREFIX_RE.fullmatch(bare):
+            raise _refuse(
+                not_found_code,
+                f"no accepted Claim {bare}",
+                change=index,
+                repair="Name a live Claim as kind/id#field or CLM-<12+ hex>",
+                field_path=path,
+            )
+        lower = f"Claim:{bare}"
+        with self.instance.bind_accepted_projection(self.head) as projection:
+            rows = projection.typed.connection.execute(
+                "SELECT identity FROM claims WHERE identity >= ? AND identity < ? "
+                "ORDER BY identity LIMIT ?",
+                (lower, lower + "\uffff", 11),
+            ).fetchall()
+        matches = [str(row[0]).removeprefix("Claim:") for row in rows]
+        if not matches:
+            raise _refuse(
+                not_found_code,
+                f"no accepted Claim matches prefix {bare}",
+                change=index,
+                repair="Name a live Claim as kind/id#field or a unique CLM-<12+ hex> handle",
+                field_path=path,
+            )
+        if len(matches) > 1:
+            candidates = distinguishing_claim_handles(matches[:10])
+            raise _refuse(
+                ambiguous_code,
+                f"prefix {bare!r} matches {len(matches)} Claims; name a longer prefix",
+                change=index,
+                candidates=candidates,
+                repair="Name one of the listed Claims, or pass kind/id#field",
+                field_path=path,
+            )
+        return matches[0]
+
+    def _resolve_slot_claim_for_rebind(
+        self,
+        target: SlotRef,
+        *,
+        index: int,
+        path: str,
+    ) -> str:
+        """Resolve ``kind/id#field`` or ``SlotRef`` to the single live Claim to re-bind."""
+
+        subject_ref = target.subject if target.subject is not None else self.request.subject
+        if subject_ref is None:
+            raise _refuse(
+                "cruxible.write.subject_missing",
+                "rebind target names a field without a Subject",
+                change=index,
+                repair="Pass kind/id#field, or set a top-level subject on the write",
+                field_path=path,
+            )
+        owner = _named(subject_ref)
+        kind, _subject_id, subject_path = self.resolve_subject(owner, index=index, path=path)
+        info = self.resolve_field(kind, target.field, index=index, path=path)
+        name = self.field_name(info, kind)
+        live = (
+            self.slot_claims(subject_path, info.predicate)
+            if self.subject_exists(subject_path)
+            else ()
+        )
+        self.check_slot_unchanged(
+            index=index,
+            subject=owner,
+            field_name=name,
+            subject_path_value=subject_path,
+            predicate=info.predicate,
+            live=live,
+            verb="rebind",
+        )
+        if not live:
+            raise _refuse(
+                "cruxible.write.slot_empty",
+                f"{owner}#{name} holds no live Claim to re-bind",
+                change=index,
+                repair=f"Read it first: {_render_get(self.request.surface, owner)}",
+                field_path=path,
+            )
+        if target.value is not None:
+            (wanted,) = self.expected_keys(
+                info, target.value, index=index, field_name=name, path=f"{path}.value"
+            )
+            named = [item for item in live if _value_key(item.value) == wanted]
+            if not named:
+                held = [summary_value(item.value) for item in live]
+                raise _refuse(
+                    "cruxible.write.value_not_present",
+                    f"{owner}#{name} does not hold {_brief_shown(target.value)}; "
+                    f"it holds {_brief_shown(held[0] if len(held) == 1 else held)}",
+                    change=index,
+                    candidates=distinguishing_claim_handles([item.claim_id for item in live]),
+                    repair="Name one of the values it holds, or re-bind a listed Claim by handle",
+                    field_path=f"{path}.value",
+                )
+            live = tuple(named)
+        if len(live) > 1:
+            raise _refuse(
+                "cruxible.write.slot_ambiguous",
+                f"{owner}#{name} holds {len(live)} live Claims; name one Claim handle to re-bind",
+                change=index,
+                candidates=distinguishing_claim_handles([item.claim_id for item in live]),
+                repair="Re-bind one of the listed Claim handles",
+                field_path=path,
+            )
+        return live[0].claim_id
+
     def _live_claim(self, index: int, claim_id: str, *, path: str) -> ClaimArtifact:
         """One live Claim by ID at the head, refusing when it moved since the read."""
 
@@ -3308,10 +4025,10 @@ class _Planner:
         except (CruxibleError, ValueError):
             return None
         source = envelope.source
-        if (
-            isinstance(source, ExternalSourceReference)
-            and source.coordinate_type == FOREIGN_SOURCE_COORDINATE_TYPE
-        ):
+        if isinstance(source, ExternalSourceReference) and source.coordinate_type in {
+            FOREIGN_SOURCE_COORDINATE_TYPE,
+            SNAPSHOT_SOURCE_COORDINATE_TYPE,
+        }:
             return source.source_identity
         return None
 
@@ -3410,13 +4127,25 @@ class _Planner:
 
         prefix = f"changes[{index}]"
         assert change.target is not None, "from_capture re-binds are expanded before planning"
-        claim_id = _bare(change.target)
+        raw_target = change.target
+        if isinstance(raw_target, SlotRef):
+            claim_id = self._resolve_slot_claim_for_rebind(
+                raw_target, index=index, path=f"{prefix}.target"
+            )
+        elif (slot := parse_claim_slot_ref(raw_target)) is not None:
+            claim_id = self._resolve_slot_claim_for_rebind(
+                SlotRef(subject=slot[0], field=slot[1]), index=index, path=f"{prefix}.target"
+            )
+        else:
+            claim_id = self._resolve_claim_prefix(raw_target, index=index, path=f"{prefix}.target")
         replacing = self._rebind_from.get(index)
-        retire_repair = f"Retire it: {_render_write_call(self.request.surface, 'retire', claim_id)}"
+        retire_call = _render_write_call(self.request.surface, "retire", short_claim_id(claim_id))
+        retire_repair = f"Retire it: {retire_call}"
         claim = self._live_claim(index, claim_id, path=f"{prefix}.target")
         statement = claim.statement
         evidence = change.evidence
         fresh: str | None = None
+        resolved_snapshot: SnapshotSelectionObservation | None = None
         if isinstance(evidence, CaptureEvidence):
             fresh = (
                 evidence.capture
@@ -3425,6 +4154,8 @@ class _Planner:
                     evidence.capture, index=index, path=f"{prefix}.evidence.capture"
                 )
             )
+        elif isinstance(evidence, SnapshotEvidence):
+            resolved_snapshot = self._observed_snapshot(evidence, index=index)
         elif evidence.observation is None:
             raise _refuse(
                 "cruxible.write.file_evidence_unobserved",
@@ -3449,7 +4180,9 @@ class _Planner:
             )
         citations = claim.backing.citations
         file_source = (
-            None
+            resolved_snapshot.source_id
+            if resolved_snapshot is not None
+            else None
             if isinstance(evidence, CaptureEvidence) or evidence.observation is None
             else evidence.observation.source_id
         )
@@ -3601,7 +4334,8 @@ class _Planner:
             citation_role = None
         elif replaced.origin == "independent" and replaced.role == "evidence":
             assert not isinstance(evidence, CaptureEvidence)
-            source, citation_role = evidence.observation, "evidence"
+            source = resolved_snapshot if resolved_snapshot is not None else evidence.observation
+            citation_role = "evidence"
         else:
             raise _refuse(
                 "cruxible.write.rebind_needs_document_text",
@@ -3695,27 +4429,84 @@ class _Planner:
             else {item.qualified for item in previous.about}
         )
 
-        def identity_of(ref: str, position: int, field: str) -> str:
-            element = f"{path}.{field}[{position}]"
+        added: set[str] = set()
+        pending_creations: dict[str, SemanticAddress] = {}
+        pending_labels: list[str] = []
+
+        def resolve_link(ref: SubjectTarget, position: int) -> None:
+            element = f"{path}.subjects[{position}]"
+            if isinstance(ref, CreatedSubject):
+                bound = self.bound(ref.created, index=index, path=element)
+                if bound.path is not None:
+                    added.add(
+                        "Subject:" + bound.path.removeprefix("subjects/").removesuffix(".json")
+                    )
+                    return
+                assert bound.member is not None
+                if bound.member not in pending_creations:
+                    pending_creations[bound.member] = bound.address
+                    pending_labels.append(bound.label)
+                return
             _kind, _id, subject_file = self.resolve_subject(ref, index=index, path=element)
+            if subject_file.startswith("pending:"):
+                bound = self._pending_paths[subject_file]
+                assert bound.member is not None
+                if bound.member not in pending_creations:
+                    pending_creations[bound.member] = bound.address
+                    pending_labels.append(bound.label)
+                return
             created = subject_file in self._landed_paths
-            # An unlink names a Subject the note holds, live or since retired.
-            if subject_file.startswith("pending:") or not (
-                field == "unlink" or created or self.subject_exists(subject_file)
-            ):
+            if not (created or self.subject_exists(subject_file)):
                 raise _refuse(
                     "cruxible.write.subject_not_found",
                     f"{ref} names no live Subject a note can link",
                     change=index,
                     field_path=element,
-                    repair="Link an existing Subject; create it in an earlier write first",
+                    repair=(
+                        "Link an existing Subject, or create it in this write and pass "
+                        "{created: label}"
+                    ),
+                )
+            added.add("Subject:" + subject_file.removeprefix("subjects/").removesuffix(".json"))
+
+        def resolve_unlink(ref: str, position: int) -> str:
+            element = f"{path}.unlink[{position}]"
+            _kind, _id, subject_file = self.resolve_subject(ref, index=index, path=element)
+            # An unlink names a Subject the note holds, live or since retired.
+            if subject_file.startswith("pending:"):
+                raise _refuse(
+                    "cruxible.write.subject_not_found",
+                    f"{ref} names a Subject being created in this write, which no note can unlink",
+                    change=index,
+                    field_path=element,
+                    repair="Leave the unlink out; a newly created Subject is not yet linked",
                 )
             return "Subject:" + subject_file.removeprefix("subjects/").removesuffix(".json")
 
-        added = {identity_of(ref, i, "subjects") for i, ref in enumerate(change.subjects)}
-        removed = {identity_of(ref, i, "unlink") for i, ref in enumerate(change.unlink)}
+        for i, ref in enumerate(change.subjects):
+            resolve_link(ref, i)
+        removed = {resolve_unlink(ref, i) for i, ref in enumerate(change.unlink)}
+        overlap = sorted(added & removed, key=lambda item: item.encode("utf-8"))
+        if overlap:
+            names = ", ".join(item.removeprefix("Subject:") for item in overlap)
+            raise _refuse(
+                "cruxible.write.about_conflict",
+                f"about cannot both link and unlink {names}",
+                change=index,
+                field_path=path,
+                repair="List each Subject in subjects or unlink, not both",
+            )
         after = sorted((held | added) - removed, key=lambda item: item.encode("utf-8"))
-        if not after and not held:
+        about_creations = tuple(
+            sorted(
+                pending_creations.values(),
+                key=lambda item: (
+                    item.artifact_path.encode("utf-8"),
+                    item.selector.value.encode("ascii"),
+                ),
+            )
+        )
+        if not after and not about_creations and not held:
             raise _refuse(
                 "cruxible.write.note_not_found",
                 f"section {section!r} of {source_id!r} has no note to unlink",
@@ -3723,12 +4514,22 @@ class _Planner:
                 field_path=path,
                 repair="Leave the unlink out; nothing links this section",
             )
+        if len(after) + len(about_creations) > 64:
+            raise _refuse(
+                "cruxible.write.about_limit",
+                f"section {section!r} of {source_id!r} would link "
+                f"{len(after) + len(about_creations)} Subjects (limit 64)",
+                change=index,
+                field_path=path,
+                repair="Keep at most 64 Subjects on one note",
+            )
         # Without an observation (a pure unlink of a section that may be gone)
         # the remaining links stay on the bytes the note already retains.
         member = NoteAuthoringPayload(
-            source=observation if after else None,
+            source=observation if (after or about_creations) else None,
             note=name if previous is not None else None,
             about=tuple(parse_artifact_identity(item) for item in after),
+            about_creations=about_creations,
         )
         return _Planned(
             index=index,
@@ -3737,9 +4538,12 @@ class _Planner:
                 "note": name,
                 "file": source_id,
                 "section": section,
-                "about": tuple(item.removeprefix("Subject:") for item in after),
+                "about": None
+                if (not after and pending_labels)
+                else tuple(item.removeprefix("Subject:") for item in after),
             },
             member=member,
+            pending_about=tuple(pending_labels),
         )
 
     def subject_retire_change(self, index: int, change: RetireChange) -> _Planned:
@@ -3994,6 +4798,8 @@ class _Planner:
 
         prefix = f"changes[{index}].target"
         target = change.target
+        if isinstance(target, str) and (parsed_slot := parse_claim_slot_ref(target)) is not None:
+            target = SlotRef(subject=parsed_slot[0], field=parsed_slot[1])
         if isinstance(target, SlotRef):
             owner = _named(target.subject)
             kind, _subject_id, path = self.resolve_subject(
@@ -4058,7 +4864,7 @@ class _Planner:
                     field_path=prefix,
                 )
             return live[0].claim_id, owner, name, info.predicate, live[0].value
-        claim_id = _bare(target)
+        claim_id = self._resolve_claim_prefix(target, index=index, path=prefix)
         content = self.instance.blob_at(self.head.git_oid, claim_path(claim_id))
         if content is None:
             raise _refuse(
@@ -4192,6 +4998,7 @@ class _Planner:
 
     @timed_phase("plan")
     def build(self) -> _Plan:
+        self._plan_sources()
         # Retirements first, so a set in the same write sees what it leaves;
         # then creations, so a change names a created Subject in any order --
         # a pair's ends before the pair (``_creates_in_key_order``). A Subject's
@@ -4334,9 +5141,12 @@ def _lower(
     """
 
     drafts: list[tuple[int | None, AuthoringChangeSetMember]] = [
+        (None, source_member) for source_member in plan.source_members
+    ]
+    drafts.extend(
         (plan.creation_changes.get(creation.member_identity), creation)
         for creation in plan.pending.values()
-    ]
+    )
     for item in plan.changes:
         if item.member is not None:
             drafts.append((item.index, item.member))
@@ -4563,6 +5373,21 @@ def _bind_pending(
                 item.slot = (subject_path(*ref.split("/", 1)), item.slot[1])
         if item.pending_value is not None:
             item.outcome["after"] = summary_value(refs[item.pending_value])
+        if item.pending_about:
+            known = set(item.outcome.get("about") or ())
+            unresolved = False
+            for label in item.pending_about:
+                ref = refs.get(label)
+                if ref is None:
+                    unresolved = True
+                else:
+                    known.add(ref)
+            if unresolved:
+                item.outcome["about"] = None
+            elif known:
+                item.outcome["about"] = tuple(sorted(known, key=lambda s: s.encode("utf-8")))
+            else:
+                item.outcome["about"] = ()
 
 
 def _subjects_added(plan: _Plan) -> tuple[str, ...]:
@@ -4762,6 +5587,279 @@ def _render_evidence_repair(
     return f"cruxible_write(changes=[{json.dumps(item)}], because={json.dumps(because)})"
 
 
+def _citation_contract_identity(
+    instance: PlaybillInstance,
+    head: AcceptedProjectionCoordinate,
+    contract_digest: str,
+) -> str:
+    """Resolve one CaptureContract digest to its qualified identity at ``head`` (O(1))."""
+
+    with instance.bind_accepted_projection(head) as projection:
+        row = projection.typed.connection.execute(
+            "SELECT identity FROM capture_contracts WHERE artifact_digest=?",
+            (contract_digest,),
+        ).fetchone()
+    if row is not None:
+        return str(row[0])
+    historical = instance.accepted_capture_contract_version(
+        AcceptedCoordinate.from_internal(head), contract_digest
+    )
+    return contract_digest if historical is None else historical.contract.identity.qualified
+
+
+def _citation_rebind_key(
+    instance: PlaybillInstance,
+    head: AcceptedProjectionCoordinate,
+    citation: ClaimCitation,
+    *,
+    planned: _Planned | None = None,
+) -> tuple[str, str, str, str | None] | None:
+    """The (role, origin, contract, located_source) key that decides rebind compatibility."""
+
+    try:
+        envelope = capture_envelope(
+            instance.body_store(), citation.capture_digest, access=_VALUE_READ_ACCESS
+        )
+    except (CruxibleError, OSError, ValueError):
+        envelope = None
+    if envelope is not None:
+        contract = _citation_contract_identity(instance, head, envelope.capture_contract_digest)
+        located: str | None = None
+        if (
+            (citation.role, citation.origin) == ("copy", "self_source")
+            and contract == f"CaptureContract:{COORDINATOR_SELF_SOURCE_CONTRACT_ID}"
+            and coordinator_location_valid(envelope)
+            and isinstance(envelope.source, ExternalSourceReference)
+        ):
+            located = envelope.source.source_identity
+        return (citation.role, citation.origin, contract, located)
+    if planned is None or planned.change is None:
+        return None
+    # Dry-run ephemeral captures live in memory rather than disk CAS; derive
+    # their contract and location directly from the planned change's evidence.
+    evidence = planned.change.evidence
+    if isinstance(evidence, tuple):
+        return None
+    if isinstance(evidence, FileEvidence) and planned.used_contract is not None:
+        return (citation.role, citation.origin, f"CaptureContract:{planned.used_contract}", None)
+    if isinstance(evidence, SnapshotEvidence) and planned.used_contract is not None:
+        return (citation.role, citation.origin, f"CaptureContract:{planned.used_contract}", None)
+    if isinstance(evidence, SectionEvidence):
+        if evidence.own_words:
+            source_id = None if evidence.observation is None else evidence.observation.source_id
+            return (
+                citation.role,
+                citation.origin,
+                f"CaptureContract:{COORDINATOR_SELF_SOURCE_CONTRACT_ID}",
+                source_id,
+            )
+        if evidence.observation is not None:
+            contract_name = foreign_source_capture_contract(
+                evidence.observation.source_id
+            ).identity.name
+            return (citation.role, citation.origin, f"CaptureContract:{contract_name}", None)
+    if evidence is None or isinstance(evidence, SelfEvidence):
+        return (
+            citation.role,
+            citation.origin,
+            f"CaptureContract:{COORDINATOR_SELF_SOURCE_CONTRACT_ID}",
+            None,
+        )
+    return None
+
+
+def _retained_citation_kind(
+    instance: PlaybillInstance, citation: ClaimCitation
+) -> Literal["file", "section", "capture"]:
+    """Which rebind evidence flag fits ``citation`` when the new evidence does not match it."""
+
+    if citation.role == "copy":
+        return "section"
+    try:
+        envelope = capture_envelope(
+            instance.body_store(), citation.capture_digest, access=_VALUE_READ_ACCESS
+        )
+    except (CruxibleError, OSError, ValueError):
+        return "capture"
+    source = envelope.source
+    if (
+        isinstance(source, ExternalSourceReference)
+        and source.coordinate_type == FOREIGN_SOURCE_COORDINATE_TYPE
+    ):
+        selector = source.selector if isinstance(source.selector, Mapping) else {}
+        window = selector.get("working_selection", selector)
+        if isinstance(window, Mapping) and isinstance(window.get("section"), Mapping):
+            return "section"
+        return "file"
+    return "capture"
+
+
+def _observed_whole_snapshot_drifted(
+    instance: PlaybillInstance,
+    *,
+    head: AcceptedProjectionCoordinate,
+    plan: _Plan,
+    retained: Sequence[ClaimCitation],
+) -> set[str]:
+    """Retained 12-hex citation IDs whose whole-snapshot digest is proven replaced.
+
+    Only whole-snapshot citations whose governed SourceRegistration names a
+    different body digest establish drift without a workspace scan; every other
+    citation stays undescribed as drifted.
+    """
+
+    planned_snapshots: dict[str, str] = {
+        member.source_id: member.spec.body_digest
+        for member in plan.source_members
+        if isinstance(member.spec, SnapshotSourceSpec)
+    }
+    drifted: set[str] = set()
+    for item in retained:
+        try:
+            envelope = capture_envelope(
+                instance.body_store(), item.capture_digest, access=_VALUE_READ_ACCESS
+            )
+        except (CruxibleError, OSError, ValueError):
+            continue
+        source = envelope.source
+        if not (
+            isinstance(source, ExternalSourceReference)
+            and source.coordinate_type == SNAPSHOT_SOURCE_COORDINATE_TYPE
+            and isinstance(source.coordinate, Mapping)
+            and isinstance(source.selector, Mapping)
+        ):
+            continue
+        window = source.selector.get("snapshot_selection", source.selector)
+        if not isinstance(window, Mapping) or window.get("mode") != "whole":
+            continue
+        cited_digest = source.coordinate.get("source_content_digest")
+        if not isinstance(cited_digest, str):
+            continue
+        live_digest = planned_snapshots.get(source.source_identity)
+        if live_digest is None:
+            raw = instance.blob_at(head.git_oid, source_path(source.source_identity))
+            if raw is not None:
+                try:
+                    reg = parse_source(raw, path=source_path(source.source_identity))
+                except SourceFormatError:
+                    reg = None
+                if (
+                    reg is not None
+                    and reg.lifecycle.state == "live"
+                    and isinstance(reg.spec, SnapshotSourceSpec)
+                ):
+                    live_digest = reg.spec.body_digest
+        if live_digest is not None and live_digest != cited_digest:
+            drifted.add(item.citation_id.partition(":")[2][:12])
+    return drifted
+
+
+def _retained_citation_warnings(
+    instance: PlaybillInstance,
+    *,
+    base_head: AcceptedProjectionCoordinate,
+    head: AcceptedProjectionCoordinate,
+    plan: _Plan,
+    changes: Sequence[ChangeOutcome],
+    after_claim_bytes: Callable[[str], bytes | None],
+    surface: ReadSurface,
+) -> list[CitationsRetainedWarning]:
+    """Alert on same-value writes that added evidence while retaining earlier citations.
+
+    O(revised same-value Claims x their own citations); no whole-population scan.
+    """
+
+    warnings: list[CitationsRetainedWarning] = []
+    for position, outcome in enumerate(changes):
+        planned = plan.changes[position]
+        if (
+            planned.op not in ("set", "add")
+            or planned.revises is None
+            or planned.unchanged_outcome is None
+            or outcome.already_live
+        ):
+            continue
+        path = claim_path(planned.revises)
+        prev_raw = instance.blob_at(base_head.git_oid, path)
+        after_raw = after_claim_bytes(path)
+        if prev_raw is None or after_raw is None:
+            continue
+        prev_claim = parse_claim(prev_raw, path=path)
+        after_claim = parse_claim(after_raw, path=path)
+        prev_ids = {item.citation_id for item in prev_claim.backing.citations}
+        after_ids = {item.citation_id for item in after_claim.backing.citations}
+        retained = tuple(
+            item for item in prev_claim.backing.citations if item.citation_id in after_ids
+        )
+        added = tuple(
+            item for item in after_claim.backing.citations if item.citation_id not in prev_ids
+        )
+        if not retained or not added:
+            continue
+        retained_short_ids = tuple(item.citation_id.partition(":")[2][:12] for item in retained)
+        added_key = _citation_rebind_key(instance, head, added[0], planned=planned)
+        matching = (
+            [
+                item
+                for item in retained
+                if _citation_rebind_key(instance, base_head, item) == added_key
+            ]
+            if added_key is not None
+            else []
+        )
+        if len(matching) == 1:
+            target_cit = matching[0].citation_id.partition(":")[2][:12]
+            use_new_evidence = True
+        elif len(matching) > 1:
+            target_cit = _ID
+            use_new_evidence = True
+        else:
+            target_cit = retained_short_ids[0] if len(retained) == 1 else _ID
+            use_new_evidence = False
+        kinds = {_retained_citation_kind(instance, item) for item in retained}
+        retained_kind: Literal["file", "section", "capture"] = (
+            next(iter(kinds)) if len(kinds) == 1 else "capture"
+        )
+        claim_id = outcome.claim or planned.revises
+        repair = _render_retained_rebind(
+            surface,
+            claim_id,
+            citation=target_cit,
+            evidence=(
+                None
+                if planned.change is None or isinstance(planned.change.evidence, tuple)
+                else planned.change.evidence
+            ),
+            added_capture=added[0].capture_digest,
+            matching=use_new_evidence,
+            retained_kind=retained_kind,
+        )
+        drifted = _observed_whole_snapshot_drifted(
+            instance, head=head, plan=plan, retained=retained
+        )
+        shown = ", ".join(
+            f"{cid} (drifted)" if cid in drifted else cid for cid in retained_short_ids
+        )
+        count = len(retained_short_ids)
+        noun = "citation" if count == 1 else "citations"
+        replace_what = "it" if count == 1 else "a retained citation"
+        message = (
+            f"{claim_id} kept {count} earlier {noun} ({shown}); same-value {planned.op} "
+            f"accumulates evidence. To replace {replace_what} instead of accumulating, run: "
+            f"{repair}"
+        )
+        warnings.append(
+            CitationsRetainedWarning(
+                change=planned.index,
+                claim=claim_id,
+                retained_citations=retained_short_ids,
+                message=message,
+                repair=repair,
+            )
+        )
+    return warnings
+
+
 def _with_verdicts(
     instance: PlaybillInstance,
     *,
@@ -4771,6 +5869,8 @@ def _with_verdicts(
     verdicts: Mapping[str, str],
     surface: ReadSurface,
     because: str,
+    base_head: AcceptedProjectionCoordinate | None = None,
+    after_claim_bytes: Callable[[str], bytes | None] | None = None,
 ) -> tuple[tuple[ChangeOutcome, ...], tuple[WriteWarning, ...]]:
     """Attach each written Claim's verdict, and warn plainly when it is not supported."""
 
@@ -4846,6 +5946,18 @@ def _with_verdicts(
                 admitted_contracts=admitted,
                 used_contract=used,
                 repair=repair,
+            )
+        )
+    if base_head is not None and after_claim_bytes is not None:
+        warnings.extend(
+            _retained_citation_warnings(
+                instance,
+                base_head=base_head,
+                head=head,
+                plan=plan,
+                changes=updated,
+                after_claim_bytes=after_claim_bytes,
+                surface=surface,
             )
         )
     return tuple(updated), tuple(warnings)
@@ -4957,7 +6069,11 @@ def _final_key(key: PendingKey) -> KeyTuple | None:
 def _names_subject(change: RetireChange) -> bool:
     """Whether a retire names a Subject (kind/id) rather than a Claim or a slot."""
 
-    return isinstance(change.target, str) and not _CLAIM_ID.fullmatch(change.target)
+    return (
+        isinstance(change.target, str)
+        and not _CLAIM_ID.fullmatch(change.target)
+        and parse_claim_slot_ref(change.target) is None
+    )
 
 
 def _render_write_call(surface: ReadSurface, verb: Literal["set", "retire"], *operands: str) -> str:
@@ -5298,6 +6414,10 @@ def service_playbill_write(
             outcome = outcome.model_copy(update={"accepted_coordinate": _full(pinned)})
     if outcome.hint is None and _all_uncovered(outcome):
         outcome = outcome.model_copy(update={"hint": ALL_UNCOVERED_HINT})
+    if not request.full_ids:
+        from cruxible_core.service.claims.shorten_payloads import shorten_write_outcome
+
+        outcome = shorten_write_outcome(outcome)
     return outcome
 
 
@@ -5341,7 +6461,11 @@ def _service_write(
         request = _with_default_subject(request)
         read_at = resolve_read_coordinate(instance, request.at) if request.at is not None else head
         plan = _Planner(instance, head=head, read_at=read_at, request=request).build()
-        if all(item.member is None for item in plan.changes) and not plan.pending:
+        if (
+            all(item.member is None for item in plan.changes)
+            and not plan.pending
+            and not plan.source_members
+        ):
             return _already_done(instance, head=head, plan=plan, request=request)
         # Minted before lowering: a pin on a key Claim this write's creation
         # states names that Claim's id, which derives from the operation.
@@ -5442,6 +6566,30 @@ def _service_write(
     if reason is None and status.state == "ready_to_activate":
         from cruxible_core.service.authoring.documents import service_activate_playbill_proposal
 
+        # Compute pre-acceptance blast radius on the hot pre-activation base right before
+        # settlement activates the candidate (including recompiled successors and CAS retries),
+        # so newly created same-batch dependents, post-retirement digests, and head races
+        # never pollute the result or trigger a historical projection rebuild.
+        captured_blast: list[Any] = [None, False]
+
+        def _capture_pre_blast_radius(
+            base: AcceptedProjectionCoordinate,
+            cand: CandidateRecord,
+            cand_tree: Mapping[str, bytes],
+        ) -> None:
+            written = frozenset(member.path for member in getattr(cand, "members", ()))
+            captured_blast[0] = _write_blast_radius(
+                instance,
+                base,
+                plan,
+                changes,
+                written_paths=written,
+                candidate_bytes=cand_tree.get,
+                check_slots=(base.git_oid != evaluated_at.git_oid),
+            )
+            captured_blast[1] = True
+
+        handoff.before_activate = _capture_pre_blast_radius
         try:
             receipt = service_activate_playbill_proposal(
                 instance,
@@ -5468,6 +6616,18 @@ def _service_write(
                 surface=request.surface,
                 proposal_id=receipt.proposal_id,
             )
+            recompiled_written, recompiled_blobs = _proposal_candidate_lookup(
+                instance, receipt.proposal_id, plan
+            )
+            recompiled_blast_radius = _write_blast_radius(
+                instance,
+                checked_at,
+                plan,
+                changes,
+                written_paths=recompiled_written,
+                candidate_bytes=recompiled_blobs,
+                check_slots=True,
+            )
             return WriteOutcome(
                 status="awaiting_approval",
                 changes=changes,
@@ -5477,6 +6637,7 @@ def _service_write(
                 ),
                 coordinate=compact_coordinate(instance, checked_at),
                 approval=approval,
+                blast_radius=recompiled_blast_radius,
                 next=approval.approve or approval.activate,
             )
         if (
@@ -5495,6 +6656,11 @@ def _service_write(
             and receipt.status == "accepted"
             and receipt.accepted_coordinate is not None
         ):
+            pre_blast_radius = (
+                captured_blast[0]
+                if captured_blast[1]
+                else _write_blast_radius(instance, evaluated_at, plan, changes)
+            )
             return _accepted(
                 instance,
                 plan=plan,
@@ -5507,6 +6673,7 @@ def _service_write(
                 subjects_added=subjects_added,
                 proposal=WriteProposalRef(proposal_id=receipt.proposal_id, state="accepted"),
                 candidate=admitted[-1] if admitted else None,
+                blast_radius=pre_blast_radius,
             )
         return WriteOutcome(
             status="refused",
@@ -5545,6 +6712,9 @@ def _service_write(
                 item.revises is not None and claim_path(item.revises) not in written
             ),
         )
+    pending_written, pending_blobs = _proposal_candidate_lookup(
+        instance, proposal_id, plan, candidate=candidate
+    )
     changes, warnings = _with_verdicts(
         instance,
         head=evaluated_at,
@@ -5558,6 +6728,16 @@ def _service_write(
         ),
         surface=request.surface,
         because=request.because,
+        base_head=evaluated_at,
+        after_claim_bytes=pending_blobs,
+    )
+    blast_radius = _write_blast_radius(
+        instance,
+        evaluated_at,
+        plan,
+        changes,
+        written_paths=pending_written,
+        candidate_bytes=pending_blobs,
     )
     return WriteOutcome(
         status="awaiting_approval",
@@ -5566,6 +6746,7 @@ def _service_write(
         proposal=WriteProposalRef(proposal_id=proposal_id, state=status.state),
         coordinate=compact_coordinate(instance, evaluated_at),
         approval=approval,
+        blast_radius=blast_radius,
         warnings=warnings,
         next=approval.approve or approval.activate,
     )
@@ -5624,17 +6805,30 @@ def _already_done(
 def _restates_only(plan: _Plan, request: WriteRequest) -> bool:
     """Whether every change restates a live value in the writer's own words.
 
-    Such a write may change nothing. A change citing a Capture (file or
-    existing-Capture evidence) is left to submit: the same content under that
+    Such a write may change nothing. A change citing a Capture (file, snapshot,
+    or existing-Capture evidence) is left to submit: the same content under that
     Capture is a re-observation, recorded as before.
     """
+
+    def _own_words_only(member: AuthoringChangeSetMember) -> bool:
+        return (
+            isinstance(member, ClaimAuthoringPayload)
+            and isinstance(member.source, SelfSourceBody)
+            and not member.additional_sources
+        )
 
     return (
         not request.docs
         and not plan.pending
+        and not plan.source_members
         and bool(plan.changes)
         and all(
-            item.member is None or (item.unchanged_outcome is not None and item.capture is None)
+            item.member is None
+            or (
+                item.unchanged_outcome is not None
+                and item.capture is None
+                and _own_words_only(item.member)
+            )
             for item in plan.changes
         )
     )
@@ -5715,6 +6909,101 @@ def _evaluated_head(
     )
 
 
+def _proposal_candidate_lookup(
+    instance: PlaybillInstance,
+    proposal_id: str,
+    plan: _Plan,
+    *,
+    candidate: CandidateRecord | None = None,
+) -> tuple[frozenset[str] | None, Callable[[str], bytes | None] | None]:
+    """Return ``(written_paths, candidate_bytes_lookup)`` for a pending/recompiled proposal.
+
+    Reads candidate blobs only for restatement revisions that need statement+pin comparison.
+    """
+
+    cand = candidate
+    tree_oid: str | None = None
+    try:
+        evaluation = instance.proposal_evidence().read_evaluation(proposal_id)
+        tree_oid = evaluation.evaluated_tree_oid
+        if cand is None and evaluation.candidate_digest is not None:
+            cand = instance.proposal_evidence().read_candidate(evaluation.candidate_digest)
+    except Exception:
+        pass
+    written = None if cand is None else frozenset(m.path for m in getattr(cand, "members", ()))
+    if tree_oid is None:
+        return written, None
+    restatement_paths = tuple(
+        claim_path(item.revises)
+        for item in plan.changes
+        if item.revises is not None
+        and item.unchanged_outcome is not None
+        and (written is None or claim_path(item.revises) in written)
+    )
+    if not restatement_paths:
+        return written, None
+    blobs = instance.proposal_blobs(tree_oid, restatement_paths, proposal_id=proposal_id)
+    return written, blobs.get
+
+
+def _write_blast_radius(
+    instance: PlaybillInstance,
+    coordinate: AcceptedProjectionCoordinate,
+    plan: _Plan,
+    changes: tuple[ChangeOutcome, ...],
+    *,
+    written_paths: frozenset[str] | None = None,
+    candidate_bytes: Callable[[str], bytes | None] | None = None,
+    check_slots: bool = False,
+) -> Any:
+    from cruxible_core.service.discovery.blast_radius import (
+        claim_statement_and_pins_unchanged,
+        write_outcome_blast_radius,
+    )
+
+    skip: set[str] = set()
+    extra_slots: list[tuple[str, str, str | None, str | None]] = []
+    for item, outcome in zip(plan.changes, changes, strict=False):
+        if item.revises is not None:
+            path = claim_path(item.revises)
+            if written_paths is not None and path not in written_paths:
+                skip.add(item.revises)
+                continue
+            if item.unchanged_outcome is not None:
+                if candidate_bytes is not None:
+                    old_raw = instance.blob_at(coordinate.git_oid, path)
+                    new_raw = candidate_bytes(path)
+                    if old_raw is not None and new_raw is not None:
+                        if claim_statement_and_pins_unchanged(
+                            json.loads(old_raw), json.loads(new_raw)
+                        ):
+                            skip.add(item.revises)
+                elif item.change is None or item.change.based_on is None:
+                    skip.add(item.revises)
+        elif (
+            check_slots
+            and not outcome.already_live
+            and item.op == "set"
+            and item.slot is not None
+            and item.claim_type is not None
+            and item.claim_type.cardinality != "many"
+        ):
+            subject_path, predicate = item.slot
+            qualifier = (
+                None
+                if item.member is None or not hasattr(item.member, "statement")
+                else getattr(item.member.statement, "qualifier", None)
+            )
+            extra_slots.append((subject_path, predicate, qualifier, outcome.claim))
+    return write_outcome_blast_radius(
+        instance,
+        coordinate,
+        changes,
+        skip_reobserve_claims=frozenset(skip),
+        extra_slot_targets=extra_slots,
+    )
+
+
 def _accepted(
     instance: PlaybillInstance,
     *,
@@ -5726,6 +7015,7 @@ def _accepted(
     subjects_added: tuple[str, ...],
     proposal: WriteProposalRef | None,
     candidate: CandidateRecord | None = None,
+    blast_radius: Any = None,
 ) -> WriteOutcome:
     coordinate = (
         instance.accepted_coordinate()
@@ -5746,6 +7036,8 @@ def _accepted(
         verdicts=_committed_verdicts(instance, coordinate, plan, candidate),
         surface=request.surface,
         because=request.because,
+        base_head=head,
+        after_claim_bytes=lambda member_path: instance.blob_at(coordinate.git_oid, member_path),
     )
     first = next((item.subject for item in changes if item.subject is not None), None)
     return WriteOutcome(
@@ -5756,6 +7048,7 @@ def _accepted(
         coordinate=compact_coordinate(instance, coordinate),
         base=compact_coordinate(instance, head),
         accepted_coordinate=_full(coordinate) if request.full_coordinate else None,
+        blast_radius=blast_radius,
         warnings=warnings,
         next=_first_repair(warnings)
         or (None if first is None else _render_get(request.surface, first)),
@@ -5798,11 +7091,39 @@ def _dry_run(
 ) -> WriteOutcome:
     """Preview the write on its own path: preflight and evaluation, then stop (R12)."""
 
+    # Inline snapshot dry-runs intentionally skip CAS upload; carry their
+    # verified client-observed sizes into DryRunBodyStore so lowering checks
+    # every source and claim law in memory without touching CAS on disk.
+    inline_snapshot_digests = {
+        ev.observation.source_content_digest
+        for change_item in request.changes
+        for ev in (getattr(change_item, "evidence", None),)
+        if isinstance(ev, SnapshotEvidence) and ev.observation is not None
+    }
+    dry_run_snapshot_sizes = {
+        reg.spec.body_digest: reg.spec.byte_length
+        for reg in request.sources
+        if isinstance(reg.spec, SnapshotSourceSpec)
+        and reg.spec.body_digest in inline_snapshot_digests
+    }
+    for change_item in request.changes:
+        ev = getattr(change_item, "evidence", None)
+        if (
+            isinstance(ev, SnapshotEvidence)
+            and ev.observation is not None
+            and ev.observation.source_content_digest in dry_run_snapshot_sizes
+        ):
+            sel = ev.observation.selector
+            if sel.mode == "span" and sel.start_byte is not None and sel.end_byte is not None:
+                dry_run_snapshot_sizes[ev.observation.selected_bytes_digest] = (
+                    sel.end_byte - sel.start_byte
+                )
     intent, computed = coordinator.preview(
         actor=caller.actor,
         payload=lowered.payload,
         canonical_timestamp=timestamp,
         intent_id=operation,
+        dry_run_snapshot_sizes=dry_run_snapshot_sizes or None,
     )
     if computed.lowered is not None:
         _bind_pending(instance, plan, lowered, head=head, operation=intent.intent_id, preview=True)
@@ -5827,6 +7148,7 @@ def _dry_run(
             coordinate=compact,
             refusal=_preflight_refusal(computed.result, lowered),
         )
+    changed_map = {} if computed.lowered is None else dict(computed.lowered.changed_members)
     changes, warnings = _with_verdicts(
         instance,
         head=head,
@@ -5842,10 +7164,20 @@ def _dry_run(
         ),
         surface=request.surface,
         because=request.because,
+        base_head=head,
+        after_claim_bytes=changed_map.get,
     )
     requires_approval = _requires_approval(computed)
     reason = _approval_reason(
         requires_approval=requires_approval, caller=caller, accept=request.accept
+    )
+    blast_radius = _write_blast_radius(
+        instance,
+        head,
+        plan,
+        changes,
+        written_paths=frozenset(changed_map),
+        candidate_bytes=changed_map.get,
     )
     commit = _render_commit(request.surface, compact.git_oid, accept=request.accept)
     if reason is None:
@@ -5855,6 +7187,7 @@ def _dry_run(
             subjects_added=subjects_added,
             coordinate=compact,
             accepted_coordinate=_full(head) if request.full_coordinate else None,
+            blast_radius=blast_radius,
             warnings=warnings,
             next=commit,
         )
@@ -5869,6 +7202,7 @@ def _dry_run(
         subjects_added=subjects_added,
         coordinate=compact,
         accepted_coordinate=_full(head) if request.full_coordinate else None,
+        blast_radius=blast_radius,
         approval=ApprovalNeeded(
             reason=reason,
             minimum_approvals=1 if requires_approval else 0,

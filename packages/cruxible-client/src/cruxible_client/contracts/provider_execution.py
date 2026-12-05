@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -54,6 +55,8 @@ class ProviderSecretReference(_StrictProviderExecutionModel):
             }
         ):
             raise ValueError("secret reference components must be plain nonempty names")
+        if unicodedata.normalize("NFC", value) != value:
+            raise ValueError("secret reference components must be Unicode NFC-normalized")
         return value
 
     @property
@@ -81,6 +84,8 @@ class ProviderSecretBindingIdentity(_StrictProviderExecutionModel):
             }
         ):
             raise ValueError("secret binding components must be plain nonempty names")
+        if unicodedata.normalize("NFC", value) != value:
+            raise ValueError("secret binding components must be Unicode NFC-normalized")
         return value
 
 
@@ -111,12 +116,20 @@ class ProviderSecretReceiptReference(_StrictProviderExecutionModel):
     _binding_digest = field_validator("binding_identity_digest")(_digest)
 
 
+_SECRET_SLOT_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+
+
 class ProviderSecretResolutionPlan(_StrictProviderExecutionModel):
     tag: Literal["playbill-provider-secret-resolution-plan-v1"] = (
         "playbill-provider-secret-resolution-plan-v1"
     )
     references: tuple[ProviderSecretReference, ...] = ()
     binding_identity_digests: tuple[str, ...] = ()
+    #: Optional mapping from declared operation secret slot name -> custody ``realm/name``.
+    #: Omitted when empty so legacy plans keep identical bytes; when present, the child
+    #: secret channel keys ``ProviderRunContext.secrets`` by declared slot name rather than
+    #: leaking operator custody paths.
+    slot_bindings: dict[str, str] = Field(default_factory=dict, exclude_if=lambda value: not value)
 
     @field_validator("references")
     @classmethod
@@ -138,6 +151,16 @@ class ProviderSecretResolutionPlan(_StrictProviderExecutionModel):
             _digest(item)
         return value
 
+    @field_validator("slot_bindings")
+    @classmethod
+    def _slot_bindings(cls, value: dict[str, str]) -> dict[str, str]:
+        for slot in value:
+            if not _SECRET_SLOT_NAME_RE.fullmatch(slot):
+                raise ValueError(
+                    f"secret slot name {slot!r} is not a canonical lowercase identifier"
+                )
+        return dict(sorted(value.items(), key=lambda item: item[0].encode("utf-8")))
+
     @model_validator(mode="after")
     def _correspondence(self) -> ProviderSecretResolutionPlan:
         expected = tuple(
@@ -153,6 +176,11 @@ class ProviderSecretResolutionPlan(_StrictProviderExecutionModel):
         )
         if self.binding_identity_digests != expected:
             raise ValueError("secret plan identity digests do not reproduce its references")
+        if self.slot_bindings:
+            known_refs = {item.ref for item in self.references}
+            unknown = sorted(set(self.slot_bindings.values()) - known_refs)
+            if unknown:
+                raise ValueError(f"slot_bindings references unknown secret ref(s): {unknown}")
         return self
 
 

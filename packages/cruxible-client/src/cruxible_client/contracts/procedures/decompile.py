@@ -302,36 +302,48 @@ def decompile_procedure(
         elif isinstance(node, HaltNode):
             step = dict(halt=node.reason, message=node.message)
         elif isinstance(node, ClaimsNode):
-            step = dict(
-                for_each=typed_template(node.for_each),
-                **(
-                    {}
-                    if node.expect is None
-                    else {
-                        "expect": {
-                            "by": node.expect.by,
-                            "ends": typed_template(node.expect.ends),
+
+            def _decompile_group(target: Any) -> dict[str, Any]:
+                return dict(
+                    for_each=typed_template(target.for_each),
+                    **(
+                        {}
+                        if target.expect is None
+                        else {
+                            "expect": {
+                                "by": target.expect.by,
+                                "ends": typed_template(target.expect.ends),
+                            }
                         }
-                    }
-                    if isinstance(node.expect, ClaimsExpectByEnd)
-                    else {"expect": typed_template(node.expect)}
-                ),
-                subject={
-                    **node.subject.model_dump(mode="json"),
-                    "key": typed_template(node.subject.key),
-                    "within": typed_template(node.subject.within),
-                },
-                where=None
-                if node.where is None
-                else node.where.model_dump(mode="json", by_alias=True),
-                claims=[
-                    {
-                        **typed_template(claim.model_dump(mode="json", by_alias=True)),
-                        "type": _name(claim.claim_type),
-                    }
-                    for claim in node.claims
-                ],
-            )
+                        if isinstance(target.expect, ClaimsExpectByEnd)
+                        else {"expect": typed_template(target.expect)}
+                    ),
+                    subject={
+                        **target.subject.model_dump(mode="json"),
+                        "key": typed_template(target.subject.key),
+                        "within": typed_template(target.subject.within),
+                    },
+                    where=None
+                    if target.where is None
+                    else target.where.model_dump(mode="json", by_alias=True),
+                    claims=[
+                        {
+                            **typed_template(claim.model_dump(mode="json", by_alias=True)),
+                            "type": _name(claim.claim_type),
+                        }
+                        for claim in target.claims
+                    ],
+                )
+
+            if node.is_grouped:
+                step = dict(
+                    groups=[
+                        {"name": group.name, **_decompile_group(group)}
+                        for group in node.target_groups()
+                    ]
+                )
+            else:
+                step = _decompile_group(node)
         elif isinstance(node, InboxEgressNode):
             step = dict(
                 inbox=node.contract.spelling,

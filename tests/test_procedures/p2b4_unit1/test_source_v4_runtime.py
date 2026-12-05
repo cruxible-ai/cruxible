@@ -548,10 +548,13 @@ def test_dynamic_source_request_is_a_pre_spawn_result_and_capture_is_post_comple
     assert set(result.output) == {"capture"}  # type: ignore[arg-type]
     assert result.output["capture"].startswith("sha256:")  # type: ignore[index]
     assert (invoker.bind_calls, invoker.spawn_calls) == (1, 1)
+    from cruxible_client.contracts.temporal import format_datetime
+
     assert invoker.coordinates == {
         "accepted_coordinate": prepared.admission.accepted_coordinate.model_dump(mode="json"),
         "occurrence_path": "source/direct",
         "invocation_id": invoker.coordinates["invocation_id"],
+        "evaluation_time": format_datetime(prepared.admission.occurrence_evaluation_time),
     }
     records, payloads = _payloads(prepared, fixture)
     kinds = [item.record.event_kind for item in records]

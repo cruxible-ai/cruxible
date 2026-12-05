@@ -539,13 +539,24 @@ class ProposalStale(ProposalAdmissionError):
     """
 
     error_code = "cruxible.proposal.stale"
+    required_workspace_sources: tuple[str, ...] = ()
 
     def __init__(
-        self, proposal_id: str, *, reason: str | None = None, detail: str | None = None
+        self,
+        proposal_id: str,
+        *,
+        reason: str | None = None,
+        detail: str | None = None,
+        required_workspace_sources: tuple[str, ...] = (),
+        message: str | None = None,
     ) -> None:
         self.proposal_id = proposal_id
         self.reason = reason
         self.detail = detail
+        self.required_workspace_sources = tuple(required_workspace_sources)
+        if message is not None:
+            super().__init__(message)
+            return
         # The code travels in the structured ``error_code``; the message is plain words.
         why = ""
         if reason:

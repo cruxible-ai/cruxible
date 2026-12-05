@@ -35,7 +35,7 @@ import re
 from collections import deque
 from collections.abc import Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar, cast, overload
 
 from cruxible_client.authoring.sdk_types import (
     AbsentSubject,
@@ -68,6 +68,7 @@ from cruxible_client.contracts.shapes import (
     ContractRef,
     ContractResolver,
     FieldType,
+    ListType,
     NestedType,
     SubjectType,
     claim_literal_problem,
@@ -105,6 +106,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
         "str | ClaimRef | ClaimView | WorldDraftPin"
         " | Sequence[str | ClaimRef | ClaimView | WorldDraftPin]"
     )
+    WorldEvidence: TypeAlias = "Evidence | AuthoredSection | Sequence[Evidence | AuthoredSection]"
 
 _SEGMENT_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 
@@ -157,6 +159,8 @@ def _write_value(value: object) -> Any:
         return value.address
     if isinstance(value, LiteralValue):
         return value.value
+    if isinstance(value, list | tuple):
+        return [_write_value(item) for item in value]
     # A date or datetime field holds its canonical text.
     temporal = temporal_value_text(value)
     return value if temporal is None else temporal
@@ -214,11 +218,25 @@ def _refuse_positional_fields(method: str, positional: tuple[object, ...]) -> No
     )
 
 
-def _refuse_collection_value(field_name: str, value: object, *, many: bool) -> None:
-    """One keyword is one value; a list is not a value of any field.
+def _check_collection_literal(field_name: str, value: object) -> None:
+    """Refuse unordered sets anywhere in a list-typed field's value."""
 
-    Only ``define()`` and ``add()`` on a many-valued field expand a list or a
-    tuple (``_many_values``); everywhere else a collection refuses here.
+    if isinstance(value, (set, frozenset)):
+        raise WorldFieldValueRefused(
+            f"{field_name} was given a {type(value).__name__}; a set has no order, so pass "
+            "a list or a tuple"
+        )
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            _check_collection_literal(field_name, item)
+
+
+def _refuse_collection_value(field_name: str, value: object, *, many: bool) -> None:
+    """One keyword is one value; a list is not a value of a scalar field.
+
+    ``define()`` and ``add()`` on a many-valued field expand a list or a tuple
+    (``_many_values``), and a single-valued ``list<T>`` field takes a list or
+    tuple as its one value; everywhere else a collection refuses here.
     """
 
     if not isinstance(value, _COLLECTIONS):
@@ -241,7 +259,9 @@ def _refuse_collection_value(field_name: str, value: object, *, many: bool) -> N
     )
 
 
-def _many_values(field_name: str, value: object) -> tuple[object, ...]:
+def _many_values(
+    field_name: str, value: object, *, value_type: FieldType | None = None
+) -> tuple[object, ...]:
     """The values one keyword adds to a many-valued field, in the order given.
 
     A list or a tuple is one value per item; a string (or bytes) is one value,
@@ -249,6 +269,17 @@ def _many_values(field_name: str, value: object) -> tuple[object, ...]:
     An empty list adds nothing, so it refuses rather than write nothing.
     """
 
+    if isinstance(value_type, ListType):
+        _check_collection_literal(field_name, value)
+        if isinstance(value, (list, tuple)):
+            if (
+                value
+                and not isinstance(value_type.item, ListType)
+                and all(isinstance(item, (list, tuple)) for item in value)
+            ):
+                return tuple(value)
+            return (value,)
+        return (value,)
     if isinstance(value, (list, tuple)):
         if not value:
             raise WorldFieldValueRefused(
@@ -514,7 +545,7 @@ class WorldClaimType(ClaimTypeRef):
             return None
         return Contract.model_validate(result.proof["envelope"])
 
-    def __getitem__(self, subject_id: str) -> WorldSubject:
+    def __getitem__(self, subject_id: str | SubjectRef | WorldSubjectEdit) -> WorldSubject:
         """Read a Subject when this dotted name is also an accepted kind."""
 
         return KindNamespace(self._world, self._node)[subject_id]
@@ -554,7 +585,7 @@ class WorldClaimType(ClaimTypeRef):
         return sorted({*super().__dir__(), *self._node.children, *reachable})
 
 
-@dataclass(frozen=True, repr=False)
+@dataclass(frozen=True, repr=False, eq=False)
 class WorldSubject(SubjectRef):
     """One accepted Subject, readable through the verbs that already serve it.
 
@@ -567,7 +598,21 @@ class WorldSubject(SubjectRef):
     attribute access really answers.
     """
 
-    _world: World = field(repr=False, compare=False)
+    _world: World = field(repr=False)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, WorldSubject):
+            return (
+                self.address == other.address
+                and self.coordinate == other.coordinate
+                and self._world._instance_identity() == other._world._instance_identity()
+            )
+        if type(other) is SubjectRef:
+            return self.address == other.address and self.coordinate == other.coordinate
+        return False
+
+    def __hash__(self) -> int:
+        return hash((self.address, self.coordinate))
 
     @property
     def subject_kind(self) -> str:
@@ -604,7 +649,7 @@ class WorldSubject(SubjectRef):
         /,
         *positional: object,
         because: str,
-        evidence: Evidence | AuthoredSection | None = None,
+        evidence: WorldEvidence | None = None,
         role: WriteRole | None = None,
         contend: bool = False,
         based_on: WorldBasedOn | None = None,
@@ -641,7 +686,7 @@ class WorldSubject(SubjectRef):
         /,
         *positional: object,
         because: str,
-        evidence: Evidence | AuthoredSection | None = None,
+        evidence: WorldEvidence | None = None,
         role: WriteRole | None = None,
         expect_absent: bool = False,
         based_on: WorldBasedOn | None = None,
@@ -690,7 +735,7 @@ class WorldSubject(SubjectRef):
         self,
         /,
         *positional: object,
-        evidence: Evidence | AuthoredSection | None = None,
+        evidence: WorldEvidence | None = None,
         role: WriteRole | None = None,
         contend: bool = False,
         based_on: WorldBasedOn | None = None,
@@ -766,7 +811,7 @@ class _FieldChange:
     op: Literal["set", "add"]
     field: str
     value: object
-    evidence: Evidence | AuthoredSection | None = None
+    evidence: WorldEvidence | None = None
     role: WriteRole | None = None
     contend: bool = False
     expect_absent: bool = False
@@ -788,7 +833,7 @@ class _Landing:
 
 
 class WorldWritable:
-    """What ``World.write`` sends: a new Subject's draft or an accepted Subject's edit."""
+    """What ``World.write`` sends: a new Subject's draft, an edit, or a drafted note."""
 
     __slots__ = ()
 
@@ -812,11 +857,11 @@ class WorldNewSubject(WorldWritable):
     subject_kind: str
     _world: World = field(repr=False)
     _key: SubjectKeyValue | tuple[CreateKeyPart, ...] | None = None
-    _key_drafts: tuple[tuple[str, SubjectKeyValue | WorldNewSubject], ...] = ()
+    _key_drafts: tuple[tuple[str, SubjectKeyValue | WorldNewSubject | WorldSubjectEdit], ...] = ()
     _create_new: bool = False
     _expect_new: bool = False
     #: What the key Claims cite and their role, from ``define(evidence=, role=)``.
-    _evidence: Evidence | AuthoredSection | None = None
+    _evidence: WorldEvidence | None = None
     _role: WriteRole | None = None
     _changes: tuple[_FieldChange, ...] = ()
     _landing: _Landing = field(default_factory=_Landing, repr=False)
@@ -834,7 +879,7 @@ class WorldNewSubject(WorldWritable):
         self,
         /,
         *positional: object,
-        evidence: Evidence | AuthoredSection | None = None,
+        evidence: WorldEvidence | None = None,
         role: WriteRole | None = None,
         based_on: WorldBasedOn | None = None,
         **fields: object,
@@ -862,7 +907,7 @@ class WorldNewSubject(WorldWritable):
         self,
         /,
         *positional: object,
-        evidence: Evidence | AuthoredSection | None = None,
+        evidence: WorldEvidence | None = None,
         role: WriteRole | None = None,
         based_on: WorldBasedOn | None = None,
         **fields: object,
@@ -948,12 +993,38 @@ class WorldSubjectEdit(WorldWritable):
     address: str
     _world: World = field(repr=False)
     _changes: tuple[_FieldChange | RetireChange, ...] = ()
+    _accepted: dict[int, _FieldChange | RetireChange] = field(default_factory=dict, repr=False)
+
+    def __post_init__(self) -> None:
+        from cruxible_client.contracts.write import subject_reference
+
+        canonical = subject_reference(self.address)
+        if isinstance(canonical, str) and canonical != self.address:
+            object.__setattr__(self, "address", canonical)
+
+    @property
+    def coordinate(self) -> AcceptedCoordinate:
+        """The accepted coordinate this edit's World was read at."""
+
+        return self._world.coordinate
+
+    @property
+    def subject_kind(self) -> str:
+        """The edited Subject's kind."""
+
+        return self.address.split("/", 1)[0]
+
+    @property
+    def subject_id(self) -> str:
+        """The edited Subject's ID."""
+
+        return self.address.split("/", 1)[1]
 
     def set(
         self,
         /,
         *positional: object,
-        evidence: Evidence | AuthoredSection | None = None,
+        evidence: WorldEvidence | None = None,
         role: WriteRole | None = None,
         contend: bool = False,
         based_on: WorldBasedOn | None = None,
@@ -986,7 +1057,7 @@ class WorldSubjectEdit(WorldWritable):
         self,
         /,
         *positional: object,
-        evidence: Evidence | AuthoredSection | None = None,
+        evidence: WorldEvidence | None = None,
         role: WriteRole | None = None,
         expect_absent: bool = False,
         based_on: WorldBasedOn | None = None,
@@ -1058,6 +1129,38 @@ class WorldSubjectEdit(WorldWritable):
         return f"<WorldSubjectEdit {self.address} changes={len(self._changes)}>"
 
 
+@dataclass(frozen=True, repr=False, eq=False)
+class WorldNote(WorldWritable):
+    """A section note drafted by ``w.note(...)`` without ``because``; nothing is sent yet.
+
+    Pass it to ``w.write(draft, note, because=...)`` (or ``note.write(because=...)``)
+    to append the section and link it ``about`` accepted Subjects and/or
+    ``WorldNewSubject`` drafts in one atomic write. A draft named only in
+    ``about`` is created too.
+    """
+
+    file: str
+    text: str
+    about: tuple[str | SubjectRef | WorldNewSubject | WorldSubjectEdit, ...]
+    _world: World = field(repr=False)
+    under: str | tuple[str, ...] | None = None
+    heading: str | None = None
+
+    def write(
+        self, *, because: str, dry_run: bool = False, accept: WriteAccept = "if_allowed"
+    ) -> WriteOutcome:
+        """Send this note (and any drafts it names) as one change set.
+
+        Next: ``cx.backlinks(subject)`` lists the note.
+        """
+
+        return self._world.write(self, because=because, dry_run=dry_run, accept=accept)
+
+    def __repr__(self) -> str:
+        target = f"{self.file}#{self.heading}" if self.heading else self.file
+        return f"<WorldNote {target} about={len(self.about)}>"
+
+
 #: Collection-method names an agent reaches for on a kind (``w.<kind>.list()``).
 #: As attributes they name no structure; unless a Subject holds the ID they
 #: refuse with how to list instead of reading as an absent Subject.
@@ -1119,10 +1222,10 @@ class KindNamespace:
     def define(
         self,
         /,
-        *key: SubjectKeyValue | SubjectRef | WorldNewSubject,
+        *key: SubjectKeyValue | SubjectRef | WorldNewSubject | WorldSubjectEdit,
         create_new: bool = False,
         expect_new: bool = False,
-        evidence: Evidence | AuthoredSection | None = None,
+        evidence: WorldEvidence | None = None,
         role: WriteRole | None = None,
         **fields: object,
     ) -> WorldNewSubject:
@@ -1161,6 +1264,143 @@ class KindNamespace:
             expect_new=expect_new,
             evidence=evidence,
             role=role,
+        )
+
+    def emit(
+        self,
+        *,
+        fields: Sequence[str] | Mapping[str, str],
+        create: Literal["never", "if_absent"] = "if_absent",
+        role: ClaimRole
+        | Literal["normative", "observation", "environment_binding", "derivation"]
+        | None = None,
+        replaces: Sequence[
+            ClaimRole | Literal["normative", "observation", "environment_binding", "derivation"]
+        ]
+        | None = None,
+        key: Mapping[str, str] | None = None,
+        records: str | None = None,
+    ) -> Any:
+        """Declare a typed ``cx.pipeline(...)`` target anchored on this accepted SubjectKind.
+
+        ``fields`` lists non-key field leaves (or maps row field name -> leaf/predicate)
+        to emit on each Subject of this kind. Key ClaimTypes are derived automatically
+        from the SubjectKind's key definition and must not be repeated in ``fields`` when
+        ``create != "never"``.
+
+        Next: pass the returned ``PipelineTarget`` to ``cx.pipeline(..., outputs=...)``.
+        """
+
+        from cruxible_client.authoring.pipeline import (
+            ClaimRoleName,
+            PipelineFieldSpec,
+            PipelineKeyPartSpec,
+            build_pipeline_target,
+        )
+
+        kind = self._require_kind()
+        self._world._assert_current()
+        identity = self._node.identity
+        if identity is None:
+            raise WorldStructureError(
+                f"no accepted SubjectKind declares {kind}, so no pipeline target can emit {kind}; "
+                "author a SubjectKind first, then read a new World"
+            )
+        if not identity.keys:
+            raise WorldStructureError(
+                f"SubjectKind {kind!r} is minted (no key ClaimTypes); pipeline emit() requires "
+                "a keyed SubjectKind"
+            )
+
+        key_map = {} if key is None else dict(key)
+        key_specs: list[PipelineKeyPartSpec] = []
+        for pred in identity.keys:
+            leaf = pred.rsplit(".", 1)[-1]
+            key_ct = self._world.claim_type(pred)
+            source_field = key_map.get(leaf, leaf)
+            key_specs.append(
+                PipelineKeyPartSpec(
+                    name=leaf,
+                    predicate=pred,
+                    value_type=render_type(key_ct.value_type),
+                    source_field=source_field,
+                )
+            )
+
+        if isinstance(fields, Mapping):
+            field_pairs = [
+                (str(row_field), str(target_field)) for row_field, target_field in fields.items()
+            ]
+        else:
+            field_pairs = []
+            for entry in fields:
+                text = str(entry)
+                row_field = text.rsplit(".", 1)[-1]
+                field_pairs.append((row_field, text))
+
+        def _role_str(raw: object) -> ClaimRoleName:
+            val = raw.value if isinstance(raw, ClaimRole) else str(raw)
+            if val not in ("normative", "observation", "environment_binding", "derivation"):
+                raise WorldStructureError(f"unsupported claim role {raw!r}")
+            return cast(ClaimRoleName, val)
+
+        replaces_tuple: tuple[ClaimRoleName, ...] | None = (
+            None if replaces is None else tuple(_role_str(item) for item in replaces)
+        )
+
+        field_specs: list[PipelineFieldSpec] = []
+        for row_field, target_field in field_pairs:
+            if "." in target_field:
+                ct = self._world.claim_type(target_field)
+                if kind not in ct.allowed_subject_kinds:
+                    raise WorldStructureError(
+                        f"ClaimType {target_field!r} is not allowed on SubjectKind {kind!r}"
+                    )
+            else:
+                try:
+                    ct = self._world._predicate_for(kind, target_field)
+                except AttributeError as exc:
+                    raise WorldStructureError(str(exc)) from exc
+            permitted_strs = tuple(_role_str(r) for r in ct.permitted_roles)
+            if role is not None:
+                chosen_role = _role_str(role)
+                if chosen_role not in permitted_strs:
+                    raise WorldStructureError(
+                        f"ClaimType {ct.predicate!r} does not permit role {chosen_role!r}; "
+                        f"permitted roles: {', '.join(permitted_strs)}"
+                    )
+            elif ct.default_role is not None:
+                chosen_role = _role_str(ct.default_role)
+            elif "observation" in permitted_strs:
+                chosen_role = "observation"
+            elif len(permitted_strs) == 1:
+                chosen_role = permitted_strs[0]
+            else:
+                raise WorldStructureError(
+                    f"ClaimType {ct.predicate!r} has no default_role and permits multiple roles "
+                    f"({', '.join(permitted_strs)}); pass role= to emit()"
+                )
+            card_str: Literal["one", "many"] = "many" if str(ct.cardinality) == "many" else "one"
+            field_specs.append(
+                PipelineFieldSpec(
+                    row_field=row_field,
+                    predicate=ct.predicate,
+                    value_type=render_type(ct.value_type),
+                    role=chosen_role,
+                    evidence_requirement=ct.evidence_requirement,
+                    cardinality=card_str,
+                    replaces=replaces_tuple,
+                )
+            )
+
+        return build_pipeline_target(
+            subject_kind=kind,
+            coordinate=self._world.coordinate,
+            instance_id=self._world._playbill._instance_id,
+            key_specs=key_specs,
+            field_specs=field_specs,
+            create=create,
+            records_name=records,
         )
 
     def where(self, /, **filters: object) -> CompactQuery:
@@ -1204,22 +1444,23 @@ class KindNamespace:
     def _subjects(self) -> Mapping[str, WorldSubject]:
         return self._world._subjects_of(self._require_kind())
 
-    def __getitem__(self, subject_id: str) -> WorldSubject:
+    def __getitem__(self, subject_id: str | SubjectRef | WorldSubjectEdit) -> WorldSubject:
         kind = self._require_kind()
-        found = self._world._subject_of(kind, subject_id)
+        resolved = self._world._resolve_kind_subject_id(kind, subject_id, strict=True)
+        assert resolved is not None
+        found = self._world._subject_of(kind, resolved)
         if found is None:
             raise AbsentSubject(
                 subject_kind=kind,
-                subject_id=subject_id,
+                subject_id=resolved,
                 coordinate=self._world.coordinate,
             )
         return found
 
     def __contains__(self, subject_id: object) -> bool:
-        return (
-            isinstance(subject_id, str)
-            and self._world._subject_of(self._require_kind(), subject_id) is not None
-        )
+        kind = self._require_kind()
+        resolved = self._world._resolve_kind_subject_id(kind, subject_id, strict=False)
+        return resolved is not None and self._world._subject_of(kind, resolved) is not None
 
     def __iter__(self) -> Iterator[WorldSubject]:
         return iter(self._subjects().values())
@@ -1280,9 +1521,27 @@ _DESCRIBED_VERBS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             ('w.<kind>["<id>"].add(<field>=...)', "add to a many-valued field"),
             ('w.<kind>["<id>"].retire("<field>")', "end the live value"),
             ("w.<kind>.define(<key>, <field>=...)", "draft a new Subject by its key"),
-            ('w.write(*drafts, *edits, because="...")', "drafts and edit()s as one change set"),
+            (
+                'w.write(*drafts, *edits, *notes, because="...")',
+                "drafts, edit()s and note()s as one change set",
+            ),
             ("w.section(FILE, heading=..., body=...)", "prose a write cites (evidence=)"),
-            ("w.note(FILE, text=..., about=[...])", "a section linked about Subjects"),
+            (
+                "w.note(FILE, text=..., about=[...])",
+                "draft a note for w.write (add because= to send now)",
+            ),
+            (
+                'cx.rebind(claim, file="PATH#ANCHOR", because="...")',
+                "re-cite a drifted Claim without restating it",
+            ),
+            (
+                'cx.attest(claim, stance="affirms", signer=...)',
+                "append a signed attestation on an exact Claim",
+            ),
+            (
+                'cx.change_set(rationale="...")',
+                "author Contracts, Capabilities, Procedures, Lines, Mandates, Triggers",
+            ),
         ),
     ),
     ("Then:", (("cx.next(expiring_within=...)", "what needs attention"),)),
@@ -1472,6 +1731,136 @@ class World:
     def _assert_current(self) -> None:
         self._playbill._assert_coordinate(self._coordinate)
 
+    def _instance_identity(self) -> tuple[str | None, str | None, str]:
+        client = getattr(self._playbill, "_client", None)
+        return (
+            getattr(client, "socket_path", None),
+            getattr(client, "base_url", None),
+            getattr(self._playbill, "_instance_id", ""),
+        )
+
+    def _check_subject_handle(
+        self,
+        ref: SubjectRef | WorldSubjectEdit,
+        *,
+        expected_kind: str | None = None,
+        require_same_world: bool = False,
+    ) -> str:
+        """Validate instance, coordinate, and kind of a typed Subject handle; return kind/id."""
+
+        if isinstance(ref, WorldSubjectEdit):
+            if require_same_world and ref._world is not self:
+                if ref._world._instance_identity() != self._instance_identity():
+                    raise WorldStructureError(
+                        f"{ref!r} belongs to another Cruxible instance; draft it from this one"
+                    )
+                raise WorldStructureError(
+                    f"{ref!r} was drafted from another World; draft it from this one"
+                )
+            if ref._world._instance_identity() != self._instance_identity():
+                raise WorldStructureError(
+                    f"{ref!r} belongs to another Cruxible instance; read or edit it from this one"
+                )
+            self._playbill._assert_coordinate(ref.coordinate)
+        else:
+            if (
+                isinstance(ref, WorldSubject)
+                and ref._world._instance_identity() != self._instance_identity()
+            ):
+                raise WorldStructureError(
+                    f"{ref!r} belongs to another Cruxible instance; read it from this one"
+                )
+            self._playbill._assert_coordinate(ref.coordinate)
+        address = ref.address
+        if expected_kind is not None:
+            actual_kind = address.partition("/")[0]
+            if actual_kind != expected_kind:
+                raise WorldStructureError(
+                    f"{ref!r} is a {actual_kind!r} Subject, not {expected_kind!r}"
+                )
+        return address
+
+    def _canonical_subject_address(self, ref: str | SubjectRef | WorldSubjectEdit) -> str:
+        """Canonicalize a Subject address or typed handle to ``kind/id``."""
+
+        from cruxible_client.contracts.write import subject_reference
+
+        if isinstance(ref, (SubjectRef, WorldSubjectEdit)):
+            return self._check_subject_handle(ref)
+        canonical = subject_reference(ref)
+        return canonical if isinstance(canonical, str) else ref
+
+    def _resolve_kind_subject_id(
+        self, subject_kind: str, ref: object, *, strict: bool
+    ) -> str | None:
+        """Extract the bare Subject id/key for ``subject_kind`` from a string or typed handle."""
+
+        from cruxible_client.contracts.write import canonical_subject_ref
+
+        self._assert_current()
+        if isinstance(ref, (SubjectRef, WorldSubjectEdit)):
+            if strict:
+                address = self._check_subject_handle(
+                    ref, expected_kind=subject_kind, require_same_world=False
+                )
+                return address.split("/", 1)[1]
+            if (
+                isinstance(ref, (WorldSubject, WorldSubjectEdit))
+                and ref._world._instance_identity() != self._instance_identity()
+            ):
+                return None
+            if ref.coordinate != self._coordinate:
+                return None
+            actual_kind, sep, subject_id = ref.address.partition("/")
+            if not sep or actual_kind != subject_kind:
+                return None
+            return subject_id
+        if not isinstance(ref, str):
+            if strict:
+                raise TypeError(
+                    "Subject lookup takes a Subject id, address, SubjectRef, or "
+                    f"WorldSubjectEdit, not {type(ref).__name__}"
+                )
+            return None
+        if ref.startswith(("subjects/", "Subject:")):
+            canonical = canonical_subject_ref(ref)
+            if canonical is not None:
+                actual_kind, _, subject_id = canonical.partition("/")
+                if actual_kind != subject_kind:
+                    if strict:
+                        raise WorldStructureError(
+                            f"{ref!r} is a {actual_kind!r} Subject, not {subject_kind!r}"
+                        )
+                    return None
+                return subject_id
+            return ref
+        if ref.startswith("@"):
+            canonical = canonical_subject_ref(ref)
+            if canonical is not None:
+                actual_kind, _, subject_id = canonical.partition("/")
+                if actual_kind == subject_kind:
+                    return subject_id
+                other = self._node_at(actual_kind)
+                if other is not None and other.subject_kind:
+                    if strict:
+                        raise WorldStructureError(
+                            f"{ref!r} is a {actual_kind!r} Subject, not {subject_kind!r}"
+                        )
+                    return None
+            return ref
+        prefix, sep, rest = ref.partition("/")
+        if sep and rest:
+            if prefix == subject_kind:
+                return rest
+            other = self._node_at(prefix)
+            if other is not None and other.subject_kind:
+                if strict:
+                    raise WorldStructureError(
+                        f"{ref!r} is a {prefix!r} Subject, not {subject_kind!r}"
+                    )
+                return None
+        return ref
+
     def _write_field(self, subject_kind: str, keyword_or_leaf: str) -> str:
         """The full predicate one write keyword names for a kind, checked here.
 
@@ -1496,11 +1885,12 @@ class World:
         dry_run: bool = False,
         accept: WriteAccept = "if_allowed",
     ) -> WriteOutcome:
-        """Send new Subjects' drafts and accepted Subjects' edits as one change set.
+        """Send new Subjects' drafts, accepted Subjects' edits, and notes as one change set.
 
-        Each draft is one ``create`` change, sent first, and the drafts and edits
-        name it by a label the write assigns, so a draft may be the value of
-        another in any order; a draft named only as a value is created too. A
+        Each draft is one ``create`` change, sent first, and the drafts, edits
+        and notes name it by a label the write assigns, so a draft may be the
+        value of another or linked by a ``w.note(...)`` in any order; a draft
+        named only as a value, pin, or note ``about`` target is created too. A
         ``based_on=draft.pin(field)`` (or ``edit.pin(field)``) pins the Claim
         this same write makes in that field, in any argument order.
         Checked from this World's write basis, like every write of it. Once
@@ -1509,18 +1899,23 @@ class World:
         Next: ``outcome.next``; ``cx.world()`` again to read what landed.
         """
 
+        from cruxible_client.authoring.sdk import _note_append
         from cruxible_client.contracts.write import (
+            AboutChange,
             AddChange,
             CreateChange,
             CreatedSubject,
             CreateKeyPart,
             SetChange,
+            subject_reference,
         )
 
         if not items:
-            raise TypeError("write() needs at least one draft or edit")
+            raise TypeError("write() needs at least one draft, edit, or note")
         labels: dict[int, str] = {}
         sent: dict[int, list[_FieldChange]] = {}
+        sent_edits: dict[int, list[_FieldChange | RetireChange]] = {}
+        used_edits: dict[int, WorldSubjectEdit] = {}
         creates: list[tuple[_Landing, CreateChange]] = []
         changes: list[Change] = []
         docs: list[DocOp] = []
@@ -1528,10 +1923,20 @@ class World:
         landings: dict[int, _Landing] = {}
 
         def mine(item: WorldWritable) -> None:
-            if getattr(item, "_world", None) is not self:
+            owner = getattr(item, "_world", None)
+            if owner is not self:
+                if (
+                    isinstance(owner, World)
+                    and owner._instance_identity() != self._instance_identity()
+                ):
+                    raise WorldStructureError(
+                        f"{item!r} belongs to another Cruxible instance; draft it from this one"
+                    )
                 raise WorldStructureError(
                     f"{item!r} was drafted from another World; draft it from this one"
                 )
+            if isinstance(item, WorldSubjectEdit):
+                self._playbill._assert_coordinate(item.coordinate)
 
         # Drafts name each other (as values, key parts and pins) in chains as
         # long as a write's changes, so each step below is a generator that
@@ -1554,14 +1959,35 @@ class World:
                 stack.append(needed)
                 result = None
 
-        def value(raw: object) -> _Step[Any]:
+        def value(raw: object, *, field: str | None = None) -> _Step[Any]:
             if isinstance(raw, WorldNewSubject):
                 if raw._landing.ref is not None:
                     return (yield landed(raw))
                 return CreatedSubject(created=(yield label(raw)))
+            if isinstance(raw, WorldSubjectEdit):
+                return (yield flush_edit(raw))
+            if isinstance(raw, SubjectRef):
+                return self._check_subject_handle(raw)
+            if isinstance(raw, list | tuple):
+                resolved_items: list[Any] = []
+                for entry in raw:
+                    resolved_items.append((yield value(entry, field=field)))
+                return resolved_items
+            if isinstance(raw, str) and field is not None:
+                node = self._node_at(field)
+                if (
+                    node is not None
+                    and node.structure is not None
+                    and claim_value_kind(node.structure.value) == "subject"
+                ):
+                    canonical = subject_reference(raw)
+                    if isinstance(canonical, str):
+                        return canonical
             return _write_value(raw)
 
         pending_drafts: deque[WorldNewSubject] = deque()
+        pending_edits: deque[WorldSubjectEdit] = deque()
+        queued_edits: set[int] = set()
 
         def ensure_landed(draft: WorldNewSubject) -> str:
             # Record an accepted draft without sending its changes yet (used while
@@ -1584,6 +2010,58 @@ class World:
             fresh = [c for c in draft._changes if id(c) not in draft._landing.accepted]
             yield send(ref, fresh, done)
             return ref
+
+        def ensure_edit(edit: WorldSubjectEdit) -> str:
+            # Record an edit without sending its changes yet (used while resolving
+            # composite keys so a key part never re-enters flush_edit before create).
+            mine(edit)
+            key = id(edit)
+            if key not in queued_edits:
+                queued_edits.add(key)
+                used_edits[key] = edit
+                pending_edits.append(edit)
+            return edit.address
+
+        def flush_edit(edit: WorldSubjectEdit) -> _Step[str]:
+            # Flush every unaccepted staged change on this edit once, via
+            # sent_edits deduplication, and return its canonical kind/id address.
+            mine(edit)
+            key = id(edit)
+            used_edits[key] = edit
+            done = sent_edits.setdefault(key, [])
+            for change in edit._changes:
+                if id(change) in edit._accepted or any(change is earlier for earlier in done):
+                    continue
+                if isinstance(change, _FieldChange):
+                    done.append(change)
+                    evidence = cited(change.evidence)
+                    based_on = yield pinned(change.based_on)
+                    written = yield value(change.value, field=change.field)
+                    changes.append(
+                        SetChange(
+                            subject=edit.address,
+                            field=change.field,
+                            value=written,
+                            evidence=evidence,
+                            role=change.role,
+                            contend=change.contend,
+                            based_on=based_on,
+                        )
+                        if change.op == "set"
+                        else AddChange(
+                            subject=edit.address,
+                            field=change.field,
+                            value=written,
+                            evidence=evidence,
+                            role=change.role,
+                            expect_absent=change.expect_absent,
+                            based_on=based_on,
+                        )
+                    )
+                else:
+                    done.append(change)
+                    changes.append(change)
+            return edit.address
 
         def pinned(
             names: tuple[str | WorldDraftPin, ...] | None,
@@ -1617,7 +2095,7 @@ class World:
                 done.append(item)
                 evidence = cited(item.evidence)
                 based_on = yield pinned(item.based_on)
-                written = yield value(item.value)
+                written = yield value(item.value, field=item.field)
                 changes.append(
                     SetChange(
                         subject=subject,
@@ -1640,14 +2118,38 @@ class World:
                     )
                 )
 
-        def cited(evidence: Evidence | AuthoredSection | None) -> Evidence | None:
+        def cited(
+            evidence: WorldEvidence | None,
+        ) -> Evidence | tuple[Evidence, ...] | None:
             # A section carried as prose is authored once per write, however
-            # many changes cite it.
+            # many changes cite it. A sequence carries independent citations.
+            if evidence is None:
+                return None
             if isinstance(evidence, AuthoredSection):
                 if id(evidence) not in authored:
                     authored.add(id(evidence))
                     docs.append(evidence.operation)
                 return evidence.citation
+            if isinstance(evidence, (set, frozenset)):
+                raise ValueError("evidence sequence must be a list or tuple, not a set")
+            if isinstance(evidence, Sequence) and not isinstance(evidence, (str, bytes)):
+                if not evidence:
+                    raise ValueError(
+                        "evidence list must not be empty; pass at least one Evidence item "
+                        "or omit evidence"
+                    )
+                resolved_items: list[Evidence] = []
+                for item in evidence:
+                    if isinstance(item, AuthoredSection):
+                        if id(item) not in authored:
+                            authored.add(id(item))
+                            docs.append(item.operation)
+                        resolved_items.append(item.citation)
+                    else:
+                        resolved_items.append(item)
+                if len(resolved_items) == 1:
+                    return resolved_items[0]
+                return tuple(resolved_items)
             return evidence
 
         def key_of(draft: WorldNewSubject) -> _Step[CreateKey]:
@@ -1662,6 +2164,8 @@ class World:
                         else CreatedSubject(created=(yield ensure_label(part)))
                     )
                     parts.append(CreateKeyPart(predicate=predicate, value=resolved))
+                elif isinstance(part, WorldSubjectEdit):
+                    parts.append(CreateKeyPart(predicate=predicate, value=ensure_edit(part)))
                 else:
                     parts.append(CreateKeyPart(predicate=predicate, value=part))
             if len(parts) == 1 and not isinstance(parts[0].value, CreatedSubject):
@@ -1703,12 +2207,39 @@ class World:
             return name
 
         def flush_pending() -> None:
-            while pending_drafts:
-                draft = pending_drafts.popleft()
-                if draft._landing.ref is not None:
-                    run(landed(draft))
+            while pending_drafts or pending_edits:
+                while pending_drafts:
+                    draft = pending_drafts.popleft()
+                    if draft._landing.ref is not None:
+                        run(landed(draft))
+                    else:
+                        run(label(draft))
+                while pending_edits:
+                    edit = pending_edits.popleft()
+                    run(flush_edit(edit))
+
+        note_count = 0
+
+        def note_subjects(
+            about: tuple[str | SubjectRef | WorldNewSubject | WorldSubjectEdit, ...],
+        ) -> _Step[tuple[str | CreatedSubject, ...]]:
+            resolved: list[str | CreatedSubject] = []
+            for target in about:
+                if isinstance(target, WorldNewSubject):
+                    if target._landing.ref is not None:
+                        resolved.append((yield landed(target)))
+                    else:
+                        resolved.append(CreatedSubject(created=(yield label(target))))
+                elif isinstance(target, WorldSubjectEdit):
+                    resolved.append((yield flush_edit(target)))
+                elif isinstance(target, SubjectRef):
+                    resolved.append(self._check_subject_handle(target))
+                elif isinstance(target, str):
+                    canonical = subject_reference(target)
+                    resolved.append(canonical if isinstance(canonical, str) else target)
                 else:
-                    run(label(draft))
+                    resolved.append(target)
+            return tuple(resolved)
 
         for item in items:
             if isinstance(item, WorldNewSubject):
@@ -1718,16 +2249,28 @@ class World:
                     run(label(item))
                 flush_pending()
             elif isinstance(item, WorldSubjectEdit):
+                run(flush_edit(item))
+                flush_pending()
+            elif isinstance(item, WorldNote):
                 mine(item)
-                done = sent.setdefault(id(item), [])
-                for change in item._changes:
-                    if isinstance(change, _FieldChange):
-                        run(send(item.address, (change,), done))
-                    else:
-                        changes.append(change)
+                note_count += 1
+                ref = "note" if note_count == 1 else f"note-{note_count}"
+                subjects = run(note_subjects(item.about))
+                docs.append(
+                    _note_append(
+                        item.file,
+                        under=item.under,
+                        text=item.text,
+                        heading=item.heading,
+                        id=ref,
+                    )
+                )
+                changes.append(AboutChange(ref=ref, subjects=subjects))
                 flush_pending()
             else:
-                raise TypeError(f"write() takes drafts and edits, not {type(item).__name__}")
+                raise TypeError(
+                    f"write() takes drafts, edits, and notes, not {type(item).__name__}"
+                )
         outcome = self._write(
             [create for _landing, create in creates] + changes,
             docs=docs,
@@ -1740,6 +2283,8 @@ class World:
                 landing.ref = outcome.changes[position].subject
             for key, landing in landings.items():
                 landing.accepted.update((id(change), change) for change in sent.get(key, ()))
+            for key, edit in used_edits.items():
+                edit._accepted.update((id(change), change) for change in sent_edits.get(key, ()))
         return outcome
 
     def section(
@@ -1774,58 +2319,96 @@ class World:
             expect=expect,
         )
 
+    @overload
     def note(
         self,
         file: str,
         *,
         text: str,
-        about: Sequence[str | SubjectRef],
+        about: Sequence[str | SubjectRef | WorldNewSubject | WorldSubjectEdit],
         because: str,
         under: str | tuple[str, ...] | None = None,
         heading: str | None = None,
         dry_run: bool = False,
         accept: WriteAccept = "if_allowed",
-    ) -> WriteOutcome:
+    ) -> WriteOutcome: ...
+
+    @overload
+    def note(
+        self,
+        file: str,
+        *,
+        text: str,
+        about: Sequence[str | SubjectRef | WorldNewSubject | WorldSubjectEdit],
+        because: None = None,
+        under: str | tuple[str, ...] | None = None,
+        heading: str | None = None,
+    ) -> WorldNote: ...
+
+    def note(
+        self,
+        file: str,
+        *,
+        text: str,
+        about: Sequence[str | SubjectRef | WorldNewSubject | WorldSubjectEdit],
+        because: str | None = None,
+        under: str | tuple[str, ...] | None = None,
+        heading: str | None = None,
+        dry_run: bool = False,
+        accept: WriteAccept = "if_allowed",
+    ) -> WriteOutcome | WorldNote:
         """Append a section to ``file`` linked ``about`` Subjects: a note, never a Claim.
 
-        As ``cx.note``, checked from this World's write basis like its other
-        writes. ``text`` starts with the heading, or ``heading=`` names it once.
+        With ``because=``, sends immediately (as ``cx.note``, checked from this
+        World's write basis; any ``WorldNewSubject`` in ``about`` is created in
+        the same write). Without ``because``, returns a ``WorldNote``
+        (``WorldWritable``) to batch inside ``w.write(draft, note, because=...)``;
+        a draft named only in ``about`` is created too. ``text`` starts with the
+        heading, or ``heading=`` names it once.
 
-        Next: ``cx.get(subject)`` lists the note; ``cruxible section FILE#Heading`` reads it.
+        Next: ``w.write(draft, note, because=...)`` (when drafted), ``cx.get(subject)``,
+        or ``cruxible section FILE#Heading``.
         """
 
-        from cruxible_client.authoring.sdk import _note_append
-        from cruxible_client.contracts.write import AboutChange
-
-        subjects = tuple(item.address if isinstance(item, SubjectRef) else item for item in about)
-        return self._write(
-            [AboutChange(ref="note", subjects=subjects)],
-            docs=[_note_append(file, under=under, text=text, heading=heading)],
-            because=because,
-            dry_run=dry_run,
-            accept=accept,
+        drafted = WorldNote(
+            file=file,
+            text=text,
+            about=tuple(about),
+            _world=self,
+            under=under,
+            heading=heading,
         )
+        if because is None:
+            if dry_run or accept != "if_allowed":
+                raise TypeError(
+                    "dry_run and accept require because=; otherwise pass the note to "
+                    "w.write(..., because=...)"
+                )
+            return drafted
+        return self.write(drafted, because=because, dry_run=dry_run, accept=accept)
 
     def _define(
         self,
         kind: str,
         identity: _Identity,
-        key: tuple[SubjectKeyValue | SubjectRef | WorldNewSubject, ...],
+        key: tuple[SubjectKeyValue | SubjectRef | WorldNewSubject | WorldSubjectEdit, ...],
         fields: dict[str, object],
         *,
         create_new: bool,
         expect_new: bool,
-        evidence: Evidence | AuthoredSection | None = None,
+        evidence: WorldEvidence | None = None,
         role: WriteRole | None = None,
     ) -> WorldNewSubject:
         """One draft: its key read by the kind's identity rule, the other keywords as fields."""
 
-        from cruxible_client.contracts.write import CreateKeyPart
+        from cruxible_client.contracts.write import CreateKeyPart, subject_reference
 
         self._refuse_reserved_keywords(kind, "define", role=role, evidence=evidence)
 
         sent: SubjectKeyValue | tuple[CreateKeyPart, ...] | None = None
-        key_drafts: tuple[tuple[str, SubjectKeyValue | WorldNewSubject], ...] = ()
+        key_drafts: tuple[
+            tuple[str, SubjectKeyValue | WorldNewSubject | WorldSubjectEdit], ...
+        ] = ()
         if identity.rule == "minted":
             if key or create_new:
                 raise TypeError(
@@ -1848,7 +2431,7 @@ class World:
             missing = [predicate for predicate in identity.keys if predicate not in given]
             if missing:
                 raise TypeError(f"define() needs the key of {kind}: {', '.join(missing)}")
-            values: dict[str, SubjectKeyValue | WorldNewSubject] = {}
+            values: dict[str, SubjectKeyValue | WorldNewSubject | WorldSubjectEdit] = {}
             for predicate, raw in given.items():
                 key_node = self._node_at(predicate)
                 subject_key = (
@@ -1856,15 +2439,21 @@ class World:
                     and key_node.structure is not None
                     and claim_value_kind(key_node.structure.value) == "subject"
                 )
-                if subject_key and isinstance(raw, SubjectRef):
-                    part: object = raw.address
+                if subject_key and isinstance(raw, WorldSubjectEdit):
+                    self._check_subject_handle(raw, require_same_world=True)
+                    part: object = raw
+                elif subject_key and isinstance(raw, SubjectRef):
+                    part = self._check_subject_handle(raw)
                 elif subject_key and isinstance(raw, WorldNewSubject):
                     part = raw
                 elif isinstance(raw, LiteralValue):
                     part = raw.value
+                elif subject_key and isinstance(raw, str):
+                    canonical = subject_reference(raw)
+                    part = canonical if isinstance(canonical, str) else raw
                 else:
                     part = raw
-                if not (subject_key and isinstance(part, WorldNewSubject)) and (
+                if not (subject_key and isinstance(part, (WorldNewSubject, WorldSubjectEdit))) and (
                     not isinstance(part, (str, int, bool)) or part == ""
                 ):
                     expected = (
@@ -1878,7 +2467,7 @@ class World:
                 raise TypeError(
                     f"{kind} keys are unique: a key names one Subject, so create_new does not apply"
                 )
-            if any(isinstance(v, WorldNewSubject) for v in values.values()):
+            if any(isinstance(v, (WorldNewSubject, WorldSubjectEdit)) for v in values.values()):
                 key_drafts = tuple((predicate, values[predicate]) for predicate in identity.keys)
             else:
                 plain = {predicate: values[predicate] for predicate in identity.keys}
@@ -1896,10 +2485,16 @@ class World:
             node = self._node_at(predicate)
             assert node is not None and node.structure is not None
             many = node.structure.cardinality == "many"
-            # A many-valued field takes one value or a list of them: one add each.
-            items = _many_values(name, raw) if many else (raw,)
-            if not many:
+            collection = isinstance(node.structure.value, ListType)
+            if many:
+                # A many-valued field takes one value or a list of them: one add each.
+                items = _many_values(name, raw, value_type=node.structure.value)
+            elif collection:
+                _check_collection_literal(name, raw)
+                items = (raw,)
+            else:
                 _refuse_collection_value(name, raw, many=False)
+                items = (raw,)
             changes.extend(
                 _FieldChange(
                     op="add" if many else "set",
@@ -1928,7 +2523,7 @@ class World:
         op: Literal["set", "add"],
         fields: Mapping[str, object],
         *,
-        evidence: Evidence | AuthoredSection | None,
+        evidence: WorldEvidence | None,
         role: WriteRole | None,
         contend: bool = False,
         expect_absent: bool = False,
@@ -1949,9 +2544,15 @@ class World:
                 node = self._node_at(predicate)
                 structure = None if node is None else node.structure
                 many = structure is not None and structure.cardinality == "many"
+                collection = structure is not None and isinstance(structure.value, ListType)
                 if many and op == "add":
                     # add(<many field>=[a, b]): one added value per item, in order.
-                    items = _many_values(name, value)
+                    items = _many_values(
+                        name, value, value_type=None if structure is None else structure.value
+                    )
+                elif not many and collection and op == "set":
+                    _check_collection_literal(name, value)
+                    items = (value,)
                 else:
                     _refuse_collection_value(name, value, many=many)
             changes.extend(
@@ -1990,7 +2591,10 @@ class World:
         misused: list[tuple[str, object]] = []
         if role is not None and role not in get_args(WriteRole):
             misused.append(("role", role))
-        if isinstance(evidence, (str, int, float, bool, SubjectRef, LiteralValue)):
+        if isinstance(
+            evidence,
+            (str, int, float, bool, SubjectRef, LiteralValue, WorldSubjectEdit, WorldNewSubject),
+        ):
             misused.append(("evidence", evidence))
         for keyword_name, given in misused:
             meaning = _RESERVED_WRITE_KEYWORDS[keyword_name]
@@ -2317,7 +2921,7 @@ class World:
     def prefetch(
         self,
         *,
-        subjects: Sequence[str | SubjectRef],
+        subjects: Sequence[str | SubjectRef | WorldSubjectEdit],
         predicates: Sequence[str | ClaimTypeRef] = (),
         page_size: int = 128,
         max_claims: int = 4096,
@@ -2343,19 +2947,13 @@ class World:
         self._assert_current()
         if max_claims < 1:
             raise ValueError("max_claims must be positive")
-        for ref in (*subjects, *predicates):
-            if isinstance(ref, (SubjectRef, ClaimTypeRef)):
+        for ref in predicates:
+            if isinstance(ref, ClaimTypeRef):
                 self._playbill._assert_coordinate(ref.coordinate)
-        paths = tuple(ref.address if isinstance(ref, SubjectRef) else ref for ref in subjects)
-        addresses = tuple(
-            path.removeprefix("subjects/").removesuffix(".json")
-            if path.startswith("subjects/")
-            else path
-            for path in paths
-        )
+        addresses = tuple(self._canonical_subject_address(ref) for ref in subjects)
         paths = tuple(f"subjects/{address}.json" for address in addresses)
         names = tuple(ref.address if isinstance(ref, ClaimTypeRef) else ref for ref in predicates)
-        for values in (paths, names):
+        for values in (addresses, names):
             if len(set(values)) != len(values) or any(not value for value in values):
                 raise ValueError("selectors must be nonempty and unique")
         evaluation_time = datetime.fromisoformat(self._playbill._evaluation_time())
@@ -2441,7 +3039,7 @@ class World:
     def values(
         self,
         *,
-        subjects: Sequence[str | SubjectRef],
+        subjects: Sequence[str | SubjectRef | WorldSubjectEdit],
         predicates: Sequence[str | ClaimTypeRef] = (),
         whole: bool = False,
     ) -> tuple[QueryClaimValue, ...]:
@@ -2462,13 +3060,10 @@ class World:
         from cruxible_client.contracts.compact_query import QUERY_MAX_SELECT
 
         self._assert_current()
-        for ref in (*subjects, *predicates):
-            if isinstance(ref, (SubjectRef, ClaimTypeRef)):
+        for ref in predicates:
+            if isinstance(ref, ClaimTypeRef):
                 self._playbill._assert_coordinate(ref.coordinate)
-        addresses = [
-            address.removeprefix("subjects/").removesuffix(".json")
-            for address in (ref.address if isinstance(ref, SubjectRef) else ref for ref in subjects)
-        ]
+        addresses = [self._canonical_subject_address(ref) for ref in subjects]
         names = {ref.address if isinstance(ref, ClaimTypeRef) else ref for ref in predicates}
         by_kind: dict[str, list[str]] = {}
         for address in dict.fromkeys(addresses):
@@ -2796,6 +3391,7 @@ __all__ = [
     "WorldClaimType",
     "WorldDraftPin",
     "WorldNewSubject",
+    "WorldNote",
     "WorldStructureError",
     "WorldSubject",
     "WorldSubjectEdit",

@@ -15,23 +15,30 @@ Documents, linking notes and guidance, and keeping pages in step with
 projection blocks. It uses the car
 parts example from Concepts.
 
-## Naming files: the catalog
+## Registering sources (`cruxible source`)
 
-Cruxible refers to workspace files by a stable name kept in the file catalog,
-`.cruxible/files.yaml`:
+Cruxible tracks workspace files, remote URIs, and external snapshots in the
+governed source registry in the accepted ledger:
 
 ~~~text
-$ cruxible files add fitment docs/fitment.md
-Added file fitment -> docs/fitment.md (no Document: cite it, or project blocks into it) in .cruxible/files.yaml
+$ cruxible source add --id fitment docs/fitment.md
+Accepted Source:fitment
 ~~~
 
-The name is a stable handle: the catalog maps it to the file's current path,
-so citations and blocks keep working when the file moves. A file must exist
-before it can be named, and `files add PATH` without a name derives one from
-the path. You don't have to catalogue a file before citing it: a write that
-creates a file, or cites one by its path, catalogues it for you under a name
-derived from the path, and you go on referring to it by path. For a page
-you'll refer to often, or to choose the name, create it and name it first.
+The source ID is a stable handle mapped to the file's workspace path, so
+citations and blocks keep working when the file moves. Register one or many
+workspace files atomically with `cruxible source add PATH [PATH ...]` (IDs are
+auto-derived from each path unless `--id ID PATH` names a single explicit ID),
+register a remote URI with `cruxible source add --id ID --uri URL --provider
+NAME`, or upload an external local file (UTF-8 or binary, up to 16 MiB) into
+CAS as an immutable snapshot with `cruxible source ingest PATH` (`--replace`
+advances a named slot and triggers incremental `citation_drifted`). You don't
+have to register a workspace file before citing it: a write that creates a file
+or cites one by its path registers it automatically, and you go on referring to
+it by path. Inspect or sync the registry with `cruxible source
+list|show|remove|export|plan|apply`; `.cruxible/files.yaml` is an optional
+Git-tracked declarative view (`cruxible source apply` also migrates legacy
+`files.yaml` catalogs).
 
 ## Writing notes with the Claims they back
 
@@ -322,9 +329,15 @@ specification), govern the file as a **Document**: its exact bytes become a
 versioned artifact with review history, and any change to the file, even an
 added line, is reported.
 
+To govern a whole file as a Document, register the workspace source, declare
+its Document fields (`document_id`, `document_kind`, `title`, and
+`governance_scope`, plus `media_type` inferred from suffix) in the optional
+`.cruxible/files.yaml` view (or via `cx.files.add(...)` in Python), and propose
+it with `cruxible files propose`:
+
 ~~~bash
-cruxible files add returns docs/returns-policy.md --document-id returns-policy \
-  --document-kind policy --title "Returns policy" --scope policies
+cruxible source add --id returns docs/returns-policy.md
+cruxible source export          # optional .cruxible/files.yaml view; add document_* fields to returns
 cruxible files propose --file returns --name returns-policy-v1
 ~~~
 
@@ -338,12 +351,11 @@ Each new revision is proposed the same way, and lands under your approval
 policy like any change (`--no-accept` only proposes it). Most usage is
 citations; use a Document only when the wording itself is governed.
 
-The Document fields on `files add` go together: `--document-id`,
-`--document-kind`, `--title` and `--scope` (the media type comes from the file
-suffix unless `--media-type` gives it). Give all of them or none; an entry
-with only some refuses (`cruxible.files.catalog_edit_refused`) and the catalog
-is left as it was. An entry with none is a file to cite and to project blocks
-into, not a Document. `--replace` updates an entry that is already catalogued.
+The Document fields on a `.cruxible/files.yaml` entry go together:
+`document_id`, `document_kind`, `title` and `governance_scope` (the media type
+comes from the file suffix unless `media_type` gives it). Give all of them or
+none; an entry with only some refuses and the catalog is left as it was. An
+entry with none is a file to cite and to project blocks into, not a Document.
 
 ## Linking notes and guidance
 
@@ -372,7 +384,22 @@ the two kinds, and a mismatched argument refuses with which is which:
   ~~~
 
   `cruxible note` writes the section and links it in one step: an append of
-  the text plus the `about` link, a note and never a Claim.
+  the text plus the `about` link, a note and never a Claim. In Python,
+  `w.note(..., about=[draft])` (omitting `because=`) returns a `WorldNote` you
+  can pass into `w.write(...)` alongside new Subject drafts so Subject creation,
+  its initial Claims, and the linked note land in one atomic change set:
+
+  ~~~python
+  blade = w.catalog.part.define("wb-510", title="Winter wiper blade", category="wipers")
+  note_draft = w.note(
+      "docs/fitment.md",
+      heading="wb-510 cold-weather check",
+      under=("Fitment notes",),
+      text="Tested at -10C: clears frost without chatter.",
+      about=[blade],
+  )
+  w.write(blade, note_draft, because="Add winter blade and link its shop note.").status  # 'accepted'
+  ~~~
 
   ~~~text
   $ cruxible note docs/fitment.md --under 'Fitment notes' --heading "wb-500 squeak" \
@@ -408,39 +435,41 @@ the two kinds, and a mismatched argument refuses with which is which:
   ~~~
 
 - **Guidance** links a *whole registered page* to a ClaimType or Procedure as
-  its review guidance. The link is recorded on the page's catalog entry and the
-  page's Document revision is proposed with it; `proposal review` of a change
-  touching that field shows the page. The page must be in the file catalog
-  first, so register it, then link it:
+  its review guidance. The link is recorded on the page's Document metadata and
+  its next Document revision is proposed with it; `proposal review` of a change
+  touching that field shows the page. Register the page first with
+  `cruxible source add`, then link it:
 
   ~~~text
-  $ cruxible files add docs/fitment-review.md
-  Added file doc-docs-fitment-review.md-33671a52e1f3 -> docs/fitment-review.md (no Document: cite it, or project blocks into it) in .cruxible/files.yaml
+  $ cruxible source add docs/fitment-review.md
+  Accepted Source:doc-docs-fitment-review.md-33671a52e1f3
   $ cruxible link docs/fitment-review.md --guides ClaimType:catalog.part.fits
   doc-docs-fitment-review.md-33671a52e1f3: guides ClaimType:catalog.part.fits (admitted)
   Declared Document doc-docs-fitment-review.md-33671a52e1f3 on its catalog entry
   Proposal: sha256:e973524e…
   landed: accepted at 263de78e00c3
-  Recorded in files.yaml; files propose keeps these links
   ~~~
 
-  Without the `files add`, the link refuses and names it:
+  Without registering the file first, the link refuses and names the repair:
 
   ~~~text
   $ cruxible link docs/fitment-review.md --guides ClaimType:catalog.part.fits
   refused (not submitted)
-  cruxible.link.file_unregistered: docs/fitment-review.md is not a registered workspace file; guidance links a page in the file catalog, the one its Document compiles from
-    repair: Register it first: cruxible files add docs/fitment-review.md
+  cruxible.link.file_unregistered: docs/fitment-review.md is not a registered workspace file
+    repair: Register it first: cruxible source add docs/fitment-review.md
   ~~~
 
-The file is named by its path or its catalog name. Linking an existing section
-`--about` Subjects also needs the file in the catalog
-(`cruxible.doc.file_uncatalogued`, with the same `files add` repair); a section
-that `cruxible note` or a `write` appends catalogues its file itself. `files
-add` is a CLI step: MCP has no tool that edits the file catalog. Later `files
-propose` runs keep the guidance links, and `--unlink` removes either kind. A
-page catalogued without a Document becomes one under its catalog name when it
-is first linked as guidance.
+The file is named by its path or its source ID. Linking an existing section
+`--about` Subjects also needs the file registered (`cruxible.doc.file_uncatalogued`,
+with the same `cruxible source add` repair); a section that `cruxible note` or
+a `write` appends registers its file itself. `cruxible source add` is a CLI/SDK
+step (`cx.sources.add(...)`): MCP has no tool that edits the source registry.
+To inspect every live Claim citing a file across whole-file, line-span, anchor,
+snapshot, and section citations, run `cruxible backlinks --file PATH` (or
+`cruxible backlinks --section FILE#Heading/Path` for section-level citations
+with live workspace drift). Later `files propose` runs keep the guidance links,
+and `--unlink` removes either kind. A registered page without a Document
+becomes one under its source ID when it is first linked as guidance.
 
 ## Pages that reflect state: projection blocks
 

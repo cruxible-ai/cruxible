@@ -36,7 +36,9 @@ def test_mcp_doc_write_observes_and_applies_through_shared_seam(monkeypatch, tmp
     class Client:
         def write(self, instance_id, *, request):
             assert request.docs[0].source_id == "doc-notes.md"
-            assert "notes.md" not in request.model_dump_json().replace("doc-notes.md", "")
+            assert str(workspace) not in request.model_dump_json()
+            assert "notes.md" not in request.docs[0].model_dump_json().replace("doc-notes.md", "")
+            assert [item.source_id for item in request.sources] == ["doc-notes.md"]
             return service_playbill_write(instance, request=request, caller=caller())
 
     monkeypatch.setattr(handlers, "_get_client", lambda: Client())
@@ -60,11 +62,16 @@ def test_mcp_doc_write_observes_and_applies_through_shared_seam(monkeypatch, tmp
 
 def _object_properties(schema: dict[str, Any], defs: dict[str, Any]) -> list[dict[str, Any]]:
     found: list[dict[str, Any]] = []
+    seen_refs: set[str] = set()
     stack = [schema]
     while stack:
         option = stack.pop()
         if "$ref" in option:
-            option = defs[option["$ref"].rsplit("/", 1)[1]]
+            ref = option["$ref"]
+            if ref in seen_refs:
+                continue
+            seen_refs.add(ref)
+            option = defs[ref.rsplit("/", 1)[1]]
         stack.extend(option.get("anyOf", []))
         stack.extend(option.get("oneOf", []))
         if option.get("type") == "array" and isinstance(option.get("items"), dict):
@@ -307,10 +314,15 @@ def test_write_tool_outputs_declare_each_warning_variant(
         defs = schema.get("$defs", {})
         verdict = defs["VerdictNotSupportedWarning"]
         newer = defs["NewerCaptureNotCitableWarning"]
+        retained = defs["CitationsRetainedWarning"]
         assert verdict["properties"]["code"]["const"] == "cruxible.write.verdict_not_supported"
         assert newer["properties"]["code"]["const"] == "cruxible.write.newer_capture_not_citable"
+        assert retained["properties"]["code"]["const"] == "cruxible.write.citations_retained"
         assert "verdict" in verdict["required"] and "capture" not in verdict["properties"]
         assert "capture" in newer["required"] and "verdict" not in newer["properties"]
+        assert (
+            "retained_citations" in retained["required"] and "verdict" not in retained["properties"]
+        )
 
 
 def test_docs_only_hint_in_mcp_structured_and_text_results(monkeypatch, tmp_path):
@@ -440,7 +452,10 @@ def test_mcp_write_catalogues_the_workspace_file_it_cites(monkeypatch, tmp_path)
     assert outcome.catalogued == (
         CataloguedFile(file="app/forms.py", name="doc-app-forms.py", written=True),
     )
-    assert "doc-app-forms.py" in (workspace / ".cruxible/files.yaml").read_text()
+    # Governed auto-registration lands in the ledger without mutating .cruxible/files.yaml.
+    assert not (workspace / ".cruxible/files.yaml").exists()
+    head = instance.accepted_coordinate()
+    assert "sources/doc-app-forms.py.json" in instance.immutable_tree_at(head.git_oid)
 
 
 def test_mcp_write_cites_a_line_range_read_by_the_adapter(monkeypatch, tmp_path):

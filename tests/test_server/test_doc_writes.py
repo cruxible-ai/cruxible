@@ -4,7 +4,6 @@ import base64
 from datetime import UTC, datetime
 
 import pytest
-import yaml
 
 from cruxible_client.authoring.files import add_catalog_entry
 from cruxible_client.authoring.page_writes import PageWriteError
@@ -53,7 +52,9 @@ def test_sdk_create_catalog_citation_retry_and_hand_edit_drift(playbill_http, tm
     retried = _batch(cx).write()
     assert retried.coordinate == result.coordinate
     assert (workspace / "notes.md").read_text().count("# Decision") == 1
-    assert len(yaml.safe_load((workspace / ".cruxible/files.yaml").read_text())["entries"]) == 1
+    assert not (workspace / ".cruxible/files.yaml").exists()
+    listed = cx.sources.list(source_class="workspace")
+    assert [item.source.source_id for item in listed.items] == ["doc-notes.md"]
     (workspace / "notes.md").write_text("# Decision\nThe basis was edited by hand.\n")
     page = cx.next(expiring_within=Duration.days(count=1))
     assert any(item.reason == "citation_drifted" for item in page.items), page.items
@@ -69,7 +70,10 @@ def test_replace_cas_dry_run_docs_only_and_document_followup(playbill_http, tmp_
     )
     assert preview.status == "would_accept" and not (workspace / "notes.md").exists()
     created = cx.changes(because="Prose only").append_section("notes.md", "# Decision\nold").write()
-    assert created.proposal is None and not created.changes and cx.coordinate == before
+    assert not created.changes and cx.coordinate != before
+    assert not (workspace / ".cruxible/files.yaml").exists()
+    assert [item.source.source_id for item in cx.sources.list().items] == ["doc-notes.md"]
+    after_register = cx.coordinate
     from cruxible_client.contracts.write import DOCS_ONLY_HINT
 
     assert created.hint == DOCS_ONLY_HINT
@@ -80,6 +84,8 @@ def test_replace_cas_dry_run_docs_only_and_document_followup(playbill_http, tmp_
         .replace_section("notes.md", ("Decision",), "# Decision\nnew", expect=digest)
         .write()
     )
+    # Already registered in the ledger: prose-only replacement needs no new generation.
+    assert replaced.proposal is None and cx.coordinate == after_register
     # The appended section ended with a blank line; its replacement keeps it.
     assert replaced.docs[0].written
     assert (workspace / "notes.md").read_text() == "# Decision\nnew\n\n"
@@ -225,7 +231,8 @@ def test_typed_set_carries_new_section_and_catalogues_after_admission(
     assert claim.verdict == "supported"
     assert len(cited_captures(instance, claim.claim)) == 1
     assert (workspace / "decisions.md").read_text() == "# Decision\nThe checks passed.\n\n"
-    assert len(yaml.safe_load((workspace / ".cruxible/files.yaml").read_text())["entries"]) == 1
+    assert not (workspace / ".cruxible/files.yaml").exists()
+    assert [item.source.source_id for item in cx.sources.list().items] == ["doc-decisions.md"]
 
 
 def test_typed_section_names_its_heading_once_and_leaves_a_blank_line(playbill_http, tmp_path):
@@ -315,11 +322,12 @@ def test_a_write_catalogues_the_workspace_file_it_cites(playbill_http, tmp_path)
     assert landed.catalogued == (
         CataloguedFile(file="app/forms.py", name="doc-app-forms.py", written=True),
     )
-    entries = yaml.safe_load(catalog.read_text())["entries"]
-    assert [(item["name"], item["locator"]) for item in entries] == [
-        ("doc-app-forms.py", "app/forms.py")
-    ]
-    # Catalogued now: a later citation names nothing new.
+    # Governed ledger is sole authority: writes never create or mutate .cruxible/files.yaml.
+    assert not catalog.exists()
+    registered = {item.source.source_id: item.source for item in cx.sources.list().items}
+    assert "doc-app-forms.py" in registered
+    assert registered["doc-app-forms.py"].spec.path == "app/forms.py"  # type: ignore[union-attr]
+    # Registered now: a later citation names nothing new.
     assert cite(anchor="return None").catalogued == ()
     # The one-change verb goes through the same workspace write.
     (workspace / "app" / "views.py").write_text("def index(request):\n    return None\n")
@@ -388,12 +396,14 @@ def test_define_and_add_carry_evidence_like_set(playbill_http, tmp_path):
 
     # Located own words: one Capture per Claim, and the section's backlinks list
     # the key Claim beside the added value (a create passes the location too).
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
     claims = set()
     for field in ("slug", "title", "governs"):
         (view,) = item[field]
         (own,) = cx.get(view.claim_id, detail="evidence").value.captures
         assert (own.origin, own.source) == ("self_source", "doc-notes.md"), (field, own)
-        claims.add(view.claim_id.removeprefix("Claim:"))
+        claims.add(short_claim_id(view.claim_id.removeprefix("Claim:")))
     linked = {link.source for link in cx.backlinks(file="notes.md", section=("wi-f33",)).links}
     assert linked == claims, linked
 

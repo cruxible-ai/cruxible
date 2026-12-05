@@ -55,6 +55,7 @@ from cruxible_client.contracts.capability_fit import (
 from cruxible_client.contracts.capture_layouts import DeclaredCaptureKind
 from cruxible_client.contracts.captures import (
     CaptureContract,
+    CaptureContractAny,
     CaptureContractV1,
     NamedCaptureContract,
 )
@@ -82,7 +83,12 @@ from cruxible_client.contracts.procedures.trigger_rules import (
 from cruxible_client.contracts.procedures.windows import (
     CaptureEventNameSelector,
 )
-from cruxible_client.contracts.provider_operations import ContractLookup, LineBinding
+from cruxible_client.contracts.provider_operations import (
+    ContractLookup,
+    LineBinding,
+    capture_fields,
+    capture_list_fields,
+)
 from cruxible_client.contracts.provider_registration import DeclaredOperation, ProviderDeclares
 from cruxible_client.contracts.providers import AcceptedProvider, ProviderV2
 from cruxible_client.contracts.semantic import SemanticAddress
@@ -286,7 +292,7 @@ class LineSpec(_StrictLineModel):
     the parameters or any binding is a new Line digest and renews the grant.
     """
 
-    artifact_format: Literal["cruxible-line-v8"] = "cruxible-line-v8"
+    artifact_format: Literal["cruxible-line-v8", "cruxible-line-v9"] = "cruxible-line-v8"
     identity: ArtifactIdentity
     occurrence_epoch: int = Field(ge=1, le=2**63 - 1)
     procedure: ArtifactPin
@@ -312,6 +318,19 @@ class LineSpec(_StrictLineModel):
     _bindings = field_validator("bindings")(_binding_keys)
     _acquisition = field_validator("acquisition")(validate_acquisition_keys)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _default_secret_format(cls, data: object) -> object:
+        if isinstance(data, Mapping) and "artifact_format" not in data:
+            bindings = data.get("bindings")
+            if isinstance(bindings, Mapping) and any(
+                (isinstance(b, Mapping) and bool(b.get("secrets")))
+                or bool(getattr(b, "secrets", None))
+                for b in bindings.values()
+            ):
+                return {**data, "artifact_format": "cruxible-line-v9"}
+        return data
+
     @model_validator(mode="after")
     def _shape(self) -> "LineSpec":
         if self.identity.kind != "Line" or not _LINE_NAME_RE.fullmatch(self.identity.name):
@@ -320,6 +339,12 @@ class LineSpec(_StrictLineModel):
             raise ValueError("a Line pins one exact Procedure version with role procedure")
         if (self.trigger_input is None) != (self.trigger_event is None):
             raise ValueError("a trigger input and its accepted trigger_event come together")
+        has_secrets = any(binding.secrets for binding in self.bindings.values())
+        if (self.artifact_format == "cruxible-line-v9") != has_secrets:
+            raise ValueError(
+                "a Line binding provider secret slots is cruxible-line-v9; "
+                "one without secret bindings stays cruxible-line-v8"
+            )
         return self
 
     @property
@@ -414,6 +439,16 @@ class SlotNeed(_StrictLineModel):
 #: A binding across the builtin boundary (ruling B1): a builtin capability slot bound
 #: to another build, or core's builtin bound to a slot naming any other capability.
 LINE_BINDING_BUILTIN_MISMATCH = "cruxible.line.binding_builtin_mismatch"
+
+#: A call whose bound operation receives Capture inputs (``capture<K>`` or
+#: ``list<capture<K>>``) must commit every capture output under a CaptureContract
+#: declaring ``epistemic_grade == "derived"``.
+LINE_DERIVE_OUTPUT_GRADE_MISMATCH = "cruxible.line.derive_output_grade_mismatch"
+
+#: A Procedure or Line whose Claims step extracts from a statically known
+#: CaptureContract writes a ClaimType requiring captured evidence whose
+#: admission policy does not admit that CaptureContract.
+LINE_CLAIM_EVIDENCE_INADMISSIBLE = "cruxible.line.claim_evidence_inadmissible"
 
 
 def builtin_binding_problem(
@@ -856,6 +891,8 @@ def evaluate_line_spec_law(
     capture_outputs: frozenset[str] | None = None,
     contracts: Callable[[ContractRef], Contract | None] | None = None,
     enum_members: EnumResolver | None = None,
+    capture_contracts: Callable[[str], CaptureContractAny | None] | None = None,
+    child_definitions: Mapping[str, ProcedureDefinition] | None = None,
     by_name: bool = True,
 ) -> LineSpecLawResult:
     """The Line law.
@@ -918,6 +955,29 @@ def evaluate_line_spec_law(
     )
     if binding_problem is not None:
         return _refusal(binding_problem[0], binding_problem[1], path=path)
+    if capture_contracts is not None and line.lifecycle.state == "live":
+        providers_map = providers or {}
+
+        def _law_build(qualified: str, digest: str) -> ProviderV2 | None:
+            found = providers_map.get(qualified)
+            if (
+                found is None
+                or found.artifact_digest != digest
+                or not isinstance(found.provider, ProviderV2)
+            ):
+                return None
+            return found.provider
+
+        grade_problem = line_derive_output_grade_problem(
+            definition,
+            line.bindings,
+            builds=_law_build,
+            capture_contracts=capture_contracts,
+            child=child_definitions,
+        )
+        if grade_problem is not None:
+            code, message, required_change = grade_problem
+            return _refusal(code, with_repair(message, required_change), path=path)
     known = line_capture_outputs(definition) if capture_outputs is None else capture_outputs
     unknown_keys = sorted(set(line.acquisition) - known)
     if unknown_keys:
@@ -1071,7 +1131,328 @@ def line_binding_problem(
             code, message = verdict.problem
             repair = binding_problem_repair(code, key, need.spelling, builtin=need.builtin)
             return (code, message if repair is None else with_repair(message, repair))
+        secret_problem = binding_secret_problem(key, binding, operation, builtin=need.builtin)
+        if secret_problem is not None:
+            return secret_problem
     return None
+
+
+def binding_secret_problem(
+    slot: str,
+    binding: LineBinding,
+    operation: DeclaredOperation,
+    *,
+    builtin: bool,
+) -> tuple[str, str] | None:
+    if builtin and binding.secrets:
+        return (
+            "cruxible.line.secret_slot_undeclared",
+            f"Slot {slot!r} binds core builtin {binding.spelling}, which declares no secret slots.",
+        )
+    declared = {item.name: item for item in operation.secrets}
+    extra = sorted(set(binding.secrets) - set(declared))
+    if extra:
+        return (
+            "cruxible.line.secret_slot_undeclared",
+            f"Slot {slot!r} ({binding.spelling}) binds undeclared secret slot(s): {extra}; "
+            f"declared: {sorted(declared)}.",
+        )
+    missing = sorted(
+        name for name, spec in declared.items() if spec.required and name not in binding.secrets
+    )
+    if missing:
+        return (
+            "cruxible.line.secret_slot_unbound",
+            f"Slot {slot!r} ({binding.spelling}) leaves required secret slot(s) unbound: "
+            f"{missing}; bind each to a logical realm/name secret reference.",
+        )
+    return None
+
+
+def line_derive_output_grade_problem(
+    definition: ProcedureDefinition,
+    bindings: Mapping[str, LineBinding],
+    *,
+    builds: Callable[[str, str], ProviderV2 | None],
+    capture_contracts: Callable[[str], CaptureContractAny | None],
+    child: Mapping[str, ProcedureDefinition] | None = None,
+) -> tuple[str, str, str] | None:
+    """Refuse any call taking Capture inputs whose capture outputs lack ``grade: derived``.
+
+    Returns ``(code, message, required_change)`` for the first violation, or ``None``.
+
+    Only calls whose bound operation's ``in`` Contract declares top-level
+    ``capture<K>`` or ``list<capture<K>>`` inputs are derive calls; ordinary
+    operations with scalar inputs/results, pure computations without Capture
+    inputs, workspace builtins, and external fetches are unaffected.
+    """
+
+    from cruxible_client.contracts.procedures.nodes import CallNode, RepeatNode
+
+    graphs: list[tuple[str, ProcedureDefinition]] = [("", definition)]
+    for invoke_path, nested in sorted((child or {}).items()):
+        graphs.append((f"{invoke_path}.", nested))
+    for prefix, graph in graphs:
+        for node in graph.nodes:
+            usages: list[tuple[str, str, Mapping[str, object]]] = []
+            if isinstance(node, CallNode):
+                usages.append((prefix + node.slot, prefix + node.node_id, node.captures))
+            elif isinstance(node, RepeatNode):
+                for body in node.body:
+                    if body.operation == "call" and body.slot is not None:
+                        usages.append(
+                            (prefix + body.slot, f"{prefix}{node.node_id}.{body.node_id}", {})
+                        )
+            for slot_key, node_label, captures in usages:
+                binding = bindings.get(slot_key)
+                if binding is None:
+                    continue
+                provider = builds(binding.build.target.qualified, binding.build.artifact_digest)
+                if provider is None or provider.declares is None:
+                    continue
+                operation = next(
+                    (item for item in provider.operations if item.name == binding.operation),
+                    None,
+                )
+                if operation is None:
+                    continue
+                in_contract = provider.declares.lookup()(operation.in_)
+                if in_contract is None:
+                    continue
+                input_fields = tuple(name for name, _kind in capture_fields(in_contract)) + tuple(
+                    name for name, _kind, _cap in capture_list_fields(in_contract)
+                )
+                if not input_fields:
+                    continue
+                spelling = operation_spelling(binding.build.target.name, binding.operation)
+                if not captures:
+                    listed_inputs = ", ".join(sorted(input_fields))
+                    return (
+                        LINE_DERIVE_OUTPUT_GRADE_MISMATCH,
+                        f"Slot `{slot_key}` ({spelling}) receives Capture input(s) "
+                        f"({listed_inputs}) at call {node_label!r}, so the call must produce at "
+                        "least one Capture output whose CaptureContract declares "
+                        "epistemic_grade 'derived', but this call declares no capture outputs.",
+                        f"Declare a capture<K> (or list<capture<K>>) output on call "
+                        f"{node_label!r} pinned to a CaptureContract with grade: derived, or bind "
+                        f"`{slot_key}` to an operation that does not take Capture inputs.",
+                    )
+                for field, ref in sorted(captures.items()):
+                    target_name = getattr(getattr(ref, "target", None), "name", None)
+                    if not isinstance(target_name, str):
+                        continue
+                    contract = capture_contracts(target_name)
+                    if contract is None:
+                        continue
+                    actual_grade = contract.epistemic_grade
+                    if actual_grade != "derived":
+                        return (
+                            LINE_DERIVE_OUTPUT_GRADE_MISMATCH,
+                            f"Slot `{slot_key}` ({spelling}) receives Capture inputs at call "
+                            f"{node_label!r}, so capture output field {field!r} "
+                            f"(CaptureContract {target_name!r}) must declare epistemic_grade "
+                            f"'derived', but declares {actual_grade!r}.",
+                            f"Author a CaptureContract with grade: derived (epistemic_grade is "
+                            f"immutable on {target_name!r}) and point call {node_label!r} "
+                            f"captures.{field} at it, or bind `{slot_key}` to an operation that "
+                            "does not take Capture inputs.",
+                        )
+    return None
+
+
+def procedure_derive_output_grade_problem(
+    definition: ProcedureDefinition,
+    *,
+    capabilities: Callable[[CapabilityRef], Capability | None],
+    contracts: Callable[[ContractRef], Contract | None],
+    capture_contracts: Callable[[str], CaptureContractAny | None],
+) -> tuple[str, str, str, str] | None:
+    """Refuse any Procedure call taking Capture inputs whose capture output lacks ``derived`` grade.
+
+    Returns ``(code, node_id, message, required_change)`` for the first violation,
+    or ``None``. Runs at Procedure prepare/preview and Line lowering even before a
+    provider is bound to the slot, distinguishing invalid definitions from
+    unfilled slots.
+    """
+
+    from cruxible_client.contracts.procedures.nodes import CallNode
+
+    for node in definition.nodes:
+        if not isinstance(node, CallNode):
+            continue
+        slot = definition.slots.get(node.slot)
+        if slot is None:
+            continue
+        capability = capabilities(slot.capability)
+        if capability is None:
+            continue
+        in_contract = contracts(capability.in_)
+        if in_contract is None:
+            continue
+        input_fields = tuple(name for name, _kind in capture_fields(in_contract)) + tuple(
+            name for name, _kind, _cap in capture_list_fields(in_contract)
+        )
+        if not input_fields:
+            continue
+        if not node.captures:
+            listed = ", ".join(sorted(input_fields))
+            return (
+                LINE_DERIVE_OUTPUT_GRADE_MISMATCH,
+                node.node_id,
+                f"Call {node.node_id!r} (slot `{node.slot}`, capability "
+                f"{capability.ref.spelling}) receives Capture input(s) ({listed}), so it must "
+                "produce at least one Capture output whose CaptureContract declares "
+                "epistemic_grade 'derived', but this call declares no capture outputs.",
+                f"Declare a capture<K> (or list<capture<K>>) output on call {node.node_id!r} "
+                "pinned to a CaptureContract with grade: derived.",
+            )
+        for field, ref in sorted(node.captures.items()):
+            target_name = getattr(getattr(ref, "target", None), "name", None)
+            if not isinstance(target_name, str):
+                continue
+            contract = capture_contracts(target_name)
+            if contract is None:
+                continue
+            if contract.epistemic_grade != "derived":
+                return (
+                    LINE_DERIVE_OUTPUT_GRADE_MISMATCH,
+                    node.node_id,
+                    f"Call {node.node_id!r} (slot `{node.slot}`, capability "
+                    f"{capability.ref.spelling}) receives Capture inputs, so capture output "
+                    f"field {field!r} (CaptureContract {target_name!r}) must declare "
+                    f"epistemic_grade 'derived', but declares {contract.epistemic_grade!r}.",
+                    f"Author a CaptureContract with grade: derived (epistemic_grade is immutable "
+                    f"on {target_name!r}) and point call {node.node_id!r} captures.{field} at it.",
+                )
+    return None
+
+
+def _claims_source_capture_contract_name(
+    definition: ProcedureDefinition,
+    for_each: object,
+    *,
+    contracts: Callable[[ContractRef], Contract | None] | None = None,
+) -> str | None:
+    """Resolve the CaptureContract name extracted by ``for_each``, if statically known."""
+
+    from cruxible_client.contracts.procedures.layout_extract import LayoutExtractNode
+    from cruxible_client.contracts.procedures.nodes import CallNode, TransformNode
+    from cruxible_client.contracts.shapes import ANY_CAPTURE_KIND, CaptureType, ListType
+
+    aliases = {getattr(n, "as_", None): n for n in definition.nodes}
+    ref: object = for_each
+    seen: set[str] = set()
+    extract_node: LayoutExtractNode | None = None
+    while isinstance(ref, str) and ref.startswith("$steps."):
+        parts = ref.split(".")
+        if len(parts) < 2 or parts[1] in seen:
+            break
+        seen.add(parts[1])
+        producer = aliases.get(parts[1])
+        if isinstance(producer, LayoutExtractNode):
+            extract_node = producer
+            break
+        if isinstance(producer, TransformNode):
+            ref = getattr(producer.spec, "input", None)
+            continue
+        break
+    if extract_node is None:
+        return None
+    capture_ref = extract_node.capture
+    if isinstance(capture_ref, str) and capture_ref.startswith("$steps."):
+        parts = capture_ref.split(".")
+        if len(parts) == 3:
+            call_node = aliases.get(parts[1])
+            if isinstance(call_node, CallNode):
+                bound = call_node.captures.get(parts[2])
+                target_name = getattr(getattr(bound, "target", None), "name", None)
+                if isinstance(target_name, str):
+                    return target_name
+    if (
+        isinstance(capture_ref, str)
+        and capture_ref.startswith("$input.")
+        and contracts is not None
+        and definition.contract_in is not None
+    ):
+        parts = capture_ref.split(".")
+        if len(parts) == 2:
+            from cruxible_client.contracts.shapes import contract_ref_for_identity
+
+            in_contract = contracts(contract_ref_for_identity(definition.contract_in.target))
+            if in_contract is not None and parts[1] in in_contract.fields:
+                ftype = in_contract.fields[parts[1]].type
+                if isinstance(ftype, ListType):
+                    ftype = ftype.item
+                if isinstance(ftype, CaptureType) and ftype.capture_kind != ANY_CAPTURE_KIND:
+                    return ftype.capture_kind
+    return None
+
+
+def claims_evidence_admission_problems(
+    definition: ProcedureDefinition,
+    *,
+    claim_types: Callable[[str], object | None],
+    capture_contracts: Callable[[str], CaptureContractAny | None],
+    contracts: Callable[[ContractRef], Contract | None] | None = None,
+) -> tuple[tuple[str, str, str, str], ...]:
+    """Return every Claim template whose target ClaimType refuses its extracted CaptureContract.
+
+    Each entry is ``(code, node_id, element, message_with_repair)`` when a
+    ``ClaimsNode`` extracts from a statically known ``CaptureContract`` and writes
+    a ``ClaimType`` with ``evidence_requirement == 'captured'`` whose
+    ``evidence_admission_policy`` does not admit that ``CaptureContract`` for the
+    written role.
+    """
+
+    from cruxible_client.contracts.claim_types import ClaimType, effective_evidence_requirement
+    from cruxible_client.contracts.procedures.claims import ClaimsNode
+
+    problems: list[tuple[str, str, str, str]] = []
+    for node in definition.nodes:
+        if not isinstance(node, ClaimsNode):
+            continue
+        for group in node.target_groups():
+            cc_name = _claims_source_capture_contract_name(
+                definition, group.for_each, contracts=contracts
+            )
+            if cc_name is None:
+                continue
+            cc = capture_contracts(cc_name)
+            if cc is None:
+                continue
+            cc_qualified = cc.identity.qualified
+            cc_shape = getattr(cc, "shape", None)
+            elem_prefix = f"groups.{group.name}." if node.is_grouped else ""
+            for position, mapping in enumerate(group.claims):
+                ct_name = mapping.claim_type.target.name
+                ct = claim_types(ct_name)
+                if not isinstance(ct, ClaimType):
+                    continue
+                if effective_evidence_requirement(ct) != "captured":
+                    continue
+                role = mapping.role or ct.default_role
+                admitted = any(
+                    role in rule.claim_roles
+                    and rule.names_capture_contract(identity=cc_qualified, shape=cc_shape)
+                    for rule in ct.evidence_admission_policy.rules
+                )
+                if not admitted:
+                    problems.append(
+                        (
+                            LINE_CLAIM_EVIDENCE_INADMISSIBLE,
+                            node.node_id,
+                            f"{elem_prefix}claims[{position}].claim_type",
+                            f"ClaimType {ct.predicate!r} (role {role!r}) requires captured "
+                            f"evidence and does not admit CaptureContract {cc.identity.name!r} "
+                            f"produced for claims step {node.node_id!r}. Add CaptureContract "
+                            f"{cc.identity.name!r} to {ct.predicate!r}'s evidence admission "
+                            "rules, or extract from an admitted CaptureContract.",
+                        )
+                    )
+    return tuple(problems)
+
+
+_binding_secret_problem = binding_secret_problem
 
 
 def _no_fit(
@@ -1093,19 +1474,25 @@ __all__ = [
     "bound_operation_of",
     "ephemeral_line_spec_digest",
     "LINE_BINDING_BUILTIN_MISMATCH",
+    "LINE_CLAIM_EVIDENCE_INADMISSIBLE",
+    "LINE_DERIVE_OUTPUT_GRADE_MISMATCH",
     "BindingSide",
     "CaptureKindLookup",
     "SlotBindingVerdict",
     "SlotFitter",
     "SlotNeed",
     "binding_problem_repair",
+    "binding_secret_problem",
     "builtin_binding_problem",
+    "claims_evidence_admission_problems",
     "declared_kind",
     "judge_slot_binding",
     "line_binding_problem",
+    "line_derive_output_grade_problem",
     "line_slot_needs",
     "line_slots",
     "operation_spelling",
+    "procedure_derive_output_grade_problem",
     "slot_fit",
     "slot_fitter",
     "slot_needs",

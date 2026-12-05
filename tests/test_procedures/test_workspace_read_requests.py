@@ -480,3 +480,465 @@ def test_one_file_past_the_runs_byte_budget_is_refused_before_it_is_kept(
     state, counted = _run_counted(instance, root, monkeypatch)
     _budget_refusal(state)
     assert counted["reads"] == [] and counted["stores"] == []
+
+
+# -- bounded recursive ** globbing end-to-end -----------------------------------------
+
+
+def _recursive_world(
+    tmp_path: Path,
+    *,
+    glob: str = "pkg/**/*.py",
+    max_files: int = 100,
+    provider_calls: int = 100,
+    capture_bytes: int = 262_144,
+    line_budgets: dict[str, int] | None = None,
+    line_name: str = "test.read-line",
+) -> tuple[Any, Path]:
+    from cruxible_client.contracts.authoring.inputs import LineInput
+    from tests.support.operation_world import author
+
+    instance = _world(tmp_path)
+    root = tmp_path / "workspace"
+    root.mkdir(parents=True, exist_ok=True)
+    read: dict[str, Any] = {
+        "logical_source": "commerce.production.orders",
+        "glob": glob,
+        "max_files": max_files,
+    }
+    author_procedure(
+        instance,
+        procedure_spec(
+            reference_text=True,
+            procedure="test.read",
+            input={},
+            output={"documents": f"list<capture<{KIND}>>{{max_items: 1000}}"},
+            slots={"read": slot("workspace.files@1")},
+            steps=[
+                CallStep(call="doc", captures={"captures": KIND}, slot="read", input=read),
+                ProjectStep(project="out", fields={"documents": "$doc.captures"}),
+            ],
+            returns="out",
+            hard_caps=procedure_limits(provider_calls=provider_calls, capture_bytes=capture_bytes),
+        ),
+    )
+    line_payload: dict[str, Any] = {
+        "kind": "line",
+        "name": line_name,
+        "procedure_name": "test.read",
+        "bindings": {},
+        "acquisition": {},
+        "findings": {},
+        "parameters": {},
+    }
+    if line_budgets is not None:
+        line_payload["budgets"] = line_budgets
+    author(instance, LineInput.model_validate(line_payload), name=f"line-{line_name}")
+    return instance, root
+
+
+def _run_line_counted(
+    instance: Any, root: Path, monkeypatch: pytest.MonkeyPatch, *, line: str = "test.read-line"
+) -> Any:
+    from cruxible_core.documents.workspace_file import WorkspaceFileReader
+    from cruxible_core.runtime.provider_runtime import ProviderRuntimeOperator
+    from cruxible_core.service.procedures.procedure_runs import (
+        LineRunRequest,
+        service_run_playbill_line,
+    )
+    from cruxible_core.storage.material_reservations import ReservedCaptureStore
+    from tests.support.operation_world import NOW, actor
+    from tests.test_procedures.test_completeness_transfer import _Clock
+
+    counted: dict[str, list[int]] = {"reads": [], "stores": []}
+    real_read, real_store = WorkspaceFileReader.read, ReservedCaptureStore.store
+
+    def read(self: Any, *args: Any, **kwargs: Any) -> Any:
+        result = real_read(self, *args, **kwargs)
+        counted["reads"].append(result.receipt.byte_length)
+        return result
+
+    def store(self: Any, content: bytes, *args: Any, **kwargs: Any) -> Any:
+        counted["stores"].append(len(content))
+        return real_store(self, content, *args, **kwargs)
+
+    monkeypatch.setattr(WorkspaceFileReader, "read", read)
+    monkeypatch.setattr(ReservedCaptureStore, "store", store)
+    state = service_run_playbill_line(
+        instance,
+        path_identity_digest=line,
+        request=LineRunRequest(line=line),
+        actor_context=actor().model_copy(update={"timestamp": NOW}),
+        caller_rung=2,
+        daemon_clock=_Clock(NOW),
+        provider_runtime_operator=ProviderRuntimeOperator(root.parent / "state"),
+        workspace_file_reader=WorkspaceFileReader(
+            instance_id=instance.descriptor.instance_id,
+            operating_profile="local",
+            attached_roots=(root,),
+            managed_roots=(instance.root,),
+        ),
+    )
+    return state, counted
+
+
+def _nested_repo_paths() -> tuple[str, ...]:
+    """36 nested Python modules spanning zero intermediate dirs and multi-depth subpackages."""
+
+    paths = [
+        *(f"pkg/root_{i:02d}.py" for i in range(6)),
+        *(f"pkg/middleware/mw_{i:02d}.py" for i in range(6)),
+        *(f"pkg/routing/route_{i:02d}.py" for i in range(6)),
+        *(f"pkg/schemas/schema_{i:02d}.py" for i in range(6)),
+        *(f"pkg/testing/helper_{i:02d}.py" for i in range(6)),
+        *(f"pkg/routing/http/handler_{i:02d}.py" for i in range(3)),
+        *(f"pkg/schemas/v1/model_{i:02d}.py" for i in range(3)),
+    ]
+    assert len(paths) == 36
+    return tuple(sorted(paths, key=lambda item: item.encode("utf-8")))
+
+
+def test_recursive_glob_nested_repo_preserves_per_file_accounting_and_refuses_under_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """36 nested files under ``pkg/**/*.py`` succeed with adequate budgets (36 real provider calls
+    and 36 read/invocation receipts) and refuse when the Line budget is under 36 calls."""
+
+    import os
+
+    from cruxible_client.contracts.authoring.inputs import LineInput
+    from tests.support.operation_world import author
+
+    instance, root = _recursive_world(
+        tmp_path,
+        glob="pkg/**/*.py",
+        max_files=100,
+        provider_calls=100,
+        capture_bytes=262_144,
+        line_budgets={"max_provider_calls": 40, "max_capture_bytes": 262_144},
+        line_name="test.read-ok",
+    )
+    author(
+        instance,
+        LineInput.model_validate(
+            {
+                "kind": "line",
+                "name": "test.read-under-budget",
+                "procedure_name": "test.read",
+                "bindings": {},
+                "acquisition": {},
+                "findings": {},
+                "parameters": {},
+                "budgets": {"max_provider_calls": 20, "max_capture_bytes": 262_144},
+            }
+        ),
+        name="line-under-budget",
+    )
+
+    expected = _nested_repo_paths()
+    for rel in expected:
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(f"# module {rel}\nVALUE = {rel!r}\n")
+
+    # Excluded entries must never be read or counted.
+    (root / ".git" / "hooks").mkdir(parents=True)
+    (root / ".git" / "hooks" / "pre.py").write_text("# git\n")
+    (root / ".cruxible").mkdir()
+    (root / ".cruxible" / "on_tick.py").write_text("# cruxible\n")
+    (root / "pkg" / ".venv").mkdir(parents=True)
+    (root / "pkg" / ".venv" / "dep.py").write_text("# hidden venv\n")
+    (root / "pkg" / "README.md").write_text("docs\n")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.py").write_text("# outside\n")
+    os.symlink(outside, root / "pkg" / "linked_outside")
+
+    ok_state, ok_counted = _run_line_counted(instance, root, monkeypatch, line="test.read-ok")
+    assert ok_state.status == "succeeded", ok_state.terminal
+    assert ok_state.receipt.budget.observed.provider_calls == 36
+    assert len(ok_counted["reads"]) == 36
+    assert len(ok_state.source_observations) == 36
+    ordered_obs = sorted(
+        ok_state.source_observations,
+        key=lambda obs: int((obs.field or "").split("/")[1]),
+    )
+    observed_paths = tuple(
+        obs.source_read_receipt.relative_path
+        for obs in ordered_obs
+        if obs.source_read_receipt is not None
+    )
+    assert observed_paths == expected
+    assert isinstance(ok_state.result, dict)
+    assert tuple(ok_state.result["documents"]) == tuple(obs.capture_digest for obs in ordered_obs)
+    assert len({obs.source_read_receipt_digest for obs in ordered_obs}) == 36
+    assert len({obs.invocation_receipt_digest for obs in ordered_obs}) == 36
+    assert len({obs.capture_digest for obs in ordered_obs}) == 36
+
+    # Under-budget Line (20 calls for 36 files) refuses truthfully on max_provider_calls.
+    refused_state, _ = _run_line_counted(instance, root, monkeypatch, line="test.read-under-budget")
+    assert refused_state.status != "succeeded", refused_state
+    assert "max_provider_calls" in str(refused_state.terminal.model_dump(mode="json"))
+    assert refused_state.receipt.budget.observed.provider_calls == 20
+
+
+@pytest.mark.parametrize(
+    ("overflow_kind", "expected_path_class", "expected_message_part"),
+    [
+        ("glob_over_cap", "glob_over_cap", "matches more than"),
+        ("glob_depth_limit", "glob_scan_budget", "directory levels"),
+        ("glob_scan_budget", "glob_scan_budget", "directory entries"),
+    ],
+)
+def test_recursive_glob_overflow_refuses_before_any_member_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    overflow_kind: str,
+    expected_path_class: str,
+    expected_message_part: str,
+) -> None:
+    """Over-cap, depth-limit and scan-budget overflows all refuse before reading any file."""
+
+    import cruxible_core.documents.workspace_file as workspace_module
+
+    max_files = 5 if overflow_kind == "glob_over_cap" else 100
+    instance, root = _recursive_world(tmp_path, glob="pkg/**/*.py", max_files=max_files)
+
+    if overflow_kind == "glob_over_cap":
+        for index in range(8):
+            target = root / "pkg" / f"sub{index % 3}" / f"f{index}.py"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(f"# {index}\n")
+    elif overflow_kind == "glob_depth_limit":
+        cursor = root / "pkg"
+        for level in range(workspace_module.MAX_GLOB_DEPTH):
+            cursor = cursor / f"d{level:02d}"
+        cursor.mkdir(parents=True)
+        (root / "pkg" / "shallow.py").write_text("# shallow\n")
+        (cursor / "too_deep.py").write_text("# too deep\n")
+    else:
+        monkeypatch.setattr(workspace_module, "MAX_GLOB_SCAN_ENTRIES", 10)
+        for index in range(15):
+            target = root / "pkg" / f"d{index % 3}" / f"item{index}.txt"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("x")
+        (root / "pkg" / "shallow.py").write_text("# shallow\n")
+
+    state, counted = _run_line_counted(instance, root, monkeypatch)
+    assert state.status == "node_refused", state
+    terminal = state.terminal.model_dump(mode="json")
+    assert terminal["code"] == "workspace_file_read_refused", terminal
+    assert terminal["details"]["path_class"] == expected_path_class, terminal
+    assert expected_message_part in terminal["message"], terminal
+    assert counted["reads"] == []
+    assert counted["stores"] == []
+    assert state.receipt.budget.observed.provider_calls == 0
+
+
+def test_recursive_glob_stops_at_run_capture_byte_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Aggregate Capture byte cap applies across nested matches and stores nothing on refusal."""
+
+    instance, root = _recursive_world(tmp_path, glob="pkg/**/*.json", capture_bytes=7000)
+    for rel in (
+        "pkg/0.json",
+        "pkg/a/1.json",
+        "pkg/a/deep/2.json",
+        "pkg/b/3.json",
+        "pkg/b/4.json",
+    ):
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text('{"v": "' + "x" * 2990 + '"}')
+
+    state, counted = _run_line_counted(instance, root, monkeypatch)
+    _budget_refusal(state)
+    assert len(counted["reads"]) == 2 and sum(counted["reads"]) <= 7000
+    assert counted["stores"] == []
+
+
+def test_recursive_glob_skips_dir_symlinks_drops_leaf_symlinks_and_marks_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Directory symlinks are never traversed; matching leaf symlinks refuse and mark incomplete."""
+
+    import os
+
+    instance, root = _recursive_world(tmp_path, glob="pkg/**/*.py")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.py").write_text("# outside secret\n")
+    (root / "pkg" / "sub").mkdir(parents=True)
+    (root / "pkg" / "a.py").write_text("# a\n")
+    (root / "pkg" / "sub" / "b.py").write_text("# b\n")
+    os.symlink(outside, root / "pkg" / "dir_link")
+    os.symlink(outside / "secret.py", root / "pkg" / "sub" / "file_link.py")
+
+    state, counted = _run_line_counted(instance, root, monkeypatch)
+    assert state.status == "succeeded", state.terminal
+    assert len(counted["reads"]) == 2
+    assert state.receipt.budget.observed.provider_calls == 2
+    observed_paths = tuple(
+        obs.source_read_receipt.relative_path
+        for obs in state.source_observations
+        if obs.source_read_receipt is not None
+    )
+    assert observed_paths == ("pkg/a.py", "pkg/sub/b.py")
+    assert state.completeness is not None and not state.completeness.complete
+
+
+def test_recursive_glob_cannot_prove_absence_and_retires_nothing(tmp_path: Path) -> None:
+    """An extract over a recursive ``workspace.files@1`` glob never judges absence."""
+
+    import json
+
+    from cruxible_client.contracts.authoring.inputs import QueryDefinitionInput
+    from cruxible_client.contracts.query.authored import QuerySpecInput
+    from tests.core_support._identity_support import accept_tree
+    from tests.support.operation_world import author
+    from tests.support.procedures import contract_files
+    from tests.test_pilot.support import KEV, KEV_ROW, WATCH_ROW, pilot_records
+    from tests.test_procedures.test_claims_terminal import (
+        KIND as VULN_KIND,
+    )
+    from tests.test_procedures.test_claims_terminal import (
+        activate,
+        candidate_claims,
+        claim_type,
+        claims_world,
+        install,
+        run,
+    )
+
+    types = (
+        claim_type(KEV + "listed", "bool"),
+        claim_type(KEV + "date_added", "date"),
+        claim_type(KEV + "due_date", "date"),
+        claim_type(KEV + "ransomware_use", "enum[known, unknown]"),
+    )
+    cve_a, cve_b = "CVE-2026-0001", "CVE-2026-0002"
+    instance, root = claims_world(
+        tmp_path,
+        {"entries": [{"id": cve_a}, {"id": cve_b}]},
+        types=types,
+        rows=KEV_ROW,
+        records=pilot_records(True, KEV_ROW),
+    )
+    accept_tree(instance, contract_files(WATCH_ROW), name="watch-row")
+    author(
+        instance,
+        QueryDefinitionInput(
+            kind="query_definition",
+            query_definition=QuerySpecInput.model_validate(
+                {
+                    "query": "security.watched-vulnerabilities",
+                    "from": {"v": VULN_KIND},
+                    "row": WATCH_ROW.ref.spelling,
+                    "fields": ["v.subject_kind", "v.subject_id", "v.cve_id"],
+                }
+            ),
+        ),
+        name="watched-query",
+    )
+
+    spec = procedure_spec(
+        "security.kev-recursive-glob",
+        reference_text=True,
+        input={},
+        output={},
+        slots={"fetch": {"capability": "workspace.files@1"}},
+        hard_caps=procedure_limits(provider_calls=16, capture_bytes=65536, read_rows=500),
+        steps=[
+            {
+                "call": "catalog",
+                "slot": "fetch",
+                "captures": {"captures": "test.orders-v1"},
+                "input": {
+                    "logical_source": "cisa.kev.catalog",
+                    "glob": "feeds/**/*.json",
+                    "max_files": 10,
+                },
+            },
+            {"read": "watched", "query": "security.watched-vulnerabilities"},
+            {
+                "extract": "entries",
+                "capture": "$steps.catalog.captures",
+                "records": "vulnerabilities_all",
+                "duplicates": "refuse_key",
+            },
+            {
+                "id": "write",
+                "for_each": "$steps.entries.records",
+                "subject": {"kind": VULN_KIND, "key": {"cve_id": "$item.key.cve_id"}},
+                "expect": "$steps.watched.rows",
+                "claims": [
+                    {
+                        "type": KEV + "listed",
+                        "value": True,
+                        "when_absent": "mirror",
+                        "rationale": "Listed in nested KEV feed.",
+                    }
+                ],
+            },
+        ],
+    )
+    install(instance, spec, parameters={})
+
+    def write_feed(rel: str, cves: list[str]) -> None:
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "vulnerabilities": [
+                {
+                    "cveID": cve,
+                    "dateAdded": "2026-01-01",
+                    "dueDate": "2026-02-01",
+                    "knownRansomwareCampaignUse": "Known",
+                }
+                for cve in cves
+            ]
+        }
+        target.write_text(json.dumps(payload))
+
+    write_feed("feeds/root.json", [cve_a])
+    write_feed("feeds/sub/nested.json", [cve_b])
+
+    first = run(instance, root)
+    assert first.status == "succeeded", first.terminal
+    activate(instance, first)
+
+    # Remove the nested file: recursive glob never proves absence, so nothing retires.
+    (root / "feeds" / "sub" / "nested.json").unlink()
+    second = run(instance, root, minute=1)
+    assert second.status == "succeeded", second.terminal
+    assert second.completeness is not None and not second.completeness.complete
+    second_incomplete = [f for f in second.findings if f.kind == "incomplete_source"]
+    assert any(
+        reason.kind == "glob_enumeration"
+        for finding in second_incomplete
+        for reason in finding.incomplete_reasons
+    ), second.findings
+    second_claims = (
+        candidate_claims(instance, second)
+        if second.terminal_egress and second.terminal_egress[0].proposal_id is not None
+        else []
+    )
+    assert not any(c.lifecycle.state == "retired" for c in second_claims)
+
+    # Remove the remaining zero-depth file too (empty recursive glob): still retires nothing.
+    (root / "feeds" / "root.json").unlink()
+    third = run(instance, root, minute=2)
+    assert third.status == "succeeded", third.terminal
+    third_incomplete = [f for f in third.findings if f.kind == "incomplete_source"]
+    assert any(
+        reason.kind == "glob_enumeration"
+        for finding in third_incomplete
+        for reason in finding.incomplete_reasons
+    ), third.findings
+    third_claims = (
+        candidate_claims(instance, third)
+        if third.terminal_egress and third.terminal_egress[0].proposal_id is not None
+        else []
+    )
+    assert not any(c.lifecycle.state == "retired" for c in third_claims)

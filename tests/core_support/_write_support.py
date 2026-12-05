@@ -221,10 +221,20 @@ def report_evidence(workspace: Path, anchor: str) -> dict[str, Any]:
 def cited_captures(instance: PlaybillInstance, claim: str) -> set[str]:
     """The digests of the Captures an accepted Claim cites (a revision keeps its predecessor's)."""
 
-    with instance.bind_accepted_projection(instance.accepted_coordinate()) as projection:
+    from cruxible_client.contracts.claim_handles import CLAIM_FULL_RE
+    from cruxible_core.service.claims.claim_refs import resolve_claim_ref
+
+    coord = instance.accepted_coordinate()
+    bare = claim.removeprefix("Claim:")
+    full = (
+        bare
+        if CLAIM_FULL_RE.fullmatch(bare)
+        else resolve_claim_ref(instance, coord, claim, require_live=False).claim_id
+    )
+    with instance.bind_accepted_projection(coord) as projection:
         rows = projection.typed.connection.execute(
             "SELECT capture_digest FROM citation_uses WHERE owner_kind='Claim' AND owner_key=?",
-            (f"Claim:{claim}",),
+            (f"Claim:{full}",),
         ).fetchall()
     return {str(row[0]) for row in rows}
 

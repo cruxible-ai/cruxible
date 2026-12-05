@@ -22,7 +22,11 @@ from pydantic import (
 
 from cruxible_client.contracts import ProviderLaneUnavailableCode
 from cruxible_client.contracts.artifacts import ArtifactPin
-from cruxible_client.contracts.provider_execution import VerifiedProviderBinding
+from cruxible_client.contracts.provider_execution import (
+    ProviderSecretResolutionPlan,
+    VerifiedProviderBinding,
+)
+from cruxible_client.contracts.provider_operations import LineSecretRef
 from cruxible_client.contracts.provider_registration import DeclaredOperation
 from cruxible_client.contracts.providers import AcceptedProvider
 from cruxible_core.providers.builtin_runtime import (
@@ -60,7 +64,7 @@ from cruxible_core.runtime.instance import PlaybillInstance
 from cruxible_core.storage.preview_fence import refuse_write_while_previewing
 
 PROVIDER_RUNTIME_CONFIG_PATH = Path("daemon/provider-runtime.json")
-DEFAULT_UPLOAD_MAX_BYTES = 8 * 1024 * 1024
+DEFAULT_UPLOAD_MAX_BYTES = 16 * 1024 * 1024
 MAX_UPLOAD_MAX_BYTES = 1024 * 1024 * 1024
 DEFAULT_UPLOAD_SESSION_SECONDS = 3_600.0
 DEFAULT_UPLOAD_MAX_OPEN_SESSIONS = 8
@@ -411,7 +415,8 @@ class ProviderRuntimeOperator:
         if "secret store" in selected:
             try:
                 secret_store = FileProviderSecretStore(
-                    self.state_root / "daemon" / "provider-secrets"
+                    self.state_root / "daemon" / "provider-secrets",
+                    anchor=self.state_root,
                 )
                 self.secret_store = secret_store
                 self.secret_resolvers = ProviderSecretResolverRegistry(
@@ -810,6 +815,33 @@ class ProviderRuntimeOperator:
             "no_compatible_artifact",
             "No operator deployment matches the accepted Line environment closure.",
         )
+
+    def admit_secret_plan(
+        self,
+        slot_secrets: Mapping[str, LineSecretRef],
+    ) -> ProviderSecretResolutionPlan:
+        """Resolve logical secret slot bindings to active local custody epochs at admission."""
+
+        if not slot_secrets:
+            return ProviderSecretResolutionPlan()
+        with self._lock:
+            self._lazy_rearm_locked()
+            if self.unavailable_reason is not None:
+                raise self.lane_refusal()
+            resolvers = self.secret_resolvers
+        return resolvers.build_plan(slot_secrets)
+
+    def validate_secret_plan(self, plan: ProviderSecretResolutionPlan) -> None:
+        """Verify an already-admitted secret plan remains available in local custody."""
+
+        if not plan.references:
+            return
+        with self._lock:
+            self._lazy_rearm_locked()
+            if self.unavailable_reason is not None:
+                raise self.lane_refusal()
+            resolvers = self.secret_resolvers
+        resolvers.validate_plan(plan, check_availability=True)
 
     def lane_refusal(self) -> ProviderLocalRuntimeRefused:
         """The refusal a Provider-backed operation carries while the lane is down.

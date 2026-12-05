@@ -1411,7 +1411,7 @@ def _readmit(
             source_proposal_id=proposal_id, coordinate=recompiled.coordinate
         )
         if recompiled.proposal is None:
-            return PlaybillProposalReadmitResultV1(
+            result = PlaybillProposalReadmitResultV1(
                 status="already_live",
                 source_proposal_id=proposal_id,
                 operation_digest=link.operation_digest,
@@ -1419,29 +1419,54 @@ def _readmit(
                 accepted_coordinate=recompiled.coordinate,
                 reobservations_refused=recompiled.reobservations_refused,
             )
-        return PlaybillProposalReadmitResultV1(
-            source_proposal_id=proposal_id,
-            operation_digest=link.operation_digest,
-            proposal=ProposalInspection(
-                status="would_propose" if mode.previewing else "admitted",
-                proposal=recompiled.proposal,
-                accepted_coordinate=recompiled.coordinate,
-            ),
-            reobservations_refused=recompiled.reobservations_refused,
-        )
-    if exact_bytes_cannot_rebase(source):
+        else:
+            result = PlaybillProposalReadmitResultV1(
+                source_proposal_id=proposal_id,
+                operation_digest=link.operation_digest,
+                proposal=ProposalInspection(
+                    status="would_propose" if mode.previewing else "admitted",
+                    proposal=recompiled.proposal,
+                    accepted_coordinate=recompiled.coordinate,
+                ),
+                reobservations_refused=recompiled.reobservations_refused,
+            )
+    elif exact_bytes_cannot_rebase(source):
         raise requires_resubmission(source, instance)
-    if landing and not mode.previewing:
+    elif landing and not mode.previewing:
         landed = land_exact_bytes(instance, source, mode=mode, triggered_by=actor_id)
         assert isinstance(landed, ProposalResult)
         link = landed.admission.readmits
         assert link is not None
-        return PlaybillProposalReadmitResultV1(
+        result = PlaybillProposalReadmitResultV1(
             source_proposal_id=proposal_id,
             operation_digest=link.operation_digest,
             proposal=ProposalInspection(proposal=landed, accepted_coordinate=link.coordinate),
         )
-    return _readmit_exact_bytes(instance, mode, source, proposal_id=proposal_id, actor_id=actor_id)
+    else:
+        result = _readmit_exact_bytes(
+            instance, mode, source, proposal_id=proposal_id, actor_id=actor_id
+        )
+    if not mode.previewing:
+        from cruxible_core.service.procedures.line_dispatch import reconcile_proposal_obligations
+
+        if result.status == "already_live":
+            reconcile_proposal_obligations(
+                instance,
+                proposal_id,
+                known_state="settled",
+                known_note="already_live",
+            )
+        elif (
+            result.proposal is not None
+            and isinstance(result.proposal.proposal, ProposalResult)
+            and result.proposal.proposal.admission is not None
+        ):
+            reconcile_proposal_obligations(
+                instance,
+                proposal_id,
+                replacement_proposal_id=result.proposal.proposal.admission.proposal_id,
+            )
+    return result
 
 
 def holds_claim_type_closure(source: ProposalResult) -> bool:
@@ -2190,6 +2215,14 @@ def _close_once(
             # that won: this one, a competing one, or none.
             instance.refusal_index().settle_close(instance, record.proposal_id)
     _end_closed_intent(instance, record.proposal_id)
+    from cruxible_core.service.procedures.line_dispatch import reconcile_proposal_obligations
+
+    reconcile_proposal_obligations(
+        instance,
+        record.proposal_id,
+        known_state="reviewed",
+        known_note=record.reason or record.kind,
+    )
     # Release local closed-candidate roots even without a configured mirror.
     instance.advertise_workspace()
     instance.request_ledger_mirror()

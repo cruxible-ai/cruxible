@@ -94,12 +94,18 @@ cruxible-mcp = "cruxible_core.entrypoints:mcp"
 # The daemon launches only via `cruxible server start`; there is no separate
 # `cruxible-server` console-script (removed in wi-server-cli-verb-consistency).
 
+[project.entry-points."cruxible.publisher"]
+provider_file = "cruxible_core.cli.provider_publish:publish_provider_file"
+
 [project.urls]
 Homepage = "https://cruxible.ai"
 Documentation = "https://docs.cruxible.ai"
 Repository = "https://github.com/cruxible-ai/cruxible"
 Issues = "https://github.com/cruxible-ai/cruxible/issues"
 Changelog = "https://github.com/cruxible-ai/cruxible/blob/main/CHANGELOG.md"
+
+[tool.hatch.build.hooks.custom]
+path = "hatch_build.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/cruxible_core"]
@@ -117,10 +123,68 @@ artifacts = ["src/cruxible_core/console_dist/**"]
 "skills/automate-state" = "cruxible_core/bundled_skills/automate-state"
 "skills/adopt-kit" = "cruxible_core/bundled_skills/adopt-kit"
 "skills/review-state" = "cruxible_core/bundled_skills/review-state"
+# The 23 git-tracked user Markdown docs plus the Python SDK reference ship as
+# plain Markdown files inside the wheel (exposed via cruxible_core.bundled_docs
+# for local grep/rg). Explicitly enumerated so untracked docs/dev/ notes and
+# docs/assets/ never enter the wheel.
+"docs/architecture.md" = "cruxible_core/bundled_docs/architecture.md"
+"docs/asking-questions.md" = "cruxible_core/bundled_docs/asking-questions.md"
+"docs/building-team-knowledge.md" = "cruxible_core/bundled_docs/building-team-knowledge.md"
+"docs/cli-reference.md" = "cruxible_core/bundled_docs/cli-reference.md"
+"docs/concepts.md" = "cruxible_core/bundled_docs/concepts.md"
+"docs/data-and-network.md" = "cruxible_core/bundled_docs/data-and-network.md"
+"docs/documents-and-notes.md" = "cruxible_core/bundled_docs/documents-and-notes.md"
+"docs/evidence-and-admission.md" = "cruxible_core/bundled_docs/evidence-and-admission.md"
+"docs/evolving-your-vocabulary.md" = "cruxible_core/bundled_docs/evolving-your-vocabulary.md"
+"docs/for-ai-agents.md" = "cruxible_core/bundled_docs/for-ai-agents.md"
+"docs/hosted-runtime-image.md" = "cruxible_core/bundled_docs/hosted-runtime-image.md"
+"docs/index.md" = "cruxible_core/bundled_docs/index.md"
+"docs/iot-fleet-walkthrough.md" = "cruxible_core/bundled_docs/iot-fleet-walkthrough.md"
+"docs/isolated-deployment.md" = "cruxible_core/bundled_docs/isolated-deployment.md"
+"docs/keeping-knowledge-current.md" = "cruxible_core/bundled_docs/keeping-knowledge-current.md"
+"docs/kits.md" = "cruxible_core/bundled_docs/kits.md"
+"docs/lines-and-automation.md" = "cruxible_core/bundled_docs/lines-and-automation.md"
+"docs/mcp-tools.md" = "cruxible_core/bundled_docs/mcp-tools.md"
+"docs/project-state-walkthrough.md" = "cruxible_core/bundled_docs/project-state-walkthrough.md"
+"docs/quickstart.md" = "cruxible_core/bundled_docs/quickstart.md"
+"docs/review-and-governance.md" = "cruxible_core/bundled_docs/review-and-governance.md"
+"docs/security-walkthrough.md" = "cruxible_core/bundled_docs/security-walkthrough.md"
+"docs/upgrading.md" = "cruxible_core/bundled_docs/upgrading.md"
+"packages/cruxible-client/README.md" = "cruxible_core/bundled_docs/python-sdk.md"
 
 [tool.hatch.build.targets.sdist]
 # `uv build` makes the wheel from the sdist, so the sdist must carry it too.
 artifacts = ["src/cruxible_core/console_dist/**"]
+# Exclude everything under docs/ by default so docs/dev/, docs/assets/, and any
+# local scratch files never leak into the sdist; force-include only the 23
+# tracked user Markdown docs and Python SDK README below.
+exclude = ["/docs/**"]
+
+[tool.hatch.build.targets.sdist.force-include]
+"docs/architecture.md" = "docs/architecture.md"
+"docs/asking-questions.md" = "docs/asking-questions.md"
+"docs/building-team-knowledge.md" = "docs/building-team-knowledge.md"
+"docs/cli-reference.md" = "docs/cli-reference.md"
+"docs/concepts.md" = "docs/concepts.md"
+"docs/data-and-network.md" = "docs/data-and-network.md"
+"docs/documents-and-notes.md" = "docs/documents-and-notes.md"
+"docs/evidence-and-admission.md" = "docs/evidence-and-admission.md"
+"docs/evolving-your-vocabulary.md" = "docs/evolving-your-vocabulary.md"
+"docs/for-ai-agents.md" = "docs/for-ai-agents.md"
+"docs/hosted-runtime-image.md" = "docs/hosted-runtime-image.md"
+"docs/index.md" = "docs/index.md"
+"docs/iot-fleet-walkthrough.md" = "docs/iot-fleet-walkthrough.md"
+"docs/isolated-deployment.md" = "docs/isolated-deployment.md"
+"docs/keeping-knowledge-current.md" = "docs/keeping-knowledge-current.md"
+"docs/kits.md" = "docs/kits.md"
+"docs/lines-and-automation.md" = "docs/lines-and-automation.md"
+"docs/mcp-tools.md" = "docs/mcp-tools.md"
+"docs/project-state-walkthrough.md" = "docs/project-state-walkthrough.md"
+"docs/quickstart.md" = "docs/quickstart.md"
+"docs/review-and-governance.md" = "docs/review-and-governance.md"
+"docs/security-walkthrough.md" = "docs/security-walkthrough.md"
+"docs/upgrading.md" = "docs/upgrading.md"
+"packages/cruxible-client/README.md" = "packages/cruxible-client/README.md"
 
 [tool.uv.workspace]
 members = ["packages/cruxible-client"]

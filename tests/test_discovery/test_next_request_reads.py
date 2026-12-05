@@ -119,7 +119,9 @@ def test_retired_population_preserves_complete_next_result(
     retired_row = next(
         item for item in optimized.items if item.reason == "projection_backing_stale"
     )
-    assert retired_row.detail["retired_backings"] == [backing.identity.qualified]
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
+    assert retired_row.detail["retired_backings"] == [short_claim_id(backing.identity.qualified)]
     _uncached_folds(monkeypatch)
     assert playbill_next.service_playbill_next(instance, request=request) == optimized
 
@@ -307,7 +309,7 @@ def test_summary_bounds_rows_to_the_first_three_problems(
     )
     monkeypatch.setattr(playbill_next, "_next_queue", lambda *a, **kw: replace(queue, items=items))
     summary = playbill_next.summarize_playbill_next(instance, request=request)
-    assert summary.items == items[:3]
+    assert [item.subject_identity for item in summary.items] == ["0", "1", "2"]
     assert summary.total_items == len(items)
 
 

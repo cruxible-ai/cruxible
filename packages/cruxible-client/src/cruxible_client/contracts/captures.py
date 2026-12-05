@@ -23,6 +23,27 @@ from pydantic import (
     model_validator,
 )
 
+from cruxible_client.contracts._capture_decodings import (
+    DERIVED_CAPTURE_DECODINGS as DERIVED_CAPTURE_DECODINGS,
+)
+from cruxible_client.contracts._capture_decodings import (
+    MAX_DECODED_BYTES as MAX_DECODED_BYTES,
+)
+from cruxible_client.contracts._capture_decodings import (
+    MAX_DECODED_DEPTH as MAX_DECODED_DEPTH,
+)
+from cruxible_client.contracts._capture_decodings import (
+    MAX_DECODED_RECORDS as MAX_DECODED_RECORDS,
+)
+from cruxible_client.contracts._capture_decodings import (
+    CaptureCsvDecoding as CaptureCsvDecoding,
+)
+from cruxible_client.contracts._capture_decodings import (
+    CaptureDecoding as CaptureDecoding,
+)
+from cruxible_client.contracts._capture_decodings import (
+    CaptureDecodingLimits as CaptureDecodingLimits,
+)
 from cruxible_client.contracts.artifacts import (
     ArtifactIdentity,
     ArtifactLifecycle,
@@ -41,6 +62,13 @@ from cruxible_client.contracts.canonical import (
     typed_digest,
 )
 from cruxible_client.contracts.capture_erasure import CaptureErasureRecord, RecordedCaptureErasure
+from cruxible_client.contracts.capture_layouts import (
+    LAYOUT_SUCCESSION_BREAK,
+    CaptureLayout,
+    evaluate_layout_law,
+    layout_succession_message,
+    layout_successor_break,
+)
 from cruxible_client.contracts.cas_contracts import (
     BodyAccessContext,
     CasObjectMetadata,
@@ -124,6 +152,11 @@ FOREIGN_SOURCE_REPLAY_POLICY = "playbill.external.retained-selection-replay-v1"
 FOREIGN_SOURCE_SUBJECT_MAPPING = "playbill.external.claim-statement-span-v1"
 FOREIGN_SOURCE_MAX_BYTES = 1024 * 1024
 
+SNAPSHOT_SOURCE_CONTRACT_PREFIX = "cruxible.snapshot-source."
+SNAPSHOT_SOURCE_COORDINATE_TYPE = "snapshot-source-v1"
+SNAPSHOT_SOURCE_SELECTOR_TYPE = "snapshot-source-span-v1"
+SNAPSHOT_SOURCE_MAX_BYTES = 16 * 1024 * 1024
+
 
 class CaptureFormatError(FormatError):
     """A Capture contract/envelope or its canonical location is invalid."""
@@ -200,50 +233,6 @@ class CaptureRetentionErasurePolicy(_StrictCaptureModel):
                 "authorized erasure requires exactly one registered erasure-rule digest; "
                 "build the contract with authorize_erasure(contract)"
             )
-        return self
-
-
-#: The most bytes, nesting depth and records any decoding may declare.
-MAX_DECODED_BYTES = 1 << 34
-MAX_DECODED_DEPTH = 256
-MAX_DECODED_RECORDS = 10_000_000
-
-
-class CaptureDecodingLimits(_StrictCaptureModel):
-    """What decoding one Capture of this kind may produce before it refuses."""
-
-    decoded_bytes: int = Field(ge=1, le=MAX_DECODED_BYTES)
-    depth: int = Field(ge=1, le=MAX_DECODED_DEPTH)
-    records: int = Field(ge=1, le=MAX_DECODED_RECORDS)
-
-
-class CaptureCsvDecoding(_StrictCaptureModel):
-    """How a CSV Capture is read: an optional comment prefix and a header row."""
-
-    comment_prefix: str | None = Field(
-        default=None, min_length=1, max_length=8, exclude_if=lambda value: value is None
-    )
-    header: bool = True
-
-
-class CaptureDecoding(_StrictCaptureModel):
-    """How the bytes of a Capture of this kind decode, for an ``extract`` that reads them.
-
-    ``format`` names the decoded shape, ``encoding`` the transfer encoding the
-    bytes carry (gzip is decoded as a stream, never past ``limits.decoded_bytes``),
-    ``csv`` the CSV dialect when ``format`` is ``csv``. It is accepted state:
-    core decodes with exactly these declarations, and nothing else adapts them.
-    """
-
-    format: Literal["json", "csv", "text", "bytes"]
-    encoding: Literal["identity", "gzip"] = "identity"
-    csv: CaptureCsvDecoding | None = Field(default=None, exclude_if=lambda value: value is None)
-    limits: CaptureDecodingLimits
-
-    @model_validator(mode="after")
-    def _dialect(self) -> CaptureDecoding:
-        if (self.format == "csv") != (self.csv is not None):
-            raise ValueError("a csv decoding declares its csv dialect, and only csv does")
         return self
 
 
@@ -370,20 +359,6 @@ class CaptureContractComponents(_StrictCaptureModel):
 DERIVED_CAPTURE_SHAPES: frozenset[str] = frozenset(
     {"procedure_output", "http_response", "foreign_span"}
 )
-#: The decodings a derived CaptureKind may declare (D-R37 e1): extract reads them.
-DERIVED_CAPTURE_DECODINGS: frozenset[str] = frozenset({"json", "csv"})
-
-# The layout module reads the decoding models above, and the kinds below carry a
-# layout: it is imported here, once those names exist and before any kind model is
-# built. The package's ``__init__`` imports this module first, so the layout module
-# never starts before it.
-from cruxible_client.contracts.capture_layouts import (  # noqa: E402
-    LAYOUT_SUCCESSION_BREAK,
-    CaptureLayout,
-    evaluate_layout_law,
-    layout_succession_message,
-    layout_successor_break,
-)
 
 
 def _derived_kind_law(grade: str, shape: str, decoding: CaptureDecoding | None) -> None:
@@ -402,7 +377,7 @@ class CaptureContract(_StrictCaptureModel):
 
     artifact_format: Literal["cruxible-capture-contract-v2"] = "cruxible-capture-contract-v2"
     identity: ArtifactIdentity
-    shape: CaptureShape | Literal["coordinator_self_source"]
+    shape: CaptureShape | Literal["coordinator_self_source", "snapshot_source"]
     replay: CaptureReplay
     components: CaptureContractComponents
     selection_budget: CaptureSelectionBudget
@@ -428,6 +403,10 @@ class CaptureContract(_StrictCaptureModel):
             raise ValueError(
                 "coordinator self-source is a reserved constant, not an authored shape"
             )
+        if self.shape == "snapshot_source" and not self.identity.name.startswith(
+            SNAPSHOT_SOURCE_CONTRACT_PREFIX
+        ):
+            raise ValueError("snapshot_source is reserved for snapshot source CaptureContracts")
         _derived_kind_law(self.epistemic_grade, self.shape, self.decoding)
         return self
 
@@ -491,7 +470,7 @@ class NamedCaptureContract(_StrictCaptureModel):
 
     artifact_format: Literal["cruxible-capture-contract-v4"] = "cruxible-capture-contract-v4"
     identity: ArtifactIdentity
-    shape: CaptureShape | Literal["coordinator_self_source"]
+    shape: CaptureShape | Literal["coordinator_self_source", "snapshot_source"]
     replay: CaptureReplay
     components: NamedCaptureComponents
     selection_budget: CaptureSelectionBudget
@@ -513,6 +492,10 @@ class NamedCaptureContract(_StrictCaptureModel):
             and self.identity.name != COORDINATOR_SELF_SOURCE_CONTRACT_ID
         ):
             raise ValueError("coordinator self-source is reserved")
+        if self.shape == "snapshot_source" and not self.identity.name.startswith(
+            SNAPSHOT_SOURCE_CONTRACT_PREFIX
+        ):
+            raise ValueError("snapshot_source is reserved for snapshot source CaptureContracts")
         _derived_kind_law(self.epistemic_grade, self.shape, self.decoding)
         capture_components(self)
         capture_retention_policy(self)
@@ -634,6 +617,7 @@ def contract_source_kinds(contract: CaptureContractAny) -> tuple[str, ...]:
         "http_response": ("external",),
         "procedure_output": ("cas",),
         "foreign_span": ("external",),
+        "snapshot_source": ("external",),
         "database_snapshot": ("external", "ledger"),
         "coordinator_self_source": ("cas",),
     }[contract.shape]
@@ -720,7 +704,7 @@ def capture_shape_components(
 def _light_builtin(
     contract: CaptureContractV1,
     *,
-    shape: CaptureShape | Literal["coordinator_self_source"],
+    shape: CaptureShape | Literal["coordinator_self_source", "snapshot_source"],
     replay: CaptureReplay,
 ) -> CaptureContract:
     return CaptureContract(
@@ -759,6 +743,7 @@ _CAPTURE_COMPONENT_PIN_NAMES: tuple[tuple[str, str], ...] = (
     ("coordinate-grammar", "playbill.database-snapshot-coordinate-v1"),
     ("coordinate-schema", "database-snapshot-v1"),
     ("coordinate-schema", FOREIGN_SOURCE_COORDINATE_TYPE),
+    ("coordinate-schema", SNAPSHOT_SOURCE_COORDINATE_TYPE),
     ("coordinate-schema", "postgres-lsn-v1"),
     ("coordinate-schema", HTTP_RESPONSE_COORDINATE_TYPE),
     ("erasure-rule", "playbill.capture-erasure-authority-v1"),
@@ -770,6 +755,7 @@ _CAPTURE_COMPONENT_PIN_NAMES: tuple[tuple[str, str], ...] = (
     ("replay-policy", COORDINATOR_SELF_SOURCE_REPLAY_POLICY),
     ("replay-policy", FOREIGN_SOURCE_REPLAY_POLICY),
     ("selector-schema", FOREIGN_SOURCE_SELECTOR_TYPE),
+    ("selector-schema", SNAPSHOT_SOURCE_SELECTOR_TYPE),
     ("selector-schema", "query-result-v1"),
     ("selector-schema", "relation-primary-key-v1"),
     ("selector-schema", "whole-response-v1"),
@@ -1061,6 +1047,90 @@ def foreign_source_capture_contract(logical_source_identity: str) -> NamedCaptur
         _light_builtin(
             foreign_source_capture_contract_v1(logical_source_identity),
             shape="foreign_span",
+            replay="attested",
+        )
+    )
+
+
+def snapshot_source_contract_id(logical_source_identity: str) -> str:
+    """Name the built-in CaptureContract governing one CAS-backed snapshot source."""
+
+    if not _CONTRACT_ID_RE.fullmatch(logical_source_identity):
+        raise CaptureFormatError("snapshot logical source identity must be canonical and lowercase")
+    contract_id = f"{SNAPSHOT_SOURCE_CONTRACT_PREFIX}{logical_source_identity}"
+    if not _CONTRACT_ID_RE.fullmatch(contract_id):
+        raise CaptureFormatError("snapshot logical source identity is not path-addressable")
+    return contract_id
+
+
+def snapshot_source_components(*, erasable: bool = True) -> CaptureContractComponents:
+    """Expanded compiler components for a built-in snapshot-source CaptureContract."""
+
+    replay_pin = capture_component_pin("replay-policy", FOREIGN_SOURCE_REPLAY_POLICY)
+    provenance_pin = capture_component_pin("provenance-rule", FOREIGN_SOURCE_PROVENANCE_RULE)
+    mapping_pin = capture_component_pin("source-subject-mapping", FOREIGN_SOURCE_SUBJECT_MAPPING)
+    pins = [replay_pin, provenance_pin, mapping_pin]
+    if erasable:
+        pins.append(_ERASURE_RULE_PIN)
+    return CaptureContractComponents(
+        coordinate_schema_pins=(
+            capture_component_pin("coordinate-schema", SNAPSHOT_SOURCE_COORDINATE_TYPE),
+        ),
+        selector_schema_pins=(
+            capture_component_pin("selector-schema", SNAPSHOT_SOURCE_SELECTOR_TYPE),
+        ),
+        commitment_canonicalizer=capture_component_pin(
+            "commitment-canonicalizer", "sha256-bytes-v1"
+        ),
+        replay_policy_digest=replay_pin.artifact_digest,
+        provenance_rule_digest=provenance_pin.artifact_digest,
+        source_subject_mapping_digest=mapping_pin.artifact_digest,
+        pins=tuple(sorted(pins, key=_pin_key)),
+    )
+
+
+def snapshot_source_capture_contract_v1(logical_source_identity: str) -> CaptureContractV1:
+    """Build the erasable CaptureContract governing one CAS-backed snapshot source."""
+
+    components = snapshot_source_components(erasable=True)
+    return CaptureContractV1(
+        identity=ArtifactIdentity(
+            kind="CaptureContract",
+            name=snapshot_source_contract_id(logical_source_identity),
+        ),
+        allowed_source_kinds=("external",),
+        logical_source_identities=(logical_source_identity,),
+        coordinate_schema_pins=components.coordinate_schema_pins,
+        selector_schema_pins=components.selector_schema_pins,
+        commitment_canonicalizer=components.commitment_canonicalizer,
+        allowed_materialization_modes=("cas",),
+        selection_budget=CaptureSelectionBudget(
+            max_bytes=SNAPSHOT_SOURCE_MAX_BYTES,
+            max_rows=1,
+            max_items=1,
+        ),
+        retention_erasure_policy=CaptureRetentionErasurePolicy(
+            body_retention="optional",
+            erasure="authorized_by_rule",
+            erasure_rule_digest=_ERASURE_RULE_PIN.artifact_digest,
+            selector_privacy="direct_allowed",
+        ),
+        replay_policy_digest=components.replay_policy_digest,
+        epistemic_grade="observed",
+        provenance_rule_digest=components.provenance_rule_digest,
+        evidence_kinds=("self_asserted",),
+        source_subject_mapping_digest=components.source_subject_mapping_digest,
+        pins=components.pins,
+    )
+
+
+def snapshot_source_capture_contract(logical_source_identity: str) -> NamedCaptureContract:
+    """Built-in erasable NamedCaptureContract for one governed snapshot source."""
+
+    return name_capture_contract(
+        _light_builtin(
+            snapshot_source_capture_contract_v1(logical_source_identity),
+            shape="snapshot_source",
             replay="attested",
         )
     )
@@ -1483,12 +1553,19 @@ def evaluate_capture_contract_law(
         isinstance(contract, CaptureContract | NamedCaptureContract)
         and contract.shape != "coordinator_self_source"
     ):
-        expected = capture_shape_components(contract.shape, contract.replay)
-        if capture_retention_policy(contract).erasure == "authorized_by_rule":
-            expected = expected.model_copy(
-                update={"pins": tuple(sorted((*expected.pins, _ERASURE_RULE_PIN), key=_pin_key))}
+        if contract.shape == "snapshot_source":
+            expected = snapshot_source_components(
+                erasable=capture_retention_policy(contract).erasure == "authorized_by_rule"
             )
-        # Built-in foreign contracts retain their original identical decomposition.
+        else:
+            expected = capture_shape_components(contract.shape, contract.replay)
+            if capture_retention_policy(contract).erasure == "authorized_by_rule":
+                expected = expected.model_copy(
+                    update={
+                        "pins": tuple(sorted((*expected.pins, _ERASURE_RULE_PIN), key=_pin_key))
+                    }
+                )
+        # Built-in foreign and snapshot contracts retain their exact decomposition.
         if capture_components(contract) != expected:
             return CaptureContractLawResult(
                 verdict="refused",
@@ -2956,6 +3033,165 @@ def build_working_selection_capture(
     )
 
 
+def build_snapshot_selection_capture(
+    *,
+    store: CaptureObjectStoreProtocol,
+    actor_id: str,
+    claim_id: str,
+    rationale: str,
+    observed_at: datetime,
+    accepted_coordinate: AcceptedCoordinate,
+    source_id: str,
+    source_content_digest: str,
+    source_byte_length: int,
+    selector: Mapping[str, object],
+    selected_bytes_digest: str,
+    accepted_contract: CaptureContractAny | None = None,
+) -> DirectCaptureBuildResult:
+    """Commit either a passage span or the whole bytes of a CAS-backed snapshot source.
+
+    Reads the full snapshot bytes once from CAS, verifies its length and (for
+    spans) slice digest, and binds both the full snapshot digest (in the source
+    coordinate) and the committed passage/whole digest (in the commitment) so
+    ``cruxible capture erase`` can destroy both together.
+    """
+
+    from cruxible_client.contracts.snapshot_selectors import (
+        SnapshotSelectionError,
+        retained_snapshot_selector,
+        verify_snapshot_selector_against_bytes,
+    )
+
+    contract: CaptureContractAny = snapshot_source_capture_contract(source_id)
+    if accepted_contract is not None:
+        if accepted_contract.identity != contract.identity:
+            raise CaptureFormatError("accepted contract is not this snapshot source's contract")
+        contract = accepted_contract
+    if not store.verify(source_content_digest):
+        raise CaptureFormatError("snapshot source content is unavailable in CAS")
+    virtual_len_fn = getattr(store, "virtual_byte_length", None)
+    virtual_len = virtual_len_fn(source_content_digest) if callable(virtual_len_fn) else None
+    if isinstance(virtual_len, int):
+        if virtual_len != source_byte_length:
+            raise CaptureFormatError("snapshot source byte length differs from CAS body")
+        if virtual_len > contract.selection_budget.max_bytes:
+            raise CaptureFormatError("snapshot source exceeds its accepted byte budget")
+        mode = selector.get("mode")
+        if mode == "whole":
+            if source_content_digest != selected_bytes_digest:
+                raise CaptureFormatError("whole snapshot selection digest differs from source body")
+            committed_digest = source_content_digest
+            committed_length = virtual_len
+        elif mode == "span":
+            start = selector.get("start_byte")
+            end = selector.get("end_byte")
+            if (
+                not isinstance(start, int)
+                or not isinstance(end, int)
+                or isinstance(start, bool)
+                or isinstance(end, bool)
+                or start < 0
+                or end <= start
+                or end > virtual_len
+            ):
+                raise CaptureFormatError(
+                    "snapshot span window is out of bounds for the snapshot body"
+                )
+            committed_digest = selected_bytes_digest
+            committed_length = end - start
+        else:
+            raise CaptureFormatError(f"unsupported snapshot selection mode: {mode!r}")
+    else:
+        source_bytes = store.read(
+            source_content_digest,
+            access=BodyAccessContext(principal_id="playbill-service", can_read_body=True),
+        )
+        if len(source_bytes) != source_byte_length:
+            raise CaptureFormatError("snapshot source byte length differs from CAS body")
+        if len(source_bytes) > contract.selection_budget.max_bytes:
+            raise CaptureFormatError("snapshot source exceeds its accepted byte budget")
+        try:
+            selected = verify_snapshot_selector_against_bytes(
+                source_bytes,
+                selector=selector,
+                selected_bytes_digest=selected_bytes_digest,
+            )
+        except SnapshotSelectionError as exc:
+            raise CaptureFormatError(f"{exc.code}: {exc}") from exc
+        mode = selector.get("mode")
+        if mode == "whole":
+            committed_digest = source_content_digest
+            committed_length = len(source_bytes)
+        else:
+            stored = store.store(selected)
+            if stored.digest != selected_bytes_digest:
+                raise CasError("snapshot span CAS digest did not reproduce")
+            committed_digest = stored.digest
+            committed_length = len(selected)
+
+    coordinate = {
+        "source_byte_length": source_byte_length,
+        "source_content_digest": source_content_digest,
+    }
+    safe_selector = retained_snapshot_selector(selector, selected_bytes_digest=committed_digest)
+    selector_payload = {"claim_id": claim_id, "snapshot_selection": safe_selector}
+    binding_digest = _direct_binding_digest(
+        actor_id=actor_id,
+        accepted_coordinate=accepted_coordinate,
+    )
+    contract_digest_value = capture_contract_digest(contract).tagged
+    receipt_digest = typed_digest(
+        Sha256Value,
+        "cruxible-snapshot-selection-capture-receipt-v1",
+        {
+            "actor_id": actor_id,
+            "claim_id": claim_id,
+            "coordinate": coordinate,
+            "observed_at": _canonical_datetime(observed_at),
+            "rationale": rationale,
+            "selected_bytes_digest": committed_digest,
+            "selector": safe_selector,
+            "source_id": source_id,
+        },
+    ).tagged
+    envelope = CaptureEnvelopeV1(
+        capture_contract_digest=contract_digest_value,
+        source=ExternalSourceReference(
+            source_identity=source_id,
+            producer_binding_digest=binding_digest,
+            coordinate_type=SNAPSHOT_SOURCE_COORDINATE_TYPE,
+            coordinate=coordinate,
+            selector_type=SNAPSHOT_SOURCE_SELECTOR_TYPE,
+            selector=selector_payload,
+            replayability="attested_only",
+        ),
+        commitment=EvidenceCommitment(
+            digest_kind="exact_bytes",
+            digest=committed_digest,
+            byte_length=committed_length,
+            materialization="cas",
+        ),
+        run_coordinate=CaptureRunCoordinateV1(
+            run_kind="provider",
+            run_id=f"snapshot-source:{claim_id.casefold()}",
+            bound_generation=accepted_coordinate.generation_root,
+            executable_identity=contract.identity,
+            executable_digest=contract_digest_value,
+        ),
+        run_receipt_digest=receipt_digest,
+        producer=ArtifactIdentity(kind="Principal", name=actor_id),
+        producer_binding_digest=binding_digest,
+        observed_at=observed_at,
+    )
+    return _store_capture_envelope(
+        store=store,
+        contract=contract,
+        envelope=envelope,
+        source_body_digest=committed_digest,
+        source_body_materialized=True,
+    )
+
+
 def _store_general_capture(
     *,
     store: CaptureObjectStoreProtocol,
@@ -3664,13 +3900,21 @@ class CaptureErasureLookupProtocol(Protocol):
 
 
 def capture_retained_body_digests(envelope: CaptureEnvelopeAny) -> tuple[str, ...]:
-    """The body objects a Capture keeps in the store: its CAS commitment and CAS source."""
+    """The body objects a Capture keeps in the store: commitment, CAS source, snapshot body."""
 
     found: list[str] = []
     if envelope.commitment.materialization == "cas":
         found.append(envelope.commitment.digest)
     if isinstance(envelope.source, CasSourceReference):
         found.append(envelope.source.content_digest)
+    if (
+        isinstance(envelope.source, ExternalSourceReference)
+        and envelope.source.coordinate_type == SNAPSHOT_SOURCE_COORDINATE_TYPE
+        and isinstance(envelope.source.coordinate, Mapping)
+    ):
+        source_digest = envelope.source.coordinate.get("source_content_digest")
+        if isinstance(source_digest, str):
+            found.append(source_digest)
     return tuple(sorted(set(found)))
 
 
@@ -4181,41 +4425,59 @@ def _verify_capture_once(
         ):
             if not store.verify(envelope.commitment.digest):
                 raise CaptureFormatError("bounded external Capture material is unavailable")
-            material = store.read(
-                envelope.commitment.digest,
-                access=BodyAccessContext(
-                    principal_id="playbill-compiler",
-                    can_read_body=True,
-                ),
-            )
-            if len(material) > contract.selection_budget.max_bytes:
-                raise CaptureFormatError("external Capture material exceeds its contract")
-            # Located own words are exact retained bytes, as their CAS form is:
-            # the commitment's length must reproduce from them too.
-            if located_self_source and len(material) != envelope.commitment.byte_length:
-                raise CaptureFormatError("Capture source byte length does not reproduce")
-            material_evidence = (
-                envelope.production_evidence if isinstance(envelope, CaptureEnvelope) else None
-            )
+            virtual_material_len: int | None = None
             if (
-                isinstance(envelope, CaptureEnvelope)
-                and isinstance(material_evidence, ProviderInvocationCaptureEvidence)
-                and is_workspace_file_signature(material_evidence.operation_signature_digest)
+                isinstance(envelope.source, ExternalSourceReference)
+                and envelope.source.coordinate_type == SNAPSHOT_SOURCE_COORDINATE_TYPE
             ):
-                if not isinstance(resolved_receipt, ProviderProducerReceiptResolution) or (
-                    resolved_receipt.source_read_receipt is None
-                ):
-                    raise CaptureFormatError("workspace.file source-read receipt is unavailable")
-                # A workspace.file Capture commits the exact bytes core read; the
-                # structuring output digested by the invocation receipt is not
-                # the material. The bytes are the read's bytes, exactly.
-                source_read = resolved_receipt.source_read_receipt
+                virtual_fn = getattr(store, "virtual_byte_length", None)
+                if callable(virtual_fn):
+                    virtual_material_len = virtual_fn(envelope.commitment.digest)
+            if isinstance(virtual_material_len, int):
+                if virtual_material_len > contract.selection_budget.max_bytes:
+                    raise CaptureFormatError("external Capture material exceeds its contract")
+                if virtual_material_len != envelope.commitment.byte_length:
+                    raise CaptureFormatError("Capture source byte length does not reproduce")
+            else:
+                material = store.read(
+                    envelope.commitment.digest,
+                    access=BodyAccessContext(
+                        principal_id="playbill-compiler",
+                        can_read_body=True,
+                    ),
+                )
+                if len(material) > contract.selection_budget.max_bytes:
+                    raise CaptureFormatError("external Capture material exceeds its contract")
+                # Located own words are exact retained bytes, as their CAS form is:
+                # the commitment's length must reproduce from them too.
+                if located_self_source and len(material) != envelope.commitment.byte_length:
+                    raise CaptureFormatError("Capture source byte length does not reproduce")
+                material_evidence = (
+                    envelope.production_evidence if isinstance(envelope, CaptureEnvelope) else None
+                )
                 if (
-                    "sha256:" + hashlib.sha256(material).hexdigest() != source_read.bytes_digest
-                    or len(material) != source_read.byte_length
-                    or envelope.commitment.digest != source_read.bytes_digest
+                    isinstance(envelope, CaptureEnvelope)
+                    and isinstance(material_evidence, ProviderInvocationCaptureEvidence)
+                    and is_workspace_file_signature(material_evidence.operation_signature_digest)
                 ):
-                    raise CaptureFormatError("workspace.file material is not the bytes core read")
+                    if not isinstance(resolved_receipt, ProviderProducerReceiptResolution) or (
+                        resolved_receipt.source_read_receipt is None
+                    ):
+                        raise CaptureFormatError(
+                            "workspace.file source-read receipt is unavailable"
+                        )
+                    # A workspace.file Capture commits the exact bytes core read; the
+                    # structuring output digested by the invocation receipt is not
+                    # the material. The bytes are the read's bytes, exactly.
+                    source_read = resolved_receipt.source_read_receipt
+                    if (
+                        "sha256:" + hashlib.sha256(material).hexdigest() != source_read.bytes_digest
+                        or len(material) != source_read.byte_length
+                        or envelope.commitment.digest != source_read.bytes_digest
+                    ):
+                        raise CaptureFormatError(
+                            "workspace.file material is not the bytes core read"
+                        )
     if isinstance(envelope.source, CasSourceReference):
         if envelope.source.content_digest != envelope.commitment.digest:
             raise CaptureFormatError("Capture CAS source differs from its commitment")
@@ -4373,6 +4635,10 @@ __all__ = [
     "FOREIGN_SOURCE_REPLAY_POLICY",
     "FOREIGN_SOURCE_SELECTOR_TYPE",
     "FOREIGN_SOURCE_SUBJECT_MAPPING",
+    "SNAPSHOT_SOURCE_CONTRACT_PREFIX",
+    "SNAPSHOT_SOURCE_COORDINATE_TYPE",
+    "SNAPSHOT_SOURCE_MAX_BYTES",
+    "SNAPSHOT_SOURCE_SELECTOR_TYPE",
     "CAPTURE_COMPONENTS",
     "CaptureProductionEvidence",
     "CaptureProductionGap",
@@ -4403,6 +4669,7 @@ __all__ = [
     "build_provider_external_capture_v2",
     "build_derived_cas_capture",
     "build_foreign_source_capture",
+    "build_snapshot_selection_capture",
     "build_working_selection_capture",
     "build_ledger_capture",
     "capture_contract_digest",
@@ -4421,6 +4688,10 @@ __all__ = [
     "capture_digest",
     "foreign_source_capture_contract",
     "foreign_source_contract_id",
+    "snapshot_source_capture_contract",
+    "snapshot_source_capture_contract_v1",
+    "snapshot_source_components",
+    "snapshot_source_contract_id",
     "capture_contract_successor_break",
     "evaluate_capture_contract_law",
     "parse_capture_contract",

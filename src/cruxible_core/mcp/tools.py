@@ -8,7 +8,7 @@ from functools import wraps
 from typing import Annotated, Any, Callable, Literal
 
 from mcp.server.fastmcp import FastMCP
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, RootModel
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, RootModel, model_validator
 from pydantic.json_schema import SkipJsonSchema, WithJsonSchema
 from typing_extensions import TypeAliasType
 
@@ -18,6 +18,7 @@ from cruxible_client.authoring.links import GuidanceLinkOutcome
 from cruxible_client.contracts.attestations import ApprovalAttestation
 from cruxible_client.contracts.authoring.models import (
     BlockDetachResult,
+    SnapshotSelectionObservation,
     WorkingSelectionObservation,
 )
 from cruxible_client.contracts.authoring_landing import AuthoringAccept
@@ -58,7 +59,11 @@ from cruxible_client.contracts.kits import (
     KitStatus,
 )
 from cruxible_client.contracts.line_inbox import compact_inbox_list
-from cruxible_client.contracts.procedures.bindings import ProcedureBindings
+from cruxible_client.contracts.procedures.bindings import (
+    ProcedureBindings,
+    ProcedureSecretBindings,
+    normalize_procedure_secret_bindings,
+)
 from cruxible_client.contracts.provider_installation import (
     ProviderCatalog,
     ProviderInstallRequest,
@@ -89,7 +94,6 @@ from cruxible_client.contracts.write import (
     CreateChange,
     CreatedSubject,
     CreateKey,
-    Evidence,
     ExpectedValue,
     FileEvidence,
     NoneValue,
@@ -100,6 +104,7 @@ from cruxible_client.contracts.write import (
     SelfEvidence,
     SetChange,
     SlotRef,
+    SnapshotEvidence,
     SubjectRef,
     SubjectTarget,
     WriteAccept,
@@ -166,6 +171,15 @@ class McpProcedureBindings(RootModel[ProcedureBindings]):
     """Provider choices keyed by the accepted Procedure's declared slot names."""
 
 
+class McpProcedureSecretBindings(RootModel[ProcedureSecretBindings]):
+    """Logical custody secret references keyed by Procedure slot, then secret slot."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize(cls, value: object) -> object:
+        return normalize_procedure_secret_bindings(value)
+
+
 def _root_aliases(rows: list[McpRootAlias] | None) -> dict[str, str] | None:
     if rows is None:
         return None
@@ -184,15 +198,35 @@ def _source_bindings(rows: list[McpSourceBinding] | None) -> dict[str, str] | No
     return result
 
 
+_MCP_OPT_STR = WithJsonSchema({"type": "string"})
+_MCP_OPT_BOOL = WithJsonSchema({"type": "boolean"})
+_MCP_OPT_STR_LIST = WithJsonSchema({"type": "array", "items": {"type": "string"}})
+
+
 class McpSectionEvidence(SectionEvidence):
     """Cite a Markdown heading path."""
 
+    kind: Annotated[Literal["section"], WithJsonSchema({"const": "section"})] = "section"
+    file: Annotated[str, _MCP_OPT_STR] = Field(default="", json_schema_extra=bare_json_schema)
+    section: Annotated[tuple[str, ...], _MCP_OPT_STR_LIST] = Field(
+        default=(), json_schema_extra=bare_json_schema
+    )
+    ref: Annotated[str | None, _MCP_OPT_STR] = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        json_schema_extra=bare_json_schema,
+    )
+    own_words: Annotated[bool | None, _MCP_OPT_BOOL] = Field(
+        default=None, json_schema_extra=bare_json_schema
+    )
     observation: SkipJsonSchema[WorkingSelectionObservation | None] = None
 
 
 class McpFileEvidence(FileEvidence):
     """Cite catalogued file text (or lines N, [START, END]); the adapter reads the file."""
 
+    kind: Annotated[Literal["file"], WithJsonSchema({"const": "file"})] = "file"
     # The docstring says what ``lines`` takes; its own schema stays bare.
     lines: Annotated[
         tuple[int, int] | None,
@@ -203,8 +237,56 @@ class McpFileEvidence(FileEvidence):
     observation: SkipJsonSchema[WorkingSelectionObservation | None] = None
 
 
+class McpSnapshotEvidence(SnapshotEvidence):
+    """Cite an external file or registered CAS snapshot Source."""
+
+    kind: Annotated[Literal["snapshot"], WithJsonSchema({"const": "snapshot"})] = "snapshot"
+    snapshot: Annotated[str | None, _MCP_OPT_STR] = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        json_schema_extra=bare_json_schema,
+    )
+    source_id: Annotated[str | None, _MCP_OPT_STR] = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        json_schema_extra=bare_json_schema,
+    )
+    anchor: Annotated[str | None, _MCP_OPT_STR] = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        json_schema_extra=bare_json_schema,
+    )
+    lines: Annotated[
+        tuple[int, int] | None,
+        WithJsonSchema({"type": ["integer", "array"], "items": {"type": "integer"}}),
+    ] = Field(
+        default=None, exclude_if=lambda value: value is None, json_schema_extra=bare_json_schema
+    )
+    section: Annotated[tuple[str, ...] | None, _MCP_OPT_STR_LIST] = Field(
+        default=None, exclude_if=lambda value: value is None, json_schema_extra=bare_json_schema
+    )
+    whole: Annotated[bool, _MCP_OPT_BOOL] = Field(
+        default=False, exclude_if=lambda value: not value, json_schema_extra=bare_json_schema
+    )
+    replace: Annotated[bool, _MCP_OPT_BOOL] = Field(
+        default=False, exclude_if=lambda value: not value, json_schema_extra=bare_json_schema
+    )
+    media_type: Annotated[str | None, _MCP_OPT_STR] = Field(
+        default=None, exclude_if=lambda value: value is None, json_schema_extra=bare_json_schema
+    )
+    observation: SkipJsonSchema[SnapshotSelectionObservation | None] = None
+
+
 _EvidenceUnion = Annotated[
-    SelfEvidence | CaptureEvidence | McpFileEvidence | ContractEvidence | McpSectionEvidence,
+    SelfEvidence
+    | CaptureEvidence
+    | McpFileEvidence
+    | ContractEvidence
+    | McpSectionEvidence
+    | McpSnapshotEvidence,
     Field(discriminator="kind"),
 ]
 _EVIDENCE_DEFAULT = "Default: the write's `because` as self evidence."
@@ -242,6 +324,9 @@ class McpSetChange(SetChange):
     role: McpRole = None
     evidence: McpEvidence = None
     expect: McpExpect = None
+    based_on: tuple[str, ...] | SkipJsonSchema[None] = Field(
+        default=None, exclude_if=lambda value: value is None, json_schema_extra=bare_json_schema
+    )
 
 
 class McpAddChange(AddChange):
@@ -251,6 +336,9 @@ class McpAddChange(AddChange):
     value: McpChangeValue
     role: McpRole = None
     evidence: McpEvidence = None
+    based_on: tuple[str, ...] | SkipJsonSchema[None] = Field(
+        default=None, exclude_if=lambda value: value is None, json_schema_extra=bare_json_schema
+    )
 
 
 class McpCreateChange(CreateChange):
@@ -259,9 +347,7 @@ class McpCreateChange(CreateChange):
     # Advertised as the value or the {field: value} mapping; parts still validate.
     key: Annotated[
         CreateKey,
-        WithJsonSchema(
-            {"anyOf": [{"type": ["string", "integer", "boolean", "object"]}, {"type": "null"}]}
-        ),
+        WithJsonSchema({"type": ["string", "integer", "boolean", "object"]}),
     ] = Field(
         default=None,
         description='One value or {field: value}; a pair end may be {"created": label}.',
@@ -273,38 +359,53 @@ class McpCreateChange(CreateChange):
 class McpRetireChange(RetireChange):
     __doc__ = RetireChange.__doc__
 
+    because: Annotated[str, Field(min_length=1)] | SkipJsonSchema[None] = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Overrides the write's because here.",
+    )
     expect: McpExpect = None
 
 
 class McpRebindChange(RebindChange):
     __doc__ = RebindChange.__doc__
 
-    target: str = Field(description="CLM-…")
+    target: Annotated[str | SlotRef, WithJsonSchema({"type": "string"})] = Field(
+        description="kind/id#field or CLM-…"
+    )
     # MCP cites file and section text only, never a fresh Capture, so the
     # Capture-wide re-bind (which needs one) is not offered here.
     from_capture: SkipJsonSchema[str | None] = None
-    citation: str | None = Field(default=None, description="Its 12+ hex; default: one of FILE.")
-    evidence: McpFileEvidence | McpSectionEvidence
+    citation: str | SkipJsonSchema[None] = Field(
+        default=None, description="Its 12+ hex; default: one of FILE."
+    )
+    evidence: McpFileEvidence | McpSectionEvidence | McpSnapshotEvidence
 
 
 #: A Subject reference whose shape the field description already gives.
 _McpSubjectRef = Annotated[SubjectRef, WithJsonSchema({"type": "string"})]
+_McpAboutSubject = Annotated[
+    SubjectRef | CreatedSubject, WithJsonSchema({"type": ["string", "object"]})
+]
 
 
 class McpAboutChange(AboutChange):
-    """A note: link a section (ref: a docs op id; or file + section) about Subjects."""
+    """Note: link a section (ref or file+section) about Subjects."""
 
-    subjects: tuple[_McpSubjectRef, ...] = Field(
+    ref: Annotated[str, Field(min_length=1)] | SkipJsonSchema[None] = Field(
+        default=None, exclude_if=lambda value: value is None, json_schema_extra=bare_json_schema
+    )
+    subjects: tuple[_McpAboutSubject, ...] = Field(
         default=(),
         max_length=64,
         exclude_if=_omit_empty,
-        description="kind/id; default: the write's subject.",
+        description='kind/id or {"created": label}; default: write subject.',
     )
     unlink: tuple[_McpSubjectRef, ...] = Field(
         default=(),
         max_length=64,
         exclude_if=_omit_empty,
-        description="kind/id; a note left with none retires.",
+        description="kind/id; empty retires note.",
     )
     observation: SkipJsonSchema[WorkingSelectionObservation | None] = None
 
@@ -372,7 +473,7 @@ def _observed_rebinds(changes: list[Any]) -> list[Any]:
 
 
 InstanceId = Annotated[
-    str | None,
+    str | SkipJsonSchema[None],
     Field(description=f"Instance; default ${MCP_INSTANCE_ENV}."),
 ]
 
@@ -616,11 +717,13 @@ def register_tools(
         changes_from: int = 0,
         definitions_from: int = 0,
         groups: bool = False,
+        include_changes: bool = True,
+        include_blast_radius: bool = True,
     ) -> contracts.ProposalReviewResponse:
-        """A proposal as a reviewer reads it: value changes with cited text, definitions.
+        """Proposal review: value changes with citations and definitions.
 
-        Page with changes_from / definitions_from (the *_next a page returns);
-        groups=true adds stored fields grouped by kind; detail=true the full review.
+        Page via changes_from/definitions_from (*_next); groups=true adds grouped
+        fields; include_changes/include_blast_radius=false trims lists; detail=true is full.
         """
         return handlers.handle_playbill_review(
             require_instance_id(instance_id),
@@ -630,6 +733,8 @@ def register_tools(
             changes_from=changes_from,
             definitions_from=definitions_from,
             groups=groups,
+            include_changes=include_changes,
+            include_blast_radius=include_blast_radius,
             summary_after=summary_after,
             summary_group=summary_group,
             rows_after=rows_after,
@@ -1049,14 +1154,17 @@ def register_tools(
     def cruxible_claim_attest(
         instance_id: InstanceId = None,
         *,
-        claim_id: str,
+        claim_id: Annotated[
+            str,
+            Field(description="kind/id#field or CLM-…"),
+        ],
         stance: Literal["support", "contradict", "unsure"],
         because: Annotated[
             str | None,
             Field(description="Your own words; cited as a self-source Capture."),
         ] = None,
         evidence: Annotated[
-            Evidence | None,
+            _EvidenceUnion | None,
             Field(
                 description=(
                     "One write evidence option: self, section (own_words), file "
@@ -1327,7 +1435,12 @@ def register_tools(
         ] = None,
         file: Annotated[
             str | None,
-            Field(description="With section: a workspace file; its Claims resting on it."),
+            Field(
+                description=(
+                    "A workspace file path or governed source_id; alone for all live Claims "
+                    "citing that file/source, or with section for one workspace section."
+                )
+            ),
         ] = None,
         section: Annotated[
             list[str] | None, Field(description="The heading path, as a list.")
@@ -1357,7 +1470,7 @@ def register_tools(
             str,
             Field(
                 description=(
-                    "Any reference you have seen: CLM-… (or a unique prefix), kind/id, "
+                    "Any reference: CLM-… (or prefix), kind/id[#field], "
                     "a predicate, ClaimType:/Document:/Procedure:/query:/"
                     "CaptureContract:<name>, Contract:/Capability:<name>[@N], "
                     "an artifact path, a proposal id or prefix, or an operational reference: "
@@ -1373,6 +1486,7 @@ def register_tools(
             "why",
             "history",
             "incoming",
+            "dependents",
             "pairs",
             "runs",
             "backlinks",
@@ -1382,16 +1496,16 @@ def register_tools(
             "body",
         ] = "summary",
         range: Annotated[
-            ByteRange | None,
+            ByteRange | SkipJsonSchema[None],
             Field(description='Byte range [start, end) of a Document body; detail="body" only.'),
         ] = None,
         at: ReadAt = None,
         evaluation_time: Annotated[
-            str | None,
+            str | SkipJsonSchema[None],
             Field(description="ISO-8601 instant verdicts are evaluated at; default now."),
         ] = None,
         limit: Annotated[
-            int | None,
+            int | SkipJsonSchema[None],
             Field(
                 ge=1,
                 le=GET_HISTORY_MAX_LIMIT,
@@ -1399,11 +1513,11 @@ def register_tools(
             ),
         ] = None,
         cursor: Annotated[
-            str | None,
+            str | SkipJsonSchema[None],
             Field(description="next_cursor of the previous page."),
         ] = None,
         field: Annotated[
-            str | None,
+            str | SkipJsonSchema[None],
             Field(description='detail="history" on a Subject: only this field\'s events.'),
         ] = None,
     ) -> GetResult:
@@ -1441,16 +1555,16 @@ def register_tools(
         ],
         because: Annotated[str, Field(description="Why; also the default evidence.")],
         evidence: Annotated[
-            _EvidenceUnion | None,
+            _EvidenceUnion | SkipJsonSchema[None],
             Field(
                 description=(
                     "Default: self evidence from because; otherwise cite a Capture, "
-                    "CaptureContract or workspace file."
+                    "CaptureContract, snapshot, or workspace file."
                 )
             ),
         ] = None,
         role: Annotated[
-            WriteRole | None,
+            WriteRole | SkipJsonSchema[None],
             Field(description="Only when the field permits more than one role."),
         ] = None,
         contend: Annotated[
@@ -1458,7 +1572,7 @@ def register_tools(
             Field(description="Contest the live value instead of replacing it."),
         ] = False,
         expect: Annotated[
-            ExpectedValue | None,
+            ExpectedValue | SkipJsonSchema[None],
             Field(
                 description=(
                     "Compare-and-set: the value you read (a list for several, [] for none); "
@@ -1467,7 +1581,7 @@ def register_tools(
             ),
         ] = None,
         based_on: Annotated[
-            list[str] | None,
+            list[str] | SkipJsonSchema[None],
             Field(description="CLM-… or kind/id#field it rests on."),
         ] = None,
         dry_run: Annotated[
@@ -1478,7 +1592,7 @@ def register_tools(
             Field(description="if_allowed: accept now when policy lets you; never: propose only."),
         ] = "if_allowed",
         at: Annotated[
-            str | None,
+            str | SkipJsonSchema[None],
             Field(
                 description=(
                     "The coordinate you read at (git oid or 12+ hex prefix); the set refuses "
@@ -1510,12 +1624,7 @@ def register_tools(
         *,
         target: Annotated[
             str | SlotRef,
-            Field(
-                description=(
-                    'CLM-…, a Subject kind/id, or {"subject", "field"} (+"value" for one '
-                    "of several)."
-                )
-            ),
+            Field(description='kind/id#field, CLM-…, kind/id, or {"subject","field"} (+"value").'),
         ],
         because: Annotated[str, Field(description="Why it ends.")],
         with_claims: Annotated[
@@ -1528,7 +1637,7 @@ def register_tools(
             ),
         ] = "was-rescinded",
         expect: Annotated[
-            ExpectedValue | None,
+            ExpectedValue | SkipJsonSchema[None],
             Field(
                 description=("Compare-and-set: the live value(s), [] for none; else slot_changed.")
             ),
@@ -1539,7 +1648,7 @@ def register_tools(
             Field(description="if_allowed: accept when policy lets you; never: propose."),
         ] = "if_allowed",
         at: Annotated[
-            str | None,
+            str | SkipJsonSchema[None],
             Field(description="The coordinate you read at."),
         ] = None,
     ) -> WriteOutcome:
@@ -1562,29 +1671,22 @@ def register_tools(
         *,
         changes: Annotated[
             list[McpChange] | SkipJsonSchema[None],
-            Field(
-                description=(
-                    'Refer to a create\'s Subject as {"created": label} in subject or value, '
-                    "in any order."
-                ),
-            ),
+            Field(description='Use {"created": label} in subject, value, or about.subjects.'),
         ] = None,
-        because: Annotated[str, Field(description="Why: the change set's rationale.")],
+        because: Annotated[str, Field(description="Rationale.")],
         docs: list[McpDocOp] | SkipJsonSchema[None] = None,
         subject: Annotated[
             str | SkipJsonSchema[None],
-            Field(description="The Subject (kind/id) of each change that names none."),
+            Field(description="Default Subject (kind/id) for changes."),
         ] = None,
-        dry_run: Annotated[
-            bool, Field(description="Run every check up to the commit; write nothing.")
-        ] = False,
+        dry_run: Annotated[bool, Field(description="Validate without committing.")] = False,
         accept: Annotated[
             WriteAccept,
-            Field(description="if_allowed: accept now when policy lets you; never: propose only."),
+            Field(description="if_allowed: accept if permitted; never: propose only."),
         ] = "if_allowed",
         at: Annotated[
             str | SkipJsonSchema[None],
-            Field(description="The coordinate you read at; default: head."),
+            Field(description="Base coordinate; default head."),
         ] = None,
     ) -> WriteOutcome:
         """Write doc sections and Claims together. Cite prose with kind=section evidence."""
@@ -1741,6 +1843,7 @@ def register_tools(
             ),
         ] = None,
         bindings: McpProcedureBindings | None = None,
+        secrets: McpProcedureSecretBindings | None = None,
         evaluation_time: str | None = None,
         at: contracts.AcceptedCoordinate | None = None,
         resolution_contract: contracts.ResolutionContractReference | None = None,
@@ -1757,6 +1860,7 @@ def register_tools(
             input=input,
             parameters=parameters,
             bindings=None if bindings is None else bindings.root,
+            secrets=None if secrets is None else secrets.root,
         )
 
     @_tool

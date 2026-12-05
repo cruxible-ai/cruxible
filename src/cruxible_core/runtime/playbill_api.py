@@ -13,7 +13,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, TypeVar, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -47,7 +47,6 @@ from cruxible_client.contracts.claim_reads import (
     ClaimReadBatchRequest,
     ClaimReadBatchResult,
 )
-from cruxible_client.contracts.claims import claim_path
 from cruxible_client.contracts.codes import normalize_code
 from cruxible_client.contracts.declared_blocks import ProjectionBlockStampAny
 from cruxible_client.contracts.documents import DocumentShell
@@ -101,7 +100,14 @@ from cruxible_client.contracts.provider_installation import (
 )
 from cruxible_client.contracts.query.definitions import query_definition_path
 from cruxible_client.contracts.repairs import RepairOperation
+from cruxible_client.contracts.repin import RepinOutcome, RepinRequest
 from cruxible_client.contracts.runbooks import RunbookPreview, RunbookRunRequest, RunbookRunResult
+from cruxible_client.contracts.sources import (
+    SourceCaptureAdmissionRequest,
+    SourceCaptureAdmissionResult,
+    SourceClass,
+    SourceListResponse,
+)
 from cruxible_client.contracts.temporal import format_datetime, utc_now
 from cruxible_client.contracts.types import (
     CompilerCoordinate,
@@ -196,6 +202,7 @@ from cruxible_core.service.authoring.lints import lint_authoring_payload
 from cruxible_core.service.authoring.projection_sync import (
     service_read_playbill_block_sync_backing,
 )
+from cruxible_core.service.authoring.repin import service_playbill_repin
 from cruxible_core.service.authoring.write_verbs import WriteCaller, service_playbill_write
 from cruxible_core.service.change_preview import (
     change_entry,
@@ -1019,11 +1026,23 @@ def playbill_kit_remove(instance_id: str, request: KitRemoveRequest) -> KitChang
 def playbill_store_body(instance_id: str, *, content_base64: str) -> contracts.CasObjectResult:
     check_permission("cruxible_body_store", instance_id=instance_id)
     _require_writer(instance_id)
+    manager = get_playbill_manager()
+    max_bytes = manager.provider_runtime_operator().config.upload_max_bytes
+    # Reject grossly oversized base64 strings before allocating the decoded bytes.
+    if len(content_base64) > ((max_bytes + 2) // 3) * 4 + 4:
+        raise DataValidationError(
+            f"Cruxible body exceeds the configured {max_bytes}-byte upload limit"
+        )
     try:
         content = base64.b64decode(content_base64, validate=True)
     except ValueError as exc:
         raise DataValidationError("Cruxible body is not canonical base64") from exc
-    result = service_store_playbill_body(get_playbill_manager().get(instance_id), content=content)
+    if len(content) > max_bytes:
+        raise DataValidationError(
+            f"Cruxible body holds {len(content)} bytes, exceeding the configured "
+            f"{max_bytes}-byte upload limit"
+        )
+    result = service_store_playbill_body(manager.get(instance_id), content=content)
     return contracts.CasObjectResult.model_validate(result.model_dump(mode="json"))
 
 
@@ -1037,11 +1056,13 @@ def playbill_capture_upload_open(
 
     check_permission("cruxible_body_store", instance_id=instance_id)
     principal_id = _actor_id(instance_id)
-    return (
-        get_playbill_manager()
-        .upload_store(instance_id)
-        .open(principal_id=principal_id, request=request, now=utc_now())
-    )
+    manager = get_playbill_manager()
+    if request.target == "cas":
+        _require_writer(instance_id)
+        store = manager.body_upload_store(instance_id)
+    else:
+        store = manager.upload_store(instance_id)
+    return store.open(principal_id=principal_id, request=request, now=utc_now())
 
 
 def playbill_capture_upload_status(instance_id: str, upload_id: str) -> CaptureUploadSession:
@@ -1051,7 +1072,7 @@ def playbill_capture_upload_status(instance_id: str, upload_id: str) -> CaptureU
     principal_id = _actor_id(instance_id)
     return (
         get_playbill_manager()
-        .upload_store(instance_id)
+        .upload_store_for_session(instance_id, upload_id)
         .session(principal_id=principal_id, upload=upload_id, now=utc_now())
     )
 
@@ -1065,10 +1086,123 @@ def playbill_capture_upload_part(
     principal_id = _actor_id(instance_id)
     return (
         get_playbill_manager()
-        .upload_store(instance_id)
+        .upload_store_for_session(instance_id, upload_id)
         .put_part(
             principal_id=principal_id, upload=upload_id, part=part, content=content, now=utc_now()
         )
+    )
+
+
+def playbill_capture_upload_complete_cas(
+    instance_id: str, upload_id: str
+) -> contracts.CasObjectResult:
+    """Assemble a CAS-targeted chunked upload, verify its sha256, and store in CAS."""
+
+    check_permission("cruxible_body_store", instance_id=instance_id)
+    _require_writer(instance_id)
+    principal_id = _actor_id(instance_id)
+    manager = get_playbill_manager()
+    store = manager.body_upload_store(instance_id)
+    with store.staged_bytes(principal_id=principal_id, upload=upload_id, now=utc_now()) as (
+        content,
+        _session,
+    ):
+        result = service_store_playbill_body(manager.get(instance_id), content=content)
+    return contracts.CasObjectResult.model_validate(result.model_dump(mode="json"))
+
+
+def playbill_list_sources(
+    instance_id: str,
+    *,
+    source_class: SourceClass | None = None,
+    include_retired: bool = False,
+    cited_only: bool = False,
+    source_id: str | None = None,
+    root: str | None = None,
+    path: str | None = None,
+    after: str | None = None,
+    limit: int = 200,
+    at: str | None = None,
+) -> SourceListResponse:
+    """List governed SourceRegistrations (O(page) keyset or O(1) id/locator seek)."""
+
+    from cruxible_client.contracts.sources import SourceListItem, SourceListResponse
+    from cruxible_core.service.discovery.source_reads import (
+        list_registered_sources,
+        source_by_id,
+        workspace_source_by_locator,
+    )
+    from cruxible_core.service.read_refusals import resolve_read_coordinate
+
+    check_permission("cruxible_get", instance_id=instance_id)
+    instance = get_playbill_manager().get(instance_id)
+    coordinate = resolve_read_coordinate(instance, at=at)
+    if source_id is not None:
+        found = source_by_id(
+            instance,
+            coordinate,
+            source_id=source_id,
+            source_class=source_class,
+            include_retired=include_retired,
+        )
+        items = (
+            (SourceListItem(source=found[0], artifact_digest=found[1]),)
+            if found is not None
+            else ()
+        )
+        return SourceListResponse(git_oid=coordinate.git_oid, items=items, next_cursor=None)
+    if path is not None:
+        if source_class is not None and source_class != "workspace":
+            return SourceListResponse(git_oid=coordinate.git_oid, items=(), next_cursor=None)
+        found = workspace_source_by_locator(instance, coordinate, root=root or "default", path=path)
+        items = (
+            (SourceListItem(source=found[0], artifact_digest=found[1]),)
+            if found is not None
+            else ()
+        )
+        return SourceListResponse(git_oid=coordinate.git_oid, items=items, next_cursor=None)
+    rows, next_cursor = list_registered_sources(
+        instance,
+        coordinate,
+        source_class=source_class,
+        include_retired=include_retired,
+        cited_only=cited_only,
+        root=root,
+        limit=max(1, min(limit, 500)),
+        after=after,
+    )
+    return SourceListResponse(
+        git_oid=coordinate.git_oid,
+        items=tuple(SourceListItem(source=src, artifact_digest=digest) for src, digest in rows),
+        next_cursor=next_cursor,
+    )
+
+
+def playbill_admit_source_capture(
+    instance_id: str,
+    source_id: str,
+    request: SourceCaptureAdmissionRequest,
+) -> SourceCaptureAdmissionResult:
+    """Admit one verified external observation under a live governed SourceRegistration."""
+
+    from cruxible_core.service.procedures.source_inputs import service_admit_source_capture
+
+    check_permission("cruxible_body_store", instance_id=instance_id)
+    _require_writer(instance_id)
+    actor = _attributed_actor(instance_id, "Source capture admission")
+    manager = get_playbill_manager()
+    try:
+        workspace_file_reader = manager.workspace_file_reader(instance_id)
+    except WorkspaceFileReadRefused:
+        workspace_file_reader = None
+    return service_admit_source_capture(
+        manager.get(instance_id),
+        source_id,
+        request,
+        actor_context=actor,
+        evaluation_time=utc_now(),
+        workspace_file_reader=workspace_file_reader,
+        can_read_restricted=_permits("cruxible_body_read_restricted", instance_id=instance_id),
     )
 
 
@@ -1358,6 +1492,7 @@ def playbill_orient(
     surface: OrientSurface = "cli",
     caller_tools: tuple[str, ...] | None = None,
     vocabulary_at: str | None = None,
+    full_ids: bool = False,
 ) -> OrientResult:
     """The orient map; the caller is whoever ``whoami`` resolves the transport to."""
 
@@ -1395,6 +1530,7 @@ def playbill_orient(
         ),
         consumers_running=get_playbill_manager().consumer_runner.running,
         vocabulary_at=vocabulary_at,
+        full_ids=full_ids,
     )
 
 
@@ -1416,6 +1552,8 @@ def playbill_review_proposal(
     changes_from: int = 0,
     definitions_from: int = 0,
     groups: bool = True,
+    include_changes: bool = True,
+    include_blast_radius: bool = True,
 ) -> contracts.ProposalReviewResponse:
     check_permission("cruxible_proposal_review", instance_id=instance_id)
     access = _access(instance_id, include_body=bool(include_body))
@@ -1449,6 +1587,8 @@ def playbill_review_proposal(
         changes_from=changes_from,
         definitions_from=definitions_from,
         groups=groups,
+        include_changes=include_changes,
+        include_blast_radius=include_blast_radius,
         **({} if item_reasons_limit is None else {"item_reasons_limit": item_reasons_limit}),
     )
     if isinstance(result, contracts.ProposalReviewSummary):
@@ -1471,6 +1611,7 @@ def playbill_prepare_approval(
     signer_id: str,
     include_body: bool = False,
     reviewed_candidate_digest: str | None = None,
+    workspace_observation: dict[str, Any] | None = None,
 ) -> contracts.ApprovalChallenge:
     check_permission("cruxible_proposal_review", instance_id=instance_id)
     result = service_prepare_playbill_approval(
@@ -1487,6 +1628,7 @@ def playbill_prepare_approval(
             else None
         ),
         reviewed_candidate_digest=reviewed_candidate_digest,
+        workspace_observation=workspace_observation,
     )
     from cruxible_core.service.proposals.review import withhold_review_values
 
@@ -1508,6 +1650,7 @@ def playbill_submit_approval(
     attestation: ApprovalAttestation,
     hold: bool = False,
     reviewed_candidate_digest: str | None = None,
+    workspace_observation: dict[str, Any] | None = None,
 ) -> contracts.ProposalApprovalResult:
     """Submit one approval; it activates the candidate when it completes it.
 
@@ -1528,6 +1671,7 @@ def playbill_submit_approval(
             "cruxible_compiler_upgrade", instance_id=instance_id
         ),
         reviewed_candidate_digest=reviewed_candidate_digest,
+        workspace_observation=workspace_observation,
     )
     return (
         contracts.ProposalRecompiled.model_validate(result.model_dump(mode="json"))
@@ -1541,6 +1685,8 @@ def playbill_submit_approval(
 def playbill_activate(
     instance_id: str,
     proposal_id: str,
+    *,
+    workspace_observation: dict[str, Any] | None = None,
 ) -> contracts.ProposalActivationResult:
     check_permission("cruxible_proposal_activate", instance_id=instance_id)
     activated_by = _governed_actor_id(instance_id)
@@ -1548,6 +1694,7 @@ def playbill_activate(
         get_playbill_manager().get(instance_id),
         proposal_id=proposal_id,
         activated_by=activated_by,
+        workspace_observation=workspace_observation,
     )
     return (
         contracts.ProposalRecompiled.model_validate(result.model_dump(mode="json"))
@@ -1829,6 +1976,21 @@ def playbill_write(instance_id: str, *, request: WriteRequest) -> WriteOutcome:
 
     check_permission("cruxible_write", instance_id=instance_id)
     return _write_outcome(instance_id, request)
+
+
+def playbill_repin(instance_id: str, *, request: RepinRequest) -> RepinOutcome:
+    """Re-pin stale based-on Claims onto current upstream versions."""
+
+    check_permission("cruxible_repin", instance_id=instance_id)
+    with change_entry(request.dry_run, "direct"):
+        caller = WriteCaller(
+            actor=AuthenticatedActor(actor_id=_attributed_actor_id(instance_id)),
+            may_activate=_permits("cruxible_proposal_activate", instance_id=instance_id),
+            may_approve=_permits("cruxible_proposal_approve", instance_id=instance_id),
+        )
+        return service_playbill_repin(
+            get_playbill_manager().get(instance_id), request=request, caller=caller
+        )
 
 
 def playbill_prepare_claim_attestation_evidence(
@@ -2523,6 +2685,7 @@ def _run_procedure(
         provider_runtime_operator=manager.provider_runtime_operator(),
         workspace_file_reader=workspace_file_reader,
         caller_rung=get_current_mode().value - 1,
+        can_read_restricted=_permits("cruxible_body_read_restricted", instance_id=instance_id),
     )
     instance = manager.get(instance_id)
     consumption_context = ConsumptionContextV1(
@@ -2821,7 +2984,7 @@ def playbill_line_dispatch(
         workspace_file_reader = manager.workspace_file_reader(instance_id)
     except WorkspaceFileReadRefused:
         workspace_file_reader = None
-    return service_dispatch_line(
+    result = service_dispatch_line(
         manager.get(instance_id),
         line,
         request,
@@ -2831,6 +2994,40 @@ def playbill_line_dispatch(
         provider_runtime_operator=manager.provider_runtime_operator(),
         workspace_file_reader=workspace_file_reader,
     )
+    access = _access(instance_id, include_body=True)
+    if not access.can_read_restricted and any(item.run_id is not None for item in result.items):
+        from cruxible_core.service.discovery.runs import (
+            procedure_run_status,
+            run_values_withheld,
+        )
+
+        inst = manager.get(instance_id)
+        redacted_items = []
+        changed = False
+        for item in result.items:
+            if (
+                item.run_id is not None
+                and run_values_withheld(inst, item.run_id, access) is not None
+            ):
+                redacted_state = procedure_run_status(inst, item.run_id, viewer=None, access=access)
+                redacted_items.append(
+                    item.model_copy(
+                        update={
+                            "gate_outcome": redacted_state.gate_outcome,
+                            "detail": (
+                                "details withheld (body_restricted)"
+                                if item.detail is not None
+                                else None
+                            ),
+                        }
+                    )
+                )
+                changed = True
+            else:
+                redacted_items.append(item)
+        if changed:
+            return result.model_copy(update={"items": tuple(redacted_items)})
+    return result
 
 
 def playbill_line_run(
@@ -2906,6 +3103,7 @@ def playbill_runbook_run(instance_id: str, name: str) -> RunbookRunResult:
         provider_runtime_operator=manager.provider_runtime_operator(),
         workspace_file_reader=workspace_file_reader,
         evaluation_instant_skew=manager.procedure_run_config().evaluation_instant_skew,
+        body_access=_access(instance_id, include_body=True),
     )
 
 
@@ -2982,6 +3180,7 @@ def playbill_next(
         caller_rung=get_current_mode().value - 1,
         caller_authoring_refusal=_caller_authoring_refusal(instance_id),
         workspace_file_reader=workspace_file_reader,
+        body_access=_access(instance_id, include_body=True),
     )
     return contracts.NextResult.model_validate(result.model_dump(mode="json"))
 
@@ -3052,6 +3251,7 @@ def playbill_resolve_coverage(
     at: AcceptedCoordinate | None = None,
     budget: CoverageCardBudget | None = None,
     scan_budget: CoverageScanBudget | None = None,
+    only_observed_sources: bool = False,
 ) -> contracts.CoverageResult:
     """Resolve one batch of working-set observations into the current coverage result.
 
@@ -3082,6 +3282,7 @@ def playbill_resolve_coverage(
         budget=budget,
         scan_budget=scan_budget,
         access=_access(instance_id, include_body=True),
+        only_observed_sources=only_observed_sources,
     )
     claim_paths = tuple(
         address.artifact_path
@@ -3095,10 +3296,63 @@ def playbill_resolve_coverage(
         coordinate=result.at,
         paths=claim_paths,
     )
+    obs_digests: dict[str, str] = {}
+    for obs in observations:
+        if obs.source.plane == "external":
+            obs_digests[obs.source.identity] = obs.content_digest
+    verified_sources: dict[str, tuple[str, frozenset[tuple[str, int]]]] = {}
+    ambiguous_source_ids: set[str] = set()
+    for span in result.spans:
+        if span.request.source.plane != "external":
+            continue
+        source_id = span.request.source.identity
+        if source_id in ambiguous_source_ids:
+            continue
+        if source_id in verified_sources:
+            verified_sources.pop(source_id, None)
+            ambiguous_source_ids.add(source_id)
+            continue
+        source_digest = obs_digests.get(source_id)
+        if source_digest is None:
+            continue
+        if span.health != "complete" or span.omitted_card_count != 0:
+            continue
+        proved = {
+            (proof.commitment_digest, proof.byte_length)
+            for proof in span.commitment_scan_proofs
+            if proof.complete and proof.source == span.request.source
+        }
+        occurrences_by_key: dict[tuple[str, int], set[str]] = {}
+        for card in span.cards:
+            if (
+                card.match_state in {"exact", "candidate"}
+                and card.observed_source == span.request.source
+                and card.observed_commitment_digest is not None
+                and card.observed_commitment_digest == card.expected_commitment_digest
+                and card.line_overlay is not None
+                and card.occurrence_identity_digest is not None
+            ):
+                key = (
+                    card.observed_commitment_digest,
+                    card.line_overlay.end_byte - card.line_overlay.start_byte,
+                )
+                if key in proved:
+                    occurrences_by_key.setdefault(key, set()).add(card.occurrence_identity_digest)
+        unique_verified = frozenset(key for key, ids in occurrences_by_key.items() if len(ids) == 1)
+        verified_sources[source_id] = (source_digest, unique_verified)
+    observation_receipt = (
+        instance.record_coverage_observation(
+            coordinate_oid=result.at.git_oid,
+            verified_sources=verified_sources,
+        )
+        if verified_sources
+        else None
+    )
     return contracts.CoverageResult(
         coordinate=contracts.AcceptedCoordinate.model_validate(result.at.model_dump(mode="json")),
         result=result.model_dump(mode="json"),
         claims=coverage_claim_lines(instance, result),
+        observation_receipt=observation_receipt,
     )
 
 
@@ -3212,14 +3466,12 @@ def _playbill_get(
 ) -> GetResult:
     """Shared get execution; only the internal batch may suppress Subject suggestions."""
 
-    from cruxible_client.contracts.claim_types import claim_type_path
-    from cruxible_client.contracts.query.definitions import query_definition_path
-    from cruxible_core.service.discovery.get import service_playbill_get
+    from cruxible_core.service.discovery.get import service_playbill_get_with_path
 
     check_permission("cruxible_get", instance_id=instance_id)
     # Consumption is recorded at the full coordinate, which a summary answer
     # leaves out unless the caller asked for it.
-    result = service_playbill_get(
+    result, consumed_path = service_playbill_get_with_path(
         get_playbill_manager().get(instance_id),
         request=request.model_copy(update={"full_coordinate": True}),
         # Document bodies are read at the read tier (C14); a restricted
@@ -3232,29 +3484,18 @@ def _playbill_get(
     assert read_at is not None
     if not request.full_coordinate and request.detail != "proof":
         result = result.model_copy(update={"accepted_coordinate": None})
-    consumed: dict[str, tuple[ConsumptionOperation, str]] = {
-        "claim": ("playbill.claim.get", claim_path(result.ref) if result.kind == "claim" else ""),
-        "subject": ("playbill.subject.get", f"subjects/{result.ref}.json"),
-        "claim_type": (
-            "playbill.claim_type.get",
-            claim_type_path(result.ref.removeprefix("ClaimType:"))
-            if result.kind == "claim_type"
-            else "",
-        ),
-        "query": (
-            "playbill.query_definition.get",
-            query_definition_path(result.ref.removeprefix("query:"))
-            if result.kind == "query"
-            else "",
-        ),
+    consumed_ops: dict[str, ConsumptionOperation] = {
+        "claim": "playbill.claim.get",
+        "subject": "playbill.subject.get",
+        "claim_type": "playbill.claim_type.get",
+        "query": "playbill.query_definition.get",
     }
-    if result.kind in consumed and request.detail != "history":
-        operation, path = consumed[result.kind]
+    if result.kind in consumed_ops and consumed_path and request.detail != "history":
         _record_consumed_paths(
             instance_id,
-            operation=operation,
+            operation=consumed_ops[result.kind],
             coordinate=AcceptedCoordinate.model_validate(read_at.model_dump()),
-            paths=(path,),
+            paths=(consumed_path,),
         )
     return result
 

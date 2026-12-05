@@ -135,6 +135,7 @@ def test_role_demotion_inventory_covers_every_candidate_member_family() -> None:
         "trigger",
         "note",
         "runbook",
+        "source",
         "subject-kind",
         "contract",
         "capability",

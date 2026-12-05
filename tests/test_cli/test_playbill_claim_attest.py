@@ -99,8 +99,10 @@ def test_cli_claim_attest_prints_what_was_recorded_and_whether_it_counts(
     assert result.exit_code == 0, result.output
     ((event, _payload),) = instance.claim_attestation_evidence_store().events()
     lines = result.stdout.splitlines()
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
     recorded = next(line for line in lines if line.startswith("Recorded "))
-    assert recorded.startswith(f"Recorded contradict on {claim_id} at ")
+    assert recorded.startswith(f"Recorded contradict on {short_claim_id(claim_id)} at ")
     assert recorded.endswith(f"(event {event.event_digest})")
     counts = next(line for line in lines if line.startswith("counts toward verdict: "))
     # A recorded examined attestation, and this ClaimType has no consequence policy.

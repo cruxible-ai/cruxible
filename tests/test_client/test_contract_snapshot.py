@@ -97,6 +97,9 @@ def test_contract_catalog_contains_only_host_credentials_and_playbill() -> None:
         "ActionRunOutcome",
         "ActionRunRequest",
         "ActionRunResult",
+        "BlastRadius",
+        "BlastRadiusDependent",
+        "BlastRadiusRoot",
         "BodyRestricted",
         "ClaimVersionReference",
         "ClaimsDiagnostic",
@@ -204,6 +207,7 @@ def test_contract_catalog_contains_only_host_credentials_and_playbill() -> None:
         "FloorExport",
         "FloorFile",
         "FloorRefreshResult",
+        "GateOutcome",
         "HostCompatibilityReason",
         "HostInspection",
         "HostResult",
@@ -325,6 +329,12 @@ def test_contract_catalog_contains_only_host_credentials_and_playbill() -> None:
         "QueryFilterLte",
         "QueryFilterNe",
         "QueryFollow",
+        "RepinBlockedClaim",
+        "RepinClaimOutcome",
+        "RepinEdgeReport",
+        "RepinOutcome",
+        "RepinRequest",
+        "RepinSummary",
         "RuntimeCredentialBootstrapResult",
         "RuntimeCredentialListResult",
         "RuntimeCredentialMetadata",
@@ -345,8 +355,13 @@ def test_contract_catalog_contains_only_host_credentials_and_playbill() -> None:
         "ProcedureRunnable",
         "LineEnablementOutcome",
         "LineEnablementStopReason",
+        "LineObligationState",
+        "GateOutcomeCause",
+        "GateOutcomeStatus",
         "ApprovalPolicyMode",
         "AuthoringExampleName",
+        "BlastRadiusEdgeKind",
+        "BlastRadiusTrigger",
         "HostCompatibilityReasonCode",
         "HostCompatibility",
         "HostStatus",
@@ -363,6 +378,8 @@ def test_contract_catalog_contains_only_host_credentials_and_playbill() -> None:
         "OrientSection",
         "OrientSurface",
         "PolicyKind",
+        "RepinBlockedReason",
+        "RepinEdgeClassification",
         "RuntimeCredentialPermissionMode",
         "ProviderLaneUnavailableCode",
     }
@@ -540,9 +557,13 @@ def test_no_model_the_contracts_namespace_publishes_is_undeclared() -> None:
 
     published = {
         name
-        for name, value in vars(contracts).items()
+        for name in sorted(
+            set(vars(contracts))
+            | set(getattr(contracts, "__all__", ()))
+            | set(getattr(contracts, "_EXPORTS", ()))
+        )
         if not name.startswith("_")
-        and inspect.isclass(value)
+        and inspect.isclass(value := getattr(contracts, name))
         and issubclass(value, BaseModel)
         and value is not BaseModel
     }

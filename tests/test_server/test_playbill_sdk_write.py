@@ -254,19 +254,29 @@ def test_world_writes_keep_references_valid_after_their_own_write(
 
 
 def test_the_world_stub_types_set_with_enum_literals(pb: Cruxible) -> None:
+    import cruxible_client
+
     stub = pb.world().stub()
     ast.parse(stub)
-    assert "def set(" in stub and "def add(" in stub and "def retire(" in stub
-    assert "evidence: Evidence | AuthoredSection | None" in stub
-    add = stub[stub.index("def add(") :]
-    assert "expect_absent: bool = ...," in add[: add.index(") -> WriteOutcome")]
-    assert "status: Literal['blocked', 'done', 'ready'] = ...," in stub
-    # A many-valued field takes one value or a sequence of them.
+    bases_pyi = (
+        Path(cruxible_client.__file__).resolve().parent / "authoring" / "world_stub_bases.pyi"
+    ).read_text(encoding="utf-8")
+    assert "def set(" in stub and "def add(" in stub and "def retire(" in bases_pyi
+    assert "Ev as _Ev," in stub
     assert (
-        "governs: str | SubjectRef | WorldNewSubject | "
-        "Sequence[str | SubjectRef | WorldNewSubject] = ...,"
-    ) in stub
-    assert "ruling: str = ...," in stub
+        "Ev: TypeAlias = Evidence | AuthoredSection | Sequence[Evidence | AuthoredSection] | None"
+        in bases_pyi
+    )
+    assert "evidence: _Ev" in stub
+    assert "expect_absent: bool" in bases_pyi
+    assert "Literal['blocked', 'done', 'ready']" in stub
+    assert "status: _L_project__work_item__status" in stub
+    # A many-valued field takes one value or a sequence of them.
+    assert "SubjVal as _SubjVal," in stub and "SubjMany as _SubjMany," in stub
+    assert "SubjVal: TypeAlias = str | SubjectRef | WorldNewSubject" in bases_pyi
+    assert "SubjMany: TypeAlias = SubjVal | Sequence[SubjVal]" in bases_pyi
+    assert "governs: _SubjMany" in stub
+    assert "ruling: str" in stub
 
 
 def test_incoming_reads_the_edges_pointing_at_a_subject_over_http_and_the_sdk(
@@ -319,19 +329,23 @@ def test_cx_add_adds_one_value_beside_the_others_like_set(pb: Cruxible) -> None:
 
 
 def _based_on_pins(instance_id: str, claim: str | None) -> dict[str, str]:
+    from cruxible_client.contracts.claim_handles import short_claim_id
     from cruxible_client.contracts.claims import (
         BASED_ON_CLAIM_PIN_ROLE,
         claim_path,
         parse_claim,
     )
+    from cruxible_core.service.claims.claim_refs import resolve_claim_ref
 
     assert claim is not None
     instance = get_playbill_manager().get(instance_id)
-    path = claim_path(claim.removeprefix("Claim:"))
-    content = instance.blob_at(instance.accepted_coordinate().git_oid, path)
+    coord = instance.accepted_coordinate()
+    full = resolve_claim_ref(instance, coord, claim, require_live=False).claim_id
+    path = claim_path(full)
+    content = instance.blob_at(coord.git_oid, path)
     assert content is not None
     return {
-        pin.target.name: pin.artifact_digest
+        short_claim_id(pin.target.name): pin.artifact_digest
         for pin in parse_claim(content, path=path).pins
         if pin.role == BASED_ON_CLAIM_PIN_ROLE
     }
@@ -339,11 +353,14 @@ def _based_on_pins(instance_id: str, claim: str | None) -> dict[str, str]:
 
 def _digest(instance_id: str, claim: str | None) -> str:
     from cruxible_client.contracts.claims import claim_artifact_digest, claim_path, parse_claim
+    from cruxible_core.service.claims.claim_refs import resolve_claim_ref
 
     assert claim is not None
     instance = get_playbill_manager().get(instance_id)
-    path = claim_path(claim.removeprefix("Claim:"))
-    content = instance.blob_at(instance.accepted_coordinate().git_oid, path)
+    coord = instance.accepted_coordinate()
+    full = resolve_claim_ref(instance, coord, claim, require_live=False).claim_id
+    path = claim_path(full)
+    content = instance.blob_at(coord.git_oid, path)
     assert content is not None
     return claim_artifact_digest(parse_claim(content, path=path)).tagged
 
@@ -514,6 +531,8 @@ def test_a_draft_pin_on_its_key_names_the_key_claim_its_creation_writes(
                 (f"subjects/{KIND}/wi-9.json", f"{KIND}.slug"),
             )
         ]
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
     assert _based_on_pins(instance_id, _field_claim(outcome, "title")) == {
-        key_claim: _digest(instance_id, key_claim)
+        short_claim_id(key_claim): _digest(instance_id, key_claim)
     }

@@ -17,11 +17,15 @@ from __future__ import annotations
 
 import os
 import re
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from cruxible_client import __version__
-from cruxible_client.authoring.sdk_types import IncompatibleDaemonVersion
-from cruxible_client.contracts.authoring.models import AUTHORING_SDK_CONTRACT_SNAPSHOT_DIGEST
+from cruxible_client.contracts.authoring.snapshot_digest import (
+    AUTHORING_SDK_CONTRACT_SNAPSHOT_DIGEST,
+)
+
+if TYPE_CHECKING:
+    from cruxible_client.authoring.sdk_types import IncompatibleDaemonVersion
 
 
 class _VersionProbe(Protocol):
@@ -61,6 +65,8 @@ def check_daemon_compatibility(client: _VersionProbe) -> None:
         and series is not None
         and series == _release_series(daemon_version)
     )
+    from cruxible_client.authoring.sdk_types import IncompatibleDaemonVersion
+
     refusal = IncompatibleDaemonVersion(
         client_version=__version__,
         daemon_version=daemon_version,
@@ -83,6 +89,10 @@ def require_authoring_compatibility(client: object) -> None:
     """
 
     refusal = getattr(getattr(client, "_client", None), "write_refusal", None)
+    if refusal is None:
+        return
+    from cruxible_client.authoring.sdk_types import IncompatibleDaemonVersion
+
     if isinstance(refusal, IncompatibleDaemonVersion):
         raise refusal
 

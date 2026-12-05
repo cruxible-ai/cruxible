@@ -52,6 +52,7 @@ CREATE TABLE source_references (
  start_byte_decimal TEXT, end_byte_decimal TEXT,
  ledger_git_oid TEXT, ledger_semantic_root TEXT, ledger_generation_root TEXT,
  ledger_compiler_digest TEXT, ledger_path TEXT, cas_content_digest TEXT, replayability TEXT,
+ external_source_content_digest TEXT,
  CHECK ((start_byte IS NULL AND end_byte IS NULL) OR
         (start_byte IS NOT NULL AND end_byte IS NOT NULL
          AND 0 <= start_byte AND start_byte < end_byte)),
@@ -61,6 +62,10 @@ CREATE TABLE source_references (
 ) STRICT;
 CREATE INDEX source_spans_by_version ON source_references
  (source_version_key,start_byte,end_byte,source_ref_key) WHERE source_version_key IS NOT NULL;
+CREATE INDEX source_references_by_cas_digest ON source_references
+ (cas_content_digest,source_ref_key) WHERE cas_content_digest IS NOT NULL;
+CREATE INDEX source_references_by_external_content ON source_references
+ (external_source_content_digest,source_ref_key) WHERE external_source_content_digest IS NOT NULL;
 CREATE TABLE captures (
  capture_digest TEXT PRIMARY KEY, contract_digest TEXT NOT NULL,
  evidence_commitment_digest TEXT NOT NULL, commitment_byte_length_decimal TEXT,
@@ -125,8 +130,15 @@ def _insert_capture(
     external = source if isinstance(source, ExternalSourceReference) else None
     ledger = source if isinstance(source, LedgerSourceReference) else None
     cas = source if isinstance(source, CasSourceReference) else None
+    external_content_digest: str | None = None
+    if external is not None and isinstance(external.coordinate, dict):
+        raw_ext_digest = external.coordinate.get(
+            "source_content_digest"
+        ) or external.coordinate.get("content_digest")
+        if isinstance(raw_ext_digest, str) and raw_ext_digest.startswith("sha256:"):
+            external_content_digest = raw_ext_digest
     connection.execute(
-        "INSERT OR IGNORE INTO source_references VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT OR IGNORE INTO source_references VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (
             key,
             source.kind,
@@ -146,6 +158,7 @@ def _insert_capture(
             ledger.address.artifact_path if ledger else None,
             cas.content_digest if cas else None,
             external.replayability if external else None,
+            external_content_digest,
         ),
     )
     elapsed = envelope.observed_at.astimezone(UTC) - datetime(1970, 1, 1, tzinfo=UTC)

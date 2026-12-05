@@ -240,9 +240,10 @@ def _index_urls(operator: ProviderRuntimeOperator) -> tuple[str, ...]:
     return operator.config.provider_index_urls or DEFAULT_PROVIDER_INDEX_URLS
 
 
-def _index_transport(index_urls: tuple[str, ...]) -> ArtifactTransport:
+def _index_transport(index_urls: tuple[str, ...], *, offline: bool = False) -> ArtifactTransport:
     return ArtifactTransport(
-        *(Path(unquote(urlsplit(url).path)) for url in index_urls if url.startswith("file:"))
+        *(Path(unquote(urlsplit(url).path)) for url in index_urls if url.startswith("file:")),
+        offline=offline,
     )
 
 
@@ -285,8 +286,10 @@ def _index_source_files(
     index_urls: tuple[str, ...],
     custody: Path,
     expected: ExpectedProviderBuild | None = None,
+    *,
+    offline: bool = False,
 ) -> tuple[Path, Path, tuple[Path, ...]]:
-    transport = _index_transport(index_urls)
+    transport = _index_transport(index_urls, offline=offline)
     wheel = custody / release.filename
     _write(wheel, fetch_release(release, index_urls, transport))
     lock = custody / "uv.lock"
@@ -320,7 +323,9 @@ def _source_files(
 ) -> tuple[Path, Path, tuple[Path, ...]]:
     enforce_customer_code_execution_supported()
     if release is not None:
-        return _index_source_files(release, _index_urls(operator), custody, expected)
+        return _index_source_files(
+            release, _index_urls(operator), custody, expected, offline=request.offline
+        )
     if request.package is None:
         assert request.wheel is not None and request.lock_digest is not None
         access = BodyAccessContext(principal_id="provider-installation", can_read_body=True)
@@ -725,12 +730,17 @@ def service_install_provider(
         with package_preparation_errors():
             source = _repository_fingerprint(operator, request.package)
     elif request.package:
+        index_urls = _index_urls(operator)
+        if request.offline:
+            local_index_urls = tuple(url for url in index_urls if url.startswith("file:"))
+            if local_index_urls:
+                index_urls = local_index_urls
         with package_preparation_errors():
             release = find_release(
-                _index_urls(operator),
+                index_urls,
                 request.package,
                 request.version,
-                _index_transport(_index_urls(operator)),
+                _index_transport(index_urls, offline=request.offline),
             )
         if expected_build is not None:
             # The index's listing names the wheel's hash: refuse before fetching it.
@@ -744,9 +754,10 @@ def service_install_provider(
         "playbill-provider-installation-request-v1",
         {
             # The preparation is the package's alone: whether its registration
-            # also moves Lines changes the proposal, never what is prepared.
+            # also moves Lines or forbids network fetches never changes what is prepared.
             "request": request.model_dump(
-                mode="json", exclude={"reverify", "dry_run", "at", "move", "move_only"}
+                mode="json",
+                exclude={"reverify", "dry_run", "at", "move", "move_only", "offline"},
             ),
             "source": source,
         },
@@ -1145,6 +1156,7 @@ def _prepare_installation(
                 index_urls=operator.config.provider_index_urls
                 if release is None and request.package
                 else _index_urls(operator),
+                offline=request.offline,
             )
         document, provider, deployment = prepared.document, prepared.provider, prepared.deployment
         verification = verify_provider_installation(provider, deployment)

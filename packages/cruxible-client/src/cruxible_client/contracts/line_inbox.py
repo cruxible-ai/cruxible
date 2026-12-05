@@ -33,6 +33,11 @@ from typing import Annotated, Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+#: Items one page of ``inbox list`` returns when the request names no limit, and the most.
+from cruxible_client.contracts._read_limits import (
+    INBOX_LIST_DEFAULT_LIMIT,
+    INBOX_LIST_MAX_LIMIT,
+)
 from cruxible_client.contracts.canonical import (
     CanonicalValue,
     canonical_bytes,
@@ -49,9 +54,6 @@ from cruxible_client.contracts.read_values import (
 )
 from cruxible_client.contracts.temporal import ensure_utc
 
-#: Items one page of ``inbox list`` returns when the request names no limit, and the most.
-INBOX_LIST_DEFAULT_LIMIT = 50
-INBOX_LIST_MAX_LIMIT = 200
 #: The most items one run posts when its ``post_inbox`` terminal declares no ``max_items``,
 #: and the most any terminal may declare.
 INBOX_RUN_ITEM_CAP_DEFAULT = 100

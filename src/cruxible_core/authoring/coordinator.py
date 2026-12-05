@@ -144,6 +144,20 @@ def _validate_program_stamp(program_stamp: AuthoringProgramStamp) -> None:
         )
 
 
+def _refusal_signature(result: PreflightResult) -> tuple[object, ...]:
+    """Compare two refused frontiers by their diagnostics and blocked checks."""
+
+    return (
+        tuple(
+            (item.code, item.stage, item.offending_element, item.message)
+            for item in result.frontier.diagnostics
+        ),
+        tuple(
+            (item.check, item.blocked_by, item.reason) for item in result.frontier.blocked_checks
+        ),
+    )
+
+
 def _rebase_operation_key(
     intent: AuthoringIntent,
     *,
@@ -332,6 +346,7 @@ class AuthoringIntentCoordinator:
         canonical_timestamp: str,
         reference_expectations: tuple[AuthoringExpectation, ...] | None = None,
         intent_id: str | None = None,
+        dry_run_snapshot_sizes: Mapping[str, int] | None = None,
     ) -> tuple[AuthoringIntent, ComputedPreflight]:
         """Preflight one payload exactly as submit would, and write nothing.
 
@@ -350,7 +365,7 @@ class AuthoringIntentCoordinator:
         # A preview refuses exactly the actor a create would.
         require_authoring_principal(self.instance, actor.actor_id)
         with (
-            dry_run_bodies(),
+            dry_run_bodies(virtual_sizes=dry_run_snapshot_sizes),
             read_request(self.instance),
             detached_history_reads(),
             self.instance.capture_verification_request(),
@@ -463,14 +478,18 @@ class AuthoringIntentCoordinator:
             advanced = self._at_current_head(current)
             if advanced is not None:
                 # A refused intent whose base is behind the head is checked
-                # again at the head: when it passes there, its refusal was the
-                # stale base, and the intent advances (same payload, identity
-                # and timestamp; the next revision). A payload fault refuses at
-                # either base and the intent stays where it was.
+                # again at the head: when it passes there, or when the refusal
+                # changes (for example a missing provider was installed and now
+                # two match), the stale base was hiding the current outcome, so
+                # the intent advances (same payload, identity and timestamp;
+                # the next revision). An unchanged payload fault refuses the
+                # same way at either base and the intent stays where it was.
                 rechecked = compute_preflight(
                     self.instance, intent=advanced, actor=actor, prepared=prepared
                 )
-                if rechecked.result.verdict == "passed":
+                if rechecked.result.verdict == "passed" or _refusal_signature(
+                    rechecked.result
+                ) != _refusal_signature(computed.result):
                     current = self._advance_base(current, advanced, actor=actor)
                     computed = rechecked
         if computed.lowered is not None and computed.lowered.subject_creations:
@@ -493,7 +512,7 @@ class AuthoringIntentCoordinator:
             )
 
         updated = self.store.transition(
-            intent_id,
+            current.intent_id,
             actor_id=actor.actor_id,
             operation_key=operation_key,
             transform=bind_preflight,
@@ -692,7 +711,7 @@ class AuthoringIntentCoordinator:
             compiler_digest=current.base_coordinate.compiler_digest,
         )
         return self.replace_payload(
-            intent_id,
+            current.intent_id,
             actor=actor,
             payload=payload,
             reference_expectations=self._existing_capture_reference_expectations(
@@ -859,8 +878,8 @@ class AuthoringIntentCoordinator:
     def _record_reobservations(self, lowered: LoweredAuthoring, *, actor_id: str) -> None:
         """Record each member that re-observed content its Claim already cites.
 
-        Such a member changes nothing (``content_already_cited``), but the newer
-        Capture is not discarded: the evidence plane keeps it so the cited
+        Such a member changes nothing (``content_already_cited``), but each
+        newer Capture is not discarded: the evidence plane keeps it so the cited
         content stays as fresh as its latest observation. A submit records; a
         preview never does.
         """
@@ -869,6 +888,8 @@ class AuthoringIntentCoordinator:
         members = resolved.get("members")
         items = members if isinstance(members, list) else [resolved]
         for item in items:
+            if not isinstance(item, dict):
+                continue
             if item.get("outcome") != "cruxible.authoring.content_already_cited":
                 continue
             path = item.get("path")
@@ -880,14 +901,34 @@ class AuthoringIntentCoordinator:
                 if isinstance(identity, dict)
                 else None
             )
-            capture_digest = item.get("capture_digest")
-            if not isinstance(claim_id, str) or not isinstance(capture_digest, str):
+            if not isinstance(claim_id, str):
                 raise ProposalIntegrityError("a re-observation names its Claim and its Capture")
-            ClaimReobservationStore(self.instance).record(
-                claim_id=claim_id,
-                capture_digest=capture_digest,
-                actor_id=actor_id,
-            )
+            if "reobserved_capture_digests" in item:
+                raw_digests = item["reobserved_capture_digests"]
+                if not isinstance(raw_digests, (list, tuple)) or not raw_digests:
+                    raise ProposalIntegrityError("a re-observation names its Claim and its Capture")
+                capture_digests: list[str] = []
+                seen: set[str] = set()
+                for digest in raw_digests:
+                    if not isinstance(digest, str) or not digest:
+                        raise ProposalIntegrityError(
+                            "a re-observation names its Claim and its Capture"
+                        )
+                    if digest not in seen:
+                        seen.add(digest)
+                        capture_digests.append(digest)
+            else:
+                fallback_digest = item.get("capture_digest")
+                if not isinstance(fallback_digest, str) or not fallback_digest:
+                    raise ProposalIntegrityError("a re-observation names its Claim and its Capture")
+                capture_digests = [fallback_digest]
+            store = ClaimReobservationStore(self.instance)
+            for capture_digest in capture_digests:
+                store.record(
+                    claim_id=claim_id,
+                    capture_digest=capture_digest,
+                    actor_id=actor_id,
+                )
 
     @unpositioned_operation
     def submit(
@@ -910,6 +951,7 @@ class AuthoringIntentCoordinator:
             self.instance.prepared_evaluations.scope() as prepared,
         ):
             current = self._refreshed(self.store.get(intent_id, actor_id=actor.actor_id))
+            resolved_id = current.intent_id
             reduced = current.candidate_status
             if reduced.state == "accepted":
                 idempotent_existing = reduced.proposal_id is None
@@ -941,7 +983,7 @@ class AuthoringIntentCoordinator:
                     )
 
             computed, preflighted = self._compute_and_bind_preflight(
-                intent_id, actor=actor, prepared=prepared
+                resolved_id, actor=actor, prepared=prepared
             )
             if computed.result.verdict == "refused":
                 status = computed.status
@@ -966,7 +1008,7 @@ class AuthoringIntentCoordinator:
                     "playbill-authoring-submit-existing-association-v1",
                     {
                         "certificate_digest": computed.result.certificate.certificate_digest,
-                        "intent_id": intent_id,
+                        "intent_id": resolved_id,
                     },
                 ).tagged
 
@@ -974,7 +1016,7 @@ class AuthoringIntentCoordinator:
                     return intent.model_copy(update={"candidate_status": status})
 
                 accepted_intent = self.store.transition(
-                    intent_id,
+                    resolved_id,
                     actor_id=actor.actor_id,
                     operation_key=operation_key,
                     transform=accept_existing,
@@ -1108,7 +1150,7 @@ class AuthoringIntentCoordinator:
                 return intent.model_copy(update={"candidate_status": submitted_status})
 
             submitted = self.store.transition(
-                intent_id,
+                resolved_id,
                 actor_id=actor.actor_id,
                 operation_key=operation_key,
                 transform=bind_submit,
@@ -1137,6 +1179,7 @@ class AuthoringIntentCoordinator:
         program_stamp: AuthoringProgramStamp | None = None,
     ) -> AuthoringIntentView:
         self.instance.require_writable()
+        intent_id = self.store.resolve_intent_id(intent_id)
         if program_stamp is not None:
             _validate_program_stamp(program_stamp)
             if reference_expectations is None:
@@ -1393,10 +1436,10 @@ class AuthoringIntentCoordinator:
         key = typed_digest(
             Sha256Value,
             "playbill-authoring-closed-v1",
-            {"intent_id": intent_id, "proposal_id": proposal_id},
+            {"intent_id": intent.intent_id, "proposal_id": proposal_id},
         ).tagged
         self.store.complete(
-            intent_id,
+            intent.intent_id,
             actor_id=actor_id,
             operation_key=key,
             status=status.model_copy(update={"state": "terminal"}),

@@ -54,10 +54,12 @@ SLOT = "slot"
 DOOR = "door"
 SOURCE = "source"
 DEPENDENCY = "dependency"
+#: A governed snapshot SourceRegistration's citing-Claim drift rows.
+SNAPSHOT_SOURCE = "snapshot_source"
 #: A (subject end, Subject keyed by it) link: its pair's subject-end entries.
 END = "end"
 #: The order the fold emits its families in; within one, ``emit_order`` decides.
-FAMILY_RANK = {THRESHOLD: 0, SLOT: 1, DOOR: 2, DEPENDENCY: 3}
+FAMILY_RANK = {THRESHOLD: 0, SLOT: 1, DOOR: 2, DEPENDENCY: 3, SNAPSHOT_SOURCE: 4}
 
 SCHEMA = """
 CREATE TABLE row_keys (
@@ -108,6 +110,7 @@ _FACT_COLUMNS = (
     "error_code",
     "subject_path",
     "object_path",
+    "pin_targets",
     "is_key",
 )
 
@@ -535,112 +538,150 @@ def door_keys(context: RowContext, claim_ids: Iterable[str]) -> dict[str, KeyRow
     return found
 
 
-def source_key(context: RowContext, claim_id: str) -> KeyRows | None:
-    """One dependency source's stale-input entries for each dependent it keeps.
+def source_edge_key(source_id: str, dependent_id: str) -> str:
+    """The dependency-source key of one (source Claim, dependent Claim) edge."""
 
-    The impact walker's dependents of this source, budgeted exactly as it
-    budgets them, read from the facts of the source and of every Claim that
-    names it: by a backing input in its lineage, or by a pin.
+    return f"{source_id}|{dependent_id}"
+
+
+def source_key(context: RowContext, key: str) -> KeyRows | None:
+    """One (source, dependent) edge's stale-input entries."""
+
+    return source_keys(context, (key,))[key]
+
+
+def source_keys(context: RowContext, keys: Iterable[str]) -> dict[str, KeyRows | None]:
+    """Each (source, dependent) edge's stale-input entries, unbounded across dependents.
+
+    Grouped by source so a hub change reads the source's fact, Claim and
+    lineage once and batch-reads the dirtied dependents' facts, while a
+    single-leaf refresh reads only that one source and that one leaf.
     """
 
     from cruxible_client.contracts.artifacts import ArtifactIdentity
     from cruxible_client.contracts.query.grammar import byte_sorted
     from cruxible_core.query.impact import (
-        DependencyImpactBudgetV1,
         DependencyImpactSourceV1,
         _dependent,
         _dependent_order,
         _matching_pins,
-        budgeted_dependents,
     )
     from cruxible_core.service.discovery.next import stale_input_entries
 
-    source_fact = context.fact(claim_id)
-    if source_fact is None or source_fact["lineage_digests"] is None:
-        return None
-    lineage = tuple(json.loads(source_fact["lineage_digests"]))
-    candidates = (
-        context.claims_by("claim_inputs", "digest", lineage)
-        | context.claims_by("claim_pins", "target", (claim_id,))
-    ) - {claim_id}
-    if not candidates:
-        return None
-    facts = context.facts(candidates)
-    result = KeyRows(SOURCE, claim_id)
-    result.lower, result.upper = _intersect(
-        (context.interval(source_fact), *(context.interval(fact) for fact in facts.values()))
-    )
-    if source_fact["visible"] != 1 or source_fact["error_code"] is not None:
-        return result
-    source_claim = context.claim(claim_id)
-    if source_claim is None:
-        return result
-    identity = source_claim.identity
-    path = claim_path(identity.name)
-    searched = set(lineage)
-    source = DependencyImpactSourceV1(
-        address=SemanticAddress.claim_statement(path),
-        claim_path=path,
-        identity=identity.qualified,
-        statement_digest=claim_statement_digest(source_claim.statement).tagged,
-        accepted_artifact_digest=claim_artifact_digest(source_claim).tagged,
-        lifecycle_state=source_claim.lifecycle.state,
-        predecessor_digest=source_claim.lifecycle.predecessor_digest,
-        searched_artifact_digests=byte_sorted(lineage),
-        verdict=str(source_fact["verdict"]),
-        currency=str(source_fact["currency"]),
-    )
-    pinned = ArtifactIdentity(kind=identity.kind, name=identity.name)
-    found = []
-    for candidate_id in sorted(candidates, key=lambda item: item.encode("utf-8")):
-        fact = facts[candidate_id]
-        if fact is None or fact["lifecycle"] != "live" or fact["visible"] != 1:
+    found: dict[str, KeyRows | None] = {}
+    by_source: dict[str, list[tuple[str, str]]] = {}
+    needed_ids: set[str] = set()
+    for key in sorted(set(keys)):
+        found[key] = None
+        source_id, sep, dep_id = key.partition("|")
+        if not sep or not source_id or not dep_id or source_id == dep_id:
             continue
-        claim = context.claim(candidate_id)
-        if claim is None:
+        by_source.setdefault(source_id, []).append((key, dep_id))
+        needed_ids.add(source_id)
+        needed_ids.add(dep_id)
+    if not by_source:
+        return found
+    facts = context.facts(needed_ids)
+    for source_id, items in sorted(by_source.items()):
+        source_fact = facts.get(source_id)
+        if source_fact is None or source_fact["lineage_digests"] is None:
             continue
-        used_inputs = byte_sorted(tuple(searched.intersection(claim.backing.input_claim_digests)))
-        pins = _matching_pins(claim.pins, pinned)
-        if not used_inputs and not pins:
-            continue
-        address = SemanticAddress.claim_statement(str(fact["path"]))
-        for digest in used_inputs:
-            found.append(
-                _dependent(
-                    kind="Claim",
-                    address=address,
-                    identity=claim.identity.qualified,
-                    artifact_digest=str(fact["artifact_digest"]),
-                    dependency_kind="backing_input",
-                    used_pin_role=None,
-                    source=source,
-                    used_artifact_digest=digest,
-                    dependent_verdict=fact["verdict"],
-                    dependent_currency=fact["currency"],
+        lineage = tuple(json.loads(source_fact["lineage_digests"]))
+        searched = set(lineage)
+        source_interval = context.interval(source_fact)
+        source_visible = source_fact["visible"] == 1 and source_fact["error_code"] is None
+        source_claim: ClaimArtifact | None = None
+        source_loaded = False
+        source_view: DependencyImpactSourceV1 | None = None
+        pinned: ArtifactIdentity | None = None
+        source_identity = source_id
+        for key, dep_id in items:
+            dep_fact = facts.get(dep_id)
+            if dep_fact is None:
+                continue
+            dep_inputs = json.loads(dep_fact["input_digests"])
+            dep_pins = json.loads(dep_fact["pin_targets"])
+            if not (any(d in searched for d in dep_inputs) or source_id in dep_pins):
+                continue
+            lower, upper = _intersect((source_interval, context.interval(dep_fact)))
+            contributions: list[tuple[str, dict[str, object]]] = []
+            if source_visible and dep_fact["lifecycle"] == "live" and dep_fact["visible"] == 1:
+                if not source_loaded:
+                    source_loaded = True
+                    source_claim = context.claim(source_id)
+                    if source_claim is not None:
+                        identity = source_claim.identity
+                        source_identity = identity.qualified
+                        path = claim_path(identity.name)
+                        source_view = DependencyImpactSourceV1(
+                            address=SemanticAddress.claim_statement(path),
+                            claim_path=path,
+                            identity=source_identity,
+                            statement_digest=claim_statement_digest(source_claim.statement).tagged,
+                            accepted_artifact_digest=claim_artifact_digest(source_claim).tagged,
+                            lifecycle_state=source_claim.lifecycle.state,
+                            predecessor_digest=source_claim.lifecycle.predecessor_digest,
+                            searched_artifact_digests=byte_sorted(lineage),
+                            verdict=str(source_fact["verdict"]),
+                            currency=str(source_fact["currency"]),
+                        )
+                        pinned = ArtifactIdentity(kind=identity.kind, name=identity.name)
+                if source_view is not None and pinned is not None:
+                    dep_claim = context.claim(dep_id)
+                    if dep_claim is not None:
+                        used_inputs = byte_sorted(
+                            tuple(searched.intersection(dep_claim.backing.input_claim_digests))
+                        )
+                        pins = _matching_pins(dep_claim.pins, pinned)
+                        if used_inputs or pins:
+                            address = SemanticAddress.claim_statement(str(dep_fact["path"]))
+                            edge_dependents = [
+                                *(
+                                    _dependent(
+                                        kind="Claim",
+                                        address=address,
+                                        identity=dep_claim.identity.qualified,
+                                        artifact_digest=str(dep_fact["artifact_digest"]),
+                                        dependency_kind="backing_input",
+                                        used_pin_role=None,
+                                        source=source_view,
+                                        used_artifact_digest=digest,
+                                        dependent_verdict=dep_fact["verdict"],
+                                        dependent_currency=dep_fact["currency"],
+                                    )
+                                    for digest in used_inputs
+                                ),
+                                *(
+                                    _dependent(
+                                        kind="Claim",
+                                        address=address,
+                                        identity=dep_claim.identity.qualified,
+                                        artifact_digest=str(dep_fact["artifact_digest"]),
+                                        dependency_kind="pin",
+                                        used_pin_role=pin.role,
+                                        source=source_view,
+                                        used_artifact_digest=pin.artifact_digest,
+                                        dependent_verdict=dep_fact["verdict"],
+                                        dependent_currency=dep_fact["currency"],
+                                    )
+                                    for pin in pins
+                                ),
+                            ]
+                            edge_dependents.sort(key=_dependent_order)
+                            contributions = stale_input_entries(
+                                source_identity,
+                                edge_dependents,
+                                lineage_complete=bool(source_fact["lineage_complete"]),
+                            )
+            if contributions or lower is not None or upper is not None:
+                found[key] = KeyRows(
+                    SOURCE,
+                    key,
+                    lower=lower,
+                    upper=upper,
+                    contributions=contributions,
                 )
-            )
-        for pin in pins:
-            found.append(
-                _dependent(
-                    kind="Claim",
-                    address=address,
-                    identity=claim.identity.qualified,
-                    artifact_digest=str(fact["artifact_digest"]),
-                    dependency_kind="pin",
-                    used_pin_role=pin.role,
-                    source=source,
-                    used_artifact_digest=pin.artifact_digest,
-                    dependent_verdict=fact["verdict"],
-                    dependent_currency=fact["currency"],
-                )
-            )
-    kept, _truncated, _reasons = budgeted_dependents(
-        tuple(sorted(found, key=_dependent_order)), DependencyImpactBudgetV1()
-    )
-    result.contributions = stale_input_entries(
-        identity.qualified, kept, lineage_complete=bool(source_fact["lineage_complete"])
-    )
-    return result
+    return found
 
 
 def end_key(end: str, pair: str) -> str:
@@ -768,6 +809,117 @@ def _boundary_interval(boundaries: set[datetime], at: datetime) -> tuple[int | N
     return utc_microseconds(lower), utc_microseconds(upper)
 
 
+def snapshot_source_key(context: RowContext, source_id: str) -> KeyRows | None:
+    """One governed snapshot SourceRegistration's citation-drift rows.
+
+    Reads only the snapshot commitments indexing ``source_id`` (via
+    ``citation_commitments_by_snapshot_source``) and, only when at least one
+    citing Claim was bound to an older snapshot digest, reads the new CAS body
+    once and evaluates each selector.
+    """
+
+    from cruxible_client.contracts.sources import (
+        SnapshotSourceSpec,
+        parse_source,
+        source_path,
+    )
+    from cruxible_core.service.discovery.next import (
+        _CitationCommitment,
+        snapshot_source_drift_rows,
+    )
+
+    found = context.connection.execute(
+        "SELECT c.claim_id, c.citation_id, c.commitment_digest, c.byte_length, "
+        "c.source_id, c.source_digest, c.original_start, c.original_end, "
+        "c.lineage_note, c.set_arguments, c.section, c.source_kind, c.selector_json, "
+        "f.subject_path, f.predicate "
+        "FROM citation_commitments c INDEXED BY citation_commitments_by_snapshot_source "
+        "LEFT JOIN claim_facts f ON f.claim_id = c.claim_id "
+        "WHERE c.source_id=? AND c.source_kind='snapshot' "
+        "ORDER BY c.claim_id, c.citation_id",
+        (source_id,),
+    ).fetchall()
+    if not found:
+        return None
+    path = source_path(source_id)
+    raw = context.reads.tree.get(path)
+    if raw is None:
+        return None
+    result = KeyRows(SNAPSHOT_SOURCE, source_id)
+    try:
+        registration = parse_source(raw, path=path)
+        if registration.lifecycle.state != "live" or not isinstance(
+            registration.spec, SnapshotSourceSpec
+        ):
+            return None
+        commitments: list[_CitationCommitment] = []
+        for row in found:
+            (
+                claim_id,
+                citation_id,
+                digest,
+                length,
+                row_source_id,
+                row_source_digest,
+                start,
+                end,
+                note,
+                arguments,
+                section,
+                source_kind,
+                selector_json,
+                subject_path,
+                predicate,
+            ) = row
+            commitments.append(
+                _CitationCommitment(
+                    citation_id=str(citation_id),
+                    commitment_digest=str(digest),
+                    byte_length=int(length),
+                    claim_identity=str(claim_id),
+                    source_id=None if row_source_id is None else str(row_source_id),
+                    source_digest=None if row_source_digest is None else str(row_source_digest),
+                    original_start=start,
+                    original_end=end,
+                    lineage_note=note,
+                    set_arguments=(
+                        None
+                        if arguments is None
+                        else tuple((str(k), v) for k, v in json.loads(arguments))
+                    ),
+                    section=(
+                        None
+                        if section is None
+                        else tuple(str(item) for item in json.loads(section))
+                    ),
+                    subject_path=None if subject_path is None else str(subject_path),
+                    predicate=None if predicate is None else str(predicate),
+                    source_kind=source_kind,
+                    selector_json=None if selector_json is None else str(selector_json),
+                )
+            )
+        items, reads = snapshot_source_drift_rows(
+            context.instance,
+            coordinate=context.public,
+            source_id=source_id,
+            registration=registration,
+            commitments=commitments,
+        )
+    except Exception as exc:  # noqa: BLE001 - recorded, and raised again on read
+        if context.strict:
+            raise
+        result.error = (_error_code(exc), str(exc))
+        return result
+    if not items and not reads:
+        return None
+    result.reads.update(reads)
+    result.rows = [
+        ((FAMILY_RANK[SNAPSHOT_SOURCE], source_id, ordinal), item)
+        for ordinal, item in enumerate(items)
+    ]
+    return result
+
+
 def derive_one(context: RowContext, family: str, key: str) -> KeyRows | None:
     """One key's rows, by its family's derivation."""
 
@@ -779,6 +931,8 @@ def derive_one(context: RowContext, family: str, key: str) -> KeyRows | None:
         return door_key(context, key)
     if family == SOURCE:
         return source_key(context, key)
+    if family == SNAPSHOT_SOURCE:
+        return snapshot_source_key(context, key)
     if family == END:
         return end_keys(context, (key,))[key]
     raise ValueError(f"no derivation for row family {family}")
@@ -793,8 +947,12 @@ def derive(context: RowContext, keys: Iterable[tuple[str, str]], delta: RowsDelt
 
     wanted = sorted(set(keys))
     for family, key in wanted:
-        if family not in (DEPENDENCY, END):
+        if family not in (DEPENDENCY, END, SOURCE):
             delta.keys[(family, key)] = derive_one(context, family, key)
+    for key, result in source_keys(
+        context, (key for family, key in wanted if family == SOURCE)
+    ).items():
+        delta.keys[(SOURCE, key)] = result
     for key, result in end_keys(context, (key for family, key in wanted if family == END)).items():
         delta.keys[(END, key)] = result
 
@@ -807,23 +965,29 @@ def apply(connection: sqlite3.Connection, delta: RowsDelta) -> set[str]:
         if family == DEPENDENCY:
             continue
         if family in (SOURCE, END):
-            before = {
-                str(row[0])
-                for row in connection.execute(
-                    "SELECT DISTINCT dependent FROM dependency_contributions WHERE source=?",
-                    (key,),
-                )
-            }
             previous = connection.execute(
                 "SELECT dependent,ordinal,entry_json FROM dependency_contributions WHERE source=? "
                 "ORDER BY dependent,ordinal",
                 (key,),
             ).fetchall()
-            connection.execute("DELETE FROM dependency_contributions WHERE source=?", (key,))
-            rows = _contribution_rows(key, () if result is None else result.contributions)
-            connection.executemany("INSERT INTO dependency_contributions VALUES (?,?,?,?)", rows)
-            if [tuple(row) for row in previous] != [row[1:] for row in rows]:
-                dependents |= before | {str(row[1]) for row in rows}
+            new_rows = _contribution_rows(key, () if result is None else result.contributions)
+            prev_by_dep: dict[str, list[tuple[int, str]]] = {}
+            for dep, ordinal, entry_json in previous:
+                prev_by_dep.setdefault(str(dep), []).append((int(ordinal), str(entry_json)))
+            new_by_dep: dict[str, list[tuple[int, str]]] = {}
+            for _src, dep, ordinal, entry_json in new_rows:
+                new_by_dep.setdefault(str(dep), []).append((int(ordinal), str(entry_json)))
+            changed_deps = {
+                dep
+                for dep in set(prev_by_dep) | set(new_by_dep)
+                if prev_by_dep.get(dep) != new_by_dep.get(dep)
+            }
+            if changed_deps:
+                connection.execute("DELETE FROM dependency_contributions WHERE source=?", (key,))
+                connection.executemany(
+                    "INSERT INTO dependency_contributions VALUES (?,?,?,?)", new_rows
+                )
+                dependents |= changed_deps
         connection.execute("DELETE FROM claim_rows WHERE family=? AND key=?", (family, key))
         connection.execute("DELETE FROM row_reads WHERE family=? AND key=?", (family, key))
         if result is None:
@@ -922,6 +1086,7 @@ __all__ = [
     "FAMILY_RANK",
     "SCHEMA",
     "SLOT",
+    "SNAPSHOT_SOURCE",
     "SOURCE",
     "TABLES",
     "THRESHOLD",
@@ -937,5 +1102,9 @@ __all__ = [
     "end_keys",
     "res_slot_of",
     "slot_key",
+    "snapshot_source_key",
+    "source_edge_key",
+    "source_key",
+    "source_keys",
     "stored_rows",
 ]

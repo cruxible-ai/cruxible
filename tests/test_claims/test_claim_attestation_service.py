@@ -677,6 +677,7 @@ def test_next_reads_one_exact_evidence_head(
         instance,
         request=NextRequest(
             evaluation_time=RECORDED_AT,
+            full_ids=True,
             access_profile=access,
             at_attestation_head_digest=appended.current_head,
         ),
@@ -688,6 +689,7 @@ def test_next_reads_one_exact_evidence_head(
         instance,
         request=NextRequest(
             evaluation_time=RECORDED_AT,
+            full_ids=True,
             access_profile=access,
             at_attestation_head_digest=appended.current_head,
         ),
@@ -696,7 +698,7 @@ def test_next_reads_one_exact_evidence_head(
     assert (
         unfolded_next(
             instance,
-            request=NextRequest(evaluation_time=RECORDED_AT, access_profile=access),
+            request=NextRequest(evaluation_time=RECORDED_AT, full_ids=True, access_profile=access),
         )
         == result
     )
@@ -1005,7 +1007,8 @@ def test_a_current_contradiction_with_no_policy_is_resurfaced_neutrally_in_next(
 
     def rows(at: datetime = evaluation_time) -> tuple:  # type: ignore[type-arg]
         result = unfolded_next(
-            instance, request=NextRequest(evaluation_time=at, access_profile=access)
+            instance,
+            request=NextRequest(evaluation_time=at, full_ids=True, access_profile=access),
         )
         return tuple(
             item for item in result.items if item.reason == "claim_contradicting_evidence_available"

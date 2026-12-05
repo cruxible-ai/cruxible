@@ -448,12 +448,12 @@ def test_a_shared_client_refusal_is_worded_for_the_callers_client() -> None:
     stale = sorted(set(CLI_WORDED_SHARED_REPAIRS) - found)
     assert not stale, f"CLI_WORDED_SHARED_REPAIRS names repairs now worded by surface: {stale}"
 
-    assert catalog_step("cli", "add", "notes/a b.md") == "cruxible files add 'notes/a b.md'"
-    assert catalog_step("sdk", "add", "notes/a b.md") == 'cx.files.add("notes/a b.md")'
-    assert catalog_step("sdk", "add", "doc-a", "a.md") == 'cx.files.add("doc-a", "a.md")'
+    assert catalog_step("cli", "add", "notes/a b.md") == "cruxible source add 'notes/a b.md'"
+    assert catalog_step("sdk", "add", "notes/a b.md") == 'cx.sources.add("notes/a b.md")'
+    assert catalog_step("sdk", "add", "doc-a", "a.md") == 'cx.sources.add("doc-a", "a.md")'
     # A command only the CLI has says so, as a rendered repair does.
     on_mcp = catalog_step("mcp", "add", "a.md")
-    assert on_mcp.startswith("cruxible files add a.md") and "on the CLI; MCP has no tool" in on_mcp
+    assert on_mcp.startswith("cruxible source add a.md") and "on the CLI; MCP has no tool" in on_mcp
     for operation, spelling in REPAIR_SPELLINGS.items():
         for surface, form in (("mcp", spelling.mcp), ("sdk", spelling.sdk)):
             if form is not None or spelling.cli is None:

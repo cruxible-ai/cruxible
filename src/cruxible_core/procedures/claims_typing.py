@@ -7,7 +7,11 @@ from typing import Any, cast
 
 from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.claim_types import ClaimType
-from cruxible_client.contracts.procedures.claims import ClaimsExpectByEnd, ClaimsNode
+from cruxible_client.contracts.procedures.claims import (
+    ClaimsExpectByEnd,
+    ClaimsNode,
+    ClaimsTargetGroup,
+)
 from cruxible_client.contracts.procedures.layout_extract import LayoutExtractNode
 from cruxible_client.contracts.procedures.models import (
     CallNode,
@@ -85,7 +89,7 @@ _END_FORM = (
 
 
 def absence_enumeration(
-    node: ClaimsNode, aliases: Mapping[str | None, object]
+    node: ClaimsNode | ClaimsTargetGroup, aliases: Mapping[str | None, object]
 ) -> LayoutExtractNode:
     """The enumeration absence judges: the extract at the root of ``for_each``'s chain.
 
@@ -427,19 +431,37 @@ def _validate_claims_node(
     source: Callable[[str, str], Any],
     check: Callable[[object, FieldType, object, str, str, str], None],
 ) -> None:
-    """One claims step's subject key and Claim templates, against their slots."""
+    """One claims step's subject key and Claim templates, across every target group."""
 
-    if node.expect is not None:
-        absence_enumeration(node, aliases)
-    kind = source("SubjectKind", node.subject.kind)
-    parts = [key_predicate(kind, name) for name in node.subject.key]
+    for group in node.target_groups():
+        prefix = f"groups.{group.name}." if node.is_grouped else ""
+        _validate_claims_group(group, aliases, source, check, prefix=prefix)
+
+
+def _validate_claims_group(
+    group: ClaimsTargetGroup,
+    aliases: Mapping[str | None, object],
+    source: Callable[[str, str], Any],
+    check: Callable[[object, FieldType, object, str, str, str], None],
+    *,
+    prefix: str = "",
+) -> None:
+    """One claims target group's subject key and Claim templates, against their slots."""
+
+    if group.expect is not None:
+        absence_enumeration(group, aliases)
+    kind = source("SubjectKind", group.subject.kind)
+    parts = [key_predicate(kind, name) for name in group.subject.key]
     if None in parts or set(parts) != set(kind.keys) or len(parts) != len(kind.keys):
-        raise ClaimsTypingRefused("subject.key must name every SubjectKind key part exactly once")
-    for name, value in node.subject.key.items():
+        raise ClaimsTypingRefused(
+            f"{prefix}subject.key must name every SubjectKind key part exactly once",
+            element=f"{prefix}subject.key",
+        )
+    for name, value in group.subject.key.items():
         predicate = key_predicate(kind, name)
         assert predicate is not None
         ct = source("ClaimType", predicate)
-        element = f"subject.key.{name}"
+        element = f"{prefix}subject.key.{name}"
         if isinstance(ct.value, SubjectType) and not isinstance(value, dict):
             # A pair row names each end as a nested Subject template (V1), never by text.
             raise ClaimsTypingRefused(
@@ -447,24 +469,24 @@ def _validate_claims_node(
                 + _END_FORM.format(part=name, kinds=", ".join(ct.value.subject_kinds)),
                 element=element,
             )
-        check(value, ct.value, node.for_each, element, f"key ClaimType {predicate}", element)
-    if isinstance(node.expect, ClaimsExpectByEnd):
-        by = key_predicate(kind, node.expect.by)
+        check(value, ct.value, group.for_each, element, f"key ClaimType {predicate}", element)
+    if isinstance(group.expect, ClaimsExpectByEnd):
+        by = key_predicate(kind, group.expect.by)
         by_type = None if by is None else source("ClaimType", by).value
         if not isinstance(by_type, SubjectType):
             raise ClaimsTypingRefused(
-                f"claims_expect_by_invalid: expect.by {node.expect.by!r} must name a "
-                f"Subject-valued key part (an end) of {node.subject.kind}; its key parts are "
+                f"claims_expect_by_invalid: {prefix}expect.by {group.expect.by!r} must name a "
+                f"Subject-valued key part (an end) of {group.subject.kind}; its key parts are "
                 + ", ".join(kind.keys),
                 code="cruxible.procedure.claims_expect_by_invalid",
-                element="expect.by",
+                element=f"{prefix}expect.by",
             )
-    for position, mapping in enumerate(node.claims):
-        at = f"claims[{position}]"
+    for position, mapping in enumerate(group.claims):
+        at = f"{prefix}claims[{position}]"
         ct = source("ClaimType", mapping.claim_type.target.name)
         if not isinstance(ct, ClaimType):
             raise ClaimsTypingRefused("claims requires a ClaimType declaring value")
-        if node.subject.kind not in ct.allowed_subject_kinds:
+        if group.subject.kind not in ct.allowed_subject_kinds:
             raise ClaimsTypingRefused("ClaimType does not permit this SubjectKind")
         if mapping.when_absent == "inverse" and ct.inverse is None:
             raise ClaimsTypingRefused(
@@ -490,7 +512,7 @@ def _validate_claims_node(
         check(
             mapping.value,
             ct.value,
-            node.for_each,
+            group.for_each,
             f"{at} {ct.predicate}",
             f"the value of ClaimType {ct.predicate}",
             f"{at}.value",
@@ -504,7 +526,7 @@ def _validate_claims_node(
                 check(
                     template,
                     parse_type("string" if name == "qualifier" else "datetime"),
-                    node.for_each,
+                    group.for_each,
                     f"{at} {ct.predicate} {name}",
                     f"the Claim's {name}",
                     f"{at}.{name}",

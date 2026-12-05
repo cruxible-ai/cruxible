@@ -17,7 +17,7 @@ import shutil
 import subprocess
 import tempfile
 import unicodedata
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, Protocol, cast
 from urllib.parse import urlsplit
@@ -36,6 +36,7 @@ from cruxible_client.authoring.floor_apply import (
     _write_file,
     apply_floor_delta,
     read_floor_manifest,
+    read_floor_manifest_header,
 )
 from cruxible_client.authoring.projection_manifests import load_projection_manifests
 from cruxible_client.authoring.selectors import WorkspaceFiles
@@ -58,12 +59,16 @@ from cruxible_client.contracts.declared_blocks import (
 from cruxible_client.contracts.errors import CruxibleError
 from cruxible_client.contracts.file_catalog import refuse_legacy_file_catalogs
 from cruxible_client.contracts.floor import (
+    FLOOR_CHECKSUMS_PATH,
     FLOOR_FORMAT,
     FLOOR_LOCAL_PATHS,
     FLOOR_MANIFEST_PATH,
     FloorApplyResult,
+    FloorChecksums,
     FloorDelta,
+    FloorManifest,
 )
+from cruxible_client.contracts.floor_inventory import floor_manifest_state_of
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.workspace_layout import (
     FLOOR_PATH,
@@ -78,6 +83,8 @@ from cruxible_client.contracts.workspace_layout import (
     ensure_workspace_directory as ensure_workspace_directory,
 )
 
+_FLOOR_MANIFEST_V7_TAG = "playbill-floor-manifest-v7"
+
 _CONFIG_PATH = PurePosixPath(".cruxible/coverage.json")
 #: Machine-local files kept out of Git: the client binding, the folder's identity
 #: record (a principal ID and a local path), the derived world stub and the file
@@ -86,12 +93,20 @@ _EXCLUDE_RULES = (
     b"/.cruxible/coverage.json\n",
     b"/.cruxible/identity.json\n",
     b"/.cruxible/world.pyi\n",
+    b"/.cruxible/files.local.yaml\n",
     b"/.cruxible/files.yaml.lock\n",
+    b"/.cruxible/floor-index.cache.json\n",
 )
+_FLOOR_INDEX_CACHE_PATH = ".cruxible/floor-index.cache.json"
 _FLOOR_DOMAIN = FLOOR_FORMAT
 # A workspace's floor_output profile names a format; live workspaces still hold
-# profiles written as v2 or v5, which refresh to the current floor unchanged.
-_FLOOR_PROFILE_FORMATS = {"playbill-floor-export-v2", "playbill-floor-export-v5", _FLOOR_DOMAIN}
+# profiles written as v2, v5 or v6, which refresh to the current floor unchanged.
+_FLOOR_PROFILE_FORMATS = {
+    "playbill-floor-export-v2",
+    "playbill-floor-export-v5",
+    "playbill-floor-export-v6",
+    _FLOOR_DOMAIN,
+}
 _WORKSPACE_CONFIG_TAG = "playbill-coverage-workspace-config-v2"
 _FLOOR_OUTPUT = {
     "tag": "playbill-floor-output-v1",
@@ -598,7 +613,7 @@ def _safe_export_path(value: object) -> str:
 
 
 def verified_floor_files(export: contracts.FloorExport) -> dict[str, bytes]:
-    """Verify the export envelope, manifest, inventory, and bytes."""
+    """Verify the export envelope, compact manifest, checksums inventory, and bytes."""
 
     if export.tag != _FLOOR_DOMAIN:
         raise WorkspaceError(f"floor refresh requires floor export {_FLOOR_DOMAIN}")
@@ -610,9 +625,12 @@ def verified_floor_files(export: contracts.FloorExport) -> dict[str, bytes]:
     coordinate = manifest.get("coordinate")
     if coordinate != export.coordinate.model_dump(mode="json"):
         raise WorkspaceError("floor export envelope and manifest coordinates differ")
-    inventory = manifest.get("files")
-    if not isinstance(inventory, list):
-        raise WorkspaceError("floor export manifest inventory is not a list")
+    file_count = manifest.get("file_count")
+    if not isinstance(file_count, int) or isinstance(file_count, bool) or file_count < 0:
+        raise WorkspaceError("floor export manifest file_count is invalid")
+    checksums_digest = manifest.get("checksums_digest")
+    if not isinstance(checksums_digest, str):
+        raise WorkspaceError("floor export manifest checksums_digest is invalid")
 
     decoded: dict[str, bytes] = {}
     for exported_file in export.files:
@@ -624,19 +642,54 @@ def verified_floor_files(export: contracts.FloorExport) -> dict[str, bytes]:
         except (ValueError, TypeError) as exc:
             raise WorkspaceError("floor export contains invalid base64 bytes") from exc
 
-    expected_paths = {"manifest.json"}
-    for raw_item in inventory:
-        if not isinstance(raw_item, Mapping):
-            raise WorkspaceError("floor manifest inventory entry is not an object")
-        expected_paths.add(_safe_export_path(raw_item.get("path")))
-    if set(decoded) != expected_paths:
-        raise WorkspaceError("floor export files differ from the manifest inventory")
+    if FLOOR_MANIFEST_PATH not in decoded or FLOOR_CHECKSUMS_PATH not in decoded:
+        raise WorkspaceError("floor export must include manifest.json and checksums.json")
     try:
-        decoded_manifest = json.loads(decoded["manifest.json"])
+        decoded_manifest = json.loads(decoded[FLOOR_MANIFEST_PATH])
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise WorkspaceError("floor export manifest bytes are invalid") from exc
     if decoded_manifest != manifest:
         raise WorkspaceError("floor export manifest bytes differ from the envelope")
+
+    actual_checksums_digest = "sha256:" + hashlib.sha256(decoded[FLOOR_CHECKSUMS_PATH]).hexdigest()
+    if actual_checksums_digest != checksums_digest:
+        raise WorkspaceError("floor export checksums digest differs from manifest")
+    try:
+        checksums = json.loads(decoded[FLOOR_CHECKSUMS_PATH])
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise WorkspaceError("floor export checksums bytes are invalid") from exc
+    if (
+        not isinstance(checksums, Mapping)
+        or checksums.get("tag") != "playbill-floor-checksums-v1"
+        or checksums.get("format") != export.tag
+    ):
+        raise WorkspaceError("floor export checksums has an unsupported tag or format")
+    inventory = checksums.get("files")
+    if not isinstance(inventory, list):
+        raise WorkspaceError("floor export checksums inventory is not a list")
+    if len(inventory) != file_count:
+        raise WorkspaceError("floor export manifest file_count differs from checksums inventory")
+
+    try:
+        typed_checksums = FloorChecksums.model_validate(checksums)
+        if "renderer" in decoded_manifest:
+            typed_manifest = FloorManifest.model_validate(decoded_manifest)
+            floor_manifest_state_of(typed_manifest, typed_checksums)
+    except ValueError as exc:
+        raise WorkspaceError(f"floor export manifest or checksums are invalid: {exc}") from exc
+
+    expected_paths = {FLOOR_MANIFEST_PATH, FLOOR_CHECKSUMS_PATH}
+    seen_inventory_paths: set[str] = set()
+    for raw_item in inventory:
+        if not isinstance(raw_item, Mapping):
+            raise WorkspaceError("floor checksums inventory entry is not an object")
+        entry_path = _safe_export_path(raw_item.get("path"))
+        if entry_path in seen_inventory_paths:
+            raise WorkspaceError(f"floor checksums inventory duplicates path: {entry_path}")
+        seen_inventory_paths.add(entry_path)
+        expected_paths.add(entry_path)
+    if set(decoded) != expected_paths:
+        raise WorkspaceError("floor export files differ from the checksums inventory")
 
     for raw_item in inventory:
         assert isinstance(raw_item, Mapping)
@@ -652,7 +705,10 @@ def verified_floor_files(export: contracts.FloorExport) -> dict[str, bytes]:
         if digest != content_digest:
             raise WorkspaceError(f"floor export content digest differs for {path}")
     expected_floor_digest = _typed_digest(export.tag, {"files": inventory})
-    if manifest.get("floor_digest") != expected_floor_digest:
+    if (
+        checksums.get("floor_digest") != expected_floor_digest
+        or manifest.get("floor_digest") != expected_floor_digest
+    ):
         raise WorkspaceError("floor export root digest differs from its inventory")
     return decoded
 
@@ -1023,13 +1079,35 @@ def write_projection_index(workspace: str | Path) -> int | None:
         return None
     ledger_header, ledger_rows = ledger
     generations = _sources_generations(ledger_rows)
+    from cruxible_client.authoring.source_file import (
+        load_local_root_aliases,
+        resolve_workspace_source_path,
+    )
+
     try:
         sources: WorkspaceFiles | None = WorkspaceFiles(root)
     except (OSError, ValueError, CruxibleError):
         sources = None
     locators = _workspace_locators(root, sources)
+    local_aliases = load_local_root_aliases(root)
+
+    def _join_locator(source_name: str, ledger_locator: str) -> str:
+        if ledger_locator.startswith("workspace:"):
+            parts = ledger_locator.split(":", 2)
+            if len(parts) == 3:
+                root_name, rel_path = parts[1], parts[2]
+                if root_name == "default":
+                    return rel_path
+                resolved = resolve_workspace_source_path(
+                    root, root=root_name, path=rel_path, aliases=local_aliases
+                )
+                if resolved is not None:
+                    return str(resolved)
+                return ledger_locator
+        return locators.get(source_name) or locators.get(ledger_locator) or ledger_locator
+
     joined = [
-        [source, contracts_cell, locators.get(source) or locators.get(locator) or locator, *rest]
+        [source, contracts_cell, _join_locator(source, locator), *rest]
         for source, contracts_cell, locator, *rest in ledger_rows
     ]
     stamp = ledger_header.rsplit("  ", 1)[-1]
@@ -1043,7 +1121,84 @@ def write_projection_index(workspace: str | Path) -> int | None:
         SOURCES_INDEX_PATH,
         "".join(f"{line}\n" for line in (sources_header, *("\t".join(row) for row in joined))),
     )
+    cache_path = workspace_path(root, "floor-index.cache.json")
+    block_cache: dict[str, list[Any]] = {}
+    if cache_path.is_file():
+        try:
+            loaded_cache = json.loads(read_regular_file(cache_path).decode("utf-8"))
+            if isinstance(loaded_cache, dict):
+                block_cache = {
+                    str(k): v
+                    for k, v in loaded_cache.items()
+                    if isinstance(k, str) and isinstance(v, list) and len(v) == 3
+                }
+        except (OSError, ValueError):
+            block_cache = {}
+    cache_dirty = False
+    scanned_paths: set[str] = set()
+    blocks_by_path: dict[str, tuple[tuple[str, str], ...]] = {}
+
+    def _blocks_for(resolved_path: Path, relative_key: str) -> tuple[tuple[str, str], ...]:
+        nonlocal cache_dirty
+        existing = blocks_by_path.get(relative_key)
+        if existing is not None:
+            return existing
+        scanned_paths.add(relative_key)
+        try:
+            st = resolved_path.stat()
+        except OSError:
+            blocks_by_path[relative_key] = ()
+            return ()
+        entry = block_cache.get(relative_key)
+        if (
+            entry is not None
+            and entry[0] == st.st_mtime_ns
+            and entry[1] == st.st_size
+            and isinstance(entry[2], list)
+        ):
+            parsed = tuple(
+                (str(item[0]), str(item[1]))
+                for item in entry[2]
+                if isinstance(item, list) and len(item) == 2
+            )
+            blocks_by_path[relative_key] = parsed
+            return parsed
+        try:
+            content = read_projection_source(resolved_path)
+        except (OSError, ValueError, CruxibleError):
+            blocks_by_path[relative_key] = ()
+            return ()
+        found = tuple(_rendered_blocks(root, content))
+        block_cache[relative_key] = [
+            st.st_mtime_ns,
+            st.st_size,
+            [[ref, gen] for ref, gen in found],
+        ]
+        cache_dirty = True
+        blocks_by_path[relative_key] = found
+        return found
+
     rows: list[tuple[str, str, str, str]] = []
+    seen_evidence_sources: set[str] = set()
+    for source, _contracts_cell, locator, *_rest in ledger_rows:
+        if not locator.startswith("workspace:"):
+            continue
+        parts = locator.split(":", 2)
+        if len(parts) != 3 or parts[1] != "default":
+            continue
+        resolved = resolve_workspace_source_path(
+            root, root="default", path=parts[2], aliases=local_aliases
+        )
+        if resolved is None or not resolved.is_file() or not resolved.is_relative_to(root):
+            continue
+        relative = resolved.relative_to(root).as_posix()
+        if source in generations:
+            rows.append((relative, "evidence-source", source, generations[source]))
+            seen_evidence_sources.add(source)
+        rows.extend(
+            (relative, "rendered-block", ref, generation)
+            for ref, generation in _blocks_for(resolved, relative)
+        )
     for entry in () if sources is None else sources.file_entries:
         try:
             path = sources.path_for_file(entry.name) if sources is not None else None
@@ -1055,16 +1210,27 @@ def write_projection_index(workspace: str | Path) -> int | None:
         document = None if entry.document_id is None else f"Document:{entry.document_id}"
         if document is not None and document in generations:
             rows.append((relative, "document-body", document, generations[document]))
-        if entry.name in generations:
+        if entry.name in generations and entry.name not in seen_evidence_sources:
             rows.append((relative, "evidence-source", entry.name, generations[entry.name]))
-        try:
-            content = read_projection_source(path)
-        except (OSError, ValueError, CruxibleError):
-            continue
         rows.extend(
             (relative, "rendered-block", ref, generation)
-            for ref, generation in _rendered_blocks(root, content)
+            for ref, generation in _blocks_for(path, relative)
         )
+    stale_keys = [k for k in block_cache if k not in scanned_paths]
+    if stale_keys:
+        for k in stale_keys:
+            del block_cache[k]
+        cache_dirty = True
+    if cache_dirty and workspace_path(root).is_dir():
+        try:
+            _write_workspace_local(
+                output_root,
+                _FLOOR_INDEX_CACHE_PATH,
+                json.dumps(block_cache, sort_keys=True, separators=(",", ":")).encode("utf-8"),
+                only_if_changed=True,
+            )
+        except (OSError, WorkspaceError, FloorApplyError):
+            pass
     rows = sorted(set(rows), key=lambda row: tuple(cell.encode() for cell in row))
     header = (
         f"# projections INDEX  {len(rows)} bindings  columns: workspace path, role, "
@@ -1104,7 +1270,7 @@ def holds_floor_of_another_format(directory: Path, current_format: str) -> bool:
     """
 
     try:
-        raw = json.loads(read_regular_file(directory / FLOOR_MANIFEST_PATH, max_bytes=1 << 20))
+        raw = json.loads(read_regular_file(directory / FLOOR_MANIFEST_PATH, max_bytes=16 << 20))
     except (OSError, ValueError):
         return False
     form = raw.get("format") if isinstance(raw, dict) else None
@@ -1116,22 +1282,32 @@ def holds_floor_of_another_format(directory: Path, current_format: str) -> bool:
 
 
 def sync_floor_directory(
-    fetch_delta: FloorDeltaFetch, floor_dir: Path
+    fetch_delta: FloorDeltaFetch,
+    floor_dir: Path,
+    *,
+    allow_full_fallback: bool = True,
 ) -> tuple[FloorDelta, FloorApplyResult]:
     """Bring ``floor_dir`` to the daemon's answer through the one shared apply.
 
     Sends the generation and renderer of the floor the directory holds, so the
     answer is a delta; a directory that turns out not to hold that base gets
-    the whole floor on a second ask.
+    the whole floor on a second ask unless ``allow_full_fallback`` is false
+    (used when recovering an interrupted commit candidate without ``force``).
     """
 
     local = read_floor_manifest(floor_dir)
+    if local is None:
+        local = read_floor_manifest_header(floor_dir)
     delta = fetch_delta(
         None if local is None else local.generation,
         None if local is None else local.renderer,
     )
     result = apply_floor_delta(floor_dir, delta)
     if result.status == "base_mismatch":
+        if not allow_full_fallback:
+            raise WorkspaceError(
+                f"refusing to write the floor into a non-empty directory: {floor_dir}"
+            )
         delta = fetch_delta(None, None)
         result = apply_floor_delta(floor_dir, delta)
     if result.status == "base_mismatch":  # pragma: no cover - a full floor names no base
@@ -1190,6 +1366,20 @@ def daemon_floor_delivery(
     return client.deliver_floor_now(instance_id)
 
 
+def write_projection_index_for_delta(
+    workspace: str | Path, *, delta: FloorDelta, applied: FloorApplyResult
+) -> int | None:
+    """Refresh `sources/INDEX` and `projections/INDEX` using the stat-keyed rendered-block cache.
+
+    Reconciles deleted or edited local files even on unchanged floor deltas while reading
+    file bytes only for files whose `(mtime_ns, size)` changed (0 reads on idle deltas,
+    1 read on a single-file locator change).
+    """
+
+    del delta, applied
+    return write_projection_index(workspace)
+
+
 def write_workspace_floor_delta(
     fetch_delta: FloorDeltaFetch,
     *,
@@ -1209,20 +1399,35 @@ def write_workspace_floor_delta(
 
     root = _workspace_root(workspace)
     destination = _relative_destination(root, FLOOR_PATH)
+    non_empty = destination.is_dir() and any(destination.iterdir())
+    verified_floor = read_floor_manifest(destination) is not None if non_empty else False
+    other_format = (
+        holds_floor_of_another_format(destination, FLOOR_FORMAT)
+        if non_empty and not verified_floor
+        else False
+    )
+    interrupted_candidate = (
+        read_floor_manifest_header(destination) is not None
+        if non_empty and not verified_floor and not other_format
+        else False
+    )
     if (
         not force
-        and destination.is_dir()
-        and any(destination.iterdir())
-        and read_floor_manifest(destination) is None
-        and not holds_floor_of_another_format(destination, FLOOR_FORMAT)
+        and non_empty
+        and not verified_floor
+        and not other_format
+        and not interrupted_candidate
     ):
         raise WorkspaceError(
             f"refusing to write the floor into a non-empty directory: {destination}"
         )
+    allow_full_fallback = force or not non_empty or verified_floor or other_format
     delivered = None if delivery is None else delivery()
     if delivered is None:
-        delta, applied = sync_floor_directory(fetch_delta, destination)
-        write_projection_index(root)
+        delta, applied = sync_floor_directory(
+            fetch_delta, destination, allow_full_fallback=allow_full_fallback
+        )
+        write_projection_index_for_delta(root, delta=delta, applied=applied)
         assert applied.floor_digest is not None
         written = contracts.WorkspaceFloorWriteResult(
             status="unchanged" if applied.status == "unchanged" else "written",
@@ -1232,7 +1437,7 @@ def write_workspace_floor_delta(
             coordinate=contracts.AcceptedCoordinate.model_validate(
                 delta.head.coordinate().model_dump(mode="json")
             ),
-            file_count=applied.file_count + 1,
+            file_count=applied.file_count + 2,
         )
     else:
         delta, written = delivered.delta, delivered.written
@@ -1290,6 +1495,25 @@ def write_workspace_floor(
     return export, written
 
 
+def _verify_v7_checksums_binding(floor_dir: Path, manifest: Mapping[str, Any]) -> None:
+    """Verify a v7 floor manifest's ``checksums.json`` exists, parses, and matches its digest."""
+
+    checksums_digest = manifest.get("checksums_digest")
+    if not isinstance(checksums_digest, str):
+        raise ValueError("floor manifest checksums_digest is missing")
+    checksums_bytes = read_regular_file(floor_dir / FLOOR_CHECKSUMS_PATH)
+    actual = "sha256:" + hashlib.sha256(checksums_bytes).hexdigest()
+    if actual != checksums_digest:
+        raise ValueError("floor checksums digest differs from manifest")
+    checksums = FloorChecksums.model_validate(json.loads(checksums_bytes))
+    if checksums.floor_digest != manifest.get("floor_digest"):
+        raise ValueError("floor checksums root digest differs from manifest")
+    file_count = manifest.get("file_count")
+    if isinstance(file_count, int) and not isinstance(file_count, bool):
+        if len(checksums.files) != file_count:
+            raise ValueError("floor checksums file_count differs from manifest")
+
+
 def inspect_workspace_floor(
     workspace: str | Path,
     *,
@@ -1317,6 +1541,10 @@ def inspect_workspace_floor(
         )
     try:
         manifest = json.loads(read_regular_file(manifest_path).decode("utf-8"))
+        if isinstance(manifest, Mapping) and (
+            manifest.get("tag") == _FLOOR_MANIFEST_V7_TAG or manifest.get("format") == FLOOR_FORMAT
+        ):
+            _verify_v7_checksums_binding(destination, manifest)
         installed = contracts.AcceptedCoordinate.model_validate(manifest["coordinate"])
     except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
         return contracts.WorkspaceFloorStatus(
@@ -1358,6 +1586,10 @@ def workspace_floor_freshness(
     floor = root / FLOOR_PATH
     try:
         manifest = json.loads(read_regular_file(floor / "manifest.json").decode("utf-8"))
+        if isinstance(manifest, Mapping) and (
+            manifest.get("tag") == _FLOOR_MANIFEST_V7_TAG or manifest.get("format") == FLOOR_FORMAT
+        ):
+            _verify_v7_checksums_binding(floor, manifest)
         at = manifest["coordinate"]["git_oid"]
         if not isinstance(at, str):
             return orientation
@@ -1476,7 +1708,12 @@ def next_unobserved_reasons(domains: Sequence[str], workspace_root: Path) -> lis
     return reasons
 
 
-def observe_next_workspace(workspace: str | Path) -> dict[str, object]:
+def observe_next_workspace(
+    workspace: str | Path,
+    *,
+    skip_uncited_v1_sources: bool = False,
+    only_source_ids: Collection[str] | None = None,
+) -> dict[str, object]:
     """Observe the configured floor and every resolvable installed catalog file.
 
     The daemon compares ``installed_coordinate`` with its resolved coordinate.  Therefore
@@ -1535,14 +1772,33 @@ def observe_next_workspace(workspace: str | Path) -> dict[str, object]:
     except (OSError, ValueError, CruxibleError):
         _observe_presentation_policy(observation, root, known_source_ids=())
         return observation
+    is_v1_sources_file = False
+    if skip_uncited_v1_sources and len(existing) == 1:
+        import yaml
+
+        try:
+            raw_cat = yaml.safe_load(read_regular_file(existing[0]))
+            is_v1_sources_file = (
+                isinstance(raw_cat, dict) and raw_cat.get("format") == "cruxible-sources-v1"
+            )
+        except (OSError, ValueError, yaml.YAMLError):
+            is_v1_sources_file = False
     _observe_presentation_policy(
         observation,
         root,
         known_source_ids=tuple(entry.name for entry in sources.file_entries),
     )
+    only_set = None if only_source_ids is None else frozenset(only_source_ids)
     source_observations: list[dict[str, str]] = []
     missing: list[dict[str, str | None]] = []
     for entry in sources.file_entries:
+        if only_set is not None and entry.name not in only_set:
+            continue
+        if is_v1_sources_file and entry.document_id is None and only_set is None:
+            # Governed `cruxible-sources-v1` views list all workspace sources; when a
+            # live daemon is queried via `cited_only=True`, skip uncited evidence-only
+            # entries so idle `next` reads zero uncited workspace files.
+            continue
         try:
             path = sources.path_for_file(entry.name)
         except (OSError, ValueError, CruxibleError):
@@ -2019,20 +2275,218 @@ def observe_next_workspace_with_coverage(
     coordinate: contracts.AcceptedCoordinate | Mapping[str, Any] | None = None,
     access_profile: Mapping[str, Any] | None = None,
     resolve_coordinate: Callable[[], contracts.AcceptedCoordinate] | None = None,
+    only_source_ids: Collection[str] | None = None,
 ) -> tuple[dict[str, object], contracts.AcceptedCoordinate | None]:
     """Enrich next with one existing, coordinate-bound coverage-scanner read.
 
     This adapter never searches source bytes. Every accepted occurrence comes
     from the existing server coverage card; the local slice check only verifies
     that card against the exact bytes it previously sent to the sole scanner.
+    When ``only_source_ids`` is given, only those exact source IDs are queried,
+    read from disk, and sent for coverage resolution.
     """
 
-    base = dict(observation or observe_next_workspace(workspace))
+    from cruxible_client.authoring.source_file import (
+        load_local_root_aliases,
+        local_observed_roots,
+        read_governed_sources,
+        resolve_workspace_source_path,
+    )
+    from cruxible_client.contracts.sources import SourceRegistration, WorkspaceSourceSpec
+
+    only_set = None if only_source_ids is None else frozenset(only_source_ids)
+    if observation is not None:
+        base: dict[str, object] = dict(observation)
+    elif only_set is not None:
+        # Scoped workspace observation (repin planning and settlement): build the
+        # minimal valid observation envelope directly so governed workspace checks
+        # never parse files.yaml, instantiate WorkspaceFiles, or scan presentation
+        # policy over unrelated catalog entries.
+        base = {
+            "tag": "playbill-next-workspace-observation-v1",
+            "floor_status": "not_configured",
+            "installed_coordinate": None,
+            "drift_observations": None,
+            "presentation_policy": PresentationPolicy().model_dump(mode="json"),
+            "presentation_policy_notes": [],
+        }
+    else:
+        skip_v1 = hasattr(client, "list_sources")
+        base = dict(
+            observe_next_workspace(
+                workspace,
+                skip_uncited_v1_sources=skip_v1,
+            )
+        )
+    unchecked = Path(workspace).expanduser().resolve()
+    valid_workspace = workspace_directory_conflict(unchecked) is None
+    root = _workspace_root(workspace) if valid_workspace else unchecked
+    local_aliases = load_local_root_aliases(root) if valid_workspace else {}
+    observed_roots = local_observed_roots(root) if valid_workspace else ()
+
+    # Read ONLY cited / Document-linked / Note-linked governed workspace sources so
+    # idle `next` reads never scale with uncited workspace registrations, or ONLY the
+    # requested `only_source_ids` via keyed lookups for scoped repin/settlement checks.
+    governed_workspace_paths: dict[str, tuple[Path, str | None]] = {}
+    governed_resolved_ids: set[str] = set()
+    has_governed_workspace = False
+    client_supports_sources = False
+    if valid_workspace and hasattr(client, "list_sources"):
+        client_supports_sources = True
+        governed: dict[str, SourceRegistration] = {}
+        try:
+            if only_set is not None:
+                for sid in sorted(only_set, key=lambda item: item.encode("utf-8")):
+                    page = cast(Any, client).list_sources(
+                        instance_id,
+                        source_id=sid,
+                        include_retired=False,
+                        limit=1,
+                    )
+                    if not page.items:
+                        continue
+                    reg = SourceRegistration.model_validate(
+                        page.items[0].source.model_dump(mode="json")
+                    )
+                    if reg.lifecycle.state == "live" and isinstance(reg.spec, WorkspaceSourceSpec):
+                        governed[sid] = reg
+            else:
+                _coord, governed = read_governed_sources(
+                    cast(Any, client),
+                    instance_id,
+                    source_class="workspace",
+                    include_retired=False,
+                    cited_only=True,
+                    need_coordinate=False,
+                )
+        except Exception:  # noqa: BLE001 - fake/offline coverage clients fall back gracefully
+            governed = {}
+            client_supports_sources = False
+        if governed:
+            has_governed_workspace = True
+            governed_resolved_ids.update(governed)
+            for source_id, reg in sorted(governed.items(), key=lambda kv: kv[0].encode("utf-8")):
+                if not isinstance(reg.spec, WorkspaceSourceSpec):
+                    continue
+                if reg.spec.root not in local_aliases:
+                    continue
+                resolved_path = resolve_workspace_source_path(
+                    root, root=reg.spec.root, path=reg.spec.path, aliases=local_aliases
+                )
+                if resolved_path is not None and resolved_path.is_file():
+                    governed_workspace_paths[source_id] = (resolved_path, reg.document_id)
+                elif (
+                    resolved_path is not None
+                    and not resolved_path.exists()
+                    and not resolved_path.is_symlink()
+                ):
+                    existing_missing = base.get("missing_bindings")
+                    missing_list: list[dict[str, Any]] = (
+                        list(existing_missing) if isinstance(existing_missing, list) else []
+                    )
+                    if not any(item.get("source_id") == source_id for item in missing_list):
+                        missing_list.append(
+                            {
+                                "tag": "playbill-next-missing-binding-v1",
+                                "source_id": source_id,
+                                "document_id": reg.document_id,
+                                "locator": reg.spec.path,
+                            }
+                        )
+                        missing_list.sort(
+                            key=lambda item: str(item.get("source_id", "")).encode("utf-8")
+                        )
+                        base["missing_bindings"] = missing_list
+
+    # For scoped queries with legacy local-only catalog entries not found via governed
+    # `list_sources`, lazily look up only those unresolved IDs without running
+    # presentation policy across unrelated catalog entries.
+    prefetched_content: dict[str, bytes] = {}
+    if observation is None and only_set is not None and valid_workspace:
+        unresolved_ids = only_set - governed_resolved_ids
+        if unresolved_ids:
+            try:
+                local_fallback = WorkspaceFiles(root)
+            except (OSError, ValueError, CruxibleError):
+                local_fallback = None
+            if local_fallback is not None:
+                fallback_entries: list[dict[str, object]] = []
+                for entry_obj in local_fallback.file_entries:
+                    if entry_obj.name not in unresolved_ids:
+                        continue
+                    try:
+                        resolved_local = local_fallback.path_for_file(entry_obj.name)
+                        content = read_projection_source(resolved_local)
+                    except (OSError, ValueError, CruxibleError):
+                        continue
+                    prefetched_content[entry_obj.name] = content
+                    fallback_entries.append(
+                        {
+                            "source_id": entry_obj.name,
+                            **(
+                                {}
+                                if entry_obj.document_id is None
+                                else {"document_id": entry_obj.document_id}
+                            ),
+                            "observed_source_digest": (
+                                "sha256:" + hashlib.sha256(content).hexdigest()
+                            ),
+                        }
+                    )
+                if fallback_entries:
+                    base["source_observations"] = fallback_entries
+
+    entries_raw = base.get("source_observations")
+    entries_list: list[dict[str, object]] = (
+        [
+            dict(item)
+            for item in entries_raw
+            if isinstance(item, Mapping)
+            and (
+                only_set is None
+                or (isinstance(item.get("source_id"), str) and item["source_id"] in only_set)
+            )
+        ]
+        if isinstance(entries_raw, list)
+        else []
+    )
+    if has_governed_workspace:
+        seen_ids = {
+            str(item["source_id"])
+            for item in entries_list
+            if isinstance(item.get("source_id"), str)
+        }
+        for source_id, (resolved_path, doc_id) in governed_workspace_paths.items():
+            if source_id in seen_ids:
+                continue
+            try:
+                content = read_projection_source(resolved_path)
+            except (OSError, ValueError, CruxibleError):
+                continue
+            prefetched_content[source_id] = content
+            entries_list.append(
+                {
+                    "source_id": source_id,
+                    **({} if doc_id is None else {"document_id": doc_id}),
+                    "observed_source_digest": "sha256:" + hashlib.sha256(content).hexdigest(),
+                }
+            )
+            seen_ids.add(source_id)
+        entries_list.sort(key=lambda item: str(item.get("source_id", "")).encode("utf-8"))
+        base["source_observations"] = entries_list
+
+    if valid_workspace and (
+        has_governed_workspace or client_supports_sources or isinstance(entries_raw, list)
+    ):
+        base["observed_roots"] = list(observed_roots)
+
     entries = base.get("source_observations")
     if not isinstance(entries, list) or not entries:
+        if only_set is not None:
+            return base, None
         resolved_coordinate: contracts.AcceptedCoordinate | None = None
         try:
-            local_sources = WorkspaceFiles(_workspace_root(workspace))
+            local_sources = WorkspaceFiles(root)
         except (OSError, ValueError, CruxibleError):
             local_sources = None
         if local_sources is not None and local_sources.procedure_projection_entries:
@@ -2055,10 +2509,20 @@ def observe_next_workspace_with_coverage(
                 base["projection_coverage"] = projection
         return base, resolved_coordinate
 
-    root = _workspace_root(workspace)
-    try:
-        sources = WorkspaceFiles(root)
-    except (OSError, ValueError, CruxibleError):
+    needs_local_sources = any(
+        isinstance(entry, Mapping)
+        and isinstance(entry.get("source_id"), str)
+        and entry["source_id"] not in prefetched_content
+        and entry["source_id"] not in governed_workspace_paths
+        for entry in entries
+    )
+    sources: WorkspaceFiles | None = None
+    if needs_local_sources:
+        try:
+            sources = WorkspaceFiles(root)
+        except (OSError, ValueError, CruxibleError):
+            sources = None
+    if sources is None and not governed_workspace_paths:
         base.pop("source_observations", None)
         return base, None
 
@@ -2070,7 +2534,15 @@ def observe_next_workspace_with_coverage(
             continue
         source_id = entry["source_id"]
         try:
-            content = read_projection_source(sources.path_for_file(source_id))
+            cached = prefetched_content.get(source_id)
+            if cached is not None:
+                content = cached
+            elif source_id in governed_workspace_paths:
+                content = read_projection_source(governed_workspace_paths[source_id][0])
+            elif sources is not None:
+                content = read_projection_source(sources.path_for_file(source_id))
+            else:
+                continue
         except (OSError, ValueError, CruxibleError):
             continue
         material[source_id] = content
@@ -2096,19 +2568,34 @@ def observe_next_workspace_with_coverage(
         base["source_observations"] = []
         return base, None
 
-    coverage = client.resolve_coverage(
-        instance_id,
-        observations=payloads,
-        at=coordinate,
-        budget={
+    resolve_kwargs: dict[str, Any] = {
+        "observations": payloads,
+        "at": coordinate,
+        "budget": {
             "tag": "playbill-coverage-card-budget-v1",
             "max_cards_per_span": MAX_PROJECTION_CARDS_PER_SOURCE,
             "max_candidate_cards_per_span": MAX_PROJECTION_CARDS_PER_SOURCE,
         },
-        scan_budget={
+        "scan_budget": {
             "tag": "playbill-coverage-scan-budget-v1",
             "max_scanned_bytes": projection_processing_policy().max_bytes,
         },
+    }
+    if only_set is not None:
+        import inspect
+
+        params: Mapping[str, inspect.Parameter]
+        try:
+            params = inspect.signature(client.resolve_coverage).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "only_observed_sources" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            resolve_kwargs["only_observed_sources"] = True
+    coverage = client.resolve_coverage(
+        instance_id,
+        **resolve_kwargs,
     )
     returned_at = coverage.coordinate.model_dump(mode="json")
     expected_at = (
@@ -2177,8 +2664,10 @@ def observe_next_workspace_with_coverage(
     base["source_observations"] = [
         enriched[source_id] for source_id in sorted(enriched, key=lambda item: item.encode("utf-8"))
     ]
+    if getattr(coverage, "observation_receipt", None) is not None:
+        base["observation_receipt"] = coverage.observation_receipt
     resolved_coordinate = coverage.coordinate if coordinate_matches else None
-    if resolved_coordinate is not None:
+    if resolved_coordinate is not None and only_set is None:
         projection = observe_projection_coverage(
             workspace,
             coordinate=resolved_coordinate,
@@ -2252,7 +2741,7 @@ def refresh_workspace_floor(
             return delta
 
         delta, applied = sync_floor_directory(fetch, destination)
-        write_projection_index(root)
+        write_projection_index_for_delta(root, delta=delta, applied=applied)
         return contracts.FloorRefreshResult(
             status="refreshed",
             path=relative_path,
@@ -2287,4 +2776,5 @@ __all__ = [
     "verified_floor_files",
     "write_workspace_config",
     "write_projection_index",
+    "write_projection_index_for_delta",
 ]

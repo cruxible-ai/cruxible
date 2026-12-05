@@ -296,10 +296,14 @@ def test_cli_delivers_coverage_for_a_governed_working_file_and_drops_it_on_edit(
     monkeypatch.chdir(tmp_path)
     floor = tmp_path / ".cruxible/floor"
     default = cruxible.json("floor", "export")
-    assert "coverage-manifest.json" not in {item["path"] for item in default["files"]}
+    default_checksums = json.loads((floor / "checksums.json").read_text(encoding="utf-8"))
+    assert default["file_count"] == len(default_checksums["files"])
+    assert "coverage-manifest.json" not in {item["path"] for item in default_checksums["files"]}
     exported = cruxible.json("floor", "export", "--force", "--with-discovery")
+    exported_checksums = json.loads((floor / "checksums.json").read_text(encoding="utf-8"))
     boundary = json.loads((floor / "coverage-manifest.json").read_text(encoding="utf-8"))
-    assert "coverage-manifest.json" in {item["path"] for item in exported["files"]}
+    assert exported["file_count"] == len(exported_checksums["files"])
+    assert "coverage-manifest.json" in {item["path"] for item in exported_checksums["files"]}
     assert boundary["format"] == "playbill-coverage-manifest-v2"
     assert boundary["coordinate"] == exported["coordinate"]
     assert boundary["completeness"] == "complete"

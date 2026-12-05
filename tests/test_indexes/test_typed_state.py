@@ -95,6 +95,7 @@ def test_typed_reverse_and_full_address_indexes_are_present():
         "triggers",
         "notes",
         "runbooks",
+        "sources",
         "subjects",
         "subject_kinds",
         "documents",
@@ -317,7 +318,7 @@ def test_claim_type_name_overlay_and_delta_match_cold_reconstruction(tmp_path):
 #: The one current physical schema pin. A schema change must deliberately
 #: move its version and this expected digest; no historical reader matrix.
 STORAGE_SCHEMA_DIGESTS = {
-    40: "bdd2f313c0449ecf0768073689d872a84e68f2c560178b5c636190c9b68c4530",
+    43: "17c4c8ec1cd400883a530c9289044da5d6cede2468c9b032eaeba100b22c15a3",
 }
 
 

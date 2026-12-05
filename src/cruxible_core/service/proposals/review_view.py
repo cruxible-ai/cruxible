@@ -39,9 +39,12 @@ from cruxible_client.contracts.proposal_summary import (
     ReviewLink,
     ReviewMandateDefinition,
     ReviewNoteDefinition,
+    ReviewProcedureDefinition,
+    ReviewProcedureEmission,
     ReviewProviderDefinition,
     ReviewProviderOperation,
     ReviewRunbookDefinition,
+    ReviewSourceDefinition,
     ReviewSummaryValue,
     ReviewTriggerDefinition,
 )
@@ -55,6 +58,12 @@ from cruxible_client.contracts.public_names import public_name
 from cruxible_client.contracts.read_values import summary_value, whole_value_read
 from cruxible_client.contracts.runbooks import Runbook
 from cruxible_client.contracts.shapes import coerce_field_type, render_type
+from cruxible_client.contracts.sources import (
+    RemoteSourceSpec,
+    SnapshotSourceSpec,
+    SourceRegistration,
+    WorkspaceSourceSpec,
+)
 from cruxible_client.contracts.text_display import short_provider_build
 from cruxible_client.contracts.triggers import ActionTarget, LineTarget, RunbookTarget, Trigger
 from cruxible_client.contracts.write import ChangeOutcome, capture_handle
@@ -73,9 +82,10 @@ _ACTION: dict[str, Literal["created", "revised", "retired"]] = {
 _DETAIL_ORDER = {
     "provider": 0,
     "line": 1,
-    "procedure-mandate": 2,
-    "runbook": 3,
-    "trigger": 4,
+    "procedure": 2,
+    "procedure-mandate": 3,
+    "runbook": 4,
+    "trigger": 5,
 }
 _SERVICE_ACCESS = BodyAccessContext(principal_id="playbill-review-view", can_read_body=True)
 _PROVIDER: TypeAdapter[ProviderAny] = TypeAdapter(ProviderAny)
@@ -434,7 +444,10 @@ def review_change(
 ) -> ReviewChange:
     """One stored change row as a page shows it, with its citations and item reason."""
 
-    change = ChangeOutcome.model_validate(data["change"])
+    from cruxible_client.contracts.claim_handles import short_claim_id
+    from cruxible_core.service.claims.shorten_payloads import _shorten_change_outcome
+
+    change = _shorten_change_outcome(ChangeOutcome.model_validate(data["change"]))
     if withheld:
         change = change.model_copy(update={"after": None, "verdict": None})
     citations = list(data.get("citations", ()))
@@ -449,7 +462,10 @@ def review_change(
         rationale=rationale,
         citations=shown,
         citations_more=max(0, len(citations) - REVIEW_CITATIONS_MAX),
-        based_on=tuple(ReviewBasedOn.model_validate(item) for item in data.get("based_on", ())),
+        based_on=tuple(
+            ReviewBasedOn.model_validate({**item, "claim": short_claim_id(str(item["claim"]))})
+            for item in data.get("based_on", ())
+        ),
     )
 
 
@@ -483,6 +499,14 @@ def _line_detail(spec: LineSpec) -> ReviewLineDefinition:
                 slot=slot,
                 provider=short_provider_build(binding.build.target.name),
                 operation=binding.operation,
+                secrets={
+                    secret_slot: (
+                        secret_ref.ref
+                        if secret_ref.resolver_kind is None
+                        else f"{secret_ref.ref} ({secret_ref.resolver_kind})"
+                    )
+                    for secret_slot, secret_ref in binding.secrets.items()
+                },
             )
             for slot, binding in spec.bindings.items()
         ),
@@ -626,6 +650,10 @@ def _provider_detail(provider: ProviderAny) -> ReviewProviderDefinition:
                     entrypoint=operation.entrypoint,
                     declared_endpoints=() if row is None else row.declared_endpoints,
                     requires_extras=() if row is None else row.requires_extras,
+                    secrets=tuple(
+                        slot.name if slot.required else f"{slot.name} (optional)"
+                        for slot in operation.secrets
+                    ),
                 )
             )
     return ReviewProviderDefinition(
@@ -642,17 +670,141 @@ def _provider_detail(provider: ProviderAny) -> ReviewProviderDefinition:
     )
 
 
-def _detail(artifact_kind: str, artifact: Mapping[str, Any]) -> ReviewDefinitionDetail | None:
-    """The typed text block of a Line, Mandate, Runbook, Trigger, ClaimType, Document,
-    note or Provider; None for other kinds."""
+def _source_detail(source: SourceRegistration) -> ReviewSourceDefinition:
+    spec = source.spec
+    if isinstance(spec, WorkspaceSourceSpec):
+        locator = spec.path if spec.root == "default" else f"{spec.root}:{spec.path}"
+    elif isinstance(spec, RemoteSourceSpec):
+        locator = f"{spec.uri} ({spec.provider})" if spec.provider else spec.uri
+    else:
+        assert isinstance(spec, SnapshotSourceSpec)
+        short = spec.body_digest.removeprefix("sha256:")[:12]
+        prefix = f"{spec.label} " if spec.label else ""
+        locator = f"{prefix}cas:{short} ({spec.byte_length} B)"
+    return ReviewSourceDefinition(
+        source_class=source.source_class,
+        observation=source.observation,
+        locator=locator,
+        media_type=source.media_type,
+        document_id=source.document_id,
+    )
+
+
+def _procedure_detail(
+    artifact: Mapping[str, Any],
+    *,
+    read_candidate: Callable[[str], bytes | None] | None = None,
+) -> ReviewProcedureDefinition:
+    """Summarize one Procedure's authority, slots, and emitted Claims (with evidence grade)."""
+
+    from cruxible_client.contracts.captures import capture_contract_path
+    from cruxible_client.contracts.procedures.artifacts import ProcedureArtifact
+    from cruxible_client.contracts.procedures.claims import ClaimsNode
+    from cruxible_client.contracts.procedures.layout_extract import LayoutExtractNode
+    from cruxible_client.contracts.procedures.nodes import CallNode
+
+    proc = ProcedureArtifact.model_validate(artifact)
+    defn = proc.definition
+    has_claims = any(isinstance(node, ClaimsNode) for node in defn.nodes)
+    authority = "settle" if has_claims else "observe"
+    slots = tuple(
+        f"{slot_name} -> {slot.capability.spelling}"
+        for slot_name, slot in sorted(defn.slots.items())
+    )
+    by_id = {node.node_id: node for node in defn.nodes}
+    by_alias: dict[str, Any] = {}
+    for node in defn.nodes:
+        alias = getattr(node, "as_", None)
+        if isinstance(alias, str) and alias:
+            by_alias[alias] = node
+    cc_grades: dict[str, str | None] = {}
+
+    def _capture_grade(cc_name: str) -> str | None:
+        if cc_name not in cc_grades:
+            grade: str | None = None
+            if read_candidate is not None:
+                try:
+                    raw = read_candidate(capture_contract_path(cc_name))
+                    if raw is not None:
+                        doc = json.loads(raw)
+                        found = doc.get("epistemic_grade") or doc.get("grade")
+                        if isinstance(found, str):
+                            grade = found
+                except Exception:
+                    grade = None
+            cc_grades[cc_name] = grade
+        return cc_grades[cc_name]
+
+    def _source_node(ref: object) -> Any | None:
+        if not isinstance(ref, str):
+            return None
+        if ref.startswith("$nodes."):
+            return by_id.get(ref.split(".")[1])
+        if ref.startswith("$steps."):
+            return by_alias.get(ref.split(".")[1])
+        return None
+
+    def _capture_field(ref: object) -> str | None:
+        if not isinstance(ref, str):
+            return None
+        parts = ref.split(".")
+        return parts[2] if len(parts) >= 3 else None
+
+    emissions: list[ReviewProcedureEmission] = []
+    for node in defn.nodes:
+        if not isinstance(node, ClaimsNode):
+            continue
+        for group in node.target_groups():
+            captures: list[str] = []
+            extract_node = _source_node(group.for_each)
+            if isinstance(extract_node, LayoutExtractNode):
+                call_node = _source_node(extract_node.capture)
+                field_name = _capture_field(extract_node.capture)
+                if isinstance(call_node, CallNode) and field_name is not None:
+                    pin = call_node.captures.get(field_name)
+                    if pin is not None:
+                        cc_name = public_name(pin.target.qualified).removeprefix("CaptureContract:")
+                        if cc_name not in captures:
+                            captures.append(cc_name)
+            grades = sorted(
+                {g for cc_name in captures if (g := _capture_grade(cc_name)) is not None}
+            )
+            emissions.append(
+                ReviewProcedureEmission(
+                    subject_kind=group.subject.kind,
+                    create=group.subject.create,
+                    keys=tuple(sorted(group.subject.key.keys())),
+                    fields=tuple(sorted({m.claim_type.target.name for m in group.claims})),
+                    evidence_captures=tuple(captures),
+                    evidence_grade=", ".join(grades) if grades else None,
+                )
+            )
+    return ReviewProcedureDefinition(
+        description=defn.description,
+        authority=authority,
+        slots=slots,
+        emissions=tuple(emissions),
+    )
+
+
+def _detail(
+    artifact_kind: str,
+    artifact: Mapping[str, Any],
+    *,
+    read_candidate: Callable[[str], bytes | None] | None = None,
+) -> ReviewDefinitionDetail | None:
+    """The typed text block of a Line, Procedure, Mandate, Runbook, Source, Trigger, ClaimType,
+    Document, note or Provider; None for other kinds."""
 
     parse: dict[str, Callable[[Mapping[str, Any]], BaseModel]] = {
         "line": lambda item: _line_detail(LineSpec.model_validate(item)),
+        "procedure": lambda item: _procedure_detail(item, read_candidate=read_candidate),
         "procedure-mandate": lambda item: _mandate_detail(ProcedureMandate.model_validate(item)),
         "runbook": lambda item: ReviewRunbookDefinition(
             description=(runbook := Runbook.model_validate(item)).description,
             steps=tuple(_step(step) for step in runbook.steps),
         ),
+        "source": lambda item: _source_detail(SourceRegistration.model_validate(item)),
         "trigger": lambda item: _trigger_detail(Trigger.model_validate(item)),
         "claim-type": lambda item: _claim_type_detail(ClaimType.model_validate(item)),
         "document": lambda item: _document_detail(DocumentShell.model_validate(item)),
@@ -678,6 +830,7 @@ def definition_row(
     before: Mapping[str, Any] | None,
     after: Mapping[str, Any] | None,
     carry: str | None = None,
+    read_candidate: Callable[[str], bytes | None] | None = None,
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
     """One definition member: (sort key, the stored ``ReviewDefinition``).
 
@@ -694,7 +847,7 @@ def definition_row(
     if artifact_kind == "provider":
         # A Provider shows the build it adds, revises or retires: the reviewer
         # approves (or withdraws) exactly that code and what it may reach.
-        detail = _detail(artifact_kind, artifact)
+        detail = _detail(artifact_kind, artifact, read_candidate=read_candidate)
     else:
         detail = (
             None
@@ -702,7 +855,7 @@ def definition_row(
             or new is None
             # A revised ClaimType lists its changed fields below instead.
             or (artifact_kind == "claim-type" and action != "created")
-            else _detail(artifact_kind, new)
+            else _detail(artifact_kind, new, read_candidate=read_candidate)
         )
     if carry is not None and isinstance(detail, ReviewMandateDefinition):
         detail = detail.model_copy(update={"carry": carry})

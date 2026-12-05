@@ -54,9 +54,10 @@ _PIN = ("*", "artifact_digest")
 # its judgment rested on -- so a Claim's references skip both and they never move.
 _REQUIRED_CLAIM_PIN = ("*!role=capture-contract|based-on", "artifact_digest")
 
-# Paths are field names, with "*" stepping into each list element. For the
-# definition families every digest field is a reference; for Claims and
-# Documents only the fields naming other artifacts are, never content digests.
+# Paths are field names, with "*" stepping into each list element or mapping
+# value. For the definition families every digest field is a reference; for
+# Claims, Documents, Lines and ProcedureMandates only the fields naming other
+# artifacts are, never content digests or literal user values.
 REFERENCE_FIELDS: dict[str, tuple[tuple[str, ...], ...]] = {
     "capture-contracts/": (
         ("components", "pins", *_PIN),
@@ -102,6 +103,20 @@ REFERENCE_FIELDS: dict[str, tuple[tuple[str, ...], ...]] = {
     # names no provider build either: a Line binds builds, and ``provider
     # move`` moves Lines.
     "procedures/": (),
+    # A Line pins its exact Procedure version and each bound provider build;
+    # parameters are literal user data and never re-pinned.
+    "lines/": (
+        ("procedure", "artifact_digest"),
+        ("bindings", "*", "build", "artifact_digest"),
+    ),
+    # A Mandate pins its exact Line, each scoped ClaimType, and its optional
+    # condition Query; scope value bounds and condition fixed_parameters are
+    # literal user data and never re-pinned.
+    "procedure-mandates/": (
+        ("line", "artifact_digest"),
+        ("scope", "*", "claim_type", "artifact_digest"),
+        ("condition", "query", "artifact_digest"),
+    ),
     # A SubjectKind holds no digest: it names its key ClaimTypes by predicate.
     "subject-kinds/": (),
 }
@@ -180,6 +195,14 @@ def _at(value: object, steps: tuple[str, ...], remap: Mapping[str, str] | None) 
                     yield item
                     if remap is not None:
                         value[index] = remap.get(item, item)
+                else:
+                    yield from _at(item, rest, remap)
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                if not rest and isinstance(item, str):
+                    yield item
+                    if remap is not None:
+                        value[key] = remap.get(item, item)
                 else:
                     yield from _at(item, rest, remap)
         return

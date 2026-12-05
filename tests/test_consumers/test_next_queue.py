@@ -494,7 +494,7 @@ def test_accepted_movement_is_served_behind_and_each_fallback_folds(tmp_path: Pa
     assert WORKER.health(instance, now=EVALUATION_TIME)[0].state == "lagging"
     _assert_equivalent(instance, EVALUATION_TIME)
     _drain(instance)
-    request = NextRequest(evaluation_time=EVALUATION_TIME, access_profile=_access())
+    request = NextRequest(evaluation_time=EVALUATION_TIME, access_profile=_access(), full_ids=True)
     for update in (
         {"at": AcceptedCoordinate.from_internal(before)},
         {
@@ -1220,7 +1220,7 @@ def test_undeclared_kinds_and_expiring_mandates_come_from_the_maintained_index(
     assert found is not None
     assert found.subject_kinds == (("dev.legacy", 1, "subjects/dev.legacy/old.json"),)
     assert found.expiring_mandates == ("ProcedureMandate:triage",)
-    request = NextRequest(evaluation_time=EVALUATION_TIME, access_profile=_access())
+    request = NextRequest(evaluation_time=EVALUATION_TIME, access_profile=_access(), full_ids=True)
     reasons = {item.reason for item in service_playbill_next(instance, request=request).items}
     assert {"subject_kind_undeclared", "mandate_expiring"} <= reasons
     _assert_equivalent(instance, EVALUATION_TIME)
@@ -1327,7 +1327,7 @@ def test_writes_landing_mid_read_are_not_in_its_answer(tmp_path: Path, move: str
     first, second = sorted(bodies)
     store = instance.body_store()
     state = World(instance=instance, owner=owner, root=tmp_path, rng=None)  # type: ignore[arg-type]
-    request = NextRequest(evaluation_time=EVALUATION_TIME, access_profile=_access())
+    request = NextRequest(evaluation_time=EVALUATION_TIME, access_profile=_access(), full_ids=True)
     with _oracle_only():
         before = service_playbill_next(instance, request=request)
     coordinate = instance.accepted_coordinate()
@@ -1371,7 +1371,7 @@ def test_a_body_landed_after_the_reads_position_is_absent_to_that_read(tmp_path:
     first = min(bodies)
     store = instance.body_store()
     digest = store.digest_bytes(bodies[first]).tagged
-    request = NextRequest(evaluation_time=EVALUATION_TIME, access_profile=_access())
+    request = NextRequest(evaluation_time=EVALUATION_TIME, access_profile=_access(), full_ids=True)
     with _oracle_only():
         before = service_playbill_next(instance, request=request)
     with _after_recording(lambda: store.store(bodies[first])) as recorded, _no_fold():
@@ -1540,7 +1540,7 @@ def test_reads_never_retry_or_refuse_while_landings_keep_arriving(tmp_path: Path
         store.store(f"uncited racing landing {next(landings)}".encode())
         return result
 
-    request = NextRequest(evaluation_time=EVALUATION_TIME, access_profile=_access())
+    request = NextRequest(evaluation_time=EVALUATION_TIME, access_profile=_access(), full_ids=True)
     reads = (
         lambda: service_playbill_next(instance, request=request),
         lambda: summarize_playbill_next(instance, request=request),
@@ -1802,7 +1802,11 @@ def test_a_warm_workspace_read_names_an_unreadable_citation_from_the_maintained_
         warm = service_playbill_next(instance, request=request)
     unavailable = [item for item in warm.items if item.reason == "evidence_unavailable"]
     assert len(unavailable) == 1
-    assert unavailable[0].related_identities == (claim.identity.qualified,)
+    expected_slot = (
+        f"{claim.statement.subject.artifact_path.removeprefix('subjects/').removesuffix('.json')}"
+        f"#{claim.statement.predicate.rsplit('.', 1)[-1]}"
+    )
+    assert unavailable[0].related_identities == (expected_slot,)
     assert unavailable[0].subject_identity == f"Capture:{citation.capture_digest}"
 
     with _oracle_only():
@@ -1836,18 +1840,18 @@ def test_source_observations_read_only_source_citations_by_index() -> None:
         connection = sqlite3.connect(":memory:")
         connection.executescript(facts._SCHEMA)
         connection.executemany(
-            "INSERT INTO citation_commitments VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO citation_commitments VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 (f"Claim:{i}", f"citation:{i}", "sha256:" + "a" * 64, 1, None, None)
-                + (None, None, None, None, None)
+                + (None, None, None, None, None, None, None)
                 for i in range(size)
             ),
         )
         connection.executemany(
-            "INSERT INTO citation_commitments VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO citation_commitments VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 (f"Claim:s{i}", f"citation:s{i}", "sha256:" + "b" * 64, 1, "fixture.items")
-                + ("sha256:" + "c" * 64, 0, 1, None, None, None)
+                + ("sha256:" + "c" * 64, 0, 1, None, None, None, "foreign", None)
                 for i in range(3)
             ),
         )

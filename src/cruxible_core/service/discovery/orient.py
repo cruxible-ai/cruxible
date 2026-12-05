@@ -95,6 +95,7 @@ from cruxible_core.indexes.sql_batch import select_in
 from cruxible_core.indexes.typed_state import CAPABILITY_COUNT_SQL, RUNBOOK_LIVE_COUNT_SQL
 from cruxible_core.runtime.instance import PlaybillInstance
 from cruxible_core.runtime.permissions import PermissionMode
+from cruxible_core.runtime.request_scope import projection_request
 from cruxible_core.service.discovery.activity import ActivityPosition, activity_page
 from cruxible_core.service.discovery.capabilities import CapabilityKey, capabilities_page
 from cruxible_core.service.discovery.change_reasons import ChangeReasons
@@ -946,6 +947,7 @@ def service_playbill_head(
     )
 
 
+@projection_request
 @positioned_read
 def service_playbill_orient(
     instance: PlaybillInstance,
@@ -963,6 +965,7 @@ def service_playbill_orient(
     provider_lane: contracts.ProviderLaneStatus | None = None,
     consumers_running: bool = False,
     vocabulary_at: str | None = None,
+    full_ids: bool = False,
 ) -> OrientResult:
     """Answer one orient read at one accepted coordinate.
 
@@ -973,6 +976,47 @@ def service_playbill_orient(
     at; the answer then says how many definitions it is behind (one ranged read
     of the change records since, never the vocabulary).
     """
+
+    result = _service_playbill_orient(
+        instance,
+        kind=kind,
+        section=section,
+        limit=limit,
+        cursor=cursor,
+        at=at,
+        evaluation_time=evaluation_time,
+        surface=surface,
+        caller=caller,
+        caller_rung=caller_rung,
+        caller_tools=caller_tools,
+        provider_lane=provider_lane,
+        consumers_running=consumers_running,
+        vocabulary_at=vocabulary_at,
+    )
+    if not full_ids:
+        from cruxible_core.service.claims.shorten_payloads import shorten_orient_result
+
+        result = shorten_orient_result(result)
+    return result
+
+
+def _service_playbill_orient(
+    instance: PlaybillInstance,
+    *,
+    kind: str | None = None,
+    section: OrientSection | None = None,
+    limit: int = ORIENT_DEFAULT_LIMIT,
+    cursor: str | None = None,
+    at: AcceptedCoordinate | str | None = None,
+    evaluation_time: datetime | None = None,
+    surface: OrientSurface = "cli",
+    caller: OrientCaller | None = None,
+    caller_rung: int | None = None,
+    caller_tools: tuple[str, ...] | None = None,
+    provider_lane: contracts.ProviderLaneStatus | None = None,
+    consumers_running: bool = False,
+    vocabulary_at: str | None = None,
+) -> OrientResult:
 
     if kind is not None and section is not None:
         raise _request_invalid(

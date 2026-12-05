@@ -30,13 +30,13 @@ from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from cruxible_client.contracts.canonical import ArtifactDigest, typed_digest
-from cruxible_client.contracts.capability_fit import FitResult, Unfit
-from cruxible_client.contracts.captures import (
+from cruxible_client.contracts._capture_decodings import (
     DERIVED_CAPTURE_DECODINGS,
     CaptureCsvDecoding,
     CaptureDecoding,
 )
+from cruxible_client.contracts.canonical import ArtifactDigest, typed_digest
+from cruxible_client.contracts.capability_fit import FitResult, Unfit
 from cruxible_client.contracts.law_problems import LawProblem
 from cruxible_client.contracts.procedures.extract import ExtractField
 from cruxible_client.contracts.provider_operations import ContractLookup

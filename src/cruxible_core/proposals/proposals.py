@@ -111,6 +111,7 @@ from cruxible_client.contracts.documents import (
     parse_document,
 )
 from cruxible_client.contracts.errors import (
+    CasError,
     CruxibleError,
     DocumentFormatError,
     FormatError,
@@ -415,6 +416,7 @@ _LINE_PATH_RE = re.compile(r"^lines/[a-z][a-z0-9_.-]{0,255}\.json$")
 _TRIGGER_PATH_RE = re.compile(r"^triggers/[a-z][a-z0-9_.-]{0,255}\.json$")
 _NOTE_PATH_RE = NOTE_PATH_RE
 _RUNBOOK_PATH_RE = re.compile(r"^runbooks/[a-z][a-z0-9_.-]{0,255}\.json$")
+_SOURCE_PATH_RE = re.compile(r"^sources/[a-z][a-z0-9_.-]{0,255}\.json$")
 _SUBJECT_KIND_PATH_RE = re.compile(
     r"^subject-kinds/[a-z][a-z0-9_]{0,63}(?:\.[a-z][a-z0-9_]{0,63})*\.json$"
 )
@@ -436,6 +438,7 @@ _DEPENDENCY_CLOSED_PATTERNS: Final = (
     _TRIGGER_PATH_RE,
     _NOTE_PATH_RE,
     _RUNBOOK_PATH_RE,
+    _SOURCE_PATH_RE,
     _SUBJECT_KIND_PATH_RE,
     _QUERY_DEFINITION_PATH_RE,
     _EXHAUST_PROMOTION_PATH_RE,
@@ -1915,6 +1918,14 @@ def _installed(context: _MemberContext, artifact_tag: str) -> InstalledAcceptanc
                 )
             ):
                 raise FormatError(f"New {kind.name} artifacts require {named}.")
+            if artifact_tag in {"cruxible-provider-v7", "cruxible-line-v9"}:
+                from cruxible_core.compiler.compiler import admits_revision_75
+
+                if not admits_revision_75(context.current.compiler):
+                    raise FormatError(
+                        f"{artifact_tag} requires compiler revision 75 (provider-credentials); "
+                        "upgrade this instance's compiler first."
+                    )
     if context.historical_law_coordinate is None:
         return context.acceptance_laws.resolve_member(artifact_tag=artifact_tag)
     identifier, digest = context.historical_law_coordinate
@@ -2042,7 +2053,20 @@ def _candidate_contract_digests(
 
 
 def _procedure_member(context: _MemberContext) -> _MemberVerdict:
+    from cruxible_core.compiler.compiler import admits_revision_77
+
     procedure = parse_procedure(context.content, path=context.path)
+    if procedure.definition.graph_format >= 9 and not admits_revision_77(context.current.compiler):
+        return _MemberVerdict(
+            diagnostics=(
+                _diagnostic(
+                    "cruxible.procedure.requires_compiler_upgrade",
+                    "Grouped-target Claims terminals (graph_format 9) require compiler revision "
+                    "77; upgrade this instance before activating this Procedure.",
+                    path=context.path,
+                ),
+            )
+        )
     installed = _installed(context, procedure.artifact_format)
 
     predecessor: AcceptedProcedure | None = None
@@ -2272,6 +2296,7 @@ def _line_member(context: _MemberContext) -> _MemberVerdict:
     from cruxible_core.errors import RequestRefusedError
     from cruxible_core.providers.operation_index import (
         line_capture_output_map,
+        line_child_definitions,
         line_slot_map,
         memoized_slot_fitter,
         tree_capability_side,
@@ -2281,10 +2306,15 @@ def _line_member(context: _MemberContext) -> _MemberVerdict:
         accepted = context.resolved.procedures.get(identity.qualified)
         return None if accepted is None else accepted.procedure.definition
 
+    def _candidate_capture_contract(name: str) -> Any:
+        accepted = context.resolved.capture_contracts.get(f"CaptureContract:{name}")
+        return None if accepted is None else accepted.contract
+
     from cruxible_client.contracts.capabilities import tree_capability_resolver
     from cruxible_client.contracts.procedures.line_specs import SlotCapabilityUnresolved
 
     try:
+        children = line_child_definitions(accepted_procedure.procedure.definition, child)
         slots = line_slot_map(
             accepted_procedure.procedure.definition,
             child,
@@ -2311,6 +2341,12 @@ def _line_member(context: _MemberContext) -> _MemberVerdict:
         capture_outputs=capture_outputs,
         contracts=_candidate_contract_resolver(context.candidate_tree),
         enum_members=tree_enum_resolver(context.candidate_tree),
+        capture_contracts=(
+            _candidate_capture_contract
+            if not context.replaying_accepted and not context.rechecking
+            else None
+        ),
+        child_definitions=children,
         by_name=True,
     )
     if law.verdict == "refused":
@@ -2484,6 +2520,83 @@ def _runbook_member(context: _MemberContext) -> _MemberVerdict:
         activation_policy="snapshot",
         result={"artifact_digest": verdict.artifact_digest, "verdict": "accepted"},
         retired=verdict.retired,
+    )
+
+
+def _source_member(context: _MemberContext) -> _MemberVerdict:
+    """Judge one governed SourceRegistration: succession and snapshot CAS presence."""
+
+    from cruxible_client.contracts.sources import (
+        AcceptedSource,
+        SnapshotSourceSpec,
+        SourceFormatError,
+        evaluate_source_law,
+        parse_source,
+        source_digest,
+    )
+    from cruxible_core.compiler.compiler import admits_revision_76
+
+    if not admits_revision_76(context.current.compiler):
+        return _MemberVerdict(
+            diagnostics=(
+                _diagnostic(
+                    "cruxible.source.requires_compiler_upgrade",
+                    "Governed source registrations require compiler revision 76; "
+                    "run `cruxible compiler upgrade` first.",
+                    context.path,
+                ),
+            )
+        )
+    parsed = parse_source(context.content, path=context.path)
+    predecessor: AcceptedSource | None = None
+    if context.parent_content is not None:
+        try:
+            previous = parse_source(context.parent_content, path=context.path)
+        except SourceFormatError as exc:
+            raise ProposalIntegrityError("current accepted Source cannot be parsed") from exc
+        predecessor = AcceptedSource(
+            path=context.path,
+            source=previous,
+            artifact_digest=source_digest(previous).tagged,
+        )
+    snapshot_body_present: bool | None = None
+    snapshot_actual_byte_length: int | None = None
+    if parsed.lifecycle.state == "live" and isinstance(parsed.spec, SnapshotSourceSpec):
+        try:
+            snapshot_body_present = bool(context.bodies.verify(parsed.spec.body_digest))
+        except CasError:
+            snapshot_body_present = False
+        if snapshot_body_present:
+            byte_len_fn = getattr(context.bodies, "body_byte_length", None)
+            if callable(byte_len_fn):
+                snapshot_actual_byte_length = byte_len_fn(parsed.spec.body_digest)
+            else:
+                file_identity_fn = getattr(context.bodies, "file_identity", None)
+                if callable(file_identity_fn):
+                    ident = file_identity_fn(parsed.spec.body_digest)
+                    if ident is not None:
+                        snapshot_actual_byte_length = int(ident[2])
+    law = evaluate_source_law(
+        parsed,
+        path=context.path,
+        predecessor=predecessor,
+        snapshot_body_present=snapshot_body_present,
+        snapshot_actual_byte_length=snapshot_actual_byte_length,
+    )
+    if law.verdict == "refused":
+        return _MemberVerdict(diagnostics=tuple(law.diagnostics))
+    if law.artifact_digest is None or law.required_tier is None:
+        raise ProposalIntegrityError("accepted Source law result is incomplete")
+    return _accepted(
+        context,
+        _installed(context, "cruxible-source-v1"),
+        predecessor_artifact_digest=None if predecessor is None else predecessor.artifact_digest,
+        candidate_artifact_digest=law.artifact_digest,
+        required_tier=law.required_tier,
+        approval_scope=(),
+        activation_policy="snapshot",
+        result={"artifact_digest": law.artifact_digest, "verdict": "accepted"},
+        retired=parsed.lifecycle.state == "retired",
     )
 
 
@@ -3480,6 +3593,24 @@ def _capture_contract_member(context: _MemberContext) -> _MemberVerdict:
     if (
         context.historical_law_coordinate is None
         and not context.rechecking
+        and getattr(contract, "shape", None) == "snapshot_source"
+    ):
+        from cruxible_core.compiler.compiler import admits_revision_76
+
+        if not admits_revision_76(context.current.compiler):
+            return _MemberVerdict(
+                diagnostics=(
+                    _diagnostic(
+                        "cruxible.source.requires_compiler_upgrade",
+                        "Snapshot source CaptureContracts require compiler revision 76; "
+                        "run `cruxible compiler upgrade` first.",
+                        context.path,
+                    ),
+                )
+            )
+    if (
+        context.historical_law_coordinate is None
+        and not context.rechecking
         and contract.artifact_format != "cruxible-capture-contract-v4"
     ):
         raise FormatError("new CaptureContracts require cruxible-capture-contract-v4")
@@ -3749,6 +3880,7 @@ def _claim_member(context: _MemberContext) -> _MemberVerdict:
     # The one Claim law reads which behaviours apply off the Claim itself: an
     # attributed retirement, or a live Claim.
     retiring = claim.retirement is not None
+    from cruxible_core.compiler.compiler import admits_revision_76
     from cruxible_core.indexes.subject_identity import tree_key_rules
 
     law = evaluate_claim_law(
@@ -3778,6 +3910,7 @@ def _claim_member(context: _MemberContext) -> _MemberVerdict:
         historical_capture_contract=historical_capture_contract_resolver(
             context.historical_artifact_provider,
             context.accepted_coordinate(),
+            indexed=True,
             staged=context.staged_capture_contracts,
         ),
         claim_type_v7_semantics=True,
@@ -3811,8 +3944,10 @@ def _claim_member(context: _MemberContext) -> _MemberVerdict:
         # generation main already holds re-derives it without the proof.
         require_new_citation_proof=not context.replaying_accepted,
         # A live Claim: a same-statement revision may replace a citation with
-        # one of the text it rests on now.
+        # one of the text it rests on now (or, from revision 76, with a matching
+        # citation the Claim already holds).
         claim_rebind=not retiring,
+        claim_rebind_held=not retiring and admits_revision_76(context.current.compiler),
         # A live Claim: a `none` type's origin-only evidence needs no current
         # replay (adjudication rule v3).
         origin_replay_exempt=not retiring,
@@ -4526,6 +4661,14 @@ _MEMBER_KINDS: Final[tuple[_MemberKind, ...]] = (
         format_code="cruxible.runbook.format_invalid",
     ),
     _MemberKind(
+        name="source",
+        pattern=_SOURCE_PATH_RE,
+        removal_code="cruxible.source.removal_unsupported",
+        removal_message="Sources are retired by successor, never removed.",
+        evaluate=_source_member,
+        format_code="cruxible.source.format_invalid",
+    ),
+    _MemberKind(
         name="subject-kind",
         pattern=_SUBJECT_KIND_PATH_RE,
         removal_code="cruxible.subject_kind.removal_unsupported",
@@ -4628,6 +4771,7 @@ ROLE_DEMOTED_MEMBER_FAMILIES: Final[tuple[str, ...]] = (
     "trigger",
     "note",
     "runbook",
+    "source",
     "subject-kind",
     "contract",
     "capability",
@@ -5067,6 +5211,7 @@ def _evaluate_scoped_members(
                 "resolution-contract",
                 "trigger",
                 "runbook",
+                "source",
                 "capability",
             }:
                 raise

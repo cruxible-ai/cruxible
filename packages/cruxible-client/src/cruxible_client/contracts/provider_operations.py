@@ -24,6 +24,7 @@ required field present, every present field valid). It raises
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Literal
 
@@ -143,11 +144,55 @@ def validate_slot_name(value: str) -> str:
     return value
 
 
+_SECRET_SLOT_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_MAX_BINDING_SECRETS = 16
+
+LineSecretResolverKind = Literal["file", "environment"]
+
+
+class LineSecretRef(_Strict):
+    """Governed logical custody reference bound to one provider operation secret slot.
+
+    Names only logical ``(realm, name)`` and optional ``resolver_kind`` — never an
+    epoch or secret material. Local operator custody resolves the active epoch at run
+    admission so credential rotation never requires a governance proposal or demotes
+    settle Mandates.
+    """
+
+    realm: str
+    name: str
+    resolver_kind: LineSecretResolverKind | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @field_validator("realm", "name")
+    @classmethod
+    def _component(cls, value: str) -> str:
+        if (
+            not value
+            or len(value) > 128
+            or any(part in value for part in ("/", "\\", "\x00"))
+            or value in {".", ".."}
+            or value != value.strip()
+        ):
+            raise ValueError("secret reference components must be plain nonempty names")
+        if unicodedata.normalize("NFC", value) != value:
+            raise ValueError("secret reference components must be Unicode NFC-normalized")
+        return value
+
+    @property
+    def ref(self) -> str:
+        return f"{self.realm}/{self.name}"
+
+
 class LineBinding(_Strict):
-    """One slot's binding in a Line: an exact provider build and one of its operations."""
+    """One slot's binding in a Line: an exact provider build, one operation, and secret bindings."""
 
     build: ArtifactPin
     operation: str
+    secrets: dict[str, LineSecretRef] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
 
     @field_validator("operation")
     @classmethod
@@ -155,6 +200,18 @@ class LineBinding(_Strict):
         if not _OPERATION_NAME_RE.fullmatch(value):
             raise ValueError("a binding names one canonical operation")
         return value
+
+    @field_validator("secrets")
+    @classmethod
+    def _secrets(cls, value: dict[str, LineSecretRef]) -> dict[str, LineSecretRef]:
+        if len(value) > _MAX_BINDING_SECRETS:
+            raise ValueError(f"a binding declares at most {_MAX_BINDING_SECRETS} secret bindings")
+        for slot in value:
+            if not _SECRET_SLOT_NAME_RE.fullmatch(slot):
+                raise ValueError(
+                    f"secret slot name {slot!r} is not a canonical lowercase identifier"
+                )
+        return dict(sorted(value.items(), key=lambda item: item[0].encode("utf-8")))
 
     @model_validator(mode="after")
     def _build(self) -> LineBinding:
@@ -611,6 +668,8 @@ __all__ = [
     "OPERATION_SIGNATURE_DOMAIN",
     "ContractLookup",
     "LineBinding",
+    "LineSecretRef",
+    "LineSecretResolverKind",
     "OperationEffect",
     "OperationItemBudgetExceeded",
     "OperationRefusal",

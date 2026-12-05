@@ -73,7 +73,10 @@ outcome = item.set(
 
 `cx.section(file, heading="slug", body=..., under=("Notes",))` names the
 heading once: the heading line is written at the depth its place needs, and
-the section cited is `(*under, heading)`. The longer form
+the section cited is `(*under, heading)`. When `file` does not exist yet or
+is empty, supplying `under=` initializes those parent headings automatically
+(for example `# Notes`); on an existing populated document, a missing or
+misspelled `under=` heading still refuses and lists the file's headings. The longer form
 `cx.section(file, heading_path, text=..., under=())` takes `text` starting
 with the heading line. Either appends a subtree that leaves one blank line
 after it; with `replace=True` (and `expect=digest`) it replaces the named
@@ -384,6 +387,22 @@ as `subject=` is created by the same write), sent as one change set by `.write(d
 | `because` | `None` | Why: opens a `WriteBatch`, whose change set carries it as its rationale. |
 | `subject` | `None` | With `because`: the Subject of every change that names none. |
 
+<a id="api-cruxible-change-set"></a>
+
+### `Cruxible.change_set`
+
+[Source](src/cruxible_client/authoring/sdk.py)
+
+```text
+change_set(*, rationale: str | None = None) -> ChangeSetDraft
+```
+
+Opens a governed authoring `ChangeSetDraft` (equivalent to `cx.changes(rationale=...)` without the `because=` write-batch overload). Chain `.field(...)`, `.subject_kind(...)`, `.contract(...)`, `.capability(...)`, `.capture_contract(...)`, `.procedure(...)`, `.line(...)`, `.procedure_mandate(...)`, and `.trigger(...)` into one atomic proposal. Package and publish providers with `cruxible provider publish`.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `rationale` | `None` | Author-supplied explanation retained with this changeset proposal. |
+
 ### Defining a vocabulary
 
 A vocabulary is SubjectKinds (how Subjects of a kind are named) and ClaimTypes
@@ -673,6 +692,48 @@ citation when more than one matches. `from_capture=` instead of `claim`
 re-binds every live Claim citing that Capture onto `capture=` (at most 500).
 
 **Conditions and effects:** As `Cruxible.set`; a refusal raises `WriteRefusalError`.
+
+<a id="api-cruxible-repin"></a>
+
+### `Cruxible.repin`
+
+[Source](src/cruxible_client/authoring/sdk.py)
+
+```text
+repin(
+    targets: str | ClaimRef | SubjectRef | SlotRef | Sequence[str | ClaimRef | SubjectRef | SlotRef] | None = None,
+    *,
+    all_stale: bool = False,
+    from_upstream: str | ClaimRef | SlotRef | None = None,
+    allow_value_changed: bool = False,
+    because: str,
+    dry_run: bool = False,
+    accept: Literal['if_allowed', 'never'] = 'if_allowed',
+    at: AcceptedCoordinate | str | None = <this context's coordinate>,
+) -> RepinOutcome
+```
+
+Re-pins stale `based-on` Claims onto current upstream versions in one atomic
+closure (up to 500 Claim revisions) while preserving complete statement,
+backing, citations, and non-`based-on` pins without manufacturing a
+re-observation or re-bind. Traverses indexed reverse `based-on` edges so
+affected grandchildren settle in the same atomic write, deduplicating diamonds
+and refusing cycles.
+
+Pass explicit `targets` (Claim IDs, `kind/id#field` slots, or whole Subject
+refs), `all_stale=True` for bulk meaning-preserving repins, or `from_upstream=`
+for stale dependents of one upstream Claim. Upstreams whose canonical value or
+governed meaning changed (including enum member descriptions, ordered enum
+rank, role, qualifier, or effective interval) classify as `value_changed` and
+require `allow_value_changed=True` with unambiguous Claim targets (never
+whole-Subject expansion, `all_stale=True`, or `from_upstream=`). Retired,
+contested, non-supported, or historically unverified upstreams classify as
+`retired_or_unverified` and are always refused. Claims whose own evidence is
+stale, drifted, contested, or loses version-bound attestations on an authored
+successor are blocked and left untouched.
+
+**Conditions and effects:** Subject to normal governance and approval policy; a
+refusal raises `WriteRefusalError` with the `RepinOutcome` attached.
 
 <a id="api-cruxible-new-subject"></a>
 
@@ -985,6 +1046,58 @@ files.remove(name: str) -> FileCatalogEdit
 Catalogues a workspace file under a source name in `.cruxible/files.yaml`, or removes its entry: the same edits as `cruxible files add` and `cruxible files remove`, through the same code. The name is a stable handle the catalog maps to the file's current path; `files.add(path)` alone derives it from the path, as a write citing the file would. A write that cites an uncatalogued workspace file by path catalogues it on its own (`WriteOutcome.catalogued`), so `files.add` is for choosing the name or declaring a Document.
 
 **Conditions and effects:** Writes only the catalog file. A relative path is read from the workspace root. An existing name refuses (`entry_exists`) unless `replace=True`. The Document fields are all or none: give `document_id`, `document_kind`, `title`, `media_type` and `governance_scope` together to declare a Document, or none of them for an evidence-only entry; some but not all raises `FileCatalogEditError` (`cruxible.files.catalog_edit_refused`, `entry_invalid`). A duplicate Document target refuses.
+
+<a id="api-cruxible-sources"></a>
+
+### `Cruxible.sources`
+
+[Source](src/cruxible_client/authoring/source_file.py)
+
+```text
+sources.ingest(path: str | Path, *, source_id=None, label=None, media_type=None,
+               replace=False, because=None, dry_run=False, accept="if_allowed") -> SourceMutationResult
+sources.add(name_or_path=None, path=None, *, source_id=None, root="default",
+            uri=None, provider=None, media_type=None, document_id=None,
+            replace=False, because=None, dry_run=False, accept="if_allowed") -> SourceMutationResult
+sources.remove(source_id: str, *, because=None, dry_run=False, accept="if_allowed") -> SourceMutationResult
+sources.list(*, source_class=None, include_retired=False, root=None, path=None,
+             limit=200, cursor=None, at=None) -> SourceListResponse
+sources.get(source_id: str, *, detail="summary") -> Any
+sources.export(path=None, *, force=False) -> SourceExportResult
+sources.plan(path=None) -> SourcePlan
+sources.apply(path=None, *, because=None, dry_run=False, accept="if_allowed") -> SourceApplyResult
+```
+
+Manages governed `SourceRegistration` artifacts (`workspace`, `remote`, and `snapshot` sources) in the accepted ledger, plus the optional declarative `.cruxible/files.yaml` view (`export`, `plan`, `apply`, including one-command migration from legacy `catalog_kind: portable` catalogs).
+
+**Conditions and effects:** `ingest` uploads local bytes (UTF-8 or binary, up to 16 MiB) into the universal CAS and submits a `snapshot` source registration (`dry_run=True` validates without uploading bytes to CAS). `add` and `remove` register or retire governed sources in the ledger without mutating `.cruxible/files.yaml`. `export` refuses unapplied changes or unimported legacy entries unless `force=True`.
+
+<a id="api-cruxible-snapshot"></a>
+
+### `Cruxible.snapshot`
+
+[Source](src/cruxible_client/authoring/sdk.py)
+
+```text
+snapshot(spec: str | Path, *, source_id: str | None = None,
+         anchor: str | None = None, lines: tuple[int, int] | None = None,
+         section: str | Sequence[str] | None = None,
+         media_type: str | None = None, replace: bool = False) -> SnapshotEvidence
+```
+
+Builds a `SnapshotEvidence` value for one-step inline external-file evidence (`cx.set(..., evidence=cx.snapshot("/path/to/file.md#Anchor"))` or `cx.snapshot("/path/to/invoice.pdf")`) or for citing an already-ingested snapshot slot (`cx.snapshot("brief-slot", section="Brief/Alpha")`).
+
+**Conditions and effects:** Does not upload bytes until the enclosing write executes; with `dry_run=True`, the write validates the snapshot source and selection without writing bytes to CAS. Binary snapshots support whole-file citations only; passing a text selector against binary bytes refuses with `cruxible.snapshot.binary_selector_unsupported`.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `spec` | Required | Local file path (with optional `#ANCHOR` or `:START-END` suffix) or registered snapshot `source_id`. |
+| `source_id` | `None` | Explicit reusable snapshot slot name (otherwise derived from basename and content digest). |
+| `anchor` | `None` | Exact unique text anchor inside a UTF-8 snapshot. |
+| `lines` | `None` | Inclusive 1-based `(start, end)` line span inside a UTF-8 snapshot. |
+| `section` | `None` | Markdown heading path (`"Heading/Sub"` or tuple) inside a UTF-8 snapshot. |
+| `media_type` | `None` | Optional explicit media type recorded on the snapshot source. |
+| `replace` | `False` | When `True`, advances an existing named snapshot slot to the new content. |
 
 ## Reads and discovery
 
@@ -1486,6 +1599,134 @@ Returns a handle on one accepted Runbook by name. Each handle call reaches the d
 | `.ref` | `"Runbook:<name>"`, for `cx.get(runbook.ref)`. |
 | `.name` | The Runbook's name. |
 
+<a id="api-cruxible-pipeline"></a>
+
+### `Cruxible.pipeline`
+
+[Source](src/cruxible_client/authoring/sdk.py)
+
+```text
+pipeline(
+    name: str,
+    *,
+    inputs: PipelineInput | Sequence[PipelineInput] | Mapping[str, PipelineInput],
+    outputs: PipelineTarget | Mapping[str, PipelineTarget],
+    refusals: Sequence[str | PipelineRefusalSpec] | Mapping[str, str | Mapping[str, Any]] = (),
+    description: str | None = None,
+    rationale: str | None = None,
+    capture_contract: str | None = None,
+    update_claim_type_evidence: bool = True,
+    hard_caps: ProcedureLimits | None = None,
+    decoding_limits: Mapping[str, int] | None = None,
+) -> PipelineDraft
+```
+
+Builds a declarative single-target or multi-target pipeline anchored on typed `World` targets (`w.<kind>.emit(...)`) and typed inputs (`cx.file_input(...)`, `cx.source_input(...)`, `cx.state_input(...)`). Synthesizes row Contracts, a derived CaptureContract, wrapper Contracts, a pure Capability, an optional refusal Contract, additive ClaimType evidence admission rules, and a Procedure graph pinned at one accepted coordinate. Call `.preview()`, `.submit()`, `.publish_provider(file)`, and `.bind_line(...)` on the returned `PipelineDraft`.
+
+<a id="api-cruxible-file-input"></a>
+
+### `Cruxible.file_input`
+
+[Source](src/cruxible_client/authoring/sdk.py)
+
+```text
+file_input(
+    name: str = "source",
+    *,
+    capture_contract: str,
+    logical_source: str,
+    path_param: str = "path",
+    path: str | None = None,
+    workspace: str | None = None,
+    description: str | None = None,
+) -> FilePipelineInput
+```
+
+Declares one workspace file input acquired via the builtin workspace file operation for `Cruxible.pipeline`. Pass a static workspace-relative `path` or leave `path=None` to bind a runtime parameter named `path_param`.
+
+<a id="api-cruxible-source-input"></a>
+
+### `Cruxible.source_input`
+
+[Source](src/cruxible_client/authoring/sdk.py)
+
+```text
+source_input(
+    name: str = "source",
+    *,
+    capture_contract: str,
+    source_id: str | None = None,
+    param: str | None = None,
+    logical_source: str | None = None,
+    workspace: str | None = None,
+    max_age: str | timedelta | None = None,
+    on_stale: Literal["refuse", "omit"] | None = None,
+    on_unavailable: Literal["refuse", "omit"] | None = None,
+    on_oversized: Literal["refuse", "omit"] | None = None,
+    origins: Sequence[str] | None = None,
+    description: str | None = None,
+) -> SourcePipelineInput
+```
+
+Declares one governed Capture input for `Cruxible.pipeline`: either a live `SourceRegistration` (`source_id`, supporting workspace, snapshot, and remote sources with optional acquisition rules) or a direct `capture<K>` runtime input parameter (`param`).
+
+<a id="api-cruxible-state-input"></a>
+
+### `Cruxible.state_input`
+
+[Source](src/cruxible_client/authoring/sdk.py)
+
+```text
+state_input(
+    name: str = "state",
+    *,
+    query: str | None = None,
+    claim_type: str | None = None,
+    subject: str | None = None,
+    subject_kind: str | None = None,
+    subject_param: str | None = None,
+    params: Mapping[str, str] | None = None,
+    all: int | None = None,
+    description: str | None = None,
+) -> StatePipelineInput
+```
+
+Declares one accepted-state input for `Cruxible.pipeline`, reading either an accepted `QueryDefinition` (`query`) or accepted Claims (`claim_type`) directly into the pipeline reducer without rebuilding or re-approving the pipeline when baseline data changes.
+
+<a id="api-cruxible-admit-source-capture"></a>
+
+### `Cruxible.admit_source_capture`
+
+[Source](src/cruxible_client/authoring/sdk.py)
+
+```text
+admit_source_capture(
+    source_id: str,
+    *,
+    capture_contract: str,
+    content: bytes | str | None = None,
+    logical_source: str | None = None,
+    observed_at: datetime | None = None,
+    uri: str | None = None,
+    workspace: str | None = None,
+    max_age: str | timedelta | None = None,
+) -> SourceCaptureAdmissionResult
+```
+
+Admits one verified external observation under a live governed `SourceRegistration`, checking materialization, observed-only CaptureContract policy, byte budget, origin rules, and freshness, then recording the durable Capture envelope and trigger event. Needs governed write.
+
+<a id="api-cruxible-automation"></a>
+
+### `Cruxible.automation`
+
+[Source](src/cruxible_client/authoring/sdk.py)
+
+```text
+automation(name: str) -> Automation
+```
+
+Returns a handle on one accepted automation Procedure by name for governed succession (`cx.automation(name).succeed(procedure=..., carry_lines=True).preview()`), Mandate renewal, and line carry-over without manual multi-artifact rewiring.
+
 <a id="api-cruxible-whoami"></a>
 
 ### `Cruxible.whoami`
@@ -1782,6 +2023,48 @@ about it without the caller retyping the address as a string.
 | Parameter | Default | Meaning |
 |---|---|---|
 | `definition` | Required | Typed definition being authored; use the exact input type shown in this operation’s signature. |
+
+<a id="api-changesetdraft-contract"></a>
+
+### `ChangeSetDraft.contract`
+
+[Source](src/cruxible_client/authoring/sdk.py)
+
+```text
+contract(definition: ContractInput, /) -> ChangeSetDraft
+contract(name: str, /, *, version: int = 1, fields: Mapping[str, str | ContractFieldInput], description: str | None = None) -> ChangeSetDraft
+```
+
+Define one Contract version inside this changeset, backed by `ContractInput` and the shared authoring-input lowering.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `name` / `definition` | Required | Either a `ContractInput` or the Contract name (with `fields=`). |
+| `version` | `1` | Contract version number (starting at 1). |
+| `fields` | Required (with `name`) | Field name to closed Contract type spelling or `ContractFieldInput`. |
+| `description` | `None` | Optional human-readable description of the Contract. |
+
+<a id="api-changesetdraft-capability"></a>
+
+### `ChangeSetDraft.capability`
+
+[Source](src/cruxible_client/authoring/sdk.py)
+
+```text
+capability(definition: CapabilityInput, /) -> ChangeSetDraft
+capability(name: str, /, *, version: int = 1, description: str, effect: Literal['pure', 'external_read', 'external_mutation'], in_: str, out: str) -> ChangeSetDraft
+```
+
+Define one Capability version inside this changeset, backed by `CapabilityInput` and the shared authoring-input lowering. `in_` and `out` name accepted or same-changeset Contract versions (`name@N`). Provider packaging and publishing stays on the `cruxible provider publish` CLI.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `name` / `definition` | Required | Either a `CapabilityInput` or the Capability name. |
+| `version` | `1` | Capability version number (starting at 1). |
+| `description` | Required (with `name`) | What the capability does, led by its result. |
+| `effect` | Required (with `name`) | `pure`, `external_read`, or `external_mutation`. |
+| `in_` | Required (with `name`) | Request Contract version (`name@N`). |
+| `out` | Required (with `name`) | Result Contract version (`name@N`). |
 
 <a id="api-changesetdraft-capture-contract"></a>
 
@@ -2199,6 +2482,18 @@ prepare() -> Intent
 ```
 
 Compile and preflight the whole changeset as one intent.
+
+<a id="api-changesetdraft-preview"></a>
+
+### `ChangeSetDraft.preview`
+
+[Source](src/cruxible_client/authoring/sdk.py)
+
+```text
+preview() -> DraftPreview
+```
+
+Runs unified single-pass local shape checks merged over referenced accepted shapes alongside daemon preflight without submitting a proposal, returning all graph, layout, protected-path, bounded-string/enum, derive-grade, ClaimType evidence admission, and server diagnostics together.
 
 ## Drafts, intents, proposals, and approvals
 
@@ -3034,11 +3329,12 @@ members and description. `print(w.describe())`.
 write(*items: WorldWritable, because: str, dry_run: bool = False, accept: Literal['if_allowed', 'never'] = 'if_allowed') -> WriteOutcome
 ```
 
-Sends new Subjects' drafts and accepted Subjects' edits as one change set. Each
-draft is one `create` change, sent first; a draft may be the value of another
-in any order, and a draft named only as a value is created too. Checked from
-this World's write basis. Once accepted, each draft's `address` is the id the
-outcome reports.
+Sends new Subjects' drafts, accepted Subjects' edits, and drafted notes as one
+change set. Each draft is one `create` change, sent first; a draft may be the
+value of another, pinned with `based_on=draft.pin(field)`, or named in a
+`w.note(..., about=[draft])` in any order, and a draft named only as a value,
+pin, or note target is created too. Checked from this World's write basis. Once
+accepted, each draft's `address` is the id the outcome reports.
 
 <a id="api-world-section"></a>
 
@@ -3052,7 +3348,9 @@ section(file: str, heading_path: tuple[str, ...] | None = None, *, text: str | N
 
 `cx.section(...)` beside `write`: a new section's text carried as the evidence
 of one write (`evidence=w.section(file, heading="slug", body="...")` on `set`,
-`add`, `define` or `edit`), appended and cited when the write is admitted.
+`add`, `define` or `edit`), appended and cited when the write is admitted. On a
+missing or empty file, passing `under=` creates the root heading scaffold
+automatically; on a populated file, a misspelled `under=` heading refuses.
 
 <a id="api-world-note"></a>
 
@@ -3061,12 +3359,18 @@ of one write (`evidence=w.section(file, heading="slug", body="...")` on `set`,
 [Source](src/cruxible_client/authoring/world.py)
 
 ```text
-note(file: str, *, text: str, about: Sequence[str | SubjectRef], because: str, under: tuple[str, ...] = (), heading: str | None = None, dry_run: bool = False, accept: Literal['if_allowed', 'never'] = 'if_allowed') -> WriteOutcome
+note(file: str, *, text: str, about: Sequence[str | SubjectRef | WorldNewSubject], because: str | None = None, under: str | tuple[str, ...] | None = None, heading: str | None = None, dry_run: bool = False, accept: Literal['if_allowed', 'never'] = 'if_allowed') -> WriteOutcome | WorldNote
 ```
 
-`cx.note(...)` checked from this World's write basis: appends a section and
-links it `about` Subjects, a note and never a Claim. A Subject's `get` card then
-points to it, and `cruxible section FILE#Heading/Path` reads it.
+Appends a section and links it `about` Subjects (accepted Subjects and/or
+`WorldNewSubject` drafts): a note and never a Claim. With `because=`, sends
+immediately from this World's write basis (creating any drafted Subjects in
+`about` in the same atomic write). Without `because`, returns a `WorldNote`
+(`WorldWritable`) to pass to `w.write(draft, note, because=...)` or
+`note.write(because=...)`. On a missing or empty file, passing `under=` creates
+the parent heading scaffold automatically; on a populated file, a misspelled
+`under=` heading still refuses with the file's real headings. A Subject's `get`
+card then points to it, and `cruxible section FILE#Heading/Path` reads it.
 
 <a id="api-world-kinds"></a>
 
@@ -8496,7 +8800,7 @@ definitions singular.
 
 **`contracts.workspace_layout`** — [WorkspaceError](src/cruxible_client/contracts/workspace_layout.py), [WorkspaceDirectoryConflict](src/cruxible_client/contracts/workspace_layout.py).
 
-**`contracts.write`** — [SelfEvidence](src/cruxible_client/contracts/write.py), [CaptureEvidence](src/cruxible_client/contracts/write.py), [ContractEvidence](src/cruxible_client/contracts/write.py), [FileEvidence](src/cruxible_client/contracts/write.py), [SlotRef](src/cruxible_client/contracts/write.py), [SetChange](src/cruxible_client/contracts/write.py), [AddChange](src/cruxible_client/contracts/write.py), [RetireChange](src/cruxible_client/contracts/write.py), [SetRequest](src/cruxible_client/contracts/write.py), [RetireRequest](src/cruxible_client/contracts/write.py), [WriteRequest](src/cruxible_client/contracts/write.py), [ChangeOutcome](src/cruxible_client/contracts/write.py), [WriteProposalRef](src/cruxible_client/contracts/write.py), [ApprovalNeeded](src/cruxible_client/contracts/write.py), [VerdictNotSupportedWarning](src/cruxible_client/contracts/write.py), [NewerCaptureNotCitableWarning](src/cruxible_client/contracts/write.py), [WriteRefusal](src/cruxible_client/contracts/write.py), [WriteOutcome](src/cruxible_client/contracts/write.py), [DocConfirmationOutcome](src/cruxible_client/contracts/write.py), [AboutChange](src/cruxible_client/contracts/write.py), [AppendSection](src/cruxible_client/contracts/write.py), [DocEditObservation](src/cruxible_client/contracts/write.py), [DocOutcome](src/cruxible_client/contracts/write.py), [ReplaceSection](src/cruxible_client/contracts/write.py), [SectionEvidence](src/cruxible_client/contracts/write.py), [CataloguedFile](src/cruxible_client/contracts/write.py), [CreateChange](src/cruxible_client/contracts/write.py), [CreateKeyPart](src/cruxible_client/contracts/write.py), [CreatedSubject](src/cruxible_client/contracts/write.py), [NoneValue](src/cruxible_client/contracts/write.py), [RebindChange](src/cruxible_client/contracts/write.py).
+**`contracts.write`** — [SelfEvidence](src/cruxible_client/contracts/write.py), [CaptureEvidence](src/cruxible_client/contracts/write.py), [ContractEvidence](src/cruxible_client/contracts/write.py), [FileEvidence](src/cruxible_client/contracts/write.py), [SlotRef](src/cruxible_client/contracts/write.py), [SetChange](src/cruxible_client/contracts/write.py), [AddChange](src/cruxible_client/contracts/write.py), [RetireChange](src/cruxible_client/contracts/write.py), [SetRequest](src/cruxible_client/contracts/write.py), [RetireRequest](src/cruxible_client/contracts/write.py), [WriteRequest](src/cruxible_client/contracts/write.py), [ChangeOutcome](src/cruxible_client/contracts/write.py), [WriteProposalRef](src/cruxible_client/contracts/write.py), [ApprovalNeeded](src/cruxible_client/contracts/write.py), [VerdictNotSupportedWarning](src/cruxible_client/contracts/write.py), [NewerCaptureNotCitableWarning](src/cruxible_client/contracts/write.py), [CitationsRetainedWarning](src/cruxible_client/contracts/write.py), [WriteRefusal](src/cruxible_client/contracts/write.py), [WriteOutcome](src/cruxible_client/contracts/write.py), [DocConfirmationOutcome](src/cruxible_client/contracts/write.py), [AboutChange](src/cruxible_client/contracts/write.py), [AppendSection](src/cruxible_client/contracts/write.py), [DocEditObservation](src/cruxible_client/contracts/write.py), [DocOutcome](src/cruxible_client/contracts/write.py), [ReplaceSection](src/cruxible_client/contracts/write.py), [SectionEvidence](src/cruxible_client/contracts/write.py), [CataloguedFile](src/cruxible_client/contracts/write.py), [CreateChange](src/cruxible_client/contracts/write.py), [CreateKeyPart](src/cruxible_client/contracts/write.py), [CreatedSubject](src/cruxible_client/contracts/write.py), [NoneValue](src/cruxible_client/contracts/write.py), [RebindChange](src/cruxible_client/contracts/write.py).
 
 **`contracts.actions`** — [ActionRunRequest](src/cruxible_client/contracts/actions.py), [ActionRunOutcome](src/cruxible_client/contracts/actions.py), [ActionRunResult](src/cruxible_client/contracts/actions.py).
 
@@ -8598,6 +8902,35 @@ definitions singular.
 
 These are usage examples, not additional API definitions. Instance-dependent
 examples require the named accepted ontology, definitions, and caller authority.
+
+### Notes and section evidence in a blank workspace
+
+After defining the `shop.part` vocabulary above, `w.section(...)` and
+`w.note(...)` can initialize a missing or empty Markdown file with its parent
+heading scaffold in one atomic write:
+
+```python
+w = cx.world()
+basis = w.section(
+    "notes.md",
+    heading="Stock check",
+    under="Notes",
+    body="Confirmed bp-3300 on the shelf.",
+)
+part = w.shop.part.define(sku="bp-3300", status="in_stock", evidence=basis)
+note = w.note(
+    "notes.md",
+    heading="Handling note",
+    under="Notes",
+    text="Keep bp-3300 in dry storage.",
+    about=[part],
+)
+written = w.write(part, note, because="Record bp-3300 with section evidence and a note.")
+```
+
+Once `notes.md` is populated, any misspelled `under=` heading (such as
+`under="Notess"`) refuses with `cruxible.doc.section_not_found` and lists the
+headings present in the file.
 
 ### Connect, snapshot, and review
 

@@ -38,9 +38,9 @@ early, and prefer adding a field to reshaping one that's full.
 ## The vocabulary file
 
 `.cruxible/vocabulary.yaml` states every kind and its fields in one YAML file,
-committed to Git beside `files.yaml`. It is an input to authoring, never the
-authority: the signed ledger stays the record, and the file only proposes
-changes to it.
+committed to Git (alongside an optional `files.yaml` view if exported). It is an
+input to authoring, never the authority: the signed ledger stays the record, and
+the file only proposes changes to it.
 
 ~~~text
 $ cruxible vocabulary export
@@ -604,10 +604,10 @@ filter by it, and it can't be edited like a document. Move the text into a
 document, keep a short value that points at it, and retire the long field.
 
 Here, `catalog.decision.ruling` holds each decision's full ruling. Create the
-page and name it (`cruxible files add decisions docs/decisions.md`), then make
-the move in one write: each ruling becomes a section authored via `cx.section`,
-a one-line `summary` cites that section, and the long Claim is retired. Preview
-it with `dry_run=True`, then write it:
+page and register it (`cruxible source add --id decisions docs/decisions.md`),
+then make the move in one write: each ruling becomes a section authored via
+`cx.section`, a one-line `summary` cites that section, and the long Claim is
+retired. Preview it with `dry_run=True`, then write it:
 
 ~~~python
 from cruxible_client import Cruxible

@@ -11,7 +11,7 @@ import time
 import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar, cast, overload
@@ -25,6 +25,17 @@ from cruxible_client.authoring.attestations import (
     ClaimAttestationSigner,
     prepare_claim_attestation,
 )
+from cruxible_client.authoring.automation import (
+    AffectedLineSummary,
+    AffectedMandateSummary,
+    AffectedTriggerSummary,
+    Automation,
+    AutomationSuccessionDraft,
+    AutomationSuccessionPreview,
+    MandateDemotionInfo,
+    MandateRenewalDraft,
+    MandateRenewalPreview,
+)
 from cruxible_client.authoring.blocks import (
     assert_independent_projection_evidence,
     repin_projection_block,
@@ -37,6 +48,19 @@ from cruxible_client.authoring.context import (
 )
 from cruxible_client.authoring.doc_writes import write_workspace
 from cruxible_client.authoring.env_file import merge_env_file, resolve_env_file_path
+from cruxible_client.authoring.pipeline import (
+    FilePipelineInput,
+    PipelineDraft,
+    PipelineError,
+    PipelineInput,
+    PipelinePlan,
+    PipelinePreview,
+    PipelineRefusalSpec,
+    PipelineStalePreviewError,
+    PipelineTarget,
+    SourcePipelineInput,
+    StatePipelineInput,
+)
 from cruxible_client.authoring.principal_settings import (
     principal_key,
     principal_key_missing,
@@ -100,13 +124,16 @@ from cruxible_client.authoring.workspace import (
     workspace_vocabulary_at,
     workspace_vocabulary_freshness,
 )
-from cruxible_client.authoring.write_evidence import observe_changes, rebind_evidence
+from cruxible_client.authoring.write_evidence import rebind_evidence
 from cruxible_client.contracts.artifacts import (
     ArtifactIdentity,
     ArtifactLifecycle,
     ArtifactPin,
 )
 from cruxible_client.contracts.authoring.inputs import (
+    CapabilityInput,
+    ContractFieldInput,
+    ContractInput,
     ProcedureInput,
     ProcedureMandateInput,
     QueryDefinitionInput,
@@ -124,6 +151,7 @@ from cruxible_client.contracts.authoring.models import (
     AuthoringProgramStamp,
     AuthoringReferenceExpectation,
     AuthoringTriggerSchedule,
+    CapabilityAuthoringPayload,
     CaptureContractAuthoringPayload,
     ChangeSetAuthoringPayload,
     ClaimAuthoringPayload,
@@ -132,6 +160,7 @@ from cruxible_client.contracts.authoring.models import (
     ClaimTypeAuthoringPayload,
     ClaimTypeSuccessionDependent,
     ClaimTypeSuccessionMember,
+    ContractAuthoringPayload,
     ExistingCaptureCitationSource,
     LineAuthoringPayload,
     ProcedureAuthoringPayload,
@@ -241,10 +270,12 @@ from cruxible_client.contracts.procedures.windows import (
     TriggerEventReference,
 )
 from cruxible_client.contracts.projection import AcceptedCoordinate
+from cruxible_client.contracts.provider_operations import OperationEffect
 from cruxible_client.contracts.query.definitions import QueryDefinitionSpec
 from cruxible_client.contracts.query.grammar import QueryBudgets
 from cruxible_client.contracts.read_values import TruncatedText
 from cruxible_client.contracts.records import Record, RecordConstructor
+from cruxible_client.contracts.repin import RepinOutcome, RepinRequest
 from cruxible_client.contracts.resolution_contracts import (
     ClaimVersionReference,
     ResolutionContract,
@@ -285,6 +316,7 @@ from cruxible_client.contracts.write import (
     SetChange,
     SetRequest,
     SlotRef,
+    SnapshotEvidence,
     WriteAccept,
     WriteOutcome,
     WriteRequest,
@@ -300,8 +332,10 @@ from cruxible_client.transport.http import CruxibleClient, configured_principal_
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from cruxible_client.authoring.files import WorkspaceCatalog
     from cruxible_client.authoring.links import GuidanceLinkOutcome
+    from cruxible_client.authoring.source_file import Sources
     from cruxible_client.authoring.vocabulary_file import Vocabulary
     from cruxible_client.authoring.world import World
+    from cruxible_client.contracts.procedures.authored import ProcedureLimits
 
 SDK_CONTRACT_SNAPSHOT_DIGEST = AUTHORING_SDK_CONTRACT_SNAPSHOT_DIGEST
 
@@ -495,6 +529,7 @@ _GET_REF_KINDS: Mapping[str, RefKind] = {
     "contract": RefKind.CONTRACT,
     "capability": RefKind.CAPABILITY,
     "runbook": RefKind.RUNBOOK,
+    "source": RefKind.SOURCE,
     "note": RefKind.NOTE,
 }
 
@@ -1029,11 +1064,31 @@ def _claim_identity(claim: str | ClaimRef) -> ArtifactIdentity:
 
 
 @dataclass(frozen=True)
+class DraftPreview:
+    """Single-pass preflight preview across staged + accepted shapes and daemon preparation.
+
+    No proposal is admitted and no accepted state is modified.
+    Next: fix any ``local_diagnostics`` or ``diagnostics``, or call ``preview.intent.submit()``.
+    """
+
+    ready: bool
+    intent: Intent
+    diagnostics: tuple[Diagnostic, ...] = ()
+    local_diagnostics: tuple[Any, ...] = ()
+    coordinate: AcceptedCoordinate | None = None
+
+    @property
+    def refused(self) -> bool:
+        return not self.ready
+
+
+@dataclass(frozen=True)
 class _ChangeSetMember:
     payload: AuthoringChangeSetMember
     expectations: tuple[AuthoringReferenceExpectation, ...]
     source_map: DiagnosticSourceMap
     decisions: dict[str, object]
+    procedure_spec: Any = None
 
 
 @dataclass
@@ -1222,6 +1277,148 @@ class ChangeSetDraft:
             coordinate=self._playbill.coordinate,
         )
 
+    @overload
+    def contract(self, definition: ContractInput, /) -> ChangeSetDraft: ...
+
+    @overload
+    def contract(
+        self,
+        name: str,
+        /,
+        *,
+        version: int = 1,
+        fields: Mapping[str, str | ContractFieldInput],
+        description: str | None = None,
+    ) -> ChangeSetDraft: ...
+
+    def contract(
+        self,
+        name_or_definition: str | ContractInput,
+        /,
+        *,
+        version: int = 1,
+        fields: Mapping[str, str | ContractFieldInput] | None = None,
+        description: str | None = None,
+    ) -> ChangeSetDraft:
+        """Define one Contract version inside this changeset.
+
+        Pass a ``ContractInput``, or ``(name, fields=..., version=1, description=...)``
+        backed by ``ContractInput`` and the shared authoring-input lowering. Each field
+        uses the closed Contract type grammar (for example ``"string"``,
+        ``"int{0..9}"``, ``"enum[a, b]"``, ``"list<string>{max_items: 50}"``, or a
+        nested Contract ``"name@N"``).
+
+        Next: ``.capability(...)`` or ``.capture_contract(...)``, then ``.submit()``.
+        """
+
+        if isinstance(name_or_definition, ContractInput):
+            if fields is not None or description is not None or version != 1:
+                raise TypeError(
+                    "contract() takes either a ContractInput or "
+                    "(name, fields=..., version=..., description=...)"
+                )
+            definition = name_or_definition
+        else:
+            if fields is None:
+                raise TypeError("contract(name, ...) requires fields=")
+            definition = ContractInput(
+                kind="contract",
+                name=name_or_definition,
+                version=version,
+                description=description,
+                fields=dict(fields),
+            )
+        payload = lower_authoring_input(definition)
+        assert isinstance(payload, ContractAuthoringPayload)
+        self._members.append(
+            _ChangeSetMember(
+                payload=payload,
+                expectations=(),
+                source_map=DiagnosticSourceMap(()),
+                decisions=definition.model_dump(mode="json"),
+            )
+        )
+        return self
+
+    @overload
+    def capability(self, definition: CapabilityInput, /) -> ChangeSetDraft: ...
+
+    @overload
+    def capability(
+        self,
+        name: str,
+        /,
+        *,
+        version: int = 1,
+        description: str,
+        effect: OperationEffect,
+        in_: str,
+        out: str,
+    ) -> ChangeSetDraft: ...
+
+    def capability(
+        self,
+        name_or_definition: str | CapabilityInput,
+        /,
+        *,
+        version: int = 1,
+        description: str | None = None,
+        effect: OperationEffect | None = None,
+        in_: str | None = None,
+        out: str | None = None,
+    ) -> ChangeSetDraft:
+        """Define one Capability version inside this changeset.
+
+        Pass a ``CapabilityInput``, or ``(name, description=..., effect=...,
+        in_="req@1", out="resp@1", version=1)`` backed by ``CapabilityInput``
+        and the shared authoring-input lowering. ``in_`` and ``out`` name
+        Contracts accepted earlier or defined in this same changeset. Package
+        and publish providers with ``cruxible provider publish``.
+
+        Next: ``.procedure(...)`` or ``.submit()``.
+        """
+
+        if isinstance(name_or_definition, CapabilityInput):
+            if (
+                description is not None
+                or effect is not None
+                or in_ is not None
+                or out is not None
+                or version != 1
+            ):
+                raise TypeError(
+                    "capability() takes either a CapabilityInput or "
+                    "(name, description=..., effect=..., in_=..., out=..., version=...)"
+                )
+            definition = name_or_definition
+        else:
+            if description is None or effect is None or in_ is None or out is None:
+                raise TypeError(
+                    "capability(name, ...) requires description=, effect=, in_=, and out="
+                )
+            definition = CapabilityInput.model_validate(
+                {
+                    "kind": "capability",
+                    "name": name_or_definition,
+                    "version": version,
+                    "description": description,
+                    "effect": effect,
+                    "in": in_,
+                    "out": out,
+                }
+            )
+        payload = lower_authoring_input(definition)
+        assert isinstance(payload, CapabilityAuthoringPayload)
+        self._members.append(
+            _ChangeSetMember(
+                payload=payload,
+                expectations=(),
+                source_map=DiagnosticSourceMap(()),
+                decisions=definition.model_dump(mode="json", by_alias=True),
+            )
+        )
+        return self
+
     def capture_contract(
         self, contract: CaptureContract | CaptureContractInputRecord
     ) -> ChangeSetDraft:
@@ -1268,16 +1465,50 @@ class ChangeSetDraft:
     ) -> ChangeSetDraft:
         """Compose a Procedure with its Line and mandate in one existing changeset.
 
+        Stages the Procedure's spec directly without calling ``Sequence.build()``
+        eagerly so ``preview()`` and ``prepare()`` run combined graph, layout,
+        and staged/accepted shape checks in one pass.
+
         Next: ``.line(name=..., procedure=...)`` to run it, then ``.submit()``.
         """
-        draft = self._playbill.procedure(definition=definition)
-        assert isinstance(draft.payload, ProcedureAuthoringPayload)
+        sites = capture_keyword_sites("procedure", stacklevel=1)
+        if isinstance(definition, ProcedureSequence):
+            authored_spec = definition.spec()
+            retire = False
+        elif isinstance(definition, ProcedureInput):
+            authored_spec = definition.spec
+            retire = definition.retire
+        else:
+            raise TypeError("procedure definition must be a ProcedureInput or a Sequence")
+        payload = ProcedureAuthoringPayload(
+            definition={
+                "name": authored_spec.procedure,
+                "procedure_spec": authored_spec.model_dump(mode="json", by_alias=True),
+            },
+            activation_policy=authored_spec.activation,
+            retire=retire,
+        )
+        source_map = DiagnosticSourceMap(
+            entries_for_keywords(
+                builder="procedure",
+                emitted={
+                    "definition": (
+                        "definition",
+                        "generated",
+                        "activation_policy",
+                        "retire",
+                    ),
+                },
+                sites=sites,
+            )
+        )
         self._members.append(
             _ChangeSetMember(
-                payload=draft.payload,
-                expectations=draft.reference_expectations,
-                source_map=draft.source_map,
-                decisions={"kind": "procedure", "payload": draft.payload.model_dump(mode="json")},
+                payload=payload,
+                expectations=(),
+                source_map=source_map,
+                decisions={"kind": "procedure", "payload": payload.model_dump(mode="json")},
+                procedure_spec=authored_spec,
             )
         )
         return self
@@ -1305,6 +1536,7 @@ class ChangeSetDraft:
         name: str,
         procedure: str,
         bindings: Mapping[str, str] | None = None,
+        secrets: Mapping[str, Mapping[str, object]] | None = None,
         findings: LineFindings | None = None,
         acquisition: Mapping[str, Mapping[str, object]] | None = None,
         max_authority: Literal["observe", "propose", "settle"] | None = None,
@@ -1349,23 +1581,37 @@ class ChangeSetDraft:
 
         self._members.append(
             _ChangeSetMember(
-                payload=LineAuthoringPayload(
-                    name=name,
-                    procedure_name=procedure,
-                    findings=findings or LineFindings(),
-                    bindings={} if bindings is None else dict(bindings),
-                    acquisition={
-                        alias: LineAcquisitionRule.model_validate(rule)
-                        for alias, rule in (acquisition or {}).items()
-                    },
-                    max_authority=max_authority,
-                    trigger_input=trigger_input,
-                    parameters={} if parameters is None else parameters,
-                    budgets=None
-                    if budgets is None
-                    else LineBudgetsInput.model_validate(dict(budgets)),
-                    occurrence_epoch=occurrence_epoch,
-                    retire=retire,
+                payload=LineAuthoringPayload.model_validate(
+                    {
+                        "name": name,
+                        "procedure_name": procedure,
+                        "findings": findings or LineFindings(),
+                        "bindings": {} if bindings is None else dict(bindings),
+                        **(
+                            {
+                                "secrets": {
+                                    slot: dict(slot_secrets)
+                                    for slot, slot_secrets in secrets.items()
+                                }
+                            }
+                            if secrets
+                            else {}
+                        ),
+                        "acquisition": {
+                            alias: LineAcquisitionRule.model_validate(rule)
+                            for alias, rule in (acquisition or {}).items()
+                        },
+                        "max_authority": max_authority,
+                        "trigger_input": trigger_input,
+                        "parameters": {} if parameters is None else parameters,
+                        "budgets": (
+                            None
+                            if budgets is None
+                            else LineBudgetsInput.model_validate(dict(budgets))
+                        ),
+                        "occurrence_epoch": occurrence_epoch,
+                        "retire": retire,
+                    }
                 ),
                 expectations=(),
                 source_map=DiagnosticSourceMap(()),
@@ -1647,7 +1893,7 @@ class ChangeSetDraft:
         Next: more members, then ``.submit()``.
         """
 
-        address = _address(claim, RefKind.CLAIM).removeprefix("Claim:")
+        address = self._playbill._resolve_full_claim_id(claim)
         self._members.append(
             _ChangeSetMember(
                 payload=ClaimRetirementMember(
@@ -1668,6 +1914,7 @@ class ChangeSetDraft:
         successor: ClaimTypeDraft | ClaimType,
         *,
         dependents: Sequence[ClaimTypeSuccessionDependent] = (),
+        carry_all: bool = False,
     ) -> ChangeSetDraft:
         """Succeed one accepted ClaimType, and settle its closure, in this set.
 
@@ -1676,7 +1923,8 @@ class ChangeSetDraft:
         generation as the Claims that speak the new vocabulary. Write the
         dependents with `carry`, `rescind`, `retire` and `re_author`; the
         closure must be exact, and preflight names every member of it that is
-        still missing.
+        still missing. Pass ``carry_all=True`` for compatible additive updates
+        so the daemon carries every dependent not listed in ``dependents``.
 
         Next: ``.prepare()``; its diagnostics name any dependent still missing.
         """
@@ -1692,6 +1940,7 @@ class ChangeSetDraft:
                             key=lambda item: item.identity.qualified.encode("utf-8"),
                         )
                     ),
+                    carry_all=carry_all,
                 ),
                 expectations=(),
                 source_map=DiagnosticSourceMap(()),
@@ -1759,13 +2008,303 @@ class ChangeSetDraft:
             )
         )
 
+    def _collect_local_procedure_diagnostics(
+        self,
+        coord: AcceptedCoordinate | None,
+    ) -> tuple[Any, ...]:
+        """Run single-pass local shape and graph validation across staged Procedures."""
+
+        from pydantic import TypeAdapter
+
+        from cruxible_client.authoring.procedures import (
+            CompositionDiagnostic,
+            preview_procedure_spec,
+        )
+        from cruxible_client.contracts.authoring.models import (
+            CapabilityAuthoringPayload,
+            CaptureContractAuthoringPayload,
+            ClaimTypeAuthoringPayload,
+            ContractAuthoringPayload,
+            SubjectKindAuthoringPayload,
+        )
+        from cruxible_client.contracts.capabilities import Capability
+        from cruxible_client.contracts.capture_contract_inputs import (
+            CaptureContractInputRecord,
+            lower_capture_contract_input,
+        )
+        from cruxible_client.contracts.captures import CaptureContractAny
+        from cruxible_client.contracts.claim_types import ClaimType
+        from cruxible_client.contracts.procedures.authored import (
+            CallStep,
+            ClaimsStep,
+            ProcedureSpec,
+        )
+        from cruxible_client.contracts.shapes import Contract
+        from cruxible_client.contracts.subject_kinds import (
+            SubjectKind,
+            SubjectKindKeys,
+            SubjectKindMinted,
+        )
+
+        if coord is not None:
+            reader = self._playbill.at(coord)
+        else:
+            try:
+                head_resp = self._playbill._client.head(self._playbill._instance_id)
+                reader = (
+                    self._playbill.at(_coordinate(head_resp.coordinate))
+                    if head_resp.coordinate is not None
+                    else self._playbill
+                )
+            except Exception:
+                reader = self._playbill
+
+        staged_contracts: dict[str, Contract] = {}
+        staged_caps: dict[str, Capability] = {}
+        staged_cc: dict[str, Any] = {}
+        staged_kinds: dict[str, Any] = {}
+        staged_cts: dict[str, Any] = {}
+        staged_specs: list[ProcedureSpec] = []
+
+        for member in self._members:
+            p = member.payload
+            if isinstance(p, ContractAuthoringPayload):
+                try:
+                    c_obj = Contract(
+                        name=p.name,
+                        version=p.version,
+                        description=p.description,
+                        fields=p.fields,
+                    )
+                    staged_contracts[f"{c_obj.name}@{c_obj.version}"] = c_obj
+                except Exception:
+                    pass
+            elif isinstance(p, CapabilityAuthoringPayload):
+                try:
+                    cap_obj = Capability.model_validate(
+                        {
+                            "name": p.name,
+                            "version": p.version,
+                            "description": p.description,
+                            "effect": p.effect,
+                            "in": p.in_,
+                            "out": p.out,
+                        }
+                    )
+                    staged_caps[cap_obj.ref.spelling] = cap_obj
+                except Exception:
+                    pass
+            elif isinstance(p, CaptureContractAuthoringPayload):
+                cc_in = p.capture_contract
+                try:
+                    if isinstance(cc_in, CaptureContractInputRecord):
+                        cc_obj = lower_capture_contract_input(cc_in, predecessor=None)
+                    else:
+                        cc_obj = cc_in
+                    staged_cc[cc_obj.identity.name] = cc_obj
+                except Exception:
+                    pass
+            elif isinstance(p, SubjectKindAuthoringPayload):
+                try:
+                    staged_kinds[p.name] = SubjectKind(
+                        identity=ArtifactIdentity(kind="SubjectKind", name=p.name),
+                        identity_rule=(
+                            SubjectKindKeys(
+                                parts=p.key_rules(),
+                                uniqueness=p.uniqueness or "unique",
+                            )
+                            if p.keys
+                            else SubjectKindMinted()
+                        ),
+                        description=p.description,
+                    )
+                except Exception:
+                    pass
+            elif isinstance(p, ClaimTypeAuthoringPayload):
+                staged_cts[p.claim_type.predicate] = p.claim_type
+            elif isinstance(p, ClaimTypeSuccessionMember):
+                staged_cts[p.successor.predicate] = p.successor
+            elif isinstance(p, ProcedureAuthoringPayload) and member.procedure_spec is not None:
+                try:
+                    staged_specs.append(ProcedureSpec.model_validate(member.procedure_spec))
+                except Exception:
+                    pass
+
+        if not staged_specs:
+            return ()
+
+        # Fetch only the accepted shapes referenced by staged Procedures at the same
+        # accepted coordinate as daemon preflight (O(staged members)).
+        cc_adapter: TypeAdapter[Any] = TypeAdapter(CaptureContractAny)
+
+        def _fetch_proof(ref: str) -> Any:
+            try:
+                result = reader._get(ref, "proof", None, None)
+            except Exception:
+                return None
+            return result.proof
+
+        local_diags: list[CompositionDiagnostic] = []
+        contracts_pool = dict(staged_contracts)
+        caps_pool = dict(staged_caps)
+        cc_pool = dict(staged_cc)
+        kinds_pool = dict(staged_kinds)
+        cts_pool = dict(staged_cts)
+
+        for spec in staged_specs:
+            for slot in spec.slots.values():
+                sp = slot.capability.spelling
+                if sp not in caps_pool:
+                    proof = _fetch_proof(f"Capability:{sp}")
+                    env = proof.get("envelope") if isinstance(proof, Mapping) else None
+                    if isinstance(env, Mapping):
+                        try:
+                            caps_pool[sp] = Capability.model_validate(env)
+                        except Exception:
+                            pass
+                cap = caps_pool.get(sp)
+                if cap is not None:
+                    for cref in (cap.in_, cap.out):
+                        if cref.spelling not in contracts_pool:
+                            proof = _fetch_proof(f"Contract:{cref.spelling}")
+                            env = proof.get("envelope") if isinstance(proof, Mapping) else None
+                            if isinstance(env, Mapping):
+                                try:
+                                    contracts_pool[cref.spelling] = Contract.model_validate(env)
+                                except Exception:
+                                    pass
+            for step in spec.steps:
+                if isinstance(step, CallStep):
+                    for cc_name in step.captures.values():
+                        clean = cc_name.removeprefix("CaptureContract:")
+                        if clean not in cc_pool:
+                            proof = _fetch_proof(f"CaptureContract:{clean}")
+                            env = proof.get("envelope") if isinstance(proof, Mapping) else None
+                            if isinstance(env, Mapping):
+                                try:
+                                    cc_pool[clean] = cc_adapter.validate_python(env)
+                                except Exception:
+                                    pass
+                elif isinstance(step, ClaimsStep):
+                    step_groups = (
+                        tuple((g.subject, g.claims) for g in step.groups)
+                        if step.groups is not None
+                        else (
+                            ((step.subject, step.claims),)
+                            if step.subject is not None and step.claims is not None
+                            else ()
+                        )
+                    )
+                    for grp_subject, grp_claims in step_groups:
+                        sk_name = grp_subject.kind
+                        if sk_name not in kinds_pool:
+                            proof = _fetch_proof(f"SubjectKind:{sk_name}")
+                            env = proof.get("envelope") if isinstance(proof, Mapping) else None
+                            if isinstance(env, Mapping):
+                                try:
+                                    kinds_pool[sk_name] = SubjectKind.model_validate(env)
+                                except Exception:
+                                    pass
+                        for mapping in grp_claims:
+                            pred = mapping.type.removeprefix("ClaimType:")
+                            if pred not in cts_pool:
+                                proof = _fetch_proof(f"ClaimType:{pred}")
+                                env = proof.get("envelope") if isinstance(proof, Mapping) else None
+                                if isinstance(env, Mapping):
+                                    try:
+                                        cts_pool[pred] = ClaimType.model_validate(env)
+                                    except Exception:
+                                        pass
+            proc_preview = preview_procedure_spec(
+                spec,
+                capabilities=caps_pool,
+                contracts=contracts_pool,
+                capture_contracts=cc_pool,
+                subject_kinds=kinds_pool,
+                claim_types=cts_pool,
+            )
+            local_diags.extend(proc_preview.errors)
+        return tuple(local_diags)
+
+    @staticmethod
+    def _merge_local_diagnostics_into_intent(
+        intent: Intent,
+        local_diags: Sequence[Any],
+    ) -> None:
+        """Attach uncovered local procedure diagnostics onto a prepared Intent."""
+
+        if not local_diags:
+            return
+        existing_codes = set()
+        for diag in intent.diagnostics:
+            existing_codes.add(diag.code)
+            existing_codes.add(diag.code.rsplit(".", 1)[-1])
+        extras: list[Diagnostic] = []
+        for item in local_diags:
+            code = str(item.code)
+            suffix = code.rsplit(".", 1)[-1]
+            if code in existing_codes or suffix in existing_codes:
+                continue
+            existing_codes.add(code)
+            existing_codes.add(suffix)
+            extras.append(
+                Diagnostic(
+                    code=code if "." in code else f"cruxible.procedure.{code}",
+                    stage="preflight",
+                    offending_element=item.step or "procedure",
+                    message=str(item.message),
+                    repair=(),
+                    owner="writer",
+                    disposition="edit_and_retry",
+                    call_site=None,
+                )
+            )
+        if extras:
+            intent._extra_diagnostics = (*intent._extra_diagnostics, *extras)
+
     def prepare(self) -> Intent:
         """Compile and preflight the whole changeset as one intent.
+
+        Runs daemon preflight together with local staged+accepted Procedure shape
+        and graph validation so multiple faults surface in one pass.
 
         Next: ``intent.diagnostics`` if refused, else ``intent.submit()``.
         """
 
-        return self._compiled().prepare()
+        intent = self._compiled().prepare()
+        coord = (
+            None if intent._preflight is None else intent._preflight.certificate.accepted_coordinate
+        )
+        local_diags = self._collect_local_procedure_diagnostics(coord)
+        self._merge_local_diagnostics_into_intent(intent, local_diags)
+        return intent
+
+    def preview(self) -> DraftPreview:
+        """Run unified single-pass local shape checks plus daemon preflight without submitting.
+
+        Threads staged shapes from this changeset merged over referenced accepted shapes
+        into ``preview_procedure_spec(...)`` for every staged ``ProcedureSpec`` so graph,
+        layout, protected-path, implicit-key duplicate, bounded-string/enum, derive-grade,
+        and ClaimType evidence admission diagnostics return together alongside daemon
+        preflight diagnostics.
+
+        Next: ``draft.submit()`` when ``preview.ready`` is True, or inspect ``preview.diagnostics``.
+        """
+
+        intent = self._compiled().prepare()
+        coord = (
+            None if intent._preflight is None else intent._preflight.certificate.accepted_coordinate
+        )
+        local_diags = self._collect_local_procedure_diagnostics(coord)
+        self._merge_local_diagnostics_into_intent(intent, local_diags)
+
+        return DraftPreview(
+            ready=(not intent.refused and not local_diags),
+            intent=intent,
+            diagnostics=intent.diagnostics,
+            local_diagnostics=local_diags,
+            coordinate=coord,
+        )
 
     def submit(self, *, accept: WriteAccept = "if_allowed") -> Intent:
         """Compile and submit the whole changeset as one intent in one request.
@@ -1861,13 +2400,18 @@ def _under(under: str | Sequence[str]) -> tuple[str, ...]:
 
 
 def _note_append(
-    file: str, *, under: str | Sequence[str] | None, text: str, heading: str | None
+    file: str,
+    *,
+    under: str | Sequence[str] | None,
+    text: str,
+    heading: str | None,
+    id: str = "note",
 ) -> AppendSection:
     """A note's append; ``under`` None leaves the parent to the write (a file's one H1)."""
 
     if under is None:
-        return AppendSection(id="note", file=file, text=text, heading=heading)
-    return AppendSection(id="note", file=file, under=_under(under), text=text, heading=heading)
+        return AppendSection(id=id, file=file, text=text, heading=heading)
+    return AppendSection(id=id, file=file, under=_under(under), text=text, heading=heading)
 
 
 def _write_subject(subject: str | SubjectRef) -> str:
@@ -1878,27 +2422,70 @@ def _write_field(field_name: str | ClaimTypeRef) -> str:
     return field_name.address if isinstance(field_name, ClaimTypeRef) else field_name
 
 
+def _write_collection_item(value: object) -> ClaimValue:
+    if isinstance(value, SubjectRef):
+        return value.address
+    if isinstance(value, LiteralValue):
+        return _write_literal_value(value.value)
+    temporal = temporal_value_text(value)
+    if temporal is not None:
+        return temporal
+    if isinstance(value, (set, frozenset)):
+        raise WriteRefusalError(
+            "cruxible.write.value_type_mismatch",
+            f"a set has no order; got {type(value).__name__}",
+            repair_line="Pass a list or a tuple instead of a set",
+        )
+    if isinstance(value, (list, tuple)):
+        return [_write_collection_item(item) for item in value]
+    if isinstance(value, bool | int | str):
+        return value
+    raise WriteRefusalError(
+        "cruxible.write.value_type_mismatch",
+        f"a write value is text, a whole number, true/false, a date, a datetime, "
+        f"or a list of them; got {type(value).__name__}",
+        repair_line=(
+            "Pass a date field a datetime.date or 'YYYY-MM-DD', a datetime field a "
+            "datetime.datetime or an ISO-8601 instant, a decimal as text"
+        ),
+    )
+
+
+def _write_literal_value(value: object) -> ClaimValue:
+    if isinstance(value, bool | int | str):
+        return value
+    if isinstance(value, list):
+        return [_write_literal_value(item) for item in value]
+    raise ValueError("the write verbs take a scalar or list value; this literal is structured")
+
+
 def _write_value(
-    value: ClaimValue | date | SubjectRef | LiteralValue | NoneValue,
+    value: ClaimValue | date | SubjectRef | LiteralValue | NoneValue | tuple[Any, ...],
 ) -> WriteValue:
     if isinstance(value, NoneValue):
         return value
     if isinstance(value, SubjectRef):
         return value.address
     if isinstance(value, LiteralValue):
-        if not isinstance(value.value, bool | int | float | str):
-            raise ValueError("the write verbs take a scalar value; this literal is structured")
-        return value.value
+        return _write_literal_value(value.value)
     # A date or datetime field holds its canonical text: YYYY-MM-DD, or an
     # ISO-8601 instant in UTC (a naive datetime reads as UTC, as query filters do).
     temporal = temporal_value_text(value)
     if temporal is not None:
         return temporal
+    if isinstance(value, (set, frozenset)):
+        raise WriteRefusalError(
+            "cruxible.write.value_type_mismatch",
+            f"a set has no order; got {type(value).__name__}",
+            repair_line="Pass a list or a tuple instead of a set",
+        )
+    if isinstance(value, (list, tuple)):
+        return [_write_collection_item(item) for item in value]
     if not isinstance(value, bool | int | str):
         raise WriteRefusalError(
             "cruxible.write.value_type_mismatch",
-            f"a write value is text, a whole number, true/false, a date or a datetime; "
-            f"got {type(value).__name__}",
+            f"a write value is text, a whole number, true/false, a date, a datetime, "
+            f"or a list of them; got {type(value).__name__}",
             repair_line=(
                 "Pass a date field a datetime.date or 'YYYY-MM-DD', a datetime field a "
                 "datetime.datetime or an ISO-8601 instant, a decimal as text"
@@ -1928,7 +2515,10 @@ def _write_expect(expect: WriteExpect | None) -> ExpectedValue | None:
     if expect is None:
         return None
     if isinstance(expect, bool | int | float | str | date | SubjectRef | LiteralValue):
-        return _expected_value(expect)
+        written = _expected_value(expect)
+        if isinstance(written, list):
+            return (written,)
+        return written
     return tuple(_expected_value(item) for item in expect)
 
 
@@ -1954,12 +2544,60 @@ def _write_target(target: str | ClaimRef | SubjectRef | SlotRef) -> str | SlotRe
     return target
 
 
+def _repin_target(target: str | ClaimRef | SubjectRef | SlotRef) -> str:
+    if isinstance(target, ClaimRef):
+        return target.address
+    if isinstance(target, SubjectRef):
+        return _write_subject(target)
+    if isinstance(target, SlotRef):
+        if not target.subject:
+            raise ValueError("SlotRef target for repin requires subject")
+        return f"{target.subject}#{target.field}"
+    return target
+
+
 _WriteSubject: TypeAlias = "str | SubjectRef | CreatedSubject | SubjectCreationDraft"
 _WriteField = str | ClaimTypeRef
 _WriteValue: TypeAlias = (
     "ClaimValue | date | SubjectRef | LiteralValue | NoneValue | CreatedSubject"
     " | SubjectCreationDraft"
 )
+_WriteEvidence: TypeAlias = "Evidence | AuthoredSection | Sequence[Evidence | AuthoredSection]"
+
+
+def _resolve_sdk_evidence(
+    evidence: _WriteEvidence | None,
+) -> tuple[tuple[DocOp, ...], Evidence | tuple[Evidence, ...] | None]:
+    """Split SDK evidence (single or sequence, possibly with AuthoredSection) into docs + wire."""
+
+    if evidence is None:
+        return (), None
+    if isinstance(evidence, AuthoredSection):
+        return (evidence.operation,), evidence.citation
+    if isinstance(evidence, (set, frozenset)):
+        raise ValueError("evidence sequence must be a list or tuple, not a set")
+    if isinstance(evidence, Sequence) and not isinstance(evidence, (str, bytes)):
+        if not evidence:
+            raise ValueError(
+                "evidence list must not be empty; pass at least one Evidence item or omit evidence"
+            )
+        docs: list[DocOp] = []
+        seen_docs: set[int] = set()
+        resolved: list[Evidence] = []
+        for item in evidence:
+            if isinstance(item, AuthoredSection):
+                if id(item) not in seen_docs:
+                    seen_docs.add(id(item))
+                    docs.append(item.operation)
+                resolved.append(item.citation)
+            else:
+                resolved.append(item)
+        if len(resolved) == 1:
+            return tuple(docs), resolved[0]
+        return tuple(docs), tuple(resolved)
+    return (), evidence
+
+
 #: One key part of a create: a literal, or a pair's end (an accepted Subject, a
 #: Subject this write creates, or a ``cx.new_subject`` draft of one).
 _CreateKeyPartInput: TypeAlias = (
@@ -2031,7 +2669,7 @@ class WriteBatch:
         create_new: bool = False,
         expect_new: bool = False,
         role: WriteRole | None = None,
-        evidence: Evidence | None = None,
+        evidence: _WriteEvidence | None = None,
         label: str | None = None,
     ) -> CreatedSubject:
         """Create a Subject of ``kind`` by its key in this write; core assigns the id.
@@ -2057,6 +2695,8 @@ class WriteBatch:
         elif label in self._labels:
             raise ValueError(f"create label {label!r} is already used in this write")
         self._labels.add(label)
+        extra_docs, wire_evidence = _resolve_sdk_evidence(evidence)
+        self.docs.extend(extra_docs)
         self.changes.append(
             CreateChange(
                 label=label,
@@ -2065,7 +2705,7 @@ class WriteBatch:
                 create_new=create_new,
                 expect_new=expect_new,
                 role=role,
-                evidence=evidence,
+                evidence=wire_evidence,
             )
         )
         return CreatedSubject(created=label)
@@ -2185,7 +2825,7 @@ class WriteBatch:
         value: _WriteValue,
         /,
         *,
-        evidence: Evidence | None = None,
+        evidence: _WriteEvidence | None = None,
         supported_by: SectionEvidence | None = None,
         role: WriteRole | None = None,
         contend: bool = False,
@@ -2201,7 +2841,7 @@ class WriteBatch:
         /,
         *,
         subject: _WriteSubject | None = None,
-        evidence: Evidence | None = None,
+        evidence: _WriteEvidence | None = None,
         supported_by: SectionEvidence | None = None,
         role: WriteRole | None = None,
         contend: bool = False,
@@ -2213,7 +2853,7 @@ class WriteBatch:
         self,
         *operands: Any,
         subject: _WriteSubject | None = None,
-        evidence: Evidence | None = None,
+        evidence: _WriteEvidence | None = None,
         supported_by: SectionEvidence | None = None,
         role: WriteRole | None = None,
         contend: bool = False,
@@ -2232,13 +2872,15 @@ class WriteBatch:
             if evidence is not None:
                 raise ValueError("choose evidence or supported_by, not both")
             evidence = supported_by
+        extra_docs, wire_evidence = _resolve_sdk_evidence(evidence)
+        self.docs.extend(extra_docs)
         named, field_name, value = _batch_operands("set", operands, subject)
         self.changes.append(
             SetChange(
                 subject=self._target(named),
                 field=_write_field(field_name),
                 value=self._value(value),
-                evidence=evidence,
+                evidence=wire_evidence,
                 role=role,
                 contend=contend,
                 expect=_write_expect(expect),
@@ -2255,7 +2897,7 @@ class WriteBatch:
         value: _WriteValue,
         /,
         *,
-        evidence: Evidence | None = None,
+        evidence: _WriteEvidence | None = None,
         supported_by: SectionEvidence | None = None,
         role: WriteRole | None = None,
         expect_absent: bool = False,
@@ -2270,7 +2912,7 @@ class WriteBatch:
         /,
         *,
         subject: _WriteSubject | None = None,
-        evidence: Evidence | None = None,
+        evidence: _WriteEvidence | None = None,
         supported_by: SectionEvidence | None = None,
         role: WriteRole | None = None,
         expect_absent: bool = False,
@@ -2281,7 +2923,7 @@ class WriteBatch:
         self,
         *operands: Any,
         subject: _WriteSubject | None = None,
-        evidence: Evidence | None = None,
+        evidence: _WriteEvidence | None = None,
         supported_by: SectionEvidence | None = None,
         role: WriteRole | None = None,
         expect_absent: bool = False,
@@ -2298,13 +2940,15 @@ class WriteBatch:
             if evidence is not None:
                 raise ValueError("choose evidence or supported_by, not both")
             evidence = supported_by
+        extra_docs, wire_evidence = _resolve_sdk_evidence(evidence)
+        self.docs.extend(extra_docs)
         named, field_name, value = _batch_operands("add", operands, subject)
         self.changes.append(
             AddChange(
                 subject=self._target(named),
                 field=_write_field(field_name),
                 value=self._value(value),
-                evidence=evidence,
+                evidence=wire_evidence,
                 role=role,
                 expect_absent=expect_absent,
                 based_on=_based_on(based_on),
@@ -2458,6 +3102,7 @@ class Intent:
         self.outcome = landing_for_surface(outcome, "sdk")
         #: Each kit-bundled definition the submitted change retires (S7).
         self.kit_warnings = warnings
+        self._extra_diagnostics: tuple[Diagnostic, ...] = ()
 
     @classmethod
     def from_preflight(
@@ -2536,7 +3181,9 @@ class Intent:
     def refused(self) -> bool:
         """Whether the last preflight refused. Next: ``intent.diagnostics`` for why."""
 
-        return self._preflight is not None and self._preflight.verdict == "refused"
+        return (self._preflight is not None and self._preflight.verdict == "refused") or bool(
+            self._extra_diagnostics
+        )
 
     @property
     def lint(self) -> api.ClaimTypeProposalLint | None:
@@ -2571,8 +3218,8 @@ class Intent:
         """
 
         if self._preflight is None:
-            return ()
-        return tuple(
+            return self._extra_diagnostics
+        base = tuple(
             Diagnostic(
                 code=item.code,
                 stage=item.stage,
@@ -2589,6 +3236,7 @@ class Intent:
             )
             for item in self._preflight.frontier.diagnostics
         )
+        return (*base, *self._extra_diagnostics)
 
     @property
     def path_to_acceptance(self) -> tuple[dict[str, object], ...]:
@@ -2601,6 +3249,21 @@ class Intent:
         return tuple(cast(dict[str, object], item) for item in status.path_to_acceptance)
 
     @property
+    def proposal_id(self) -> str | None:
+        """Last observed proposal ID from submit/status/outcome, without a server read.
+
+        Next: ``intent.review()`` or ``cx.proposal(intent.proposal_id).review()``.
+        """
+
+        status = self._candidate_status
+        if status is not None and status.proposal_id is not None:
+            return status.proposal_id
+        outcome_pid = getattr(self.outcome, "proposal_id", None)
+        if isinstance(outcome_pid, str):
+            return outcome_pid
+        return None
+
+    @property
     def proposal(self) -> Proposal | None:
         """Last observed proposal identity, without a server read.
 
@@ -2611,10 +3274,59 @@ class Intent:
         Next: ``proposal.review()``.
         """
 
-        status = self._candidate_status
-        if status is None or status.proposal_id is None:
+        pid = self.proposal_id
+        if pid is None:
             return None
-        return self._playbill.proposal(status.proposal_id)
+        return self._playbill.proposal(pid)
+
+    def review(self) -> ReviewedProposal:
+        """Review the proposal admitted by this intent.
+
+        Next: ``intent.approve(signer=..., reviewed=reviewed)``.
+        """
+
+        prop = self.proposal
+        if prop is None:
+            raise ValueError(
+                "this intent has no admitted proposal to review; check intent.outcome or "
+                "call intent.submit(accept='never') first"
+            )
+        return prop.review()
+
+    def approve(
+        self,
+        *,
+        signer: ApprovalSigner,
+        reviewed: ReviewedProposal,
+        hold: bool = False,
+    ) -> api.ProposalApprovalResult:
+        """Approve the proposal admitted by this intent.
+
+        Next: ``intent.activate()`` when approvals are satisfied and ``hold=True``
+        or policy requires manual activation.
+        """
+
+        prop = self.proposal
+        if prop is None:
+            raise ValueError(
+                "this intent has no admitted proposal to approve; check intent.outcome or "
+                "call intent.submit(accept='never') first"
+            )
+        return prop.approve(signer=signer, reviewed=reviewed, hold=hold)
+
+    def activate(self) -> api.ProposalActivationResult:
+        """Activate the proposal admitted by this intent.
+
+        Next: ``cx.refresh()`` or ``cx.at(result.coordinate)`` to read the landed state.
+        """
+
+        prop = self.proposal
+        if prop is None:
+            raise ValueError(
+                "this intent has no admitted proposal to activate; check intent.outcome or "
+                "call intent.submit(accept='never') first"
+            )
+        return prop.activate()
 
     def prepare(self) -> Intent:
         """Preflight this intent again, without changing its draft.
@@ -2854,10 +3566,13 @@ class Cruxible:
     Open one with ``Cruxible.connect()``. Reading: ``cx.orient()`` maps what exists,
     ``cx.query(kind, ...)`` answers questions over it, ``cx.get(ref)`` opens one thing, and the
     exported floor under ``.cruxible/floor/current/`` is plain files to grep. ``cx.world()``
-    hands back the vocabulary as objects; ``cx.world().describe()`` lists every verb and field.
-    Writing: ``cx.set``, ``cx.retire`` and ``cx.changes(because=...)``; authoring anything else:
-    ``cx.changes(rationale=...)``. Next: ``cx.next(expiring_within=...)`` for what needs
-    attention.
+    hands back the vocabulary as typed objects; ``cx.world().describe()`` lists every verb and
+    field. Writing values and citations: ``cx.set``, ``cx.rebind``, ``cx.retire``, ``cx.attest``,
+    ``cx.changes(because=...)``, or ``w.write(...)`` (with drafted ``w.note(...)``). Definitions
+    and automation: ``cx.change_set(rationale=...)`` (or ``cx.changes(rationale=...)``) chains
+    ``.field``, ``.subject_kind``, ``.contract``, ``.capability``, ``.capture_contract``,
+    ``.procedure``, ``.line``, ``.procedure_mandate``, and ``.trigger``. Next:
+    ``cx.next(expiring_within=...)`` for what needs attention.
     """
 
     def __init__(
@@ -3178,6 +3893,19 @@ class Cruxible:
         return Vocabulary(self)
 
     @property
+    def sources(self) -> Sources:
+        """Governed source registry (``workspace``, ``remote``, ``snapshot``) and ``files.yaml``.
+
+        Next: ``cx.sources.ingest(path)`` for detached snapshots, ``cx.sources.add(path)``
+        for workspace/remote sources, ``cx.sources.list()``, or ``cx.sources.export()`` /
+        ``plan()`` / ``apply()``.
+        """
+
+        from cruxible_client.authoring.source_file import Sources
+
+        return Sources(self)
+
+    @property
     def block(self) -> ProjectionBlocks:
         """Client-only declaration stamps; prose remains wholly agent-owned.
 
@@ -3450,7 +4178,26 @@ class Cruxible:
         Next: ``cx.at(receipt.accepted_coordinate)`` to read exactly what was accepted.
         """
 
-        receipt = self._client.activate_proposal(self._instance_id, proposal_id)
+        try:
+            receipt = self._client.activate_proposal(self._instance_id, proposal_id)
+        except api.errors.ProposalStale as exc:
+            if (
+                exc.reason != "cruxible.repin.workspace_observation_required"
+                or not exc.required_workspace_sources
+            ):
+                raise
+            observed, _scanned = observe_next_workspace_with_coverage(
+                self._client,
+                self._instance_id,
+                self._workspace_root,
+                only_source_ids=frozenset(exc.required_workspace_sources),
+                resolve_coordinate=lambda: self._client.whoami(self._instance_id).coordinate,
+            )
+            receipt = self._client.activate_proposal(
+                self._instance_id,
+                proposal_id,
+                workspace_observation=observed,
+            )
         if isinstance(receipt, api.ActivationReceipt):
             self._observe_activation(receipt)
         return receipt
@@ -3510,29 +4257,113 @@ class Cruxible:
         return WorkspaceCatalog(self._workspace_root)
 
     def file(self, path: str | Path) -> FileSelector:
-        """Select text from a catalogued workspace file, to cite as evidence.
+        """Select text from a registered workspace file, to cite as evidence.
 
-        Only catalogued files are selected (an uncatalogued path refuses). A write
-        citing a file as ``FileEvidence(file="PATH#ANCHOR")`` catalogues it itself.
+        Checks governed workspace sources in the ledger (and local `.cruxible/files.yaml`
+        when present). A write citing a workspace file as ``FileEvidence(file="PATH#ANCHOR")``
+        registers it in the ledger automatically.
         Next: ``cx.file(path).section("Heading", "Child")`` or ``.anchor("text found once")``;
-        pass the selection as ``supported_by=``. A workspace with no catalog
-        refuses naming the call that creates one (``cx.files.add(path)``).
+        pass the selection as ``supported_by=``.
         """
 
+        from cruxible_client._safe_files import read_regular_file
         from cruxible_client.authoring.files import catalog_step
+        from cruxible_client.authoring.source_file import resolve_workspace_sources
         from cruxible_client.contracts.workspace_layout import workspace_path
 
         root = self._workspace_root
-        if not any(
-            item.is_file() for item in (workspace_path(root, "files.yaml"), root / "files.yaml")
+        raw = str(path)
+        resolved = resolve_workspace_sources(
+            root, client=self._client, instance_id=self._instance_id
+        )
+        if raw in resolved:
+            _shown, local_p = resolved[raw]
+            return FileSelector(path=local_p, source_id=raw, content=read_regular_file(local_p))
+        candidate = Path(path).expanduser()
+        target = candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()
+        if target.is_relative_to(root) and any(
+            part.casefold() in {".cruxible", ".git"} for part in target.relative_to(root).parts
         ):
             raise SourceSelectionError(
-                f"{path!s} cannot be selected: the workspace has no file catalog "
-                "(.cruxible/files.yaml), and a selection reads only catalogued files. "
-                f"Repair: {catalog_step('sdk', 'add', str(path))} creates the catalog with "
-                f"this file, then cx.file({str(path)!r}) selects from it"
+                f"cruxible.doc.protected_path: {path!s} targets a protected directory; "
+                "choose a workspace file outside .cruxible and .git"
             )
-        return self._files.select(path)
+        matches = [
+            (sid, local_p) for sid, (_shown, local_p) in resolved.items() if local_p == target
+        ]
+        if len(matches) == 1:
+            sid, local_p = matches[0]
+            return FileSelector(path=local_p, source_id=sid, content=read_regular_file(local_p))
+        if any(
+            item.is_file() for item in (workspace_path(root, "files.yaml"), root / "files.yaml")
+        ):
+            return self._files.select(path)
+        raise SourceSelectionError(
+            f"{path!s} cannot be selected: it is not registered as a workspace source. "
+            f"Repair: {catalog_step('sdk', 'add', str(path))} registers this file, then "
+            f"cx.file({str(path)!r}) selects from it"
+        )
+
+    def snapshot(
+        self,
+        spec_or_path: str | Path,
+        *,
+        source_id: str | None = None,
+        anchor: str | None = None,
+        lines: tuple[int, int] | str | None = None,
+        section: str | tuple[str, ...] | None = None,
+        whole: bool = False,
+        replace: bool = False,
+        media_type: str | None = None,
+    ) -> SnapshotEvidence:
+        """Build a ``SnapshotEvidence`` citing a local/external file or registered snapshot slot.
+
+        Accepts ``PATH``, ``PATH#ANCHOR``, ``PATH:START-END``, or an already-ingested
+        ``source_id`` (optionally with ``#ANCHOR`` / ``:START-END`` or ``section=``).
+        Next: pass it as ``evidence=`` to ``cx.set(...)``, ``cx.add(...)``, or ``cx.rebind(...)``.
+        Pass the returned object as ``evidence=`` to ``cx.set(...)``, ``cx.add(...)``,
+        or ``cx.changes(...)``.
+        """
+
+        spec = str(spec_or_path)
+        section_tuple = (
+            tuple(part for part in section.split("/") if part)
+            if isinstance(section, str)
+            else section
+        )
+        parsed_lines: tuple[int, int] | None = None
+        if isinstance(lines, str):
+            start_s, dash, end_s = lines.partition("-")
+            if not start_s.isdigit():
+                raise ValueError(f"invalid line range {lines!r}; expected START or START-END")
+            start_i = int(start_s)
+            if dash:
+                if not end_s.isdigit():
+                    raise ValueError(f"invalid line range {lines!r}; expected START-END")
+                end_i = int(end_s)
+            else:
+                end_i = start_i
+            parsed_lines = (start_i, end_i)
+        elif lines is not None:
+            parsed_lines = lines
+        if anchor is not None or parsed_lines is not None or whole:
+            return SnapshotEvidence(
+                snapshot=spec,
+                source_id=source_id,
+                anchor=anchor,
+                lines=parsed_lines,
+                section=section_tuple,
+                whole=whole,
+                replace=replace,
+                media_type=media_type,
+            )
+        return SnapshotEvidence.parse(
+            spec,
+            source_id=source_id,
+            section=section_tuple,
+            replace=replace,
+            media_type=media_type,
+        )
 
     def subject(
         self,
@@ -3865,6 +4696,209 @@ class Cruxible:
             raise ValueError("subject= names the default Subject of a write batch (because=)")
         return ChangeSetDraft(self.at(self.coordinate), rationale)
 
+    def change_set(self, *, rationale: str | None = None) -> ChangeSetDraft:
+        """Open a governed authoring changeset for definitions and automation.
+
+        Equivalent to ``cx.changes(rationale=...)`` without the ``because=``
+        write-batch overload: chain ``.field(...)``, ``.subject_kind(...)``,
+        ``.contract(...)``, ``.capability(...)``, ``.capture_contract(...)``,
+        ``.procedure(...)``, ``.line(...)``, ``.procedure_mandate(...)``, and
+        ``.trigger(...)`` into one atomic proposal.
+
+        Next: add members, ``.prepare()`` to check, or ``.submit()`` to propose.
+        """
+
+        return ChangeSetDraft(self.at(self.coordinate), rationale)
+
+    # -- declarative pipelines -------------------------------------------------
+
+    @staticmethod
+    def file_input(
+        name: str = "source",
+        *,
+        capture_contract: str,
+        logical_source: str,
+        path_param: str = "path",
+        path: str | None = None,
+        workspace: str | None = None,
+        description: str | None = None,
+    ) -> FilePipelineInput:
+        """Declare one workspace file input acquired via ``workspace.file@1`` for a pipeline.
+
+        Next: pass the returned input to ``cx.pipeline(..., inputs=...)``.
+        """
+
+        return FilePipelineInput(
+            name=name,
+            capture_contract=capture_contract,
+            logical_source=logical_source,
+            path_param=path_param,
+            path=path,
+            workspace=workspace,
+            description=description,
+        )
+
+    @staticmethod
+    def source_input(
+        name: str = "source",
+        *,
+        capture_contract: str,
+        source_id: str | None = None,
+        param: str | None = None,
+        logical_source: str | None = None,
+        workspace: str | None = None,
+        max_age: str | timedelta | None = None,
+        on_stale: Literal["refuse", "omit"] | None = None,
+        on_unavailable: Literal["refuse", "omit"] | None = None,
+        on_oversized: Literal["refuse", "omit"] | None = None,
+        origins: Sequence[str] | None = None,
+        description: str | None = None,
+    ) -> SourcePipelineInput:
+        """Declare one governed Capture input (direct or workspace/snapshot/remote Source).
+
+        Next: pass the returned input to ``cx.pipeline(..., inputs=...)``.
+        """
+
+        max_age_str: str | None = None
+        if isinstance(max_age, timedelta):
+            total_us = round(max_age.total_seconds() * 1_000_000)
+            if total_us <= 0:
+                raise ValueError("source_input max_age must be positive")
+            if total_us % 1_000_000 == 0:
+                max_age_str = f"PT{total_us // 1_000_000}S"
+            else:
+                frac = f"{total_us % 1_000_000:06d}".rstrip("0")
+                max_age_str = f"PT{total_us // 1_000_000}.{frac}S"
+        elif isinstance(max_age, str):
+            max_age_str = max_age
+
+        return SourcePipelineInput(
+            name=name,
+            capture_contract=capture_contract,
+            source_id=source_id,
+            param=param,
+            logical_source=logical_source,
+            workspace=workspace,
+            max_age=max_age_str,
+            on_stale=on_stale,
+            on_unavailable=on_unavailable,
+            on_oversized=on_oversized,
+            origins=None if origins is None else tuple(origins),
+            description=description,
+        )
+
+    def admit_source_capture(
+        self,
+        source_id: str,
+        *,
+        capture_contract: str,
+        content: bytes | str | None = None,
+        logical_source: str | None = None,
+        observed_at: datetime | None = None,
+        uri: str | None = None,
+        workspace: str | None = None,
+        max_age: str | timedelta | None = None,
+    ) -> Any:
+        """Admit one verified external observation under a live governed SourceRegistration.
+
+        Next: ``cx.line(name).evaluate()`` or ``cx.next()`` to dispatch bound Lines.
+        """
+
+        import base64
+
+        from cruxible_client.contracts.captures import CanonicalDuration
+        from cruxible_client.contracts.sources import SourceCaptureAdmissionRequest
+
+        content_b64: str | None = None
+        if content is not None:
+            raw = content.encode("utf-8") if isinstance(content, str) else bytes(content)
+            content_b64 = base64.b64encode(raw).decode("ascii")
+        max_age_val: Any = max_age
+        if isinstance(max_age, timedelta):
+            total_us = round(max_age.total_seconds() * 1_000_000)
+            if total_us <= 0:
+                raise ValueError("max_age must be positive")
+            max_age_val = CanonicalDuration(microseconds=total_us)
+        req = SourceCaptureAdmissionRequest(
+            capture_contract=capture_contract.removeprefix("CaptureContract:"),
+            logical_source=logical_source,
+            content_base64=content_b64,
+            observed_at=observed_at,
+            uri=uri,
+            workspace=workspace,
+            max_age=max_age_val,
+        )
+        return self._client.admit_source_capture(self._instance_id, source_id, req)
+
+    @staticmethod
+    def state_input(
+        name: str = "state",
+        *,
+        query: str | None = None,
+        claim_type: str | None = None,
+        subject: str | None = None,
+        subject_kind: str | None = None,
+        subject_param: str | None = None,
+        params: Mapping[str, str] | None = None,
+        all: int | None = None,
+        description: str | None = None,
+    ) -> StatePipelineInput:
+        """Declare one accepted-state query or Claim read input for a pipeline.
+
+        Next: pass the returned input to ``cx.pipeline(..., inputs=...)``.
+        """
+
+        return StatePipelineInput(
+            name=name,
+            query=query,
+            claim_type=claim_type,
+            subject=subject,
+            subject_kind=subject_kind,
+            subject_param=subject_param,
+            params=tuple(sorted((params or {}).items())),
+            all=all,
+            description=description,
+        )
+
+    def pipeline(
+        self,
+        name: str,
+        *,
+        inputs: PipelineInput | Sequence[PipelineInput] | Mapping[str, PipelineInput],
+        outputs: PipelineTarget | Mapping[str, PipelineTarget],
+        refusals: Sequence[str | PipelineRefusalSpec] | Mapping[str, str | Mapping[str, Any]] = (),
+        description: str | None = None,
+        rationale: str | None = None,
+        capture_contract: str | None = None,
+        update_claim_type_evidence: bool = True,
+        hard_caps: ProcedureLimits | None = None,
+        decoding_limits: Mapping[str, int] | None = None,
+    ) -> PipelineDraft:
+        """Build a declarative pipeline anchored on ``World`` targets and typed inputs.
+
+        Deterministically synthesizes row Contracts, derived CaptureContract,
+        wrapper Contracts, pure Capability, optional refusal Contract, additive
+        ClaimType evidence admission rules, and Procedure graph at one accepted
+        coordinate.
+
+        Next: ``pipe.preview()``, ``pipe.submit()``, ``pipe.publish_provider(file)``,
+        then ``pipe.bind_line(...).submit()``.
+        """
+
+        return PipelineDraft(
+            self,
+            name=name,
+            inputs=inputs,
+            outputs=outputs,
+            refusals=refusals,
+            description=description,
+            rationale=rationale,
+            capture_contract=capture_contract,
+            update_claim_type_evidence=update_claim_type_evidence,
+            hard_caps=hard_caps,
+            decoding_limits=decoding_limits,
+        )
+
     # -- the write verbs -------------------------------------------------------
 
     def _write_at(self, at: WriteAt | _Unset) -> api.AcceptedCoordinate | str | None:
@@ -3883,6 +4917,8 @@ class Cruxible:
             request,
             workspace=self._workspace_root,
             submit=lambda observed: self._client.write(self._instance_id, request=observed),
+            client=self._client,
+            instance_id=self._instance_id,
         )
         return self._written(outcome)
 
@@ -4116,9 +5152,10 @@ class Cruxible:
 
         ``ref`` a Subject: the notes about it, Documents linked about it, and the
         workspace sections its live Claims cite. ``ref`` a ClaimType or
-        Procedure: the Documents that guide it. ``file`` and ``section``: the
-        live Claims resting on that section. Section rows carry ``drift``
-        against the workspace file as it is now.
+        Procedure: the Documents that guide it. ``file`` alone: the live Claims
+        citing that file or governed source across all citation kinds. ``file``
+        and ``section``: the live Claims resting on that section. Section rows
+        carry ``drift`` against the workspace file as it is now.
         Next: ``cx.get(link.source)``; ``next_cursor`` continues a cut page.
         """
 
@@ -4131,17 +5168,33 @@ class Cruxible:
             text = ref.address
         else:
             text = f"ClaimType:{ref.address}"
+        at_coord = None if self._coordinate is None else _api_coordinate(self.coordinate)
         request = BacklinksRequest(
             ref=text,
-            file=None if file is None else section_source(self._workspace_root, file),
+            file=(
+                None
+                if file is None
+                else section_source(
+                    self._workspace_root,
+                    file,
+                    client=self._client,
+                    instance_id=self._instance_id,
+                    at=at_coord,
+                    cursor=cursor,
+                    allow_multiple=(section is None),
+                )
+            ),
             section=section,
             limit=limit,
             cursor=cursor,
-            at=None if self._coordinate is None else _api_coordinate(self.coordinate),
+            at=at_coord,
             surface="sdk",
         )
         return observe_drift(
-            self._client.backlinks(self._instance_id, request=request), self._workspace_root
+            self._client.backlinks(self._instance_id, request=request),
+            self._workspace_root,
+            client=self._client,
+            instance_id=self._instance_id,
         )
 
     def set(
@@ -4151,7 +5204,7 @@ class Cruxible:
         value: ClaimValue | date | SubjectRef | LiteralValue | NoneValue,
         *,
         because: str,
-        evidence: Evidence | AuthoredSection | None = None,
+        evidence: _WriteEvidence | None = None,
         role: WriteRole | None = None,
         contend: bool = False,
         expect: WriteExpect | None = None,
@@ -4181,17 +5234,18 @@ class Cruxible:
         the value back with its verdict.
         """
 
-        if isinstance(evidence, AuthoredSection):
+        docs, wire_evidence = _resolve_sdk_evidence(evidence)
+        if docs:
             return self._write(
                 WriteRequest(
                     because=because,
-                    docs=(evidence.operation,),
+                    docs=docs,
                     changes=(
                         SetChange(
                             subject=_write_subject(subject),
                             field=_write_field(field),
                             value=_write_value(value),
-                            evidence=evidence.citation,
+                            evidence=wire_evidence,
                             role=role,
                             contend=contend,
                             expect=_write_expect(expect),
@@ -4210,7 +5264,7 @@ class Cruxible:
             field=_write_field(field),
             value=_write_value(value),
             because=because,
-            evidence=evidence,
+            evidence=wire_evidence,
             role=role,
             contend=contend,
             expect=_write_expect(expect),
@@ -4221,9 +5275,9 @@ class Cruxible:
             surface="sdk",
             full_coordinate=True,
         )
-        if isinstance(request.evidence, FileEvidence | SectionEvidence):
-            # Through the workspace write, as add and write: it reads the cited
-            # file here and catalogues a workspace file the catalog did not name.
+        if isinstance(request.evidence, FileEvidence | SectionEvidence | SnapshotEvidence | tuple):
+            # Through the workspace write, as add and write: cited workspace files
+            # and snapshots (single or multi-citation) are observed here and auto-registered.
             return self._write(as_write_request(request))
         return self._written(self._client.set(self._instance_id, request=request))
 
@@ -4234,7 +5288,7 @@ class Cruxible:
         value: ClaimValue | date | SubjectRef | LiteralValue | NoneValue,
         *,
         because: str,
-        evidence: Evidence | AuthoredSection | None = None,
+        evidence: _WriteEvidence | None = None,
         role: WriteRole | None = None,
         expect_absent: bool = False,
         based_on: Sequence[str | ClaimRef] | None = None,
@@ -4255,9 +5309,7 @@ class Cruxible:
         the values back.
         """
 
-        docs: tuple[DocOp, ...] = ()
-        if isinstance(evidence, AuthoredSection):
-            docs, evidence = (evidence.operation,), evidence.citation
+        docs, wire_evidence = _resolve_sdk_evidence(evidence)
         # The workspace write observes file and section evidence on this side.
         request = WriteRequest(
             because=because,
@@ -4266,7 +5318,7 @@ class Cruxible:
                     subject=_write_subject(subject),
                     field=_write_field(field),
                     value=_write_value(value),
-                    evidence=evidence,
+                    evidence=wire_evidence,
                     role=role,
                     expect_absent=expect_absent,
                     based_on=_based_on(based_on),
@@ -4284,11 +5336,15 @@ class Cruxible:
 
     def rebind(
         self,
-        claim: str | ClaimRef | None = None,
+        claim: str | ClaimRef | SlotRef | None = None,
         *,
         because: str,
         file: str | None = None,
         section: str | None = None,
+        snapshot: str | None = None,
+        snapshot_id: str | None = None,
+        snapshot_section: str | None = None,
+        snapshot_replace: bool = False,
         capture: str | CaptureRef | None = None,
         from_capture: str | CaptureRef | None = None,
         citation: str | None = None,
@@ -4296,13 +5352,13 @@ class Cruxible:
         accept: WriteAccept = "if_allowed",
         at: WriteAt | _Unset = _UNSET,
     ) -> WriteOutcome:
-        """Re-cite a Claim on the text it rests on now, or on a fresh Capture.
+        """Re-cite a Claim on the text it rests on now, a snapshot, or a fresh Capture.
 
-        Name the new text as ``file="FILE#ANCHOR"`` or ``section="FILE#Heading/Path"``
-        (FILE is a catalogued file's path or catalog name), or a fresh Capture as
-        ``capture=`` (a digest, ``CAP-`` handle or ``CaptureRef``) under the same
-        CaptureContract as the citation it replaces: how a Claim whose Capture
-        was erased moves onto a new observation. ``citation`` (12+ hex) picks
+        Name the new text as ``file="FILE#ANCHOR"``, ``section="FILE#Heading/Path"``,
+        ``snapshot="PATH[#ANCHOR|:LINES]"`` (or an already-ingested snapshot source_id),
+        or a fresh Capture as ``capture=`` (a digest, ``CAP-`` handle or ``CaptureRef``)
+        under the same CaptureContract as the citation it replaces: how a Claim whose
+        Capture was erased moves onto a new observation. ``citation`` (12+ hex) picks
         which citation is replaced when more than one matches. The statement is
         not restated: the Claim keeps its value and ID, and its history shows one
         ``rebound`` revision. A refusal raises ``WriteRefusalError``.
@@ -4325,24 +5381,122 @@ class Cruxible:
             evidence=rebind_evidence(
                 file=file,
                 section=section,
+                snapshot=snapshot,
+                snapshot_id=snapshot_id,
+                snapshot_section=snapshot_section,
+                snapshot_replace=snapshot_replace,
                 capture=capture.capture_digest if isinstance(capture, CaptureRef) else capture,
                 workspace=self._workspace_root,
             ),
         )
-        (observed,) = observe_changes((change,), workspace=self._workspace_root)
-        return self._written(
-            self._client.write(
-                self._instance_id,
-                request=WriteRequest(
-                    because=because,
-                    changes=(observed,),
-                    dry_run=dry_run,
-                    accept=write_accept(accept),
-                    at=self._write_at(at),
-                    surface="sdk",
-                    full_coordinate=True,
-                ),
+        return self._write(
+            WriteRequest(
+                because=because,
+                changes=(change,),
+                dry_run=dry_run,
+                accept=write_accept(accept),
+                at=self._write_at(at),
+                surface="sdk",
+                full_coordinate=True,
             )
+        )
+
+    def repin(
+        self,
+        targets: str
+        | ClaimRef
+        | SubjectRef
+        | SlotRef
+        | Sequence[str | ClaimRef | SubjectRef | SlotRef]
+        | None = None,
+        *,
+        all_stale: bool = False,
+        from_upstream: str | ClaimRef | SlotRef | None = None,
+        allow_value_changed: bool = False,
+        because: str,
+        dry_run: bool = False,
+        accept: WriteAccept = "if_allowed",
+        at: WriteAt | _Unset = _UNSET,
+    ) -> RepinOutcome:
+        """Re-pin stale ``based-on`` Claims onto current upstream versions in one atomic closure.
+
+        Pass explicit ``targets`` (Claim IDs, ``kind/id#field`` slots, or whole
+        Subject refs), ``all_stale=True`` for bulk meaning-preserving repins, or
+        ``from_upstream=`` to repin stale dependents of one upstream Claim.
+        Preserves each repinned Claim's complete statement, backing, citations,
+        and non-``based-on`` pins without manufacturing a re-observation or
+        re-bind, and traverses reverse ``based-on`` edges so affected
+        grandchildren settle in one atomic write (at most 500 revisions).
+
+        Edges whose upstream canonical value or governed meaning changed
+        (including enum member descriptions, ordered enum rank, role, qualifier,
+        or effective interval) classify as ``value_changed`` and require
+        ``allow_value_changed=True`` with unambiguous Claim targets (never
+        whole-Subject expansion, ``all_stale=True``, or ``from_upstream=``).
+        Retired, contested, non-supported, or historically unverified upstreams
+        classify as ``retired_or_unverified`` and are always refused. Claims
+        whose own evidence is stale, drifted, contested, or loses version-bound
+        attestations on an authored successor are blocked and left untouched.
+        A refusal raises ``WriteRefusalError`` with the ``RepinOutcome`` attached.
+
+        Next: ``outcome.next``; ``cx.next(reason="claim_dependency_stale")`` confirms
+        repaired ``based-on`` edges cleared.
+        """
+
+        normalized_targets: tuple[str, ...]
+        if targets is None:
+            normalized_targets = ()
+        elif isinstance(targets, (str, ClaimRef, SubjectRef, SlotRef)):
+            normalized_targets = (_repin_target(targets),)
+        else:
+            normalized_targets = tuple(_repin_target(item) for item in targets)
+
+        upstream_ref = None if from_upstream is None else _repin_target(from_upstream)
+        request = RepinRequest(
+            targets=normalized_targets,
+            all_stale=all_stale,
+            from_upstream=upstream_ref,
+            allow_value_changed=allow_value_changed,
+            because=because,
+            dry_run=dry_run,
+            accept=write_accept(accept),
+            at=self._write_at(at),
+            surface="sdk",
+            full_coordinate=True,
+        )
+        outcome = self._client.repin(self._instance_id, request=request)
+        if outcome.refused and outcome.required_workspace_sources:
+            workspace_observation, _scanned = observe_next_workspace_with_coverage(
+                self._client,
+                self._instance_id,
+                self._workspace_root,
+                only_source_ids=frozenset(outcome.required_workspace_sources),
+                resolve_coordinate=lambda: self._client.whoami(self._instance_id).coordinate,
+            )
+            outcome = self._client.repin(
+                self._instance_id,
+                request=request.model_copy(update={"workspace_observation": workspace_observation}),
+            )
+        pinned = outcome.accepted_coordinate
+        if outcome.status == "accepted" and pinned is not None:
+            self._observe_read(_coordinate(pinned), expected=None)
+        if not outcome.refused:
+            return outcome
+        refusal = outcome.refusal
+        if (
+            refusal is not None
+            and normalize_code(refusal.code) == "cruxible.repin.inputs_moved"
+            and pinned is not None
+        ):
+            self._observe_read(_coordinate(pinned), expected=None)
+        raise WriteRefusalError(
+            "cruxible.repin.refused" if refusal is None else refusal.code,
+            "the repin refused" if refusal is None else refusal.message,
+            change=None if refusal is None else refusal.change,
+            candidates=() if refusal is None else refusal.candidates,
+            repair_line=None if refusal is None else refusal.repair,
+            field_path=None if refusal is None else refusal.field_path,
+            outcome=outcome,
         )
 
     def retire(
@@ -4431,6 +5585,27 @@ class Cruxible:
             claim_type_definition=claim_type_definition,
         )
 
+    def _resolve_full_claim_id(self, claim: str | ClaimRef) -> str:
+        """Resolve a 12-hex handle or ``kind/id#field`` to a canonical 32-hex Claim ID."""
+
+        from cruxible_client.contracts.claim_handles import CLAIM_FULL_RE
+
+        bare = _claim_id(claim)
+        if CLAIM_FULL_RE.fullmatch(bare):
+            return bare
+        coord = claim.coordinate if isinstance(claim, ClaimRef) else self._read_at()
+        try:
+            result = self._get(bare, "proof", None, coord)
+        except Exception:
+            return bare
+        if result.kind == "claim" and isinstance(result.proof, Mapping):
+            envelope = result.proof.get("envelope")
+            if isinstance(envelope, Mapping):
+                identity = envelope.get("identity")
+                if isinstance(identity, str):
+                    return identity.removeprefix("Claim:")
+        return bare
+
     def _claim_draft(
         self,
         *,
@@ -4462,13 +5637,15 @@ class Cruxible:
         resolved_dispositions: dict[str, Disposition] = {}
         original_dispositions: dict[str, str | ClaimRef] = {}
         for key, disposition_value in dispositions.items():
-            claim_id = _claim_id(key)
+            claim_id = self._resolve_full_claim_id(key)
             if claim_id in resolved_dispositions:
                 raise ValueError(f"duplicate normalized Claim disposition: {claim_id}")
             resolved_dispositions[claim_id] = _enum(
                 disposition_value, Disposition, label="claim disposition"
             )
-            original_dispositions[claim_id] = key
+            original_dispositions[claim_id] = (
+                ClaimRef(claim_id, key.coordinate) if isinstance(key, ClaimRef) else claim_id
+            )
         branches = tuple(item is not None for item in (supported_by, copied_from, self_source))
         if sum(branches) != 1:
             raise ValueError("exactly one of supported_by, copied_from, or self_source is required")
@@ -4590,6 +5767,14 @@ class Cruxible:
                 key=lambda item: item[0].encode("ascii"),
             )
         )
+        resolved_revises = None if revises is None else self._resolve_full_claim_id(revises)
+        revises_ref: str | ClaimRef | None = (
+            None
+            if resolved_revises is None
+            else ClaimRef(resolved_revises, revises.coordinate)
+            if isinstance(revises, ClaimRef)
+            else resolved_revises
+        )
         payload_values = dict(
             statement=AuthoringClaimStatement(
                 subject=keyed_subject
@@ -4605,7 +5790,7 @@ class Cruxible:
             rationale=rationale,
             source=source,
             citation_role=citation_role,
-            revises=(None if revises is None else _claim_id(revises)),
+            revises=resolved_revises,
             existing_claim_dispositions=tuple(
                 AuthoringExistingClaimDisposition(claim_id=claim_id, disposition=disposition.value)
                 for claim_id, disposition in sorted_dispositions
@@ -4640,9 +5825,9 @@ class Cruxible:
                     payload_path="statement.object.address",
                 )
             )
-        if revises is not None:
+        if revises_ref is not None:
             expectations.append(
-                _expectation(revises, expected=RefKind.CLAIM, payload_path="revises")
+                _expectation(revises_ref, expected=RefKind.CLAIM, payload_path="revises")
             )
         capture_ref = (
             supported_by
@@ -5088,6 +6273,14 @@ class Cruxible:
         )
         return Procedure(self, name, None if requested is None else _coordinate(requested))
 
+    def automation(self, name: str) -> Automation:
+        """A handle on one automation Procedure by name for governed succession.
+
+        Next: ``cx.automation(name).succeed(procedure=..., carry_lines=True).preview()``.
+        """
+
+        return Automation(self, name)
+
     def line(self, name: str) -> Line:
         """A handle on one accepted Line by name: enable, disable, run, evaluate, dispatch.
 
@@ -5311,6 +6504,7 @@ class Cruxible:
                         result.evidence,
                         result.history,
                         result.incoming,
+                        result.dependents,
                         result.pairs,
                         result.runs,
                         result.backlinks,
@@ -5342,13 +6536,24 @@ class Cruxible:
         )
 
     def _display_file_paths(self) -> Mapping[str, str]:
-        """The workspace catalog's file names to their paths, as text names cited files.
+        """Registered workspace source IDs to local paths, as text names cited files.
 
-        Empty without a workspace or a readable catalog: text then shows names.
+        Empty without a workspace or registered workspace sources: text then shows names.
         """
 
         from cruxible_client.authoring.selectors import catalog_file_paths
+        from cruxible_client.authoring.source_file import resolve_workspace_sources
 
+        if self._workspace is None:
+            return {}
+        resolved = resolve_workspace_sources(
+            self._workspace, client=self._client, instance_id=self._instance_id
+        )
+        if resolved:
+            paths = {sid: shown for sid, (shown, _local) in resolved.items()}
+            for sid, shown in catalog_file_paths(self._workspace).items():
+                paths.setdefault(sid, shown)
+            return paths
         return catalog_file_paths(self._workspace)
 
     def read_whole(self, preview: TruncatedText) -> object:
@@ -5451,9 +6656,8 @@ class Cruxible:
                     )
                 for (claim, preview), raw in zip(selected, result.claims, strict=True):
                     view = self._typed_claim_view(raw, claim)
-                    if not view.claim_id.removeprefix("Claim:").startswith(
-                        claim.removeprefix("Claim:")
-                    ):
+                    raw_id = str(raw.envelope.get("identity", "")).removeprefix("Claim:")
+                    if not raw_id.startswith(claim.removeprefix("Claim:")):
                         raise WholeValueUnavailable(
                             f"the batched read at {at[:12]} answered a different Claim"
                         )
@@ -5629,6 +6833,8 @@ class Cruxible:
                 ),
                 # None (a connection without a workspace) leaves the daemon's answer.
                 self._workspace,
+                client=self._client,
+                instance_id=self._instance_id,
             )
         if result.notes is not None:
             # Every page of the notes, pinned by the cursor, each checked for drift.
@@ -5656,25 +6862,42 @@ class Cruxible:
                     }
                 ),
                 self._workspace,
+                client=self._client,
+                instance_id=self._instance_id,
             )
         elif isinstance(result.card, GetSubjectCard) and result.card.notes:
             from cruxible_client.authoring.backlink_sections import observe_get_drift
 
             # A card's note pointers say whether each section moved, as backlinks do.
-            result = observe_get_drift(result, self._workspace)
+            result = observe_get_drift(
+                result,
+                self._workspace,
+                client=self._client,
+                instance_id=self._instance_id,
+            )
         return result
 
     def _source_card(self, ref: SourceRef) -> KnowledgeCard:
-        """A catalog file: its Document's card, or the catalog entry when it has none.
+        """A registered Source (from the governed ledger) or legacy catalog file."""
 
-        The catalog name lives only in the workspace's file catalog, so the
-        name resolves there; an entry that declares a Document reads that
-        Document at the ref's coordinate, and an evidence-only entry answers
-        the entry itself.
-        """
+        from cruxible_client.contracts.workspace_layout import workspace_path
 
-        entry = self._files.entry_for_file(ref.address)
-        if entry.document_id is not None:
+        entry = None
+        is_legacy_catalog = False
+        if self._workspace is not None:
+            for candidate in (
+                workspace_path(self._workspace, "files.yaml"),
+                self._workspace / "files.yaml",
+            ):
+                if candidate.is_file():
+                    try:
+                        entry = self._files.entry_for_file(ref.address)
+                        raw_text = candidate.read_text(encoding="utf-8", errors="replace")
+                        is_legacy_catalog = "cruxible-sources-v1" not in raw_text
+                    except Exception:  # noqa: BLE001
+                        entry = None
+                    break
+        if entry is not None and entry.document_id is not None:
             result = self._get(f"Document:{entry.document_id}", "summary", None, ref.coordinate)
             return KnowledgeCard(
                 RefKind.SOURCE,
@@ -5683,9 +6906,25 @@ class Cruxible:
                 result.card if result.card is not None else result.proof,
                 result,
             )
-        return KnowledgeCard(
-            RefKind.SOURCE, ref.address, ref.coordinate, entry.model_dump(mode="json")
-        )
+        if entry is not None and is_legacy_catalog:
+            return KnowledgeCard(
+                RefKind.SOURCE, ref.address, ref.coordinate, entry.model_dump(mode="json")
+            )
+        try:
+            result = self._get(f"Source:{ref.address}", "summary", None, ref.coordinate)
+            return KnowledgeCard(
+                RefKind.SOURCE,
+                ref.address,
+                _get_coordinate(result),
+                result.card if result.card is not None else result.proof,
+                result,
+            )
+        except Exception:  # noqa: BLE001 - fall back to local files.yaml entry when absent
+            if entry is not None:
+                return KnowledgeCard(
+                    RefKind.SOURCE, ref.address, ref.coordinate, entry.model_dump(mode="json")
+                )
+            raise
 
     def orient(
         self,
@@ -5758,7 +6997,7 @@ class Cruxible:
 
     def attest(
         self,
-        claim: ClaimRef | str,
+        claim: ClaimRef | SlotRef | str,
         *,
         stance: ClaimStance,
         signer: ClaimAttestationSigner,
@@ -5782,7 +7021,15 @@ class Cruxible:
 
         from cruxible_client.authoring.attestations import attest_claim
 
-        identity = claim.address if isinstance(claim, ClaimRef) else claim
+        if isinstance(claim, ClaimRef):
+            identity = claim.address
+        elif isinstance(claim, SlotRef):
+            if claim.subject is None:
+                raise ValueError("SlotRef passed to attest must name a subject")
+            subject_str = claim.subject if isinstance(claim.subject, str) else str(claim.subject)
+            identity = f"{subject_str}#{claim.field}"
+        else:
+            identity = claim
         return attest_claim(
             self._client,
             self._instance_id,
@@ -6208,13 +7455,16 @@ class Line:
         since: datetime | None = None,
         until: datetime | None = None,
         dry_run: bool = False,
+        backfill: bool = False,
         limit: int = 100,
         cursor: str | None = None,
     ) -> api.LineEvaluateResult:
-        """Turn a missed range into pending occurrences; never runs anything.
+        """Turn a missed or backfilled range into pending occurrences; never runs anything.
 
         ``dry_run=True`` only reports what the range makes eligible (no range
-        needed); otherwise ``since`` and ``until`` are required.
+        needed); otherwise ``since`` and ``until`` are required. Pass
+        ``backfill=True`` to explicitly include bounded historical arrivals at
+        or before the Trigger's acceptance.
 
         Next: ``line.dispatch()`` to run what it found.
         """
@@ -6223,7 +7473,12 @@ class Line:
             cx._instance_id,
             self.name,
             request=api.LineEvaluateRequest(
-                since=since, until=until, dry_run=dry_run, limit=limit, cursor=cursor
+                since=since,
+                until=until,
+                dry_run=dry_run,
+                backfill=backfill,
+                limit=limit,
+                cursor=cursor,
             ),
         )
 
@@ -6233,12 +7488,17 @@ class Line:
         occurrence_id: str | None = None,
         limit: int = 100,
         retry: bool = False,
+        resolve: bool = False,
+        resolution_note: str | None = None,
         cursor: str | None = None,
     ) -> api.LineDispatchResult:
         """Run up to ``limit`` pending occurrences under this connection's authority.
 
         A full page returns ``cursor``; pass it back to continue past every
         occurrence that page attempted, including those that stayed blocked.
+        Pass ``resolve=True`` with ``occurrence_id`` and ``resolution_note`` to
+        close one failed or review-required obligation with an explicitly
+        reviewed disposition.
 
         Next: ``cx.get(f"ProcedureRun:{item.run_id}")`` for each admitted run.
         """
@@ -6247,7 +7507,12 @@ class Line:
             cx._instance_id,
             self.name,
             request=api.LineDispatchRequest(
-                occurrence_id=occurrence_id, limit=limit, retry=retry, cursor=cursor
+                occurrence_id=occurrence_id,
+                limit=limit,
+                retry=retry,
+                resolve=resolve,
+                resolution_note=resolution_note,
+                cursor=cursor,
             ),
         )
 
@@ -6288,6 +7553,44 @@ class Line:
             **({"parameters": dict(parameters)} if parameters is not None else {}),
         )
         return ProcedureRun(cx, result)
+
+    def renew_mandate(
+        self,
+        mandate_name: str,
+        *,
+        preserve_scope: bool = True,
+        expires: str | timedelta | datetime | None = "P30D",
+        valid_from: datetime | None = None,
+        grants: Literal["propose", "settle"] | None = None,
+        subject_creation: Sequence[str] | None = None,
+        subjects: Literal["expected"] | None = None,
+        suspended: bool | None = None,
+        rationale: str | None = None,
+    ) -> MandateRenewalDraft:
+        """Build a scope-preserving Mandate renewal candidate for this Line.
+
+        Previews changed duration, exact Line digest, settle -> propose demotions
+        (restoring settled scope from the immediately demoted predecessor when
+        ``preserve_scope=True``), and affected Triggers without manual microsecond
+        ``valid_from`` JSON patching. Independent approval remains enforced by
+        governance policy.
+
+        Next: ``renewal.preview()`` then ``renewal.submit(accept="never")``.
+        """
+
+        return MandateRenewalDraft(
+            self._playbill,
+            line_name=self.name,
+            mandate_name=mandate_name,
+            preserve_scope=preserve_scope,
+            expires=expires,
+            valid_from=valid_from,
+            grants=grants,
+            subject_creation=subject_creation,
+            subjects=subjects,
+            suspended=suspended,
+            rationale=rationale,
+        )
 
 
 class Runbook:
@@ -6488,6 +7791,7 @@ class Procedure:
         input: Record | None = None,
         parameters: Record | None = None,
         bindings: Mapping[str, str] | None = None,
+        secrets: Mapping[str, Mapping[str, object]] | None = None,
         at: AcceptedCoordinate | None = None,
         resolution_contract: ResolutionContractReference | None = None,
         trigger_event: TriggerEventReference | None = None,
@@ -6524,7 +7828,8 @@ class Procedure:
             at=self._playbill._read_at(at or self._coordinate),
             input=normalize_canonical(normalized),
             parameters=supplied,
-            **({"bindings": bindings} if bindings else {}),
+            bindings=bindings or None,
+            secrets=secrets or None,
             resolution_contract=resolution_contract,
             trigger_event=trigger_event,
         )
@@ -6699,6 +8004,17 @@ class ProcedureRun:
         return self._raw.model_copy(deep=True)
 
     @property
+    def gate_outcome(self) -> api.GateOutcome | None:
+        """Single top-level structured gate outcome for a finished run (F6.2).
+
+        Next: inspect ``gate_outcome.status`` and ``gate_outcome.repair``, or
+        ``cx.proposal(gate_outcome.proposal_id).review()``.
+        """
+
+        raw = self._raw.gate_outcome
+        return None if raw is None else raw.model_copy(deep=True)
+
+    @property
     def terminal_egress(self) -> tuple[ProcedureTerminalEgress, ...]:
         """What each terminal did, with the authority it needed and the run held.
 
@@ -6788,17 +8104,35 @@ class ProcedureRun:
 
 
 __all__ = [
+    "AffectedLineSummary",
+    "AffectedMandateSummary",
+    "AffectedTriggerSummary",
+    "Automation",
+    "AutomationSuccessionDraft",
+    "AutomationSuccessionPreview",
     "ChangeSetDraft",
     "ClaimDraft",
     "ClaimTypeDraft",
     "ClaimTypeProposal",
+    "DraftPreview",
+    "FilePipelineInput",
     "Intent",
     "KnowledgeCard",
     "Line",
+    "MandateDemotionInfo",
+    "MandateRenewalDraft",
+    "MandateRenewalPreview",
     "MeasurementBatch",
     "MeasurementOutcome",
     "NextPage",
     "Cruxible",
+    "PipelineDraft",
+    "PipelineError",
+    "PipelinePlan",
+    "PipelinePreview",
+    "PipelineRefusalSpec",
+    "PipelineStalePreviewError",
+    "PipelineTarget",
     "Prediction",
     "PredictionSettlement",
     "Procedure",
@@ -6807,6 +8141,8 @@ __all__ = [
     "Proposal",
     "QueryDraft",
     "SDK_CONTRACT_SNAPSHOT_DIGEST",
+    "SourcePipelineInput",
+    "StatePipelineInput",
     "SubjectCreationDraft",
     "SubjectDraft",
     "carry",

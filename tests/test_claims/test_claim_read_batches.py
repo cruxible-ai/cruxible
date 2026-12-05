@@ -227,10 +227,13 @@ def test_backing_reads_use_one_blob_batch_without_admission_or_projection(seeded
             seeded,
             request=ClaimBackingsRequest(at=selected.coordinate, claim_ids=("CLM-" + "0" * 32,)),
         )
-    with pytest.raises(FormatError):
+    from cruxible_client.contracts.errors import ReadRefusalError
+
+    with pytest.raises(ReadRefusalError) as malformed:
         service_read_claim_backings(
             seeded, request=ClaimBackingsRequest(at=selected.coordinate, claim_ids=("CLM-abc",))
         )
+    assert malformed.value.error_code == "cruxible.get.ref_malformed"
 
 
 @pytest.mark.parametrize(

@@ -152,17 +152,24 @@ def _old_order(pins: Mapping[str, set[str]]) -> list[str]:
     return order
 
 
-def _synthetic(monkeypatch: pytest.MonkeyPatch, pins: Mapping[str, set[str]]) -> list[str]:
+def _synthetic(
+    monkeypatch: pytest.MonkeyPatch,
+    pins: Mapping[str, set[str]],
+    *,
+    artifact_kind: str = "claim",
+    pin_role: str = "claim-type",
+) -> list[str]:
     by_identity = {
         identity: SimpleNamespace(path=f"claims/{index}.json")
         for index, identity in enumerate(pins)
     }
     states = {
         row.path: SimpleNamespace(
+            artifact_kind=artifact_kind,
             pins=tuple(
-                SimpleNamespace(target=SimpleNamespace(qualified=target))
+                SimpleNamespace(target=SimpleNamespace(qualified=target), role=pin_role)
                 for target in sorted(pins[identity])
-            )
+            ),
         )
         for identity, row in by_identity.items()
     }
@@ -173,6 +180,14 @@ def _synthetic(monkeypatch: pytest.MonkeyPatch, pins: Mapping[str, set[str]]) ->
     return [
         identity
         for identity, _state in migrations._dependency_order(tree, by_identity)  # type: ignore[arg-type]
+    ]
+
+
+def test_provenance_pins_do_not_block_dependency_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    pins = {"Claim:a": {"Claim:b"}, "Claim:b": {"Claim:a"}}
+    assert _synthetic(monkeypatch, pins, artifact_kind="claim", pin_role="based-on") == [
+        "Claim:a",
+        "Claim:b",
     ]
 
 

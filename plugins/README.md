@@ -1,10 +1,17 @@
 # Cruxible agent plugin
 
-One plugin supplies five general skills and a lean MCP client of the Cruxible
-daemon. `survey` assesses a project with no instance or kit and sets up a
+One plugin supplies five general skills and an optional lean MCP client of the
+Cruxible daemon. For coding agents with a shell, the primary path is the
+`cruxible` CLI, the typed Python SDK (`cruxible stub --out .cruxible/world.pyi`,
+`Cruxible.connect()`, `cx.world()`), and the Workspace Floor
+(`.cruxible/floor/current/<kind>/INDEX`, `changes/INDEX`, and `< 1 KB`
+`manifest.json` with hashes split into `checksums.json`); the bundled MCP
+server is the secondary surface for MCP-only clients (with compact read
+payloads). `survey` assesses a project with no instance or kit and sets up a
 first small vocabulary; `adopt-kit` starts from a kit; `create-state`,
-`automate-state` and `review-state` cover the work after that. The instance's ClaimTypes, governed guidance Documents and Runbooks
-describe the domain. The plugin contains no kit-specific audit method.
+`automate-state` and `review-state` cover the work after that. The instance's
+ClaimTypes, governed guidance Documents and Runbooks describe the domain. The
+plugin contains no kit-specific audit method.
 
 ## Package and install
 
@@ -44,24 +51,27 @@ the server refuses to treat the plugin directory as a workspace; set
 Supported: Linux x86-64 and macOS on Apple silicon; on Windows, use WSL2.
 
 The released stdio command is `uvx --from cruxible==VERSION cruxible mcp`.
-Install uv first. The lean 26-tool MCP catalog includes `cruxible_init` (with
-optional `reviewer_id` and `require_independent_approval`),
-`cruxible_authoring_submit_file`, `cruxible_kit_add` (both registry pulls like
-`security` or `security:1.4.0` and local kit directories), and `cruxible_console` (with
-`no_open=true` to skip launching a browser). Keep the matching CLI available for
-commands the lean catalog omits (`vocabulary`, `inbox get/ack/link/dismiss`,
-`proposal reject`, `capture read`, `context use`, `workspace attach`, and
-`principal add`), using the same pinned
+Install uv first. The lean 26-tool MCP catalog (with compact read payloads)
+includes `cruxible_init` (with optional `reviewer_id` and
+`require_independent_approval`), `cruxible_authoring_submit_file`,
+`cruxible_kit_add` (both registry pulls like `security` or `security:1.4.0` and
+local kit directories), and `cruxible_console` (with `no_open=true` to skip
+launching a browser). Keep the matching CLI available for the primary workflow
+and commands the lean catalog omits (`source`, `backlinks`, `stub`,
+`vocabulary`, `inbox get/ack/link/dismiss`, `proposal reject`, `capture read`,
+`context use`, `workspace attach`, and `principal add`), using the same pinned
 `uvx --from cruxible==VERSION cruxible ...` prefix.
 
 ## First run, step by step
 
 One linear path from an empty project to an installed kit on one machine. The
-CLI does the setup; the plugin's MCP tools do the everyday work afterwards. An
-agent with no shell calls `cruxible_init` instead of steps 1 to 4 (single owner
-under `self_approval_allowed` by default, or pass `reviewer_id="reviewer"` and
-`require_independent_approval=true` for independent review) and
-`cruxible_authoring_submit_file` to submit a file it tailored.
+CLI, typed Python SDK (`cruxible python`, `.cruxible/world.pyi`), and Workspace
+Floor handle setup and everyday coding-agent work; the plugin's MCP tools cover
+MCP-only hosts. An agent with no shell calls `cruxible_init` instead of steps 1
+to 4 (single owner under `self_approval_allowed` by default, or pass
+`reviewer_id="reviewer"` and `require_independent_approval=true` for
+independent review) and `cruxible_authoring_submit_file` to submit a file it
+tailored.
 `SOCKET` below is the daemon socket the MCP server auto-starts:
 `$CRUXIBLE_STATE_ROOT/run/daemon.sock`, or `~/.cruxible/run/daemon.sock` when
 `CRUXIBLE_STATE_ROOT` is unset. Use absolute paths throughout, and keep key

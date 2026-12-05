@@ -10,7 +10,7 @@ import platform
 import shutil
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +21,7 @@ from zipfile import BadZipFile
 import httpx
 from packaging.markers import default_environment
 from packaging.tags import sys_tags
+from packaging.utils import InvalidWheelFilename, canonicalize_name, parse_wheel_filename
 
 from cruxible_client.contracts.canonical import canonical_digest
 from cruxible_client.contracts.procedures.results import failure_cause_message
@@ -29,7 +30,8 @@ from cruxible_client.contracts.providers import (
     ProviderLocalDistributionPin,
     ProviderLocalEnvBackendPin,
 )
-from cruxible_core.errors import ConfigError
+from cruxible_client.contracts.repairs import HandEditInstruction, HandEditRepair
+from cruxible_core.errors import ConfigError, RequestRefusedError
 from cruxible_core.providers.package_metadata import read_wheel_registration
 from cruxible_core.providers.package_registration import PackageRegistrationDocumentV1
 from cruxible_core.providers.provider_local_runtime import LocalProviderDeploymentV1
@@ -110,11 +112,331 @@ class PreparedProviderPackage:
     deployment: LocalProviderDeploymentV1
 
 
+@dataclass(frozen=True)
+class OfflineArtifactContext:
+    """Lock and supplied-wheel context for an actionable offline missing-artifact refusal."""
+
+    package: str
+    version: str | None = None
+    lock_entry: str | None = None
+    supplied_wheel: str | None = None
+
+
+def _format_lock_source(package_row: Mapping[str, Any] | None) -> str:
+    if not package_row:
+        return "unknown"
+    source = package_row.get("source")
+    if isinstance(source, Mapping) and source:
+        return ", ".join(
+            f"{key}={failure_cause_message(str(value))}" for key, value in sorted(source.items())
+        )
+    return "unknown"
+
+
+def _format_offline_context(
+    context: OfflineArtifactContext,
+    *,
+    safe_url: str | None = None,
+) -> str:
+    package_label = f"{context.package}=={context.version}" if context.version else context.package
+    lock_entry = context.lock_entry or safe_url or "unspecified"
+    if context.supplied_wheel is not None:
+        supplied_detail = f"supplied wheel for {context.package}: {context.supplied_wheel}"
+    else:
+        supplied_detail = f"no supplied wheel for {context.package}"
+    return f"{package_label!r} (lock entry {lock_entry}; {supplied_detail})"
+
+
+def _offline_artifact_refusal(
+    *,
+    url: str | None = None,
+    context: OfflineArtifactContext | None = None,
+    contexts: Sequence[OfflineArtifactContext] = (),
+    supplied_wheels: tuple[str, ...] = (),
+) -> RequestRefusedError:
+    safe_url = failure_cause_message(url) if url is not None else None
+    supplied_summary = ", ".join(supplied_wheels) if supplied_wheels else "none"
+    deduped = {
+        (canonicalize_name(item.package), item.version or "", item.lock_entry or ""): item
+        for item in (contexts if contexts else (() if context is None else (context,)))
+    }
+    ordered = tuple(deduped[key] for key in sorted(deduped))
+    if len(ordered) == 1:
+        single = ordered[0]
+        package_label = f"{single.package}=={single.version}" if single.version else single.package
+        lock_entry = single.lock_entry or safe_url or "unspecified"
+        if single.supplied_wheel is not None:
+            supplied_detail = (
+                f"supplied wheel for {single.package}: {single.supplied_wheel} "
+                f"(all supplied wheels: {supplied_summary})"
+            )
+        else:
+            supplied_detail = (
+                f"no supplied wheel for {single.package} (supplied wheels: {supplied_summary})"
+            )
+        message = (
+            f"offline provider installation refuses network fetch for package {package_label!r}; "
+            f"lock entry {lock_entry}; {supplied_detail}. "
+            f"Supply a compatible local wheel for {package_label!r} via --dependency "
+            "(or retry without --offline)"
+        )
+        required_change = (
+            f"Pass the matching wheel for {package_label} with --dependency and re-lock/install "
+            "offline, or retry without --offline."
+        )
+    elif len(ordered) > 1:
+        labels = [
+            f"{item.package}=={item.version}" if item.version else item.package for item in ordered
+        ]
+        details = "; ".join(_format_offline_context(item) for item in ordered)
+        message = (
+            f"offline provider installation refuses network fetch for {len(ordered)} missing or "
+            f"incompatible locked distributions ({', '.join(labels)}): {details}. "
+            f"Supplied wheels: {supplied_summary}. "
+            "Supply compatible local wheels for all missing distributions via --dependency "
+            "(or retry without --offline)"
+        )
+        required_change = (
+            f"Pass compatible local wheels for {', '.join(labels)} with --dependency and "
+            "re-lock/install offline, or retry without --offline."
+        )
+    else:
+        target = safe_url or "remote artifact"
+        message = (
+            f"offline provider installation refuses network fetch for {target}; "
+            f"supplied wheels: {supplied_summary}. "
+            "Supply the required local wheels via --dependency (or retry without --offline)"
+        )
+        required_change = (
+            "Pass the required local wheels with --dependency and re-lock/install offline, "
+            "or retry without --offline."
+        )
+    return RequestRefusedError(
+        "cruxible.provider.offline_artifact_missing",
+        message,
+        repair=HandEditRepair(
+            hand_edit=HandEditInstruction(
+                target="provider install --dependency wheels",
+                required_change=required_change,
+            )
+        ),
+    )
+
+
+def _normalize_lock_hash(raw: object) -> str:
+    value = str(raw or "").strip()
+    if value.lower().startswith("sha256:"):
+        return "sha256:" + value[7:].lower()
+    return value or "unspecified"
+
+
+def _wheel_tags_compatible(filename: str, env: Any) -> bool:
+    try:
+        _, _, _, wheel_tags = parse_wheel_filename(filename)
+    except InvalidWheelFilename:
+        return False
+    ranked = env.tag_ranks()
+    return any(str(tag) in ranked for tag in wheel_tags)
+
+
+def _pick_locked_artifact(package: Mapping[str, Any], env: Any) -> tuple[str, str, str] | None:
+    """Return ``(filename, artifact_id, url)`` for the best target-compatible locked artifact."""
+
+    ranked = env.tag_ranks()
+    best: tuple[int, str, Mapping[str, Any]] | None = None
+    for wheel in package.get("wheels") or ():
+        if not isinstance(wheel, Mapping):
+            continue
+        url = str(wheel.get("url", ""))
+        filename = url.rsplit("/", 1)[-1]
+        try:
+            _, _, _, wheel_tags = parse_wheel_filename(filename)
+        except InvalidWheelFilename:
+            continue
+        ranks = [ranked[str(tag)] for tag in wheel_tags if str(tag) in ranked]
+        if not ranks:
+            continue
+        rank = min(ranks)
+        if best is None or (rank, filename) < (best[0], best[1]):
+            best = (rank, filename, wheel)
+    if best is not None:
+        wheel = best[2]
+        return best[1], _normalize_lock_hash(wheel.get("hash")), str(wheel.get("url", ""))
+    sdist = package.get("sdist")
+    if isinstance(sdist, Mapping) and "url" in sdist:
+        url = str(sdist["url"])
+        return url.rsplit("/", 1)[-1], _normalize_lock_hash(sdist.get("hash")), url
+    return None
+
+
+def _collect_offline_missing_artifacts(
+    lock: Any,
+    *,
+    root_name: str,
+    env: Any,
+    extras: tuple[str, ...],
+    local_by_name: Mapping[str, Any],
+) -> tuple[OfflineArtifactContext, ...]:
+    """Walk the complete target-compatible locked closure and collect every offline gap.
+
+    Returns every non-root distribution in the target-compatible closure of ``lock``
+    that is missing a supplied local wheel, has an incompatible or mismatched supplied
+    wheel, or resolves only to a remote URL without a matching local wheel.
+    """
+
+    entries: dict[str, list[dict[str, Any]]] = {}
+    for row in lock.packages:
+        if isinstance(row, Mapping) and "name" in row:
+            entries.setdefault(str(canonicalize_name(str(row["name"]))), []).append(dict(row))
+    root_key = str(canonicalize_name(root_name))
+    if root_key not in entries:
+        return ()
+    local_canonical: dict[str, Any] = {
+        str(canonicalize_name(key)): value for key, value in local_by_name.items()
+    }
+    queue: list[tuple[str, frozenset[str]]] = [(root_key, frozenset(extras))]
+    seen: set[tuple[str, frozenset[str]]] = set()
+    checked: set[str] = set()
+    missing: dict[str, OfflineArtifactContext] = {}
+
+    while queue:
+        name, selected = queue.pop()
+        if (name, selected) in seen:
+            continue
+        seen.add((name, selected))
+        candidates = entries.get(name)
+        if not candidates:
+            supplied = local_canonical.get(name)
+            missing[name] = OfflineArtifactContext(
+                package=name,
+                lock_entry="lock_mismatch: lock declares no entry for package",
+                supplied_wheel=None if supplied is None else supplied.filename,
+            )
+            continue
+        if len(candidates) == 1:
+            package = candidates[0]
+        else:
+            matching = [
+                candidate
+                for candidate in candidates
+                if any(env.evaluate(marker) for marker in candidate.get("resolution-markers", []))
+            ]
+            if len(matching) != 1:
+                return ()
+            package = matching[0]
+        optional = package.get("optional-dependencies") or {}
+        dep_rows: list[Mapping[str, Any]] = list(package.get("dependencies") or ())
+        for extra in sorted(selected):
+            if extra not in optional:
+                return ()
+            dep_rows.extend(optional[extra] or ())
+        for dependency in dep_rows:
+            if not env.evaluate(dependency.get("marker")):
+                continue
+            queue.append(
+                (
+                    canonicalize_name(str(dependency["name"])),
+                    frozenset(dependency.get("extra") or ()),
+                )
+            )
+        if name == root_key or name in checked:
+            continue
+        checked.add(name)
+        raw_name = str(package["name"])
+        version = str(package["version"]) if "version" in package else None
+        supplied = local_canonical.get(name)
+        source = package.get("source")
+        is_registry = isinstance(source, Mapping) and "registry" in source
+        if not is_registry:
+            if supplied is None:
+                missing[name] = OfflineArtifactContext(
+                    package=raw_name,
+                    version=version,
+                    lock_entry=(
+                        f"source={_format_lock_source(package)} "
+                        "(unresolvable_source: non-registry dependency has no supplied local wheel)"
+                    ),
+                    supplied_wheel=None,
+                )
+            elif (
+                canonicalize_name(supplied.name) != name
+                or supplied.version != str(package.get("version", ""))
+                or supplied.kind != "wheel"
+            ):
+                missing[name] = OfflineArtifactContext(
+                    package=raw_name,
+                    version=version,
+                    lock_entry=(
+                        f"source={_format_lock_source(package)} "
+                        "(lock_mismatch: local wheel does not match its locked dependency)"
+                    ),
+                    supplied_wheel=supplied.filename,
+                )
+            elif not _wheel_tags_compatible(supplied.filename, env):
+                missing[name] = OfflineArtifactContext(
+                    package=raw_name,
+                    version=version,
+                    lock_entry=(
+                        f"source={_format_lock_source(package)} "
+                        "(no_compatible_artifact: local wheel is incompatible with "
+                        f"target environment {env.id})"
+                    ),
+                    supplied_wheel=supplied.filename,
+                )
+            continue
+        picked = _pick_locked_artifact(package, env)
+        if picked is None:
+            missing[name] = OfflineArtifactContext(
+                package=raw_name,
+                version=version,
+                lock_entry=(
+                    f"source={_format_lock_source(package)} "
+                    f"(no_compatible_artifact: no artifact compatible with {env.id})"
+                ),
+                supplied_wheel=None if supplied is None else supplied.filename,
+            )
+            continue
+        filename, artifact_id, url = picked
+        if supplied is not None:
+            if (str(package.get("version", "")), artifact_id, filename) != (
+                supplied.version,
+                supplied.artifact_id,
+                supplied.filename,
+            ):
+                missing[name] = OfflineArtifactContext(
+                    package=raw_name,
+                    version=version,
+                    lock_entry=f"{filename} ({artifact_id})",
+                    supplied_wheel=f"{supplied.filename} ({supplied.artifact_id})",
+                )
+        elif urlsplit(url).scheme != "file":
+            missing[name] = OfflineArtifactContext(
+                package=raw_name,
+                version=version,
+                lock_entry=(
+                    f"{filename or raw_name} ({artifact_id}, "
+                    f"source={_format_lock_source(package)}, "
+                    f"url={failure_cause_message(url)})"
+                ),
+                supplied_wheel=None,
+            )
+    return tuple(missing[key] for key in sorted(missing))
+
+
 class ArtifactTransport:
     """Fetch without following redirects; local files only inside named roots."""
 
-    def __init__(self, *local_roots: Path) -> None:
+    def __init__(
+        self,
+        *local_roots: Path,
+        offline: bool = False,
+        offline_context: Mapping[str, OfflineArtifactContext] | None = None,
+        supplied_wheels: tuple[str, ...] = (),
+    ) -> None:
         self.local_roots = tuple(root.resolve() for root in local_roots)
+        self.offline = offline
+        self._offline_context = dict(offline_context or {})
+        self._supplied_wheels = tuple(sorted(supplied_wheels))
 
     def get(self, url: str) -> Any:
         parsed = urlsplit(url)
@@ -125,6 +447,12 @@ class ArtifactTransport:
             ):
                 raise ValueError("package file lies outside its permitted custody")
             return toolchain("index").TransportResponse(200, url, path.read_bytes())
+        if self.offline:
+            raise _offline_artifact_refusal(
+                url=url,
+                context=self._offline_context.get(url),
+                supplied_wheels=self._supplied_wheels,
+            )
         with httpx.stream("GET", url, follow_redirects=False, timeout=60) as response:
             chunks = []
             size = 0
@@ -158,6 +486,7 @@ def resolve_provider_package(
     lock_path: Path,
     dependency_wheels: tuple[Path, ...],
     extras: tuple[str, ...] = (),
+    offline: bool = False,
 ) -> ResolvedProviderPackage:
     """Resolve a wheel, its lock and its transferred dependency wheels for this host.
 
@@ -168,6 +497,7 @@ def resolve_provider_package(
 
     wheels = toolchain("wheels")
     resolution = toolchain("resolution")
+    refusal_error = toolchain("errors").RefusalError
     pin = wheels.wheel_pin(wheel)
     # Core's own reader: the runtime's validates the package's inert bucket data.
     document = read_wheel_registration(wheel)
@@ -184,8 +514,56 @@ def resolve_provider_package(
     roots = [row for row in lock.packages if row["name"] == pin.name]
     if len(roots) != 1 or str(roots[0]["version"]) != pin.version:
         raise ValueError("provider wheel identity differs from the lock root")
-    resolved = resolution.resolve(lock, pin.name, env, extras=extras, local_wheels=local_by_name)
+    supplied_names = tuple(sorted(path.name for path in dependency_wheels))
+    try:
+        resolved = resolution.resolve(
+            lock, pin.name, env, extras=extras, local_wheels=local_by_name
+        )
+    except refusal_error as exc:
+        if offline and exc.code.value in {
+            "unresolvable_source",
+            "no_compatible_artifact",
+            "lock_mismatch",
+        }:
+            missing_closure = _collect_offline_missing_artifacts(
+                lock,
+                root_name=pin.name,
+                env=env,
+                extras=extras,
+                local_by_name=local_by_name,
+            )
+            if missing_closure:
+                raise _offline_artifact_refusal(
+                    contexts=missing_closure,
+                    supplied_wheels=supplied_names,
+                ) from exc
+            pkg_name = str(exc.refusal.detail.get("package") or "")
+            if pkg_name:
+                matching_rows = [row for row in lock.packages if str(row.get("name")) == pkg_name]
+                row = matching_rows[0] if len(matching_rows) == 1 else None
+                version = str(row["version"]) if row and "version" in row else None
+                source_desc = _format_lock_source(row)
+                if row is None and "source" in exc.refusal.detail:
+                    source_desc = failure_cause_message(str(exc.refusal.detail["source"]))
+                lock_entry = (
+                    f"source={source_desc} "
+                    f"({exc.code.value}: {failure_cause_message(str(exc.refusal.message))})"
+                )
+                supplied_for_pkg = local_by_name.get(pkg_name)
+                raise _offline_artifact_refusal(
+                    context=OfflineArtifactContext(
+                        package=pkg_name,
+                        version=version,
+                        lock_entry=lock_entry,
+                        supplied_wheel=(
+                            None if supplied_for_pkg is None else supplied_for_pkg.filename
+                        ),
+                    ),
+                    supplied_wheels=supplied_names,
+                ) from exc
+        raise
     retained = []
+    mismatched: list[OfflineArtifactContext] = []
     for item in resolved.distributions:
         transferred = local_by_name.get(item.name)
         if transferred is not None:
@@ -194,9 +572,44 @@ def resolve_provider_package(
                 transferred.artifact_id,
                 transferred.filename,
             ):
+                if offline:
+                    mismatched.append(
+                        OfflineArtifactContext(
+                            package=item.name,
+                            version=item.version,
+                            lock_entry=f"{item.filename} ({item.artifact_id})",
+                            supplied_wheel=f"{transferred.filename} ({transferred.artifact_id})",
+                        )
+                    )
+                    continue
                 raise ValueError("transferred dependency differs from the exact locked wheel")
             item = item.model_copy(update={"url": transferred.url})
         retained.append(item)
+    if mismatched:
+        # Report every mismatched and unsupplied remote distribution in one refusal.
+        lock_rows = {(str(row.get("name")), str(row.get("version"))): row for row in lock.packages}
+        all_missing: list[OfflineArtifactContext] = list(mismatched)
+        for item in resolved.distributions:
+            if item.name in local_by_name:
+                continue
+            if urlsplit(item.url).scheme != "file":
+                source_summary = _format_lock_source(lock_rows.get((item.name, item.version)))
+                all_missing.append(
+                    OfflineArtifactContext(
+                        package=item.name,
+                        version=item.version,
+                        lock_entry=(
+                            f"{item.filename or item.name} ({item.artifact_id}, "
+                            f"source={source_summary}, "
+                            f"url={failure_cause_message(item.url)})"
+                        ),
+                        supplied_wheel=None,
+                    )
+                )
+        raise _offline_artifact_refusal(
+            contexts=tuple(all_missing),
+            supplied_wheels=supplied_names,
+        )
     resolved = resolved.model_copy(update={"distributions": tuple(retained)})
     materialization = toolchain("digests").materialization_digest(
         resolved, distribution_sha256=pin.artifact_id
@@ -220,11 +633,16 @@ def prepare_provider_package(
     extras: tuple[str, ...],
     control_domain: str,
     index_urls: tuple[str, ...],
+    offline: bool = False,
 ) -> PreparedProviderPackage:
     enforce_customer_code_execution_supported()
     backend = toolchain("backends")
     package = resolve_provider_package(
-        wheel=wheel, lock_path=lock_path, dependency_wheels=dependency_wheels, extras=extras
+        wheel=wheel,
+        lock_path=lock_path,
+        dependency_wheels=dependency_wheels,
+        extras=extras,
+        offline=offline,
     )
     pin, document, lock, resolved = package.pin, package.document, package.lock, package.resolved
     materialization = package.materialization
@@ -245,9 +663,38 @@ def prepare_provider_package(
         operations=document.pinned_operations(),
     )
     custody = wheel.parent.resolve()
+    lock_rows_by_name_version = {
+        (str(row.get("name")), str(row.get("version"))): row for row in lock.packages
+    }
+    supplied_by_name = {
+        canonicalize_name(parse_wheel_filename(path.name)[0]): path.name
+        for path in dependency_wheels
+    }
+    supplied_names = tuple(sorted(path.name for path in dependency_wheels))
+    offline_context = {
+        item.url: OfflineArtifactContext(
+            package=item.name,
+            version=item.version,
+            lock_entry=(
+                f"{item.filename or item.name} ({item.artifact_id}, "
+                "source="
+                f"{_format_lock_source(lock_rows_by_name_version.get((item.name, item.version)))}, "
+                f"url={failure_cause_message(item.url)})"
+            ),
+            supplied_wheel=supplied_by_name.get(canonicalize_name(item.name)),
+        )
+        for item in resolved.distributions
+        if item.url
+    }
+    transport = ArtifactTransport(
+        custody,
+        offline=offline,
+        offline_context=offline_context,
+        supplied_wheels=supplied_names,
+    )
     fetcher = toolchain("index").ArtifactFetcher(
         toolchain("index").IndexConfig(index_urls=(custody.as_uri(), *index_urls)),
-        ArtifactTransport(custody),
+        transport,
     )
     root_pin = toolchain("artifact").DistributionPin(
         name=pin.name,
@@ -269,6 +716,24 @@ def prepare_provider_package(
     if cache.path_for(materialization).exists():
         environment = cache.verify(materialization)
     else:
+        if offline:
+            remote_items = [
+                item
+                for item in sorted(resolved.distributions, key=lambda dist: dist.name)
+                if urlsplit(item.url).scheme != "file"
+            ]
+            if remote_items:
+                missing_remote = tuple(
+                    offline_context[item.url]
+                    for item in remote_items
+                    if item.url in offline_context
+                )
+                if missing_remote:
+                    raise _offline_artifact_refusal(
+                        contexts=missing_remote,
+                        supplied_wheels=supplied_names,
+                    )
+                transport.get(remote_items[0].url)
         environment = cache.get_or_materialize(
             materialization,
             lambda target: builder.build(

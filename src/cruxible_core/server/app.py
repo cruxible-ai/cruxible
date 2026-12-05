@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import faulthandler
+import inspect
 import os
 import signal
 import socket
@@ -155,9 +156,18 @@ def create_app() -> FastAPI:
             manager.consumer_runner.close()
             manager.flush_replay_checkpoints()
 
-    app = _HTTPRequestContextApp(
-        title="cruxible", responses=STANDARD_ERROR_RESPONSES, lifespan=lifespan
-    )
+    app_kwargs: dict[str, Any] = {
+        "title": "cruxible",
+        "responses": STANDARD_ERROR_RESPONSES,
+        "lifespan": lifespan,
+    }
+    if "telemetry" in inspect.signature(FastAPI.__init__).parameters:
+        # FastAPI 0.165+ enables native OpenTelemetry middleware by default and
+        # calls opentelemetry._logs.get_logger with positional arguments that
+        # fail under opentelemetry-api 1.46+. Cruxible emits its own structlog
+        # audit trail and does not use FastAPI's native OTel wrapper.
+        app_kwargs["telemetry"] = {"tracing": False, "metrics": False, "logs": False}
+    app = _HTTPRequestContextApp(**app_kwargs)
     # Added first, so it sits inside the auth middleware: a part body is bounded
     # after the caller is authenticated and before FastAPI buffers it.
     app.add_middleware(UploadPartBodyLimit)

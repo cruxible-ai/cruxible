@@ -97,9 +97,11 @@ def test_get_resolves_strings_and_typed_refs_directly(
             "SELECT identity FROM claims WHERE subject_path LIKE '%wi-42%' "
             "AND predicate NOT LIKE '%.slug'"
         ).fetchall()
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
     claim_id = str(row[0]).removeprefix("Claim:")
     card = pb.get(claim_id[:12])
-    assert card.kind is RefKind.CLAIM and card.identity == claim_id
+    assert card.kind is RefKind.CLAIM and card.identity == short_claim_id(claim_id)
     assert isinstance(card.value, ClaimView)
     assert (card.value.value, card.value.verdict) == ("ready", "supported")
     assert isinstance(card.ref, ClaimRef)

@@ -22,6 +22,8 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 from typing_extensions import TypeAliasType
 
+from cruxible_client.contracts.claim_handles import CLAIM_HANDLE_OR_FULL_PATTERN
+
 #: A summary read shows at most this many characters of one string value.
 GET_SUMMARY_TEXT_MAX_CHARS = 500
 
@@ -103,7 +105,7 @@ class ClaimLine(_StrictReadValueModel):
     preview). Digests and artifact paths stay in the typed record beside it.
     """
 
-    claim: str = Field(pattern=r"^CLM-[0-9a-f]{32}$")
+    claim: str = Field(pattern=CLAIM_HANDLE_OR_FULL_PATTERN)
     subject: str
     field: str
     qualifier: str | None = Field(default=None, exclude_if=_omit_none)

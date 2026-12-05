@@ -248,3 +248,72 @@ def test_write_evidence_types_are_top_level_exports() -> None:
         assert name in cruxible_client.__all__
         assert name in dir(cruxible_client)
         assert getattr(cruxible_client, name) is getattr(write, name)
+
+
+def test_every_top_level_export_resolves_and_automation_builders_lower() -> None:
+    """Every ``__all__`` export loads cleanly, and Contract/Capability builders lower."""
+
+    from cruxible_client import (
+        CapabilityInput,
+        ContractFieldInput,
+        ContractInput,
+        Cruxible,
+    )
+    from cruxible_client.contracts.authoring.models import (
+        CapabilityAuthoringPayload,
+        ContractAuthoringPayload,
+        authoring_member_identity,
+    )
+
+    for name in cruxible_client.__all__:
+        assert getattr(cruxible_client, name) is not None
+
+    pb = object.__new__(Cruxible)
+    draft = sdk.ChangeSetDraft(pb)
+    assert not hasattr(draft, "runbook")
+
+    # Both typed input models and concise keyword forms lower through the shared path.
+    draft.contract(
+        ContractInput(
+            kind="contract",
+            name="demo.req",
+            version=1,
+            fields={"id": ContractFieldInput(type="string", description="Identifier.")},
+        )
+    )
+    draft.contract("demo.res", fields={"ok": "bool"}, description="Result.")
+    draft.capability(
+        CapabilityInput(
+            kind="capability",
+            name="demo.check",
+            version=1,
+            description="Check identifier.",
+            effect="pure",
+            in_="demo.req@1",
+            out="demo.res@1",
+        )
+    )
+    draft.capability(
+        "demo.check",
+        version=2,
+        description="Check identifier v2.",
+        effect="pure",
+        in_="demo.req@1",
+        out="demo.res@1",
+    )
+
+    compiled = draft._compiled()
+    identities = {authoring_member_identity(m) for m in compiled.payload.members}
+    assert identities == {
+        "Contract:demo.req/v1",
+        "Contract:demo.res/v1",
+        "Capability:demo.check/v1",
+        "Capability:demo.check/v2",
+    }
+    assert any(isinstance(m, ContractAuthoringPayload) for m in compiled.payload.members)
+    assert any(isinstance(m, CapabilityAuthoringPayload) for m in compiled.payload.members)
+
+    with pytest.raises(TypeError, match="requires fields="):
+        sdk.ChangeSetDraft(pb).contract("demo.missing")  # type: ignore[call-overload]
+    with pytest.raises(TypeError, match="requires description="):
+        sdk.ChangeSetDraft(pb).capability("demo.missing")  # type: ignore[call-overload]

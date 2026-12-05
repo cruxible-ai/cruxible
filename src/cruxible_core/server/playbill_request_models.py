@@ -149,6 +149,13 @@ class ApprovalRequest(_StrictPlaybillRequest):
     #: The candidate digest the signer reviewed: the approval then settles that
     #: candidate or refuses, naming the proposal that took its place at the head.
     reviewed_candidate_digest: str | None = None
+    #: Scoped workspace observation verifying affected workspace citations on repin settlement.
+    workspace_observation: dict[str, Any] | None = None
+
+
+class ActivateProposalRequest(_StrictPlaybillRequest):
+    #: Scoped workspace observation verifying affected workspace citations on repin settlement.
+    workspace_observation: dict[str, Any] | None = None
 
 
 class ReviewRequest(_StrictPlaybillRequest):
@@ -165,6 +172,10 @@ class ReviewRequest(_StrictPlaybillRequest):
     definitions_from: int = Field(default=0, ge=0)
     #: Include the grouped rows (stored fields by kind); a group cursor implies it.
     groups: bool = True
+    #: Include the value changes page; changes_from > 0 implies it.
+    include_changes: bool = True
+    #: Include full blast_radius root/dependent/subject lists (False keeps summary counts only).
+    include_blast_radius: bool = True
     include_body: bool | None = None
     workspace_observation: ReviewWorkspaceObservation | None = None
     # A Procedure proposal's item reasons are paged: the page after this cursor.
@@ -178,6 +189,9 @@ class ApprovalChallengeRequest(_StrictPlaybillRequest):
     #: The candidate digest the signer reviewed: a challenge for any other
     #: candidate is refused, naming the proposal and candidate there is now.
     reviewed_candidate_digest: str | None = None
+    #: Scoped workspace observation when landing a workspace-cited repin
+    #: proposal at the head for a signer registered after its base.
+    workspace_observation: dict[str, Any] | None = None
 
 
 class FileBundleRequest(_StrictPlaybillRequest):
@@ -334,6 +348,7 @@ class NextRequest(_StrictPlaybillRequest):
     # MCP session advertises. The daemon supplies the caller's tier itself.
     caller_surface: Literal["cli", "mcp", "sdk"] | None = None
     caller_tools: tuple[str, ...] | None = None
+    full_ids: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class BlockObserveRequest(_StrictPlaybillRequest):
@@ -381,6 +396,7 @@ class ResolveCoverageRequest(_StrictPlaybillRequest):
     observations: tuple[WorkingSourceObservation, ...]
     budget: CoverageCardBudget | None = None
     scan_budget: CoverageScanBudget | None = None
+    only_observed_sources: bool = False
 
 
 class FloorDeltaRequest(_StrictPlaybillRequest):

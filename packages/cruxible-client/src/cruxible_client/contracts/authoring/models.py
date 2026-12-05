@@ -26,9 +26,13 @@ from cruxible_client.contracts.approval_policy import (
     ApprovalPolicy,
 )
 from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactPin
+from cruxible_client.contracts.authoring.snapshot_digest import (
+    AUTHORING_SDK_CONTRACT_SNAPSHOT_DIGEST as AUTHORING_SDK_CONTRACT_SNAPSHOT_DIGEST,
+)
 from cruxible_client.contracts.authoring_landing import AuthoringAccept
 from cruxible_client.contracts.candidates import validate_candidate_timestamp
 from cruxible_client.contracts.canonical import (
+    ArtifactDigest,
     CanonicalValue,
     Sha256Value,
     canonical_bytes,
@@ -72,7 +76,11 @@ from cruxible_client.contracts.procedure_runtime_policy import (
     ProcedureRuntimePolicy,
 )
 from cruxible_client.contracts.procedures.acquisition_rules import LineAcquisitionRule
-from cruxible_client.contracts.procedures.bindings import ProcedureBindings
+from cruxible_client.contracts.procedures.bindings import (
+    ProcedureBindings,
+    ProcedureSecretBindings,
+    normalize_procedure_secret_bindings,
+)
 from cruxible_client.contracts.procedures.line_specs import LineBudgetsInput, LineFindings
 from cruxible_client.contracts.procedures.windows import (
     CaptureEventNameSelector,
@@ -98,6 +106,7 @@ from cruxible_client.contracts.shapes import (
     contract_identity,
     contract_path,
 )
+from cruxible_client.contracts.sources import SourceSpec
 from cruxible_client.contracts.subject_kinds import (
     SubjectKeyPart,
     SubjectKeyRule,
@@ -136,13 +145,7 @@ AUTHORING_CHANGE_SET_MEMBERSHIP_DIGEST_DOMAIN = "playbill-authoring-change-set-m
 AUTHORING_CLAIM_MEMBER_IDENTITY_DIGEST_DOMAIN = "playbill-authoring-claim-member-identity-v1"
 AUTHORING_PROGRAM_DIGEST_DOMAIN = "playbill-sdk-authoring-program-v1"
 AUTHORING_PROGRAM_STAMP_OPERATION_DOMAIN = "playbill-authoring-program-stamp-operation-v1"
-# Before this lineage's first public release, a version's digest may be re-pinned
-# only with its audited snapshot, SDK handshake, and digest guardrail in the same
-# commit. After first public release, every contract change must succeed the version.
 AUTHORING_SDK_VERSION = "0.6.2"
-AUTHORING_SDK_CONTRACT_SNAPSHOT_DIGEST = (
-    "sha256:52f69a111d8ff3ee06cbdc2714546aa9512369b56f9722ab9cf39088ddacf02f"
-)
 
 MAX_DIAGNOSTICS = 128
 MAX_BLOCKED_CHECKS = 128
@@ -650,6 +653,101 @@ class WorkingSelectionObservation(_StrictAuthoringModel):
         )
 
 
+class SnapshotSelectionSelector(_StrictAuthoringModel):
+    """How a citation addresses a CAS-backed snapshot: whole artifact or UTF-8 span."""
+
+    mode: Literal["whole", "span"]
+    anchor: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    section: SectionSelector | None = Field(default=None, exclude_if=lambda value: value is None)
+    start_byte: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
+    end_byte: int | None = Field(default=None, ge=1, exclude_if=lambda value: value is None)
+    observed_occurrence_count: int | None = Field(
+        default=None, ge=1, exclude_if=lambda value: value is None
+    )
+    selected_occurrence: int | None = Field(
+        default=None, ge=1, exclude_if=lambda value: value is None
+    )
+
+    @field_validator("anchor")
+    @classmethod
+    def _anchor(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        indented = value.lstrip(" \t")
+        if not value.strip() or value.rstrip() != value or indented.lstrip() != indented:
+            raise ValueError(
+                "snapshot selection anchor must be nonblank, with no trailing whitespace "
+                "and no leading line break"
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _mode_shape(self) -> "SnapshotSelectionSelector":
+        if self.mode == "whole":
+            if any(
+                item is not None
+                for item in (
+                    self.anchor,
+                    self.section,
+                    self.start_byte,
+                    self.end_byte,
+                    self.observed_occurrence_count,
+                    self.selected_occurrence,
+                )
+            ):
+                raise ValueError("whole snapshot selector cannot carry span or anchor fields")
+            return self
+        if self.start_byte is None or self.end_byte is None or self.end_byte <= self.start_byte:
+            raise ValueError("span snapshot selector requires start_byte < end_byte")
+        if self.anchor is None and self.section is None:
+            raise ValueError("span snapshot selector requires anchor or section")
+        if (
+            self.selected_occurrence is not None
+            and self.observed_occurrence_count is not None
+            and self.selected_occurrence > self.observed_occurrence_count
+        ):
+            raise ValueError("selected occurrence exceeds observed occurrence count")
+        return self
+
+
+class SnapshotSelectionObservation(_StrictAuthoringModel):
+    """Citation against a CAS-backed governed snapshot; carries digests, never raw body bytes."""
+
+    tag: Literal["cruxible-snapshot-selection-observation-v1"] = (
+        "cruxible-snapshot-selection-observation-v1"
+    )
+    source_id: str
+    source_content_digest: str
+    source_byte_length: int = Field(ge=1, le=64 * 1024 * 1024)
+    selected_bytes_digest: str
+    selector: SnapshotSelectionSelector
+
+    @field_validator("source_id")
+    @classmethod
+    def _source_id(cls, value: str) -> str:
+        if not _CANONICAL_NAME_RE.fullmatch(value):
+            raise ValueError("snapshot source_id must be stable, locator-free, and canonical")
+        return value
+
+    @field_validator("source_content_digest", "selected_bytes_digest")
+    @classmethod
+    def _digests(cls, value: str) -> str:
+        return _sha256(value, label="snapshot digest")
+
+    @model_validator(mode="after")
+    def _bounds(self) -> "SnapshotSelectionObservation":
+        if self.selector.mode == "whole":
+            if self.selected_bytes_digest != self.source_content_digest:
+                raise ValueError(
+                    "whole snapshot observation must commit the snapshot body digest directly"
+                )
+        else:
+            assert self.selector.end_byte is not None
+            if self.selector.end_byte > self.source_byte_length:
+                raise ValueError("snapshot span exceeds source_byte_length")
+        return self
+
+
 class SelfSourceBody(_StrictAuthoringModel):
     tag: Literal["playbill-self-source-body-v1"] = "playbill-self-source-body-v1"
     content_base64: str
@@ -679,8 +777,77 @@ class ExistingCaptureCitationSource(_StrictAuthoringModel):
         return _sha256(value, label="existing Capture digest")
 
 
+class InheritedBackingPin(_StrictAuthoringModel):
+    """Exact upstream Claim digest and classification bound to a repin candidate."""
+
+    claim_id: str
+    artifact_digest: str
+    classification: Literal["value_unchanged", "value_changed"] = Field(
+        default="value_unchanged",
+        exclude_if=lambda value: value == "value_unchanged",
+    )
+
+    @field_validator("claim_id")
+    @classmethod
+    def _claim_id(cls, value: str) -> str:
+        bare = value.removeprefix("Claim:")
+        claim_path(bare)
+        return bare
+
+    @field_validator("artifact_digest")
+    @classmethod
+    def _artifact_digest(cls, value: str) -> str:
+        ArtifactDigest.from_tagged(value)
+        return value
+
+
+class InheritedBackingSource(_StrictAuthoringModel):
+    """Preserve a revised Claim's complete backing, citations, and non-based-on pins.
+
+    Used only for governed repin revisions that update ``based_on`` pins on an
+    existing live Claim without manufacturing a Capture, re-observation, or
+    citation re-bind.
+
+    ``expected_predecessor_digest`` and ``expected_upstream_pins`` are required
+    and bind the repin payload to the exact predecessor and every upstream Claim
+    digest and edge classification, so replanning after an upstream moves
+    produces a distinct candidate rather than colliding with a stale intent, and
+    lowering refuses if any bound digest, target set, or classification diverges.
+    """
+
+    tag: Literal["cruxible-inherited-backing-source-v1"] = "cruxible-inherited-backing-source-v1"
+    expected_predecessor_digest: str
+    expected_upstream_pins: tuple[InheritedBackingPin, ...] = Field(min_length=1)
+
+    @field_validator("expected_predecessor_digest")
+    @classmethod
+    def _predecessor_digest(cls, value: str) -> str:
+        ArtifactDigest.from_tagged(value)
+        return value
+
+    @field_validator("expected_upstream_pins")
+    @classmethod
+    def _upstream_pins(
+        cls, value: tuple[InheritedBackingPin, ...]
+    ) -> tuple[InheritedBackingPin, ...]:
+        if not value:
+            raise ValueError("expected_upstream_pins must bind at least one upstream Claim")
+        ids = tuple(item.claim_id for item in value)
+        if ids != tuple(sorted(set(ids), key=lambda item: item.encode("ascii"))):
+            raise ValueError("expected_upstream_pins must be sorted and unique by claim_id")
+        return value
+
+
 ClaimAuthoringSource = Annotated[
-    WorkingSelectionObservation | SelfSourceBody | ExistingCaptureCitationSource,
+    WorkingSelectionObservation
+    | SnapshotSelectionObservation
+    | SelfSourceBody
+    | ExistingCaptureCitationSource
+    | InheritedBackingSource,
+    Field(discriminator="tag"),
+]
+IndependentClaimAuthoringSource = Annotated[
+    WorkingSelectionObservation | SnapshotSelectionObservation | ExistingCaptureCitationSource,
     Field(discriminator="tag"),
 ]
 
@@ -732,6 +899,9 @@ class ClaimAuthoringPayload(_StrictAuthoringModel):
     statement: AuthoringClaimStatement
     rationale: str
     source: ClaimAuthoringSource
+    additional_sources: tuple[IndependentClaimAuthoringSource, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
     citation_role: Literal["evidence", "copy"] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -808,9 +978,32 @@ class ClaimAuthoringPayload(_StrictAuthoringModel):
 
     @model_validator(mode="after")
     def _source_role(self) -> "ClaimAuthoringPayload":
-        if isinstance(
+        if isinstance(self.source, InheritedBackingSource):
+            if self.citation_role is not None:
+                raise ValueError("inherited backing carries no citation_role")
+            if self.additional_sources:
+                raise ValueError("inherited backing cannot carry additional_sources")
+            if self.revises is None:
+                raise ValueError("inherited backing requires revises naming the live Claim")
+            if self.based_on is None or not self.based_on:
+                raise ValueError("inherited backing requires non-empty explicit based_on pins")
+            if tuple(item.claim_id for item in self.source.expected_upstream_pins) != self.based_on:
+                raise ValueError(
+                    "expected_upstream_pins must bind every based_on target Claim exactly"
+                )
+            if self.located_at is not None:
+                raise ValueError("inherited backing cannot carry located_at")
+            if self.replaces_citations:
+                raise ValueError("inherited backing cannot replace citations")
+            if self.derivation is not None or self.procedure_evidence is not None:
+                raise ValueError("inherited backing cannot carry derivation provenance")
+            if not self.dependency_drafts.empty:
+                raise ValueError("inherited backing cannot bundle dependency drafts")
+        elif isinstance(
             self.source,
-            WorkingSelectionObservation | ExistingCaptureCitationSource,
+            WorkingSelectionObservation
+            | SnapshotSelectionObservation
+            | ExistingCaptureCitationSource,
         ):
             if self.citation_role is None:
                 raise ValueError("Flow A and existing Captures require an explicit citation_role")
@@ -820,6 +1013,8 @@ class ClaimAuthoringPayload(_StrictAuthoringModel):
             raise ValueError(
                 "replacing citations re-binds a live Claim, so it names what it revises"
             )
+        if self.additional_sources and self.replaces_citations:
+            raise ValueError("replaces_citations cannot be combined with additional_sources")
         return self
 
     _rationale_line = field_validator("rationale")(claim_rationale)
@@ -916,6 +1111,9 @@ class SubjectCreationAuthoringPayload(_StrictAuthoringModel):
     source: ClaimAuthoringSource | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    additional_sources: tuple[IndependentClaimAuthoringSource, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
     citation_role: Literal["evidence", "copy"] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -948,7 +1146,14 @@ class SubjectCreationAuthoringPayload(_StrictAuthoringModel):
             problem = key_value_problem(self.key_value)
             if problem is not None:
                 raise ValueError(problem)
-        cited = isinstance(self.source, ExistingCaptureCitationSource | WorkingSelectionObservation)
+        if isinstance(self.source, InheritedBackingSource):
+            raise ValueError("Subject creation cannot inherit backing from an existing Claim")
+        cited = isinstance(
+            self.source,
+            ExistingCaptureCitationSource
+            | WorkingSelectionObservation
+            | SnapshotSelectionObservation,
+        )
         if cited != (self.citation_role is not None):
             raise ValueError(
                 "exactly an existing Capture or a working selection states its citation_role"
@@ -1122,6 +1327,9 @@ class LineAuthoringPayload(_StrictAuthoringModel):
     name: str
     procedure_name: str
     bindings: ProcedureBindings = Field(default_factory=dict)
+    secrets: ProcedureSecretBindings = Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
     findings: LineFindings = Field(default_factory=LineFindings)
     acquisition: dict[str, LineAcquisitionRule] = Field(default_factory=dict)
     # Caps this Line below its Procedure's capability; omitted, it is that capability.
@@ -1132,6 +1340,11 @@ class LineAuthoringPayload(_StrictAuthoringModel):
     epsilon: object = Field(default_factory=lambda: {"$decimal": "0.1"})
     occurrence_epoch: int = Field(default=1, ge=1)
     retire: bool = False
+
+    @field_validator("secrets", mode="before")
+    @classmethod
+    def _secrets(cls, value: object) -> object:
+        return normalize_procedure_secret_bindings(value)
 
     @field_validator("name", "procedure_name")
     @classmethod
@@ -1280,6 +1493,46 @@ class RunbookAuthoringPayload(_StrictAuthoringModel):
     def _steps(self) -> "RunbookAuthoringPayload":
         if not self.retire and not self.steps:
             raise ValueError("a Runbook lists at least one step")
+        return self
+
+
+class SourceAuthoringPayload(_StrictAuthoringModel):
+    """One governed SourceRegistration decision (`sources/<source_id>.json`)."""
+
+    tag: Literal["cruxible-source-authoring-payload-v1"] = "cruxible-source-authoring-payload-v1"
+    source_id: str
+    spec: SourceSpec | None = Field(default=None, exclude_if=lambda value: value is None)
+    media_type: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    document_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    replace: bool = Field(default=False, exclude_if=lambda value: not value)
+    retire: bool = Field(default=False, exclude_if=lambda value: not value)
+    predecessor_digest: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @field_validator("source_id")
+    @classmethod
+    def _source_id(cls, value: str) -> str:
+        from cruxible_client.contracts.sources import source_path
+
+        source_path(value)
+        return value
+
+    @field_validator("predecessor_digest")
+    @classmethod
+    def _predecessor_digest(cls, value: str | None) -> str | None:
+        if value is not None:
+            ArtifactDigest.from_tagged(value)
+        return value
+
+    @model_validator(mode="after")
+    def _shape(self) -> "SourceAuthoringPayload":
+        if self.retire:
+            if self.spec is not None or self.media_type is not None or self.document_id is not None:
+                raise ValueError("retiring a Source carries no spec, media_type, or document_id")
+            return self
+        if self.spec is None:
+            raise ValueError("registering a Source requires spec (workspace, remote, or snapshot)")
+        if self.document_id is not None and self.spec.source_class != "workspace":
+            raise ValueError("only workspace sources may point to a compiled document_id")
         return self
 
 
@@ -1686,16 +1939,26 @@ class NoteAuthoringPayload(_StrictAuthoringModel):
     """Link one workspace section ``about`` Subjects, or unlink it (contracts/notes.py).
 
     ``about`` is the note's complete Subject set after this change, sorted and
-    unique; empty retires the note. ``source`` is the section the writer's
-    adapter observed now (heading-path label required). Without one the change
-    names the ``note`` and only edits its links: they stay on the section bytes
-    the note already retains, so a deleted section can still be unlinked.
+    unique; empty retires the note when ``about_creations`` is also empty.
+    ``about_creations`` names Subjects created by sibling
+    ``SubjectCreationAuthoringPayload`` members of the same change set
+    (``subject-creation-v1`` addresses), sorted and unique; lowering resolves
+    each through the shared creation assignment and unions it into ``about``.
+    ``source`` is the section the writer's adapter observed now (heading-path
+    label required). Without one the change names the ``note`` and only edits
+    its links: they stay on the section bytes the note already retains, so a
+    deleted section can still be unlinked.
     """
 
     tag: Literal["playbill-note-authoring-payload-v1"] = "playbill-note-authoring-payload-v1"
     source: WorkingSelectionObservation | None = None
     note: str | None = Field(default=None, pattern=r"^NOTE-[0-9a-f]{32}$")
     about: tuple[ArtifactIdentity, ...] = Field(default=(), max_length=64)
+    about_creations: tuple[SemanticAddress, ...] = Field(
+        default=(),
+        max_length=64,
+        exclude_if=lambda value: not value,
+    )
 
     @model_validator(mode="after")
     def _shape(self) -> NoteAuthoringPayload:
@@ -1704,6 +1967,19 @@ class NoteAuthoringPayload(_StrictAuthoringModel):
         keys = [item.qualified.encode("utf-8") for item in self.about]
         if keys != sorted(set(keys)) or any(item.kind != "Subject" for item in self.about):
             raise ValueError("note about must be sorted, unique Subject identities")
+        if self.about_creations:
+            if any(item.selector.scheme != "subject-creation-v1" for item in self.about_creations):
+                raise ValueError("note about_creations must use subject-creation-v1 addresses")
+            creation_keys = [
+                (item.artifact_path.encode("utf-8"), item.selector.value.encode("ascii"))
+                for item in self.about_creations
+            ]
+            if creation_keys != sorted(set(creation_keys)):
+                raise ValueError("note about_creations must be sorted and unique")
+            if len(self.about) + len(self.about_creations) > 64:
+                raise ValueError(
+                    "note about and about_creations together may name at most 64 Subjects"
+                )
         if self.source is not None:
             label = self.source.selector.section
             if label is None or not label.path:
@@ -1743,6 +2019,7 @@ AuthoringChangeSetMember: TypeAlias = Annotated[
     | LineAuthoringPayload
     | TriggerAuthoringPayload
     | RunbookAuthoringPayload
+    | SourceAuthoringPayload
     | SubjectKindAuthoringPayload
     | ContractAuthoringPayload
     | CapabilityAuthoringPayload
@@ -1818,6 +2095,8 @@ def authoring_member_identity(payload: AuthoringChangeSetMember) -> str:
         return f"Trigger:{payload.name}"
     if isinstance(payload, RunbookAuthoringPayload):
         return f"Runbook:{payload.name}"
+    if isinstance(payload, SourceAuthoringPayload):
+        return f"Source:{payload.source_id}"
     if isinstance(payload, SubjectKindAuthoringPayload):
         return f"SubjectKind:{payload.name}"
     if isinstance(payload, ContractAuthoringPayload):
@@ -1910,6 +2189,7 @@ AuthoringPayload = Annotated[
     | LineAuthoringPayload
     | TriggerAuthoringPayload
     | RunbookAuthoringPayload
+    | SourceAuthoringPayload
     | SubjectKindAuthoringPayload
     | ContractAuthoringPayload
     | CapabilityAuthoringPayload
@@ -2835,6 +3115,7 @@ __all__ = [
     "ClaimTypeSuccessionDisposition",
     "ClaimTypeSuccessionMember",
     "ClaimAuthoringSource",
+    "IndependentClaimAuthoringSource",
     "ClaimDependencyDrafts",
     "DiagnosticFrontierLimits",
     "DiagnosticFrontier",
@@ -2861,6 +3142,7 @@ __all__ = [
     "ProcedureMandateAuthoringPayload",
     "TriggerAuthoringPayload",
     "RunbookAuthoringPayload",
+    "SourceAuthoringPayload",
     "RunbookStepAuthoring",
     "CaptureLandingByNameSchedule",
     "CaptureEventByNameWindow",
@@ -2877,7 +3159,11 @@ __all__ = [
     "SubjectAuthoringPayload",
     "RepairAlternative",
     "ExistingCaptureCitationSource",
+    "InheritedBackingPin",
+    "InheritedBackingSource",
     "SelfSourceBody",
+    "SnapshotSelectionObservation",
+    "SnapshotSelectionSelector",
     "WorkingAnchorWindow",
     "SectionSelector",
     "WorkingDigestCoordinate",

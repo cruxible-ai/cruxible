@@ -31,6 +31,7 @@ from cruxible_client.contracts.procedures.models import (
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.provider_execution import (
     ProviderExternalOccurrencePlan,
+    ProviderSecretResolutionPlan,
 )
 from cruxible_client.contracts.refusal_receipts import (
     PriorRefusalCoverage,
@@ -186,6 +187,7 @@ ProcedureNodeRefusalCode: TypeAlias = Literal[
     "budget_output_size",
     "budget_cost",
     "secret_bundle_too_large",
+    "secret_reference_invalid",
     "operation_refused",
     "provider_protocol_violation",
 ]
@@ -910,6 +912,14 @@ class ProcedureAcquisitionPlan(_StrictResultModel):
     #: A direct run's ephemeral Line spec (its Procedure, parameters, bindings
     #: and acquisition) by digest; absent on a Line occurrence's plan.
     ephemeral_spec_digest: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Resolved secret plans for invoked child slots (keyed by dotted binding
+    #: path, e.g. ``"child.compute"``), committed into the parent acquisition
+    #: plan digest so changing or rotating a child credential yields a distinct
+    #: parent run identity. Omitted when empty.
+    nested_secret_plans: dict[str, ProviderSecretResolutionPlan] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+    )
 
     _digests = field_validator(
         "line_spec_digest",
@@ -935,6 +945,19 @@ class ProcedureAcquisitionPlan(_StrictResultModel):
         if paths != tuple(sorted(set(paths), key=lambda item: item.encode("utf-8"))):
             raise ValueError("external occurrence plans must be path-sorted and unique")
         return value
+
+    @field_validator("nested_secret_plans")
+    @classmethod
+    def _nested_secret_plans(
+        cls,
+        value: dict[str, ProviderSecretResolutionPlan],
+    ) -> dict[str, ProviderSecretResolutionPlan]:
+        for key, plan in value.items():
+            if not key or "." not in key:
+                raise ValueError("nested_secret_plans keys must be dotted child binding paths")
+            if not plan.references:
+                raise ValueError("nested_secret_plans entries must resolve at least one secret")
+        return dict(sorted(value.items(), key=lambda item: item[0].encode("utf-8")))
 
     @model_validator(mode="after")
     def _correspondence(self) -> ProcedureAcquisitionPlan:

@@ -11,37 +11,22 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import click
 
-from cruxible_client.authoring.context import (
-    ContextResolutionError,
-    resolve_context,
-)
-from cruxible_client.authoring.env_file import EnvFileError, apply_env_file
-from cruxible_client.authoring.principal_settings import principal_key
-from cruxible_client.contracts.repair_spelling import render_repair, repair_spelling
-from cruxible_client.contracts.repairs import HandEditRepair, RepairOperation
-from cruxible_client.contracts.workspace_layout import WorkspaceDirectoryConflict
-from cruxible_client.contracts.workspace_root import WorkspaceBoundaryRefused
 from cruxible_core.cli.context import (
     CliContextState,
     load_cli_context,
     normalized_transport,
     principal_binding,
 )
-from cruxible_core.cli.principal_settings import (
-    PRINCIPAL_ID_ENV,
-    PRINCIPAL_KEY_ENV,
-    PRINCIPAL_TOKEN_ENV,
-    read_principal_settings,
-)
 from cruxible_core.errors import ConfigError
-from cruxible_core.server.config import resolve_server_settings
 
 if TYPE_CHECKING:
     import httpx
+
+    from cruxible_client.contracts.repairs import RepairOperation
 
 
 # Authoritative CLI inventory for commands that write authoritative state or
@@ -81,6 +66,7 @@ MUTATING_COMMAND_TARGETS: dict[tuple[str, ...], str] = {
     ("add",): "active",
     ("retire",): "active",
     ("rebind",): "active",
+    ("repin",): "active",
     ("write",): "active",
     ("claim", "attest"): "active",
     ("action", "run"): "active",
@@ -196,7 +182,7 @@ def _raise_held_workspace_refusal(
 
 #: Top-level commands that run without resolving any daemon, workspace or
 #: remembered context: the root callback returns before resolution for them.
-LOCAL_COMMANDS: frozenset[str] = frozenset({"skills", "hook"})
+LOCAL_COMMANDS: frozenset[str] = frozenset({"skills", "docs", "hook", "secret"})
 
 
 #: The change control a re-run sets afresh: its own dry run, pin and consent.
@@ -212,12 +198,16 @@ def cli_repair_line(repair: RepairOperation) -> str:
     is spelled by the shared renderer.
     """
 
+    from cruxible_client.contracts.repair_spelling import render_repair
+
     ctx = click.get_current_context(silent=True)
     rerun = None if ctx is None else _rerun_line(ctx, repair)
     return rerun or render_repair(repair, surface="cli")
 
 
 def _rerun_line(ctx: click.Context, repair: RepairOperation) -> str | None:
+    from cruxible_client.contracts.repair_spelling import repair_spelling
+
     spelling = repair_spelling(repair.operation)
     path = _command_path(ctx)
     if spelling is None or spelling.cli != " ".join(path):
@@ -432,6 +422,8 @@ def handle_errors(f: Any) -> Any:
                 )
                 sys.exit(1)
             if isinstance(exc, ClientCoreError):
+                from cruxible_client.contracts.repairs import HandEditRepair, RepairOperation
+
                 # A refusal rebuilt from the wire is the bare base class, and a
                 # typed one (a registry refusal) may lead with its code too; then
                 # the class name would be noise.
@@ -587,6 +579,18 @@ def _after_command_update_check(ctx: click.Context) -> None:
         return
 
 
+_MISSING_SUBCOMMAND_HINTS: dict[tuple[str, str], str] = {
+    ("principal", "list"): (
+        "No such command 'list'. Principals are listed via orient.\n"
+        "Repair: cruxible orient --section principals"
+    ),
+    ("line", "list"): (
+        "No such command 'list'. Lines are listed via orient.\n"
+        "Repair: cruxible orient --section lines"
+    ),
+}
+
+
 class LazyGroup(click.Group):
     """Click group whose registry is visible without importing command modules."""
 
@@ -602,6 +606,18 @@ class LazyGroup(click.Group):
         super().__init__(*args, **kwargs)
         if lazy_subcommands:
             self._install_lazy_commands(lazy_subcommands)
+
+    def resolve_command(
+        self, ctx: click.Context, args: list[str]
+    ) -> tuple[str | None, click.Command | None, list[str]]:
+        try:
+            return super().resolve_command(ctx, args)
+        except click.UsageError:
+            if args and self.name is not None:
+                hint = _MISSING_SUBCOMMAND_HINTS.get((self.name, args[0]))
+                if hint is not None:
+                    ctx.fail(hint)
+            raise
 
     def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
         if ctx.parent is None:
@@ -990,7 +1006,7 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
         attr="compiler_group",
     ),
     "query": _command(
-        "playbill",
+        "read_commands",
         "query_group",
         "Query accepted state: values with flags, a spec, or a named query.",
     ),
@@ -1065,7 +1081,7 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
         module="playbill",
         attr="inbox_group",
     ),
-    "next": _command("playbill", "next_work", "Read the deterministic repair queue."),
+    "next": _command("read_commands", "next_work", "Read the deterministic repair queue."),
     "audit": _command("playbill", "audit", "Read ranked Claim verification work."),
     "duplicates": _command(
         "playbill",
@@ -1073,12 +1089,12 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
         "List possible duplicates of one kind for an agent to resolve.",
     ),
     "get": _command(
-        "playbill", "get_by_ref", "Read one governed thing by reference, values first."
+        "read_commands", "get_by_ref", "Read one governed thing by reference, values first."
     ),
     "backlinks": _command(
-        "playbill",
+        "read_commands",
         "backlinks",
-        "What points into a Subject, ClaimType, Procedure or workspace section.",
+        "What points into a Subject, ClaimType, Procedure, file/source, or workspace section.",
     ),
     "section": _command(
         "playbill", "section_read", "Read one section of a catalogued file: FILE#Heading/Path."
@@ -1101,14 +1117,19 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
     "rebind": _command(
         "playbill", "rebind", "Re-cite a drifted Claim on the text it rests on now."
     ),
+    "repin": _command(
+        "repin",
+        "repin",
+        "Re-pin stale based-on Claims onto current upstream versions.",
+    ),
     "write": _command(
         "playbill",
         "write_changes",
         "Apply create, set, add, retire and rebind changes as one change set.",
     ),
-    "since": _command("playbill", "since", "Read accepted ChangeSet history."),
+    "since": _command("read_commands", "since", "Read accepted ChangeSet history."),
     "orient": _command(
-        "playbill", "orient", "Map accepted state: kinds, attention and next commands."
+        "read_commands", "orient", "Map accepted state: kinds, attention and next commands."
     ),
     "stub": _command("playbill", "world_stub", "Write a .pyi typing the accepted world."),
     "vocabulary": _group(
@@ -1153,14 +1174,8 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
         attr="coverage_group",
     ),
     "files": _group(
-        "Catalogue workspace files and compile them into exact-byte bundles.",
+        "Compile catalogued workspace files into exact-byte Document proposals.",
         {
-            "add": _command(
-                "playbill", "add_file", "Catalogue one workspace file under a catalog name."
-            ),
-            "remove": _command(
-                "playbill", "remove_file", "Remove one file from the workspace catalog."
-            ),
             "compile": _command("playbill", "compile_files", "Compile a read-only frozen bundle."),
             "check": _command(
                 "playbill", "check_files", "Compare local bytes with accepted state."
@@ -1169,6 +1184,53 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
         },
         module="playbill",
         attr="files_group",
+    ),
+    "source": _group(
+        "Manage governed sources (workspace, remote, snapshot) and .cruxible/files.yaml view.",
+        {
+            "ingest": _command(
+                "source_commands",
+                "source_ingest",
+                "Upload a file to CAS and register a governed snapshot source.",
+            ),
+            "add": _command(
+                "source_commands",
+                "source_add",
+                "Register a governed workspace or remote source in the ledger.",
+            ),
+            "remove": _command(
+                "source_commands",
+                "source_remove",
+                "Retire a governed source from the ledger.",
+            ),
+            "list": _command(
+                "source_commands",
+                "source_list",
+                "List governed sources from accepted state.",
+            ),
+            "show": _command(
+                "source_commands",
+                "source_show",
+                "Show one governed source registration.",
+            ),
+            "export": _command(
+                "source_commands",
+                "source_export",
+                "Export governed sources to .cruxible/files.yaml.",
+            ),
+            "plan": _command(
+                "source_commands",
+                "source_plan",
+                "Show what applying .cruxible/files.yaml would change.",
+            ),
+            "apply": _command(
+                "source_commands",
+                "source_apply",
+                "Apply .cruxible/files.yaml changes as one governed change set.",
+            ),
+        },
+        module="source_commands",
+        attr="source_group",
     ),
     "principal": _group(
         "Govern owner, reviewer, and recovery public keys.",
@@ -1248,6 +1310,22 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
         module="skills",
         attr="skills_group",
     ),
+    "secret": _group(
+        "Manage local operator-custody Provider secrets.",
+        {
+            "set": _command(
+                "secret", "secret_set", "Store a credential epoch in local custody and mark active."
+            ),
+            "list": _command(
+                "secret", "secret_list", "List locally stored Provider secret metadata."
+            ),
+            "remove": _command(
+                "secret", "secret_remove", "Remove one epoch or all epochs of a stored secret."
+            ),
+        },
+        module="secret",
+        attr="secret_group",
+    ),
     "hook": _group(
         "Coding-agent session hooks.",
         {
@@ -1275,7 +1353,7 @@ def version_line() -> str:
     checkout's own files (no Git subprocess). Computed only for ``--version``.
     """
 
-    from cruxible_client.contracts.authoring.models import (
+    from cruxible_client.contracts.authoring.snapshot_digest import (
         AUTHORING_SDK_CONTRACT_SNAPSHOT_DIGEST,
     )
     from cruxible_core import __version__
@@ -1415,9 +1493,17 @@ def cli(
     # Interactive commands only; it reads a local file and never waits on the network.
     ctx.call_on_close(lambda: _after_command_update_check(ctx))
 
+    from cruxible_client.authoring.context import ContextResolutionError, resolve_context
+    from cruxible_client.contracts.workspace_layout import WorkspaceDirectoryConflict
+    from cruxible_client.contracts.workspace_root import WorkspaceBoundaryRefused
+    from cruxible_core.server.config import resolve_server_settings
+
     loaded_env_file: Path | None = None
     env_file_provided_principal = False
     if env_file is not None:
+        from cruxible_client.authoring.env_file import EnvFileError, apply_env_file
+        from cruxible_client.contracts.principals import PRINCIPAL_ID_ENV
+
         try:
             loaded_env_file, restore_env = apply_env_file(
                 env_file,
@@ -1585,6 +1671,11 @@ def _load_remembered_principal(
     socket only, never with a bearer credential.
     """
 
+    from cruxible_core.cli.principal_settings import (
+        PRINCIPAL_KEY_ENV,
+        PRINCIPAL_TOKEN_ENV,
+    )
+
     obj = ctx.obj
     if obj.get("principal_id"):
         if obj.get("env_file_provided_principal"):
@@ -1622,7 +1713,7 @@ def _load_remembered_principal(
         return
     path = Path(entry.settings[entry.active])
     try:
-        settings = read_principal_settings(path)
+        settings = _read_principal_settings_fn()(path)
     except (OSError, ValueError) as exc:
         click.echo(
             f"warning: the remembered settings of principal {entry.active} are unreadable "
@@ -1652,6 +1743,34 @@ def _load_remembered_principal(
     )
 
 
+def _principal_key_fn() -> Callable[..., Any]:
+    cached = globals().get("principal_key")
+    if cached is not None:
+        return cast("Callable[..., Any]", cached)
+    from cruxible_client.authoring.principal_settings import principal_key as fn
+
+    globals()["principal_key"] = fn
+    return fn
+
+
+def _read_principal_settings_fn() -> Callable[..., Any]:
+    cached = globals().get("read_principal_settings")
+    if cached is not None:
+        return cast("Callable[..., Any]", cached)
+    from cruxible_core.cli.principal_settings import read_principal_settings as fn
+
+    globals()["read_principal_settings"] = fn
+    return fn
+
+
+def __getattr__(name: str) -> Any:
+    if name == "principal_key":
+        return _principal_key_fn()
+    if name == "read_principal_settings":
+        return _read_principal_settings_fn()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def _load_named_principal_key(
     ctx: click.Context,
     stored: CliContextState,
@@ -1673,10 +1792,16 @@ def _load_named_principal_key(
     (`--principal-id owner ... --signer-id reviewer`).
     """
 
+    from cruxible_core.cli.principal_settings import (
+        PRINCIPAL_ID_ENV,
+        PRINCIPAL_KEY_ENV,
+        PRINCIPAL_TOKEN_ENV,
+    )
+
     if os.environ.get(PRINCIPAL_KEY_ENV):
         return
     obj = ctx.obj
-    key = principal_key(
+    key = _principal_key_fn()(
         principal_id,
         instance_id=instance_id,
         server_url=obj.get("server_url"),
@@ -1727,6 +1852,12 @@ def _act_as(
     settings_path: str | None,
 ) -> None:
     """Act as ``principal_id`` for this command, as if its settings were sourced."""
+
+    from cruxible_core.cli.principal_settings import (
+        PRINCIPAL_ID_ENV,
+        PRINCIPAL_KEY_ENV,
+        PRINCIPAL_TOKEN_ENV,
+    )
 
     obj = ctx.obj
     variables = (PRINCIPAL_ID_ENV, PRINCIPAL_KEY_ENV, PRINCIPAL_TOKEN_ENV)
@@ -1779,6 +1910,7 @@ def _load_folder_principal(ctx: click.Context, folder: Path, instance_id: str) -
         folder_identity_path,
         read_bound_folder_identity,
     )
+    from cruxible_core.cli.principal_settings import PRINCIPAL_ID_ENV, PRINCIPAL_KEY_ENV
 
     path = folder_identity_path(folder)
     try:

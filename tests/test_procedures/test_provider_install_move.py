@@ -339,14 +339,35 @@ def test_install_with_move_preview_evaluates_the_combined_change_and_writes_noth
 
 
 def test_move_is_not_part_of_the_installation_identity() -> None:
-    """The preparation is the package's: asking to move Lines prepares nothing again."""
+    """The preparation is the package's: move and offline never change installation identity."""
+
+    from cruxible_client.contracts.canonical import canonical_digest
 
     wheel = ProviderWheelObject(filename="demo_provider-1.0.0-py3-none-any.whl", digest=ZERO)
     plain = ProviderInstallRequest(wheel=wheel, lock_digest=ZERO)
     moving = ProviderInstallRequest(wheel=wheel, lock_digest=ZERO, move=True, move_only=("Line:a",))
-    excluded = {"reverify", "dry_run", "at", "move", "move_only"}
-    assert plain.model_dump(mode="json", exclude=excluded) == moving.model_dump(
-        mode="json", exclude=excluded
+    offline = ProviderInstallRequest(wheel=wheel, lock_digest=ZERO, offline=True)
+    excluded = {"reverify", "dry_run", "at", "move", "move_only", "offline"}
+    plain_payload = plain.model_dump(mode="json", exclude=excluded)
+    assert plain_payload == moving.model_dump(mode="json", exclude=excluded)
+    assert plain_payload == offline.model_dump(mode="json", exclude=excluded)
+    assert "offline" not in plain_payload
+    # Preserve the exact pre-offline installation-request identity digest.
+    pre_offline_payload = {
+        "package": None,
+        "version": None,
+        "wheel": {"filename": "demo_provider-1.0.0-py3-none-any.whl", "digest": ZERO},
+        "lock_digest": ZERO,
+        "dependencies": [],
+        "extras": [],
+        "control_domain": "operator",
+    }
+    assert canonical_digest(
+        "playbill-provider-installation-request-v1",
+        {"request": plain_payload, "source": None},
+    ) == canonical_digest(
+        "playbill-provider-installation-request-v1",
+        {"request": pre_offline_payload, "source": None},
     )
     with pytest.raises(ValueError, match="requires move"):
         ProviderInstallRequest(wheel=wheel, lock_digest=ZERO, move_only=("Line:a",))

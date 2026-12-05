@@ -31,7 +31,7 @@ from __future__ import annotations
 import json
 import os
 import random
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -460,6 +460,65 @@ def _subject_end_keys(
     return {(rows.END, rows.end_key(end, pair)) for end, pair in links}
 
 
+def _source_edge_keys(
+    old: dict[str, tuple[Any, ...]],
+    new: dict[str, tuple[Any, ...]],
+    after: dict[str, list[tuple[Any, ...]]],
+    claims: set[str],
+) -> set[tuple[str, str]]:
+    """The per-edge (source, dependent) SOURCE keys a Layer 1 change reaches."""
+
+    def digests(row: tuple[Any, ...] | None, column: str) -> list[str]:
+        if row is None or row[_FACT[column]] is None:
+            return []
+        return [str(item) for item in json.loads(row[_FACT[column]])]
+
+    keys: set[tuple[str, str]] = set()
+    source_digests: dict[str, set[str]] = defaultdict(set)
+    source_ids: set[str] = set()
+    dep_digests: dict[str, set[str]] = defaultdict(set)
+    old_source_digests: dict[str, set[str]] = defaultdict(set)
+    old_dep_digests: dict[str, set[str]] = defaultdict(set)
+    for claim_id in claims:
+        was, now = old.get(claim_id), new.get(claim_id)
+        if _columns(was, rows.SOURCE) != _columns(now, rows.SOURCE):
+            source_ids.add(claim_id)
+            for side in (was, now):
+                for digest in digests(side, "lineage_digests"):
+                    source_digests[digest].add(claim_id)
+            for digest in digests(was, "lineage_digests"):
+                old_source_digests[digest].add(claim_id)
+        if _columns(was, rows.DEPENDENCY) != _columns(now, rows.DEPENDENCY):
+            for side in (was, now):
+                for digest in digests(side, "input_digests"):
+                    dep_digests[digest].add(claim_id)
+                for target in digests(side, "pin_targets"):
+                    if target.startswith("Claim:") and target != claim_id:
+                        keys.add((rows.SOURCE, rows.source_edge_key(target, claim_id)))
+            for digest in digests(was, "input_digests"):
+                old_dep_digests[digest].add(claim_id)
+    for digest, dep_id in after["claim_inputs"]:
+        dep = str(dep_id)
+        for src in source_digests.get(str(digest), ()):
+            if src != dep:
+                keys.add((rows.SOURCE, rows.source_edge_key(src, dep)))
+    for target, dep_id in after["claim_pins"]:
+        src, dep = str(target), str(dep_id)
+        if src in source_ids and src != dep:
+            keys.add((rows.SOURCE, rows.source_edge_key(src, dep)))
+    for digest, src_id in after["claim_lineage"]:
+        src = str(src_id)
+        for dep in dep_digests.get(str(digest), ()):
+            if src != dep:
+                keys.add((rows.SOURCE, rows.source_edge_key(src, dep)))
+    for digest in set(old_source_digests) & set(old_dep_digests):
+        for src in old_source_digests[digest]:
+            for dep in old_dep_digests[digest]:
+                if src != dep:
+                    keys.add((rows.SOURCE, rows.source_edge_key(src, dep)))
+    return keys
+
+
 def _expected_keys(
     state: World,
     before: _Snapshot,
@@ -473,11 +532,9 @@ def _expected_keys(
     new = {str(row[0]): row for row in after["claim_facts"]}
     keys: set[tuple[str, str]] = set()
     res_slots: set[str] = set()
-    digests: set[str] = set()
-    targets: set[str] = set()
     for claim_id in claims:
         was, now = old.get(claim_id), new.get(claim_id)
-        for family in (rows.THRESHOLD, rows.DOOR, rows.SOURCE):
+        for family in (rows.THRESHOLD, rows.DOOR):
             if _columns(was, family) != _columns(now, family):
                 keys.add((family, claim_id))
         if _columns(was, rows.SLOT) != _columns(now, rows.SLOT):
@@ -485,11 +542,6 @@ def _expected_keys(
                 if side is not None and side[_FACT["lifecycle"]] == "live":
                     res_slots.add(str(side[_FACT["res_slot"]]))
                     keys.add((rows.SLOT, str(side[_FACT["conflict_slot"]])))
-        if _columns(was, rows.DEPENDENCY) != _columns(now, rows.DEPENDENCY):
-            for side in (was, now):
-                if side is not None:
-                    digests.update(json.loads(side[_FACT["input_digests"]]))
-                    targets.update(json.loads(side[_FACT["pin_targets"]]))
     for claim_id in (set(old) & set(new)) - claims:
         # A status moved by a slot's resolution, without the Claim itself replaced.
         if old[claim_id][_FACT["status"]] != new[claim_id][_FACT["status"]]:
@@ -510,12 +562,7 @@ def _expected_keys(
     }
     landed = {f"capture:{digest}" for digest in landings | consulting | moved_objects}
     keys |= {(family, key) for read, family, key in before.tables["row_reads"] if read in landed}
-    keys |= {
-        (rows.SOURCE, str(claim_id))
-        for digest, claim_id in after["claim_lineage"]
-        if digest in digests
-    }
-    keys |= {(rows.SOURCE, target) for target in targets if target.startswith("Claim:")}
+    keys |= _source_edge_keys(old, new, after, claims)
     keys |= _subject_end_keys(old, new, claims)
     at_us = utc_microseconds(state.at)
     assert at_us is not None

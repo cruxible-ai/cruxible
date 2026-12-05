@@ -20,7 +20,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from types import SimpleNamespace
 from typing import Any, Literal, cast
@@ -28,6 +28,11 @@ from uuid import uuid4
 
 from cruxible_client.contracts.canonical import canonical_bytes
 from cruxible_client.contracts.errors import CruxibleError, ExecutionError
+from cruxible_client.contracts.gate_outcome import (
+    GateOutcome,
+    _format_served_repair,
+    gate_outcome_for_procedure_run,
+)
 from cruxible_client.contracts.line_dispatch import (
     LineDispatchItem,
     LineDispatchRequest,
@@ -38,6 +43,7 @@ from cruxible_client.contracts.line_dispatch import (
     LineEnablementStopReason,
     LineEvaluateRequest,
     LineEvaluateResult,
+    LineObligationState,
     LineTriggerOccurrence,
 )
 from cruxible_client.contracts.procedures.line_specs import line_identity_digest
@@ -76,6 +82,7 @@ from cruxible_core.service.procedures.procedure_runs import (
     LineRunRequest,
     LineTriggersChanged,
     LineVersionChanged,
+    ProcedureRunStateV2,
     TriggerFire,
     _accepted_line_by_reference,
     _journal,
@@ -86,6 +93,7 @@ from cruxible_core.service.procedures.procedure_runs import (
     line_triggers,
     require_line_mandate,
     require_run_permission,
+    service_get_playbill_procedure_run,
     service_run_playbill_line,
 )
 from cruxible_core.storage.preview_fence import is_previewing
@@ -124,6 +132,410 @@ def _positions(instance: PlaybillInstance) -> dict[str, Any]:
     return journal.index.positions(_stream(instance))
 
 
+_NEXT_OBLIGATION_SAMPLE_LIMIT = 10
+
+
+def _proposal_terminal_obligation(
+    instance: PlaybillInstance, proposal_id: str
+) -> tuple[LineObligationState, str | None, str | None]:
+    """Classify one proposal-backed obligation against live proposal state (O(1) read).
+
+    Returns ``(obligation_state, proposal_status, note)``.
+    """
+
+    from cruxible_core.service.proposals.proposals import service_playbill_proposal_status
+
+    try:
+        entry = service_playbill_proposal_status(instance, proposal_id=proposal_id)
+    except (CruxibleError, OSError, ValueError):
+        return ("proposal_open", None, None)
+    if entry.status == "settled":
+        if entry.terminal_reason == "accepted":
+            return ("settled", entry.status, None)
+        return ("reviewed", entry.status, entry.closed_reason or entry.terminal_reason)
+    return ("proposal_open", entry.status, None)
+
+
+def _obligation_from_run(
+    instance: PlaybillInstance, run_state: ProcedureRunStateV2
+) -> tuple[
+    LineObligationState,
+    str | None,
+    str | None,
+    str | None,
+    str | None,
+    GateOutcome | None,
+]:
+    """Map one run state to its durable obligation classification."""
+
+    outcome = run_state.gate_outcome or gate_outcome_for_procedure_run(run_state)
+    if outcome is None:
+        return (
+            "failed",
+            None,
+            "run_not_finalized",
+            f"Inspect run {run_state.run_id}.",
+            None,
+            None,
+        )
+    if outcome.status == "settled":
+        return (
+            "settled",
+            outcome.proposal_id,
+            outcome.code,
+            outcome.repair,
+            outcome.written_coordinate,
+            outcome,
+        )
+    if outcome.status == "no_changes":
+        return ("no_changes", None, outcome.code, outcome.repair, None, outcome)
+    if outcome.status == "review_required":
+        if outcome.proposal_id is not None:
+            state, _status, _note = _proposal_terminal_obligation(instance, outcome.proposal_id)
+            return (
+                state,
+                outcome.proposal_id,
+                outcome.code,
+                outcome.repair or f"cruxible proposal review {outcome.proposal_id}",
+                outcome.written_coordinate,
+                outcome,
+            )
+        return (
+            "review_required",
+            None,
+            outcome.code,
+            outcome.repair or outcome.message,
+            outcome.written_coordinate,
+            outcome,
+        )
+    return (
+        "failed",
+        outcome.proposal_id,
+        outcome.code,
+        outcome.repair or outcome.message,
+        outcome.written_coordinate,
+        outcome,
+    )
+
+
+def _obligation_from_run_id(
+    instance: PlaybillInstance,
+    run_id: str,
+    *,
+    run_state: ProcedureRunStateV2 | None = None,
+) -> tuple[
+    LineObligationState,
+    str | None,
+    str | None,
+    str | None,
+    str | None,
+    GateOutcome | None,
+]:
+    """Reconcile one admitted run's durable obligation state without re-running it."""
+
+    state = run_state
+    if state is None:
+        try:
+            state = service_get_playbill_procedure_run(instance, run_id=run_id)
+        except (CruxibleError, OSError, ValueError) as exc:
+            return (
+                "failed",
+                None,
+                "run_state_unavailable",
+                f"Inspect run {run_id}: {exc}",
+                None,
+                None,
+            )
+    return _obligation_from_run(instance, state)
+
+
+def _withdrawals_dir_stamp(instance: PlaybillInstance) -> str:
+    """Cheap O(1) stat stamp of proposal withdrawals directory for crash-recovery detection."""
+
+    directory = instance.proposal_evidence().withdrawals
+    try:
+        st = directory.stat()
+        return f"{st.st_dev}:{st.st_ino}:{st.st_mtime_ns}:{st.st_ctime_ns}"
+    except OSError:
+        return "absent"
+
+
+def _current_accepted_sequence(instance: PlaybillInstance) -> int:
+    """O(1) lookup of the current accepted generation sequence."""
+
+    coord = AcceptedCoordinate.from_internal(instance.accepted_coordinate())
+    with instance.accepted_history_reader(at=coord) as history:
+        return int(history.sequence)
+
+
+def _settled_proposal_ids_in_range(
+    instance: PlaybillInstance,
+    *,
+    after_sequence: int,
+    through_sequence: int,
+) -> tuple[str, ...]:
+    """Return ONLY proposal_ids accepted in ``(after_sequence, through_sequence]`` via index."""
+
+    if through_sequence <= after_sequence:
+        return ()
+    from cruxible_core.service.proposals.proposals import _bound_inventory
+
+    coord = AcceptedCoordinate.from_internal(instance.accepted_coordinate())
+    with _bound_inventory(instance, coord) as bound:
+        if bound is None:
+            return ()
+        connection, _seq = bound
+        rows = connection.execute(
+            "SELECT proposal_id FROM proposals INDEXED BY proposals_by_acceptance "
+            "WHERE accepted_sequence>? AND accepted_sequence<=?",
+            (after_sequence, through_sequence),
+        ).fetchall()
+    return tuple(str(row[0]) for row in rows)
+
+
+def reconcile_proposal_obligations(
+    instance: PlaybillInstance,
+    proposal_id: str,
+    *,
+    actor: GovernedActorContext | None = None,
+    now: datetime | None = None,
+    known_state: LineObligationState | None = None,
+    known_note: str | None = None,
+    written_coordinate: str | None = None,
+    replacement_proposal_id: str | None = None,
+    advance_withdrawals_cursor: bool = True,
+) -> int:
+    """Reconcile only the obligations linked to one changed ``proposal_id`` (O(1) lookup).
+
+    Called after proposal settlement, withdrawal, rejection, or readmission outside
+    all proposal and ledger locks so lock order never nests.
+    """
+
+    if is_previewing() or not dispatch_root(instance).exists():
+        return 0
+    w_stamp = _withdrawals_dir_stamp(instance) if advance_withdrawals_cursor else None
+    store = LineDispatchStore(instance)
+    with store.locked() as conn:
+        rows = conn.execute(
+            "SELECT line_id,epoch,occurrence_id,run_id FROM pending "
+            "INDEXED BY pending_proposal_by_id "
+            "WHERE obligation_state='proposal_open' AND proposal_id=?",
+            (proposal_id,),
+        ).fetchall()
+        if not rows:
+            if w_stamp is not None:
+                conn.execute("UPDATE reconcile_cursors SET withdrawals_stamp=?", (w_stamp,))
+            return 0
+    ts = now if now is not None else datetime.now(UTC)
+    effective_actor = (
+        actor
+        if actor is not None
+        else GovernedActorContext(
+            actor_type="system",
+            actor_id="proposal-obligation-reconciler",
+            org_id=instance.descriptor.instance_id,
+            operation_id=f"reconcile-proposal-{proposal_id}",
+            timestamp=ts,
+        )
+    )
+    if replacement_proposal_id is not None:
+        new_state: LineObligationState = "proposal_open"
+        target_proposal_id = replacement_proposal_id
+        gate_code = "proposal_readmitted"
+        note: str | None = f"cruxible proposal review {replacement_proposal_id}"
+        coord = None
+    elif known_state is not None:
+        new_state = known_state
+        target_proposal_id = proposal_id
+        gate_code = known_state
+        note = known_note
+        coord = written_coordinate
+    else:
+        live_state, _prop_status, live_note = _proposal_terminal_obligation(instance, proposal_id)
+        if live_state == "proposal_open":
+            return 0
+        new_state = live_state
+        target_proposal_id = proposal_id
+        gate_code = live_state
+        note = live_note
+        coord = written_coordinate
+    with store.locked() as conn:
+        for line_id, epoch, occurrence_id, run_id in rows:
+            store.append(
+                conn,
+                "obligation_updated",
+                {
+                    "line_id": str(line_id),
+                    "epoch": int(epoch),
+                    "occurrence_id": str(occurrence_id),
+                    "run_id": run_id,
+                    "proposal_id": target_proposal_id,
+                    "obligation_state": new_state,
+                    "gate_code": gate_code,
+                    "repair": note,
+                    "written_coordinate": coord,
+                },
+                actor=effective_actor,
+                now=ts,
+            )
+        if w_stamp is not None:
+            conn.execute("UPDATE reconcile_cursors SET withdrawals_stamp=?", (w_stamp,))
+    return len(rows)
+
+
+def reconcile_line_obligations(
+    instance: PlaybillInstance,
+    line_id: str,
+    *,
+    actor: GovernedActorContext,
+    now: datetime,
+) -> int:
+    """Persist durable closure for open-proposal obligations in strictly O(delta) steady state.
+
+    Normal ticks advance a per-Line ``(accepted_sequence, withdrawals_stamp)`` cursor:
+    - When neither moved: returns 0 without reading ``pending``.
+    - When only ``accepted_sequence`` advanced (e.g., unrelated Claim writes or direct
+      settlements): queries ``proposals_by_acceptance`` for ONLY the proposal IDs settled
+      in ``(prior_sequence, current_sequence]`` and probes ``pending_proposal_by_id`` for
+      those changed IDs, never scanning the Line's unchanged open-proposal obligations.
+    - Only on cold start / rebuild (no cursor yet) or an unhooked withdrawal crash window
+      does it perform one bounded repair scan of ``open_proposal_obligations``.
+    """
+
+    if not dispatch_root(instance).exists():
+        return 0
+    store = LineDispatchStore(instance)
+    with store.locked() as conn:
+        tally = conn.execute(
+            "SELECT cnt FROM obligation_tallies "
+            "WHERE line_id=? AND obligation_state='proposal_open'",
+            (line_id,),
+        ).fetchone()
+        if tally is None or int(tally[0]) <= 0:
+            return 0
+        prior = conn.execute(
+            "SELECT accepted_sequence, withdrawals_stamp FROM reconcile_cursors WHERE line_id=?",
+            (line_id,),
+        ).fetchone()
+    current_seq = _current_accepted_sequence(instance)
+    w_stamp = _withdrawals_dir_stamp(instance)
+    if prior is not None:
+        prior_seq = int(prior[0])
+        prior_w = str(prior[1])
+        if prior_seq == current_seq and prior_w == w_stamp:
+            return 0
+        if prior_w == w_stamp and current_seq > prior_seq:
+            settled_pids = _settled_proposal_ids_in_range(
+                instance, after_sequence=prior_seq, through_sequence=current_seq
+            )
+            updated_count = 0
+            for pid in settled_pids:
+                updated_count += reconcile_proposal_obligations(
+                    instance,
+                    pid,
+                    actor=actor,
+                    now=now,
+                    known_state="settled",
+                    advance_withdrawals_cursor=False,
+                )
+            with store.locked() as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO reconcile_cursors VALUES(?,?,?)",
+                    (line_id, current_seq, w_stamp),
+                )
+            return updated_count
+    # Cold start / projection rebuild / unhooked crash-window withdrawal repair pass.
+    with store.locked() as conn:
+        rows = conn.execute(
+            "SELECT epoch,occurrence_id,run_id,proposal_id FROM pending "
+            "INDEXED BY open_proposal_obligations "
+            "WHERE line_id=? AND obligation_state='proposal_open' AND proposal_id IS NOT NULL",
+            (line_id,),
+        ).fetchall()
+    if not rows:
+        with store.locked() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO reconcile_cursors VALUES(?,?,?)",
+                (line_id, current_seq, w_stamp),
+            )
+        return 0
+    cache: dict[str, tuple[LineObligationState, str | None, str | None]] = {}
+    updates: list[tuple[int, str, str | None, str, LineObligationState, str | None]] = []
+    for epoch, occurrence_id, run_id, proposal_id in rows:
+        pid = str(proposal_id)
+        if pid not in cache:
+            cache[pid] = _proposal_terminal_obligation(instance, pid)
+        new_state, _prop_status, note = cache[pid]
+        if new_state != "proposal_open":
+            updates.append((int(epoch), str(occurrence_id), run_id, pid, new_state, note))
+    with store.locked() as conn:
+        for epoch, occurrence_id, run_id, pid, new_state, note in updates:
+            store.append(
+                conn,
+                "obligation_updated",
+                {
+                    "line_id": line_id,
+                    "epoch": epoch,
+                    "occurrence_id": occurrence_id,
+                    "run_id": run_id,
+                    "proposal_id": pid,
+                    "obligation_state": new_state,
+                    "gate_code": new_state,
+                    "repair": note,
+                },
+                actor=actor,
+                now=now,
+            )
+        conn.execute(
+            "INSERT OR REPLACE INTO reconcile_cursors VALUES(?,?,?)",
+            (line_id, current_seq, w_stamp),
+        )
+    return len(updates)
+
+
+def _reconcile_admitted_pending(
+    instance: PlaybillInstance,
+    store: LineDispatchStore,
+    reconcile: list[tuple[str, int, str, str]],
+    *,
+    actor: GovernedActorContext,
+    now: datetime,
+) -> dict[str, tuple[LineObligationState, str | None]]:
+    """Acknowledge already-committed runs that still sit as pending in the dispatch store."""
+
+    resolved: dict[str, tuple[LineObligationState, str | None]] = {}
+    if not reconcile:
+        return resolved
+    transitions: list[dict[str, Any]] = []
+    for line_id, epoch, occurrence_id, run_id in reconcile:
+        (
+            obligation_state,
+            proposal_id,
+            gate_code,
+            repair_text,
+            written_coordinate,
+            _outcome,
+        ) = _obligation_from_run_id(instance, run_id)
+        resolved[occurrence_id] = (obligation_state, proposal_id)
+        transitions.append(
+            dict(
+                line_id=line_id,
+                epoch=epoch,
+                occurrence_id=occurrence_id,
+                run_id=run_id,
+                obligation_state=obligation_state,
+                proposal_id=proposal_id,
+                gate_code=gate_code,
+                repair=repair_text,
+                written_coordinate=written_coordinate,
+            )
+        )
+    with store.locked() as conn:
+        for payload in transitions:
+            store.append(conn, "admitted", payload, actor=actor, now=now)
+    return resolved
+
+
 def _enqueue(
     store: LineDispatchStore,
     conn: Any,
@@ -132,6 +544,8 @@ def _enqueue(
     now: datetime,
     *,
     session_id: str | None = None,
+    backfill: bool = False,
+    reconcile_admitted: list[tuple[str, int, str, str]] | None = None,
 ) -> LineEvaluateResult:
     occurrences = []
     trigger_digests = {item.trigger: item.artifact_digest for item in result.triggers}
@@ -139,9 +553,11 @@ def _enqueue(
         pending = False
         newly_enqueued = False
         disposition = "admitted"
+        obligation_state: LineObligationState | None = occurrence.obligation_state
+        proposal_id: str | None = occurrence.proposal_id
         if occurrence.admitted_run_id is None:
             exists = conn.execute(
-                "SELECT disposition,payload FROM pending "
+                "SELECT disposition,payload,obligation_state,proposal_id FROM pending "
                 "WHERE line_id=? AND epoch=? AND occurrence_id=?",
                 (result.line_identity_digest, result.occurrence_epoch, occurrence.occurrence_id),
             ).fetchone()
@@ -157,50 +573,81 @@ def _enqueue(
                     # The occurrence was closed, never admitted, because its Trigger
                     # changed. A current Trigger that derives it again rebinds it;
                     # only an admission is final.
+                    reconciled_payload = dict(
+                        stored,
+                        trigger=trigger,
+                        trigger_artifact_digest=trigger_digest,
+                        occurrence=occurrence.model_dump(mode="json"),
+                        session_id=session_id,
+                    )
+                    if backfill:
+                        reconciled_payload["backfill"] = True
                     store.append(
                         conn,
                         "reconciled",
-                        dict(
-                            stored,
-                            trigger=trigger,
-                            trigger_artifact_digest=trigger_digest,
-                            occurrence=occurrence.model_dump(mode="json"),
-                            session_id=session_id,
-                        ),
+                        reconciled_payload,
                         actor=actor,
                         now=now,
                     )
-                    exists = ("pending", exists[1])
+                    exists = ("pending", json.dumps(reconciled_payload), "pending", None)
             if exists is None:
+                pending_payload: dict[str, Any] = {
+                    "line": result.line,
+                    "line_identity_digest": result.line_identity_digest,
+                    "line_artifact_digest": result.line_artifact_digest,
+                    "occurrence_epoch": result.occurrence_epoch,
+                    "trigger": trigger,
+                    "trigger_artifact_digest": trigger_digest,
+                    "coordinate": result.coordinate.model_dump(mode="json"),
+                    "occurrence": occurrence.model_dump(mode="json"),
+                    "session_id": session_id,
+                }
+                if backfill:
+                    pending_payload["backfill"] = True
                 store.append(
                     conn,
                     "pending",
-                    {
-                        "line": result.line,
-                        "line_identity_digest": result.line_identity_digest,
-                        "line_artifact_digest": result.line_artifact_digest,
-                        "occurrence_epoch": result.occurrence_epoch,
-                        "trigger": trigger,
-                        "trigger_artifact_digest": trigger_digest,
-                        "coordinate": result.coordinate.model_dump(mode="json"),
-                        "occurrence": occurrence.model_dump(mode="json"),
-                        "session_id": session_id,
-                    },
+                    pending_payload,
                     actor=actor,
                     now=now,
                 )
             pending = exists is None or exists[0] == "pending"
             disposition = exists[0] if exists else "pending"
+            obligation_state = (
+                "pending" if exists is None else cast(LineObligationState, str(exists[2]))
+            )
+            proposal_id = None if exists is None else exists[3]
             # This call moved it to pending (fresh, or reconciled back from
             # superseded); an occurrence already pending before this call
             # started is current state, not something this call enqueued.
             newly_enqueued = pending and not already_pending
+        else:
+            existing = conn.execute(
+                "SELECT disposition,obligation_state,proposal_id FROM pending "
+                "WHERE line_id=? AND epoch=? AND occurrence_id=?",
+                (result.line_identity_digest, result.occurrence_epoch, occurrence.occurrence_id),
+            ).fetchone()
+            if existing is not None:
+                if existing[0] == "pending" and reconcile_admitted is not None:
+                    reconcile_admitted.append(
+                        (
+                            result.line_identity_digest,
+                            result.occurrence_epoch,
+                            occurrence.occurrence_id,
+                            occurrence.admitted_run_id,
+                        )
+                    )
+                else:
+                    obligation_state = cast(LineObligationState, str(existing[1]))
+                    proposal_id = existing[2]
         occurrences.append(
             occurrence.model_copy(
                 update={
                     "pending": pending,
                     "newly_enqueued": newly_enqueued,
                     "dispatch_status": disposition,
+                    "obligation_state": obligation_state,
+                    "proposal_id": proposal_id,
                 }
             )
         )
@@ -224,7 +671,11 @@ def service_evaluate_line(
     """
 
     window = TriggerRange(
-        since=request.since, until=request.until, cursor=request.cursor, limit=request.limit
+        since=request.since,
+        until=request.until,
+        cursor=request.cursor,
+        limit=request.limit,
+        backfill=request.backfill,
     )
     if request.dry_run:
         return service_check_line_trigger(instance, line, window, now=now, enqueue=False)
@@ -248,8 +699,17 @@ def service_enqueue_line_range(
     if result.status == "not_met" and result.detail is None:
         result = result.model_copy(update={"detail": _NOTHING_DUE})
     store = LineDispatchStore(instance)
+    reconcile_admitted: list[tuple[str, int, str, str]] = []
     with store.locked() as conn:
-        enqueued = _enqueue(store, conn, result, actor, now)
+        enqueued = _enqueue(
+            store,
+            conn,
+            result,
+            actor,
+            now,
+            backfill=window.backfill,
+            reconcile_admitted=reconcile_admitted,
+        )
         if result.status != "incomplete" and result.checked_since is not None:
             store.append(
                 conn,
@@ -263,7 +723,28 @@ def service_enqueue_line_range(
                 actor=actor,
                 now=now,
             )
-        return enqueued
+    if reconcile_admitted:
+        resolved = _reconcile_admitted_pending(
+            instance, store, reconcile_admitted, actor=actor, now=now
+        )
+        enqueued = enqueued.model_copy(
+            update={
+                "occurrences": tuple(
+                    item.model_copy(
+                        update={
+                            "pending": False,
+                            "dispatch_status": "admitted",
+                            "obligation_state": resolved[item.occurrence_id][0],
+                            "proposal_id": resolved[item.occurrence_id][1],
+                        }
+                    )
+                    if item.occurrence_id in resolved
+                    else item
+                    for item in enqueued.occurrences
+                )
+            }
+        )
+    return enqueued
 
 
 _NOTHING_DUE = "Nothing was due in this range; it is recorded as evaluated."
@@ -1071,6 +1552,7 @@ def service_match_listening_lines(
             for row in conn.execute("SELECT payload FROM sessions WHERE active=1").fetchall()
         ]
     for session in sessions:
+        reconcile_line_obligations(instance, session["line_id"], actor=actor, now=now)
         try:
             coordinate = instance.accepted_coordinate()
             accepted = _accepted_line_by_reference(
@@ -1360,13 +1842,32 @@ class LineCoverageGap:
 
 
 @dataclass(frozen=True)
+class LineOutstandingObligation:
+    """One bounded outstanding obligation sample for ``next``."""
+
+    occurrence_id: str
+    eligible_at: datetime
+    obligation_state: LineObligationState
+    run_id: str | None = None
+    proposal_id: str | None = None
+    proposal_status: str | None = None
+    code: str | None = None
+    repair: str | None = None
+
+
+@dataclass(frozen=True)
 class LinePendingWork:
-    """Occurrences an enabled Line matched that wait for explicit dispatch, and are due."""
+    """Outstanding obligations for a Line that need dispatch, review, or resolution."""
 
     line: str
     line_id: str
     due: int
     oldest_eligible_at: datetime
+    pending_count: int = 0
+    proposal_open_count: int = 0
+    review_required_count: int = 0
+    failed_count: int = 0
+    oldest_obligations: tuple[LineOutstandingObligation, ...] = ()
 
 
 def _instant(text: str) -> datetime:
@@ -1458,29 +1959,45 @@ def _timer_misses(
 def line_attention(
     instance: PlaybillInstance, *, now: datetime
 ) -> tuple[tuple[LineCoverageGap, ...], tuple[LinePendingWork, ...]]:
-    """What enabled Lines owe explicit work after a restart, for ``next``.
+    """What Lines owe explicit work (coverage gaps and outstanding obligations), for ``next``.
 
     A restart rolls an enabled Line forward-only: the range between the last
     instant its daemon matched and the restart is a coverage gap until an
-    explicit ``line evaluate`` covers it, when its live Triggers would have
-    fired in it (a range with nothing due is recorded as evaluated at the
-    restart, ``_cover_gap_with_nothing_due``), and work it matched before the
-    restart waits for ``line dispatch``. Only Lines enabled now are read (a
-    disabled or stopped Line owes nothing automatic), but a range any earlier
-    enablement of the Line in this epoch left uncovered stays listed until an
-    evaluation covers it.
+    explicit ``line evaluate`` covers it (only enabled Lines owe coverage gaps).
+    Outstanding obligations use the ``outstanding_by_line`` partial index (so
+    cost stays O(outstanding), independent of closed history):
+    - ``pending`` occurrences due now that were explicitly evaluated/backfilled
+      (``session_id IS NULL``) or matched before a restart (``session_id != active``)
+    - ``proposal_open`` occurrences whose proposal is still unsettled
+    - ``review_required`` and ``failed`` occurrences awaiting explicit disposition
     """
 
     if not dispatch_root(instance).exists():
         return (), ()
     gaps: list[LineCoverageGap] = []
-    pending: list[LinePendingWork] = []
+    now_iso = format_datetime(now)
+    raw_pending_lines: list[
+        tuple[
+            str,
+            str,
+            int,
+            datetime | None,
+            int,
+            datetime | None,
+            int,
+            datetime | None,
+            int,
+            list[LineOutstandingObligation],
+            list[tuple[str, datetime, str | None, str | None, str | None, str | None]],
+        ]
+    ] = []
     store = LineDispatchStore(instance)
     with store.locked() as conn:
         active = [
             json.loads(row[0])
             for row in conn.execute("SELECT payload FROM sessions WHERE active=1").fetchall()
         ]
+        active_by_line = {session["line_id"]: session for session in active}
         for session in sorted(active, key=lambda item: item["line"].encode("utf-8")):
             # Every enablement of this Line in this epoch, not only the current
             # one: re-enabling (another credential, or after a disable) does not
@@ -1514,16 +2031,299 @@ def line_attention(
                         )
                     )
             gaps.extend(sorted(line_gaps, key=lambda gap: (gap.since, gap.until)))
-            due, oldest = conn.execute(
-                "SELECT count(*),min(eligible_at) FROM pending WHERE line_id=? "
-                "AND disposition='pending' AND eligible_at<=? "
-                "AND (session_id IS NULL OR session_id!=?)",
-                (session["line_id"], format_datetime(now), session["session_id"]),
-            ).fetchone()
-            if due:
-                pending.append(
-                    LinePendingWork(session["line"], session["line_id"], due, _instant(oldest))
+        # Strictly O(outstanding Lines): read trigger-maintained tallies without scanning pending.
+        tallies_by_line: dict[str, dict[str, int]] = {}
+        for lid_raw, state_raw, cnt_raw in conn.execute(
+            "SELECT line_id, obligation_state, cnt FROM obligation_tallies"
+        ).fetchall():
+            cnt_int = int(cnt_raw)
+            if cnt_int > 0:
+                tallies_by_line.setdefault(str(lid_raw), {})[str(state_raw)] = cnt_int
+        line_entries: list[tuple[str, str]] = []
+        for lid in tallies_by_line:
+            active_session = active_by_line.get(lid)
+            resolved_name: str | None = (
+                str(active_session["line"]) if active_session is not None else None
+            )
+            if resolved_name is None:
+                name_row = conn.execute(
+                    "SELECT line_name FROM line_names WHERE line_id=?", (lid,)
+                ).fetchone()
+                if name_row is not None and name_row[0]:
+                    resolved_name = str(name_row[0])
+            if resolved_name is None:
+                row = conn.execute(
+                    "SELECT payload FROM sessions WHERE line_id=? ORDER BY rowid DESC LIMIT 1",
+                    (lid,),
+                ).fetchone()
+                if row is not None:
+                    resolved_name = str(json.loads(row[0])["line"])
+            if resolved_name is not None:
+                line_entries.append((resolved_name, lid))
+        line_entries.sort(key=lambda item: item[0].encode("utf-8"))
+        for line_name, lid in line_entries:
+            tallies = tallies_by_line[lid]
+            p_tally = tallies.get("pending", 0)
+            r_count = tallies.get("review_required", 0)
+            f_count = tallies.get("failed", 0)
+            prop_tally = tallies.get("proposal_open", 0)
+            active_session = active_by_line.get(lid)
+            p_count = 0
+            p_oldest_raw: str | None = None
+            p_sample_rows: Any = ()
+            if p_tally:
+                if active_session is not None:
+                    p_count, p_oldest_raw = conn.execute(
+                        "SELECT count(*),min(eligible_at) FROM pending "
+                        "INDEXED BY pending_state_pending "
+                        "WHERE line_id=? AND obligation_state='pending' AND eligible_at<=? "
+                        "AND (session_id IS NULL OR session_id!=?)",
+                        (lid, now_iso, active_session["session_id"]),
+                    ).fetchone()
+                    p_sample_rows = (
+                        conn.execute(
+                            "SELECT occurrence_id,eligible_at,run_id,gate_code,repair "
+                            "FROM pending INDEXED BY pending_state_pending "
+                            "WHERE line_id=? AND obligation_state='pending' AND eligible_at<=? "
+                            "AND (session_id IS NULL OR session_id!=?) "
+                            "ORDER BY eligible_at,occurrence_id LIMIT ?",
+                            (
+                                lid,
+                                now_iso,
+                                active_session["session_id"],
+                                _NEXT_OBLIGATION_SAMPLE_LIMIT,
+                            ),
+                        ).fetchall()
+                        if p_count
+                        else ()
+                    )
+                else:
+                    p_count, p_oldest_raw = conn.execute(
+                        "SELECT count(*),min(eligible_at) FROM pending "
+                        "INDEXED BY pending_state_pending "
+                        "WHERE line_id=? AND obligation_state='pending' AND eligible_at<=? "
+                        "AND session_id IS NULL",
+                        (lid, now_iso),
+                    ).fetchone()
+                    p_sample_rows = (
+                        conn.execute(
+                            "SELECT occurrence_id,eligible_at,run_id,gate_code,repair "
+                            "FROM pending INDEXED BY pending_state_pending "
+                            "WHERE line_id=? AND obligation_state='pending' AND eligible_at<=? "
+                            "AND session_id IS NULL ORDER BY eligible_at,occurrence_id LIMIT ?",
+                            (lid, now_iso, _NEXT_OBLIGATION_SAMPLE_LIMIT),
+                        ).fetchall()
+                        if p_count
+                        else ()
+                    )
+            non_proposal_samples: list[LineOutstandingObligation] = [
+                LineOutstandingObligation(
+                    occurrence_id=str(row[0]),
+                    eligible_at=_instant(str(row[1])),
+                    obligation_state="pending",
+                    run_id=row[2],
+                    code=row[3],
+                    repair=row[4],
                 )
+                for row in p_sample_rows
+            ]
+            r_oldest: datetime | None = None
+            if r_count:
+                r_rows = conn.execute(
+                    "SELECT occurrence_id,eligible_at,run_id,gate_code,repair FROM pending "
+                    "INDEXED BY pending_state_review "
+                    "WHERE line_id=? AND obligation_state='review_required' "
+                    "ORDER BY eligible_at,occurrence_id LIMIT ?",
+                    (lid, _NEXT_OBLIGATION_SAMPLE_LIMIT),
+                ).fetchall()
+                if r_rows:
+                    r_oldest = _instant(str(r_rows[0][1]))
+                for row in r_rows:
+                    non_proposal_samples.append(
+                        LineOutstandingObligation(
+                            occurrence_id=str(row[0]),
+                            eligible_at=_instant(str(row[1])),
+                            obligation_state="review_required",
+                            run_id=row[2],
+                            code=row[3],
+                            repair=row[4],
+                        )
+                    )
+            f_oldest: datetime | None = None
+            if f_count:
+                f_rows = conn.execute(
+                    "SELECT occurrence_id,eligible_at,run_id,gate_code,repair FROM pending "
+                    "INDEXED BY pending_state_failed "
+                    "WHERE line_id=? AND obligation_state='failed' "
+                    "ORDER BY eligible_at,occurrence_id LIMIT ?",
+                    (lid, _NEXT_OBLIGATION_SAMPLE_LIMIT),
+                ).fetchall()
+                if f_rows:
+                    f_oldest = _instant(str(f_rows[0][1]))
+                for row in f_rows:
+                    non_proposal_samples.append(
+                        LineOutstandingObligation(
+                            occurrence_id=str(row[0]),
+                            eligible_at=_instant(str(row[1])),
+                            obligation_state="failed",
+                            run_id=row[2],
+                            code=row[3],
+                            repair=row[4],
+                        )
+                    )
+            proposal_rows: list[
+                tuple[str, datetime, str | None, str | None, str | None, str | None]
+            ] = []
+            if prop_tally:
+                proposal_rows = [
+                    (
+                        str(row[0]),
+                        _instant(str(row[1])),
+                        row[2],
+                        row[3],
+                        row[4],
+                        row[5],
+                    )
+                    for row in conn.execute(
+                        "SELECT occurrence_id,eligible_at,run_id,proposal_id,gate_code,repair "
+                        "FROM pending INDEXED BY pending_state_proposal "
+                        "WHERE line_id=? AND obligation_state='proposal_open' "
+                        "ORDER BY eligible_at,occurrence_id LIMIT ?",
+                        (lid, _NEXT_OBLIGATION_SAMPLE_LIMIT),
+                    ).fetchall()
+                ]
+            if p_count or r_count or f_count or prop_tally:
+                raw_pending_lines.append(
+                    (
+                        line_name,
+                        lid,
+                        int(p_count),
+                        None if p_oldest_raw is None else _instant(str(p_oldest_raw)),
+                        int(r_count),
+                        r_oldest,
+                        int(f_count),
+                        f_oldest,
+                        int(prop_tally),
+                        non_proposal_samples,
+                        proposal_rows,
+                    )
+                )
+    # Verify sampled open-proposal obligations outside store.locked() (O(1) steady state).
+    proposal_cache: dict[str, tuple[LineObligationState, str | None, str | None]] = {}
+    pending: list[LinePendingWork] = []
+    for (
+        line_name,
+        lid,
+        p_count,
+        p_oldest,
+        r_count,
+        r_oldest,
+        f_count,
+        f_oldest,
+        prop_tally,
+        samples,
+        proposal_rows,
+    ) in raw_pending_lines:
+        live_proposal_count = 0
+        prop_oldest: datetime | None = None
+        all_samples = list(samples)
+        saw_stale_terminal = False
+        for occ_id, eligible_at, run_id, pid, gate_code, repair in proposal_rows:
+            prop_status: str | None = None
+            if pid is not None:
+                if pid not in proposal_cache:
+                    proposal_cache[pid] = _proposal_terminal_obligation(instance, pid)
+                live_state, prop_status, _note = proposal_cache[pid]
+                if live_state != "proposal_open":
+                    saw_stale_terminal = True
+                    continue
+            live_proposal_count += 1
+            if prop_oldest is None or eligible_at < prop_oldest:
+                prop_oldest = eligible_at
+            all_samples.append(
+                LineOutstandingObligation(
+                    occurrence_id=occ_id,
+                    eligible_at=eligible_at,
+                    obligation_state="proposal_open",
+                    run_id=run_id,
+                    proposal_id=pid,
+                    proposal_status=prop_status,
+                    code=gate_code,
+                    repair=repair,
+                )
+            )
+        if not saw_stale_terminal:
+            # All sampled open proposals remain live; use the maintained O(1) tally.
+            live_proposal_count = prop_tally
+        elif prop_tally > len(proposal_rows):
+            # Crash-recovery fallback: a sampled proposal closed without immediate
+            # reconciliation; filter remaining indexed proposal_open rows accurately.
+            with store.locked() as conn:
+                full_rows = [
+                    (
+                        str(row[0]),
+                        _instant(str(row[1])),
+                        row[2],
+                        row[3],
+                        row[4],
+                        row[5],
+                    )
+                    for row in conn.execute(
+                        "SELECT occurrence_id,eligible_at,run_id,proposal_id,gate_code,repair "
+                        "FROM pending INDEXED BY pending_state_proposal "
+                        "WHERE line_id=? AND obligation_state='proposal_open' "
+                        "ORDER BY eligible_at,occurrence_id",
+                        (lid,),
+                    ).fetchall()
+                ]
+            live_proposal_count = 0
+            prop_oldest = None
+            all_samples = list(samples)
+            for occ_id, eligible_at, run_id, pid, gate_code, repair in full_rows:
+                prop_status = None
+                if pid is not None:
+                    if pid not in proposal_cache:
+                        proposal_cache[pid] = _proposal_terminal_obligation(instance, pid)
+                    live_state, prop_status, _note = proposal_cache[pid]
+                    if live_state != "proposal_open":
+                        continue
+                live_proposal_count += 1
+                if prop_oldest is None or eligible_at < prop_oldest:
+                    prop_oldest = eligible_at
+                if len(all_samples) < _NEXT_OBLIGATION_SAMPLE_LIMIT * 4:
+                    all_samples.append(
+                        LineOutstandingObligation(
+                            occurrence_id=occ_id,
+                            eligible_at=eligible_at,
+                            obligation_state="proposal_open",
+                            run_id=run_id,
+                            proposal_id=pid,
+                            proposal_status=prop_status,
+                            code=gate_code,
+                            repair=repair,
+                        )
+                    )
+        total_due = p_count + live_proposal_count + r_count + f_count
+        if total_due <= 0:
+            continue
+        oldest_candidates = [
+            dt for dt in (p_oldest, prop_oldest, r_oldest, f_oldest) if dt is not None
+        ]
+        assert oldest_candidates
+        all_samples.sort(key=lambda item: (item.eligible_at, item.occurrence_id))
+        pending.append(
+            LinePendingWork(
+                line=line_name,
+                line_id=lid,
+                due=total_due,
+                oldest_eligible_at=min(oldest_candidates),
+                pending_count=p_count,
+                proposal_open_count=live_proposal_count,
+                review_required_count=r_count,
+                failed_count=f_count,
+                oldest_obligations=tuple(all_samples[:_NEXT_OBLIGATION_SAMPLE_LIMIT]),
+            )
+        )
     # Each listed gap's missed timer instants, read after the store lock is released.
     by_line: dict[str, list[LineCoverageGap]] = {}
     for gap in gaps:
@@ -1579,7 +2379,81 @@ def service_dispatch_line(
     identity, epoch = line_identity_digest(accepted.line.identity), accepted.line.occurrence_epoch
     if not dispatch_root(instance).exists():
         return LineDispatchResult()
+    reconcile_line_obligations(instance, identity, actor=actor, now=now)
     store = LineDispatchStore(instance)
+    if request.resolve:
+        assert request.occurrence_id is not None and request.resolution_note is not None
+        note = request.resolution_note.strip()
+        with line_admission_guard(instance.root, identity):
+            with store.locked() as conn:
+                resolved_row = conn.execute(
+                    "SELECT epoch,disposition,run_id,obligation_state,proposal_id FROM pending "
+                    "WHERE line_id=? AND occurrence_id=? ORDER BY epoch DESC LIMIT 1",
+                    (identity, request.occurrence_id),
+                ).fetchone()
+            if resolved_row is None:
+                raise ExecutionError(
+                    f"no recorded obligation for occurrence {request.occurrence_id!r} on {line}"
+                )
+            row_epoch = int(resolved_row[0])
+            row_disp = str(resolved_row[1])
+            row_run_id = resolved_row[2]
+            row_obl = str(resolved_row[3])
+            row_pid = resolved_row[4]
+            if row_obl == "proposal_open" and row_pid is not None:
+                live_state, _status, _note = _proposal_terminal_obligation(instance, str(row_pid))
+                if live_state == "proposal_open":
+                    raise ExecutionError(
+                        f"obligation {request.occurrence_id!r} has open proposal {row_pid}; "
+                        "approve, reject, or withdraw the proposal instead of resolving"
+                    )
+                row_obl = live_state
+            if row_obl == "pending":
+                raise ExecutionError(
+                    f"occurrence {request.occurrence_id!r} is still pending; dispatch it first"
+                )
+            if row_obl in {"settled", "no_changes", "reviewed", "closed"}:
+                return LineDispatchResult(
+                    items=(
+                        LineDispatchItem(
+                            occurrence_id=request.occurrence_id,
+                            status="admitted" if row_disp == "admitted" else "rejected",
+                            run_id=row_run_id,
+                            obligation_state=cast(LineObligationState, row_obl),
+                            proposal_id=row_pid,
+                            detail=f"Obligation is already closed ({row_obl}).",
+                        ),
+                    )
+                )
+            with store.locked() as conn:
+                store.append(
+                    conn,
+                    "obligation_updated",
+                    {
+                        "line_id": identity,
+                        "epoch": row_epoch,
+                        "occurrence_id": request.occurrence_id,
+                        "run_id": row_run_id,
+                        "proposal_id": row_pid,
+                        "obligation_state": "reviewed",
+                        "gate_code": "reviewed",
+                        "repair": note,
+                    },
+                    actor=actor,
+                    now=now,
+                )
+        return LineDispatchResult(
+            items=(
+                LineDispatchItem(
+                    occurrence_id=request.occurrence_id,
+                    status="admitted" if row_disp == "admitted" else "rejected",
+                    run_id=row_run_id,
+                    obligation_state="reviewed",
+                    proposal_id=row_pid,
+                    detail=note,
+                ),
+            )
+        )
     with store.locked() as conn:
         sql = "SELECT payload FROM pending WHERE line_id=?"
         args: list[Any] = [identity]
@@ -1639,6 +2513,7 @@ def service_dispatch_line(
                 None,
             )
             run_id, detail = (prior.run_id if prior else None), None
+            executed_state: ProcedureRunStateV2 | None = None
             if prior is None:
                 current_coordinate = instance.accepted_coordinate()
                 current = _accepted_line_by_reference(
@@ -1737,7 +2612,9 @@ def service_dispatch_line(
                             expected_line_artifact_digest=data["line_artifact_digest"],
                             expected_trigger_artifact_digest=data.get("trigger_artifact_digest"),
                             expected_trigger_pins=pinned_trigger_pins,
+                            allow_backfill=bool(data.get("backfill", False)),
                         )
+                        executed_state = result
                         # The journal, not the execution response, establishes admission.
                         admitted = next(
                             iter(
@@ -1791,6 +2668,50 @@ def service_dispatch_line(
                     finally:
                         if gate is not None:
                             LINE_ARM_ADMISSION_GATE.reset(gate)
+            obligation_state: LineObligationState | None = None
+            proposal_id: str | None = None
+            gate_code: str | None = None
+            repair_text: str | None = None
+            written_coordinate: str | None = None
+            gate_outcome: GateOutcome | None = None
+            if run_id is not None:
+                (
+                    obligation_state,
+                    proposal_id,
+                    gate_code,
+                    repair_text,
+                    written_coordinate,
+                    gate_outcome,
+                ) = _obligation_from_run_id(
+                    instance,
+                    run_id,
+                    run_state=(
+                        executed_state
+                        if executed_state is not None and executed_state.run_id == run_id
+                        else None
+                    ),
+                )
+            elif status == "rejected":
+                obligation_state = "review_required"
+                gate_code = refusal.code if refusal is not None else "dispatch_rejected"
+                served_repair = (
+                    _format_served_repair(refusal.repair) if refusal is not None else None
+                )
+                repair_text = (
+                    served_repair or detail or (refusal.message if refusal is not None else None)
+                )
+                gate_outcome = GateOutcome(
+                    status="review_required",
+                    cause="policy_refusal",
+                    code=gate_code,
+                    message=detail,
+                    repair=repair_text,
+                    retryable=False,
+                )
+            elif status == "superseded":
+                obligation_state = "closed"
+            else:
+                obligation_state = "pending"
             with store.locked() as conn:
                 if run_id is not None:
                     store.append(
@@ -1801,6 +2722,11 @@ def service_dispatch_line(
                             epoch=epoch,
                             occurrence_id=occurrence.occurrence_id,
                             run_id=run_id,
+                            obligation_state=obligation_state or "settled",
+                            proposal_id=proposal_id,
+                            gate_code=gate_code,
+                            repair=repair_text,
+                            written_coordinate=written_coordinate,
                         ),
                         actor=actor,
                         now=now,
@@ -1815,6 +2741,8 @@ def service_dispatch_line(
                             occurrence_id=occurrence.occurrence_id,
                             detail=detail,
                             status=status,
+                            gate_code=gate_code,
+                            repair=repair_text,
                             refusal=refusal.model_dump(mode="json") if refusal else None,
                         ),
                         actor=actor,
@@ -1827,6 +2755,10 @@ def service_dispatch_line(
                     run_id=run_id,
                     detail=detail,
                     refusal=refusal,
+                    obligation_state=obligation_state,
+                    proposal_id=proposal_id,
+                    written_coordinate=written_coordinate,
+                    gate_outcome=gate_outcome,
                 )
             )
     return LineDispatchResult(items=tuple(results), cursor=page_cursor)

@@ -58,7 +58,14 @@ from cruxible_client.contracts.provider_installation import (
     ProviderRetireRequest,
     ProviderRetireResult,
 )
+from cruxible_client.contracts.repin import RepinOutcome, RepinRequest
 from cruxible_client.contracts.runbooks import RunbookPreview, RunbookRunResult
+from cruxible_client.contracts.sources import (
+    SourceCaptureAdmissionRequest,
+    SourceCaptureAdmissionResult,
+    SourceClass,
+    SourceListResponse,
+)
 from cruxible_client.contracts.uploads import (
     CaptureUploadCompleteRequest,
     CaptureUploadCompleteResult,
@@ -77,6 +84,7 @@ from cruxible_core.runtime import playbill_api
 from cruxible_core.runtime.admission import FLOOR_ADMISSION
 from cruxible_core.server.config import resolve_server_settings
 from cruxible_core.server.playbill_request_models import (
+    ActivateProposalRequest,
     ApprovalChallengeRequest,
     ApprovalRequest,
     AuditRequest,
@@ -337,6 +345,58 @@ def capture_upload_complete(
 
 
 @router.post(
+    "/{instance_id}/uploads/{upload_id}/complete-cas", response_model=contracts.CasObjectResult
+)
+def capture_upload_complete_cas(instance_id: str, upload_id: str) -> contracts.CasObjectResult:
+    return playbill_api.playbill_capture_upload_complete_cas(
+        resolve_server_instance_id(instance_id), upload_id
+    )
+
+
+@router.get("/{instance_id}/sources", response_model=SourceListResponse)
+def list_sources(
+    instance_id: str,
+    source_class: SourceClass | None = None,
+    include_retired: bool = False,
+    cited_only: bool = False,
+    source_id: str | None = None,
+    root: str | None = None,
+    path: str | None = None,
+    after: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 200,
+    at: str | None = None,
+) -> SourceListResponse:
+    return playbill_api.playbill_list_sources(
+        resolve_server_instance_id(instance_id),
+        source_class=source_class,
+        include_retired=include_retired,
+        cited_only=cited_only,
+        source_id=source_id,
+        root=root,
+        path=path,
+        after=after,
+        limit=limit,
+        at=at,
+    )
+
+
+@router.post(
+    "/{instance_id}/sources/{source_id}/admit-capture",
+    response_model=SourceCaptureAdmissionResult,
+)
+def admit_source_capture(
+    instance_id: str,
+    source_id: str,
+    req: SourceCaptureAdmissionRequest,
+) -> SourceCaptureAdmissionResult:
+    return playbill_api.playbill_admit_source_capture(
+        resolve_server_instance_id(instance_id),
+        source_id,
+        req,
+    )
+
+
+@router.post(
     "/{instance_id}/documents/proposals",
     response_model=contracts.ProposalInspection,
 )
@@ -463,6 +523,7 @@ def orient(
             "vocabulary_file then says how many definitions it is behind."
         ),
     ),
+    full_ids: bool = Query(default=False),
 ) -> contracts.OrientResult:
     coordinate = _coordinate(git_oid, semantic_root, generation_root, compiler_digest)
     if at is not None and coordinate is not None:
@@ -478,6 +539,7 @@ def orient(
         surface=surface,
         caller_tools=None if caller_tools is None else tuple(name for name in caller_tools if name),
         vocabulary_at=vocabulary_at,
+        full_ids=full_ids,
     )
 
 
@@ -593,6 +655,8 @@ def review_proposal(
         changes_from=req.changes_from,
         definitions_from=req.definitions_from,
         groups=req.groups,
+        include_changes=req.include_changes,
+        include_blast_radius=req.include_blast_radius,
         workspace_observation=(
             None
             if req.workspace_observation is None
@@ -618,6 +682,7 @@ def prepare_approval(
         signer_id=req.signer_id,
         include_body=req.include_body,
         reviewed_candidate_digest=req.reviewed_candidate_digest,
+        workspace_observation=req.workspace_observation,
     )
 
 
@@ -642,6 +707,7 @@ def submit_approval(
         attestation=req.attestation,
         hold=req.hold,
         reviewed_candidate_digest=req.reviewed_candidate_digest,
+        workspace_observation=req.workspace_observation,
     )
 
 
@@ -652,8 +718,13 @@ def submit_approval(
 def activate_proposal(
     instance_id: str,
     proposal_id: str,
+    req: Annotated[ActivateProposalRequest | None, Body()] = None,
 ) -> contracts.ProposalActivationResult:
-    return playbill_api.playbill_activate(resolve_server_instance_id(instance_id), proposal_id)
+    return playbill_api.playbill_activate(
+        resolve_server_instance_id(instance_id),
+        proposal_id,
+        workspace_observation=None if req is None else req.workspace_observation,
+    )
 
 
 @router.post("/{instance_id}/captures/read", response_model=CaptureRead)
@@ -1064,6 +1135,12 @@ def write(instance_id: str, req: WriteRequest) -> WriteOutcome:
     return playbill_api.playbill_write(resolve_server_instance_id(instance_id), request=req)
 
 
+@router.post("/{instance_id}/repin", response_model=RepinOutcome)
+def repin(instance_id: str, req: RepinRequest) -> RepinOutcome:
+    """Re-pin stale based-on Claims onto current upstream versions."""
+    return playbill_api.playbill_repin(resolve_server_instance_id(instance_id), request=req)
+
+
 @router.post("/{instance_id}/claims/backings", response_model=ClaimBackingsResult)
 def read_claim_backings(instance_id: str, req: ClaimBackingsRequest) -> ClaimBackingsResult:
     return playbill_api.playbill_read_claim_backings(
@@ -1388,6 +1465,7 @@ def resolve_coverage(
         at=req.at,
         budget=req.budget,
         scan_budget=req.scan_budget,
+        only_observed_sources=req.only_observed_sources,
     )
 
 

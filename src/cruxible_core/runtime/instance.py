@@ -12,8 +12,9 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import Context, ContextVar
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -203,6 +204,7 @@ from cruxible_core.storage.cas import (
     ContentAddressedBodyStore,
     DryRunBodyStore,
     dry_run_held_bodies,
+    dry_run_virtual_sizes,
 )
 from cruxible_core.storage.preview_fence import is_previewing, refuse_write_while_previewing
 from cruxible_core.storage.read_positions import unpositioned_operation
@@ -358,6 +360,17 @@ def _record_source_binding(
     return "adapter", source
 
 
+@dataclass
+class _CoverageObservationReceipt:
+    """Single-use server record proving a coverage scan verified source commitments."""
+
+    coordinate_oid: str
+    epoch: int
+    verified_sources: dict[str, tuple[str, frozenset[tuple[str, int]]]]
+    consumed: bool = False
+    reserved_by: str | None = None
+
+
 class PlaybillInstance:
     """A verified opt-in Cruxible substrate rooted outside agent workspaces."""
 
@@ -401,6 +414,10 @@ class PlaybillInstance:
         self.claim_law_memo: BoundedCache[bytes] = self.derived.memo(
             "claim-law-evidence", max_entries=65536, max_bytes=64 * 1024 * 1024
         )
+        # Accepted QueryVocabulary per immutable accepted coordinate.
+        self.query_vocabulary_memo: BoundedCache[object] = self.derived.memo(
+            "query-vocabulary", max_entries=16, max_bytes=16 * 1024 * 1024
+        )
         self.prepared_evaluations = PreparedEvaluationAdapter(
             self.derived, fact_inputs=self.query_fact_inputs
         )
@@ -439,9 +456,12 @@ class PlaybillInstance:
         self._consumption_folded_on: date | None = None
         # Projection eviction: the cutoff sequence already applied (None until
         # the first pass in this process). A piece at or before it that a
-        # handle here held is tried again when the hold is released.
+        # handle here held is tried again when the hold is released; one found
+        # held outside this process (such as a transient fork->exec window)
+        # gets one deferred retry on the next acceptance before waiting for open.
         self._eviction_lock = threading.Lock()
         self._evicted_through: int | None = None
+        self._held_elsewhere: dict[str, tuple[int, int]] = {}
         # Retired accepted candidates rebuilt from their records, by digest.
         self._settled_candidates: dict[str, SettledCandidate] = {}
         self._quiet_checkpoints: QuietCheckpointWriter | None = None
@@ -467,6 +487,208 @@ class PlaybillInstance:
             AcceptedGenerationLocation, GenerationRecordFacts
         ] = OrderedDict()
         self._verified_record_source = _record_source_binding(self.blob_at, self)
+        # Single-use coverage observation receipts for workspace-backed repin
+        # planning and settlement, keyed by opaque server-minted token.
+        # _coverage_observation_lock is a strict leaf lock (never acquires any
+        # other instance/ledger lock) so approval publication can serialize
+        # epoch bumps and approval writes against concurrent receipt issuance
+        # without introducing lock-order cycles.
+        self._coverage_observation_lock = threading.RLock()
+        self._coverage_observation_epoch: int = 0
+        self._evicted_min_observation_epoch: int = 0
+        self._coverage_observations: OrderedDict[str, _CoverageObservationReceipt] = OrderedDict()
+        self._proposal_min_observation_epochs: OrderedDict[str, int] = OrderedDict()
+
+    @contextmanager
+    def coverage_observation_barrier(self) -> Iterator[None]:
+        """Serialize coverage receipt issuance with proposal epoch bump and approval write."""
+
+        with self._coverage_observation_lock:
+            yield
+
+    _MAX_UNRESERVED_COVERAGE_OBSERVATIONS = 512
+
+    def _trim_coverage_observations_locked(self) -> None:
+        """Bound unreserved and consumed receipts to 512 without evicting active reservations.
+
+        Active in-flight reservations (``reserved_by is not None and not consumed``)
+        are pinned for their request's lifetime and do not shrink the 512-slot
+        unreserved receipt window, so high reservation concurrency cannot cause
+        newly minted receipts (513, 514, ...) to evict one another before callers
+        reserve them. Consumed entries are reclaimed before live unreserved entries.
+        """
+
+        if len(self._coverage_observations) <= self._MAX_UNRESERVED_COVERAGE_OBSERVATIONS:
+            return
+        non_reserved = sum(
+            1
+            for entry in self._coverage_observations.values()
+            if entry.consumed or entry.reserved_by is None
+        )
+        while non_reserved > self._MAX_UNRESERVED_COVERAGE_OBSERVATIONS:
+            evict_key = next(
+                (key for key, entry in self._coverage_observations.items() if entry.consumed),
+                None,
+            )
+            if evict_key is None:
+                evict_key = next(
+                    (
+                        key
+                        for key, entry in self._coverage_observations.items()
+                        if entry.reserved_by is None
+                    ),
+                    None,
+                )
+            if evict_key is None:
+                break
+            del self._coverage_observations[evict_key]
+            non_reserved -= 1
+
+    def record_coverage_observation(
+        self,
+        *,
+        coordinate_oid: str,
+        verified_sources: Mapping[str, tuple[str, frozenset[tuple[str, int]]]],
+    ) -> str:
+        """Mint one single-use receipt binding a coverage scan to its coordinate and digests."""
+
+        with self._coverage_observation_lock:
+            self._coverage_observation_epoch += 1
+            epoch = self._coverage_observation_epoch
+            token = secrets.token_hex(16)
+            self._coverage_observations[token] = _CoverageObservationReceipt(
+                coordinate_oid=coordinate_oid,
+                epoch=epoch,
+                verified_sources=dict(verified_sources),
+            )
+            self._trim_coverage_observations_locked()
+            return token
+
+    def mark_repin_proposal_epoch(self, proposal_id: str) -> int:
+        """Advance the minimum observation epoch required to settle or land ``proposal_id``."""
+
+        with self._coverage_observation_lock:
+            self._coverage_observation_epoch += 1
+            epoch = self._coverage_observation_epoch
+            self._proposal_min_observation_epochs[proposal_id] = epoch
+            self._proposal_min_observation_epochs.move_to_end(proposal_id)
+            while len(self._proposal_min_observation_epochs) > 1024:
+                _old_pid, old_epoch = self._proposal_min_observation_epochs.popitem(last=False)
+                if old_epoch > self._evicted_min_observation_epoch:
+                    self._evicted_min_observation_epoch = old_epoch
+            return epoch
+
+    def verify_coverage_observation_receipt(
+        self,
+        token: str | None,
+        *,
+        coordinate_oid: str,
+        required_commitments: Mapping[str, tuple[str, set[tuple[str, int]]]],
+        proposal_id: str | None = None,
+        allow_same_request_token: str | None = None,
+        request_id: str | None = None,
+    ) -> tuple[bool, str | None]:
+        """Verify and atomically reserve ``token`` for one request covering all sources."""
+
+        with self._coverage_observation_lock:
+            if not token:
+                return (
+                    False,
+                    "workspace_observation is missing a server-issued coverage "
+                    "observation_receipt.",
+                )
+            entry = self._coverage_observations.get(token)
+            if entry is None:
+                return (
+                    False,
+                    "workspace_observation carries an unknown or expired observation_receipt; "
+                    "run a fresh coverage observation.",
+                )
+            if entry.consumed:
+                return (
+                    False,
+                    "workspace_observation observation_receipt has already been consumed; "
+                    "run a fresh coverage observation.",
+                )
+            if entry.reserved_by is not None and (
+                request_id is None or entry.reserved_by != request_id
+            ):
+                return (
+                    False,
+                    "workspace_observation observation_receipt is already in use by another "
+                    "request; run a fresh coverage observation.",
+                )
+            if entry.coordinate_oid != coordinate_oid:
+                return (
+                    False,
+                    "workspace_observation observation_receipt was issued for a different "
+                    "accepted head; run a fresh coverage observation.",
+                )
+            same_request_override = (
+                allow_same_request_token is not None
+                and token == allow_same_request_token
+                and (request_id is None or entry.reserved_by in (None, request_id))
+            )
+            if proposal_id is not None and not same_request_override:
+                min_epoch = self._proposal_min_observation_epochs.get(
+                    proposal_id, self._evicted_min_observation_epoch
+                )
+                if entry.epoch < min_epoch:
+                    return (
+                        False,
+                        "workspace_observation observation_receipt predates the current "
+                        "repin proposal state; run a fresh coverage observation.",
+                    )
+            for source_id, (expected_source_digest, needed_pairs) in required_commitments.items():
+                recorded = entry.verified_sources.get(source_id)
+                if recorded is None:
+                    return (
+                        False,
+                        f"workspace_observation observation_receipt did not verify workspace "
+                        f"source {source_id!r}.",
+                    )
+                recorded_digest, recorded_commitments = recorded
+                if recorded_digest != expected_source_digest:
+                    return (
+                        False,
+                        f"workspace_observation source digest for {source_id!r} disagrees "
+                        "with the server coverage receipt.",
+                    )
+                if not needed_pairs.issubset(recorded_commitments):
+                    return (
+                        False,
+                        f"workspace_observation commitment proofs for {source_id!r} disagree "
+                        "with the server coverage receipt.",
+                    )
+            if request_id is not None:
+                entry.reserved_by = request_id
+            else:
+                entry.consumed = True
+            return True, None
+
+    def consume_coverage_observation_receipt(
+        self,
+        token: str | None,
+        *,
+        request_id: str | None = None,
+    ) -> None:
+        """Mark one coverage observation receipt consumed so it cannot be replayed."""
+
+        if not token:
+            return
+        with self._coverage_observation_lock:
+            entry = self._coverage_observations.get(token)
+            if entry is None:
+                return
+            if (
+                request_id is not None
+                and entry.reserved_by is not None
+                and entry.reserved_by != request_id
+            ):
+                return
+            entry.consumed = True
+            entry.reserved_by = None
+            self._trim_coverage_observations_locked()
 
     @staticmethod
     def _accepted_query_facts(
@@ -1015,7 +1237,10 @@ class PlaybillInstance:
         held = dry_run_held_bodies()
         if held is None:
             return store
-        return cast(ContentAddressedBodyStore, DryRunBodyStore(store, held))
+        return cast(
+            ContentAddressedBodyStore,
+            DryRunBodyStore(store, held, virtual_sizes=dry_run_virtual_sizes()),
+        )
 
     def _disk_body_store(self) -> ContentAddressedBodyStore:
         paths = self._validated_paths(self.root, self.descriptor.storage)
@@ -2217,13 +2442,14 @@ class PlaybillInstance:
             ClaimAttestationEvidenceStore,
         )
 
-        if self._claim_attestation_store is None:
-            paths = self._validated_paths(self.root, self.descriptor.storage)
-            self._claim_attestation_store = ClaimAttestationEvidenceStore(
-                paths["exhaust"],
-                instance_id=self.descriptor.instance_id,
-            )
-        return self._claim_attestation_store
+        with self._state_lock:
+            if self._claim_attestation_store is None:
+                paths = self._validated_paths(self.root, self.descriptor.storage)
+                self._claim_attestation_store = ClaimAttestationEvidenceStore(
+                    paths["exhaust"],
+                    instance_id=self.descriptor.instance_id,
+                )
+            return self._claim_attestation_store
 
     def accepted_history(self) -> tuple[RecoveredGeneration, ...]:
         """Return genesis-rooted history verified by acceptance or replay.
@@ -2891,13 +3117,16 @@ class PlaybillInstance:
         activation and at open.
         """
 
-        with self._state_lock:
-            recovered = self._recovered
-        cutoff = recovered.head.sequence - max(self.retention.generations, 2)
         directory = self._validated_paths(self.root, self.descriptor.storage)["projections"]
         evicted: list[str] = []
         freed: list[int] = []
         with self._eviction_lock, retention_lock(directory):
+            # Snapshot head inside _eviction_lock so concurrent eviction passes
+            # never observe a stale cutoff after a newer pass already advanced it.
+            with self._state_lock:
+                recovered = self._recovered
+            head_sequence = recovered.head.sequence
+            cutoff = head_sequence - max(self.retention.generations, 2)
             first_pass = self._evicted_through is None
             if self._evicted_through is None:
                 candidates = self._listed_beyond(directory, recovered, cutoff)
@@ -2908,8 +3137,14 @@ class PlaybillInstance:
                     )
                     for sequence in range(max(self._evicted_through + 1, 0), cutoff + 1)
                 }
-            for name, sequence in released_pieces(directory).items():
+            for name, sequence in released_pieces(directory, through=cutoff).items():
                 candidates.setdefault(name, sequence)
+            retried_elsewhere: set[str] = set()
+            for name, (sequence, retry_at) in list(self._held_elsewhere.items()):
+                if retry_at <= head_sequence and sequence <= cutoff:
+                    del self._held_elsewhere[name]
+                    retried_elsewhere.add(name)
+                    candidates.setdefault(name, sequence)
             due = [(name, sequence) for name, sequence in candidates.items() if sequence <= cutoff]
             # The open's directory pass is the one that can find a backlog (an
             # instance that last ran an earlier release, say): it says so.
@@ -2925,9 +3160,14 @@ class PlaybillInstance:
             with progress as step:
                 for name, sequence in due:
                     # "waiting": its release here makes it a candidate again;
-                    # "held_elsewhere": the next open's directory pass retries it.
-                    if evict_or_wait(directory, name, sequence, freed=freed) == "evicted":
+                    # "held_elsewhere": gets one deferred retry on a later
+                    # acceptance (clearing transient fork->exec holds), and if
+                    # still held outside this process waits for the next open.
+                    outcome = evict_or_wait(directory, name, sequence, freed=freed)
+                    if outcome == "evicted":
                         evicted.append(name)
+                    elif outcome == "held_elsewhere" and name not in retried_elsewhere:
+                        self._held_elsewhere[name] = (sequence, head_sequence + 1)
                 if step is not None:
                     step.set(evicted=len(evicted), freed_bytes=sum(freed))
             if self._evicted_through is None or cutoff > self._evicted_through:
@@ -3178,6 +3418,8 @@ class PlaybillInstance:
         mandate_digest: str | None = None,
         admitted: AdmittedEvaluation | None = None,
         accepting_admission: AcceptingAdmission | None = None,
+        commit_guard: Callable[[AcceptedProjectionCoordinate], AbstractContextManager[None]]
+        | None = None,
     ) -> ActivationResult:
         """Publish one owned preparation and install its verified successor state.
 
@@ -3187,6 +3429,9 @@ class PlaybillInstance:
         """
         with self._state_lock, self._ledger.generation_attempt():
             previous = self._recovered
+            if commit_guard is not None and previous.coordinate == base:
+                with commit_guard(base):
+                    pass
             bundle = self.prepare_generation(
                 base=base,
                 candidate_tree=candidate_tree,
@@ -3277,7 +3522,13 @@ class PlaybillInstance:
 
             try:
                 projection = publisher.prebuild(bundle, base=base)
-                activated = publisher.activate(bundle, projection, base=base, on_completed=install)
+                activated = publisher.activate(
+                    bundle,
+                    projection,
+                    base=base,
+                    commit_guard=(None if commit_guard is None else lambda: commit_guard(base)),
+                    on_completed=install,
+                )
             except Exception:
                 # Main may have moved before a post-CAS publication failure.
                 # Repair from authority, never install a partially published

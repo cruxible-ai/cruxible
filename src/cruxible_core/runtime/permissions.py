@@ -195,6 +195,7 @@ RUNTIME_OPERATION_PERMISSIONS: dict[str, PermissionMode] = {
     "cruxible_host_workspace_registration": PermissionMode.READ_ONLY,
     "cruxible_host_show": PermissionMode.READ_ONLY,
     "cruxible_read": PermissionMode.READ_ONLY,
+    "cruxible_repin": PermissionMode.GOVERNED_WRITE,
     "cruxible_propose": PermissionMode.GOVERNED_WRITE,
     "cruxible_body_read": PermissionMode.READ_ONLY,
     "cruxible_ledger_set_mirror": PermissionMode.ADMIN,

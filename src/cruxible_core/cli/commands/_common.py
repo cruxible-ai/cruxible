@@ -14,9 +14,6 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import click
 
-import cruxible_client.compatibility as client_compatibility
-from cruxible_client import CruxibleClient
-from cruxible_client.transport.lifecycle import DaemonLifecycleClient
 from cruxible_core.cli.context import (
     CliContextState,
     clear_cli_context,
@@ -29,7 +26,50 @@ from cruxible_core.cli.handles import human_text
 from cruxible_core.server.config import get_runtime_bearer_token
 
 if TYPE_CHECKING:
+    from cruxible_client import CruxibleClient
+    from cruxible_client.transport.lifecycle import DaemonLifecycleClient
     from cruxible_core.server.bootstrap_secret import LocalOperatorKey
+
+
+def _cruxible_client_cls() -> type[CruxibleClient]:
+    cached = globals().get("CruxibleClient")
+    if cached is not None:
+        return cast("type[CruxibleClient]", cached)
+    from cruxible_client import CruxibleClient as cls
+
+    globals()["CruxibleClient"] = cls
+    return cls
+
+
+def _lifecycle_client_cls() -> type[DaemonLifecycleClient]:
+    cached = globals().get("DaemonLifecycleClient")
+    if cached is not None:
+        return cast("type[DaemonLifecycleClient]", cached)
+    from cruxible_client.transport.lifecycle import DaemonLifecycleClient as cls
+
+    globals()["DaemonLifecycleClient"] = cls
+    return cls
+
+
+def _client_compatibility() -> Any:
+    cached = globals().get("client_compatibility")
+    if cached is not None:
+        return cached
+    import cruxible_client.compatibility as mod
+
+    globals()["client_compatibility"] = mod
+    return mod
+
+
+def __getattr__(name: str) -> Any:
+    if name == "CruxibleClient":
+        return _cruxible_client_cls()
+    if name == "DaemonLifecycleClient":
+        return _lifecycle_client_cls()
+    if name == "client_compatibility":
+        return _client_compatibility()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 LocalResultT = TypeVar("LocalResultT")
 RemoteResultT = TypeVar("RemoteResultT")
@@ -177,6 +217,38 @@ def _can_confirm() -> bool:
     return sys.stdin.isatty() and sys.stderr.isatty()
 
 
+#: Commands decorated with ``change_control_options`` that commit directly by default.
+_DIRECT_COMMIT_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
+    {
+        ("line", "enable"),
+        ("line", "disable"),
+        ("proposal", "readmit"),
+        ("proposal", "withdraw"),
+        ("proposal", "reject"),
+        ("provider", "install"),
+        ("ledger", "publish"),
+        ("host", "create"),
+        ("workspace", "attach"),
+        ("workspace", "detach"),
+        ("credential", "mint"),
+        ("credential", "claim-bootstrap"),
+        ("credential", "recover-admin"),
+        ("block", "depublish"),
+        ("block", "detach"),
+    }
+)
+
+
+def _ctx_command_path(ctx: click.Context) -> tuple[str, ...]:
+    names: list[str] = []
+    current: click.Context | None = ctx
+    while current is not None and current.parent is not None:
+        if current.command.name:
+            names.append(current.command.name)
+        current = current.parent
+    return tuple(reversed(names))
+
+
 def change_control_options(fn: Callable[..., Any]) -> Callable[..., Any]:
     """``--dry-run/--commit``, ``--at`` and ``--yes``: the R12 change control on every change.
 
@@ -200,16 +272,25 @@ def change_control_options(fn: Callable[..., Any]) -> Callable[..., Any]:
         if yes and kwargs.get("dry_run") is False:
             # --commit already commits without a preview to confirm: --yes adds nothing.
             yes = False
+        ctx = click.get_current_context()
         if yes and output_json:
+            path = _ctx_command_path(ctx)
+            cmd = " ".join(("cruxible", *path)) if path else "cruxible"
+            if path in _DIRECT_COMMIT_COMMANDS:
+                raise click.UsageError(
+                    f"--yes only confirms commands that preview by default; `{cmd}` commits "
+                    "directly and cannot be combined with --json.\n"
+                    f"Repair: rerun `{cmd}` without --yes (use --json alone or --commit --json)"
+                )
             raise click.UsageError(
-                "--yes renders the preview and then commits it; with --json, commit the "
-                "preview with --commit --at OID"
+                "--yes renders a human preview and then commits it, so it cannot be combined "
+                "with --json.\n"
+                f"Repair: preview with `{cmd} --json`, then commit with `--commit --at OID --json`"
             )
         if yes and kwargs.get("dry_run") is not None:
             raise click.UsageError(
                 "--yes commits a change that previews by default; drop --dry-run"
             )
-        ctx = click.get_current_context()
         offer = kwargs.get("dry_run") is None and not output_json
         offer = offer and (yes or _interactive_terminal())
         ctx.meta[_COMMIT_OFFER_KEY] = offer
@@ -286,6 +367,35 @@ def echo_preview_next(status: str, coordinate: Any) -> None:
 #: Change-control parameters the follow-up command spells itself.
 _CHANGE_CONTROL_PARAMS = frozenset({"dry_run", "at", "yes", "output_json"})
 
+_RERUN_ROOT_SELECTORS = (
+    ("server_url", "--server-url"),
+    ("server_socket", "--server-socket"),
+    ("instance_id", "--instance-id"),
+    ("principal_id", "--principal-id"),
+    ("env_file", "--env-file"),
+)
+
+
+def _rerun_selectors() -> list[str]:
+    """The non-secret root selectors given on this command line, as argv tokens."""
+
+    ctx = click.get_current_context(silent=True)
+    if ctx is None:
+        return []
+    root = ctx.find_root()
+    argv: list[str] = []
+    for name, flag in _RERUN_ROOT_SELECTORS:
+        if root.get_parameter_source(name) != click.core.ParameterSource.COMMANDLINE:
+            continue
+        value = root.params.get(name)
+        if value not in (None, ""):
+            argv.extend([flag, str(value)])
+    if root.get_parameter_source(
+        "no_workspace"
+    ) == click.core.ParameterSource.COMMANDLINE and root.params.get("no_workspace"):
+        argv.append("--no-workspace")
+    return argv
+
 
 def commit_command(pin: str) -> str | None:
     """This invocation as the exact command that commits its preview at ``pin``.
@@ -299,7 +409,6 @@ def commit_command(pin: str) -> str | None:
     ctx = click.get_current_context(silent=True)
     if ctx is None:
         return None
-    from cruxible_core.cli.commands.playbill import _rerun_selectors
 
     chain: list[click.Context] = []
     node: click.Context | None = ctx
@@ -493,22 +602,23 @@ def _get_client() -> CruxibleClient | None:
     refused = obj.get("folder_identity_refused")
     if refused is not None:
         raise refused
+    client_cls = _cruxible_client_cls()
     client = obj.get("_client")
-    if isinstance(client, CruxibleClient):
+    if isinstance(client, client_cls):
         if obj.get("_client_principal_id") == obj.get("principal_id"):
             return client
         # The command now acts as another principal (init retargeted to another
         # folder): a client never carries the previous one's identity.
         client.close()
         obj.pop("_client", None)
-    client = CruxibleClient(
+    client = client_cls(
         base_url=server_url,
         socket_path=server_socket,
         token=get_runtime_bearer_token(),
         principal_id=obj.get("principal_id"),
     )
     try:
-        client_compatibility.check_daemon_compatibility(client)
+        _client_compatibility().check_daemon_compatibility(client)
         _verify_folder_identity(obj, client)
     except Exception:
         client.close()
@@ -584,8 +694,9 @@ def _get_lifecycle_client(state_root: Path | None = None) -> DaemonLifecycleClie
     server_socket = obj.get("server_socket")
     if not server_url and not server_socket:
         return None
+    lifecycle_cls = _lifecycle_client_cls()
     client = obj.get("_lifecycle_client")
-    if isinstance(client, DaemonLifecycleClient):
+    if isinstance(client, lifecycle_cls):
         return client
     token = get_runtime_bearer_token()
     key = (
@@ -595,7 +706,7 @@ def _get_lifecycle_client(state_root: Path | None = None) -> DaemonLifecycleClie
             server_url=server_url, server_socket=server_socket, state_root=state_root
         )
     )
-    client = DaemonLifecycleClient(
+    client = lifecycle_cls(
         base_url=server_url,
         socket_path=server_socket,
         token=token,

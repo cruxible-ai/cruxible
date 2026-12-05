@@ -249,13 +249,17 @@ def _validate_absence_bindings(
         found = instance.blob_at(admission.bound_coordinate.git_oid, path)
         return None if found is None else parse_contract(found, path=path)
 
-    extracting: ExtractNode | None
-    try:
-        extracting = extract_specs(nodes, kind_of, row_of)(
-            absence_enumeration(node, {getattr(n, "as_", None): n for n in nodes})
-        )
-    except (ClaimsTypingRefused, ValueError):
-        extracting = None
+    aliases_by_name = {getattr(n, "as_", None): n for n in nodes}
+    spec_resolver = extract_specs(nodes, kind_of, row_of)
+    flat_templates = node.flat_claims()
+    extract_by_group: dict[str, ExtractNode | None] = {}
+    for group in node.target_groups():
+        try:
+            extract_by_group[group.name] = spec_resolver(
+                absence_enumeration(group, aliases_by_name)
+            )
+        except (ClaimsTypingRefused, ValueError):
+            extract_by_group[group.name] = None
     for item, change, receipt in selected:
         witness = (
             change.witness
@@ -277,9 +281,11 @@ def _validate_absence_bindings(
             or receipt.node_id != request.node_id
             or witness.capture != evidence.get(item.item_key)
             or witness.expect_coordinate != admission.accepted_coordinate
-            or receipt.template >= len(node.claims)
+            or receipt.template >= len(flat_templates)
         ):
             refuse()
+        group, _local_index, mapping = flat_templates[receipt.template]
+        extracting = extract_by_group.get(group.name)
         if (
             extracting is None
             or witness.extract_spec != _receipt_extract_digest(extracting)
@@ -291,7 +297,6 @@ def _validate_absence_bindings(
             )
         ):
             refuse()
-        mapping = node.claims[receipt.template]
         if mapping.when_absent not in {"mirror", "inverse"} or (
             # mirror only retires; only inverse writes or re-observes an inverse.
             mapping.when_absent == "mirror" and not isinstance(change, CoreRetirementChange)

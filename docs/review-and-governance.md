@@ -57,7 +57,7 @@ Values (2):
   add catalog.part/bp-2210 replaces: catalog.part/bp-1142  [CLM-6952e393f1cbf0b55c19a8f31b0ba7b0; verdict supported; role observation]
     cites CAP-a7886657755c catalogs/acme.md#Replaces bp-1142.
       | Replaces bp-1142.
-Stored fields grouped by kind: --json. Every member's artifact and delta: --detail
+Stored fields grouped by kind: --json --include-groups. Every member's artifact and delta: --detail
 ~~~
 
 When the candidate needs approvals, a line after the tier names them
@@ -90,7 +90,9 @@ Definitions (1):
 A page shows up to 10 value changes and 20 definitions. A longer proposal
 ends with `More values: --changes-from N` or `More definitions:
 --definitions-from N`, plus counts by kind and field for the values not shown.
-`--json` adds the stored fields grouped by kind, and `--detail` is the full
+`--json` emits a compact summary (counts, candidate digest, definitions,
+governance, and blast-radius counts; add `--include-changes`, `--include-groups`,
+`--include-blast-radius`, or `--expand all` to expand omitted lists), and `--detail` is the full
 review of every member's artifact and delta. When a proposed Claim cites a
 Capture the reader may not read, the summary is withheld: it keeps each
 change's op, Subject and field and each definition's kind, name and action,
@@ -466,7 +468,7 @@ graduation.
 ## Reviewing with Git
 
 The ledger is a Git repository, so review can use the tools you already have.
-Beside the reviewer's view above, `proposal review --json` carries the stored
+Beside the reviewer's view above, `proposal review --json --include-groups` carries the stored
 fields grouped by Subject kind and exact template: shared values appear once,
 and rows show the before and after fields that vary. Page groups with
 `--summary-after`, or a group's rows with `--summary-group` and `--rows-after`.

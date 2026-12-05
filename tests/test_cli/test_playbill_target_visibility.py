@@ -58,6 +58,7 @@ EXPECTED_MUTATING_COMMAND_TARGETS = {
     ("add",): "active",
     ("retire",): "active",
     ("rebind",): "active",
+    ("repin",): "active",
     ("write",): "active",
     ("claim", "attest"): "active",
     ("prediction", "propose"): "active",
@@ -841,7 +842,7 @@ def test_the_world_stub_leaf_is_a_read_and_stays_out_of_the_mutating_inventory(
     assert result.exit_code == 0, result.output
     assert result.stderr == ""
     assert result.stdout.startswith("# playbill-world-stub-v2:")
-    assert "class _W_sec__vuln__severity(ClaimTypeRef):" in result.stdout
+    assert "class _W_sec__vuln__severity(_ClaimType):" in result.stdout
     # The leaf reaches the client through the client package's own sanctioned
     # entry point, not through a private constructor.
     assert render_world_stub_for is playbill_commands.render_world_stub_for

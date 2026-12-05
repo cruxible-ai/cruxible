@@ -206,7 +206,9 @@ def test_the_runtime_get_passes_the_authenticated_viewer(monkeypatch: pytest.Mon
         seen.update(values)
         raise RuntimeError("stop")
 
-    monkeypatch.setattr("cruxible_core.service.discovery.get.service_playbill_get", service)
+    monkeypatch.setattr(
+        "cruxible_core.service.discovery.get.service_playbill_get_with_path", service
+    )
     monkeypatch.setattr(playbill_api, "check_permission", lambda *_a, **_k: None)
     monkeypatch.setattr(
         playbill_api,
@@ -259,7 +261,9 @@ def test_an_unbound_credential_or_a_claim_gets_no_principal_widening(
         seen.update(values)
         raise RuntimeError("stop")
 
-    monkeypatch.setattr("cruxible_core.service.discovery.get.service_playbill_get", service)
+    monkeypatch.setattr(
+        "cruxible_core.service.discovery.get.service_playbill_get_with_path", service
+    )
     monkeypatch.setattr(playbill_api, "check_permission", lambda *_a, **_k: None)
     monkeypatch.setattr(
         playbill_api,

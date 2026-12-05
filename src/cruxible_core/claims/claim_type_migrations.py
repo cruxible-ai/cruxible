@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import heapq
 import json
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime
-from typing import Annotated, Literal, TypeAlias
+from typing import Annotated, Literal, NoReturn, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
@@ -53,9 +53,13 @@ from cruxible_core.claims.claim_type_inputs import (
 )
 from cruxible_core.claims.closure import (
     ArtifactDependencyStateV1,
+    SelectedReverseNeighbors,
+    is_provenance_pin,
     parse_dependency_artifact,
     reverse_pin_closure,
+    selected_reverse_neighbors,
 )
+from cruxible_core.derived.derived_state import CandidateTree, fork_tree
 from cruxible_core.indexes.projection import AcceptedCoordinate
 from cruxible_core.proposals.proposals import (
     AuthenticatedActor,
@@ -190,6 +194,19 @@ class ClaimTypeMigrationDependentSetMismatch(ClaimTypeMigrationError):
 class ClaimTypeMigrationDependentInvalid(ClaimTypeMigrationError):
     code = "cruxible.claim_type.migration_dependent_invalid"
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        law_code: str | None = None,
+        dependent_identity: str | None = None,
+        dependent_path: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.law_code = law_code
+        self.dependent_identity = dependent_identity
+        self.dependent_path = dependent_path
+
 
 class ClaimTypeMigrationIncomplete(ClaimTypeMigrationError):
     code = "cruxible.claim_type.migration_incomplete"
@@ -274,6 +291,7 @@ def claim_type_migration_inventory(
     *,
     root: ArtifactIdentity,
     by_name: bool = False,
+    selected: SelectedReverseNeighbors | None = None,
 ) -> tuple[ClaimTypeMigrationInventoryItemV1, ...]:
     """Return the live reverse-pin closure plus its retired Claim members.
 
@@ -290,6 +308,7 @@ def claim_type_migration_inventory(
             tree,
             root=root,
             by_name=by_name,
+            selected=selected,
             include=lambda state: _include_migration_dependent(
                 artifact_kind=state.artifact_kind,
                 lifecycle_state=state.lifecycle.state,
@@ -404,11 +423,13 @@ def _canonical_successor_bytes(
                     f"{ClaimTypeMigrationDependentInvalid.code}: claim_effective_until "
                     "produces an invalid Claim effective interval"
                 ) from exc
-            # A capture-contract pin is provenance: the exact version the Claim's
-            # evidence used, which a contract successor never rewrites.
+            # Provenance pins (capture-contract, based-on, line, procedure, provider)
+            # record exact historical referents and are never rewritten when a Claim
+            # retires (a retirement may update a Claim-target pin only when that
+            # target itself retires in the same ChangeSet, e.g. derived-from).
             pins = tuple(
                 pin
-                if pin.role == "capture-contract"
+                if is_provenance_pin("claim", pin.role)
                 else pin.model_copy(
                     update={
                         "artifact_digest": replacements.get(
@@ -492,6 +513,20 @@ def _canonical_successor_bytes(
             )
 
             candidate = render_procedure(ProcedureArtifact.model_validate(payload))
+        elif current.artifact_kind == "procedure-mandate":
+            from cruxible_client.contracts.procedure_mandates import (
+                ProcedureMandate,
+                render_procedure_mandate,
+            )
+
+            candidate = render_procedure_mandate(ProcedureMandate.model_validate(payload))
+        elif current.artifact_kind == "line":
+            from cruxible_client.contracts.procedures.line_specs import (
+                LineSpec,
+                render_line_spec,
+            )
+
+            candidate = render_line_spec(LineSpec.model_validate(payload))
         else:
             candidate = pretty_canonical_bytes(payload)
         parsed = parse_dependency_artifact(current.path, candidate)
@@ -541,7 +576,12 @@ def _dependency_order(
             )
         current[identity] = state
     waiting = {
-        identity: {pin.target.qualified for pin in state.pins} & by_identity.keys()
+        identity: {
+            pin.target.qualified
+            for pin in state.pins
+            if not is_provenance_pin(state.artifact_kind, pin.role)
+        }
+        & by_identity.keys()
         for identity, state in current.items()
     }
     pinned_by: dict[str, list[str]] = {}
@@ -597,8 +637,9 @@ def build_claim_type_migration_candidate(
     inventory: tuple[ClaimTypeMigrationInventoryItemV1, ...],
     dispositions: tuple[ClaimTypeDependentDisposition, ...],
     authored_successors: Mapping[str, bytes] | None = None,
+    historical_procedure_provider: Callable[[str], tuple[str, bytes] | None] | None = None,
 ) -> tuple[
-    dict[str, bytes],
+    CandidateTree,
     tuple[ClaimTypeMigrationDisposition, ...],
     tuple[ClaimTypeMigrationWarningV1, ...],
 ]:
@@ -613,6 +654,280 @@ def build_claim_type_migration_candidate(
     `re_author` disposition, where a sibling Claim member of the same intent is
     the successor. Those bytes take every identity, predecessor and lifecycle
     check a hand-supplied successor takes; the standalone route passes none.
+    """
+
+    changed = {type_path: render_claim_type(successor)}
+    writes, normalized = build_dependent_closure_candidate(
+        tree=tree,
+        changed=changed,
+        inventory=inventory,
+        dispositions=dispositions,
+        authored_successors=authored_successors,
+        historical_procedure_provider=historical_procedure_provider,
+    )
+    candidate_tree = fork_tree(tree)
+    candidate_tree.update(changed)
+    candidate_tree.update(writes)
+    return candidate_tree, normalized, ()
+
+
+def dependent_closure_inventory(
+    tree: Mapping[str, bytes],
+    *,
+    roots: tuple[ArtifactIdentity, ...],
+    fixed_paths: frozenset[str],
+    by_name: bool = False,
+    selected: SelectedReverseNeighbors | None = None,
+) -> tuple[ClaimTypeMigrationInventoryItemV1, ...]:
+    """The union of several roots' reverse-pin closures over one accepted tree.
+
+    ``fixed_paths`` are paths the caller writes itself (the roots and anything
+    else changing in the same set); they are traversed but not returned, so a
+    dependent of a fixed path is settled against the caller's bytes.
+    """
+
+    owned = None if selected is not None else selected_reverse_neighbors(tree)
+    active = selected if selected is not None else owned
+    found: dict[str, ClaimTypeMigrationInventoryItemV1] = {}
+    try:
+        for root in roots:
+            for item in claim_type_migration_inventory(
+                tree, root=root, by_name=by_name, selected=active
+            ):
+                if item.path not in fixed_paths:
+                    found.setdefault(item.path, item)
+    finally:
+        if owned is not None:
+            owned.close()
+    return tuple(found[path] for path in sorted(found))
+
+
+def _validate_carried_procedure_mandate(
+    *,
+    path: str,
+    content: bytes,
+    predecessor_content: bytes,
+    predecessor_digest: str,
+    tree: Mapping[str, bytes],
+    overlay: Mapping[str, bytes],
+    historical_procedure_provider: Callable[[str], tuple[str, bytes] | None] | None = None,
+) -> None:
+    """Revalidate a carried ProcedureMandate against the candidate ClaimTypes, Query and Line."""
+
+    from cruxible_client.contracts.procedure_mandates import (
+        AcceptedProcedureMandate,
+        ScopedClaimType,
+        _target_value_parameter_refusal,
+        _value_condition_refusal,
+        condition_query_refusal,
+        evaluate_procedure_mandate_v2_law,
+        parse_procedure_mandate_any,
+    )
+    from cruxible_client.contracts.procedures.artifacts import (
+        AcceptedProcedure,
+        parse_procedure,
+        procedure_artifact_digest,
+        procedure_path,
+    )
+    from cruxible_client.contracts.procedures.line_specs import (
+        AcceptedLineSpec,
+        line_spec_digest,
+        line_spec_path,
+        parse_line_spec,
+    )
+    from cruxible_client.contracts.query.definitions import (
+        AcceptedQueryDefinition,
+        parse_query_definition,
+        query_definition_digest,
+        query_definition_path,
+    )
+    from cruxible_client.contracts.shapes import claim_value_kind, subject_value_kinds
+
+    mandate = parse_procedure_mandate_any(content, path=path)
+    identity = mandate.identity.qualified
+
+    def refuse(code: str, message: str) -> NoReturn:
+        raise ClaimTypeMigrationDependentInvalid(
+            f"{code}: {message}",
+            law_code=code,
+            dependent_identity=identity,
+            dependent_path=path,
+        )
+
+    predecessor = AcceptedProcedureMandate(
+        path=path,
+        mandate=parse_procedure_mandate_any(predecessor_content, path=path),
+        artifact_digest=predecessor_digest,
+    )
+    line_path = line_spec_path(mandate.line.target.name)
+    line_bytes = overlay.get(line_path, tree.get(line_path))
+    if line_bytes is None:
+        refuse(
+            "cruxible.procedure_mandate.line_mismatch",
+            "A Mandate must pin an exact candidate Line whose Procedure version is accepted.",
+        )
+    line_spec = parse_line_spec(line_bytes, path=line_path)
+    accepted_line = AcceptedLineSpec(
+        path=line_path,
+        line=line_spec,
+        artifact_digest=line_spec_digest(line_spec).tagged,
+    )
+    proc_pin = accepted_line.line.procedure
+    proc_path = procedure_path(proc_pin.target.name)
+    proc_bytes = overlay.get(proc_path, tree.get(proc_path))
+    accepted_procedure: AcceptedProcedure | None = None
+    if proc_bytes is not None:
+        procedure = parse_procedure(proc_bytes, path=proc_path)
+        proc_digest = procedure_artifact_digest(procedure).tagged
+        if proc_digest == proc_pin.artifact_digest:
+            accepted_procedure = AcceptedProcedure(
+                path=proc_path,
+                procedure=procedure,
+                artifact_digest=proc_digest,
+            )
+    if accepted_procedure is None and historical_procedure_provider is not None:
+        found = historical_procedure_provider(proc_pin.artifact_digest)
+        if found is not None:
+            hist_path, hist_bytes = found
+            accepted_procedure = AcceptedProcedure(
+                path=hist_path,
+                procedure=parse_procedure(hist_bytes, path=hist_path),
+                artifact_digest=proc_pin.artifact_digest,
+            )
+    if accepted_procedure is None and historical_procedure_provider is not None:
+        refuse(
+            "cruxible.procedure_mandate.line_mismatch",
+            "A Mandate must pin an exact candidate Line whose Procedure version is accepted.",
+        )
+
+    scoped: dict[ArtifactIdentity, ScopedClaimType] = {}
+    for item in mandate.scope:
+        ct_path = claim_type_path(item.claim_type.target.name)
+        ct_bytes = overlay.get(ct_path, tree.get(ct_path))
+        if ct_bytes is None:
+            continue
+        claim_type = parse_claim_type(ct_bytes, path=ct_path)
+        scoped[item.claim_type.target] = ScopedClaimType(
+            identity=claim_type.identity,
+            artifact_digest=claim_type_digest(claim_type).tagged,
+            value=claim_type.value,
+            allowed_subject_kinds=claim_type.allowed_subject_kinds,
+        )
+
+    condition_query: AcceptedQueryDefinition | None = None
+    if mandate.condition is not None:
+        q_path = query_definition_path(mandate.condition.query.target.name)
+        q_bytes = overlay.get(q_path, tree.get(q_path))
+        if q_bytes is not None:
+            query = parse_query_definition(q_bytes, path=q_path)
+            condition_query = AcceptedQueryDefinition(
+                path=q_path,
+                query=query,
+                artifact_digest=query_definition_digest(query).tagged,
+            )
+
+    if accepted_procedure is not None:
+        law = evaluate_procedure_mandate_v2_law(
+            mandate,
+            path=path,
+            predecessor=predecessor,
+            line=accepted_line,
+            procedure=accepted_procedure,
+            claim_types=scoped,
+            condition_query=condition_query,
+        )
+        if law.verdict == "refused":
+            diagnostic = law.diagnostics[0]
+            refuse(diagnostic.code, diagnostic.message)
+        return
+
+    if mandate.line.target != accepted_line.line.identity or (
+        mandate.line.artifact_digest != accepted_line.artifact_digest
+    ):
+        refuse(
+            "cruxible.procedure_mandate.line_mismatch",
+            "A Mandate must pin the exact candidate Line artifact.",
+        )
+    if (
+        mandate.identity != predecessor.mandate.identity
+        or mandate.lifecycle.predecessor_digest != predecessor.artifact_digest
+    ):
+        refuse(
+            "cruxible.procedure_mandate.predecessor_mismatch",
+            "ProcedureMandate successor identity or predecessor differs.",
+        )
+    binding_kinds: set[str] = set()
+    for item in mandate.scope:
+        scoped_type = scoped.get(item.claim_type.target)
+        if scoped_type is None or scoped_type.artifact_digest != item.claim_type.artifact_digest:
+            refuse(
+                "cruxible.procedure_mandate.scope_claim_type_unresolved",
+                f"Scope ClaimType {item.claim_type.target.qualified} is not accepted at the "
+                "pinned digest.",
+            )
+        if item.binding_subject_role == "object":
+            if claim_value_kind(scoped_type.value) != "subject":
+                refuse(
+                    "cruxible.procedure_mandate.binding_role_unavailable",
+                    f"ClaimType {scoped_type.identity.qualified} has no object Subject to bind.",
+                )
+            binding_kinds.update(subject_value_kinds(scoped_type.value))
+        else:
+            binding_kinds.update(scoped_type.allowed_subject_kinds)
+    for item in mandate.scope:
+        if item.value is not None:
+            refusal = _value_condition_refusal(item, scoped[item.claim_type.target])
+            if refusal is not None:
+                refuse(refusal[0], refusal[1])
+    condition = mandate.condition
+    if condition is not None:
+        if condition_query is None or (
+            condition_query.query.identity != condition.query.target
+            or condition_query.artifact_digest != condition.query.artifact_digest
+        ):
+            refuse(
+                "cruxible.procedure_mandate.condition_query_unresolved",
+                "The condition query is not accepted at the pinned digest.",
+            )
+        refusal = condition_query_refusal(condition_query.query, condition)
+        if refusal is not None:
+            refuse(refusal[0], refusal[1])
+        refusal = _target_value_parameter_refusal(mandate, condition, condition_query.query, scoped)
+        if refusal is not None:
+            refuse(refusal[0], refusal[1])
+        entry_kinds = set(getattr(condition_query.query.entry, "subject_kinds", ()))
+        if not binding_kinds <= entry_kinds:
+            refuse(
+                "cruxible.procedure_mandate.condition_subject_kinds_uncovered",
+                "The condition query must enter at every Subject kind a scoped change can bind: "
+                f"missing {', '.join(sorted(binding_kinds - entry_kinds))}.",
+            )
+
+
+def build_dependent_closure_candidate(
+    *,
+    tree: Mapping[str, bytes],
+    changed: Mapping[str, bytes],
+    inventory: tuple[ClaimTypeMigrationInventoryItemV1, ...],
+    dispositions: tuple[ClaimTypeDependentDisposition, ...],
+    authored_successors: Mapping[str, bytes] | None = None,
+    move_graphs: bool = False,
+    historical_procedure_provider: Callable[[str], tuple[str, bytes] | None] | None = None,
+) -> tuple[dict[str, bytes], tuple[ClaimTypeMigrationDisposition, ...]]:
+    """Settle the closure of several changed definitions as one generation.
+
+    The multi-root form of `build_claim_type_migration_candidate`, with the
+    same per-dependent law: every dependent is read at its ACCEPTED bytes, so
+    each takes exactly one successor naming its accepted digest, however many
+    changed definitions it pins; its pins move to the final bytes in
+    ``changed`` and to the successors of dependents settled before it.
+
+    ``authored_successors`` maps a dependent's qualified identity to canonical
+    successor bytes another authoring pass already produced (a change set's
+    ``re_author`` disposition).
+
+    ``move_graphs`` also carries (or retires) Procedure dependents, moving their
+    pins through their typed graph.
     """
 
     authored = dict(authored_successors or {})
@@ -630,109 +945,6 @@ def build_claim_type_migration_candidate(
         raise ClaimTypeMigrationDependentSetMismatch(
             f"{ClaimTypeMigrationDependentSetMismatch.code}: authored successors name "
             f"non-dependents {unclaimed!r}"
-        )
-
-    candidate_tree = dict(tree)
-    candidate_tree[type_path] = render_claim_type(successor)
-    replacements = {
-        claim_type_digest(parse_claim_type(tree[type_path], path=type_path)).tagged: (
-            claim_type_digest(successor).tagged
-        )
-    }
-    normalized: dict[str, ClaimTypeMigrationDisposition] = {}
-    for identity, current in _dependency_order(tree, by_identity):
-        row = by_identity[identity]
-        entry = supplied[identity]
-        disposition: MigrationResultDisposition = entry.disposition
-        if disposition not in row.permitted_dispositions:
-            raise ClaimTypeMigrationDependentInvalid(
-                f"{ClaimTypeMigrationDependentInvalid.code}: {identity} does not permit "
-                f"{disposition}"
-            )
-        content = _canonical_successor_bytes(
-            current=current,
-            content=tree[row.path],
-            disposition=disposition,
-            replacements=replacements,
-            supplied=entry.successor,
-            supplied_content=authored.pop(identity, None),
-            successor_type=successor,
-            claim_retirement_reason=entry.claim_retirement_reason,
-            claim_effective_until=entry.claim_effective_until,
-        )
-        candidate_tree[row.path] = content
-        successor_state = parse_dependency_artifact(row.path, content)
-        if successor_state is None:
-            raise ClaimTypeMigrationIncomplete(
-                f"{ClaimTypeMigrationIncomplete.code}: successor did not parse"
-            )
-        replacements[current.artifact_digest] = successor_state.artifact_digest
-        normalized[identity] = ClaimTypeMigrationDisposition(
-            identity=current.identity,
-            disposition=disposition,
-            claim_retirement_reason=entry.claim_retirement_reason,
-            claim_effective_until=entry.claim_effective_until,
-        )
-    return (
-        candidate_tree,
-        tuple(
-            normalized[identity]
-            for identity in sorted(normalized, key=lambda item: item.encode("utf-8"))
-        ),
-        (),
-    )
-
-
-def dependent_closure_inventory(
-    tree: Mapping[str, bytes],
-    *,
-    roots: tuple[ArtifactIdentity, ...],
-    fixed_paths: frozenset[str],
-    by_name: bool = False,
-) -> tuple[ClaimTypeMigrationInventoryItemV1, ...]:
-    """The union of several roots' reverse-pin closures over one accepted tree.
-
-    ``fixed_paths`` are paths the caller writes itself (the roots and anything
-    else changing in the same set); they are traversed but not returned, so a
-    dependent of a fixed path is settled against the caller's bytes.
-    """
-
-    found: dict[str, ClaimTypeMigrationInventoryItemV1] = {}
-    for root in roots:
-        for item in claim_type_migration_inventory(tree, root=root, by_name=by_name):
-            if item.path not in fixed_paths:
-                found.setdefault(item.path, item)
-    return tuple(found[path] for path in sorted(found))
-
-
-def build_dependent_closure_candidate(
-    *,
-    tree: Mapping[str, bytes],
-    changed: Mapping[str, bytes],
-    inventory: tuple[ClaimTypeMigrationInventoryItemV1, ...],
-    dispositions: tuple[ClaimTypeDependentDisposition, ...],
-    move_graphs: bool = False,
-) -> tuple[dict[str, bytes], tuple[ClaimTypeMigrationDisposition, ...]]:
-    """Settle the closure of several changed definitions as one generation.
-
-    The multi-root form of `build_claim_type_migration_candidate`, with the
-    same per-dependent law: every dependent is read at its ACCEPTED bytes, so
-    each takes exactly one successor naming its accepted digest, however many
-    changed definitions it pins; its pins move to the final bytes in
-    ``changed`` and to the successors of dependents settled before it.
-
-    ``move_graphs`` also carries (or retires) Procedure dependents, moving their
-    pins through their typed graph.
-    """
-
-    by_identity = {item.identity.qualified: item for item in inventory}
-    supplied = {item.identity.qualified: item for item in dispositions}
-    if set(by_identity) != set(supplied):
-        missing = sorted(set(by_identity) - set(supplied), key=lambda item: item.encode("utf-8"))
-        extra = sorted(set(supplied) - set(by_identity), key=lambda item: item.encode("utf-8"))
-        raise ClaimTypeMigrationDependentSetMismatch(
-            f"{ClaimTypeMigrationDependentSetMismatch.code}: missing={missing!r}; "
-            f"extra_or_stale={extra!r}"
         )
     replacements: dict[str, str] = {}
     for path, content in changed.items():
@@ -755,16 +967,32 @@ def build_dependent_closure_candidate(
         if disposition not in row.permitted_dispositions:
             raise ClaimTypeMigrationDependentInvalid(
                 f"{ClaimTypeMigrationDependentInvalid.code}: {identity} does not permit "
-                f"{disposition}"
+                f"{disposition}",
+                dependent_identity=identity,
+                dependent_path=row.path,
             )
-        movable = (
-            movable_references(row.path) if move_graphs else reference_fields(row.path) is not None
-        )
-        if not movable:
-            raise ClaimTypeMigrationDependentInvalid(
-                f"{ClaimTypeMigrationDependentInvalid.code}: {identity} cannot be re-pinned "
-                "automatically; settle it through its own change first"
+        authored_content = authored.pop(identity, None)
+        if (
+            authored_content is None
+            and entry.successor is None
+            and not (
+                current.artifact_kind == "claim"
+                and current.lifecycle.state == "live"
+                and disposition == "retire"
             )
+        ):
+            movable = (
+                movable_references(row.path)
+                if move_graphs
+                else reference_fields(row.path) is not None
+            )
+            if not movable:
+                raise ClaimTypeMigrationDependentInvalid(
+                    f"{ClaimTypeMigrationDependentInvalid.code}: {identity} cannot be re-pinned "
+                    "automatically; settle it through its own change first",
+                    dependent_identity=identity,
+                    dependent_path=row.path,
+                )
         successor_type = _final_claim_type(tree, overlay, row.path, current)
         content = _canonical_successor_bytes(
             current=current,
@@ -772,12 +1000,23 @@ def build_dependent_closure_candidate(
             disposition=disposition,
             replacements=replacements,
             supplied=entry.successor,
+            supplied_content=authored_content,
             successor_type=successor_type,
             claim_retirement_reason=entry.claim_retirement_reason,
             claim_effective_until=entry.claim_effective_until,
             typed_references=True,
             move_graphs=move_graphs,
         )
+        if current.artifact_kind == "procedure-mandate":
+            _validate_carried_procedure_mandate(
+                path=row.path,
+                content=content,
+                predecessor_content=tree[row.path],
+                predecessor_digest=current.artifact_digest,
+                tree=tree,
+                overlay=overlay,
+                historical_procedure_provider=historical_procedure_provider,
+            )
         writes[row.path] = content
         overlay[row.path] = content
         successor_state = parse_dependency_artifact(row.path, content)
@@ -849,6 +1088,9 @@ def _service_migrate_claim_type(
         successor=successor,
         inventory=inventory,
         dispositions=dispositions,
+        historical_procedure_provider=lambda digest: instance.accepted_artifact_version(
+            coordinate, digest, family="procedures/"
+        ),
     )
     timestamp = _current_generation_timestamp(instance)
     validated = validate_proposal_tree(

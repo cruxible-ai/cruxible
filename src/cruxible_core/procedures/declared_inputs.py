@@ -153,6 +153,29 @@ def workspace_location_key(node_input: object) -> str:
     return "glob" if is_workspace_glob(node_input) else "relative_path"
 
 
+def _non_workspace_source_binding_aliases(definition: Any) -> frozenset[str]:
+    """CallNode aliases bound to governed snapshot/remote SourceRegistrations."""
+
+    annotations = getattr(definition, "annotations", None)
+    if not isinstance(annotations, Mapping):
+        return frozenset()
+    meta = annotations.get("cruxible_pipeline_v1")
+    if not isinstance(meta, Mapping):
+        return frozenset()
+    bindings = meta.get("source_bindings")
+    if not isinstance(bindings, list | tuple):
+        return frozenset()
+    aliases: set[str] = set()
+    for binding in bindings:
+        if not isinstance(binding, Mapping):
+            continue
+        if binding.get("source_class") in {"snapshot", "remote"}:
+            output_key = binding.get("output_key")
+            if isinstance(output_key, str) and "." in output_key:
+                aliases.add(output_key.partition(".")[0])
+    return frozenset(aliases)
+
+
 def declared_inputs(
     definition: Any,
     line: LineSpec | None,
@@ -168,9 +191,12 @@ def declared_inputs(
     """
 
     parameters = effective_parameters(definition, line)
+    governed_non_workspace_aliases = _non_workspace_source_binding_aliases(definition)
     found: list[DeclaredInput] = []
     for node in definition.nodes:
         if not isinstance(node, CallNode) or not node.acquires:
+            continue
+        if node.as_ in governed_non_workspace_aliases:
             continue
         fields = tuple(node.captures)
         capture = node.captures[fields[0]].target.name if len(fields) == 1 else None
