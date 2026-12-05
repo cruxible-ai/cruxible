@@ -3,17 +3,23 @@
 from __future__ import annotations
 
 import io
+import logging
+import re
 import sys
 import threading
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TextIO, cast
 
 import structlog
 from fastapi import Request
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from cruxible_core.server.config import get_server_log_path
 
+ACCESS_LOGGER_NAME = "cruxible.server.access"
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 _log = structlog.get_logger("cruxible.server.requests")
 _DEFAULT_LOG_MAX_BYTES = 10 * 1024 * 1024
 _DEFAULT_LOG_BACKUP_COUNT = 5
@@ -246,3 +252,106 @@ def _request_instance_id(request: Request) -> str | None:
     if value is None:
         return None
     return str(value)
+
+
+def _sanitize_access_token(value: str) -> str:
+    return _CONTROL_CHARS_RE.sub("", value)
+
+
+def format_access_log_line(
+    *,
+    timestamp: str,
+    client: str,
+    method: str,
+    path: str,
+    http_version: str,
+    status: int,
+    duration_ms: float,
+) -> str:
+    """Format one single-line timed HTTP access log entry without query strings or secrets."""
+
+    safe_client = _sanitize_access_token(client) or "-"
+    safe_method = _sanitize_access_token(method) or "UNKNOWN"
+    # Strip any query component defensively so tokens in query params can never leak.
+    safe_path = _sanitize_access_token(path.split("?", 1)[0]) or "/"
+    safe_version = _sanitize_access_token(http_version) or "1.1"
+    return (
+        f'{timestamp} INFO {safe_client} "{safe_method} {safe_path} HTTP/{safe_version}" '
+        f"{status} {duration_ms:.1f}ms"
+    )
+
+
+def configure_access_logging(stream: TextIO | None = None) -> logging.Logger:
+    """Configure daemon HTTP access logs with ISO/UTC timestamps and per-request latency."""
+
+    logger = logging.getLogger(ACCESS_LOGGER_NAME)
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    for existing in list(logger.handlers):
+        if getattr(existing, "_cruxible_access_handler", False):
+            logger.removeHandler(existing)
+    handler = logging.StreamHandler(sys.stderr if stream is None else stream)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    handler._cruxible_access_handler = True  # type: ignore[attr-defined]
+    logger.addHandler(handler)
+    return logger
+
+
+def _scope_client_label(scope: Scope) -> str:
+    client = scope.get("client")
+    if isinstance(client, (tuple, list)) and client:
+        host = str(client[0]) if client[0] else ""
+        port = client[1] if len(client) > 1 else None
+        if host and port:
+            return f"{host}:{port}"
+        if host:
+            return host
+    return "unix"
+
+
+class TimedAccessLogMiddleware:
+    """Pure ASGI middleware emitting ISO/UTC timestamped HTTP access logs with duration_ms.
+
+    Replaces uvicorn's untimed default access log (``access_log=False``). Logs
+    only client address, HTTP method, URL path (never query string, headers,
+    bearer tokens, or bodies), status code, and wall-clock latency in ms.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        started = time.perf_counter()
+        status_code = 500
+
+        async def _send_wrapper(message: Message) -> None:
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = int(message["status"])
+            await send(message)
+
+        try:
+            await self.app(scope, receive, _send_wrapper)
+        finally:
+            try:
+                logger = logging.getLogger(ACCESS_LOGGER_NAME)
+                if logger.isEnabledFor(logging.INFO):
+                    duration_ms = round((time.perf_counter() - started) * 1000.0, 1)
+                    timestamp = (
+                        datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+                    )
+                    line = format_access_log_line(
+                        timestamp=timestamp,
+                        client=_scope_client_label(scope),
+                        method=str(scope.get("method", "UNKNOWN")),
+                        path=str(scope.get("path", "/")),
+                        http_version=str(scope.get("http_version", "1.1")),
+                        status=status_code,
+                        duration_ms=duration_ms,
+                    )
+                    logger.info(line)
+            except Exception:
+                pass
