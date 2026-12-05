@@ -116,10 +116,11 @@ def test_the_configured_runtime_interpreter_comes_first(
     command = publish.packager_command(runtime_wheel=wheel, offline=True)
     assert command[1:5] == ("run", "--no-project", "--offline", "--with")
     assert command[5] == str(wheel.resolve())
+    assert "--no-index" not in command
     links_dir = tmp_path / "wheels"
     links_dir.mkdir()
     with_links = publish.packager_command(runtime_wheel=wheel, offline=True, find_links=links_dir)
-    assert with_links[1:8] == (
+    assert with_links[1:9] == (
         "run",
         "--no-project",
         "--offline",
@@ -127,7 +128,26 @@ def test_the_configured_runtime_interpreter_comes_first(
         str(wheel.resolve()),
         "--find-links",
         str(links_dir.resolve()),
+        "--no-index",
     )
+    online_with_links = publish.packager_command(
+        runtime_wheel=wheel, offline=False, find_links=links_dir
+    )
+    assert online_with_links[1:7] == (
+        "run",
+        "--no-project",
+        "--with",
+        str(wheel.resolve()),
+        "--find-links",
+        str(links_dir.resolve()),
+    )
+    assert "--offline" not in online_with_links
+    assert "--no-index" not in online_with_links
+    monkeypatch.setattr(publish.importlib.util, "find_spec", lambda _name: None)
+    offline_req = publish.packager_command(runtime_wheel=None, offline=True, find_links=links_dir)
+    assert "--find-links" in offline_req and "--no-index" in offline_req
+    online_req = publish.packager_command(runtime_wheel=None, offline=False, find_links=links_dir)
+    assert "--find-links" in online_req and "--no-index" not in online_req
 
 
 def test_pyproject_keeps_project_dependencies_clean_and_emits_local_constraints() -> None:
@@ -1254,6 +1274,7 @@ version = "1.0"
 source = { path = "wheels/pkg-1.0-py3-none-any.whl" }
 """
     _setup_offline_publish_stubs(monkeypatch, lock_text=lock_text)
+    seen_build_args: list[tuple[str, ...]] = []
     seen_build_wheels: list[str] = []
     seen_runtime_wheels: list[str] = []
     transferred_names: list[str] = []
@@ -1264,6 +1285,7 @@ source = { path = "wheels/pkg-1.0-py3-none-any.whl" }
             (cwd / "uv.lock").write_text(lock_text.strip() + "\n", encoding="utf-8")
             return
         if arguments and arguments[0] == "build":
+            seen_build_args.append(arguments)
             fl_idx = arguments.index("--find-links")
             find_dir = Path(arguments[fl_idx + 1])
             seen_build_wheels[:] = sorted(p.name for p in find_dir.iterdir())
@@ -1297,3 +1319,21 @@ source = { path = "wheels/pkg-1.0-py3-none-any.whl" }
     assert hatchling.name in seen_build_wheels
     assert pkg_rt.name not in seen_build_wheels
     assert transferred_names == [rt.name, pkg_rt.name]
+    assert len(seen_build_args) == 1
+    assert "--offline" in seen_build_args[0]
+    assert "--find-links" in seen_build_args[0]
+    assert "--no-index" in seen_build_args[0]
+
+    publish.publish_provider_file(
+        object(),  # type: ignore[arg-type]
+        "inst_dual_scope",
+        provider_file,
+        runtime_wheel=rt,
+        dependency_wheels=(pkg_rt,),
+        build_dependency_wheels=(hatchling, pkg_build),
+        offline=False,
+    )
+    assert len(seen_build_args) == 2
+    assert "--offline" not in seen_build_args[1]
+    assert "--find-links" in seen_build_args[1]
+    assert "--no-index" not in seen_build_args[1]

@@ -220,7 +220,11 @@ def packager_command(
             )
         return (configured, "-m", SINGLE_FILE_MODULE)
     uv_run = (_uv(), "run", "--no-project", *(("--offline",) if offline else ()), "--with")
-    links = ("--find-links", str(find_links.resolve())) if find_links is not None else ()
+    links = (
+        ("--find-links", str(find_links.resolve()), *(("--no-index",) if offline else ()))
+        if find_links is not None
+        else ()
+    )
     if runtime_wheel is not None:
         return (*uv_run, str(runtime_wheel.resolve()), *links, "python", "-m", SINGLE_FILE_MODULE)
     if importlib.util.find_spec("cruxible_provider_runtime") is not None and (
@@ -1653,7 +1657,11 @@ def publish_provider_file(  # noqa: PLR0913
                         f"local path source (locked source: {locked_source!r})"
                     )
             transferred.append(path)
-        build_links = ("--find-links", str(build_wheels)) if build_local_by_name else ()
+        build_links = (
+            ("--find-links", str(build_wheels), *(("--no-index",) if offline else ()))
+            if build_local_by_name
+            else ()
+        )
         try:
             _uv_step(
                 ("build", "--wheel", *offline_flag, *build_links, "--out-dir", str(root / "dist")),
