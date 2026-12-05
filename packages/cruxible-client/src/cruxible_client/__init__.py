@@ -72,6 +72,7 @@ if TYPE_CHECKING:
         SourcePlan,
         Sources,
     )
+    from cruxible_client.authoring.tx import Tx, TxReceipt, TxRefusalError, TxStatus
     from cruxible_client.authoring.workspace import (
         WorkspaceError,
         observe_next_workspace,
@@ -241,6 +242,10 @@ __all__ = [
     "Field",
     "SchemaDefinitionError",
     "Subject",
+    "Tx",
+    "TxReceipt",
+    "TxRefusalError",
+    "TxStatus",
     "cite",
     "ref",
     "DraftPreview",
@@ -395,6 +400,10 @@ def __getattr__(name: str) -> Any:
         from cruxible_client.authoring import schema
 
         return getattr(schema, name)
+    if name in {"Tx", "TxReceipt", "TxRefusalError", "TxStatus"}:
+        from cruxible_client.authoring import tx
+
+        return getattr(tx, name)
     if name in {"Cruxible", "DraftPreview", "Prediction", "PredictionSettlement"}:
         from cruxible_client.authoring import sdk
 

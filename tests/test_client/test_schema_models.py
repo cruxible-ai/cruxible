@@ -138,13 +138,26 @@ def test_subject_schema_inputs_generates_creates_skips_matching_and_evolves_chan
     kinds = [m for m in members if isinstance(m, SubjectKindInput)]
     cts = [m for m in members if isinstance(m, ClaimTypeInput)]
     assert {k.name for k in kinds} == {"premise", "mitigation"}
-    assert all(k.minted is True for k in kinds)
+    assert {k.name: k.keys for k in kinds} == {
+        "premise": ("premise.id",),
+        "mitigation": ("mitigation.id",),
+    }
     assert {c.claim_type.predicate for c in cts} == {
+        "premise.id",
         "premise.statement",
         "premise.valid",
+        "mitigation.id",
         "mitigation.owner",
         "mitigation.active",
     }
+
+    class MintedNote(Subject):
+        minted: ClassVar[bool] = True
+        label: str
+
+    minted_members = subject_schema_inputs([MintedNote])
+    minted_sk = [m for m in minted_members if isinstance(m, SubjectKindInput)]
+    assert len(minted_sk) == 1 and minted_sk[0].minted is True
 
     accepted_owner = lower_claim_type_input(
         ClaimTypeInputRecord(

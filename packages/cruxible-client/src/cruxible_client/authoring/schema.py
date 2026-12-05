@@ -543,7 +543,9 @@ def _resolve_model_hints(
 
 
 _REGISTERED_MODELS_BY_NAME: dict[str, type[Subject]] = {}
-_RESERVED_CLASS_ATTRS = frozenset({"kind", "id_prefix", "key", "description", "uniqueness"})
+_RESERVED_CLASS_ATTRS = frozenset(
+    {"kind", "id_prefix", "key", "description", "uniqueness", "minted"}
+)
 _INTERNAL_INSTANCE_ATTRS = frozenset(
     {"_cx_values", "_cx_claims", "_cx_conflicts", "_cx_coordinate", "_cx_set_fields", "id"}
 )
@@ -581,6 +583,7 @@ class Subject(metaclass=_SubjectMeta):
     id_prefix: ClassVar[str] = ""
     key: ClassVar[tuple[str, ...]] = ()
     uniqueness: ClassVar[Literal["unique", "hint"] | None] = None
+    minted: ClassVar[bool] = False
     description: ClassVar[str | None] = None
 
     __subject_fields_cache__: ClassVar[dict[str, SubjectFieldInfo] | None] = None
@@ -1151,13 +1154,41 @@ def subject_schema_inputs(
                         uniqueness=model.uniqueness or "unique",
                     )
                 )
-            else:
+            elif model.minted:
                 members.append(
                     SubjectKindInput(
                         kind="subject_kind",
                         name=kind_name,
                         description=model.description or (model.__doc__ or "").strip() or None,
                         minted=True,
+                    )
+                )
+            else:
+                id_predicate = f"{kind_name}.id"
+                if id_predicate not in emitted_predicates and id_predicate not in known_types:
+                    id_record = ClaimTypeInputRecord(
+                        predicate=id_predicate,
+                        cardinality="one",
+                        allowed_subject_kinds=(kind_name,),
+                        value=StringType(min_len=1).model_dump(mode="json"),
+                        description=f"Identifier of {kind_name}",
+                        evidence_requirement="none",
+                        canonical_form=("nfc", "trim"),
+                    )
+                    members.append(
+                        ClaimTypeInput(
+                            kind="claim_type",
+                            claim_type=lower_claim_type_input(id_record, tree={}),
+                        )
+                    )
+                    emitted_predicates.add(id_predicate)
+                members.append(
+                    SubjectKindInput(
+                        kind="subject_kind",
+                        name=kind_name,
+                        description=model.description or (model.__doc__ or "").strip() or None,
+                        keys=(id_predicate,),
+                        uniqueness=model.uniqueness or "unique",
                     )
                 )
             emitted_kinds.add(kind_name)

@@ -36,9 +36,11 @@ import base64
 import json
 import re
 import shlex
+from collections import ChainMap
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from types import MappingProxyType
 from typing import Any, Literal, cast
 
 from pydantic import BaseModel
@@ -911,6 +913,8 @@ class _Plan:
     notes: list[WriteWarning] = field(default_factory=list)
     #: Governed SourceRegistrations authored atomically with this write.
     source_members: list[SourceAuthoringPayload] = field(default_factory=list)
+    #: Schema and automation definition members authored atomically with this write.
+    definition_members: list[AuthoringChangeSetMember] = field(default_factory=list)
 
 
 class _Planner:
@@ -959,15 +963,18 @@ class _Planner:
         # The paths of live Subjects a create change landed on, by label.
         self._landed_paths: set[str] = set()
         self._head_tree: SnapshotTree | None = None
+        self._definition_tree_overlay: dict[str, bytes] = {}
         self._pending_sources: dict[str, WriteSourceRegistration] = {}
 
     # -- accepted state ----------------------------------------------------------
 
-    def head_tree(self) -> SnapshotTree:
-        """The head's accepted tree, verified once for the whole write."""
+    def head_tree(self) -> Mapping[str, bytes]:
+        """The head's accepted tree, plus any definitions authored in this same write."""
 
         if self._head_tree is None:
             self._head_tree = self.instance.immutable_tree_at(self.head.git_oid)
+        if self._definition_tree_overlay:
+            return ChainMap(self._definition_tree_overlay, self._head_tree)
         return self._head_tree
 
     def subject_exists(self, path: str) -> bool:
@@ -2673,6 +2680,132 @@ class _Planner:
                 else {**backing, "source": item_source}
             )
         return {**backing, "source": item_source, "citation_role": "evidence"}
+
+    def _plan_definitions(self) -> None:
+        """Lower ``request.definitions`` and overlay new/succeeded kinds and ClaimTypes.
+
+        Strictly O(len(request.definitions)): overlays only the definitions this
+        write carries onto the planner's vocabulary, ``_kinds`` cache, and
+        candidate tree view so sibling ``changes`` can reference brand-new
+        SubjectKinds and ClaimTypes inside the exact same atomic proposal.
+        """
+        if not self.request.definitions:
+            return
+        from cruxible_client.contracts.authoring.inputs import (
+            AuthoringInputError,
+            ChangeSetInput,
+            lower_authoring_input,
+        )
+        from cruxible_client.contracts.authoring.models import (
+            ClaimTypeAuthoringPayload,
+            ClaimTypeSuccessionMember,
+            SubjectKindAuthoringPayload,
+        )
+        from cruxible_client.contracts.builtin_claim_types import concrete_subject_kinds
+        from cruxible_client.contracts.claim_types import (
+            claim_type_digest,
+            claim_type_path,
+            render_claim_type,
+        )
+        from cruxible_client.contracts.shapes import subject_value_kinds
+        from cruxible_client.contracts.subject_kinds import (
+            SubjectKindKeys,
+            SubjectKindMinted,
+            render_subject_kind,
+            subject_kind_digest,
+        )
+        from cruxible_core.indexes.subject_identity import key_normalizer_of
+        from cruxible_core.service.discovery.query_vocabulary import value_type_of
+
+        try:
+            lowered_set = lower_authoring_input(
+                ChangeSetInput(kind="change_set", members=self.request.definitions)
+            )
+        except (AuthoringInputError, ValueError) as exc:
+            raise _refuse(
+                "cruxible.write.invalid_definition",
+                str(exc),
+                field_path="$.definitions",
+                repair="Fix the invalid definition member in definitions",
+            ) from exc
+        assert isinstance(lowered_set, ChangeSetAuthoringPayload)
+        self.plan.definition_members.extend(lowered_set.members)
+
+        predicates = dict(self.vocabulary.predicates)
+        kinds = set(self.vocabulary.kinds)
+        touched_predicates: set[str] = set()
+        touched_kinds: set[str] = set()
+
+        for member in lowered_set.members:
+            if isinstance(member, (ClaimTypeAuthoringPayload, ClaimTypeSuccessionMember)):
+                ct = (
+                    member.claim_type
+                    if isinstance(member, ClaimTypeAuthoringPayload)
+                    else member.successor
+                )
+                path = claim_type_path(ct.predicate)
+                self._definition_tree_overlay[path] = render_claim_type(ct)
+                if ct.lifecycle.state == "live":
+                    value_type, enum_members = value_type_of(ct)
+                    predicates[ct.predicate] = PredicateInfo(
+                        predicate=ct.predicate,
+                        claim_type=ct,
+                        claim_type_digest=claim_type_digest(ct).tagged,
+                        value_type=value_type,
+                        members=enum_members,
+                        cardinality=ct.cardinality,
+                        subject_kinds=tuple(ct.allowed_subject_kinds),
+                        object_kinds=tuple(subject_value_kinds(ct.value)),
+                    )
+                    kinds.update(concrete_subject_kinds(ct.allowed_subject_kinds))
+                    kinds.update(subject_value_kinds(ct.value))
+                    touched_predicates.add(ct.predicate)
+                else:
+                    predicates.pop(ct.predicate, None)
+            elif isinstance(member, SubjectKindAuthoringPayload):
+                sk_path = subject_kind_path(member.name)
+                prev_raw = self.instance.blob_at(self.head.git_oid, sk_path)
+                prev = None if prev_raw is None else parse_subject_kind(prev_raw, path=sk_path)
+                rule: SubjectKindKeys | SubjectKindMinted = (
+                    SubjectKindMinted()
+                    if member.minted
+                    else SubjectKindKeys(
+                        parts=member.key_rules(),
+                        uniqueness=member.uniqueness or "unique",
+                    )
+                )
+                declared = SubjectKind(
+                    identity=ArtifactIdentity(kind="SubjectKind", name=member.name),
+                    description=member.description,
+                    identity_rule=rule,
+                    lifecycle=ArtifactLifecycle(
+                        state="retired" if member.retire else "live",
+                        predecessor_digest=(
+                            None if prev is None else subject_kind_digest(prev).tagged
+                        ),
+                    ),
+                )
+                self._definition_tree_overlay[sk_path] = render_subject_kind(declared)
+                if declared.lifecycle.state == "live":
+                    self._kinds[member.name] = declared
+                    kinds.add(member.name)
+                    touched_kinds.add(member.name)
+                    touched_predicates.update(declared.keys)
+                else:
+                    self._kinds[member.name] = None
+
+        if touched_predicates or touched_kinds:
+            for pred in touched_predicates:
+                info = predicates.get(pred)
+                if info is not None:
+                    norm = key_normalizer_of(info.claim_type, self.declared_kind)
+                    if norm != info.key_normalizer:
+                        predicates[pred] = replace(info, key_normalizer=norm)
+            self.vocabulary = QueryVocabulary(
+                predicates=MappingProxyType(predicates),
+                kinds=tuple(sorted(kinds)),
+                kind_keys=self.vocabulary.kind_keys,
+            )
 
     def _plan_sources(self) -> None:
         """Lower ``request.sources`` into atomic SourceAuthoringPayload members."""
@@ -4999,6 +5132,7 @@ class _Planner:
 
     @timed_phase("plan")
     def build(self) -> _Plan:
+        self._plan_definitions()
         self._plan_sources()
         # Retirements first, so a set in the same write sees what it leaves;
         # then creations, so a change names a created Subject in any order --
@@ -5142,8 +5276,9 @@ def _lower(
     """
 
     drafts: list[tuple[int | None, AuthoringChangeSetMember]] = [
-        (None, source_member) for source_member in plan.source_members
+        (None, def_member) for def_member in plan.definition_members
     ]
+    drafts.extend((None, source_member) for source_member in plan.source_members)
     drafts.extend(
         (plan.creation_changes.get(creation.member_identity), creation)
         for creation in plan.pending.values()
@@ -6535,6 +6670,7 @@ def _service_write(
             all(item.member is None for item in plan.changes)
             and not plan.pending
             and not plan.source_members
+            and not plan.definition_members
         ):
             return _already_done(instance, head=head, plan=plan, request=request)
         # Minted before lowering: a pin on a key Claim this write's creation
@@ -6812,6 +6948,7 @@ def _service_write(
     return WriteOutcome(
         status="awaiting_approval",
         changes=changes,
+        definitions_applied=len(plan.definition_members) or None,
         subjects_added=subjects_added,
         proposal=WriteProposalRef(proposal_id=proposal_id, state=status.state),
         coordinate=compact_coordinate(instance, evaluated_at),
@@ -6892,6 +7029,7 @@ def _restates_only(plan: _Plan, request: WriteRequest) -> bool:
         not request.docs
         and not plan.pending
         and not plan.source_members
+        and not plan.definition_members
         and bool(plan.changes)
         and all(
             item.member is None
@@ -7114,6 +7252,7 @@ def _accepted(
     return WriteOutcome(
         status="accepted",
         changes=changes,
+        definitions_applied=len(plan.definition_members) or None,
         subjects_added=subjects_added,
         proposal=proposal,
         coordinate=compact_coordinate(instance, coordinate),
@@ -7256,6 +7395,7 @@ def _dry_run(
         return WriteOutcome(
             status="would_accept",
             changes=changes,
+            definitions_applied=len(plan.definition_members) or None,
             subjects_added=subjects_added,
             coordinate=compact,
             accepted_coordinate=_full(head) if request.full_coordinate else None,
@@ -7272,6 +7412,7 @@ def _dry_run(
     return WriteOutcome(
         status="would_await_approval",
         changes=changes,
+        definitions_applied=len(plan.definition_members) or None,
         subjects_added=subjects_added,
         coordinate=compact,
         accepted_coordinate=_full(head) if request.full_coordinate else None,

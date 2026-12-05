@@ -204,7 +204,7 @@ def cite(
     resolve to CAS-backed snapshots automatically.
     """
     if isinstance(target, CaptureRef):
-        raw_target = target.digest
+        raw_target = target.capture_digest
     elif isinstance(target, Path):
         raw_target = str(target)
     elif isinstance(target, str):

@@ -259,7 +259,10 @@ def render_schema_stub(
         cts = fields_by_kind.get(kind, [])
         # Emit required (non-default) fields before defaulted list[T] fields.
         rendered_rows: list[tuple[bool, str, str]] = []
+        implicit_id_key = kind_meta.get(kind) == (f"{kind}.id",)
         for ct in cts:
+            if implicit_id_key and ct.predicate == f"{kind}.id":
+                continue
             attr = _field_name_for_kind(kind, ct.predicate, taken)
             taken.add(attr)
             base_expr, field_kwargs = _render_type_expr(
@@ -409,14 +412,18 @@ def _fetch_vocabulary(
             break
         cursor = page.next_cursor
 
+    from cruxible_client.contracts.get_reads import GetRequest
+
     envelopes: list[dict[str, Any]] = []
     for predicate in sorted(set(predicates)):
         got = client.get(
             instance_id,
-            f"ClaimType:{predicate}",
-            detail="proof",
-            at=head,
-            surface="sdk",
+            request=GetRequest(
+                ref=f"ClaimType:{predicate}",
+                detail="proof",
+                at=head.git_oid,
+                surface="sdk",
+            ),
         )
         proof = got.proof
         if isinstance(proof, Mapping) and isinstance(proof.get("envelope"), Mapping):

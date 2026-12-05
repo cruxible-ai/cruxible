@@ -41,6 +41,15 @@ from cruxible_client.authoring.blocks import (
     repin_projection_block,
     sync_projection_blocks,
 )
+
+if TYPE_CHECKING:
+    from cruxible_client.authoring.schema import Ref, Subject
+    from cruxible_client.authoring.tx import Tx
+
+    SubjectT = TypeVar("SubjectT", bound=Subject)
+else:
+    SubjectT = TypeVar("SubjectT")
+
 from cruxible_client.authoring.compact_query import QueryResult, filters_from_mappings
 from cruxible_client.authoring.context import (
     ContextResolutionError,
@@ -4568,6 +4577,32 @@ class Cruxible:
 
         return ClaimTypeDraft(self, builtin_claim_type(name))
 
+    def tx(
+        self,
+        *,
+        because: str,
+        dry_run: bool = False,
+        accept: WriteAccept | bool = "if_allowed",
+        at: WriteAt | _Unset = _UNSET,
+    ) -> Tx:
+        """Open an atomic single-proposal transaction context manager.
+
+        Stages ``tx.schema(...)``, ``tx.put(...)``, ``tx.update(...)``,
+        ``tx.retire(...)``, and ``tx.gate(...)`` into one canonical proposal
+        submitted on clean exit. Refusals always raise ``TxRefusalError``.
+        Next: inspect ``tx.receipt`` after exiting the ``with`` block.
+        """
+
+        from cruxible_client.authoring.tx import Tx
+
+        return Tx(
+            self,
+            because=because,
+            dry_run=dry_run,
+            accept=accept,
+            at=self._write_at(at),
+        )
+
     def stub(self) -> str:
         """Render this instance's accepted vocabulary as a compact ``schema.py`` module.
 
@@ -6381,6 +6416,32 @@ class Cruxible:
 
         return self._client.kit_status(self._instance_id)
 
+    def list(
+        self,
+        model: type[SubjectT],
+        *,
+        where: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+        limit: int = 100,
+        at: AcceptedCoordinate | GetCoordinate | str | None = None,
+        include_retired: bool = False,
+    ) -> list[SubjectT]:
+        """List typed ``Subject`` records with plain field values and opt-in provenance.
+
+        Next: access fields directly (for example ``item.status``) or call
+        ``item.proof(field)`` for claim provenance.
+        """
+
+        from cruxible_client.authoring.tx import list_subjects
+
+        return list_subjects(
+            self,
+            model,
+            where=where,
+            limit=limit,
+            at=at,
+            include_retired=include_retired,
+        )
+
     def inbox(self) -> Inbox:
         """The Line inbox: what Lines sent to intelligence, and your dispositions of it.
 
@@ -6390,15 +6451,39 @@ class Cruxible:
 
         return Inbox(self)
 
+    if TYPE_CHECKING:
+
+        @overload
+        def get(
+            self,
+            ref: type[SubjectT],
+            subject_id: str | Ref[SubjectT],
+            *,
+            at: AcceptedCoordinate | GetCoordinate | str | None = None,
+        ) -> SubjectT: ...
+
+        @overload
+        def get(
+            self,
+            ref: str | TypedRef,
+            subject_id: None = None,
+            *,
+            detail: GetDetail = "summary",
+            range: tuple[int, int] | str | None = None,
+            field: str | ClaimTypeRef | None = None,
+            at: AcceptedCoordinate | GetCoordinate | str | None = None,
+        ) -> KnowledgeCard: ...
+
     def get(
         self,
-        ref: str | TypedRef,
+        ref: str | TypedRef | type[Any],
+        subject_id: str | Any | None = None,
         *,
         detail: GetDetail = "summary",
         range: tuple[int, int] | str | None = None,
         field: str | ClaimTypeRef | None = None,
         at: AcceptedCoordinate | GetCoordinate | str | None = None,
-    ) -> KnowledgeCard:
+    ) -> Any:
         """Read one thing by reference, resolved directly by the daemon.
 
         ``ref`` is a typed ref or any string form an agent sees: ``CLM-…`` or a
@@ -6448,6 +6533,18 @@ class Cruxible:
         on as a typed ref.
         """
 
+        from cruxible_client.authoring.schema import Subject as _SubjectBase
+
+        if isinstance(ref, type) and issubclass(ref, _SubjectBase):
+            if subject_id is None:
+                raise TypeError(f"cx.get({ref.__name__}, id) requires a subject id or Ref")
+            from cruxible_client.authoring.tx import read_subject
+
+            return read_subject(self, ref, subject_id, at=at)
+        if subject_id is not None:
+            raise TypeError(
+                "cx.get(ref) only takes a second positional subject_id when ref is a Subject class"
+            )
         if isinstance(ref, SourceRef):
             return self._source_card(ref)
         coordinate: AcceptedCoordinate | None = None

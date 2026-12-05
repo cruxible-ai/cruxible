@@ -1,0 +1,243 @@
+"""End-to-end tests for atomic cx.tx (T-S3), cite(), and plain-value cx.get / cx.list reads."""
+
+from __future__ import annotations
+
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import Annotated, ClassVar, Literal
+
+import pytest
+from fastapi.testclient import TestClient
+
+from cruxible_client import (
+    ContendedClaimError,
+    Cruxible,
+    Field,
+    Ref,
+    Subject,
+    TxReceipt,
+    TxRefusalError,
+    cite,
+)
+from cruxible_client.transport.http import CruxibleClient
+from cruxible_core.runtime.playbill_manager import get_playbill_manager
+
+
+class Premise(Subject):
+    statement: str
+    valid: bool = True
+
+
+class Mitigation(Subject):
+    owner: Annotated[str, Field(max_len=64)]
+    active: bool
+
+
+class Decision(Subject):
+    status: Literal["active", "waived_temporary", "accepted_risk", "invalidated"]
+    note: str | None = None
+    decided_on: date | None = None
+    depends_on: list[Ref[Premise | Mitigation]] = []
+
+
+class MintedTicket(Subject):
+    minted: ClassVar[bool] = True
+    title: str
+
+
+def _make_sdk(client: TestClient, instance_id: str, workspace: Path) -> Cruxible:
+    transport = CruxibleClient(base_url="http://testserver")
+    transport._client._client = client  # type: ignore[attr-defined]  # noqa: SLF001
+    workspace.mkdir(parents=True, exist_ok=True)
+    return Cruxible._from_client(  # noqa: SLF001
+        transport,
+        instance_id=instance_id,
+        workspace=workspace,
+        clock=lambda: datetime(2026, 10, 1, 12, tzinfo=UTC),
+    )
+
+
+def _gen_seq(instance_id: str) -> int:
+    instance = get_playbill_manager().get(instance_id)
+    with instance.accepted_history_reader() as history:
+        return int(history.sequence)
+
+
+def test_atomic_schema_and_value_writes_in_single_proposal_and_plain_reads(
+    playbill_http: tuple[TestClient, str, Path], tmp_path: Path
+) -> None:
+    client, instance_id, _key = playbill_http
+    workspace = tmp_path / "ws"
+    cx = _make_sdk(client, instance_id, workspace)
+
+    spec = workspace / "spec.md"
+    spec.write_text(
+        "# Security Policy\n\nAll critical controls require an owner.\nWaivers need review.\n",
+        encoding="utf-8",
+    )
+    ext = tmp_path / "external_report.txt"
+    ext.write_text("External audit confirmation 2026.\n", encoding="utf-8")
+
+    gen_before = _gen_seq(instance_id)
+    long_statement = "S" * 600  # Exceeds old 256-char cap; succeeds under physical byte bound.
+
+    # T-S3: schema + puts + cross-references land in ONE atomic generation!
+    with cx.tx(because="Seed premise, mitigation, and decision atomically") as tx:
+        tx.schema(Premise, Mitigation, Decision)
+        p1 = tx.put(
+            Premise(id="p1", statement=long_statement, valid=True),
+            cite=cite("spec.md:3"),
+        )
+        m01 = tx.put(
+            Mitigation(id="m01", owner="secops", active=True),
+            cite=cite("spec.md#All critical controls require an owner."),
+        )
+        d04 = tx.put(
+            Decision(
+                id="d04",
+                status="accepted_risk",
+                note="Covered by WAF mitigation",
+                decided_on=date(2026, 10, 1),
+                depends_on=[p1, m01],
+            ),
+            cite=[cite("spec.md", section="Security Policy"), cite(ext)],
+        )
+
+    assert tx.receipt is not None
+    assert isinstance(tx.receipt, TxReceipt)
+    assert tx.receipt.status == "accepted"
+    assert tx.receipt.definitions > 0
+    assert tx.receipt.claims_written >= 7
+    assert _gen_seq(instance_id) == gen_before + 1
+    assert p1 == "premise/p1" and str(p1) == "premise/p1"
+    assert m01 == "mitigation/m01" and d04 == "decision/d04"
+
+    # Plain-value reads via cx.get(Model, id)
+    got_p = cx.get(Premise, "p1")
+    assert got_p.id == "p1"
+    assert got_p.statement == long_statement
+    assert got_p.valid is True
+    assert got_p.proof("statement") is not None
+    assert len(got_p.proof("statement").captures) == 1
+
+    got_d = cx.get(Decision, "d04")
+    assert got_d.status == "accepted_risk"
+    assert got_d.note == "Covered by WAF mitigation"
+    assert got_d.decided_on == date(2026, 10, 1)
+    assert sorted(got_d.depends_on) == [Ref("mitigation/m01"), Ref("premise/p1")]
+    for dep in got_d.depends_on:
+        assert isinstance(dep, Ref)
+        assert not str(dep).startswith("subjects/")
+    assert len(got_d.proof("status").captures) == 2
+
+    # cx.list(Model, where=...) returns plain typed instances
+    listed = cx.list(Decision, where={"status": "accepted_risk"})
+    assert [item.id for item in listed] == ["d04"]
+    assert listed[0].status == "accepted_risk"
+    assert cx.list(Decision, where={"status": "invalidated"}) == []
+
+    # Partial update does NOT clobber omitted fields
+    with cx.tx(because="Update decision status only") as tx_upd:
+        tx_upd.update(Decision, "d04", status="waived_temporary")
+    assert tx_upd.receipt is not None and tx_upd.receipt.status == "accepted"
+    after_upd = cx.get(Decision, "d04")
+    assert after_upd.status == "waived_temporary"
+    assert after_upd.note == "Covered by WAF mitigation"
+    assert sorted(after_upd.depends_on) == [Ref("mitigation/m01"), Ref("premise/p1")]
+
+    # Updating list[Ref[...]] retires removed item
+    with cx.tx(because="Drop premise dependency") as tx_list:
+        tx_list.update(Decision, "d04", depends_on=[m01])
+    assert cx.get(Decision, "d04").depends_on == [Ref("mitigation/m01")]
+
+    # Retire one field, then retire subject
+    with cx.tx(because="Retire note field") as tx_ret_field:
+        tx_ret_field.retire(Decision, "d04", field="note")
+    assert cx.get(Decision, "d04").note is None
+
+    # Idempotent tx.schema emits no redundant definitions
+    with cx.tx(because="No-op schema recheck") as tx_noop:
+        tx_noop.schema(Premise, Mitigation, Decision)
+    assert tx_noop.receipt is not None and tx_noop.receipt.status == "unchanged"
+
+
+def test_tx_accept_never_dry_run_abort_and_refusal_contract(
+    playbill_http: tuple[TestClient, str, Path], tmp_path: Path
+) -> None:
+    client, instance_id, _key = playbill_http
+    cx = _make_sdk(client, instance_id, tmp_path / "ws")
+    gen_before = _gen_seq(instance_id)
+
+    # dry_run yields would_accept and does not advance head
+    with cx.tx(because="Dry run schema and record", dry_run=True) as dry:
+        dry.schema(Mitigation)
+        dry.put(Mitigation(id="m99", owner="ops", active=True))
+    assert dry.receipt is not None and dry.receipt.status == "would_accept"
+    assert _gen_seq(instance_id) == gen_before
+
+    # accept="never" creates ONE proposal for schema + values
+    with cx.tx(because="Propose schema and record together", accept="never") as prop:
+        prop.schema(Mitigation)
+        prop.put(Mitigation(id="m99", owner="ops", active=True))
+    assert prop.receipt is not None
+    assert prop.receipt.status == "proposed"
+    assert prop.receipt.proposal_id is not None
+    assert _gen_seq(instance_id) == gen_before
+
+    # Exception inside block aborts without writing
+    with pytest.raises(RuntimeError, match="boom"):
+        with cx.tx(because="Aborted tx") as aborted:
+            aborted.schema(Mitigation)
+            aborted.put(Mitigation(id="m02", owner="ops", active=False))
+            raise RuntimeError("boom")
+    assert aborted.receipt is None
+    assert _gen_seq(instance_id) == gen_before
+
+    # Refusal always raises typed TxRefusalError (zero silent rc=0 refusals)
+    with pytest.raises(TxRefusalError) as exc_info:
+        with cx.tx(because="Exceed opt-in Field max_len=64") as bad:
+            bad.schema(Mitigation)
+            bad.put(Mitigation(id="m03", owner="x" * 100, active=True))
+    assert exc_info.value.code == "cruxible.write.value_type_mismatch"
+    assert "max_len 64" in str(exc_info.value)
+
+
+def test_contended_single_valued_field_raises_on_read_and_exposes_conflicts(
+    playbill_http: tuple[TestClient, str, Path], tmp_path: Path
+) -> None:
+    client, instance_id, _key = playbill_http
+    cx = _make_sdk(client, instance_id, tmp_path / "ws")
+
+    with cx.tx(because="Seed mitigation") as tx:
+        tx.schema(Mitigation)
+        tx.put(Mitigation(id="m10", owner="team-a", active=True))
+
+    # Add a contending live claim on owner
+    cx.set("mitigation/m10", "owner", "team-b", contend=True, because="Disputed ownership")
+
+    rec = cx.get(Mitigation, "m10")
+    assert rec.active is True
+    assert "owner" in rec.conflicts
+    assert len(rec.conflicts["owner"]) == 2
+    assert len(rec.claims("owner")) == 2
+    with pytest.raises(ContendedClaimError, match="mitigation/m10#owner"):
+        _ = rec.owner
+
+
+def test_minted_subject_ref_resolves_and_raw_escape_hatch(
+    playbill_http: tuple[TestClient, str, Path], tmp_path: Path
+) -> None:
+    client, instance_id, _key = playbill_http
+    cx = _make_sdk(client, instance_id, tmp_path / "ws")
+
+    with cx.tx(because="Create minted ticket and update via raw") as tx:
+        tx.schema(MintedTicket)
+        t_ref = tx.put(MintedTicket(title="Rotate signing key"))
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
+    assert not t_ref.pending
+    assert t_ref.kind == "minted_ticket"
+    assert cx.get(MintedTicket, t_ref).title == "Rotate signing key"
+
+    with cx.tx(because="Update via update_raw escape hatch") as tx_raw:
+        tx_raw.update_raw("minted_ticket", t_ref, {"title": "Rotated signing key"})
+    assert cx.get(MintedTicket, t_ref).title == "Rotated signing key"
