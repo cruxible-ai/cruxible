@@ -536,7 +536,10 @@ def test_profile_evidence_and_complete_expansion_are_visible_in_atomic_review(
         detail=True,
     )
     assert len(review.members) == 1
-    result = review.members[0].law_evidence["result"]
+    assert review.members[0].law_evidence == {
+        "law_evidence_digest": review.candidate.members[0].law_evidence_digest
+    }
+    result = review.candidate.law_evidence[0].result
     assert result["expanded_claim_type"] == direct.model_dump(mode="json")
     assert result["authoring_expansion"] == expansion.evidence.model_dump(mode="json")
     assert review.members[0].closure_role == "authored"
