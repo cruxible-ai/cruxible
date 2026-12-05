@@ -206,6 +206,8 @@ def _candidate_claims(
     evaluation = evidence.read_evaluation(proposal_id)
     if evaluation.candidate_digest is None or evaluation.evaluated_tree_oid is None:
         return ()
+    if evidence.read_closed_locator(evaluation.candidate_digest) is not None:
+        return None
     candidate = evidence.read_candidate(evaluation.candidate_digest)
     paths = tuple(
         member.path

@@ -179,6 +179,8 @@ from cruxible_core.proposals.prepared_evaluation import (
     PreparedEvaluationAdapter,
 )
 from cruxible_core.proposals.proposal_evidence import (
+    ClosedCandidateLocator,
+    ClosedCandidateOutcome,
     ProposalEvidenceStore,
     SettledCandidate,
     SettledCandidateLocator,
@@ -2306,15 +2308,17 @@ class PlaybillInstance:
         return settled
 
     def retire_settled_candidates(self, sequences: Iterable[int] | None = None) -> int:
-        """Delete accepted candidates' files (and the approvals their records hold).
+        """Delete settled candidates' files (and approvals held by accepted records).
 
         ``sequences`` names the accepted generations to retire (default: the
-        backlog sweep at daemon start, every accepted candidate whose file is
-        still there, found from the candidate files and the history index).
-        Each accepted proposal's change-set record carries its candidate and
-        the approvals settlement verified, so every reader then answers from
-        the record. Withdrawn, rejected and refused proposals' evidence is
-        never touched. Returns how many candidate files were removed.
+        backlog sweep at daemon start, covering every accepted candidate and
+        every fully withdrawn, rejected, or superseded candidate whose file is
+        still there). Each accepted proposal's change-set record carries its
+        candidate and the approvals settlement verified, so every reader then
+        answers from the record. Closed (withdrawn/rejected/superseded)
+        candidates with no open or accepted proposal sharing the digest compact
+        to a small ``ClosedCandidateLocator`` keeping ``parent_semantic_root``
+        and terminal outcome. Returns how many candidate files were removed.
         """
 
         if is_previewing():
@@ -2322,16 +2326,20 @@ class PlaybillInstance:
         with self._state_lock:
             history = self._recovered.history
         evidence = self.proposal_evidence()
+        present_files: list[str] = []
         if sequences is None:
             from cruxible_core.indexes.proposal_review import cached_review_candidates
 
-            present = [
+            present_files = [
                 "sha256:" + path.name.removesuffix(".json")
                 for path in evidence.candidates.glob("*.json")
             ]
             # Startup retention also retires summaries read after the candidate
             # file was removed. This cold inventory scan never runs per write.
-            present.extend(cached_review_candidates(self.proposal_review_projection_path()))
+            present = [
+                *present_files,
+                *cached_review_candidates(self.proposal_review_projection_path()),
+            ]
             with self.accepted_history_reader() as reader:
                 located = (reader.generation_for_candidate(digest) for digest in present)
                 selected: Iterable[int] = sorted(
@@ -2369,7 +2377,82 @@ class PlaybillInstance:
                     locator, settled
                 )
             removed += int(candidate_removed)
+        if sequences is None and present_files and evidence.index is not None:
+            for digest in present_files:
+                name = digest.removeprefix("sha256:")
+                if not (evidence.candidates / f"{name}.json").exists():
+                    continue
+                with evidence.index.read(evidence) as connection:
+                    rows = connection.execute(
+                        "SELECT proposal_id, withdrawal_path, accepted_sequence "
+                        "FROM proposals WHERE candidate_digest=?",
+                        (digest,),
+                    ).fetchall()
+                if not rows:
+                    continue
+                if any(row[2] is not None or row[1] is None for row in rows):
+                    continue
+                proposal_id = str(rows[0][0])
+                closed = evidence.read_withdrawal(proposal_id)
+                if closed is None:
+                    continue
+                outcome: ClosedCandidateOutcome = (
+                    "rejected"
+                    if closed.kind == "rejected"
+                    else "superseded"
+                    if closed.is_superseded
+                    else "withdrawn"
+                )
+                removed += int(
+                    self.retire_closed_candidate(
+                        proposal_id=proposal_id,
+                        candidate_digest=digest,
+                        outcome=outcome,
+                    )
+                )
         return removed
+
+    def retire_closed_candidate(
+        self,
+        *,
+        proposal_id: str,
+        candidate_digest: str,
+        outcome: ClosedCandidateOutcome,
+    ) -> bool:
+        """Compact one withdrawn, rejected, or superseded candidate to its locator.
+
+        Leaves the candidate JSON untouched if any open or accepted proposal
+        also references ``candidate_digest``. Cost: one lookup on
+        ``proposals_by_candidate`` plus one atomic locator write and unlink.
+        """
+
+        if is_previewing():
+            return False
+        evidence = self.proposal_evidence()
+        name = candidate_digest.removeprefix("sha256:")
+        if not (evidence.candidates / f"{name}.json").exists():
+            return False
+        if evidence.index is None:
+            return False
+        with evidence.index.read(evidence) as connection:
+            rows = connection.execute(
+                "SELECT withdrawal_path, accepted_sequence FROM proposals WHERE candidate_digest=?",
+                (candidate_digest,),
+            ).fetchall()
+        if not rows or any(row[1] is not None or row[0] is None for row in rows):
+            return False
+        summary = evidence.read_candidate_review_summary_if_present(candidate_digest)
+        if summary is None:
+            return False
+        locator = ClosedCandidateLocator(
+            candidate_digest=candidate_digest,
+            proposal_id=proposal_id,
+            outcome=outcome,
+            parent_semantic_root=summary.parent_semantic_root,
+        )
+        with self.review_projection_lock(), self.approval_note_lock(candidate_digest):
+            candidate_removed, _approvals_removed = evidence.retire_settled_candidate(locator)
+        return candidate_removed
 
     def refusal_index(self) -> RefusalIndex:
         """The derived index of earlier refusals (retired Claims, rejected proposals).

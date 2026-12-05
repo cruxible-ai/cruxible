@@ -372,7 +372,11 @@ def service_playbill_proposal_status(
         evidence.read_admission(resolved)
     if "missing_evaluation" not in missing:
         evaluation = evidence.read_evaluation(resolved)
-        if evaluation.candidate_digest is not None and "missing_candidate" not in missing:
+        if (
+            evaluation.candidate_digest is not None
+            and "missing_candidate" not in missing
+            and evidence.read_closed_locator(evaluation.candidate_digest) is None
+        ):
             evidence.read_candidate(evaluation.candidate_digest)
     if entry.withdrawal_present:
         evidence.read_withdrawal(resolved)
@@ -445,7 +449,10 @@ def _proposal_entries(
         # A selected status is an evidence read, not an inventory-only answer.
         evidence.read_admission(proposal_id)
         evaluation = evidence.read_evaluation(proposal_id)
-        if evaluation.candidate_digest is not None:
+        if (
+            evaluation.candidate_digest is not None
+            and evidence.read_closed_locator(evaluation.candidate_digest) is None
+        ):
             evidence.read_candidate(evaluation.candidate_digest)
         evidence.read_withdrawal(proposal_id)
     with _bound_inventory(instance, coordinate) as bound:
@@ -2209,11 +2216,26 @@ def _close_once(
             evaluation = instance.proposal_evidence().read_evaluation(record.proposal_id)
             if evaluation.candidate_digest is not None:
                 instance.prune_proposal_review(evaluation.candidate_digest)
+                closed_digest: str | None = evaluation.candidate_digest
+            else:
+                closed_digest = None
     finally:
         if record.kind == "rejected":
             # ... and once the close resolves, the rows are those of the record
             # that won: this one, a competing one, or none.
             instance.refusal_index().settle_close(instance, record.proposal_id)
+    if closed_digest is not None:
+        instance.retire_closed_candidate(
+            proposal_id=record.proposal_id,
+            candidate_digest=closed_digest,
+            outcome=(
+                "rejected"
+                if record.kind == "rejected"
+                else "superseded"
+                if record.is_superseded
+                else "withdrawn"
+            ),
+        )
     _end_closed_intent(instance, record.proposal_id)
     from cruxible_core.service.procedures.line_dispatch import reconcile_proposal_obligations
 
