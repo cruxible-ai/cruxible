@@ -263,7 +263,10 @@ def test_the_world_stub_types_set_with_enum_literals(pb: Cruxible) -> None:
     ).read_text(encoding="utf-8")
     assert "def set(" in stub and "def add(" in stub and "def retire(" in bases_pyi
     assert "Ev as _Ev," in stub
-    assert "Ev: TypeAlias = Evidence | AuthoredSection | None" in bases_pyi
+    assert (
+        "Ev: TypeAlias = Evidence | AuthoredSection | Sequence[Evidence | AuthoredSection] | None"
+        in bases_pyi
+    )
     assert "evidence: _Ev" in stub
     assert "expect_absent: bool" in bases_pyi
     assert "Literal['blocked', 'done', 'ready']" in stub

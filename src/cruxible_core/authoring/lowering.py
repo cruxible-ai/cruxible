@@ -4254,7 +4254,7 @@ def _render_line_member(
                 with_repair(message, required_change),
                 repair=HandEditRepair(
                     hand_edit=HandEditInstruction(
-                        target="procedure", required_change=required_change
+                        target="bindings", required_change=required_change
                     )
                 ),
             )

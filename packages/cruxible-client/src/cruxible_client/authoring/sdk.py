@@ -2287,6 +2287,8 @@ class ChangeSetDraft:
         layout, protected-path, implicit-key duplicate, bounded-string/enum, derive-grade,
         and ClaimType evidence admission diagnostics return together alongside daemon
         preflight diagnostics.
+
+        Next: ``draft.submit()`` when ``preview.ready`` is True, or inspect ``preview.diagnostics``.
         """
 
         intent = self._compiled().prepare()
@@ -3248,7 +3250,10 @@ class Intent:
 
     @property
     def proposal_id(self) -> str | None:
-        """Last observed proposal ID from submit/status/outcome, without a server read."""
+        """Last observed proposal ID from submit/status/outcome, without a server read.
+
+        Next: ``intent.review()`` or ``cx.proposal(intent.proposal_id).review()``.
+        """
 
         status = self._candidate_status
         if status is not None and status.proposal_id is not None:
@@ -3275,7 +3280,10 @@ class Intent:
         return self._playbill.proposal(pid)
 
     def review(self) -> ReviewedProposal:
-        """Review the proposal admitted by this intent."""
+        """Review the proposal admitted by this intent.
+
+        Next: ``intent.approve(signer=..., reviewed=reviewed)``.
+        """
 
         prop = self.proposal
         if prop is None:
@@ -3292,7 +3300,11 @@ class Intent:
         reviewed: ReviewedProposal,
         hold: bool = False,
     ) -> api.ProposalApprovalResult:
-        """Approve the proposal admitted by this intent."""
+        """Approve the proposal admitted by this intent.
+
+        Next: ``intent.activate()`` when approvals are satisfied and ``hold=True``
+        or policy requires manual activation.
+        """
 
         prop = self.proposal
         if prop is None:
@@ -3303,7 +3315,10 @@ class Intent:
         return prop.approve(signer=signer, reviewed=reviewed, hold=hold)
 
     def activate(self) -> api.ProposalActivationResult:
-        """Activate the proposal admitted by this intent."""
+        """Activate the proposal admitted by this intent.
+
+        Next: ``cx.refresh()`` or ``cx.at(result.coordinate)`` to read the landed state.
+        """
 
         prop = self.proposal
         if prop is None:
@@ -4708,7 +4723,10 @@ class Cruxible:
         workspace: str | None = None,
         description: str | None = None,
     ) -> FilePipelineInput:
-        """Declare one workspace file input acquired via ``workspace.file@1`` for a pipeline."""
+        """Declare one workspace file input acquired via ``workspace.file@1`` for a pipeline.
+
+        Next: pass the returned input to ``cx.pipeline(..., inputs=...)``.
+        """
 
         return FilePipelineInput(
             name=name,
@@ -4736,7 +4754,10 @@ class Cruxible:
         origins: Sequence[str] | None = None,
         description: str | None = None,
     ) -> SourcePipelineInput:
-        """Declare one governed Capture input (direct or workspace/snapshot/remote Source)."""
+        """Declare one governed Capture input (direct or workspace/snapshot/remote Source).
+
+        Next: pass the returned input to ``cx.pipeline(..., inputs=...)``.
+        """
 
         max_age_str: str | None = None
         if isinstance(max_age, timedelta):
@@ -4778,7 +4799,10 @@ class Cruxible:
         workspace: str | None = None,
         max_age: str | timedelta | None = None,
     ) -> Any:
-        """Admit one verified external observation under a live governed SourceRegistration."""
+        """Admit one verified external observation under a live governed SourceRegistration.
+
+        Next: ``cx.line(name).evaluate()`` or ``cx.next()`` to dispatch bound Lines.
+        """
 
         import base64
 
@@ -4819,7 +4843,10 @@ class Cruxible:
         all: int | None = None,
         description: str | None = None,
     ) -> StatePipelineInput:
-        """Declare one accepted-state query or Claim read input for a pipeline."""
+        """Declare one accepted-state query or Claim read input for a pipeline.
+
+        Next: pass the returned input to ``cx.pipeline(..., inputs=...)``.
+        """
 
         return StatePipelineInput(
             name=name,
@@ -7978,7 +8005,11 @@ class ProcedureRun:
 
     @property
     def gate_outcome(self) -> api.GateOutcome | None:
-        """Single top-level structured gate outcome for a finished run (F6.2)."""
+        """Single top-level structured gate outcome for a finished run (F6.2).
+
+        Next: inspect ``gate_outcome.status`` and ``gate_outcome.repair``, or
+        ``cx.proposal(gate_outcome.proposal_id).review()``.
+        """
 
         raw = self._raw.gate_outcome
         return None if raw is None else raw.model_copy(deep=True)

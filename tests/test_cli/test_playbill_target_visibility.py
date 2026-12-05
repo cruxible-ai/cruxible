@@ -58,6 +58,7 @@ EXPECTED_MUTATING_COMMAND_TARGETS = {
     ("add",): "active",
     ("retire",): "active",
     ("rebind",): "active",
+    ("repin",): "active",
     ("write",): "active",
     ("claim", "attest"): "active",
     ("prediction", "propose"): "active",

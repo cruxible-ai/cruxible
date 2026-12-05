@@ -545,6 +545,13 @@ class _DaemonClock:
         return datetime.now(UTC)
 
 
+def _step_has_redactable_details(step: RunbookStepOutcome) -> bool:
+    if step.message or step.affected_identities or step.repair:
+        return True
+    gate = step.gate_outcome
+    return gate is not None and bool(gate.message or gate.affected_identities or gate.repair)
+
+
 def redact_runbook_run(
     instance: PlaybillInstance,
     result: RunbookRunResult,
@@ -560,13 +567,17 @@ def redact_runbook_run(
 
     if access is not None and getattr(access, "can_read_restricted", False):
         return result
+    if not any(
+        step.run_id is not None and _step_has_redactable_details(step) for step in result.steps
+    ):
+        return result
     from cruxible_core.service.discovery.runs import procedure_run_status, run_values_withheld
 
     withheld_cache: dict[str, bool] = {}
     redacted_steps: list[RunbookStepOutcome] = []
     any_redacted = False
     for step in result.steps:
-        if step.run_id is None:
+        if step.run_id is None or not _step_has_redactable_details(step):
             redacted_steps.append(step)
             continue
         rid = str(step.run_id)

@@ -777,6 +777,8 @@ def test_finding6_targeted_repin_observes_only_affected_workspace_sources_across
 ) -> None:
     """Residual #6: targeted SDK repin reads O(affected) workspace sources at N=2 vs N=20."""
 
+    import threading
+
     from cruxible_client.authoring import workspace as workspace_mod
     from cruxible_core.indexes.evidence.citation_sql import CitationReader
     from cruxible_core.service.discovery import coverage as coverage_service_mod
@@ -867,7 +869,7 @@ def test_finding6_targeted_repin_observes_only_affected_workspace_sources_across
         daemon_envelopes = 0
         daemon_cov_sql_queries = 0
         daemon_cov_sql_rows = 0
-        in_coverage_rows = False
+        coverage_thread_id: int | None = None
         orig_list = cx._client.list_sources
         orig_read = workspace_mod.read_projection_source
         orig_cov = cx._client.resolve_coverage
@@ -906,18 +908,19 @@ def test_finding6_targeted_repin_observes_only_affected_workspace_sources_across
         def _count_reader_rows(self: Any, *args: Any, **kwargs: Any) -> Any:
             nonlocal daemon_cov_sql_queries, daemon_cov_sql_rows
             rows = orig_reader_rows(self, *args, **kwargs)
-            if in_coverage_rows:
+            if coverage_thread_id is not None and threading.get_ident() == coverage_thread_id:
                 daemon_cov_sql_queries += 1
                 daemon_cov_sql_rows += len(rows)
             return rows
 
         def _count_cov_rows(*args: Any, **kwargs: Any) -> Any:
-            nonlocal daemon_citations, daemon_envelopes, in_coverage_rows
-            in_coverage_rows = True
+            nonlocal daemon_citations, daemon_envelopes, coverage_thread_id
+            prev_tid = coverage_thread_id
+            coverage_thread_id = threading.get_ident()
             try:
                 idx, envs = orig_cov_rows(*args, **kwargs)
             finally:
-                in_coverage_rows = False
+                coverage_thread_id = prev_tid
             daemon_citations += len(idx.citations)
             daemon_envelopes += len(envs)
             return idx, envs
@@ -971,11 +974,13 @@ def test_finding6_targeted_repin_observes_only_affected_workspace_sources_across
     # Size N=2 unrelated workspace-cited files.
     _add_unrelated_workspace_claims(0, 2)
     _revise_meaning_preserving(instance, up_plain, note="v2")
+    instance.settled_workspace_advertisement()
     cx.refresh()
     small = _measure_targeted()
 
     # Grow to N=20 unrelated workspace-cited files (10x).
     _add_unrelated_workspace_claims(2, 20)
+    instance.settled_workspace_advertisement()
     cx.refresh()
     large = _measure_targeted()
 

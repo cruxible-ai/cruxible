@@ -16,3 +16,6 @@ landed; a preview or submitted intent alone does not establish acceptance.
 For Document section replacement, guard against the current section
 observation, not the whole file's assumed old contents. Pair Subject ends are
 immutable; editing a relationship's facts cannot retarget its ends.
+
+For a declared projection block, use `cruxible block repin FILE ID`: `FILE` is
+a workspace file path or catalog name, not a Source identity.

@@ -168,6 +168,24 @@ def _seed_contracts_and_capabilities(
     return instance
 
 
+def _accept_legacy_procedure(
+    monkeypatch: pytest.MonkeyPatch,
+    instance: Any,
+    spec: ProcedureSpec,
+) -> None:
+    """Accept a Procedure with the F5.2 grade check disabled, simulating pre-F5.2 state."""
+
+    import cruxible_client.contracts.procedures.line_specs as line_specs
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            line_specs,
+            "procedure_derive_output_grade_problem",
+            lambda *_a, **_kw: None,
+        )
+        author_procedure(instance, spec)
+
+
 def _accept_legacy_line(
     monkeypatch: pytest.MonkeyPatch,
     instance: Any,
@@ -181,6 +199,11 @@ def _accept_legacy_line(
 
     with monkeypatch.context() as scoped:
         scoped.setattr(line_specs, "line_derive_output_grade_problem", lambda *_a, **_kw: None)
+        scoped.setattr(
+            line_specs,
+            "procedure_derive_output_grade_problem",
+            lambda *_a, **_kw: None,
+        )
         author_line(instance, name=name, procedure=procedure, parameters={})
 
 
@@ -376,6 +399,7 @@ def test_ordinary_pure_scalar_and_non_capture_input_operations_still_pass(tmp_pa
 
 def test_derive_binding_refuses_observed_output_and_passes_after_grade_upgrade(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Line authoring, preflight, and raw Line acceptance law all refuse observed derive outputs."""
 
@@ -407,7 +431,7 @@ def test_derive_binding_refuses_observed_output_and_passes_after_grade_upgrade(
         derive_cap="test.triage",
         derive_captures={"summary": "test.summary"},
     )
-    author_procedure(instance, proc)
+    _accept_legacy_procedure(monkeypatch, instance, proc)
 
     # 2a. Direct lowering (author_line) refuses with exact code, field, contract, actual/expected.
     with pytest.raises(RequestRefusedError) as refused:
@@ -515,7 +539,10 @@ def test_derive_binding_refuses_observed_output_and_passes_after_grade_upgrade(
 # --- 3. Mixed outputs (capture + scalar, and mixed derived + observed captures) ---
 
 
-def test_derive_mixed_outputs_scalar_and_multiple_captures(tmp_path: Path) -> None:
+def test_derive_mixed_outputs_scalar_and_multiple_captures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Mixed capture+scalar passes when derived; mixed derived+observed refuses the observed one."""
 
     fetch_in, fetch_out, fetch_build = _fetch_contracts()
@@ -576,7 +603,7 @@ def test_derive_mixed_outputs_scalar_and_multiple_captures(tmp_path: Path) -> No
         derive_cap="test.mix-scalar",
         derive_captures={"summary": "test.observed-bad"},
     )
-    author_procedure(instance, bad_mixed)
+    _accept_legacy_procedure(monkeypatch, instance, bad_mixed)
     with pytest.raises(RequestRefusedError) as refused_scalar:
         author_line(
             instance,
@@ -594,7 +621,7 @@ def test_derive_mixed_outputs_scalar_and_multiple_captures(tmp_path: Path) -> No
         derive_cap="test.two-cap",
         derive_captures={"primary": "test.derived-ok", "secondary": "test.observed-bad"},
     )
-    author_procedure(instance, half_derived)
+    _accept_legacy_procedure(monkeypatch, instance, half_derived)
     with pytest.raises(RequestRefusedError) as refused_half:
         author_line(
             instance, name="test.two-cap-half-line", procedure="test.two-cap-half", parameters={}
@@ -628,7 +655,10 @@ def test_derive_mixed_outputs_scalar_and_multiple_captures(tmp_path: Path) -> No
 # --- 4. Capture lists on inputs and outputs ---
 
 
-def test_derive_capture_lists_enforced_on_inputs_and_outputs(tmp_path: Path) -> None:
+def test_derive_capture_lists_enforced_on_inputs_and_outputs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """list<capture<*>> inputs and outputs enforce derived grade while fetches still pass."""
 
     fetch_in, fetch_out, fetch_build = _fetch_contracts()
@@ -718,7 +748,7 @@ def test_derive_capture_lists_enforced_on_inputs_and_outputs(tmp_path: Path) -> 
         fetch_field="pages",
         input_field="sources",
     )
-    author_procedure(instance, list_in_bad)
+    _accept_legacy_procedure(monkeypatch, instance, list_in_bad)
     with pytest.raises(RequestRefusedError) as refused_list_in:
         author_line(
             instance, name="test.list-in-bad-line", procedure="test.list-in-bad", parameters={}
@@ -745,7 +775,7 @@ def test_derive_capture_lists_enforced_on_inputs_and_outputs(tmp_path: Path) -> 
         derive_cap="test.list-out",
         derive_captures={"shards": "test.list-observed"},
     )
-    author_procedure(instance, list_out_bad)
+    _accept_legacy_procedure(monkeypatch, instance, list_out_bad)
     with pytest.raises(RequestRefusedError) as refused_list_out:
         author_line(
             instance, name="test.list-out-bad-line", procedure="test.list-out-bad", parameters={}
@@ -779,6 +809,7 @@ def test_derive_capture_lists_enforced_on_inputs_and_outputs(tmp_path: Path) -> 
 
 def test_capture_input_with_no_capture_outputs_refused_at_binding_and_direct_run(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An operation receiving Capture inputs with no capture outputs refuses cleanly."""
 
@@ -809,7 +840,7 @@ def test_capture_input_with_no_capture_outputs_refused_at_binding_and_direct_run
         derive_cap="test.cap-to-scalar",
         derive_captures={},
     )
-    author_procedure(instance, proc)
+    _accept_legacy_procedure(monkeypatch, instance, proc)
 
     with pytest.raises(RequestRefusedError) as refused_line:
         author_line(
@@ -838,6 +869,7 @@ def test_capture_input_with_no_capture_outputs_refused_at_binding_and_direct_run
 
 def test_direct_run_admission_refuses_observed_derive_output_including_child(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Direct run refuses before spawning any provider, for root and invoked child Procedures."""
 
@@ -869,7 +901,7 @@ def test_direct_run_admission_refuses_observed_derive_output_including_child(
         derive_cap="test.child-derive",
         derive_captures={"summary": "test.child-summary"},
     )
-    author_procedure(instance, child_proc)
+    _accept_legacy_procedure(monkeypatch, instance, child_proc)
 
     invoker = Invoker()
     with pytest.raises(RequestRefusedError) as root_refused:
@@ -970,7 +1002,7 @@ def test_execution_guard_refuses_previously_accepted_line_with_split_grade_diagn
             "secondary": "test.legacy-secondary",
         },
     )
-    author_procedure(instance, proc)
+    _accept_legacy_procedure(monkeypatch, instance, proc)
     _accept_legacy_line(
         monkeypatch, instance, name="test.legacy-line", procedure="test.legacy-proc"
     )
@@ -1017,7 +1049,7 @@ def test_execution_guard_refuses_previously_accepted_line_with_split_grade_diagn
         derive_cap="test.legacy-scalar",
         derive_captures={},
     )
-    author_procedure(instance, scalar_proc)
+    _accept_legacy_procedure(monkeypatch, instance, scalar_proc)
     _accept_legacy_line(
         monkeypatch, instance, name="test.legacy-scalar-line", procedure="test.legacy-scalar-proc"
     )
@@ -1115,7 +1147,7 @@ def test_execution_guard_separates_effect_mismatch_from_grade_mismatch(
         derive_cap="test.impure-derive",
         derive_captures={"summary": "test.impure-summary-observed"},
     )
-    author_procedure(instance, proc_observed)
+    _accept_legacy_procedure(monkeypatch, instance, proc_observed)
     _accept_legacy_line(
         monkeypatch,
         instance,
@@ -1180,7 +1212,7 @@ def test_settlement_refuses_pending_bad_grade_line_while_recovery_replays_accept
         derive_cap="test.derive",
         derive_captures={"summary": bad_cc.identity.name},
     )
-    author_procedure(instance, proc)
+    _accept_legacy_procedure(monkeypatch, instance, proc)
 
     # 1. Stage a pending Line proposal under the pre-B6 check (simulating an already-admitted
     #    proposal awaiting settlement when B6 lands), then settle with B6 active: must refuse!

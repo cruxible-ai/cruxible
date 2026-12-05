@@ -317,6 +317,7 @@ def test_http_authoring_openapi_exposes_frozen_union_and_rejects_removed_brief_i
         mapping = schemas[name]["properties"]["input"]["discriminator"]["mapping"]
         assert set(mapping) == {
             "approval_policy",
+            "capture_contract",
             "change_set",
             "claim",
             "procedure",
