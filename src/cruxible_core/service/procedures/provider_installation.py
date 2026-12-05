@@ -6,13 +6,15 @@ import fcntl
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import tempfile
+import time
 import tomllib
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Collection, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import unquote, urlsplit
@@ -63,8 +65,11 @@ from cruxible_core.providers.package_index import (
 )
 from cruxible_core.providers.package_materialization import (
     ArtifactTransport,
+    ProviderEnvironmentGcReport,
+    directory_size_bytes,
     package_preparation_errors,
     prepare_provider_package,
+    sweep_unreferenced_provider_environments,
     toolchain,
     uv_executable,
 )
@@ -369,6 +374,7 @@ def _source_files(
             raise ConfigError("provider build did not produce exactly one wheel")
         wheels[name] = custody / built[0].name
         _write(wheels[name], built[0].read_bytes())
+        shutil.rmtree(output, ignore_errors=True)
     return (
         wheels[request.package],
         lock,
@@ -1338,6 +1344,8 @@ def _install_locked(
             landed = activation.status == "accepted"
             registered = registered or landed
             activation_blocked = not landed
+    if changed and landed:
+        _maybe_gc_after_install(instance, operator, current_dir=directory)
     operations = _operation_readiness(document, provider, deployment, operator, request)
     return ProviderInstallResult(
         installation_id=identifier,
@@ -1422,3 +1430,577 @@ def _operation_readiness(
             for name in served[implementation.entrypoint]
         )
     return tuple(operations)
+
+
+_UNPREPARED_INSTALLATION_GRACE_SECONDS = 60.0
+
+
+@dataclass(frozen=True)
+class ProviderCustodyGcReport:
+    """Summary of one mark-sweep pass over provider custody and environments."""
+
+    removed_installations: tuple[Path, ...] = ()
+    kept_installations: int = 0
+    environments: ProviderEnvironmentGcReport = field(default_factory=ProviderEnvironmentGcReport)
+    reclaimed_bytes: int = 0
+    skipped_reason: str | None = None
+
+
+@dataclass
+class _ProviderReferences:
+    """Provider builds, locks, environments, and deployments pinned by live state."""
+
+    env_keys: set[tuple[str, str]] = field(default_factory=set)
+    lock_hashes: set[str] = field(default_factory=set)
+    deployment_digests: set[str] = field(default_factory=set)
+    build_names: set[str] = field(default_factory=set)
+
+    def update(self, other: _ProviderReferences) -> None:
+        self.env_keys.update(other.env_keys)
+        self.lock_hashes.update(other.lock_hashes)
+        self.deployment_digests.update(other.deployment_digests)
+        self.build_names.update(other.build_names)
+
+
+def _record_provider_refs(provider: ProviderAny, refs: _ProviderReferences) -> None:
+    if "/" in provider.identity.name:
+        refs.build_names.add(provider.identity.name)
+    runtime = getattr(provider, "runtime_artifact", None)
+    local_env = getattr(runtime, "local_env", None)
+    if local_env is None:
+        return
+    lock_sha256 = str(local_env.lock_sha256)
+    lock_hex = lock_sha256.removeprefix("sha256:")
+    distribution = getattr(runtime, "distribution", None)
+    dist_sha256 = getattr(distribution, "sha256", None)
+    materializations = local_env.materialization_digests
+    if materializations:
+        for pin_key, materialization in materializations.items():
+            mat_str = str(materialization)
+            refs.env_keys.add((lock_hex, mat_str.replace(":", "-")))
+            if isinstance(dist_sha256, str):
+                digest = "sha256:" + canonical_digest(
+                    "playbill-provider-package-deployment-v2",
+                    {
+                        "distribution": dist_sha256,
+                        "lock_sha256": lock_sha256,
+                        "materialization": mat_str,
+                        "environment_pin_key": str(pin_key),
+                    },
+                )
+                refs.deployment_digests.add(digest)
+    else:
+        refs.lock_hashes.add(lock_hex)
+
+
+def _has_active_provider_leases(operator: ProviderRuntimeOperator) -> bool:
+    """Return True if any provider invocation is in flight or any lease record exists."""
+
+    op_lock = getattr(operator, "_lock", None)
+    if op_lock is not None:
+        with op_lock:
+            if int(getattr(operator, "_in_flight", 0)) > 0:
+                return True
+    elif int(getattr(operator, "_in_flight", 0)) > 0:
+        return True
+    leases = getattr(operator, "process_leases", None)
+    if leases is not None and bool(getattr(leases, "_pending_releases", ())):
+        return True
+    lease_root_attr = getattr(leases, "root", None) if leases is not None else None
+    lease_root = (
+        lease_root_attr
+        if isinstance(lease_root_attr, Path)
+        else operator.state_root / "daemon" / "provider-process-leases"
+    )
+    if lease_root.is_symlink():
+        return True
+    if not lease_root.is_dir():
+        return False
+    try:
+        for entry in lease_root.iterdir():
+            if entry.name.endswith(".json") or ".json.tmp-" in entry.name:
+                return True
+    except OSError:
+        return True
+    return False
+
+
+def _collect_instance_provider_refs(instance: PlaybillInstance) -> _ProviderReferences | None:
+    """Collect provider refs pinned by head live builds, active Lines, or open proposals.
+
+    Returns None when an admission is mid-evaluation or inspection fails so the
+    caller fails closed without deleting referenced files.
+    """
+
+    from cruxible_core.service.proposals.proposals import _bound_inventory
+
+    refs = _ProviderReferences()
+    try:
+        coord = instance.accepted_coordinate()
+        with instance.bind_accepted_projection(coord) as projection:
+            connection = projection.typed.connection
+            paths = {
+                str(row[0])
+                for row in connection.execute(
+                    "SELECT path FROM main.providers WHERE lifecycle='live'"
+                )
+            }
+            paths.update(
+                str(row[0])
+                for row in connection.execute(
+                    "SELECT DISTINCT b.path FROM main.provider_pinners p "
+                    "JOIN main.providers b ON b.identity=p.target_identity"
+                )
+            )
+            blobs = {path: projection.typed.member_bytes(path) for path in sorted(paths)}
+        for path, raw in blobs.items():
+            _record_provider_refs(parse_provider(raw, path=path), refs)
+
+        coord_public = AcceptedCoordinate.from_internal(coord)
+        with _bound_inventory(instance, coord_public) as bound:
+            if bound is None:
+                open_rows: tuple[tuple[Any, Any, Any], ...] = ()
+            else:
+                pconn, _sequence = bound
+                missing = pconn.execute(
+                    "SELECT 1 FROM proposals "
+                    "WHERE evaluation_status='missing' AND withdrawal_path IS NULL LIMIT 1"
+                ).fetchone()
+                if missing is not None:
+                    return None
+                open_rows = tuple(
+                    (row[0], row[1], row[2])
+                    for row in pconn.execute(
+                        "SELECT proposal_id, candidate_digest, evaluated_tree_oid "
+                        "FROM proposals "
+                        "WHERE evaluation_status='candidate' "
+                        "AND withdrawal_path IS NULL AND accepted_sequence IS NULL"
+                    ).fetchall()
+                )
+        evidence = instance.proposal_evidence()
+        for proposal_id, candidate_digest, evaluated_tree_oid in open_rows:
+            if candidate_digest is None or evaluated_tree_oid is None:
+                return None
+            record = evidence.read_candidate(str(candidate_digest))
+            provider_paths = tuple(
+                member.path
+                for member in record.members
+                if member.path.startswith("providers/") and member.disposition != "delete"
+            )
+            if not provider_paths:
+                continue
+            proposal_blobs = instance.proposal_blobs(
+                str(evaluated_tree_oid), provider_paths, proposal_id=str(proposal_id)
+            )
+            for path in provider_paths:
+                raw_blob = proposal_blobs.get(path)
+                if raw_blob is not None:
+                    _record_provider_refs(parse_provider(raw_blob, path=path), refs)
+    except Exception:
+        return None
+    return refs
+
+
+def _resolve_shared_instances(
+    primary: PlaybillInstance,
+    operator: ProviderRuntimeOperator,
+    extra_instances: Sequence[PlaybillInstance],
+) -> tuple[PlaybillInstance, ...] | None:
+    """Resolve all initialized instances sharing *operator.state_root*, or None on ambiguity."""
+
+    from cruxible_client.contracts.types import TrustRoot
+    from cruxible_core.runtime.playbill_manager import get_playbill_manager
+    from cruxible_core.server.config import get_server_state_root
+    from cruxible_core.server.registry import InstanceRegistry
+
+    known: dict[Path, PlaybillInstance] = {primary.root.resolve(): primary}
+    for extra in extra_instances:
+        known[extra.root.resolve()] = extra
+    try:
+        state_root = operator.state_root.resolve()
+    except OSError:
+        return None
+    with suppress(Exception):
+        if get_server_state_root().resolve() == state_root:
+            manager = get_playbill_manager()
+            with manager._lock:
+                for loaded in manager._instances.values():
+                    known.setdefault(loaded.root.resolve(), loaded)
+
+    def _open_sibling(instance_id: str, managed_root: Path) -> PlaybillInstance | None:
+        trust_path = state_root / "trust" / f"{instance_id}.json"
+        if not (managed_root / "instance.json").is_file() and not trust_path.exists():
+            return None
+        if trust_path.is_symlink() or not trust_path.is_file():
+            raise ConfigError(f"missing trust root for sibling instance {instance_id}")
+        raw_trust = trust_path.read_bytes()
+        trust = TrustRoot.model_validate_json(raw_trust)
+        return PlaybillInstance.open(managed_root, trust_root=trust)
+
+    registry_db = state_root / "daemon" / "registry.db"
+    if registry_db.is_symlink():
+        return None
+    if registry_db.is_file():
+        try:
+            registry = InstanceRegistry(state_root)
+            records = registry.list_governed_instances()
+            for record in records:
+                if not record.within_state_root:
+                    continue
+                managed_root = Path(record.location).resolve()
+                if managed_root in known:
+                    continue
+                sibling = _open_sibling(record.instance_id, managed_root)
+                if sibling is not None:
+                    known[managed_root] = sibling
+        except Exception:
+            return None
+
+    instances_dir = state_root / "instances"
+    if instances_dir.is_symlink():
+        return None
+    if instances_dir.is_dir():
+        try:
+            for child in sorted(instances_dir.iterdir(), key=lambda item: item.name):
+                if child.is_symlink() or not child.is_dir():
+                    continue
+                resolved = child.resolve()
+                if resolved in known or not (resolved / "instance.json").is_file():
+                    continue
+                sibling = _open_sibling(child.name, resolved)
+                if sibling is not None:
+                    known[resolved] = sibling
+        except Exception:
+            return None
+
+    return tuple(known.values())
+
+
+def _is_safe_dirname(name: str) -> bool:
+    return bool(name) and name not in {".", ".."} and "/" not in name and "\\" not in name
+
+
+def _installation_lock_hashes(saved: Mapping[str, Any]) -> tuple[str, ...]:
+    hashes: list[str] = []
+    provider = saved.get("provider")
+    if isinstance(provider, Mapping):
+        runtime = provider.get("runtime_artifact")
+        if isinstance(runtime, Mapping):
+            local_env = runtime.get("local_env")
+            if isinstance(local_env, Mapping):
+                lock_sha = local_env.get("lock_sha256")
+                if isinstance(lock_sha, str) and lock_sha:
+                    hashes.append(lock_sha.removeprefix("sha256:"))
+    deployment = saved.get("deployment")
+    if isinstance(deployment, Mapping):
+        env_rel = deployment.get("environment_path")
+        if isinstance(env_rel, str):
+            parts = Path(env_rel).parts
+            if len(parts) >= 3 and parts[-3] == "raw-locks":
+                hashes.append(parts[-2])
+    return tuple(dict.fromkeys(hashes))
+
+
+def _installation_is_referenced(saved: Mapping[str, Any], refs: _ProviderReferences) -> bool:
+    """Return True if a parsed ``prepared.json`` refers to any live or pending build."""
+
+    deployment = saved.get("deployment")
+    if not isinstance(deployment, Mapping):
+        return True
+    deployment_digest = deployment.get("deployment_digest")
+    if isinstance(deployment_digest, str) and deployment_digest in refs.deployment_digests:
+        return True
+    env_rel = deployment.get("environment_path")
+    if isinstance(env_rel, str):
+        parts = Path(env_rel).parts
+        if len(parts) >= 3 and parts[-3] == "raw-locks":
+            lock_hex, mat_dir = parts[-2], parts[-1]
+            if lock_hex in refs.lock_hashes or (lock_hex, mat_dir) in refs.env_keys:
+                return True
+
+    provider = saved.get("provider")
+    if not isinstance(provider, Mapping):
+        return True
+    identity = provider.get("identity")
+    if isinstance(identity, Mapping):
+        name = identity.get("name")
+        if isinstance(name, str) and "/" in name and name in refs.build_names:
+            return True
+    runtime = provider.get("runtime_artifact")
+    if isinstance(runtime, Mapping):
+        local_env = runtime.get("local_env")
+        if isinstance(local_env, Mapping):
+            lock_sha = local_env.get("lock_sha256")
+            if isinstance(lock_sha, str) and lock_sha:
+                lock_hex = lock_sha.removeprefix("sha256:")
+                if lock_hex in refs.lock_hashes:
+                    return True
+                mats = local_env.get("materialization_digests")
+                if isinstance(mats, Mapping):
+                    for mat in mats.values():
+                        if (
+                            isinstance(mat, str)
+                            and (lock_hex, mat.replace(":", "-")) in refs.env_keys
+                        ):
+                            return True
+    return False
+
+
+def _sweep_instance_installations(
+    instance: PlaybillInstance,
+    refs: _ProviderReferences,
+    *,
+    candidate_installation_ids: Collection[str] | None = None,
+    exclude_dirs: Collection[Path] = (),
+    now: float | None = None,
+    unprepared_grace_seconds: float = _UNPREPARED_INSTALLATION_GRACE_SECONDS,
+) -> tuple[tuple[Path, ...], int, int, tuple[str, ...]]:
+    """Remove unreferenced ``exhaust/provider-installations/<id>`` directories."""
+
+    install_root = instance.root / "exhaust" / "provider-installations"
+    if install_root.is_symlink() or not install_root.is_dir():
+        return (), 0, 0, ()
+    install_root_real = install_root.resolve()
+    excluded = {path.resolve(strict=False) for path in exclude_dirs}
+    batch = _BATCHED_PREPARATIONS.get()
+    if batch is not None:
+        excluded.update(item.prepared_path.parent.resolve(strict=False) for item in batch.items)
+
+    if candidate_installation_ids is not None:
+        entries: list[Path] = []
+        for raw_id in sorted({item.removeprefix("sha256:") for item in candidate_installation_ids}):
+            if not _is_safe_dirname(raw_id):
+                continue
+            candidate = install_root / raw_id
+            if candidate.exists() or candidate.is_symlink():
+                entries.append(candidate)
+    else:
+        entries = sorted(install_root.iterdir(), key=lambda item: item.name)
+
+    removed: list[Path] = []
+    removed_locks: list[str] = []
+    kept = 0
+    reclaimed = 0
+    current_time = time.time() if now is None else now
+
+    for entry in entries:
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        entry_real = entry.resolve(strict=False)
+        if not entry_real.is_relative_to(install_root_real) or entry_real == install_root_real:
+            kept += 1
+            continue
+        if entry_real in excluded:
+            kept += 1
+            continue
+        lock_file = entry / "installation.lock"
+        fd: int | None = None
+        try:
+            fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            kept += 1
+            if fd is not None:
+                with suppress(OSError):
+                    os.close(fd)
+            continue
+        try:
+            prepared_path = entry / "prepared.json"
+            if prepared_path.is_symlink():
+                kept += 1
+                continue
+            if not prepared_path.is_file():
+                try:
+                    age = current_time - entry.stat().st_mtime
+                except OSError:
+                    kept += 1
+                    continue
+                if age < unprepared_grace_seconds:
+                    kept += 1
+                    continue
+                size = directory_size_bytes(entry)
+                shutil.rmtree(entry)
+                reclaimed += size
+                removed.append(entry)
+                continue
+            try:
+                saved = json.loads(prepared_path.read_bytes())
+            except (OSError, ValueError):
+                kept += 1
+                continue
+            if (
+                not isinstance(saved, Mapping)
+                or "provider" not in saved
+                or "deployment" not in saved
+            ):
+                kept += 1
+                continue
+            if _installation_is_referenced(saved, refs):
+                kept += 1
+                continue
+            entry_locks = _installation_lock_hashes(saved)
+            size = directory_size_bytes(entry)
+            shutil.rmtree(entry)
+            reclaimed += size
+            removed.append(entry)
+            removed_locks.extend(entry_locks)
+        except OSError:
+            kept += 1
+        finally:
+            with suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            with suppress(OSError):
+                os.close(fd)
+
+    return tuple(removed), kept, reclaimed, tuple(dict.fromkeys(removed_locks))
+
+
+def service_gc_provider_custody(
+    instance: PlaybillInstance,
+    *,
+    operator: ProviderRuntimeOperator,
+    candidate_lock_hashes: Collection[str] | None = None,
+    candidate_installation_ids: Collection[str] | None = None,
+    exclude_installation_dirs: Collection[Path] = (),
+    extra_instances: Sequence[PlaybillInstance] = (),
+    unprepared_grace_seconds: float = _UNPREPARED_INSTALLATION_GRACE_SECONDS,
+) -> ProviderCustodyGcReport:
+    """Safe mark-sweep GC for unreferenced provider environments and custody dirs.
+
+    Retains every environment and custody directory referenced by:
+    (a) any live accepted ProviderBuild or active Line across all registered
+        instances sharing ``operator.state_root``,
+    (b) any open proposal across those instances, and
+    (c) any active provider process lease in ``provider-process-leases``.
+
+    Fails closed (deletes nothing from shared storage) whenever any process
+    lease is active, an admission is mid-evaluation, or a sibling instance
+    sharing ``operator.state_root`` cannot be inspected.
+    """
+
+    refuse_write_while_previewing("provider custody garbage collection")
+    if _has_active_provider_leases(operator):
+        return ProviderCustodyGcReport(
+            environments=ProviderEnvironmentGcReport(skipped_active_leases=True),
+            skipped_reason="active_provider_leases",
+        )
+    instance_refs = _collect_instance_provider_refs(instance)
+    if instance_refs is None:
+        return ProviderCustodyGcReport(skipped_reason="instance_inspection_failed")
+
+    removed_installs, kept_installs, install_bytes, removed_install_locks = (
+        _sweep_instance_installations(
+            instance,
+            instance_refs,
+            candidate_installation_ids=candidate_installation_ids,
+            exclude_dirs=exclude_installation_dirs,
+            unprepared_grace_seconds=unprepared_grace_seconds,
+        )
+    )
+
+    shared_instances = _resolve_shared_instances(instance, operator, extra_instances)
+    if shared_instances is None:
+        return ProviderCustodyGcReport(
+            removed_installations=removed_installs,
+            kept_installations=kept_installs,
+            reclaimed_bytes=install_bytes,
+            skipped_reason="sibling_instance_unavailable",
+        )
+
+    shared_refs = _ProviderReferences()
+    shared_refs.update(instance_refs)
+    primary_root = instance.root.resolve()
+    for sibling in shared_instances:
+        if sibling.root.resolve() == primary_root:
+            continue
+        sibling_refs = _collect_instance_provider_refs(sibling)
+        if sibling_refs is None:
+            return ProviderCustodyGcReport(
+                removed_installations=removed_installs,
+                kept_installations=kept_installs,
+                reclaimed_bytes=install_bytes,
+                skipped_reason="sibling_instance_inspection_failed",
+            )
+        shared_refs.update(sibling_refs)
+
+    # Re-check active leases immediately before sweeping daemon environments.
+    if _has_active_provider_leases(operator):
+        return ProviderCustodyGcReport(
+            removed_installations=removed_installs,
+            kept_installations=kept_installs,
+            environments=ProviderEnvironmentGcReport(skipped_active_leases=True),
+            reclaimed_bytes=install_bytes,
+            skipped_reason="active_provider_leases",
+        )
+
+    env_candidates: Collection[str] | None = candidate_lock_hashes
+    if candidate_lock_hashes is not None and removed_install_locks:
+        env_candidates = (*candidate_lock_hashes, *removed_install_locks)
+    env_report = sweep_unreferenced_provider_environments(
+        operator.state_root / "provider-environments",
+        retained_env_keys=shared_refs.env_keys,
+        retained_lock_hashes=shared_refs.lock_hashes,
+        candidate_lock_hashes=env_candidates,
+        has_active_leases=False,
+    )
+    return ProviderCustodyGcReport(
+        removed_installations=removed_installs,
+        kept_installations=kept_installs,
+        environments=env_report,
+        reclaimed_bytes=install_bytes + env_report.reclaimed_bytes,
+    )
+
+
+def _maybe_gc_after_install(
+    instance: PlaybillInstance,
+    operator: ProviderRuntimeOperator,
+    *,
+    current_dir: Path,
+) -> None:
+    """Opportunistically sweep superseded custody after an install or move lands."""
+
+    install_root = instance.root / "exhaust" / "provider-installations"
+    raw_locks = operator.state_root / "provider-environments" / "raw-locks"
+    has_other_installs = False
+    if install_root.is_dir() and not install_root.is_symlink():
+        current_resolved = current_dir.resolve(strict=False)
+        with suppress(OSError):
+            has_other_installs = any(
+                child.resolve(strict=False) != current_resolved for child in install_root.iterdir()
+            )
+    if not has_other_installs and not raw_locks.is_dir():
+        return
+    service_gc_provider_custody(
+        instance,
+        operator=operator,
+        exclude_installation_dirs=(current_dir,),
+    )
+
+
+def gc_after_provider_settlement(
+    instance_id: str,
+    *,
+    retired_build: str | None = None,
+) -> ProviderCustodyGcReport:
+    """Bounded custody GC triggered after a provider move or retire settles."""
+
+    from cruxible_core.runtime.playbill_manager import get_playbill_manager
+
+    manager = get_playbill_manager()
+    instance = manager.get(instance_id)
+    operator = manager.provider_runtime_operator()
+    candidate_locks: tuple[str, ...] | None = None
+    if retired_build is not None:
+        path = provider_path(retired_build.removeprefix("Provider:"))
+        coord = instance.accepted_coordinate()
+        raw = instance.blobs_at(coord.git_oid, (path,)).get(path)
+        if raw is not None:
+            parsed = parse_provider(raw, path=path)
+            local_env = getattr(getattr(parsed, "runtime_artifact", None), "local_env", None)
+            if local_env is not None:
+                candidate_locks = (str(local_env.lock_sha256),)
+    return service_gc_provider_custody(
+        instance,
+        operator=operator,
+        candidate_lock_hashes=candidate_locks,
+    )
