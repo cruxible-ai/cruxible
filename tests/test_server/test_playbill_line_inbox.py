@@ -8,7 +8,8 @@ from datetime import timedelta
 import pytest
 from click.testing import CliRunner
 
-from cruxible_client import AccessProfile, Cruxible, CruxibleClient
+from cruxible_client import Cruxible, CruxibleClient
+from cruxible_client.advanced import AccessProfile
 from cruxible_client.contracts.line_inbox import inbox_payload_preview as payload_preview
 from cruxible_client.contracts.principals import PRINCIPAL_ID_HEADER
 from cruxible_client.contracts.read_values import ShownObject, TruncatedText

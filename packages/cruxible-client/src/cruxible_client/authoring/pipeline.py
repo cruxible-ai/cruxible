@@ -1759,7 +1759,7 @@ def build_pipeline_target(
     create: Literal["never", "if_absent"] = "if_absent",
     records_name: str | None = None,
 ) -> PipelineTarget:
-    """Validate and freeze one ``PipelineTarget`` from a ``World`` ``KindNamespace``."""
+    """Validate and freeze one ``PipelineTarget`` for an accepted ``SubjectKind``."""
 
     if not key_specs:
         raise PipelineError(

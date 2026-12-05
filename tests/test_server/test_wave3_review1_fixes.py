@@ -429,7 +429,6 @@ def test_fix3_4_5_6_source_input_identity_direct_rules_snapshot_freshness_and_wo
         encoding="utf-8",
     )
 
-    w: Any = cx.world()
     # Author pipelines for remote-a (#3), snap-a (#3/#5), ws-a (#6), and direct (#4).
     remote_pipe = cx.pipeline(
         "sec.p_remote_a",
@@ -439,7 +438,7 @@ def test_fix3_4_5_6_source_input_identity_direct_rules_snapshot_freshness_and_wo
             capture_contract="sec.raw_feed",
             logical_source="shared-label",
         ),
-        outputs=w.sec.advisory.emit(fields=("status",), create="if_absent"),
+        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
         rationale="Author remote-a pipeline.",
     )
     intent = remote_pipe.submit(accept="never")
@@ -447,7 +446,6 @@ def test_fix3_4_5_6_source_input_identity_direct_rules_snapshot_freshness_and_wo
     _approve_and_activate(http, instance_id, reviewer, intent.proposal_id)
     _publish_offline(remote_pipe, reducer_file, offline_wheelhouse, http, instance_id, reviewer)
 
-    w = cx.world()
     snap_pipe = cx.pipeline(
         "sec.p_snap_a",
         inputs=cx.source_input(
@@ -457,7 +455,7 @@ def test_fix3_4_5_6_source_input_identity_direct_rules_snapshot_freshness_and_wo
             logical_source="snap-label",
             max_age="PT60S",
         ),
-        outputs=w.sec.advisory.emit(fields=("status",), create="if_absent"),
+        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
         rationale="Author snap-a pipeline.",
     )
     intent = snap_pipe.submit(accept="never")
@@ -465,7 +463,6 @@ def test_fix3_4_5_6_source_input_identity_direct_rules_snapshot_freshness_and_wo
     _approve_and_activate(http, instance_id, reviewer, intent.proposal_id)
     _publish_offline(snap_pipe, reducer_file, offline_wheelhouse, http, instance_id, reviewer)
 
-    w = cx.world()
     ws_pipe = cx.pipeline(
         "sec.p_ws_a",
         inputs=cx.source_input(
@@ -474,7 +471,7 @@ def test_fix3_4_5_6_source_input_identity_direct_rules_snapshot_freshness_and_wo
             capture_contract="sec.raw_feed",
             logical_source="ws-label",
         ),
-        outputs=w.sec.advisory.emit(fields=("status",), create="if_absent"),
+        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
         rationale="Author ws-a pipeline.",
     )
     intent = ws_pipe.submit(accept="never")
@@ -482,7 +479,6 @@ def test_fix3_4_5_6_source_input_identity_direct_rules_snapshot_freshness_and_wo
     _approve_and_activate(http, instance_id, reviewer, intent.proposal_id)
     _publish_offline(ws_pipe, reducer_file, offline_wheelhouse, http, instance_id, reviewer)
 
-    w = cx.world()
     direct_pipe = cx.pipeline(
         "sec.p_direct",
         inputs=cx.source_input(
@@ -491,7 +487,7 @@ def test_fix3_4_5_6_source_input_identity_direct_rules_snapshot_freshness_and_wo
             max_age="PT60S",
             origins=("https://feeds.example.test",),
         ),
-        outputs=w.sec.advisory.emit(fields=("status",), create="if_absent"),
+        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
         rationale="Author direct source_input pipeline with max_age and origins.",
     )
     intent = direct_pipe.submit(accept="never")
@@ -1495,7 +1491,6 @@ def test_recheck2_items_5_and_6_snapshot_forged_observed_at_and_legacy_workspace
         source_id="ws-legacy",
         spec=WorkspaceSourceSpec(root="default", path="feeds/leg.json"),
     )
-    w: Any = cx.world()
     pipe = cx.pipeline(
         "sec.p_ws_legacy",
         inputs=cx.source_input(
@@ -1505,7 +1500,7 @@ def test_recheck2_items_5_and_6_snapshot_forged_observed_at_and_legacy_workspace
             logical_source="ws-legacy",
             workspace="explicit-root",
         ),
-        outputs=w.sec.advisory.emit(fields=("status",), create="if_absent"),
+        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
         rationale="Author workspace pipeline with explicit workspace selector.",
     )
     intent = pipe.submit(accept="never")

@@ -9,12 +9,12 @@ import pytest
 from click.testing import CliRunner
 from fastapi.testclient import TestClient
 
-from cruxible_client import (
+from cruxible_client import Cruxible
+from cruxible_client.advanced import (
     Cardinality,
     ClaimRef,
     ClaimRole,
     ClaimTypeRef,
-    Cruxible,
     Disposition,
     Duration,
     ReferentSensitivity,

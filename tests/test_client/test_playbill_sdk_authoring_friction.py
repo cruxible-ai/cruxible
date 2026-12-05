@@ -5,8 +5,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from cruxible_client import ClaimRole, Cruxible
+from cruxible_client import Cruxible
 from cruxible_client import contracts as api
+from cruxible_client.advanced import ClaimRole
 from tests.support.preflight_results import stub_diagnostic, stub_preflight_result
 from tests.test_client.test_playbill_sdk import _COORDINATE, _Client, _workspace
 

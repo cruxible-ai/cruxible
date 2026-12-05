@@ -9,15 +9,8 @@ from typing import Any, ClassVar, Literal
 import pytest
 from fastapi.testclient import TestClient
 
-from cruxible_client import (
-    CaptureContractInput,
-    CaptureContractInputRecord,
-    Cruxible,
-    GateOutcome,
-    NeedsReview,
-    Subject,
-    gate,
-)
+from cruxible_client import Cruxible, GateOutcome, NeedsReview, Subject, gate
+from cruxible_client.advanced import CaptureContractInput, CaptureContractInputRecord
 from cruxible_client.contracts.procedure_mandates import ProcedureMandate
 from cruxible_client.contracts.procedures.line_specs import LineSpec, line_spec_digest
 from cruxible_client.transport.http import CruxibleClient
@@ -204,7 +197,7 @@ def test_single_tx_gate_succession_renews_settle_mandate_without_demotion(
     """T-S4: Procedure succession + Line carry + settle Mandate renewal land in ONE proposal."""
     from datetime import timedelta
 
-    from cruxible_client import ProcedureSequence
+    from cruxible_client.advanced import ProcedureSequence
     from cruxible_client.authoring.procedures import item
     from cruxible_client.contracts.authoring.inputs import LineInput, ProcedureMandateInput
     from cruxible_client.contracts.procedures.authored import ClaimsSubjectSpec, ClaimTemplateSpec

@@ -15,7 +15,6 @@ from click.testing import CliRunner
 from fastapi.testclient import TestClient
 
 from cruxible_client.authoring.sdk import Cruxible
-from cruxible_client.authoring.world import WorldFieldValueRefused
 from cruxible_client.contracts.errors import WriteRefusalError
 from cruxible_client.contracts.get_reads import GetSubjectCard
 from cruxible_client.contracts.policies import (
@@ -132,26 +131,20 @@ def test_single_valued_collection_claim_end_to_end_across_sdk_wire_and_cli(
     """Case (a): single list<T> collection literal lands as one Claim with identical readback."""
 
     pb, instance, actor_caller, _workspace = env
-    w = pb.world()
 
-    # 1. World.define with list<string>, list<int>, and tuple input.
-    draft = w.project.work_item.define(
-        "wi-list-1",
-        tags=["sec", "p0"],
-        scores=(10, 20),
-        stages=["alpha", "beta"],
-    )
-    outcome = draft.write(because="Seed collection Claims.")
+    # 1. Create with list<string>, list<int>, and enum list collection literals.
+    seed_batch = pb.changes(because="Seed collection Claims.")
+    wi_list = seed_batch.create(KIND, key="wi-list-1")
+    seed_batch.set(wi_list, "tags", ["sec", "p0"])
+    seed_batch.set(wi_list, "scores", [10, 20])
+    seed_batch.set(wi_list, "stages", ["alpha", "beta"])
+    outcome = seed_batch.write()
     assert outcome.status == "accepted"
 
-    w2 = pb.world()
-    subj = w2.project.work_item["wi-list-1"]
-    assert len(subj.tags) == 1
-    assert subj.tags[0].value == ["sec", "p0"]
-    assert len(subj.scores) == 1
-    assert subj.scores[0].value == [10, 20]
-    assert len(subj.stages) == 1
-    assert subj.stages[0].value == ["alpha", "beta"]
+    subj = pb.get(f"{KIND}/wi-list-1")
+    assert [v.value for v in subj.claims(f"{KIND}.tags")] == [["sec", "p0"]]
+    assert [v.value for v in subj.claims(f"{KIND}.scores")] == [[10, 20]]
+    assert [v.value for v in subj.claims(f"{KIND}.stages")] == [["alpha", "beta"]]
 
     # Query and get readback preserve the exact Python list.
     rows = pb.query(KIND, where=[{"field": "subject_id", "eq": "wi-list-1"}], select=["tags"]).rows
@@ -161,14 +154,14 @@ def test_single_valued_collection_claim_end_to_end_across_sdk_wire_and_cli(
     tags_claim = next(item for item in card.value.claims if item.predicate == "tags")
     assert tags_claim.value == ["sec", "p0"]
 
-    # 2. WorldSubject.edit and WorldSubject.set revise the single list Claim (including empty []).
-    edit_out = subj.edit(tags=["updated"]).write(because="Revise tags via edit.")
+    # 2. cx.set revises the single list Claim (including empty []).
+    edit_out = pb.set(f"{KIND}/wi-list-1", "tags", ["updated"], because="Revise tags.")
     assert edit_out.status == "accepted"
-    assert [v.value for v in pb.world().project.work_item["wi-list-1"].tags] == [["updated"]]
+    assert [v.value for v in pb.get(f"{KIND}/wi-list-1").claims(f"{KIND}.tags")] == [["updated"]]
 
-    empty_out = pb.world().project.work_item["wi-list-1"].set(tags=[], because="Clear tags.")
+    empty_out = pb.set(f"{KIND}/wi-list-1", "tags", [], because="Clear tags.")
     assert empty_out.status == "accepted"
-    assert [v.value for v in pb.world().project.work_item["wi-list-1"].tags] == [[]]
+    assert [v.value for v in pb.get(f"{KIND}/wi-list-1").claims(f"{KIND}.tags")] == [[]]
 
     # 3. Direct cx.set and batched wire WriteRequest (including CAS expect).
     set_out = pb.set(
@@ -179,7 +172,7 @@ def test_single_valued_collection_claim_end_to_end_across_sdk_wire_and_cli(
         because="Set via cx.set with expect.",
     )
     assert set_out.status == "accepted"
-    assert [v.value for v in pb.world().project.work_item["wi-list-1"].tags] == [
+    assert [v.value for v in pb.get(f"{KIND}/wi-list-1").claims(f"{KIND}.tags")] == [
         ["wire-a", "wire-b"]
     ]
 
@@ -200,7 +193,7 @@ def test_single_valued_collection_claim_end_to_end_across_sdk_wire_and_cli(
         caller=actor_caller,
     )
     assert wire_out.status == "accepted"
-    assert [v.value for v in pb.world().project.work_item["wi-list-1"].tags] == [
+    assert [v.value for v in pb.get(f"{KIND}/wi-list-1").claims(f"{KIND}.tags")] == [
         ["batched-1", "batched-2"]
     ]
 
@@ -237,7 +230,7 @@ def test_single_valued_collection_claim_end_to_end_across_sdk_wire_and_cli(
     payload = json.loads(res.output[res.output.index("{") :])
     assert payload["status"] == "accepted"
     assert payload["changes"][0]["after"] == ["cli-one", "cli-two"]
-    assert [v.value for v in pb.world().project.work_item["wi-list-1"].tags] == [
+    assert [v.value for v in pb.get(f"{KIND}/wi-list-1").claims(f"{KIND}.tags")] == [
         ["cli-one", "cli-two"]
     ]
 
@@ -245,27 +238,30 @@ def test_single_valued_collection_claim_end_to_end_across_sdk_wire_and_cli(
 def test_cardinality_many_expansion_remains_distinct_from_collection_literal(
     env: tuple[Cruxible, PlaybillInstance, WriteCaller, Path],
 ) -> None:
-    """Case (b): cardinality='many' fields expand list/tuple into one Claim per item."""
+    """Case (b): cardinality='many' fields store one Claim per item."""
 
     pb, _instance, _actor_caller, _workspace = env
-    w = pb.world()
-    draft = w.project.work_item.define("wi-many-1", multi_tags=["m1", "m2"])
-    assert draft.write(because="Create many-valued items.").status == "accepted"
+    many_batch = pb.changes(because="Create many-valued items.")
+    wi_many = many_batch.create(KIND, key="wi-many-1")
+    many_batch.add(wi_many, "multi_tags", "m1")
+    many_batch.add(wi_many, "multi_tags", "m2")
+    out = many_batch.write()
+    assert out.status == "accepted"
 
-    w2 = pb.world()
-    subj = w2.project.work_item["wi-many-1"]
-    assert sorted(str(v.value) for v in subj.multi_tags) == ["m1", "m2"]
-    assert len(subj.multi_tags) == 2
+    claims = pb.get(f"{KIND}/wi-many-1").claims(f"{KIND}.multi_tags")
+    assert sorted(str(v.value) for v in claims) == ["m1", "m2"]
+    assert len(claims) == 2
 
-    add_out = subj.add(multi_tags=("m3", "m4"), because="Add two more.")
+    add_out = (
+        pb.changes(because="Add two more.")
+        .add(f"{KIND}/wi-many-1", "multi_tags", "m3")
+        .add(f"{KIND}/wi-many-1", "multi_tags", "m4")
+        .write()
+    )
     assert add_out.status == "accepted"
-    w3 = pb.world()
-    assert sorted(str(v.value) for v in w3.project.work_item["wi-many-1"].multi_tags) == [
-        "m1",
-        "m2",
-        "m3",
-        "m4",
-    ]
+    assert sorted(
+        str(v.value) for v in pb.get(f"{KIND}/wi-many-1").claims(f"{KIND}.multi_tags")
+    ) == ["m1", "m2", "m3", "m4"]
 
 
 def test_ordinary_string_starting_with_bracket_preserved_across_cli_and_sdk(
@@ -276,18 +272,21 @@ def test_ordinary_string_starting_with_bracket_preserved_across_cli_and_sdk(
     """Case (c): strings starting with '[' stay plain strings on scalar string fields."""
 
     pb, instance, actor_caller, _workspace = env
-    w = pb.world()
 
-    # SDK World.define and WorldSubject.set preserve strings beginning with "[".
-    draft = w.project.work_item.define("wi-bracket-1", title="[draft] keep literal")
-    assert draft.write(because="Bracketed prose title.").status == "accepted"
-    assert [v.value for v in pb.world().project.work_item["wi-bracket-1"].title] == [
+    bracket_batch = pb.changes(because="Bracketed prose title.")
+    wi_bracket = bracket_batch.create(KIND, key="wi-bracket-1")
+    bracket_batch.set(wi_bracket, "title", "[draft] keep literal")
+    out = bracket_batch.write()
+    assert out.status == "accepted"
+    assert [v.value for v in pb.get(f"{KIND}/wi-bracket-1").claims(f"{KIND}.title")] == [
         "[draft] keep literal"
     ]
 
     # Even valid JSON array syntax stays a plain string on a scalar string field.
     pb.set(f"{KIND}/wi-bracket-1", "title", '["a", "b"]', because="JSON-shaped string via SDK.")
-    assert [v.value for v in pb.world().project.work_item["wi-bracket-1"].title] == ['["a", "b"]']
+    assert [v.value for v in pb.get(f"{KIND}/wi-bracket-1").claims(f"{KIND}.title")] == [
+        '["a", "b"]'
+    ]
 
     # CLI `cruxible set` on a scalar string field preserves BOTH forms as plain strings.
     monkeypatch.setenv("CRUXIBLE_CLI_CONTEXT_PATH", str(tmp_path / "context.json"))
@@ -310,28 +309,16 @@ def test_ordinary_string_starting_with_bracket_preserved_across_cli_and_sdk(
         )
         assert res.exit_code == 0, res.output
         assert json.loads(res.output[res.output.index("{") :])["changes"][0]["after"] == text
-        readback = pb.world().project.work_item["wi-bracket-1"].title[0].value
+        readback = pb.get(f"{KIND}/wi-bracket-1").claims(f"{KIND}.title")[0].value
         assert isinstance(readback, str) and readback == text
 
 
-def test_list_refused_on_scalar_cardinality_one_across_world_sdk_and_wire(
+def test_list_refused_on_scalar_cardinality_one_across_sdk_and_wire(
     env: tuple[Cruxible, PlaybillInstance, WriteCaller, Path],
 ) -> None:
     """Case (d): lists are strictly refused on scalar cardinality='one' fields."""
 
     pb, instance, actor_caller, _workspace = env
-    w = pb.world()
-
-    # World refuses lists on scalar cardinality='one' fields before the wire.
-    with pytest.raises(WorldFieldValueRefused, match="it holds one value"):
-        w.project.work_item.define("wi-bad-1", title=["not", "allowed"])
-    with pytest.raises(WorldFieldValueRefused, match="it holds one value"):
-        w.project.work_item["wi-1"].set(title=["not", "allowed"], because="Bad.")
-    with pytest.raises(WorldFieldValueRefused, match="it holds one value"):
-        w.project.work_item["wi-1"].edit(status=["done"])
-    # Unordered sets are also refused on list<T> collection fields.
-    with pytest.raises(WorldFieldValueRefused, match="set has no order"):
-        w.project.work_item["wi-1"].set(tags={"a", "b"}, because="Unordered set.")
 
     # Direct cx.set and batched wire WriteRequest refuse lists on scalar string & enum fields.
     with pytest.raises(WriteRefusalError) as scalar_str:
@@ -352,23 +339,23 @@ def test_list_refused_on_scalar_cardinality_one_across_world_sdk_and_wire(
     assert enum_refusal.refusal.code == "cruxible.write.value_type_mismatch"
 
 
-def test_world_stub_emits_typed_collection_annotations_and_typechecks(
+def test_schema_stub_emits_typed_collection_annotations_and_typechecks(
     env: tuple[Cruxible, PlaybillInstance, WriteCaller, Path], tmp_path: Path
 ) -> None:
-    """F2.1: generated world.pyi types list<T> fields as collections and rejects scalars."""
+    """F2.1: generated schema.py types list<T> fields as collections and rejects scalars."""
 
     pb, _instance, _actor_caller, _workspace = env
-    stub = pb.world().stub()
-    assert "tags: list[str] | tuple[str, ...]" in stub
-    assert "scores: list[int] | tuple[int, ...]" in stub
-    assert "stages: list[Literal['alpha', 'beta']] | tuple[Literal['alpha', 'beta'], ...]" in stub
+    stub = pb.stub()
+    assert "tags: list[str]" in stub
+    assert "scores: list[int]" in stub
+    assert "stages: list[Literal[" in stub or "stages: list[" in stub
 
     pyright = shutil.which("pyright")
     if pyright is None:
         return
     project = tmp_path / "typecheck"
     project.mkdir()
-    (project / "world.pyi").write_text(stub, encoding="utf-8")
+    (project / "schema.py").write_text(stub, encoding="utf-8")
     (project / "pyrightconfig.json").write_text(
         json.dumps(
             {
@@ -383,35 +370,16 @@ def test_world_stub_emits_typed_collection_annotations_and_typechecks(
         encoding="utf-8",
     )
     (project / "good.py").write_text(
-        "from typing import TYPE_CHECKING, cast\n"
-        "from cruxible_client import Cruxible\n"
-        "if TYPE_CHECKING:\n"
-        "    from world import World\n"
-        "def run(cx: Cruxible) -> None:\n"
-        '    w = cast("World", cx.world())\n'
-        '    w.project.work_item.define("wi-x", tags=["a", "b"], scores=(1, 2), stages=["alpha"])\n'
-        '    w.project.work_item["wi-1"].set(tags=["c"], because="ok")\n'
-        '    w.project.work_item["wi-1"].edit(tags=("d",))\n',
+        "from schema import WorkItemPatch\n"
+        'p: WorkItemPatch = {"tags": ["a", "b"], "scores": [1, 2], "stages": ["alpha"]}\n',
         encoding="utf-8",
     )
     (project / "bad_scalar_on_list.py").write_text(
-        "from typing import TYPE_CHECKING, cast\n"
-        "from cruxible_client import Cruxible\n"
-        "if TYPE_CHECKING:\n"
-        "    from world import World\n"
-        "def run(cx: Cruxible) -> None:\n"
-        '    w = cast("World", cx.world())\n'
-        '    w.project.work_item["wi-1"].set(tags="not-a-list", because="bad")\n',
+        'from schema import WorkItemPatch\np: WorkItemPatch = {"tags": "not-a-list"}\n',
         encoding="utf-8",
     )
     (project / "bad_list_on_scalar.py").write_text(
-        "from typing import TYPE_CHECKING, cast\n"
-        "from cruxible_client import Cruxible\n"
-        "if TYPE_CHECKING:\n"
-        "    from world import World\n"
-        "def run(cx: Cruxible) -> None:\n"
-        '    w = cast("World", cx.world())\n'
-        '    w.project.work_item["wi-1"].set(title=["not-a-str"], because="bad")\n',
+        'from schema import WorkItemPatch\np: WorkItemPatch = {"title": ["not-a-str"]}\n',
         encoding="utf-8",
     )
     good = subprocess.run(

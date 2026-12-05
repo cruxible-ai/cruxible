@@ -9,11 +9,8 @@ import pytest
 from click.testing import CliRunner
 from fastapi.testclient import TestClient
 
-from cruxible_client import (
-    Cruxible,
-    CruxibleClient,
-    FileEvidence,
-)
+from cruxible_client import Cruxible, CruxibleClient
+from cruxible_client.advanced import FileEvidence
 from cruxible_client.contracts.artifacts import ArtifactLifecycle
 from cruxible_client.contracts.authoring.inputs import ChangeSetInput, ClaimTypeSuccessionInput
 from cruxible_client.contracts.claim_types import claim_type_digest
@@ -108,43 +105,43 @@ def test_compact_proposal_review_json_on_25_claim_47_dependent_succession(
             assert seed.submit().outcome.status == "landed"
             cx.refresh()
 
-            w = cx.world()
-            written = w.write(
-                *[
-                    w.demo.item.define(f"item-{i:02d}").set(
-                        status="draft",
-                        evidence=FileEvidence(file="spec.md#Details"),
-                    )
-                    for i in range(25)
-                ],
-                because="Create 25 items with initial status.",
-            )
+            batch = cx.changes(because="Create 25 items with initial status.")
+            for i in range(25):
+                batch.create("demo.item", key=f"item-{i:02d}")
+                batch.set(
+                    f"demo.item/item-{i:02d}",
+                    "status",
+                    "draft",
+                    evidence=FileEvidence(file="spec.md#Details"),
+                )
+            written = batch.write()
             assert written.status == "accepted", written
             status_claims = [c.claim for c in written.changes if c.field == "status"]
             assert len(status_claims) == 25
             cx.refresh()
 
-            w = cx.world()
-            edits = []
+            dep_batch = cx.changes(because="Create 47 dependent Claims.")
             dep_count = 0
             for i in range(25):
-                edit = w.demo.item[f"item-{i:02d}"].edit()
                 if dep_count < 47:
-                    edit.set(
-                        summary=f"Summary derived from item-{i:02d} status",
+                    dep_batch.set(
+                        f"demo.item/item-{i:02d}",
+                        "summary",
+                        f"Summary derived from item-{i:02d} status",
                         based_on=[status_claims[i]],
                         evidence=FileEvidence(file="spec.md#Details"),
                     )
                     dep_count += 1
                 if dep_count < 47:
-                    edit.set(
-                        notes=f"Secondary note derived from item-{i:02d} status",
+                    dep_batch.set(
+                        f"demo.item/item-{i:02d}",
+                        "notes",
+                        f"Secondary note derived from item-{i:02d} status",
                         based_on=[status_claims[i]],
                         evidence=FileEvidence(file="spec.md#Details"),
                     )
                     dep_count += 1
-                edits.append(edit)
-            dep_written = w.write(*edits, because="Create 47 dependent Claims.")
+            dep_written = dep_batch.write()
             assert dep_written.status == "accepted", dep_written
             cx.refresh()
 

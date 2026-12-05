@@ -513,6 +513,7 @@ class Tx:
         self._at = at
         self._definitions: list[WriteDefinitionInput] = []
         self._changes: list[Change] = []
+        self._docs: list[Any] = []
         self._sources: list[WriteSourceRegistration] = []
         self._gates: list[str] = []
         self._label_counter = 0
@@ -547,7 +548,12 @@ class Tx:
 
     def _next_label(self, prefix: str) -> str:
         self._label_counter += 1
-        clean = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in prefix).strip("_") or "s"
+        clean = (
+            "".join(
+                ch.lower() if ch.isascii() and (ch.isalnum() or ch == "_") else "_" for ch in prefix
+            ).strip("_")[:48]
+            or "s"
+        )
         return f"tx_{clean}_{self._label_counter}"
 
     def _load_accepted_kinds(self) -> dict[str, OrientSubjectKind]:
@@ -615,9 +621,25 @@ class Tx:
             return self._declared_kinds[kind]
         return self._load_accepted_kinds().get(kind)
 
-    def _resolve_evidence(
-        self, cite_arg: CiteInput | Sequence[CiteInput] | None
-    ) -> Evidence | tuple[Evidence, ...] | None:
+    def _resolve_evidence(self, cite_arg: Any) -> Evidence | tuple[Evidence, ...] | None:
+        from cruxible_client.authoring.sdk import AuthoredSection
+
+        if cite_arg is None:
+            return None
+        if isinstance(cite_arg, AuthoredSection):
+            if cite_arg.operation not in self._docs:
+                self._docs.append(cite_arg.operation)
+            return cite_arg.citation
+        if isinstance(cite_arg, Sequence) and not isinstance(cite_arg, (str, bytes)):
+            items: list[CiteInput] = []
+            for item in cite_arg:
+                if isinstance(item, AuthoredSection):
+                    if item.operation not in self._docs:
+                        self._docs.append(item.operation)
+                    items.append(item.citation)
+                else:
+                    items.append(item)
+            return resolve_evidence_arg(items, workspace=self._cx._workspace_root)
         return resolve_evidence_arg(cite_arg, workspace=self._cx._workspace_root)
 
     def _existing_claims(self, kind: str, sid: str) -> list[ClaimView]:
@@ -991,43 +1013,55 @@ class Tx:
             self._changes.append(RetireChange(target=f"{kind}/{sid}#{predicate}", reason=reason))
         return self
 
-    def put_raw(
+    def _wire_raw_value(self, value: Any) -> Any:
+        if isinstance(value, Ref):
+            if value._target is not None:
+                return value._target
+            if value._pending_key is not None and value._pending_key in self._pending_refs:
+                return self._pending_refs[value._pending_key]
+            created_label = self._created_labels.get((value.kind, value.id))
+            if created_label is not None:
+                return CreatedSubject(created=created_label)
+            return value.canonical
+        return value
+
+    def _write_raw(
         self,
         kind: str,
         subject_id: str | None,
         fields: Mapping[str, Any],
         *,
-        cite: CiteInput | Sequence[CiteInput] | None = None,
-        based_on: Any = None,
-        role: ClaimRole | None = None,
-        create_key: Mapping[str, Any] | None = None,
+        cite: CiteInput | Sequence[CiteInput] | None,
+        based_on: Any,
+        role: ClaimRole | None,
+        create_key: Mapping[str, Any] | None,
+        create_if_absent: bool,
     ) -> Ref[Any]:
-        """Dynamic escape hatch for writing untyped/generic subject records."""
         self._ensure_open()
         evidence = self._resolve_evidence(cite)
         pins = _normalize_based_on(based_on, pending_refs=self._pending_refs)
         target: SubjectTarget
         out_ref: Ref[Any]
+        skip_key_preds: set[str] = set()
         if create_key is not None:
             label = self._next_label(f"{kind}_{subject_id or 'raw'}")
-            self._changes.append(
-                CreateChange(
-                    subject_kind=kind,
-                    label=label,
-                    key=tuple(
-                        CreateKeyPart(
-                            predicate=k if "." in k else f"{kind}.{k}",
-                            value=v,
-                        )
-                        for k, v in create_key.items()
-                    ),
+            key_parts = tuple(
+                CreateKeyPart(
+                    predicate=k if "." in k else f"{kind}.{k}",
+                    value=self._wire_raw_value(v),
                 )
+                for k, v in create_key.items()
             )
+            self._changes.append(CreateChange(subject_kind=kind, label=label, key=key_parts))
             created = CreatedSubject(created=label)
             target = created
+            skip_key_preds = {kp.predicate for kp in key_parts}
             if subject_id:
-                self._created_labels[(kind, subject_id)] = label
-                out_ref = Ref(kind, subject_id, target=created)
+                sid = _bare_subject_id(kind, subject_id)
+                self._created_labels[(kind, sid)] = label
+                out_ref = Ref(kind, sid, target=created)
+                self._pending_refs[str(out_ref)] = created
+                self._minted_ref_objects.append((label, out_ref))
             else:
                 self._pending_refs[label] = created
                 out_ref = Ref(kind, label, pending_key=label, target=created)
@@ -1041,13 +1075,45 @@ class Tx:
             out_ref = Ref(kind, label, pending_key=label, target=created)
             self._minted_ref_objects.append((label, out_ref))
         else:
-            target = f"{kind}/{subject_id}"
-            out_ref = Ref(kind, subject_id)
+            sid = _bare_subject_id(kind, subject_id)
+            if (kind, sid) in self._created_labels:
+                label = self._created_labels[(kind, sid)]
+                created = CreatedSubject(created=label)
+                target = created
+                out_ref = Ref(kind, sid, target=created)
+            elif create_if_absent:
+                kind_info = self._kind_info(kind)
+                if kind_info is not None and kind_info.rule == "keys" and len(kind_info.keys) == 1:
+                    key_pred = kind_info.keys[0]
+                    label = self._next_label(f"{kind}_{sid}")
+                    self._changes.append(
+                        CreateChange(
+                            subject_kind=kind,
+                            label=label,
+                            key=(CreateKeyPart(predicate=key_pred, value=sid),),
+                        )
+                    )
+                    created = CreatedSubject(created=label)
+                    self._created_labels[(kind, sid)] = label
+                    target = created
+                    skip_key_preds.add(key_pred)
+                    out_ref = Ref(kind, sid, target=created)
+                    self._pending_refs[str(out_ref)] = created
+                    self._minted_ref_objects.append((label, out_ref))
+                else:
+                    target = f"{kind}/{sid}"
+                    out_ref = Ref(kind, sid)
+            else:
+                target = f"{kind}/{sid}"
+                out_ref = Ref(kind, sid)
 
         for field_name, value in fields.items():
+            full_pred = field_name if "." in field_name else f"{kind}.{field_name}"
+            if full_pred in skip_key_preds:
+                continue
             if isinstance(value, list):
                 for item in value:
-                    wire = item.canonical if isinstance(item, Ref) else item
+                    wire = self._wire_raw_value(item)
                     self._changes.append(
                         AddChange(
                             subject=target,
@@ -1059,7 +1125,7 @@ class Tx:
                         )
                     )
             else:
-                wire = value.canonical if isinstance(value, Ref) else value
+                wire = self._wire_raw_value(value)
                 self._changes.append(
                     SetChange(
                         subject=target,
@@ -1072,19 +1138,55 @@ class Tx:
                 )
         return out_ref
 
-    def update_raw(
+    def put_raw(
         self,
         kind: str,
-        subject_id: str | Ref[Any],
-        fields: Mapping[str, Any],
+        subject_id: str | None = None,
+        fields: Mapping[str, Any] | None = None,
         *,
         cite: CiteInput | Sequence[CiteInput] | None = None,
         based_on: Any = None,
         role: ClaimRole | None = None,
+        create_key: Mapping[str, Any] | None = None,
+        **extra_fields: Any,
+    ) -> Ref[Any]:
+        """Dynamic escape hatch for writing untyped/generic subject records."""
+        merged = {**(dict(fields) if fields else {}), **extra_fields}
+        return self._write_raw(
+            kind,
+            subject_id,
+            merged,
+            cite=cite,
+            based_on=based_on,
+            role=role,
+            create_key=create_key,
+            create_if_absent=True,
+        )
+
+    def update_raw(
+        self,
+        kind: str,
+        subject_id: str | Ref[Any],
+        fields: Mapping[str, Any] | None = None,
+        *,
+        cite: CiteInput | Sequence[CiteInput] | None = None,
+        based_on: Any = None,
+        role: ClaimRole | None = None,
+        **extra_fields: Any,
     ) -> Ref[Any]:
         """Dynamic escape hatch for partially patching untyped/generic subjects."""
         sid = _bare_subject_id(kind, subject_id)
-        return self.put_raw(kind, sid, fields, cite=cite, based_on=based_on, role=role)
+        merged = {**(dict(fields) if fields else {}), **extra_fields}
+        return self._write_raw(
+            kind,
+            sid,
+            merged,
+            cite=cite,
+            based_on=based_on,
+            role=role,
+            create_key=None,
+            create_if_absent=False,
+        )
 
     def gate(
         self,
@@ -1128,13 +1230,45 @@ class Tx:
         self._gates.append(name)
         return self
 
+    def note(
+        self,
+        file: str,
+        *,
+        text: str,
+        about: Sequence[str | Ref[Any]],
+        heading: str | None = None,
+        under: str | tuple[str, ...] | None = None,
+    ) -> Tx:
+        """Append a Markdown section to ``file`` and link it ``about`` Subjects atomically."""
+        from cruxible_client.authoring.sdk import _note_append
+        from cruxible_client.contracts.write import AboutChange
+
+        self._ensure_open()
+        note_ref = f"note_{len(self._docs) + 1}"
+        doc_change = _note_append(file, under=under, text=text, heading=heading).model_copy(
+            update={"id": note_ref}
+        )
+        targets: list[str | CreatedSubject] = []
+        for item in about:
+            if isinstance(item, Ref):
+                if item._target is not None:
+                    targets.append(item._target)
+                else:
+                    pending = self._pending_refs.get(str(item))
+                    targets.append(pending if pending is not None else str(item))
+            else:
+                targets.append(str(item))
+        self._docs.append(doc_change)
+        self._changes.append(AboutChange(ref=note_ref, subjects=tuple(targets)))
+        return self
+
     def commit(self) -> TxReceipt:
         """Submit all staged definitions, value changes, and gates as one atomic proposal."""
         if self._closed:
             assert self.receipt is not None
             return self._receipt_or_raise()
         self._closed = True
-        if not self._definitions and not self._changes and not self._sources:
+        if not self._definitions and not self._changes and not self._docs and not self._sources:
             self.receipt = TxReceipt(status="unchanged")
             return self.receipt
 
@@ -1143,6 +1277,7 @@ class Tx:
         request = WriteRequest(
             because=self._because,
             definitions=tuple(self._definitions),
+            docs=tuple(self._docs),
             changes=tuple(self._changes),
             sources=tuple(self._sources),
             dry_run=self._dry_run,

@@ -187,14 +187,12 @@ if TYPE_CHECKING:
         ValidationError,
     )
 
-    from cruxible_client import (
-        CruxibleClient,
-        observe_next_workspace,
-    )
+    from cruxible_client import CruxibleClient
     from cruxible_client._error_base import (
         CoreError,
         printable,
     )
+    from cruxible_client.advanced import observe_next_workspace
     from cruxible_client.artifacts import (
         is_layout,
         unpack_artifact,
@@ -652,7 +650,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
         "local_attestation_signer_from_environment",
     ),
     "normalize_code": ("cruxible_client.contracts.codes", "normalize_code"),
-    "observe_next_workspace": ("cruxible_client", "observe_next_workspace"),
+    "observe_next_workspace": ("cruxible_client.advanced", "observe_next_workspace"),
     "observe_projection_coverage": (
         "cruxible_client.authoring.workspace",
         "observe_projection_coverage",

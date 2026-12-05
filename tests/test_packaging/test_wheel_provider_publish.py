@@ -49,12 +49,12 @@ from pathlib import Path
 
 import cruxible_client
 import cruxible_core
-from cruxible_client import (
+from cruxible_client import Cruxible
+from cruxible_client.advanced import (
     CaptureContractInputRecord,
     CaptureDecoding,
     CaptureDecodingLimits,
     CaptureLayout,
-    Cruxible,
     ExtractField,
     LayoutRecordSet,
 )

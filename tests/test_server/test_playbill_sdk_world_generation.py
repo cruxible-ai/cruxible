@@ -12,9 +12,6 @@ from fastapi.testclient import TestClient
 from cruxible_client import Cruxible
 from cruxible_client import contracts as api
 from cruxible_client.authoring.sdk_types import (
-    AbsentSubject,
-    Cardinality,
-    ClaimValueError,
     PendingClaimTypeRef,
     PendingSubjectRef,
 )
@@ -166,17 +163,15 @@ def test_a_same_set_definition_lands_with_the_claim_that_reads_it_in_one_generat
     playbill, http, instance_id, private_key_path = connection
     _accept_vocabulary(playbill, http, instance_id, private_key_path)
 
-    world = playbill.world()
-    vulnerability = world.sec.vulnerability["cve-2026-69247"]
-    assert world.sec.vuln.severity.cardinality is Cardinality.ONE
-    assert world.sec.vuln.affects_package.value_type.kind == "subject"
+    base_coord = playbill.coordinate
+    pinned_base = playbill.at(base_coord)
 
     draft = playbill.changes(rationale="Name the package this advisory affects.")
     package = draft.subject(playbill.new_subject("sec.package", key="click"))
     assert isinstance(package, PendingSubjectRef)
     draft.claim(
-        subject=vulnerability,
-        predicate=world.sec.vuln.affects_package,
+        subject="sec.vulnerability/cve-2026-69247",
+        predicate=AFFECTS,
         value=package,
         role="observation",
         rationale="The advisory names this package.",
@@ -191,9 +186,9 @@ def test_a_same_set_definition_lands_with_the_claim_that_reads_it_in_one_generat
         claim_type_definition=None,
     )
     draft.claim(
-        subject=vulnerability,
-        predicate=world.sec.vuln.severity,
-        value=world.sec.vuln.severity.high,
+        subject="sec.vulnerability/cve-2026-69247",
+        predicate=SEVERITY,
+        value="high",
         role="observation",
         rationale="The advisory rates this vulnerability.",
         supported_by=None,
@@ -217,20 +212,20 @@ def test_a_same_set_definition_lands_with_the_claim_that_reads_it_in_one_generat
     receipt = _approve_and_activate(http, instance_id, private_key_path, proposal_id)
     assert receipt.accepted_coordinate is not None
     # Another client accepted. The live connection has not refreshed or read
-    # the new head, and its old World still has no Claims at the vocabulary base.
-    assert playbill.coordinate == world.coordinate
-    assert world.sec.vulnerability["cve-2026-69247"].severity == ()
-    landed = playbill.at(receipt.accepted_coordinate).world()
-    assert landed.sec.package["click"].address == "sec.package/click"
+    # the new head, and the pinned snapshot still has no severity Claims.
+    assert playbill.coordinate == base_coord
+    assert pinned_base.get("sec.vulnerability/cve-2026-69247").claims(SEVERITY) == ()
+    landed = playbill.at(receipt.accepted_coordinate)
+    assert landed.get("sec.package/click").identity == "sec.package/click"
     # The advisory's key Claim (its slug) sits beside the two this set stated.
     slug = f"{VULNERABILITY_KIND}.slug"
-    claims = landed.sec.vulnerability["cve-2026-69247"].claims
+    claims = landed.get("sec.vulnerability/cve-2026-69247").claims()
     assert {claim.predicate for claim in claims} == {AFFECTS, SEVERITY, slug}
-    assert playbill.coordinate == world.coordinate
+    assert playbill.coordinate == base_coord
     latest = [playbill.get(claim.claim_id).value for claim in claims]
     assert {claim.predicate for claim in latest} == {AFFECTS, SEVERITY, slug}
     assert playbill.coordinate.git_oid == receipt.accepted_coordinate.git_oid
-    assert landed.sec.vulnerability["cve-2026-69247"].severity[0].value == "high"
+    assert landed.get("sec.vulnerability/cve-2026-69247").claims(SEVERITY)[0].value == "high"
 
 
 def test_a_same_set_claim_type_ref_states_a_claim_under_the_type_it_defines(
@@ -275,20 +270,28 @@ def test_a_same_set_claim_type_ref_states_a_claim_under_the_type_it_defines(
     _approve_and_activate(http, instance_id, private_key_path, proposal_id)
     playbill.refresh()
 
-    assert "sec.vuln.note" in playbill.world().predicates
+    predicates = {
+        item.predicate for item in playbill.orient(section="claim_types").claim_types or ()
+    }
+    assert "sec.vuln.note" in predicates
 
 
-def test_the_world_reads_the_accepted_vocabulary_and_refuses_what_it_does_not_name(
+def test_orient_reads_the_accepted_vocabulary_and_get_refuses_absent_subject(
     connection: tuple[Cruxible, TestClient, str, Path],
 ) -> None:
+    from cruxible_client.contracts.errors import ReadRefusalError
+
     playbill, http, instance_id, private_key_path = connection
     _accept_vocabulary(playbill, http, instance_id, private_key_path)
 
-    world = playbill.world()
-
-    assert world.kinds == (PACKAGE_KIND, VULNERABILITY_KIND)
-    # The builtin ClaimTypes every instance seeds are vocabulary too.
-    assert world.predicates == (
+    kinds = tuple(
+        sorted(item.kind for item in playbill.orient(section="subject_kinds").subject_kinds or ())
+    )
+    assert kinds == (PACKAGE_KIND, VULNERABILITY_KIND)
+    predicates = tuple(
+        sorted(item.predicate for item in playbill.orient(section="claim_types").claim_types or ())
+    )
+    assert predicates == (
         f"{PACKAGE_KIND}.slug",
         AFFECTS,
         SEVERITY,
@@ -296,12 +299,8 @@ def test_the_world_reads_the_accepted_vocabulary_and_refuses_what_it_does_not_na
         "semantic.alias",
         "semantic.distinct_from",
     )
-    assert world.unstructured_predicates == ()
-    assert world.sec.vuln.severity.members == ("high", "low")
-    with pytest.raises(ClaimValueError):
-        world.sec.vuln.severity("critical")
-    with pytest.raises(AbsentSubject):
-        world.sec.package["click"]
+    with pytest.raises(ReadRefusalError):
+        playbill.get("sec.package/click")
 
 
 def test_the_cli_leaf_writes_a_vocabulary_stub_the_daemon_renders_identically(
@@ -313,7 +312,7 @@ def test_the_cli_leaf_writes_a_vocabulary_stub_the_daemon_renders_identically(
     _accept_vocabulary(playbill, http, instance_id, private_key_path)
     transport = playbill._client
     monkeypatch.setattr("cruxible_core.cli.commands._common._get_client", lambda: transport)
-    out_path = tmp_path / "generated" / "world.pyi"
+    out_path = tmp_path / "generated" / "schema.py"
 
     result = CliRunner().invoke(
         cli,
@@ -333,11 +332,10 @@ def test_the_cli_leaf_writes_a_vocabulary_stub_the_daemon_renders_identically(
     assert rendered.startswith(f"# {STUB_HEADER_TAG}:")
     assert stub_vocabulary_digest(rendered) is not None
     assert playbill.coordinate.git_oid not in rendered
-    assert "from cruxible_client.authoring.world_stub_bases import (" in rendered
-    assert "    ClaimTypeBase as _ClaimType," in rendered
-    assert "class _W_sec__vuln__severity(_ClaimType):" in rendered
-    assert "    high: LiteralValue" in rendered
-    assert rendered == playbill.world().stub()
+    assert "from cruxible_client import" in rendered
+    assert "class Vulnerability(Subject):" in rendered
+    assert "class Package(Subject):" in rendered
+    assert rendered == playbill.stub()
     # The stub the daemon's own world renders is a file a type checker reads.
     ast.parse(rendered)
     # Floor delivery renders it from the ClaimTypes its floor index holds, with

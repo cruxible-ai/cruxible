@@ -8,7 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from cruxible_client import AccessProfile, Cruxible
+from cruxible_client import Cruxible
+from cruxible_client.advanced import AccessProfile
 from cruxible_client.authoring.attestations import (
     LocalClaimAttestationKeyUnavailable,
     LocalEd25519ClaimAttestationSigner,

@@ -310,7 +310,9 @@ def test_apply_adds_and_edits_and_never_retires_what_the_file_leaves_out(world) 
     assert _accepted(cx, "dev.item.title").value == StringType(min_len=1, max_len=200)
     assert _accepted(cx, "dev.item.state").description == "Where the item stands."
     assert _accepted(cx, "dev.item.owner").value.kind == "subject"
-    assert "dev.item.blocks" in set(cx.world().predicates)
+    assert "dev.item.blocks" in {
+        item.predicate for item in cx.orient(section="claim_types").claim_types or ()
+    }
 
 
 def test_apply_refuses_a_field_someone_changed_since_the_export(world) -> None:  # type: ignore[no-untyped-def]
@@ -583,7 +585,9 @@ def test_retired_true_retires_a_field_and_its_claims(world) -> None:  # type: ig
     ]
     assert cx.vocabulary.apply().status == "landed"
     cx.refresh()
-    assert "dev.item.title" not in set(cx.world().predicates)
+    assert "dev.item.title" not in {
+        item.predicate for item in cx.orient(section="claim_types").claim_types or ()
+    }
     assert _claim_view(cx, claim).lifecycle.state == "retired"
     assert _claim_view(cx, later).lifecycle.state == "retired"
     # Walkthrough P2: the applied retirement is not a pending change; export
@@ -643,7 +647,9 @@ def test_a_field_with_an_inverse_is_added_edited_and_retired_through_the_file(wo
     ]
     assert cx.vocabulary.apply().status == "landed"
     cx.refresh()
-    assert "dev.item.affects" not in set(cx.world().predicates)
+    assert "dev.item.affects" not in {
+        item.predicate for item in cx.orient(section="claim_types").claim_types or ()
+    }
 
 
 def test_an_applied_subject_kind_retirement_lets_export_replace_the_file(world) -> None:  # type: ignore[no-untyped-def]

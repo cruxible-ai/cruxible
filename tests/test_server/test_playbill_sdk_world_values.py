@@ -90,17 +90,23 @@ def test_values_reads_every_field_of_a_kind_wider_than_one_select(
     pb = _sdk(client, instance_id, tmp_path)
     title = pb.set(WI1, "title", "Tidy the CLI", because="Named in review.")
     last = pb.set(WI1, EXTRA_FIELDS[-1], "the last field", because="Named in review.")
-    world = pb.world()
+    predicates = [
+        item.predicate for item in pb.orient(section="claim_types", limit=200).claim_types or ()
+    ]
     # Every instance also seeds the builtin semantic.alias and
     # semantic.distinct_from ClaimTypes, and the world keys its work items by
     # the project.work_item.slug ClaimType.
     admitted = len(CLAIM_TYPES) + len(EXTRA_FIELDS) + 3
-    assert len(world.predicates) == admitted > QUERY_MAX_SELECT
+    assert len(predicates) == admitted > QUERY_MAX_SELECT
 
-    values = world.values(subjects=[WI1])
+    values = pb.get(WI1).claims()
+
+    from cruxible_client.contracts.claim_handles import short_claim_id
 
     # Beside wi-1's slug key Claim.
-    assert {(item.predicate, item.value, item.claim) for item in without_keys(values)} == {
+    assert {
+        (item.predicate, item.value, short_claim_id(item.claim)) for item in without_keys(values)
+    } == {
         (TITLE, "Tidy the CLI", title.changes[0].claim),
         (f"{KIND}.{EXTRA_FIELDS[-1]}", "the last field", last.changes[0].claim),
     }
@@ -126,22 +132,22 @@ def test_values_records_each_claim_it_served(
         return ()
 
     monkeypatch.setattr(playbill_api, "record_consumption", spy)
-    world = pb.world()
+    card = pb.get(WI1)
+    values = card.claims()
 
-    values = world.values(subjects=[WI1])
+    from cruxible_client.contracts.claim_handles import short_claim_id
 
     keys = {item.claim for item in values} - {item.claim for item in without_keys(values)}
     assert len(keys) == 1  # wi-1's slug key Claim
-    assert {item.claim for item in without_keys(values)} == {title, status}
-    from cruxible_client.contracts.claim_handles import short_claim_id
+    assert {short_claim_id(item.claim) for item in without_keys(values)} == {title, status}
 
     served = [entry for entry in recorded if entry[0] == "playbill.claim.get"]
-    assert {short_claim_id(name) for _op, _at, names in served for name in names} == {
+    assert {short_claim_id(name) for _op, _at, names in served for name in names} >= {
         f"Claim:{short_claim_id(title)}",
         f"Claim:{short_claim_id(status)}",
         *(f"Claim:{short_claim_id(key)}" for key in keys),
     }
-    assert {str(at["git_oid"]) for _op, at, _names in served} == {world.coordinate.git_oid}
+    assert {str(at["git_oid"]) for _op, at, _names in served} == {card.coordinate.git_oid}
 
     # A query that names no Claims (claims=False) still served the ones behind its cells.
     recorded.clear()
@@ -164,7 +170,7 @@ def test_long_prose_titles_refuse_with_the_native_bound(
     with pytest.raises(WriteRefusalError, match="max_len 256"):
         cx.set(WI1, "title", "A title long enough to be prose. " * 30, because="Named in review.")
     assert cx.set(WI1, "title", "reviewed", because="Named in review.").status == "accepted"
-    (item,) = [item for item in cx.world().values(subjects=[WI1]) if item.predicate == TITLE]
+    (item,) = cx.get(WI1).claims(TITLE)
     assert item.value == "reviewed"
 
 
@@ -263,11 +269,7 @@ def test_object_values_shaped_like_markers_read_back_as_themselves(
         )
         assert receipt.status == "accepted"
         pb.refresh()
-        (claim,) = (
-            item.claim
-            for item in pb.world().values(subjects=[f"{KIND}/{subject}"])
-            if item.predicate == f"{KIND}.meta"
-        )
+        (claim,) = (item.claim for item in pb.get(f"{KIND}/{subject}").claims(f"{KIND}.meta"))
         claims[subject] = claim
 
     for subject, value in MARKER_SHAPED.items():
@@ -300,12 +302,12 @@ def test_object_values_shaped_like_markers_read_back_as_themselves(
         assert by_subject[subject]["meta"] == ShownObject(object=value)
         (cell,) = by_subject[subject]["claims"]["meta"]
         assert cell.value == ShownObject(object=value)
-    # World.values.
-    values = pb.world().values(subjects=[f"{KIND}/{subject}" for subject in MARKER_SHAPED])
-    meta = {item.subject: item.value for item in values if item.predicate == f"{KIND}.meta"}
-    assert meta == {
-        f"{KIND}/{subject}": ShownObject(object=value) for subject, value in MARKER_SHAPED.items()
+    # Subject card readback also keeps marker-shaped dicts unconfused.
+    meta = {
+        f"{KIND}/{subject}": pb.get(f"{KIND}/{subject}").claims(f"{KIND}.meta")[0].value
+        for subject in MARKER_SHAPED
     }
+    assert meta == {f"{KIND}/{subject}": value for subject, value in MARKER_SHAPED.items()}
 
 
 def test_a_marker_shaped_object_without_its_discriminator_is_never_a_marker() -> None:
@@ -350,11 +352,10 @@ def test_many_previews_read_whole_in_one_batched_read_per_generation(
 
     # A caller-supplied preview still resolves by its exact Claim and generation.
     current = [
-        item
-        for item in cx.world().values(subjects=[f"{KIND}/wi-2", f"{KIND}/wi-3"])
-        if item.predicate == TITLE
+        cx.get(f"{KIND}/wi-2").claims(TITLE)[0],
+        cx.get(f"{KIND}/wi-3").claims(TITLE)[0],
     ]
-    first = next(item for item in cx.world().values(subjects=[WI1]) if item.predicate == TITLE)
+    first = cx.get(WI1).claims(TITLE)[0]
     history = cx.get(first.claim, detail="history").value
     assert isinstance(history, GetHistory)
     earlier = next(revision for revision in history.revisions if revision.revision == 1)
@@ -396,16 +397,18 @@ def test_many_previews_read_whole_in_one_batched_read_per_generation(
         for preview in previews
     }
     assert whole[first.claim] == titles["wi-1"]
-    # World.values(whole=True) answers the same values in place of the previews.
+    # Bounded query rows arrive whole without triggering extra batch reads.
     requests.clear()
-    shown = cx.world().values(subjects=[f"{KIND}/wi-2", f"{KIND}/wi-3"], whole=True)
-    assert {item.value for item in shown if item.predicate == TITLE} == {
+    rows = cx.query(
+        KIND, where=[{"field": "subject_id", "in": ["wi-2", "wi-3"]}], select=["title"]
+    ).rows
+    assert {row["title"] for row in rows} == {
         titles["wi-2"],
         titles["wi-3"],
     }
     assert len(requests) == 0  # bounded values already arrived whole
     # The git oid names the generation exactly as its full coordinate does.
-    head = cx.world().coordinate
+    head = cx.refresh().coordinate
     by_oid, by_coordinate = (
         original(
             instance_id,

@@ -202,27 +202,24 @@ def test_batch_refuses_two_evidence_arguments(playbill_http, tmp_path):
         )
 
 
-@pytest.mark.parametrize("lane", ["subject", "edit", "new", "direct"])
+@pytest.mark.parametrize("lane", ["batch", "new", "direct"])
 def test_typed_set_carries_new_section_and_catalogues_after_admission(
     playbill_http, tmp_path, lane
 ):
     cx, instance, workspace = _context(playbill_http, tmp_path)
-    w = cx.world()
     evidence = cx.section("decisions.md", ("Decision",), text="# Decision\nThe checks passed.")
     assert not (workspace / "decisions.md").exists()
-    if lane == "subject":
-        result = w.project.work_item["wi-1"].set(status="ready", evidence=evidence, because="Ready")
-    elif lane == "edit":
+    if lane == "batch":
         result = (
-            w.project.work_item["wi-1"]
-            .edit()
-            .set(status="ready", evidence=evidence)
-            .write(because="Ready")
+            cx.changes(because="Ready")
+            .set(f"{KIND}/wi-1", "status", "ready", evidence=evidence)
+            .write()
         )
     elif lane == "new":
-        draft = w.project.work_item.define("new-doc-item").set(status="ready", evidence=evidence)
-        result = draft.write(because="Ready")
-        assert draft.address is not None
+        new_batch = cx.changes(because="Ready")
+        created = new_batch.create(KIND, key="new-doc-item")
+        new_batch.set(created, "status", "ready", evidence=evidence)
+        result = new_batch.write()
         assert result.subjects_added
     else:
         result = cx.set(f"{KIND}/wi-1", "status", "ready", evidence=evidence, because="Ready")
@@ -239,14 +236,13 @@ def test_typed_section_names_its_heading_once_and_leaves_a_blank_line(playbill_h
     """F32: heading= builds the heading line, path and depth; appends stay separated."""
 
     cx, instance, workspace = _context(playbill_http, tmp_path)
-    w = cx.world()
     top = cx.section("notes.md", heading="Notes", body="Why items moved.")
-    assert w.project.work_item["wi-1"].set(title="One", evidence=top, because="Titled").docs
+    assert cx.set(f"{KIND}/wi-1", "title", "One", evidence=top, because="Titled").docs
     first = cx.section("notes.md", heading="wi-1", under=("Notes",), body="The checks passed.")
     assert first.citation.section == ("Notes", "wi-1")
-    ready = w.project.work_item["wi-1"].set(status="ready", evidence=first, because="Ready")
+    ready = cx.set(f"{KIND}/wi-1", "status", "ready", evidence=first, because="Ready")
     second = cx.section("notes.md", heading="wi-2", under=("Notes",), body="Waiting on review.\n")
-    blocked = w.project.work_item["wi-2"].set(status="blocked", evidence=second, because="Blocked")
+    blocked = cx.set(f"{KIND}/wi-2", "status", "blocked", evidence=second, because="Blocked")
     for outcome in (ready, blocked):
         assert outcome.status == "accepted" and outcome.docs[0].written, outcome
         assert outcome.changes[0].verdict == "supported"
@@ -258,8 +254,10 @@ def test_typed_section_names_its_heading_once_and_leaves_a_blank_line(playbill_h
     # The first item's section kept its bytes when the second was appended after it.
     page = cx.next(expiring_within=Duration.days(count=1))
     assert not any(item.reason == "citation_drifted" for item in page.items), page.items
-    replaced = w.project.work_item["wi-2"].set(
-        status="ready",
+    replaced = cx.set(
+        f"{KIND}/wi-2",
+        "status",
+        "ready",
         because="Reviewed",
         evidence=cx.section(
             "notes.md", heading="wi-2", under=("Notes",), body="Reviewed.", replace=True
@@ -279,14 +277,12 @@ def test_sdk_catalogues_an_existing_file_and_cites_it(playbill_http, tmp_path):
     (workspace / "notes" / "roadmap.md").write_text("# Roadmap\n\n## wi-1\n\nReady.\n")
     edit = cx.files.add("roadmap-notes", "notes/roadmap.md")
     assert (edit.status, edit.entry.locator) == ("added", "notes/roadmap.md")
-    result = (
-        cx.world()
-        .project.work_item["wi-1"]
-        .set(
-            status="ready",
-            because="Ready",
-            evidence=SectionEvidence(file="notes/roadmap.md", section=("Roadmap", "wi-1")),
-        )
+    result = cx.set(
+        f"{KIND}/wi-1",
+        "status",
+        "ready",
+        because="Ready",
+        evidence=SectionEvidence(file="notes/roadmap.md", section=("Roadmap", "wi-1")),
     )
     # Cited as file evidence of the catalogued source (its policy decides the verdict).
     assert result.status == "accepted" and result.changes[0].claim, result
@@ -379,19 +375,19 @@ def test_define_and_add_carry_evidence_like_set(playbill_http, tmp_path):
     """F33: the key Claims and added values rest on the section, not on ``because``."""
 
     cx, _, workspace = _context(playbill_http, tmp_path)
-    w = cx.world()
     because = "Loaded."
     note = cx.section("notes.md", heading="wi-f33", body="Why this item exists, at length.")
-    draft = w.project.work_item.define("wi-f33", evidence=note, title="F33").add(
-        governs=w.project.work_item["wi-1"], evidence=note
-    )
-    outcome = draft.write(because=because)
+    batch = cx.changes(because=because)
+    created = batch.create(KIND, key="wi-f33", evidence=note)
+    batch.set(created, "title", "F33", evidence=note)
+    batch.add(created, "governs", f"{KIND}/wi-1", evidence=note)
+    outcome = batch.write()
     assert outcome.status == "accepted" and len(outcome.docs) == 1, outcome
     section = (workspace / "notes.md").read_bytes()
     assert section == b"# wi-f33\n\nWhy this item exists, at length.\n\n"
-    item = cx.world().project.work_item["wi-f33"]
+    item = cx.get(f"{KIND}/wi-f33")
     for field in ("slug", "title", "governs"):
-        (view,) = item[field]
+        (view,) = item.claims(f"{KIND}.{field}")
         assert _own_words_size(cx, view.claim_id) == len(section), field
 
     # Located own words: one Capture per Claim, and the section's backlinks list
@@ -400,7 +396,7 @@ def test_define_and_add_carry_evidence_like_set(playbill_http, tmp_path):
 
     claims = set()
     for field in ("slug", "title", "governs"):
-        (view,) = item[field]
+        (view,) = item.claims(f"{KIND}.{field}")
         (own,) = cx.get(view.claim_id, detail="evidence").value.captures
         assert (own.origin, own.source) == ("self_source", "doc-notes.md"), (field, own)
         claims.add(short_claim_id(view.claim_id.removeprefix("Claim:")))
@@ -408,41 +404,52 @@ def test_define_and_add_carry_evidence_like_set(playbill_http, tmp_path):
     assert linked == claims, linked
 
     # Without evidence the key Claim rests on the write's because, as before.
-    bare = w.project.work_item.define("wi-f33-bare")
-    assert bare.write(because=because).status == "accepted"
-    (key,) = cx.world().project.work_item["wi-f33-bare"].slug
+    bare_batch = cx.changes(because=because)
+    bare_batch.create(KIND, key="wi-f33-bare")
+    assert bare_batch.write().status == "accepted"
+    (key,) = cx.get(f"{KIND}/wi-f33-bare").claims(f"{KIND}.slug")
     assert _own_words_size(cx, key.claim_id) == len(because)
 
     # An existing section (the write above catalogued its file) is a working selection.
-    cited = w.project.work_item.define(
-        "wi-f33-cited", evidence=SectionEvidence(file="notes.md", section=("wi-f33",))
+    cited_batch = cx.changes(because=because)
+    cited_batch.create(
+        KIND,
+        key="wi-f33-cited",
+        evidence=SectionEvidence(file="notes.md", section=("wi-f33",)),
     )
-    assert cited.write(because=because).status == "accepted"
-    (key,) = cx.world().project.work_item["wi-f33-cited"].slug
+    cited = cited_batch.write()
+    assert cited.status == "accepted"
+    (key,) = cx.get(f"{KIND}/wi-f33-cited").claims(f"{KIND}.slug")
     captures = cx.get(key.claim_id, detail="evidence").value.captures
     assert [item.source for item in captures] == ["doc-notes.md"]
     # Contract evidence finds a Capture by its Subject, which a new one is not yet.
     from cruxible_client.contracts.write import ContractEvidence
 
     with pytest.raises(WriteRefusalError) as refused:
-        w.project.work_item.define(
-            "wi-f33-contract", evidence=ContractEvidence(contract="repo.reports")
-        ).write(because=because)
+        contract_batch = cx.changes(because=because)
+        contract_batch.create(
+            KIND,
+            key="wi-f33-contract",
+            evidence=ContractEvidence(contract="repo.reports"),
+        )
+        contract_batch.write()
     assert refused.value.error_code == "cruxible.write.create_contract_evidence"
 
 
 def test_typed_carried_replace_and_stale_expect(playbill_http, tmp_path):
     cx, _, workspace = _context(playbill_http, tmp_path)
-    w = cx.world()
-    subject = w.project.work_item["wi-1"]
-    first = subject.set(
-        status="ready",
+    first = cx.set(
+        f"{KIND}/wi-1",
+        "status",
+        "ready",
         because="Ready",
         evidence=cx.section("notes.md", ("Decision",), text="# Decision\nReady"),
     )
     digest = first.docs[0].after_digest
-    second = subject.set(
-        status="done",
+    second = cx.set(
+        f"{KIND}/wi-1",
+        "status",
+        "done",
         because="Done",
         evidence=cx.section(
             "notes.md", ("Decision",), text="# Decision\nDone", replace=True, expect=digest
@@ -451,8 +458,10 @@ def test_typed_carried_replace_and_stale_expect(playbill_http, tmp_path):
     assert second.docs[0].written
     assert second.changes[0].revises == first.changes[0].claim
     with pytest.raises(WriteRefusalError, match="section_changed"):
-        subject.set(
-            status="blocked",
+        cx.set(
+            f"{KIND}/wi-1",
+            "status",
+            "blocked",
             because="Stale",
             evidence=cx.section(
                 "notes.md", ("Decision",), text="# Decision\nBlocked", replace=True, expect=digest
@@ -465,10 +474,10 @@ def test_typed_carried_section_reports_post_admission_cas_conflict(
     playbill_http, tmp_path, monkeypatch
 ):
     cx, _, workspace = _context(playbill_http, tmp_path)
-    w = cx.world()
-    subject = w.project.work_item["wi-1"]
-    subject.set(
-        status="ready",
+    cx.set(
+        f"{KIND}/wi-1",
+        "status",
+        "ready",
         because="Ready",
         evidence=cx.section("notes.md", ("Decision",), text="# Decision\nReady"),
     )
@@ -480,8 +489,10 @@ def test_typed_carried_section_reports_post_admission_cas_conflict(
         return result
 
     monkeypatch.setattr(cx._client, "write", submit)
-    result = subject.set(
-        status="done",
+    result = cx.set(
+        f"{KIND}/wi-1",
+        "status",
+        "done",
         because="Done",
         evidence=cx.section("notes.md", ("Decision",), text="# Decision\nDone", replace=True),
     )
@@ -492,12 +503,12 @@ def test_typed_carried_section_reports_post_admission_cas_conflict(
 
 def test_typed_shared_section_evidence_authors_one_operation(playbill_http, tmp_path):
     cx, _, _ = _context(playbill_http, tmp_path)
-    w = cx.world()
     evidence = cx.section("notes.md", ("Decision",), text="# Decision\nBoth are ready")
-    result = w.write(
-        w.project.work_item["wi-1"].edit().set(status="ready", evidence=evidence),
-        w.project.work_item["wi-2"].edit().set(status="ready", evidence=evidence),
-        because="Ready together",
+    result = (
+        cx.changes(because="Ready together")
+        .set(f"{KIND}/wi-1", "status", "ready", evidence=evidence)
+        .set(f"{KIND}/wi-2", "status", "ready", evidence=evidence)
+        .write()
     )
     assert result.status == "accepted" and len(result.docs) == 1
 
@@ -548,14 +559,12 @@ def test_sdk_cli_ergonomics_062(playbill_http, tmp_path):
     from cruxible_client.contracts.get_reads import GetNotes
 
     cx, _instance, workspace = _context(playbill_http, tmp_path)
-    w = cx.world()
     top = cx.section("notes.md", heading="Notes", body="Why items moved.")
-    assert w.project.work_item["wi-1"].set(title="One", evidence=top, because="Titled").docs
+    assert cx.set(f"{KIND}/wi-1", "title", "One", evidence=top, because="Titled").docs
     bare = cx.section("notes.md", heading="wi-1", under="Notes", body="The checks passed.")
     assert bare.citation.section == ("Notes", "wi-1")
     assert bare.operation.under == ("Notes",)
-    assert w.section("notes.md", heading="x", under="Notes").operation.under == ("Notes",)
-    ready = w.project.work_item["wi-1"].set(status="ready", evidence=bare, because="Ready")
+    ready = cx.set(f"{KIND}/wi-1", "status", "ready", evidence=bare, because="Ready")
     assert ready.status == "accepted" and ready.docs[0].written, ready
     assert "## wi-1\n" in (workspace / "notes.md").read_text()
 
@@ -588,18 +597,6 @@ def test_sdk_cli_ergonomics_062(playbill_http, tmp_path):
     assert [note.section for note in page.notes] == [("Notes", "Aside")]
 
 
-def test_a_kind_refuses_collection_methods_with_how_to_list(playbill_http, tmp_path):
-    cx, _instance, _workspace = _context(playbill_http, tmp_path)
-    kind = cx.world().project.work_item
-    with pytest.raises(AttributeError) as refused:
-        kind.list()
-    assert 'cx.query("project.work_item"' in str(refused.value)
-    assert "no method list()" in str(refused.value)
-    assert not hasattr(kind, "items")
-    # Subject IDs still read by index.
-    assert kind["wi-1"].address == f"{KIND}/wi-1"
-
-
 def test_prose_surface_062_default_under_and_cited_refs_on_the_card(
     playbill_http, tmp_path, monkeypatch
 ):
@@ -608,11 +605,10 @@ def test_prose_surface_062_default_under_and_cited_refs_on_the_card(
     from cruxible_client.contracts.get_reads import GET_CARD_LINKS, GetCitedSection
 
     cx, _instance, workspace = _context(playbill_http, tmp_path)
-    w = cx.world()
     (workspace / "notes.md").write_text("# Notes\n\nWhy items moved.\n")
     add_catalog_entry(workspace, name="doc-notes.md", path=workspace / "notes.md", fields={})
     placed = cx.section("notes.md", heading="wi-1", body="The checks passed.")
-    ready = w.project.work_item["wi-1"].set(status="ready", evidence=placed, because="Ready")
+    ready = cx.set(f"{KIND}/wi-1", "status", "ready", evidence=placed, because="Ready")
     assert ready.status == "accepted" and ready.docs[0].written, ready
     assert ready.docs[0].section == ("Notes", "wi-1")
     assert ready.changes[0].verdict == "supported"

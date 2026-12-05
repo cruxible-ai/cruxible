@@ -10,14 +10,8 @@ from typing import ClassVar, Literal
 import pytest
 from fastapi.testclient import TestClient
 
-from cruxible_client import (
-    CaptureContractInput,
-    CaptureContractInputRecord,
-    Cruxible,
-    Ref,
-    Subject,
-    cite,
-)
+from cruxible_client import Cruxible, Ref, Subject, cite
+from cruxible_client.advanced import CaptureContractInput, CaptureContractInputRecord
 from cruxible_client.contracts.errors import ReadRefusalError
 from cruxible_client.transport.http import CruxibleClient
 from cruxible_core.service.discovery.sql_read import execute_bounded_sql

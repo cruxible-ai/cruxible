@@ -99,8 +99,7 @@ def test_blank_workspace_notes_and_section_example_and_typo_guard(
 
     # Empty existing file also initializes nested parent headings cleanly.
     (workspace / "empty.md").write_text("", encoding="utf-8")
-    w = cx.world()
-    nested = w.note(
+    nested = cx.note(
         "empty.md",
         heading="Follow-up",
         under=("Notes", "2026"),
@@ -116,9 +115,8 @@ def test_blank_workspace_notes_and_section_example_and_typo_guard(
 
     # Regression guard: populated documents still refuse misspelled headings with real headings.
     cx.refresh()
-    w = cx.world()
     with pytest.raises(WriteRefusalError) as note_typo:
-        w.note(
+        cx.note(
             "notes.md",
             heading="Typo note",
             under="Notess",
@@ -131,10 +129,12 @@ def test_blank_workspace_notes_and_section_example_and_typo_guard(
     assert "Notes" in note_typo.value.repair_line
 
     with pytest.raises(WriteRefusalError) as section_typo:
-        w.shop.part["bp-3300"].set(
-            status="discontinued",
+        cx.set(
+            "shop.part/bp-3300",
+            "status",
+            "discontinued",
             because="Verify section typo detection on populated notes.md.",
-            evidence=w.section("notes.md", heading="Typo basis", under="Notess", body="Bad."),
+            evidence=cx.section("notes.md", heading="Typo basis", under="Notess", body="Bad."),
         )
     assert section_typo.value.error_code == "cruxible.doc.section_not_found"
     assert section_typo.value.repair_line is not None

@@ -410,11 +410,15 @@ def security_judgment(client: TestClient, instance_id: str, workspace: Path) -> 
         .write()
     )
     assert seeded_base.status == "accepted", seeded_base
-    w = cx.world()
-    seeded_occ = w.security.occurrence.define(
-        inventory=w.security.inventory["sbom.cdx.json"],
-        component=w.security.component["pkg-pypi-django-4.2"],
-    ).write(because="The SBOM import, as the page's run left it.")
+    occ_batch = cx.changes(because="The SBOM import, as the page's run left it.")
+    occ_batch.create(
+        "security.occurrence",
+        key={
+            "inventory": "security.inventory/sbom.cdx.json",
+            "component": "security.component/pkg-pypi-django-4.2",
+        },
+    )
+    seeded_occ = occ_batch.write()
     assert seeded_occ.status == "accepted", seeded_occ
     return cx
 

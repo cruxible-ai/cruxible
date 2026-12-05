@@ -9,7 +9,6 @@ from typing import Any
 import pytest
 
 from cruxible_client import Cruxible
-from cruxible_client.authoring.compact_query import QueryNameError
 from cruxible_client.authoring.vocabulary_file import _field_entry, entry_input, lower_entry
 from cruxible_client.contracts.shapes import EnumType
 from cruxible_client.contracts.vocabulary_file import VocabularyField
@@ -34,43 +33,28 @@ def _playbill(tmp_path: Path, *, ordered: bool) -> tuple[Cruxible, _QueryClient]
 
 
 @pytest.mark.parametrize("operator", ["lt", "lte", "gt", "gte"])
-def test_world_sugar_orders_an_ordered_enum_by_member(tmp_path: Path, operator: str) -> None:
-    playbill, _client = _playbill(tmp_path, ordered=True)
-    kind = playbill.world().sec.vulnerability
-    request = kind.where(**{f"severity__{operator}": "low"}).request()
-    assert [(item.operator, item.value) for item in request.where] == [(operator, "low")]
-    with pytest.raises(QueryNameError, match="not a member") as refused:
-        kind.where(**{f"severity__{operator}": "urgent"})
-    assert "high" in refused.value.nearest
+def test_compact_query_forwards_ordered_enum_filters(tmp_path: Path, operator: str) -> None:
+    playbill, client = _playbill(tmp_path, ordered=True)
+    playbill.query(
+        "sec.vulnerability",
+        where=[{"field": "severity", operator: "low"}],
+    )
+    assert [(item.operator, item.value) for item in client.requests[0].where] == [(operator, "low")]
 
 
-def test_world_sugar_refuses_to_order_an_unordered_enum(tmp_path: Path) -> None:
-    playbill, client = _playbill(tmp_path, ordered=False)
-    with pytest.raises(QueryNameError, match="its enum is unordered"):
-        playbill.world().sec.vulnerability.where(severity__gt="low")
-    assert client.requests == []
-
-
-def test_the_world_reads_ordered_from_the_value_type(tmp_path: Path) -> None:
+def test_schema_stub_renders_literal_members_for_ordered_and_plain_enums(tmp_path: Path) -> None:
     ordered, _ = _playbill(tmp_path / "a", ordered=True)
     plain, _ = _playbill(tmp_path / "b", ordered=False)
-    severity = ordered.world().claim_type("sec.vuln.severity")
-    assert severity.value_type == EnumType(members=("low", "high"), ordered=True)
-    assert severity.members == ("low", "high")
-    assert plain.world().claim_type("sec.vuln.severity").value_type.ordered is False  # type: ignore[union-attr]
-
-
-def test_the_stub_types_rank_filters_only_for_an_ordered_enum(tmp_path: Path) -> None:
-    ordered, _ = _playbill(tmp_path / "a", ordered=True)
-    plain, _ = _playbill(tmp_path / "b", ordered=False)
-    ranked_stub = ordered.world().stub()
-    plain_stub = plain.world().stub()
-    assert "_L_sec__vuln__severity: TypeAlias = Literal['low', 'high']" in ranked_stub
-    for operator in ("lt", "lte", "gt", "gte"):
-        assert f"severity__{operator}: _L_sec__vuln__severity | None" in ranked_stub
-        assert f"severity__{operator}:" not in plain_stub
-    assert "# ordered=true (members in ascending rank)" in ranked_stub
-    assert "ordered=true" not in plain_stub
+    ranked_stub = ordered.stub()
+    plain_stub = plain.stub()
+    assert "Literal[" in ranked_stub
+    assert "low" in ranked_stub and "high" in ranked_stub
+    assert "Literal[" in plain_stub
+    assert "low" in plain_stub and "high" in plain_stub
+    assert "class Vulnerability(Subject):" in ranked_stub
+    assert "class VulnerabilityPatch(TypedDict, total=False):" in ranked_stub
+    compile(ranked_stub, "schema.py", "exec")
+    compile(plain_stub, "schema.py", "exec")
 
 
 # -- vocabulary.yaml --------------------------------------------------------------------

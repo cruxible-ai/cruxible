@@ -9,10 +9,10 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from cruxible_client import (
+from cruxible_client import Cruxible
+from cruxible_client.advanced import (
     CadenceSchedule,
     CaptureContractInputRecord,
-    Cruxible,
     PipelineStalePreviewError,
     ProcedureMandateInput,
     ProcedureSequence,
@@ -368,7 +368,6 @@ def test_pipeline_succeed_builds_atomic_closure_draft(
     )
     try:
         _seed_automation_world(cx, reviewer_key)
-        w: Any = cx.world()
         pipe = cx.pipeline(
             "sec.ingest",
             inputs=cx.file_input(
@@ -377,7 +376,7 @@ def test_pipeline_succeed_builds_atomic_closure_draft(
                 logical_source="feed.pipeline",
                 path="feeds/current.json",
             ),
-            outputs=w.sec.advisory.emit(fields=("status",), create="if_absent"),
+            outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
             description="Pipeline replacement for sec.ingest.",
         )
         # Note: sec.ingest.line currently has no provider installed for the new pure reduce slot,

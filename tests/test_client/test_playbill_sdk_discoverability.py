@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 import cruxible_client
-from cruxible_client.authoring import compact_query, sdk, world
+from cruxible_client.authoring import compact_query, sdk
 from cruxible_client.authoring.sdk_types import (
     CaptureRef,
     ClaimRef,
@@ -52,12 +52,6 @@ _SDK_CLASSES: tuple[type, ...] = (
     sdk.KnowledgeCard,
     sdk.ClaimView,
     sdk.ProjectionBlocks,
-    world.World,
-    world.Names,
-    world.KindNamespace,
-    world.WorldSubject,
-    world.WorldClaimType,
-    compact_query.CompactQuery,
     compact_query.QueryResult,
 )
 
@@ -127,7 +121,20 @@ def test_no_sdk_docstring_sends_the_reader_to_a_cut_read_tool() -> None:
 def test_the_package_dir_lists_every_lazily_loaded_name() -> None:
     listed = dir(cruxible_client)
 
-    assert {"Cruxible", "World", "SubjectRef", "CruxibleClient", "__version__"} <= set(listed)
+    assert {
+        "Cruxible",
+        "Subject",
+        "Ref",
+        "Field",
+        "cite",
+        "gate",
+        "NeedsReview",
+        "Tx",
+        "CruxibleClient",
+        "advanced",
+        "__version__",
+    } <= set(listed)
+    assert "World" not in set(listed)
     assert set(cruxible_client.__all__) <= set(listed)
     assert listed == sorted(listed)
     assert "Next:" in (cruxible_client.__dir__.__doc__ or "")
@@ -224,17 +231,22 @@ def test_read_whole_and_the_values_it_reads_are_top_level_names() -> None:
     from cruxible_client.authoring.sdk_types import WholeValueUnavailable
     from cruxible_client.contracts.read_values import ShownObject, TruncatedText
 
-    assert cruxible_client.WholeValueUnavailable is WholeValueUnavailable
-    assert cruxible_client.TruncatedText is TruncatedText
-    assert cruxible_client.ShownObject is ShownObject
+    assert cruxible_client.advanced.WholeValueUnavailable is WholeValueUnavailable
+    assert cruxible_client.advanced.TruncatedText is TruncatedText
+    assert cruxible_client.advanced.ShownObject is ShownObject
     for name in ("WholeValueUnavailable", "TruncatedText", "ShownObject"):
-        assert name in cruxible_client.__all__
+        assert name in cruxible_client.advanced.__all__
 
 
-def test_write_evidence_types_are_top_level_exports() -> None:
-    """Every write-evidence option is importable from top-level ``cruxible_client``."""
+def test_write_evidence_types_are_in_advanced_and_primary_surface_is_clean() -> None:
+    """Low-level write-evidence types live in ``cruxible_client.advanced``; ``cite`` is primary."""
 
     from cruxible_client.contracts import write
+
+    assert "cite" in cruxible_client.__all__
+    assert "Subject" in cruxible_client.__all__
+    assert "World" not in cruxible_client.__all__
+    assert not hasattr(cruxible_client, "World")
 
     names = (
         "CaptureEvidence",
@@ -245,20 +257,16 @@ def test_write_evidence_types_are_top_level_exports() -> None:
         "SelfEvidence",
     )
     for name in names:
-        assert name in cruxible_client.__all__
-        assert name in dir(cruxible_client)
-        assert getattr(cruxible_client, name) is getattr(write, name)
+        assert name in cruxible_client.advanced.__all__
+        assert name in dir(cruxible_client.advanced)
+        assert getattr(cruxible_client.advanced, name) is getattr(write, name)
 
 
 def test_every_top_level_export_resolves_and_automation_builders_lower() -> None:
     """Every ``__all__`` export loads cleanly, and Contract/Capability builders lower."""
 
-    from cruxible_client import (
-        CapabilityInput,
-        ContractFieldInput,
-        ContractInput,
-        Cruxible,
-    )
+    from cruxible_client import Cruxible
+    from cruxible_client.advanced import CapabilityInput, ContractFieldInput, ContractInput
     from cruxible_client.contracts.authoring.models import (
         CapabilityAuthoringPayload,
         ContractAuthoringPayload,
@@ -267,6 +275,8 @@ def test_every_top_level_export_resolves_and_automation_builders_lower() -> None
 
     for name in cruxible_client.__all__:
         assert getattr(cruxible_client, name) is not None
+    for name in cruxible_client.advanced.__all__:
+        assert getattr(cruxible_client.advanced, name) is not None
 
     pb = object.__new__(Cruxible)
     draft = sdk.ChangeSetDraft(pb)

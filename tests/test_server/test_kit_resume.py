@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from cruxible_client import Duration
+from cruxible_client.advanced import Duration
 from cruxible_client.contracts.kits import KitAddRequest
 from cruxible_client.kits import stage_kit_providers
 from cruxible_core.runtime import playbill_api

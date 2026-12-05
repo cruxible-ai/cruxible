@@ -10,13 +10,13 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from cruxible_client import (
+from cruxible_client import Cruxible
+from cruxible_client.advanced import (
     CadenceSchedule,
     CaptureContractInputRecord,
     CaptureDecoding,
     CaptureDecodingLimits,
     CaptureLayout,
-    Cruxible,
     ExtractField,
     LayoutRecordSet,
     PipelineError,
@@ -139,11 +139,10 @@ def test_p1_1_stale_coordinate_rejected_before_first_preview_and_on_direct_submi
     _seed_advisory_world(cx)
 
     # 1. PipelineDraft: advance head BEFORE first preview() -> preview, prepare, submit refuse.
-    w: Any = cx.world()
     pipe = cx.pipeline(
         "sec.stale_pipe",
         inputs=cx.file_input("source", capture_contract="sec.raw_source", logical_source="f1"),
-        outputs=w.sec.advisory.emit(fields=("status",), create="if_absent"),
+        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
     )
     _bump_head(cx, "sec.drift_1")
     with pytest.raises(PipelineStalePreviewError):
@@ -537,14 +536,12 @@ def test_p1_5_6_7_state_input_source_root_fidelity_and_governed_refusals(
         src_res.diagnostics
     )
 
-    w: Any = cx.world()
-
     # P1 #5a: Untyped QueryDefinition (no row_contract) refuses cleanly.
     with pytest.raises(PipelineError, match="row_contract"):
         cx.pipeline(
             "sec.bad_state",
             inputs=cx.state_input("baseline", query="sec.baseline_untyped"),
-            outputs=w.sec.advisory.emit(fields=("status",), create="if_absent"),
+            outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
         ).plan()
 
     # P1 #5b: Typed Query state_input + Claim state_input (both one and all) preview cleanly
@@ -567,7 +564,7 @@ def test_p1_5_6_7_state_input_source_root_fidelity_and_governed_refusals(
                 all=25,
             ),
         ),
-        outputs=w.sec.advisory.emit(fields=("status",), create="if_absent"),
+        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
     )
     state_preview = state_pipe.preview()
     assert state_preview.ready, (state_preview.local_diagnostics, state_preview.diagnostics)
@@ -593,7 +590,7 @@ def test_p1_5_6_7_state_input_source_root_fidelity_and_governed_refusals(
             inputs=cx.source_input(
                 "feed", capture_contract="sec.raw_source", source_id="src-ext-feed"
             ),
-            outputs=w.sec.advisory.emit(fields=("status",), create="if_absent"),
+            outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
         ).plan()
 
     # With explicit workspace= selector -> Procedure workspace.file call carries exact workspace.
@@ -605,7 +602,7 @@ def test_p1_5_6_7_state_input_source_root_fidelity_and_governed_refusals(
             source_id="src-ext-feed",
             workspace="external_feeds",
         ),
-        outputs=w.sec.advisory.emit(fields=("status",), create="if_absent"),
+        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
     )
     mapped_preview = mapped_pipe.preview()
     assert mapped_preview.ready, (mapped_preview.local_diagnostics, mapped_preview.diagnostics)
@@ -619,7 +616,7 @@ def test_p1_5_6_7_state_input_source_root_fidelity_and_governed_refusals(
     ref_pipe = cx.pipeline(
         "sec.refusal_pipe",
         inputs=cx.file_input("source", capture_contract="sec.raw_source", logical_source="f"),
-        outputs=w.sec.advisory.emit(fields=("status",), create="if_absent"),
+        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
         refusals=(
             PipelineRefusalSpec("soft_skip", absorbable=True),
             PipelineRefusalSpec("hard_stop", absorbable=False),
@@ -637,11 +634,10 @@ def test_p1_5_6_7_state_input_source_root_fidelity_and_governed_refusals(
     }
 
     # Succeed removing all refusals -> binding must report empty refusals, NOT @1!
-    w2: Any = cx.world()
     ref_pipe_cleared = cx.pipeline(
         "sec.refusal_pipe",
         inputs=cx.file_input("source", capture_contract="sec.raw_source", logical_source="f2"),
-        outputs=w2.sec.advisory.emit(fields=("status",), create="if_absent"),
+        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
         refusals=(),
     )
     cleared_intent = ref_pipe_cleared.submit()
@@ -768,7 +764,7 @@ def test_p1_9_and_10_automation_identity_check_and_invoked_child_slot_carry(
         and getattr(child_landed.outcome, "status", None) == "landed"
     ), child_landed.diagnostics
 
-    coord = cx.world().coordinate
+    coord = cx.refresh().coordinate
     # Old accepted parent definition invoking sec.child_fetch via InvokeNode `sub`.
     old_parent_def = SimpleNamespace(
         slots={},
@@ -895,14 +891,13 @@ def test_recheck2_item6_alias_basename_collision_refuses_without_explicit_worksp
         workspace_path=str(default_feeds)
     )
     try:
-        w: Any = cx.world()
         with pytest.raises(PipelineError, match="could not be verified"):
             cx.pipeline(
                 "sec.collide_pipe",
                 inputs=cx.source_input(
                     "feed", capture_contract="sec.raw_source", source_id="src-ext-collide"
                 ),
-                outputs=w.sec.advisory.emit(fields=("status",), create="if_absent"),
+                outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
             ).plan()
     finally:
         cx._client.host_workspace_registration = orig_reg  # type: ignore[method-assign]
@@ -945,7 +940,7 @@ def test_recheck2_item10_child_readiness_failure_propagates_and_retry_recovers(
     landed = cx.change_set(rationale="Seed child_retry.").procedure(definition=child_seq).submit()
     assert landed.outcome is not None and getattr(landed.outcome, "status", None) == "landed"
 
-    coord = cx.world().coordinate
+    coord = cx.refresh().coordinate
     old_parent_def = SimpleNamespace(
         slots={},
         nodes=(

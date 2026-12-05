@@ -8,13 +8,13 @@ from typing import Any
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from cruxible_client import (
+from cruxible_client import Cruxible
+from cruxible_client import contracts as api
+from cruxible_client.advanced import (
     AccessProfile,
     ApprovalReviewMismatch,
-    Cruxible,
     LocalEd25519ApprovalSigner,
 )
-from cruxible_client import contracts as api
 from cruxible_client.contracts.attestations import (
     ApprovalAttestation,
     ApprovalStatement,

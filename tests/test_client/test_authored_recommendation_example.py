@@ -8,7 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from cruxible_client import ClaimRef, ClaimTypeRef, Cruxible, SubjectRef
+from cruxible_client import Cruxible
+from cruxible_client.advanced import ClaimRef, ClaimTypeRef, SubjectRef
 from cruxible_client.authoring.sdk import ClaimView
 from cruxible_client.contracts.artifacts import ArtifactLifecycle
 from tests.test_client.test_playbill_sdk import _Client, _workspace

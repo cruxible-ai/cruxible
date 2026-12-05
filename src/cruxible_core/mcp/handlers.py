@@ -12,12 +12,9 @@ from typing import Any, Literal, TypeVar, cast
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
-from cruxible_client import (
-    CruxibleClient,
-    contracts,
-    observe_next_workspace,
-)
+from cruxible_client import CruxibleClient, contracts
 from cruxible_client._safe_files import ContainmentError, HeldRoot
+from cruxible_client.advanced import observe_next_workspace
 from cruxible_client.artifacts import unpack_artifact
 from cruxible_client.authoring.attestations import (
     local_attestation_signer_from_environment,

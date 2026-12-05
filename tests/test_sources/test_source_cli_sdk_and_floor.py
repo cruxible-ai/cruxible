@@ -22,7 +22,7 @@ from tests.core_support._write_support import (
 from tests.support.claim_types import claim_type as build_claim_type
 from tests.test_server.test_playbill_sdk_write import _sdk
 
-from cruxible_client import (
+from cruxible_client.advanced import (
     FileEvidence,
     SnapshotEvidence,
     SourceFileError,
