@@ -2,7 +2,7 @@
 
 Most scripts should use the primary surface from ``cruxible_client`` instead:
 ``Cruxible``, ``Subject``, ``Ref``, ``Field``, ``cite``, ``gate``, ``NeedsReview``,
-``cx.tx(...)``, ``cx.get(...)``, ``cx.list(...)``, and ``cx.sql(...)``.
+``cx.tx(...)``, ``cx.get(...)``, and ``cx.list(...)``.
 """
 
 from __future__ import annotations

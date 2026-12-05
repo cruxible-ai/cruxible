@@ -1932,19 +1932,6 @@ class CruxibleClient:
         )
         return self._parse_model(response, contracts.QueryResultRecord)
 
-    def sql(
-        self,
-        instance_id: str,
-        *,
-        request: contracts.SqlReadRequest,
-    ) -> contracts.SqlReadResponse:
-        """Run one bounded read-only SQL query against logical projection views."""
-        response = self._client.post(
-            f"/api/v1/{instance_id}/sql",
-            json=request.model_dump(mode="json"),
-        )
-        return self._parse_model(response, contracts.SqlReadResponse)
-
     def procedure_readiness(
         self,
         instance_id: str,

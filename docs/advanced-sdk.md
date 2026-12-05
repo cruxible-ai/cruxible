@@ -1,6 +1,6 @@
 # Advanced Python SDK Reference
 
-> For the one-page primary SDK guide (`Subject`, `cx.tx`, `cite`, `@cx.gate`, `cx.sql`), see `packages/cruxible-client/README.md` (`python-sdk.md`). Low-level APIs live under `cruxible_client.advanced`.
+> For the one-page primary SDK guide (`Subject`, `cx.tx`, `cite`, `@cx.gate`), see `packages/cruxible-client/README.md` (`python-sdk.md`). Low-level APIs live under `cruxible_client.advanced`.
 
 `cruxible-client` is the Python client for a Cruxible daemon; `pip install
 cruxible` installs it together with the daemon, CLI and MCP server. It is the
@@ -3303,17 +3303,11 @@ Generates plain typed `Subject` subclasses and `Patch` `TypedDict`s for the acce
 
 Reads Subjects of `model`'s kind as plain typed `Subject` instances.
 
-### `Cruxible.sql`
-
-`sql(query: str, params: Sequence[SqlParam] = (), *, limit: int = 200, at: AcceptedCoordinate | str | None = None) -> SqlReadResponse`
-
-Runs a bounded read-only SQL `SELECT` / `WITH` query against logical projection views (`claims`, `subjects`, `claim_types`, `subject_kinds`, `citations`, `v_<kind>`). Enforces C14 and derived-capture fail-closed redaction, `READ_ONLY` tier, strict authorizer, timeout interrupt, row limit, and byte cap.
-
 ### `Cruxible.gate`
 
-`gate(*, name: str | None = None, description: str = "", input_contract: str | None = None, on: str | None = None, emits: type[Subject] | Sequence[type[Subject]] | None = None, fields: Sequence[str] | None = None, create: Literal["never", "if_absent"] = "if_absent", refusals: Mapping[str, str] | Sequence[str] = ()) -> Callable[[Callable[..., Any]], GateFunction]`
+`gate(name: str | None = None, *, inputs: Any = None, reads: Any = None, mandate: Literal["propose", "settle"] | None = None, create: Literal["never", "if_absent"] = "if_absent", role: Any = None, refusals: Mapping[str, str] | Sequence[Any] | None = None, description: str | None = None) -> Callable[[Callable[..., Any]], GateFunction]`
 
-Decorator that declares a deterministic gate compiling onto the declarative pipeline / Line machinery. Return values populate target Subject fields; returning or raising `NeedsReview` records a typed `GateOutcome` refusal.
+Decorator that declares a deterministic gate compiling onto the declarative pipeline / Line machinery. Return values populate target Subject fields; raising `NeedsReview` records a typed `GateOutcome` refusal.
 
 ### `Cruxible.target`
 

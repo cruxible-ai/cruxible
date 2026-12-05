@@ -574,7 +574,6 @@ part = cx.get(Part, "bp-1142")         # plain Python attributes on Part
 part.category                          # 'brakes'
 part.proof("category")                 # winning ClaimView provenance
 cx.list(Part, category="brakes")       # list[Part]
-cx.sql("SELECT subject_id, value FROM v_catalog_part WHERE predicate = 'catalog.part.category' AND value = ?", ("brakes",)).rows
 ~~~
 
 A single-field update uses `cx.set(...)` or `tx.update(...)`:

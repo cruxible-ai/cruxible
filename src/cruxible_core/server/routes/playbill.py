@@ -1198,14 +1198,6 @@ def query_playbill(
     return playbill_api.playbill_query(resolve_server_instance_id(instance_id), request=req)
 
 
-@router.post("/{instance_id}/sql", response_model=contracts.SqlReadResponse)
-def sql_playbill(
-    instance_id: str,
-    req: contracts.SqlReadRequest,
-) -> contracts.SqlReadResponse:
-    return playbill_api.playbill_sql(resolve_server_instance_id(instance_id), request=req)
-
-
 @router.get(
     "/{instance_id}/procedures/{name}/readiness",
     response_model=contracts.ProcedureReadiness,

@@ -76,18 +76,6 @@ with cx.tx(because="Register or succeed gate", accept="never") as tx:
 
 `renew_mandate=True` renews a `settle` Mandate in the same reviewed proposal. Use `cx.target(Model, fields=...)` or `Model.emit(cx, fields=...)` with `cx.pipeline(...)`.
 
-## Bounded read-only SQL (`cx.sql`)
-
-```python
-res = cx.sql(
-    "SELECT subject_id, predicate, value FROM v_sec_decision WHERE value = ?",
-    ("active",),
-    limit=100,
-)
-```
-
-Single `SELECT`/`WITH` only (`READ_ONLY`, strict authorizer, timeout, row limit, 2 MiB cap, optional `at=...`). Logical views: `claims`, `subjects`, `claim_types`, `subject_kinds`, `citations` (C14 + derived-capture fail-closed redaction), and lazy `v_<kind>`.
-
 ## Exports
 
-Primary (`cruxible_client`): `Cruxible`, `CruxibleClient`, `Subject`, `Ref`, `ref`, `Field`, `Tx`, `TxReceipt`, `TxRefusalError`, `TxStatus`, `cite`, `CitationSpec`, `gate`, `GateFunction`, `GateSpec`, `GateOutcome`, `NeedsReview`, `ContendedClaimError`, `SchemaDefinitionError`, `SqlReadResponse`, `advanced`, `contracts`, `errors`. Everything else: `cruxible_client.advanced` (`docs/advanced-sdk.md`).
+Primary (`cruxible_client`): `Cruxible`, `CruxibleClient`, `Subject`, `Ref`, `ref`, `Field`, `Tx`, `TxReceipt`, `TxRefusalError`, `TxStatus`, `cite`, `CitationSpec`, `gate`, `GateFunction`, `GateSpec`, `GateOutcome`, `NeedsReview`, `ContendedClaimError`, `SchemaDefinitionError`, `advanced`, `contracts`, `errors`. Everything else: `cruxible_client.advanced` (`docs/advanced-sdk.md`).

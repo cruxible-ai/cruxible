@@ -3,7 +3,7 @@
   "succession": {
     "ratified_by": "maintainer",
     "register_entry": "dd-070-golden-rule-mvcc-and-clean-typed-surface",
-    "surface_digest": "sha256:f1d5ae0813774f20c799758942c79a9576808b46b356257c7541efd455094048"
+    "surface_digest": "sha256:9628114c748eaaddee508fa8c471a99ff16671e805fa7b23dc9ca78889dcea8f"
   },
   "surface": {
     "cli_leaves": [
@@ -1046,7 +1046,6 @@
       "playbill_set",
       "playbill_settle_prediction",
       "playbill_since",
-      "playbill_sql",
       "playbill_store_body",
       "playbill_submit_approval",
       "playbill_whoami",
@@ -2149,18 +2148,6 @@
         "request_schema_digest": "sha256:23ebcbab3ba6bf0c6a6483bdd6f7435c1c1cfd28f811c65e5dd8679db88d48a7",
         "response_model": "cruxible_client.contracts.sources.SourceCaptureAdmissionResult",
         "response_schema_digest": "sha256:28795931f8093f88ec8e01b381ff997bb5e3786e684c40c6637568b9791fde30"
-      },
-      {
-        "delegate": "cruxible_core.server.routes.playbill.sql_playbill",
-        "facade_operations": [
-          "playbill_sql"
-        ],
-        "method": "POST",
-        "path": "/api/v1/{instance_id}/sql",
-        "request_model": "cruxible_client.contracts.sql_read.SqlReadRequest",
-        "request_schema_digest": "sha256:d4460a24a384ec64e62b5895e43ba3b2b860f4172d0eae342559877c2fea3618",
-        "response_model": "cruxible_client.contracts.sql_read.SqlReadResponse",
-        "response_schema_digest": "sha256:1defad1726a4e4340819521098109edb13e6a88fc7f080e67a7549708f7a7a98"
       },
       {
         "delegate": "cruxible_core.server.routes.playbill.capture_upload_open",

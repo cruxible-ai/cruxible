@@ -343,7 +343,6 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from cruxible_client.authoring.source_file import Sources
     from cruxible_client.authoring.vocabulary_file import Vocabulary
     from cruxible_client.contracts.procedures.authored import ProcedureLimits
-    from cruxible_client.contracts.sql_read import SqlParam, SqlReadResponse
 
 SDK_CONTRACT_SNAPSHOT_DIGEST = AUTHORING_SDK_CONTRACT_SNAPSHOT_DIGEST
 
@@ -4748,45 +4747,6 @@ class Cruxible:
             self._instance_id,
             workspace=self._workspace,
         )
-
-    def sql(
-        self,
-        query: str,
-        params: Sequence[SqlParam] = (),
-        *,
-        limit: int = 200,
-        at: str | None = None,
-        timeout_ms: int = 2000,
-    ) -> SqlReadResponse:
-        """Run one bounded read-only SQL ``SELECT`` over logical projection views.
-
-        Queries ``claims``, ``subjects``, ``claim_types``, ``subject_kinds``,
-        ``pins``, ``sources``, ``capture_contracts``, ``citations`` (C14-redacted
-        when the caller lacks ``cruxible_body_read_restricted``), and per-kind
-        views (``v_<kind>`` or non-colliding ``<kind_with_underscores>``).
-
-        Next: call ``cx.get(Model, id)`` to read full typed fields or provenance.
-        """
-
-        from cruxible_client.contracts.sql_read import SqlReadRequest
-
-        requested_at = at if at is not None else self._read_at(None)
-        at_str = (
-            requested_at.git_oid if isinstance(requested_at, AcceptedCoordinate) else requested_at
-        )
-        req = SqlReadRequest(
-            sql=query,
-            params=tuple(params),
-            limit=limit,
-            at=at_str,
-            timeout_ms=timeout_ms,
-        )
-        result = self._client.sql(self._instance_id, request=req)
-        expected_coord = (
-            requested_at if at is None and isinstance(requested_at, AcceptedCoordinate) else None
-        )
-        self._observe_read(result.coordinate, expected=expected_coord)
-        return result
 
     @overload
     def changes(self, *, because: str, subject: _WriteSubject | None = None) -> WriteBatch: ...

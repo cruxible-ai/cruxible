@@ -244,7 +244,6 @@ from cruxible_core.service.discovery.since import (
     service_playbill_since,
     validate_playbill_since_request,
 )
-from cruxible_core.service.discovery.sql_read import service_playbill_sql
 from cruxible_core.service.evidence.capture_contracts import service_propose_capture_contract
 from cruxible_core.service.evidence.capture_erasure import service_erase_capture
 from cruxible_core.service.evidence.capture_reads import service_read_playbill_capture
@@ -2547,22 +2546,6 @@ def playbill_read_block_sync_backing(
     return service_read_playbill_block_sync_backing(
         get_playbill_manager().get(instance_id),
         request=request,
-    )
-
-
-def playbill_sql(
-    instance_id: str,
-    *,
-    request: contracts.SqlReadRequest,
-) -> contracts.SqlReadResponse:
-    """Answer one bounded read-only SQL query over logical projection views."""
-
-    check_permission("cruxible_read", instance_id=instance_id)
-    can_read_restricted = _permits("cruxible_body_read_restricted", instance_id=instance_id)
-    return service_playbill_sql(
-        get_playbill_manager().get(instance_id),
-        request=request,
-        can_read_restricted=can_read_restricted,
     )
 
 
