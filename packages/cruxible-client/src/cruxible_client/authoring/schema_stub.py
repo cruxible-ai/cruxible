@@ -317,12 +317,19 @@ def render_schema_stub(
 
             if ct.cardinality == "many":
                 plain_expr = f"list[{base_expr}]"
+                patch_expr = plain_expr
                 default_suffix = " = []"
                 has_default = True
-            else:
+            elif ct.predicate in key_preds:
                 plain_expr = base_expr
+                patch_expr = base_expr
                 default_suffix = ""
                 has_default = False
+            else:
+                plain_expr = f"{base_expr} | None"
+                patch_expr = f"{base_expr} | None"
+                default_suffix = " = None"
+                has_default = True
 
             if field_kwargs:
                 imports.add("Annotated")
@@ -335,7 +342,7 @@ def render_schema_stub(
                 (
                     has_default,
                     f"    {attr}: {ann_expr}{default_suffix}",
-                    f"    {attr}: {plain_expr}",
+                    f"    {attr}: {patch_expr}",
                 )
             )
 

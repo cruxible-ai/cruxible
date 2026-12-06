@@ -670,7 +670,17 @@ class Subject(metaclass=_SubjectMeta):
                 )
             kind_name = explicit_kind
         else:
-            kind_name = _camel_to_snake(cls.__name__)
+            inherited_kind = next(
+                (
+                    base.__subject_kind_name__
+                    for base in cls.__mro__[1:]
+                    if base is not Subject
+                    and issubclass(base, Subject)
+                    and base.__subject_kind_name__
+                ),
+                None,
+            )
+            kind_name = inherited_kind or _camel_to_snake(cls.__name__)
         cls.__subject_kind_name__ = kind_name
         cls.__subject_fields_cache__ = None
 
