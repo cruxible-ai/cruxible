@@ -511,80 +511,74 @@ class Tx:
         return label
 
     def _lookup_accepted_kind(self, kind: str) -> OrientSubjectKind | None:
-        if kind in self._accepted_kinds:
-            return self._accepted_kinds[kind]
-        from cruxible_client.contracts.get_reads import GetBatchRequest
+        return self._load_accepted_kinds((kind,)).get(kind)
+
+    def _load_accepted_kinds(self, wanted_kinds: Iterable[str]) -> dict[str, OrientSubjectKind]:
+        from cruxible_client.contracts.get_reads import GET_BATCH_MAX_REFS, GetBatchRequest
         from cruxible_client.contracts.subject_kinds import SubjectKind
 
-        try:
+        ordered = list(dict.fromkeys(wanted_kinds))
+        uncached = [kind for kind in ordered if kind not in self._accepted_kinds]
+        for start in range(0, len(uncached), GET_BATCH_MAX_REFS):
+            chunk = uncached[start : start + GET_BATCH_MAX_REFS]
+            chunk_set = set(chunk)
             batch = self._cx._client.get_batch(
                 self._cx._instance_id,
                 request=GetBatchRequest(
-                    refs=(f"SubjectKind:{kind}",),
+                    refs=tuple(f"SubjectKind:{kind}" for kind in chunk),
                     detail="proof",
                     surface="sdk",
                     subject_suggestions=False,
+                    allow_missing=True,
                 ),
             )
-        except (ReadRefusalError, CruxibleError) as exc:
-            if getattr(exc, "error_code", None) == "cruxible.get.ref_not_found":
-                self._accepted_kinds[kind] = None
-                return None
-            raise
-        got = batch.results[0] if batch.results else None
-        proof = None if got is None else got.proof
-        if isinstance(proof, Mapping) and isinstance(proof.get("envelope"), Mapping):
-            sk = SubjectKind.model_validate(proof["envelope"])
-            if sk.identity.name != kind:
-                self._accepted_kinds[kind] = None
-                return None
-            rule = sk.identity_rule
-            info = OrientSubjectKind(
-                kind=kind,
-                rule="minted" if rule.rule == "minted" else "keys",
-                keys=tuple(getattr(rule, "keys", ()) or ()),
-            )
-            self._accepted_kinds[kind] = info
-            return info
-        self._accepted_kinds[kind] = None
-        return None
-
-    def _load_accepted_kinds(self, wanted_kinds: Iterable[str]) -> dict[str, OrientSubjectKind]:
-        out: dict[str, OrientSubjectKind] = {}
-        for kind in dict.fromkeys(wanted_kinds):
-            info = self._lookup_accepted_kind(kind)
-            if info is not None:
-                out[kind] = info
-        return out
+            for got in batch.results:
+                proof = got.proof
+                if isinstance(proof, Mapping) and isinstance(proof.get("envelope"), Mapping):
+                    sk = SubjectKind.model_validate(proof["envelope"])
+                    name = sk.identity.name
+                    if name in chunk_set:
+                        rule = sk.identity_rule
+                        self._accepted_kinds[name] = OrientSubjectKind(
+                            kind=name,
+                            rule="minted" if rule.rule == "minted" else "keys",
+                            keys=tuple(getattr(rule, "keys", ()) or ()),
+                        )
+            for kind in chunk:
+                self._accepted_kinds.setdefault(kind, None)
+        return {
+            kind: info for kind in ordered if (info := self._accepted_kinds.get(kind)) is not None
+        }
 
     def _load_accepted_claim_types(self, wanted_predicates: Iterable[str]) -> dict[str, ClaimType]:
-        from cruxible_client.contracts.get_reads import GetBatchRequest
+        from cruxible_client.contracts.get_reads import GET_BATCH_MAX_REFS, GetBatchRequest
 
-        for pred in sorted(set(wanted_predicates)):
-            if pred in self._accepted_claim_types:
-                continue
-            try:
-                batch = self._cx._client.get_batch(
-                    self._cx._instance_id,
-                    request=GetBatchRequest(
-                        refs=(f"ClaimType:{pred}",),
-                        detail="proof",
-                        surface="sdk",
-                        subject_suggestions=False,
-                    ),
-                )
-            except (ReadRefusalError, CruxibleError) as exc:
-                if getattr(exc, "error_code", None) == "cruxible.get.ref_not_found":
-                    self._accepted_claim_types[pred] = None
-                    continue
-                raise
-            got = batch.results[0] if batch.results else None
-            proof = None if got is None else got.proof
-            if isinstance(proof, Mapping) and isinstance(proof.get("envelope"), Mapping):
-                ct = ClaimType.model_validate(proof["envelope"])
-                self._accepted_claim_types[pred] = ct if ct.predicate == pred else None
-            else:
-                self._accepted_claim_types[pred] = None
+        uncached = [
+            pred
+            for pred in sorted(set(wanted_predicates))
+            if pred not in self._accepted_claim_types
+        ]
+        for start in range(0, len(uncached), GET_BATCH_MAX_REFS):
+            chunk = uncached[start : start + GET_BATCH_MAX_REFS]
+            chunk_set = set(chunk)
+            batch = self._cx._client.get_batch(
+                self._cx._instance_id,
+                request=GetBatchRequest(
+                    refs=tuple(f"ClaimType:{pred}" for pred in chunk),
+                    detail="proof",
+                    surface="sdk",
+                    subject_suggestions=False,
+                    allow_missing=True,
+                ),
+            )
+            for got in batch.results:
+                proof = got.proof
+                if isinstance(proof, Mapping) and isinstance(proof.get("envelope"), Mapping):
+                    ct = ClaimType.model_validate(proof["envelope"])
+                    if ct.predicate in chunk_set:
+                        self._accepted_claim_types[ct.predicate] = ct
+            for pred in chunk:
+                self._accepted_claim_types.setdefault(pred, None)
         return {k: v for k, v in self._accepted_claim_types.items() if v is not None}
 
     def _kind_info(self, kind: str) -> OrientSubjectKind | None:
