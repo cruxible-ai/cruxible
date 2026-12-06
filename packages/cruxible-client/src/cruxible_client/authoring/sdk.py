@@ -2053,6 +2053,94 @@ class ChangeSetDraft:
         )
         return self
 
+    def merge(
+        self,
+        *others: ChangeSetDraft,
+        rationale: str | None = None,
+    ) -> ChangeSetDraft:
+        """Return a new ChangeSetDraft combining this draft's members with ``others``.
+
+        Pure and non-mutating: neither ``self`` nor any draft in ``others`` is
+        modified. All drafts must target the same instance and base coordinate.
+        Identical duplicate members (same semantic identity and identical payload)
+        are deduplicated; conflicting payloads for the same semantic identity raise
+        ``ValueError``.
+
+        When ``rationale`` is omitted, keeps distinct non-empty rationales across
+        ``(self, *others)`` joined by ``"; "`` (or ``None`` if none are set).
+
+        Next: add more members, ``.prepare()``, or ``.submit()``.
+        """
+
+        base_instance = getattr(self._playbill, "_instance_id", None)
+        base_coord = getattr(self._playbill, "_coordinate", None)
+        for other in others:
+            if not isinstance(other, ChangeSetDraft):
+                raise TypeError(
+                    f"merge() expects ChangeSetDraft instances, got {type(other).__name__}"
+                )
+            other_instance = getattr(other._playbill, "_instance_id", None)
+            if base_instance != other_instance:
+                raise ValueError(
+                    "cannot merge ChangeSetDrafts from different instances "
+                    f"({base_instance!r} vs {other_instance!r})"
+                )
+            other_coord = getattr(other._playbill, "_coordinate", None)
+            if base_coord != other_coord:
+                base_oid = None if base_coord is None else base_coord.git_oid
+                other_oid = None if other_coord is None else other_coord.git_oid
+                raise ValueError(
+                    "cannot merge ChangeSetDrafts from different base coordinates "
+                    f"({base_oid!r} vs {other_oid!r}); open both from the same coordinate"
+                )
+
+        merged_members: list[_ChangeSetMember] = []
+        seen_by_identity: dict[str, _ChangeSetMember] = {}
+        merged_keys: dict[str, list[str]] = {}
+        rationales: list[str] = []
+
+        for draft in (self, *others):
+            if draft.rationale and draft.rationale not in rationales:
+                rationales.append(draft.rationale)
+            for member in draft._members:
+                identity = authoring_member_identity(member.payload)
+                existing = seen_by_identity.get(identity)
+                if existing is not None:
+                    if existing.payload == member.payload:
+                        continue
+                    raise ValueError(
+                        f"cannot merge conflicting members for {identity!r} in ChangeSetDraft"
+                    )
+                copied = _ChangeSetMember(
+                    payload=member.payload,
+                    expectations=member.expectations,
+                    source_map=member.source_map,
+                    decisions=dict(member.decisions),
+                    procedure_spec=member.procedure_spec,
+                )
+                seen_by_identity[identity] = copied
+                merged_members.append(copied)
+            for kind, preds in draft._keys.items():
+                dest = merged_keys.setdefault(kind, [])
+                for pred in preds:
+                    if pred not in dest:
+                        dest.append(pred)
+
+        merged_rationale: str | None
+        if rationale is not None:
+            merged_rationale = rationale
+        elif rationales:
+            merged_rationale = "; ".join(rationales)
+        else:
+            merged_rationale = None
+
+        return ChangeSetDraft(
+            _playbill=self._playbill,
+            rationale=merged_rationale,
+            _members=merged_members,
+            _keys=merged_keys,
+        )
+
     def _member(self, payload: AuthoringChangeSetMember, decisions: dict[str, object]) -> None:
         """Stage one member already lowered elsewhere (the vocabulary file's apply)."""
 

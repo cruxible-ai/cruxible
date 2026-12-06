@@ -61,6 +61,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "CaptureRef": ("cruxible_client.authoring.sdk_types", "CaptureRef"),
     "CaptureView": ("cruxible_client.authoring.sdk_types", "CaptureView"),
     "Cardinality": ("cruxible_client.authoring.sdk_types", "Cardinality"),
+    "ChangeSetDraft": ("cruxible_client.authoring.sdk", "ChangeSetDraft"),
     "ClaimAdmissionPolicy": ("cruxible_client.contracts.policies", "ClaimAdmissionPolicy"),
     "ClaimAttestationSigner": ("cruxible_client.authoring.attestations", "ClaimAttestationSigner"),
     "ClaimRef": ("cruxible_client.authoring.sdk_types", "ClaimRef"),
