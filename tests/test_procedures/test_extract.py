@@ -779,8 +779,28 @@ def test_a_changed_enum_membership_is_another_row_derivation() -> None:
     assert rows[0] != rows[1]
 
 
-def test_many_list_extraction_validates_elements_and_keeps_keys_scalar() -> None:
-    """Record fields allow lists of valid scalars for cardinality=many; invalid elements refuse."""
+def test_many_list_extraction_requires_declared_list_type_and_keeps_scalars_strict() -> None:
+    """Scalar fields reject lists; declared list<T> fields validate elements strictly."""
+    # Scalar contract field strictly rejects list inputs (no silent list acceptance).
+    scalar_outcome = _run(_catalog(_entry("CVE-2026-0001", vendorProject=["a", "b"])))
+    scalar_field = scalar_outcome.records[0].fields["vendor_project"]
+    assert isinstance(scalar_field, FieldInvalid)
+    assert scalar_field.problem.code == "type_mismatch"
+
+    # Declared list<string> contract validates elements, allows [], rejects bad items & scalars.
+    list_row = validate_contract(
+        {
+            "name": "security.kev-entry-list",
+            "version": 1,
+            "fields": {
+                "date_added": "date?",
+                "due_date": "date?",
+                "ransomware_use": "enum_of security.vulnerability.kev_ransomware_use?",
+                "vendor_project": "list<string>{max_items: 100}",
+            },
+        }
+    )
+    list_node = _node(row={"name": "security.kev-entry-list", "version": 1})
     content = _catalog(
         _entry("CVE-2026-0001", vendorProject=["itsdangerous", "jinja2"]),
         _entry("CVE-2026-0002", vendorProject=[]),
@@ -788,7 +808,14 @@ def test_many_list_extraction_validates_elements_and_keeps_keys_scalar() -> None
         _entry("CVE-2026-0004", vendorProject="single"),
         _entry("CVE-2026-0005", vendorProject={"bad": "object"}),
     )
-    outcome = _run(content)
+    outcome = run_extract(
+        list_node,
+        capture_digest="sha256:" + __import__("hashlib").sha256(content).hexdigest(),
+        content=content,
+        decoding=JSON,
+        row=list_row,
+        enums=_enums,
+    )
     by_id = {record.key["cve_id"]: record.fields["vendor_project"] for record in outcome.records}
 
     list_val = by_id["CVE-2026-0001"]
@@ -804,9 +831,9 @@ def test_many_list_extraction_validates_elements_and_keeps_keys_scalar() -> None
     assert bad_elem.problem.code == "type_mismatch"
     assert bad_elem.problem.field == "vendor_project[1]"
 
-    scalar_val = by_id["CVE-2026-0004"]
-    assert isinstance(scalar_val, FieldPresent)
-    assert scalar_val.value == "single"
+    bad_scalar = by_id["CVE-2026-0004"]
+    assert isinstance(bad_scalar, FieldInvalid)
+    assert bad_scalar.problem.code == "type_mismatch"
 
     bad_non_list = by_id["CVE-2026-0005"]
     assert isinstance(bad_non_list, FieldInvalid)

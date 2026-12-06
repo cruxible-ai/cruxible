@@ -67,7 +67,6 @@ from cruxible_core.procedures.claims_units import (
     same_value,
     slot_unit_holders,
     unit_holders,
-    unit_key,
 )
 from cruxible_core.procedures.extract import (
     extract_specs,
@@ -101,64 +100,6 @@ class ExpandedClaims:
     #: The items whose Subject the run creates: identified by key reference
     #: here, finalized from delivery's lowering (D-R37 g fix 3).
     creations: tuple[CreationIdentity, ...] = ()
-
-
-class _AbsenceListContextProxy:
-    """Filter held claims whose units were already emitted by a many-valued list field."""
-
-    def __init__(
-        self,
-        inner: ClaimsContext,
-        present_units: Mapping[tuple[str, str, bytes], tuple[Any, set[bytes]]],
-    ) -> None:
-        self._inner = inner
-        self._present_units = present_units
-
-    def _filter_slot(
-        self, subject: Any, predicate: str, qualifier: Any, claims: Sequence[ClaimArtifact]
-    ) -> tuple[ClaimArtifact, ...]:
-        entry = self._present_units.get(
-            (subject.artifact_path, predicate, canonical_bytes(qualifier))
-        )
-        if entry is None:
-            return tuple(claims)
-        ct, units = entry
-        kept: list[ClaimArtifact] = []
-        for claim in claims:
-            if ct.inverse is not None:
-                claim_unit = unit_key(claim.statement.object, ct, self._inner)
-            else:
-                claim_unit = canonical_bytes(claim.statement.object.model_dump(mode="json"))
-            if claim_unit not in units:
-                kept.append(claim)
-        return tuple(kept)
-
-    def slot(self, subject: Any, predicate: str, qualifier: Any) -> tuple[ClaimArtifact, ...]:
-        return self._filter_slot(
-            subject, predicate, qualifier, self._inner.slot(subject, predicate, qualifier)
-        )
-
-    def slots(self, subject: Any, predicate: str) -> tuple[ClaimArtifact, ...]:
-        raw = self._inner.slots(subject, predicate)
-        kept: list[ClaimArtifact] = []
-        for claim in raw:
-            entry = self._present_units.get(
-                (subject.artifact_path, predicate, canonical_bytes(claim.statement.qualifier))
-            )
-            if entry is None:
-                kept.append(claim)
-                continue
-            ct, units = entry
-            if ct.inverse is not None:
-                claim_unit = unit_key(claim.statement.object, ct, self._inner)
-            else:
-                claim_unit = canonical_bytes(claim.statement.object.model_dump(mode="json"))
-            if claim_unit not in units:
-                kept.append(claim)
-        return tuple(kept)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
 
 
 def listed_capture_members(
@@ -505,9 +446,6 @@ def expand_claims(
 
             within_paths = {path_of(item) for item in within}
 
-        many_list_slots: dict[tuple[str, str, bytes], tuple[Any, set[bytes]]] = {}
-        many_list_invalid_records: set[tuple[str, str]] = set()
-        many_list_value_templates: dict[str, str] = {}
         for row_index, (row, own_tokens) in enumerate(zip(rows, row_tokens, strict=True)):
             record = _record(row, row_index, "claims")
             if (
@@ -644,7 +582,6 @@ def expand_claims(
                     continue
                 items_to_emit: list[tuple[Any, dict[str, Any], ValueTarget | None]] = []
                 if is_many_list:
-                    many_list_value_templates[str(mapping.value)] = mapping.when_absent
                     deduped: list[tuple[Any, dict[str, Any], ValueTarget | None, bytes]] = []
                     seen_elem_keys: set[bytes] = set()
                     elem_failed = False
@@ -698,10 +635,6 @@ def expand_claims(
                         seen_elem_keys.add(dedupe_key)
                         deduped.append((elem_value, elem_obj, elem_target, dedupe_key))
                     if elem_failed:
-                        if isinstance(record, Mapping) and isinstance(record.get("record"), str):
-                            many_list_invalid_records.add(
-                                (str(mapping.value), str(record["record"]))
-                            )
                         continue
                     deduped.sort(key=lambda item: item[3])
                     items_to_emit = [(v, o, t) for v, o, t, _k in deduped]
@@ -783,19 +716,6 @@ def expand_claims(
                 if len(times) != 2:
                     continue
                 period = (times[0], times[1])
-                if is_many_list and subject is not None:
-                    slot_units_set = many_list_slots.setdefault(
-                        (subject.artifact_path, ct.predicate, canonical_bytes(qualifier)),
-                        (ct, set()),
-                    )[1]
-                    for _elem_v, elem_o, _elem_t in items_to_emit:
-                        if ct.inverse is not None:
-                            try:
-                                slot_units_set.add(unit_key(elem_o, ct, context))
-                            except ClaimUnitUnresolved:
-                                pass
-                        else:
-                            slot_units_set.add(canonical_bytes(elem_o))
                 if not items_to_emit:
                     continue
                 for elem_pos, (item_value, item_obj, item_target) in enumerate(items_to_emit):
@@ -1271,50 +1191,6 @@ def expand_claims(
                 subject=group.subject,
                 claims=group.claims,
             )
-            absence_context: Any = (
-                _AbsenceListContextProxy(context, many_list_slots) if many_list_slots else context
-            )
-            absence_resolve: Any = resolve
-            if many_list_value_templates or many_list_invalid_records:
-                templates_snapshot = dict(many_list_value_templates)
-                invalid_snapshot = set(many_list_invalid_records)
-
-                def _absence_resolve(
-                    template: object,
-                    item: CanonicalValue | None = None,
-                ) -> Any:
-                    got = resolve(template, item)
-                    if item is None or not isinstance(template, str):
-                        return got
-                    if (
-                        isinstance(item, Mapping)
-                        and isinstance(item.get("record"), str)
-                        and (template, str(item["record"])) in invalid_snapshot
-                    ):
-                        return {"tag": "invalid", "problem": {"code": "type_mismatch"}}
-                    when_absent = templates_snapshot.get(template)
-                    if when_absent is None:
-                        return got
-                    if (
-                        isinstance(got, dict)
-                        and got.get("tag") == "present"
-                        and isinstance(got.get("value"), list)
-                    ):
-                        raw_list = got["value"]
-                        if when_absent == "inverse" and raw_list:
-                            return {
-                                "tag": "present",
-                                "value": raw_list[0],
-                                "at": got.get("at", ""),
-                            }
-                        return {"tag": "absent"}
-                    if isinstance(got, list):
-                        if when_absent == "inverse" and got:
-                            return got[0]
-                        return {"tag": "absent"}
-                    return got
-
-                absence_resolve = _absence_resolve
             try:
                 append_absence(
                     group_view,
@@ -1322,8 +1198,8 @@ def expand_claims(
                     executor=executor,
                     admission=admission,
                     state=state,
-                    context=absence_context,
-                    resolve=absence_resolve,
+                    context=context,
+                    resolve=resolve,
                     values=values,
                     tokens=tokens,
                     evidence=evidence,

@@ -716,8 +716,17 @@ class PipelineDraft:
         # 1. Row Contracts (non-key emitted fields only) + derived CaptureContract layout.
         record_set_entries: list[tuple[str, str]] = []
         layout_records: dict[str, Any] = {}
+        from cruxible_client.contracts.shapes import MAX_LIST_ITEMS
+
         for rec_name, target in self.outputs:
-            row_fields = {f.row_field: f.value_type for f in target.fields}
+            row_fields = {
+                f.row_field: (
+                    f"list<{f.value_type}>{{max_items: {MAX_LIST_ITEMS}}}"
+                    if f.cardinality == "many" and not f.value_type.startswith("list<")
+                    else f.value_type
+                )
+                for f in target.fields
+            }
             row_contract_name = f"{self.name}.{rec_name}.row"
             row_ver, should_author = self._resolve_contract_version(
                 reader, row_contract_name, row_fields

@@ -614,17 +614,20 @@ def _check(
     return ("invalid", problem.code, problem.field, problem.lexeme)
 
 
-def _type_scalar_value(
+def _type_value(
     lexeme: object,
     declared: ExtractField,
     field_type: FieldType,
     *,
     name: str,
     at: str,
+    required: bool,
     enums: EnumResolver | None,
     resolve: Callable[[ContractRef], Contract | None] | None,
     keys: KeyCanonicalizer | None = None,
 ) -> Held:
+    if lexeme is _MISSING or lexeme is None or lexeme == "" and declared.parse is not None:
+        return _bad("absent_required", name) if required else _ABSENT
     value = _parsed(lexeme, declared.parse)
     if declared.project == "utc_date" and value is not _UNPARSEABLE:
         # _parsed(datetime) returns canonical UTC text, not a datetime object.
@@ -642,52 +645,6 @@ def _type_scalar_value(
         return _bad("type_mismatch", name, lexeme)
     value = _canonicalized(_drop_nulls(value), field_type, declared.canonicalize, enums)
     return _check(value, field_type, at=at, field=name, resolve=resolve, enums=enums, keys=keys)
-
-
-def _type_value(
-    lexeme: object,
-    declared: ExtractField,
-    field_type: FieldType,
-    *,
-    name: str,
-    at: str,
-    required: bool,
-    enums: EnumResolver | None,
-    resolve: Callable[[ContractRef], Contract | None] | None,
-    keys: KeyCanonicalizer | None = None,
-    allow_many: bool = False,
-) -> Held:
-    if lexeme is _MISSING or lexeme is None or lexeme == "" and declared.parse is not None:
-        return _bad("absent_required", name) if required else _ABSENT
-    if allow_many and isinstance(lexeme, list) and not isinstance(field_type, ListType):
-        items: list[object] = []
-        for index, member in enumerate(lexeme):
-            if member is None or (member == "" and declared.parse is not None):
-                return _bad("type_mismatch", f"{name}[{index}]", member)
-            checked = _type_scalar_value(
-                member,
-                declared,
-                field_type,
-                name=f"{name}[{index}]",
-                at=f"{at}/{index}",
-                enums=enums,
-                resolve=resolve,
-                keys=keys,
-            )
-            if checked[0] == "invalid":
-                return checked
-            items.append(checked[1])
-        return ("present", items, at)
-    return _type_scalar_value(
-        lexeme,
-        declared,
-        field_type,
-        name=name,
-        at=at,
-        enums=enums,
-        resolve=resolve,
-        keys=keys,
-    )
 
 
 def held_result(held: Held) -> FieldResult:
@@ -1419,7 +1376,6 @@ def run_extract(
                         enums=enums,
                         resolve=resolve,
                         keys=typing.keys,
-                        allow_many=True,
                     ),
                 )
             else:

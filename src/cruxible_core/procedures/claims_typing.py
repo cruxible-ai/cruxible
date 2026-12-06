@@ -324,7 +324,14 @@ def validate_claims_templates(
         return None
 
     def check(
-        value: object, expected: FieldType, each: object, label: str, slot: str, element: str
+        value: object,
+        expected: FieldType,
+        each: object,
+        label: str,
+        slot: str,
+        element: str,
+        *,
+        allow_list: bool = False,
     ) -> None:
         """Type one template against its slot: ``slot`` names it as the author reads it."""
 
@@ -342,7 +349,15 @@ def validate_claims_templates(
                             f"under {suggested}"
                         )
                 raise refused("value type is unknown; declare an explicit typed shape cast")
-            if not assignable(normalized(actual), normalized(expected)):
+            actual_norm = normalized(actual)
+            expected_norm = normalized(expected)
+            is_assignable = assignable(actual_norm, expected_norm) or (
+                allow_list
+                and isinstance(actual_norm, ListType)
+                and not isinstance(expected_norm, ListType)
+                and assignable(actual_norm.item, expected_norm)
+            )
+            if not is_assignable:
                 hint = (
                     "; read the date into a datetime field with "
                     "parse: date, project: utc_start_of_day"
@@ -429,7 +444,7 @@ def _validate_claims_node(
     node: ClaimsNode,
     aliases: Mapping[str | None, object],
     source: Callable[[str, str], Any],
-    check: Callable[[object, FieldType, object, str, str, str], None],
+    check: Callable[..., None],
 ) -> None:
     """One claims step's subject key and Claim templates, across every target group."""
 
@@ -442,7 +457,7 @@ def _validate_claims_group(
     group: ClaimsTargetGroup,
     aliases: Mapping[str | None, object],
     source: Callable[[str, str], Any],
-    check: Callable[[object, FieldType, object, str, str, str], None],
+    check: Callable[..., None],
     *,
     prefix: str = "",
 ) -> None:
@@ -516,6 +531,7 @@ def _validate_claims_group(
             f"{at} {ct.predicate}",
             f"the value of ClaimType {ct.predicate}",
             f"{at}.value",
+            allow_list=(ct.cardinality == "many"),
         )
         for name, template in (
             ("qualifier", mapping.qualifier),

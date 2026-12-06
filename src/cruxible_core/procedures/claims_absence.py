@@ -18,7 +18,7 @@ from cruxible_client.contracts.errors import ExecutionError
 from cruxible_client.contracts.procedures.claims import ClaimsExpectByEnd
 from cruxible_client.contracts.procedures.layout_extract import LayoutExtractNode
 from cruxible_client.contracts.semantic import SemanticAddress
-from cruxible_client.contracts.shapes import SubjectType
+from cruxible_client.contracts.shapes import ListType, SubjectType
 from cruxible_core.procedures.claims_changes import (
     CoreClaimChange,
     CoreReobservationChange,
@@ -491,7 +491,19 @@ def append_absence(
                         field_absent = True
                     else:
                         trusted = isinstance(raw, dict) and raw.get("tag") == "present"
-                        present_values.append((raw.get("value") if trusted else raw, trusted))
+                        raw_val = raw.get("value") if trusted else raw
+                        if (
+                            ct.cardinality == "many"
+                            and isinstance(raw_val, list)
+                            and not isinstance(ct.value, ListType)
+                        ):
+                            if not raw_val:
+                                field_absent = True
+                            else:
+                                for elem in raw_val:
+                                    present_values.append((elem, trusted))
+                        else:
+                            present_values.append((raw_val, trusted))
                 if not suppressed:
                     # Presence comes from the enumeration, independent of for_each,
                     # within, write admission, metadata and per-value completeness.
