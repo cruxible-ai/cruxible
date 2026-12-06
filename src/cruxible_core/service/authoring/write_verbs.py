@@ -484,6 +484,8 @@ def _render_retained_rebind(
         mcp_ev: dict[str, Any] = {"kind": "file", "file": evidence.file}
         if evidence.lines is not None:
             mcp_ev["lines"] = [evidence.lines[0], evidence.lines[1]]
+        elif evidence.whole:
+            mcp_ev["whole"] = True
         change: dict[str, Any] = {
             "op": "rebind",
             "target": claim_id,

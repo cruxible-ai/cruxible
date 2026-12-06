@@ -90,12 +90,38 @@ def test_cite_external_file_and_snapshot_options(tmp_path: Path) -> None:
     assert ev_ext_lines.replace is True
     assert ev_ext_lines.whole is False
 
-    # Bare workspace file with no selector defaults to whole snapshot
+    # Bare workspace file and whole=True workspace file stay FileEvidence (WorkspaceSourceSpec)
     inside = ws / "report.pdf"
     inside.write_bytes(b"%PDF-1.7\n")
     ev_whole = cite("report.pdf").resolve(workspace=ws)
-    assert isinstance(ev_whole, SnapshotEvidence)
+    assert isinstance(ev_whole, FileEvidence)
+    assert ev_whole.file == "report.pdf"
     assert ev_whole.whole is True
+
+    feed = ws / "compliance_feeds" / "tick_10.json"
+    feed.parent.mkdir()
+    feed.write_text('{"tick": 10, "status": "ok"}\n', encoding="utf-8")
+    ev_bare_ws = cite("compliance_feeds/tick_10.json").resolve(workspace=ws)
+    assert isinstance(ev_bare_ws, FileEvidence)
+    assert ev_bare_ws.file == "compliance_feeds/tick_10.json"
+    assert ev_bare_ws.whole is True
+
+    ev_whole_ws = cite("compliance_feeds/tick_10.json", whole=True).resolve(workspace=ws)
+    assert isinstance(ev_whole_ws, FileEvidence)
+    assert ev_whole_ws.file == "compliance_feeds/tick_10.json"
+    assert ev_whole_ws.whole is True
+
+    # Absolute path inside workspace preserves repo-relative path without leaking host paths
+    ev_abs_ws = cite(feed).resolve(workspace=ws)
+    assert isinstance(ev_abs_ws, FileEvidence)
+    assert ev_abs_ws.file == "compliance_feeds/tick_10.json"
+    assert ev_abs_ws.whole is True
+
+    # Explicit snapshot=True forces a CAS snapshot even for a workspace file
+    ev_forced_snap = cite("report.pdf", snapshot=True).resolve(workspace=ws)
+    assert isinstance(ev_forced_snap, SnapshotEvidence)
+    assert ev_forced_snap.snapshot == str(inside.resolve())
+    assert ev_forced_snap.whole is True
 
     # Existing registered snapshot source id
     ev_sid = cite("advisory-2026").resolve(workspace=ws)
@@ -134,5 +160,20 @@ def test_cite_rejects_conflicting_selectors() -> None:
         cite("a.md", whole=True, lines=1)
     with pytest.raises(ValueError, match="Capture citation"):
         cite("CAP-0123456789ab", whole=True)
+    with pytest.raises(ValueError, match="Capture citation"):
+        cite("CAP-0123456789ab", snapshot=True)
     with pytest.raises(ValueError, match="end must be >= start"):
         cite("a.md:5-2")
+
+
+def test_file_evidence_whole_flag_validation() -> None:
+    ev = FileEvidence(file="compliance_feeds/tick_10.json", whole=True)
+    assert ev.whole is True
+    assert ev.path == "compliance_feeds/tick_10.json"
+    assert ev.model_dump(mode="json")["whole"] is True
+    assert "whole" not in FileEvidence.from_lines("docs/a.md", 1, 2).model_dump(mode="json")
+
+    with pytest.raises(ValueError, match="whole=True"):
+        FileEvidence.model_validate({"file": "docs/a.md#anchor", "whole": True})
+    with pytest.raises(ValueError, match="whole=True"):
+        FileEvidence.model_validate({"file": "docs/a.md", "lines": (1, 2), "whole": True})

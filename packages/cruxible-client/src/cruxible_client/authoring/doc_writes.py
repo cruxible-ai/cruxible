@@ -38,7 +38,12 @@ from cruxible_client.authoring.source_file import (
     read_governed_sources,
     resolve_workspace_source_path,
 )
-from cruxible_client.contracts.authoring.models import WorkingDigestCoordinate
+from cruxible_client.contracts.authoring.models import (
+    WorkingAnchorWindow,
+    WorkingDigestCoordinate,
+    WorkingSelectionObservation,
+)
+from cruxible_client.contracts.captures import FOREIGN_SOURCE_MAX_BYTES
 from cruxible_client.contracts.declared_blocks import (
     declares_projection_block,
     stamped_projection_windows,
@@ -878,6 +883,42 @@ def _write_workspace(
                             "file": state.source_id,
                         }
                     )
+                if ev.whole:
+                    content = state.current
+                    if not content:
+                        raise DocSectionError(
+                            "file_empty",
+                            f"{cited} is empty; a whole-file citation requires at least one byte.",
+                            repair="Cite a non-empty workspace file",
+                        )
+                    if len(content) > FOREIGN_SOURCE_MAX_BYTES:
+                        raise DocSectionError(
+                            "file_too_large",
+                            f"{cited} is {len(content)} bytes, which exceeds the "
+                            f"{FOREIGN_SOURCE_MAX_BYTES}-byte workspace citation budget.",
+                            repair=(
+                                "Cite a line range, anchor, or section, or pass "
+                                "snapshot=True for a CAS snapshot"
+                            ),
+                        )
+                    digest = "sha256:" + hashlib.sha256(content).hexdigest()
+                    observation = WorkingSelectionObservation(
+                        source_id=state.source_id,
+                        coordinate=WorkingDigestCoordinate(
+                            source_content_digest=digest,
+                            source_byte_length=len(content),
+                        ),
+                        source_content_base64=source_content_for_observation(content),
+                        selected_content_base64=base64.b64encode(content).decode("ascii"),
+                        selected_bytes_digest=digest,
+                        selector=WorkingAnchorWindow(
+                            anchor="(whole file)",
+                            start_byte=0,
+                            end_byte=len(content),
+                            observed_occurrence_count=1,
+                        ),
+                    )
+                    return ev.model_copy(update={"observation": observation})
                 if ev.lines is not None:
                     start, end = ev.lines
                     try:
