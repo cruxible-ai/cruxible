@@ -24,6 +24,7 @@ from tests.test_server.test_playbill_sdk_write import _sdk
 
 from cruxible_client.advanced import (
     FileEvidence,
+    SectionEvidence,
     SnapshotEvidence,
     SourceFileError,
     WorkspaceSourceSpec,
@@ -457,3 +458,132 @@ def test_floor_sources_ledger_index_local_aliases_and_git_exclude(
     ledger_after = ledger_path.read_text(encoding="utf-8")
     assert "ext-jira" not in ledger_after
     assert "partner-spec\t-\tworkspace:partner:spec.md" in ledger_after
+
+
+def test_dry_run_mixed_snapshot_and_foreign_source_same_unuploaded_file(
+    playbill_http: tuple[Any, str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dry-run tx citing one un-uploaded workspace file as Snapshot + File + Section succeeds."""
+
+    from cruxible_client.contracts.errors import CasError
+    from cruxible_core.storage.cas import BodyAccessContext, DryRunBodyStore
+
+    cx, instance, workspace = _context(playbill_http, tmp_path)
+
+    shared_file = workspace / "shared.md"
+    shared_text = "# Policy\n\n## Quota\nLimit is 42 req/s.\n\n## Notes\nFooter.\n"
+    shared_file.write_text(shared_text, encoding="utf-8")
+    shared_bytes = shared_file.read_bytes()
+    shared_digest = "sha256:" + hashlib.sha256(shared_bytes).hexdigest()
+
+    base_store = instance.body_store()
+    assert not base_store.verify(shared_digest)
+
+    damaged_calls: list[tuple[str, str]] = []
+    orig_damaged = base_store._damaged
+
+    def _spy_damaged(digest: str, state: Any) -> None:
+        damaged_calls.append((digest, str(state)))
+        orig_damaged(digest, state)
+
+    monkeypatch.setattr(base_store, "_damaged", _spy_damaged)
+
+    # Unit check on DryRunBodyStore: virtual_byte_length is virtual-only and
+    # read does not call _damaged.
+    dry_store = DryRunBodyStore(
+        base_store,
+        {},
+        virtual_sizes={shared_digest: len(shared_bytes)},
+    )
+    assert dry_store.virtual_byte_length(shared_digest) == len(shared_bytes)
+    with pytest.raises(CasError, match="CAS object is missing"):
+        dry_store.read(
+            shared_digest,
+            access=BodyAccessContext(principal_id="test", can_read_body=True),
+        )
+    assert damaged_calls == []
+
+    # Once held in memory, virtual_byte_length returns None and read returns the held bytes.
+    dry_store_held = DryRunBodyStore(
+        base_store,
+        {shared_digest: shared_bytes},
+        virtual_sizes={shared_digest: len(shared_bytes)},
+    )
+    assert dry_store_held.virtual_byte_length(shared_digest) is None
+    assert (
+        dry_store_held.read(
+            shared_digest,
+            access=BodyAccessContext(principal_id="test", can_read_body=True),
+        )
+        == shared_bytes
+    )
+
+    # End-to-end dry_run=True transaction mixing SnapshotEvidence (whole),
+    # FileEvidence, and SectionEvidence for the same un-uploaded workspace file.
+    before_head = instance.accepted_coordinate().git_oid
+    with cx.tx(because="Preview mixed snapshot and foreign citations", dry_run=True) as dry_tx:
+        dry_tx.update_raw(
+            KIND,
+            "wi-1",
+            evidence_note="42 req/s whole snapshot",
+            cite=cx.snapshot(shared_file),
+        )
+        dry_tx.update_raw(
+            KIND,
+            "wi-2",
+            evidence_note="42 req/s file citation",
+            cite=FileEvidence(file="shared.md#Limit is 42 req/s."),
+        )
+        dry_tx.update_raw(
+            KIND,
+            "wi-2",
+            status="ready",
+            cite=SectionEvidence(file="shared.md", section=("Policy", "Quota")),
+        )
+    assert dry_tx.receipt is not None
+    assert dry_tx.receipt.status == "would_accept", dry_tx.receipt
+    assert damaged_calls == []
+    assert not base_store.verify(shared_digest)
+    assert instance.accepted_coordinate().git_oid == before_head
+    damaged_calls.clear()
+
+    # Also verify accept="never" previews cleanly as would_await_approval.
+    with cx.tx(
+        because="Preview mixed citations awaiting approval",
+        dry_run=True,
+        accept="never",
+    ) as dry_prop:
+        dry_prop.update_raw(
+            KIND,
+            "wi-1",
+            evidence_note="42 req/s snapshot proposal",
+            cite=cx.snapshot(shared_file),
+        )
+        dry_prop.update_raw(
+            KIND,
+            "wi-2",
+            evidence_note="42 req/s file proposal",
+            cite=FileEvidence(file="shared.md#Limit is 42 req/s."),
+        )
+    assert dry_prop.receipt is not None
+    assert dry_prop.receipt.status == "would_await_approval", dry_prop.receipt
+    assert damaged_calls == []
+    assert not base_store.verify(shared_digest)
+    assert instance.accepted_coordinate().git_oid == before_head
+
+    # Also check DryRunBodyStore.virtual_byte_length returns None once bytes exist in base store.
+    base_store.store(shared_bytes)
+    assert base_store.verify(shared_digest)
+    dry_store_present = DryRunBodyStore(
+        base_store,
+        {},
+        virtual_sizes={shared_digest: len(shared_bytes)},
+    )
+    assert dry_store_present.virtual_byte_length(shared_digest) is None
+    assert (
+        dry_store_present.read(
+            shared_digest,
+            access=BodyAccessContext(principal_id="test", can_read_body=True),
+        )
+        == shared_bytes
+    )

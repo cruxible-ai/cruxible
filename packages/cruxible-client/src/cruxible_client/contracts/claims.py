@@ -1076,6 +1076,15 @@ def resolve_cited_source_window(
     return window
 
 
+def _has_readable_body(store: CaptureObjectStoreProtocol, digest: str) -> bool:
+    """Whether ``store`` holds readable bytes for ``digest`` (excluding virtual-only entries)."""
+
+    if not store.verify(digest):
+        return False
+    virtual_fn = getattr(store, "virtual_byte_length", None)
+    return not (callable(virtual_fn) and virtual_fn(digest) is not None)
+
+
 def _window_bodies_held(
     envelope: CaptureEnvelopeAny,
     *,
@@ -1091,7 +1100,7 @@ def _window_bodies_held(
         page_digest = source.coordinate.get("source_content_digest")
         if isinstance(page_digest, str):
             consulted.append(page_digest)
-    return tuple((digest, bool(store.verify(digest))) for digest in dict.fromkeys(consulted))
+    return tuple((digest, _has_readable_body(store, digest)) for digest in dict.fromkeys(consulted))
 
 
 _CITED_WINDOW = "cited_source_window"
@@ -1119,12 +1128,7 @@ def _resolve_cited_source_window(
         start = window.get("start_byte") if isinstance(window, Mapping) else None
         end = window.get("end_byte") if isinstance(window, Mapping) else None
         is_snapshot = source.coordinate_type == SNAPSHOT_SOURCE_COORDINATE_TYPE
-        virtual_fn = getattr(store, "virtual_byte_length", None) if is_snapshot else None
-        if (
-            isinstance(page_digest, str)
-            and store.verify(page_digest)
-            and not (callable(virtual_fn) and virtual_fn(page_digest) is not None)
-        ):
+        if isinstance(page_digest, str) and _has_readable_body(store, page_digest):
             page = store.read(page_digest, access=_WINDOW_ACCESS)
             if len(page) == coordinate.get("source_byte_length"):
                 if is_snapshot and mode == "whole":
@@ -1137,26 +1141,24 @@ def _resolve_cited_source_window(
                     and 0 <= start <= end <= len(page)
                 ):
                     return CitedSourceWindow(source.source_identity, page, start, end)
-        if (
-            commitment.materialization == "cas"
-            and store.verify(commitment.digest)
-            and not (callable(virtual_fn) and virtual_fn(commitment.digest) is not None)
-        ):
+        if commitment.materialization == "cas" and _has_readable_body(store, commitment.digest):
             selected = store.read(commitment.digest, access=_WINDOW_ACCESS)
             return CitedSourceWindow(
                 source.source_identity, selected, 0, len(selected), whole_source=False
             )
         return None
-    if isinstance(source, CasSourceReference) and store.verify(source.content_digest):
+    if isinstance(source, CasSourceReference) and _has_readable_body(store, source.content_digest):
         substrate = store.read(source.content_digest, access=_WINDOW_ACCESS)
-        if source.content_digest == commitment.digest or not store.verify(commitment.digest):
+        if source.content_digest == commitment.digest or not _has_readable_body(
+            store, commitment.digest
+        ):
             return CitedSourceWindow(None, substrate, 0, len(substrate))
         selected = store.read(commitment.digest, access=_WINDOW_ACCESS)
         first = substrate.find(selected)
         if selected and first >= 0 and substrate.find(selected, first + 1) < 0:
             return CitedSourceWindow(None, substrate, first, first + len(selected))
         return CitedSourceWindow(None, selected, 0, len(selected))
-    if commitment.materialization == "cas" and store.verify(commitment.digest):
+    if commitment.materialization == "cas" and _has_readable_body(store, commitment.digest):
         content = store.read(commitment.digest, access=_WINDOW_ACCESS)
         return CitedSourceWindow(None, content, 0, len(content))
     return None
