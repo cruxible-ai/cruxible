@@ -702,6 +702,29 @@ class ContentAddressedBodyStore:
         self._whole(digest)
         return content
 
+    def _verified_bytes_without_damage(self, digest: str) -> bytes | None:
+        """Read and verify one CAS body without recording landing damage."""
+
+        shard, name = self._names(digest)
+        directory = self._shard(shard)
+        if directory is None:
+            return None
+        try:
+            key = self._memo_key(digest)
+            with _VERIFIED_LOCK:
+                known = _VERIFIED.get(key)
+            read = _read_descriptor(name, dir_fd=directory)
+            if read is None:
+                return None
+            before, content, after = read
+        finally:
+            os.close(directory)
+        if known is not None and _file_identity(before) == known == _file_identity(after):
+            return content
+        if self.digest_bytes(content).tagged != digest:
+            return None
+        return content
+
     def verify(self, digest: str) -> bool:
         """Verify exact bytes without disclosing them or their length."""
 
@@ -925,9 +948,7 @@ class DryRunBodyStore:
         virtual = self._virtual_sizes.get(digest)
         if virtual is None or digest in self._held:
             return None
-        from cruxible_core.storage.read_positions import PositionedBodies
-
-        if PositionedBodies(self._base).verify(digest):
+        if self._base._verified_bytes_without_damage(digest) is not None:
             return None
         return virtual
 
@@ -951,10 +972,13 @@ class DryRunBodyStore:
     def read(self, digest: str, *, access: BodyAccessContext) -> bytes:
         held = self._held.get(digest)
         if held is None:
-            if self.virtual_byte_length(digest) is not None:
+            if digest in self._virtual_sizes:
                 if not access.can_read_body:
                     raise CasError("body access is denied")
-                raise CasError("CAS object is missing")
+                verified = self._base._verified_bytes_without_damage(digest)
+                if verified is None:
+                    raise CasError("CAS object is missing")
+                return verified
             return self._base.read(digest, access=access)
         if not access.can_read_body:
             raise CasError("body access is denied")

@@ -808,3 +808,47 @@ def test_concurrent_mvcc_writer_and_reader_no_spurious_trust_invalidation(
 
     with pytest.raises(ProjectionIntegrityError):
         instance.bind_accepted_projection(head_coord)
+
+
+def test_in_process_writer_exit_stamp_error_cleans_up_and_preserves_body_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exit stamp read failure decrements active writers, invalidates trust, and avoids masking."""
+    from cruxible_core.indexes import mvcc as mvcc_module
+
+    directory = tmp_path / "mvcc-dir"
+    directory.mkdir()
+    db_path = directory / "state.sqlite3"
+    db_path.write_bytes(b"placeholder")
+    key = mvcc_module._dir_key(directory)
+    orig_stamp = mvcc_module.mvcc_file_stamp
+
+    calls = 0
+
+    def fail_on_exit(path: Path) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise PermissionError("stat denied on exit")
+        return orig_stamp(path)
+
+    epoch_before = mvcc_module._current_trust_epoch_by_key(key)
+    monkeypatch.setattr(mvcc_module, "mvcc_file_stamp", fail_on_exit)
+    with pytest.raises(RuntimeError, match="writer body failed"):
+        with mvcc_module._in_process_writer(directory, db_path):
+            assert mvcc_module._ACTIVE_WRITERS.get(key) == 1
+            raise RuntimeError("writer body failed")
+    assert mvcc_module._ACTIVE_WRITERS.get(key, 0) == 0
+    assert key not in mvcc_module._ACTIVE_WRITER_INODE
+    assert key not in mvcc_module._KNOWN_STAMPS
+    assert mvcc_module._current_trust_epoch_by_key(key) == epoch_before + 1
+
+    # When the writer body succeeds, the exit stamp error still propagates after cleanup.
+    calls = 0
+    epoch_mid = mvcc_module._current_trust_epoch_by_key(key)
+    with pytest.raises(PermissionError, match="stat denied on exit"):
+        with mvcc_module._in_process_writer(directory, db_path):
+            assert mvcc_module._ACTIVE_WRITERS.get(key) == 1
+    assert mvcc_module._ACTIVE_WRITERS.get(key, 0) == 0
+    assert key not in mvcc_module._ACTIVE_WRITER_INODE
+    assert mvcc_module._current_trust_epoch_by_key(key) == epoch_mid + 1

@@ -1492,28 +1492,48 @@ def _in_process_writer(directory: Path, db_path: Path) -> Iterator[MVCCFileStamp
             _WRITER_COND.wait(timeout=remaining)
         _ACTIVE_WRITERS[key] = _ACTIVE_WRITERS.get(key, 0) + 1
     before_stamp: MVCCFileStamp | None = None
+    body_exc: BaseException | None = None
     try:
         before_stamp = mvcc_file_stamp(db_path)
         if before_stamp is not None:
             with _WRITER_COND:
                 _ACTIVE_WRITER_INODE.setdefault(key, (before_stamp[0], before_stamp[1]))
         yield before_stamp
+    except BaseException as exc:
+        body_exc = exc
+        raise
     finally:
-        after_stamp = mvcc_file_stamp(db_path)
+        after_stamp: MVCCFileStamp | None = None
+        stamp_failed = False
+        stamp_exc: BaseException | None = None
         invalidated = False
-        with _WRITER_COND:
-            if after_stamp is not None and (before_stamp is None or after_stamp != before_stamp):
-                invalidated = _record_writer_transition_locked(key, before_stamp, after_stamp)
-            _WRITER_SEQ[key] = _WRITER_SEQ.get(key, 0) + 1
-            remaining_writers = _ACTIVE_WRITERS.get(key, 0) - 1
-            if remaining_writers <= 0:
-                _ACTIVE_WRITERS.pop(key, None)
-                _ACTIVE_WRITER_INODE.pop(key, None)
-            else:
-                _ACTIVE_WRITERS[key] = remaining_writers
-            _WRITER_COND.notify_all()
-        if invalidated:
-            _READER_POOL.clear(directory)
+        try:
+            after_stamp = mvcc_file_stamp(db_path)
+        except BaseException as exc:
+            stamp_failed = True
+            stamp_exc = exc
+        finally:
+            with _WRITER_COND:
+                if stamp_failed:
+                    _KNOWN_STAMPS.pop(key, None)
+                    _TRUST_EPOCHS[key] = _TRUST_EPOCHS.get(key, 0) + 1
+                    invalidated = True
+                elif after_stamp is not None and (
+                    before_stamp is None or after_stamp != before_stamp
+                ):
+                    invalidated = _record_writer_transition_locked(key, before_stamp, after_stamp)
+                _WRITER_SEQ[key] = _WRITER_SEQ.get(key, 0) + 1
+                remaining_writers = _ACTIVE_WRITERS.get(key, 0) - 1
+                if remaining_writers <= 0:
+                    _ACTIVE_WRITERS.pop(key, None)
+                    _ACTIVE_WRITER_INODE.pop(key, None)
+                else:
+                    _ACTIVE_WRITERS[key] = remaining_writers
+                _WRITER_COND.notify_all()
+            if invalidated:
+                _READER_POOL.clear(directory)
+        if stamp_exc is not None and body_exc is None:
+            raise stamp_exc
 
 
 def _observe_stamp_waiting_for_writer(

@@ -145,19 +145,28 @@ def test_disposable_state_bounds_wal_journal_size_and_checkpoints(
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("INSERT INTO items VALUES (1, ?)", ("x" * 2048,))
 
-    monkeypatch.setattr(state_module, "WORKING_WAL_CHECKPOINT_STRIDE", 4)
-    for idx in range(2, 10):
-        with state.open(instance) as conn:
-            assert conn is not None
-            conn.execute("INSERT INTO items VALUES (?, ?)", (idx, "x" * 2048))
-    assert state._wal_commits[key] == 9
-
-    # Force over-limit branch with a tiny limit and verify WAL truncates cleanly.
-    monkeypatch.setattr(state_module, "WORKING_WAL_JOURNAL_SIZE_LIMIT", 1)
-    with state.open(instance) as conn:
-        assert conn is not None
-        conn.execute("PRAGMA journal_size_limit=4096")
-        conn.execute("INSERT INTO items VALUES (?, ?)", (10, "y" * 8192))
+    import sqlite3
 
     wal_path = key.with_name(key.name + "-wal")
-    assert not wal_path.exists() or wal_path.stat().st_size <= 4096
+    keeper = sqlite3.connect(key, isolation_level=None)
+    try:
+        keeper.execute("SELECT count(*) FROM items").fetchone()
+        monkeypatch.setattr(state_module, "WORKING_WAL_CHECKPOINT_STRIDE", 100)
+        for idx in range(2, 10):
+            with state.open(instance) as conn:
+                assert conn is not None
+                conn.execute("INSERT INTO items VALUES (?, ?)", (idx, "x" * 2048))
+        assert state._wal_commits[key] == 9
+        # Second open connection prevents SQLite from deleting the WAL on close.
+        assert wal_path.exists() and wal_path.stat().st_size > 4096
+
+        # Force over-limit branch with a tiny limit and check WAL truncation while open.
+        monkeypatch.setattr(state_module, "WORKING_WAL_JOURNAL_SIZE_LIMIT", 1)
+        with state.open(instance) as conn:
+            assert conn is not None
+            conn.execute("PRAGMA journal_size_limit=4096")
+            conn.execute("INSERT INTO items VALUES (?, ?)", (10, "y" * 8192))
+
+        assert wal_path.exists() and wal_path.stat().st_size <= 4096
+    finally:
+        keeper.close()

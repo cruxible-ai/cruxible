@@ -587,3 +587,24 @@ def test_dry_run_mixed_snapshot_and_foreign_source_same_unuploaded_file(
         )
         == shared_bytes
     )
+
+    # Stale landing record (physical CAS object unlinked after landing) must stay virtual
+    # in preview and must never invoke base_store._damaged() on dry-run reads.
+    from cruxible_core.storage.cas import CasError
+
+    damaged_calls.clear()
+    base_store._path(shared_digest).unlink()
+    assert dry_store_present.virtual_byte_length(shared_digest) == len(shared_bytes)
+    with pytest.raises(CasError, match="CAS object is missing"):
+        dry_store_present.read(
+            shared_digest,
+            access=BodyAccessContext(principal_id="test", can_read_body=True),
+        )
+    assert damaged_calls == []
+    # Live store still refuses missing objects and records damage.
+    with pytest.raises(CasError, match="CAS object is missing"):
+        base_store.read(
+            shared_digest,
+            access=BodyAccessContext(principal_id="test", can_read_body=True),
+        )
+    assert len(damaged_calls) >= 1
