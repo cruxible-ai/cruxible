@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import httpx
 import pytest
 from click.testing import CliRunner
@@ -247,6 +249,7 @@ def test_proposal_list_rows_match_the_labelled_columns(
             "inst_test",
             "proposal",
             "list",
+            "--all",
         ],
     )
 
@@ -257,6 +260,89 @@ def test_proposal_list_rows_match_the_labelled_columns(
     assert lines[1].startswith(f"open  -  {SOURCE_ID[7:19]}  ")
     assert lines[2].startswith(f"settled  refused  {NEW_ID[7:19]}  ")
     assert lines[3] == ("incomplete  missing_admission,missing_evaluation  " + "9" * 12 + "  -  -")
+
+
+def test_proposal_list_defaults_to_open_and_supports_all_and_proposed_alias(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[str | None] = []
+    entries_by_status: dict[str | None, list[contracts.ProposalListEntry]] = {
+        "open": [],
+        None: [
+            contracts.ProposalListEntry(
+                proposal_id=NEW_ID,
+                actor_id="operator",
+                target_ref="refs/proposals/operator/settled",
+                admitted_at="2026-09-02T12:01:00.000000Z",
+                verdict="candidate",
+                candidate_digest="sha256:" + "5" * 64,
+                status="settled",
+                terminal_reason="accepted",
+            )
+        ],
+    }
+
+    class StubClient:
+        def list_proposals(self, _instance_id: str, *, status: str | None, **_page: object):
+            seen.append(status)
+            return contracts.ProposalList(
+                coordinate=COORDINATE,
+                status_filter=status,  # type: ignore[arg-type]
+                entries=entries_by_status.get(status, []),
+            )
+
+    monkeypatch.setattr("cruxible_core.cli.commands._common._get_client", lambda: StubClient())
+    base = ["--server-url", "https://playbill.invalid", "--instance-id", "inst_test", "proposal"]
+    runner = CliRunner()
+
+    # Default filters to open and prints a hint pointing to --all when empty.
+    default_empty = runner.invoke(cli, [*base, "list"])
+    assert default_empty.exit_code == 0, default_empty.output
+    assert "No open proposals. Pass --all to include settled proposals." in default_empty.stdout
+
+    # Default with --json also filters to open.
+    default_json = runner.invoke(cli, [*base, "list", "--json"])
+    assert default_json.exit_code == 0, default_json.output
+    assert json.loads(default_json.stdout)["status_filter"] == "open"
+
+    # Non-empty default open listing still reminds about --all in text mode.
+    entries_by_status["open"] = [
+        contracts.ProposalListEntry(
+            proposal_id=SOURCE_ID,
+            actor_id="operator",
+            target_ref="refs/proposals/operator/open",
+            admitted_at="2026-09-02T12:00:00.000000Z",
+            verdict="candidate",
+            candidate_digest="sha256:" + "4" * 64,
+            status="open",
+            terminal_reason=None,
+        )
+    ]
+    default_open = runner.invoke(cli, [*base, "list"])
+    assert default_open.exit_code == 0, default_open.output
+    assert SOURCE_ID[7:19] in default_open.stdout
+    assert "Pass --all to include settled proposals." in default_open.stdout
+
+    # --status proposed maps to open.
+    proposed = runner.invoke(cli, [*base, "list", "--status", "proposed"])
+    assert proposed.exit_code == 0, proposed.output
+
+    # --all and --status all both request unfiltered proposals (status=None).
+    all_flag = runner.invoke(cli, [*base, "list", "--all"])
+    assert all_flag.exit_code == 0, all_flag.output
+    assert NEW_ID[7:19] in all_flag.stdout
+    assert "Pass --all" not in all_flag.stdout
+
+    status_all = runner.invoke(cli, [*base, "list", "--status", "all"])
+    assert status_all.exit_code == 0, status_all.output
+    assert NEW_ID[7:19] in status_all.stdout
+
+    assert seen == ["open", "open", "open", "open", None, None]
+
+    # Combining --all and --status refuses cleanly.
+    conflict = runner.invoke(cli, [*base, "list", "--all", "--status", "open"])
+    assert conflict.exit_code == 2
+    assert "pass --status or --all, not both" in conflict.output
 
 
 def _withdraw_result(*, already: bool = False) -> contracts.ProposalWithdrawResult:

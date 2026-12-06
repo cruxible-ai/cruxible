@@ -327,3 +327,97 @@ def test_every_top_level_export_resolves_and_automation_builders_lower() -> None
         sdk.ChangeSetDraft(pb).contract("demo.missing")  # type: ignore[call-overload]
     with pytest.raises(TypeError, match="requires description="):
         sdk.ChangeSetDraft(pb).capability("demo.missing")  # type: ignore[call-overload]
+
+
+def test_changeset_draft_exported_from_advanced_and_merges_purely() -> None:
+    """``ChangeSetDraft`` is exported from ``cruxible_client.advanced`` and ``.merge()`` is pure."""
+
+    from cruxible_client import Cruxible
+    from cruxible_client.advanced import ChangeSetDraft
+    from cruxible_client.contracts import AcceptedCoordinate
+    from cruxible_client.contracts.authoring.models import authoring_member_identity
+
+    assert ChangeSetDraft is sdk.ChangeSetDraft
+    assert "ChangeSetDraft" in cruxible_client.advanced.__all__
+
+    coord_a = AcceptedCoordinate(
+        git_oid="a" * 40,
+        semantic_root="sha256:" + "1" * 64,
+        generation_root="sha256:" + "2" * 64,
+        compiler_digest="sha256:" + "3" * 64,
+    )
+    coord_b = AcceptedCoordinate(
+        git_oid="b" * 40,
+        semantic_root="sha256:" + "4" * 64,
+        generation_root="sha256:" + "5" * 64,
+        compiler_digest="sha256:" + "6" * 64,
+    )
+
+    def _stub_cx(instance_id: str, coord: AcceptedCoordinate | None) -> Cruxible:
+        pb = object.__new__(Cruxible)
+        pb._instance_id = instance_id
+        pb._coordinate = coord
+        return pb
+
+    cx_a = _stub_cx("inst_1", coord_a)
+    d1 = ChangeSetDraft(cx_a, rationale="Add request contract")
+    d1.contract("demo.req", fields={"id": "string"}, description="Req.")
+    d1._keys["demo.item"] = ["demo.item.code"]
+
+    d2 = ChangeSetDraft(cx_a, rationale="Add response contract")
+    d2.contract("demo.req", fields={"id": "string"}, description="Req.")  # identical shared member
+    d2.contract("demo.res", fields={"ok": "bool"}, description="Res.")
+    d2._keys["demo.item"] = ["demo.item.code", "demo.item.region"]
+
+    d3 = ChangeSetDraft(cx_a)
+    d3.capability(
+        "demo.check",
+        description="Check.",
+        effect="pure",
+        in_="demo.req@1",
+        out="demo.res@1",
+    )
+
+    merged = d1.merge(d2, d3)
+
+    # Pure / non-mutating: originals keep their original member counts, keys, and rationales.
+    assert len(d1._members) == 1
+    assert len(d2._members) == 2
+    assert len(d3._members) == 1
+    assert d1._keys == {"demo.item": ["demo.item.code"]}
+    assert d1.rationale == "Add request contract"
+
+    # Merged combines all unique members, merges _keys in order, and joins distinct rationales.
+    identities = {authoring_member_identity(m) for m in merged._compiled().payload.members}
+    assert identities == {
+        "Contract:demo.req/v1",
+        "Contract:demo.res/v1",
+        "Capability:demo.check/v1",
+    }
+    assert merged._keys == {"demo.item": ["demo.item.code", "demo.item.region"]}
+    assert merged.rationale == "Add request contract; Add response contract"
+
+    # Explicit rationale override works and mutating merged does not affect inputs.
+    overridden = d1.merge(d2, rationale="Combined release")
+    assert overridden.rationale == "Combined release"
+    overridden.contract("demo.extra", fields={"x": "int"}, description="Extra.")
+    assert len(d1._members) == 1 and len(d2._members) == 2
+
+    # Conflicting member payloads for the same semantic identity raise ValueError.
+    conflict = ChangeSetDraft(cx_a)
+    conflict.contract("demo.req", fields={"id": "int"}, description="Different.")
+    with pytest.raises(ValueError, match="conflicting members for 'Contract:demo.req/v1'"):
+        d1.merge(conflict)
+
+    # Non-ChangeSetDraft arguments raise TypeError.
+    with pytest.raises(TypeError, match="ChangeSetDraft"):
+        d1.merge("not-a-draft")  # type: ignore[arg-type]
+
+    # Different instance or base coordinate raises ValueError.
+    other_instance = ChangeSetDraft(_stub_cx("inst_2", coord_a))
+    with pytest.raises(ValueError, match="different instances"):
+        d1.merge(other_instance)
+
+    other_coord = ChangeSetDraft(_stub_cx("inst_1", coord_b))
+    with pytest.raises(ValueError, match="different base coordinates"):
+        d1.merge(other_coord)

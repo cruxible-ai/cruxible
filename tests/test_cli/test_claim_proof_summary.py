@@ -88,3 +88,21 @@ def test_mcp_proof_on_a_claim_is_a_summary_and_proof_full_is_whole(
 
     assert brief.proof is not None and brief.proof["captures"][0].startswith("CAP-abababababab")
     assert full.proof == PROOF
+
+
+def test_cli_detail_full_aliases_proof_full(sent: list[GetRequest]) -> None:
+    proof_full = CliRunner().invoke(
+        cli, [*BASE, "get", "CLM-0123456789ab", "--detail", "proof-full"]
+    )
+    full_alias = CliRunner().invoke(cli, [*BASE, "get", "CLM-0123456789ab", "--detail", "full"])
+    full_json = CliRunner().invoke(
+        cli, [*BASE, "get", "CLM-0123456789ab", "--detail", "full", "--json"]
+    )
+
+    assert proof_full.exit_code == full_alias.exit_code == full_json.exit_code == 0, (
+        full_alias.output
+    )
+    assert [request.detail for request in sent] == ["proof", "proof", "proof"]
+    assert full_alias.output == proof_full.output
+    payload = json.loads(full_json.output[full_json.output.index("{") :])
+    assert payload["proof"] == PROOF
