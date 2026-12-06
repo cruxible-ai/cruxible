@@ -647,3 +647,164 @@ def test_recheck2a_retained_commit_cursor_cursor_executescript_and_scope_trust_e
             assert hist2_conn._trust_epoch > epoch_before  # noqa: SLF001
         with pytest.raises(ProjectionIntegrityError):
             hist1.require_source_authentication()
+
+
+def test_concurrent_mvcc_writer_and_reader_no_spurious_trust_invalidation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent MVCC writes/compaction and bind_accepted_projection never hit false 500s."""
+    instance, _owner = seed_write_surface(tmp_path)
+    instance.retention = RetentionSettings(generations=4)
+    directory = _projections_dir(instance)
+    db_path = mvcc_database_path(directory)
+
+    _write(instance, _set(WI1, "title", "seed-0"))
+    # Warm known stamp in this process.
+    with instance.bind_accepted_projection(instance.accepted_coordinate()) as warmup:
+        assert warmup.manifest.git_oid == instance.accepted_coordinate().git_oid
+    epoch_start = mvcc_module._current_trust_epoch_by_key(mvcc_module._dir_key(directory))
+
+    # Part 1: Deterministic overlap where a writer has committed WAL bytes but not yet closed
+    # conn or called _record_writer_transition, while a reader calls bind_accepted_projection
+    # and mvcc_stamp_check concurrently.
+    mid_commit_entered = threading.Event()
+    release_writer = threading.Event()
+    orig_commit = mvcc_module.commit_mvcc_delta
+
+    def pausing_commit(pub_dir: Path, delta: Any, **kwargs: Any) -> Any:
+        orig_hook = kwargs.get("crash_hook")
+
+        def hooked(point: str) -> None:
+            if orig_hook is not None:
+                orig_hook(point)
+            if point == "after:mvcc.commit" and not mid_commit_entered.is_set():
+                mid_commit_entered.set()
+                release_writer.wait(timeout=10.0)
+
+        kwargs["crash_hook"] = hooked
+        return orig_commit(pub_dir, delta, **kwargs)
+
+    monkeypatch.setattr(mvcc_module, "commit_mvcc_delta", pausing_commit)
+    monkeypatch.setattr("cruxible_core.indexes.serving.commit_mvcc_delta", pausing_commit)
+
+    before_coord = instance.accepted_coordinate()
+    writer_errors: list[BaseException] = []
+    reader_errors: list[BaseException] = []
+    stamp_ok: list[bool] = []
+
+    def run_paused_write() -> None:
+        try:
+            _write(instance, _set(WI1, "title", "paused-write"))
+        except BaseException as exc:
+            writer_errors.append(exc)
+
+    def run_concurrent_reader() -> None:
+        assert mid_commit_entered.wait(timeout=10.0)
+        timer = threading.Timer(0.05, release_writer.set)
+        timer.start()
+        try:
+            stamp_ok.append(mvcc_module.mvcc_stamp_check(directory, db_path))
+            with instance.bind_accepted_projection(before_coord) as handle:
+                assert handle.manifest.git_oid == before_coord.git_oid
+        except BaseException as exc:
+            reader_errors.append(exc)
+        finally:
+            timer.cancel()
+            release_writer.set()
+
+    tw = threading.Thread(target=run_paused_write)
+    tr = threading.Thread(target=run_concurrent_reader)
+    tw.start()
+    tr.start()
+    tw.join(timeout=15.0)
+    tr.join(timeout=15.0)
+
+    monkeypatch.setattr(mvcc_module, "commit_mvcc_delta", orig_commit)
+    monkeypatch.setattr("cruxible_core.indexes.serving.commit_mvcc_delta", orig_commit)
+
+    assert writer_errors == []
+    assert reader_errors == []
+    assert stamp_ok == [True]
+    assert mvcc_module._current_trust_epoch_by_key(mvcc_module._dir_key(directory)) == epoch_start
+
+    # Part 2: Sustained concurrent writer + compaction loop vs multi-threaded reader loop.
+    stop_readers = threading.Event()
+    loop_writer_errors: list[BaseException] = []
+    loop_reader_errors: list[BaseException] = []
+    reads_completed = [0]
+    reads_lock = threading.Lock()
+
+    def writer_loop() -> None:
+        try:
+            for idx in range(12):
+                _write(instance, _set(WI1, "title", f"concurrent-{idx}"))
+                if idx % 3 == 0:
+                    mvcc_module.compact_mvcc_retired_rows(directory)
+        except BaseException as exc:
+            loop_writer_errors.append(exc)
+        finally:
+            stop_readers.set()
+
+    def reader_loop() -> None:
+        while not stop_readers.is_set():
+            try:
+                coord = instance.accepted_coordinate()
+                with instance.bind_accepted_projection(coord) as handle:
+                    rows = handle.typed.connection.execute(
+                        "SELECT literal_text FROM claims WHERE predicate = ?",
+                        (f"{KIND}.title",),
+                    ).fetchall()
+                    assert len(rows) == 1
+                with reads_lock:
+                    reads_completed[0] += 1
+            except BaseException as exc:
+                loop_reader_errors.append(exc)
+                return
+
+    writer_thread = threading.Thread(target=writer_loop)
+    reader_threads = [threading.Thread(target=reader_loop) for _ in range(3)]
+    writer_thread.start()
+    for thread in reader_threads:
+        thread.start()
+    writer_thread.join(timeout=30.0)
+    stop_readers.set()
+    for thread in reader_threads:
+        thread.join(timeout=15.0)
+
+    assert loop_writer_errors == []
+    assert loop_reader_errors == []
+    assert reads_completed[0] > 0
+    assert mvcc_module._current_trust_epoch_by_key(mvcc_module._dir_key(directory)) == epoch_start
+
+    # Part 3: Transient same-process trust-epoch advance during attach_sources retries once
+    # cleanly, while real external tampering still raises ProjectionIntegrityError.
+    head_coord = instance.accepted_coordinate()
+    orig_proj_sources = instance._projection_sources
+    injected = [False]
+
+    def bump_epoch_once(handle: Any) -> Any:
+        if not injected[0]:
+            injected[0] = True
+            mvcc_module._invalidate_directory_trust(directory)
+        return orig_proj_sources(handle)
+
+    monkeypatch.setattr(instance, "_projection_sources", bump_epoch_once)
+    with instance.bind_accepted_projection(head_coord) as retried:
+        assert retried.manifest.git_oid == head_coord.git_oid
+    assert injected == [True]
+    monkeypatch.setattr(instance, "_projection_sources", orig_proj_sources)
+
+    # External tampering with no in-process writer still triggers ProjectionIntegrityError.
+    raw = sqlite3.connect(db_path)
+    try:
+        cur = raw.execute(
+            "UPDATE _mvcc_claims SET literal_text = 'external-tamper' "
+            "WHERE until_gen IS NULL AND literal_text = 'concurrent-11'"
+        )
+        assert cur.rowcount == 1
+        raw.commit()
+    finally:
+        raw.close()
+
+    with pytest.raises(ProjectionIntegrityError):
+        instance.bind_accepted_projection(head_coord)

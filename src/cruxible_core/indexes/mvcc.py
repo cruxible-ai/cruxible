@@ -44,8 +44,10 @@ import shutil
 import sqlite3
 import stat
 import threading
+import time
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -1377,12 +1379,21 @@ def mvcc_file_stamp(db_path: Path) -> MVCCFileStamp | None:
 _VERIFIED_MVCC_CAPACITY = 64
 _VERIFIED_MVCC_GENS: "OrderedDict[tuple[object, ...], str]" = OrderedDict()
 _KNOWN_STAMPS_LOCK = threading.Lock()
+_WRITER_COND = threading.Condition(_KNOWN_STAMPS_LOCK)
 # dir_key -> OrderedDict of physical stamps verified or produced by this process in current epoch.
 _KNOWN_STAMPS: dict[str, "OrderedDict[MVCCFileStamp, None]"] = {}
 # dir_key -> monotonically increasing trust epoch; incremented on any unannounced stamp drift
 # or full DB replacement so stale per-generation proofs and pooled readers are never reused.
 _TRUST_EPOCHS: dict[str, int] = {}
+# dir_key -> count of active in-process writers mutating projection.sqlite3.
+_ACTIVE_WRITERS: dict[str, int] = {}
+# dir_key -> (st_dev, st_ino) observed when the active in-process writer began.
+_ACTIVE_WRITER_INODE: dict[str, tuple[int, int]] = {}
+# dir_key -> monotonic counter incremented whenever an in-process writer completes.
+_WRITER_SEQ: dict[str, int] = {}
 _KNOWN_STAMPS_PER_DIR = 64
+_WRITER_WAIT_TIMEOUT_S = 5.0
+_WRITER_TURN_TIMEOUT_S = 30.0
 
 
 def _dir_key(directory: Path) -> str:
@@ -1435,6 +1446,24 @@ def _record_known_stamp(
         return True
 
 
+def _record_writer_transition_locked(
+    key: str,
+    before_stamp: MVCCFileStamp | None,
+    after_stamp: MVCCFileStamp,
+) -> bool:
+    ring = _KNOWN_STAMPS.get(key)
+    if before_stamp is None or (ring is not None and before_stamp in ring):
+        target = _KNOWN_STAMPS.setdefault(key, OrderedDict())
+        target[after_stamp] = None
+        target.move_to_end(after_stamp)
+        while len(target) > _KNOWN_STAMPS_PER_DIR:
+            target.popitem(last=False)
+        return False
+    _KNOWN_STAMPS.pop(key, None)
+    _TRUST_EPOCHS[key] = _TRUST_EPOCHS.get(key, 0) + 1
+    return True
+
+
 def _record_writer_transition(
     directory: Path,
     before_stamp: MVCCFileStamp | None,
@@ -1443,21 +1472,90 @@ def _record_writer_transition(
     if after_stamp is None:
         return
     key = _dir_key(directory)
-    invalidated = False
     with _KNOWN_STAMPS_LOCK:
-        ring = _KNOWN_STAMPS.get(key)
-        if before_stamp is None or (ring is not None and before_stamp in ring):
-            target = _KNOWN_STAMPS.setdefault(key, OrderedDict())
-            target[after_stamp] = None
-            target.move_to_end(after_stamp)
-            while len(target) > _KNOWN_STAMPS_PER_DIR:
-                target.popitem(last=False)
-        else:
-            _KNOWN_STAMPS.pop(key, None)
-            _TRUST_EPOCHS[key] = _TRUST_EPOCHS.get(key, 0) + 1
-            invalidated = True
+        invalidated = _record_writer_transition_locked(key, before_stamp, after_stamp)
     if invalidated:
         _READER_POOL.clear(directory)
+
+
+@contextmanager
+def _in_process_writer(directory: Path, db_path: Path) -> Iterator[MVCCFileStamp | None]:
+    """Track an in-process MVCC writer from before_stamp through transition recording."""
+    key = _dir_key(directory)
+    with _WRITER_COND:
+        deadline = time.monotonic() + _WRITER_TURN_TIMEOUT_S
+        while _ACTIVE_WRITERS.get(key, 0) > 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            _WRITER_COND.wait(timeout=remaining)
+        _ACTIVE_WRITERS[key] = _ACTIVE_WRITERS.get(key, 0) + 1
+    before_stamp: MVCCFileStamp | None = None
+    try:
+        before_stamp = mvcc_file_stamp(db_path)
+        if before_stamp is not None:
+            with _WRITER_COND:
+                _ACTIVE_WRITER_INODE.setdefault(key, (before_stamp[0], before_stamp[1]))
+        yield before_stamp
+    finally:
+        after_stamp = mvcc_file_stamp(db_path)
+        invalidated = False
+        with _WRITER_COND:
+            if after_stamp is not None and (before_stamp is None or after_stamp != before_stamp):
+                invalidated = _record_writer_transition_locked(key, before_stamp, after_stamp)
+            _WRITER_SEQ[key] = _WRITER_SEQ.get(key, 0) + 1
+            remaining_writers = _ACTIVE_WRITERS.get(key, 0) - 1
+            if remaining_writers <= 0:
+                _ACTIVE_WRITERS.pop(key, None)
+                _ACTIVE_WRITER_INODE.pop(key, None)
+            else:
+                _ACTIVE_WRITERS[key] = remaining_writers
+            _WRITER_COND.notify_all()
+        if invalidated:
+            _READER_POOL.clear(directory)
+
+
+def _observe_stamp_waiting_for_writer(
+    directory: Path,
+    db_path: Path,
+    *,
+    timeout_s: float = _WRITER_WAIT_TIMEOUT_S,
+) -> tuple[MVCCFileStamp | None, bool, int]:
+    """Observe ``db_path`` stamp, waiting briefly if an in-process writer is active."""
+    key = _dir_key(directory)
+    deadline: float | None = None
+    while True:
+        with _WRITER_COND:
+            seq_before = _WRITER_SEQ.get(key, 0)
+        stamp = mvcc_file_stamp(db_path)
+        with _WRITER_COND:
+            epoch = _TRUST_EPOCHS.get(key, 0)
+            ring = _KNOWN_STAMPS.get(key)
+            known = stamp is not None and ring is not None and stamp in ring
+            if known:
+                return stamp, True, epoch
+            if _WRITER_SEQ.get(key, 0) != seq_before:
+                if deadline is None:
+                    deadline = time.monotonic() + timeout_s
+                if time.monotonic() < deadline:
+                    continue
+                return stamp, False, epoch
+            active = _ACTIVE_WRITERS.get(key, 0)
+            writer_inode = _ACTIVE_WRITER_INODE.get(key)
+            same_inode = (
+                stamp is not None
+                and writer_inode is not None
+                and (stamp[0], stamp[1]) == writer_inode
+            )
+            if active <= 0 or not same_inode:
+                return stamp, False, epoch
+            now = time.monotonic()
+            if deadline is None:
+                deadline = now + timeout_s
+            remaining = deadline - now
+            if remaining <= 0:
+                return stamp, False, epoch
+            _WRITER_COND.wait(timeout=remaining)
 
 
 def _is_known_stamp(directory: Path, stamp: MVCCFileStamp | None) -> bool:
@@ -3658,174 +3756,180 @@ def commit_mvcc_delta(
         raise ProjectionPublicationError("MVCC projection database is absent")
 
     specs, by_name, _lookup, _names = mvcc_schema_specs()
-    before_stamp = mvcc_file_stamp(db_path)
-    conn = sqlite3.connect(db_path)
-    try:
-        _configure_writer_pragmas(conn)
-        conn.execute("BEGIN IMMEDIATE")
-        state = conn.execute(
-            "SELECT head_gen, instance_id, git_object_format "
-            "FROM main.mvcc_state WHERE singleton = 1"
-        ).fetchone()
-        if state is None:
-            raise ProjectionPublicationError("MVCC state header is missing")
-        head_gen = int(state[0])
-        if str(state[1]) != delta.instance_id or str(state[2]) != delta.git_object_format:
-            raise ProjectionPublicationError("MVCC database belongs to another instance")
+    with _in_process_writer(directory, db_path):
+        conn = sqlite3.connect(db_path)
+        try:
+            _configure_writer_pragmas(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            state = conn.execute(
+                "SELECT head_gen, instance_id, git_object_format "
+                "FROM main.mvcc_state WHERE singleton = 1"
+            ).fetchone()
+            if state is None:
+                raise ProjectionPublicationError("MVCC state header is missing")
+            head_gen = int(state[0])
+            if str(state[1]) != delta.instance_id or str(state[2]) != delta.git_object_format:
+                raise ProjectionPublicationError("MVCC database belongs to another instance")
 
-        # Idempotent if already committed at this exact coordinate and digest.
-        existing = conn.execute(
-            "SELECT mvcc_gen, logical_digest FROM main.generations "
-            "WHERE git_oid=? AND semantic_root=? AND generation_root=? "
-            "AND compiler_digest=? AND schema_version=? AND status='accepted'",
-            (
-                delta.git_oid,
-                delta.semantic_root,
-                delta.generation_root,
-                delta.compiler_digest,
-                delta.schema_version,
-            ),
-        ).fetchone()
-        if existing is not None:
-            if str(existing[1]) != delta.logical_digest:
-                raise ProjectionIntegrityError("MVCC generation digest conflict")
-            committed_gen = int(existing[0])
-            conn.rollback()
-        else:
-            if delta.base_gen is not None and head_gen != delta.base_gen:
-                raise ProjectionPublicationError(
-                    f"MVCC head moved before commit: expected {delta.base_gen}, found {head_gen}"
-                )
-            new_gen = head_gen + 1
-            if new_gen != delta.new_gen:
-                raise ProjectionPublicationError(
-                    f"MVCC generation sequence mismatch: expected {new_gen}, got {delta.new_gen}"
-                )
-            interner = _DictInterner(conn)
-            if delta.full_reset:
-                # Close all currently live rows atomically under until_gen = new_gen.
-                for spec in specs:
-                    conn.execute(
-                        f"UPDATE main.{spec.backing} SET until_gen = ? WHERE until_gen IS NULL",
-                        (new_gen,),
-                    )
-            else:
-                # Close only deleted/replaced live rows: O(delta).
-                for table, pks in delta.deleted_pks.items():
-                    if not pks:
-                        continue
-                    spec = by_name[table]
-                    lookup: Mapping[str, int] = {}
-                    dict_pk_pos = [
-                        pos
-                        for pos, k_idx in enumerate(spec.pk_indices)
-                        if spec.columns[k_idx].encoding == "dict"
-                    ]
-                    if dict_pk_pos:
-                        lookup = interner.lookup_only(
-                            str(pk[pos]) for pk in pks for pos in dict_pk_pos
-                        )
-                    encoded_pks = []
-                    for pk in pks:
-                        enc = _encode_pk_for_delete(spec, pk, lookup)
-                        if enc is None:
-                            raise ProjectionIntegrityError(
-                                f"MVCC delta deletes absent dict key from {table}"
-                            )
-                        encoded_pks.append(enc)
-                    if len(spec.pk_columns) == 1:
-                        k = spec.pk_columns[0]
-                        cur_count = 0
-                        flat = [epk[0] for epk in encoded_pks]
-                        for start in range(0, len(flat), 899):
-                            chunk = flat[start : start + 899]
-                            marks = ",".join("?" for _ in chunk)
-                            cur = conn.execute(
-                                f"UPDATE main.{spec.backing} SET until_gen = ? "
-                                f"WHERE {k} IN ({marks}) AND until_gen IS NULL",
-                                (new_gen, *chunk),
-                            )
-                            cur_count += cur.rowcount
-                        if cur_count != len(encoded_pks):
-                            raise ProjectionIntegrityError(
-                                f"MVCC delta close count mismatch on {table}: "
-                                f"expected {len(encoded_pks)}, closed {cur_count}"
-                            )
-                    else:
-                        where_pk = " AND ".join(f"{k} = ?" for k in spec.pk_columns)
-                        sql = (
-                            f"UPDATE main.{spec.backing} SET until_gen = ? "
-                            f"WHERE {where_pk} AND until_gen IS NULL"
-                        )
-                        cur_count = 0
-                        for epk in encoded_pks:
-                            cur = conn.execute(sql, (new_gen, *epk))
-                            cur_count += cur.rowcount
-                        if cur_count != len(encoded_pks):
-                            raise ProjectionIntegrityError(
-                                f"MVCC delta close count mismatch on {table}: "
-                                f"expected {len(encoded_pks)}, closed {cur_count}"
-                            )
-
-            # Insert new/updated live rows: O(delta).
-            for table, rows in delta.inserted_rows.items():
-                if not rows:
-                    continue
-                spec = by_name[table]
-                if spec.dict_indices:
-                    interner.preload(
-                        str(r[idx]) for r in rows for idx in spec.dict_indices if r[idx] is not None
-                    )
-                encoded_rows = [_encode_row_for_insert(spec, r, interner, new_gen) for r in rows]
-                insert_rows(conn, f"main.{spec.backing}", encoded_rows)
-            interner.flush_increments()
-
-            write_mvcc_accumulators(
-                conn,
-                delta.updated_sums,
-                changed_tables=None if delta.full_reset else delta.updated_sums.keys(),
-            )
-            conn.execute(
-                "INSERT INTO main.generations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            # Idempotent if already committed at this exact coordinate and digest.
+            existing = conn.execute(
+                "SELECT mvcc_gen, logical_digest FROM main.generations "
+                "WHERE git_oid=? AND semantic_root=? AND generation_root=? "
+                "AND compiler_digest=? AND schema_version=? AND status='accepted'",
                 (
-                    new_gen,
-                    delta.sequence,
-                    delta.instance_id,
-                    delta.git_object_format,
                     delta.git_oid,
                     delta.semantic_root,
                     delta.generation_root,
                     delta.compiler_digest,
                     delta.schema_version,
-                    PROJECTION_STORAGE_SCHEMA_VERSION,
-                    delta.assembler_implementation,
-                    delta.contract_version,
-                    delta.file_count,
-                    delta.byte_total,
-                    delta.logical_digest,
-                    canonical_bytes(delta.row_counts).decode("utf-8"),
-                    "accepted",
-                    1,
                 ),
-            )
-            conn.execute("UPDATE main.mvcc_state SET head_gen = ? WHERE singleton = 1", (new_gen,))
-            if crash_hook is not None:
-                crash_hook("before:mvcc.commit")
-            conn.commit()
-            committed_gen = new_gen
-            if crash_hook is not None:
-                crash_hook("after:mvcc.commit")
-    except BaseException:
-        try:
-            conn.rollback()
-        except sqlite3.Error:
-            pass
-        raise
-    finally:
-        conn.close()
+            ).fetchone()
+            if existing is not None:
+                if str(existing[1]) != delta.logical_digest:
+                    raise ProjectionIntegrityError("MVCC generation digest conflict")
+                committed_gen = int(existing[0])
+                conn.rollback()
+            else:
+                if delta.base_gen is not None and head_gen != delta.base_gen:
+                    raise ProjectionPublicationError(
+                        "MVCC head moved before commit: "
+                        f"expected {delta.base_gen}, found {head_gen}"
+                    )
+                new_gen = head_gen + 1
+                if new_gen != delta.new_gen:
+                    raise ProjectionPublicationError(
+                        "MVCC generation sequence mismatch: "
+                        f"expected {new_gen}, got {delta.new_gen}"
+                    )
+                interner = _DictInterner(conn)
+                if delta.full_reset:
+                    # Close all currently live rows atomically under until_gen = new_gen.
+                    for spec in specs:
+                        conn.execute(
+                            f"UPDATE main.{spec.backing} SET until_gen = ? WHERE until_gen IS NULL",
+                            (new_gen,),
+                        )
+                else:
+                    # Close only deleted/replaced live rows: O(delta).
+                    for table, pks in delta.deleted_pks.items():
+                        if not pks:
+                            continue
+                        spec = by_name[table]
+                        lookup: Mapping[str, int] = {}
+                        dict_pk_pos = [
+                            pos
+                            for pos, k_idx in enumerate(spec.pk_indices)
+                            if spec.columns[k_idx].encoding == "dict"
+                        ]
+                        if dict_pk_pos:
+                            lookup = interner.lookup_only(
+                                str(pk[pos]) for pk in pks for pos in dict_pk_pos
+                            )
+                        encoded_pks = []
+                        for pk in pks:
+                            enc = _encode_pk_for_delete(spec, pk, lookup)
+                            if enc is None:
+                                raise ProjectionIntegrityError(
+                                    f"MVCC delta deletes absent dict key from {table}"
+                                )
+                            encoded_pks.append(enc)
+                        if len(spec.pk_columns) == 1:
+                            k = spec.pk_columns[0]
+                            cur_count = 0
+                            flat = [epk[0] for epk in encoded_pks]
+                            for start in range(0, len(flat), 899):
+                                chunk = flat[start : start + 899]
+                                marks = ",".join("?" for _ in chunk)
+                                cur = conn.execute(
+                                    f"UPDATE main.{spec.backing} SET until_gen = ? "
+                                    f"WHERE {k} IN ({marks}) AND until_gen IS NULL",
+                                    (new_gen, *chunk),
+                                )
+                                cur_count += cur.rowcount
+                            if cur_count != len(encoded_pks):
+                                raise ProjectionIntegrityError(
+                                    f"MVCC delta close count mismatch on {table}: "
+                                    f"expected {len(encoded_pks)}, closed {cur_count}"
+                                )
+                        else:
+                            where_pk = " AND ".join(f"{k} = ?" for k in spec.pk_columns)
+                            sql = (
+                                f"UPDATE main.{spec.backing} SET until_gen = ? "
+                                f"WHERE {where_pk} AND until_gen IS NULL"
+                            )
+                            cur_count = 0
+                            for epk in encoded_pks:
+                                cur = conn.execute(sql, (new_gen, *epk))
+                                cur_count += cur.rowcount
+                            if cur_count != len(encoded_pks):
+                                raise ProjectionIntegrityError(
+                                    f"MVCC delta close count mismatch on {table}: "
+                                    f"expected {len(encoded_pks)}, closed {cur_count}"
+                                )
 
-    after_stamp = mvcc_file_stamp(db_path)
-    _record_writer_transition(directory, before_stamp, after_stamp)
+                # Insert new/updated live rows: O(delta).
+                for table, rows in delta.inserted_rows.items():
+                    if not rows:
+                        continue
+                    spec = by_name[table]
+                    if spec.dict_indices:
+                        interner.preload(
+                            str(r[idx])
+                            for r in rows
+                            for idx in spec.dict_indices
+                            if r[idx] is not None
+                        )
+                    encoded_rows = [
+                        _encode_row_for_insert(spec, r, interner, new_gen) for r in rows
+                    ]
+                    insert_rows(conn, f"main.{spec.backing}", encoded_rows)
+                interner.flush_increments()
+
+                write_mvcc_accumulators(
+                    conn,
+                    delta.updated_sums,
+                    changed_tables=None if delta.full_reset else delta.updated_sums.keys(),
+                )
+                conn.execute(
+                    "INSERT INTO main.generations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        new_gen,
+                        delta.sequence,
+                        delta.instance_id,
+                        delta.git_object_format,
+                        delta.git_oid,
+                        delta.semantic_root,
+                        delta.generation_root,
+                        delta.compiler_digest,
+                        delta.schema_version,
+                        PROJECTION_STORAGE_SCHEMA_VERSION,
+                        delta.assembler_implementation,
+                        delta.contract_version,
+                        delta.file_count,
+                        delta.byte_total,
+                        delta.logical_digest,
+                        canonical_bytes(delta.row_counts).decode("utf-8"),
+                        "accepted",
+                        1,
+                    ),
+                )
+                conn.execute(
+                    "UPDATE main.mvcc_state SET head_gen = ? WHERE singleton = 1", (new_gen,)
+                )
+                if crash_hook is not None:
+                    crash_hook("before:mvcc.commit")
+                conn.commit()
+                committed_gen = new_gen
+                if crash_hook is not None:
+                    crash_hook("after:mvcc.commit")
+        except BaseException:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
 
     sealed_manifest = ProjectionManifest(
         instance_id=delta.instance_id,
@@ -4082,11 +4186,12 @@ def bind_mvcc_generation(
     pin_key = _MVCC_PINS.acquire(directory, mvcc_gen)
     raw: sqlite3.Connection | None = None
     try:
-        stamp_before = mvcc_file_stamp(db_path)
+        stamp_before, known_stamp, trust_epoch = _observe_stamp_waiting_for_writer(
+            directory, db_path
+        )
         if stamp_before is None:
             raise ProjectionIntegrityError("MVCC projection database is unreadable")
         st_dev, st_ino = stamp_before[0], stamp_before[1]
-        known_stamp, trust_epoch = _check_stamp_and_epoch(directory, stamp_before)
         if not known_stamp:
             # Unannounced file-stamp drift (or cold open): invalidate all prior
             # generation verification proofs and idle pooled readers for this DB
@@ -4326,38 +4431,36 @@ def evict_mvcc_generation(
         db_path = mvcc_database_path(directory)
         removed_row = False
         if db_path.is_file() and not db_path.is_symlink():
-            before_stamp = mvcc_file_stamp(db_path)
-            conn = sqlite3.connect(db_path)
             is_head_or_newer = False
-            try:
-                _configure_writer_pragmas(conn)
-                conn.execute("BEGIN IMMEDIATE")
-                state = conn.execute(
-                    "SELECT head_gen FROM main.mvcc_state WHERE singleton = 1"
-                ).fetchone()
-                if state is not None and mvcc_gen >= int(state[0]):
-                    is_head_or_newer = True
-                    conn.rollback()
-                else:
-                    cur = conn.execute(
-                        "DELETE FROM main.generations WHERE mvcc_gen = ? AND mvcc_gen < "
-                        "(SELECT head_gen FROM main.mvcc_state WHERE singleton = 1)",
-                        (mvcc_gen,),
-                    )
-                    removed_row = cur.rowcount > 0
-                    conn.commit()
-            except BaseException:
+            with _in_process_writer(directory, db_path):
+                conn = sqlite3.connect(db_path)
                 try:
-                    conn.rollback()
-                except sqlite3.Error:
-                    pass
-                raise
-            finally:
-                conn.close()
+                    _configure_writer_pragmas(conn)
+                    conn.execute("BEGIN IMMEDIATE")
+                    state = conn.execute(
+                        "SELECT head_gen FROM main.mvcc_state WHERE singleton = 1"
+                    ).fetchone()
+                    if state is not None and mvcc_gen >= int(state[0]):
+                        is_head_or_newer = True
+                        conn.rollback()
+                    else:
+                        cur = conn.execute(
+                            "DELETE FROM main.generations WHERE mvcc_gen = ? AND mvcc_gen < "
+                            "(SELECT head_gen FROM main.mvcc_state WHERE singleton = 1)",
+                            (mvcc_gen,),
+                        )
+                        removed_row = cur.rowcount > 0
+                        conn.commit()
+                except BaseException:
+                    try:
+                        conn.rollback()
+                    except sqlite3.Error:
+                        pass
+                    raise
+                finally:
+                    conn.close()
             if is_head_or_newer:
                 return "absent"
-            if removed_row:
-                _record_writer_transition(directory, before_stamp, mvcc_file_stamp(db_path))
 
         existed = manifest_path.exists()
         manifest_path.unlink(missing_ok=True)
@@ -4392,91 +4495,89 @@ def compact_mvcc_retired_rows(
     min_elsewhere = _min_pinned_elsewhere(directory)
     specs, _by_name, _lookup, _names = mvcc_schema_specs()
 
-    before_stamp = mvcc_file_stamp(db_path)
     deleted_total = 0
     cleanup_below_gen: int | None = None
-    conn = sqlite3.connect(db_path)
-    try:
-        _configure_writer_pragmas(conn)
-        conn.execute("BEGIN IMMEDIATE")
-        state = conn.execute(
-            "SELECT head_gen, min_retained_gen FROM main.mvcc_state WHERE singleton = 1"
-        ).fetchone()
-        if state is None:
-            conn.rollback()
-            return 0
-        head_gen, current_min = int(state[0]), int(state[1])
-        row = conn.execute(
-            "SELECT min(mvcc_gen) FROM main.generations WHERE status = 'accepted'"
-        ).fetchone()
-        min_accepted = head_gen if (row is None or row[0] is None) else int(row[0])
-        candidates = [min_accepted, head_gen]
-        if min_here is not None:
-            candidates.append(min_here)
-        if min_elsewhere is not None:
-            candidates.append(min_elsewhere)
-        safe_min = min(candidates)
-        if safe_min <= current_min:
-            conn.rollback()
-            _checkpoint_nonblocking(conn, vacuum_pages=0)
-            cleanup_below_gen = current_min
-        else:
-            decrements: Counter[int] = Counter()
-            for spec in specs:
-                if spec.dict_columns:
-                    ret_cols = ", ".join(spec.dict_columns)
-                    rows = conn.execute(
-                        f"DELETE FROM main.{spec.backing} "
-                        f"WHERE until_gen IS NOT NULL AND until_gen <= ? "
-                        f"RETURNING {ret_cols}",
-                        (safe_min,),
-                    ).fetchall()
-                    deleted_total += len(rows)
-                    for r in rows:
-                        for val in r:
-                            if val is not None:
-                                decrements[int(val)] += 1
-                else:
-                    cur = conn.execute(
-                        f"DELETE FROM main.{spec.backing} "
-                        "WHERE until_gen IS NOT NULL AND until_gen <= ?",
-                        (safe_min,),
-                    )
-                    deleted_total += cur.rowcount
-
-            if decrements:
-                pairs = sorted(decrements.items())
-                execute_values(
-                    conn,
-                    "WITH dec(id, n) AS (VALUES {}) "
-                    "UPDATE main._str_dict SET refs = max(0, refs - "
-                    "(SELECT n FROM dec WHERE dec.id = _str_dict.id)) "
-                    "WHERE id IN (SELECT id FROM dec)",
-                    pairs,
-                )
-                execute_in(
-                    conn,
-                    "DELETE FROM main._str_dict WHERE id IN ({}) AND refs <= 0",
-                    [ident for ident, _n in pairs],
-                )
-            conn.execute(
-                "UPDATE main.mvcc_state SET min_retained_gen = ? WHERE singleton = 1",
-                (safe_min,),
-            )
-            conn.commit()
-            _checkpoint_nonblocking(conn, vacuum_pages=vacuum_pages if deleted_total > 0 else 0)
-            cleanup_below_gen = safe_min
-    except BaseException:
+    with _in_process_writer(directory, db_path):
+        conn = sqlite3.connect(db_path)
         try:
-            conn.rollback()
-        except sqlite3.Error:
-            pass
-        raise
-    finally:
-        conn.close()
+            _configure_writer_pragmas(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            state = conn.execute(
+                "SELECT head_gen, min_retained_gen FROM main.mvcc_state WHERE singleton = 1"
+            ).fetchone()
+            if state is None:
+                conn.rollback()
+                return 0
+            head_gen, current_min = int(state[0]), int(state[1])
+            row = conn.execute(
+                "SELECT min(mvcc_gen) FROM main.generations WHERE status = 'accepted'"
+            ).fetchone()
+            min_accepted = head_gen if (row is None or row[0] is None) else int(row[0])
+            candidates = [min_accepted, head_gen]
+            if min_here is not None:
+                candidates.append(min_here)
+            if min_elsewhere is not None:
+                candidates.append(min_elsewhere)
+            safe_min = min(candidates)
+            if safe_min <= current_min:
+                conn.rollback()
+                _checkpoint_nonblocking(conn, vacuum_pages=0)
+                cleanup_below_gen = current_min
+            else:
+                decrements: Counter[int] = Counter()
+                for spec in specs:
+                    if spec.dict_columns:
+                        ret_cols = ", ".join(spec.dict_columns)
+                        rows = conn.execute(
+                            f"DELETE FROM main.{spec.backing} "
+                            f"WHERE until_gen IS NOT NULL AND until_gen <= ? "
+                            f"RETURNING {ret_cols}",
+                            (safe_min,),
+                        ).fetchall()
+                        deleted_total += len(rows)
+                        for r in rows:
+                            for val in r:
+                                if val is not None:
+                                    decrements[int(val)] += 1
+                    else:
+                        cur = conn.execute(
+                            f"DELETE FROM main.{spec.backing} "
+                            "WHERE until_gen IS NOT NULL AND until_gen <= ?",
+                            (safe_min,),
+                        )
+                        deleted_total += cur.rowcount
 
-    after_stamp = mvcc_file_stamp(db_path)
-    _record_writer_transition(directory, before_stamp, after_stamp)
+                if decrements:
+                    pairs = sorted(decrements.items())
+                    execute_values(
+                        conn,
+                        "WITH dec(id, n) AS (VALUES {}) "
+                        "UPDATE main._str_dict SET refs = max(0, refs - "
+                        "(SELECT n FROM dec WHERE dec.id = _str_dict.id)) "
+                        "WHERE id IN (SELECT id FROM dec)",
+                        pairs,
+                    )
+                    execute_in(
+                        conn,
+                        "DELETE FROM main._str_dict WHERE id IN ({}) AND refs <= 0",
+                        [ident for ident, _n in pairs],
+                    )
+                conn.execute(
+                    "UPDATE main.mvcc_state SET min_retained_gen = ? WHERE singleton = 1",
+                    (safe_min,),
+                )
+                conn.commit()
+                _checkpoint_nonblocking(conn, vacuum_pages=vacuum_pages if deleted_total > 0 else 0)
+                cleanup_below_gen = safe_min
+        except BaseException:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
     if cleanup_below_gen is not None:
         _cleanup_evicted_pin_files(directory, below_gen=cleanup_below_gen)
     return deleted_total
@@ -4542,7 +4643,8 @@ def release_mvcc_pin(pin_key: tuple[str, int]) -> None:
 
 
 def mvcc_stamp_check(directory: Path, db_path: Path) -> bool:
-    return _is_known_stamp(directory, mvcc_file_stamp(db_path))
+    _stamp, known, _epoch = _observe_stamp_waiting_for_writer(directory, db_path)
+    return known
 
 
 def mark_mvcc_generation_authenticated(
