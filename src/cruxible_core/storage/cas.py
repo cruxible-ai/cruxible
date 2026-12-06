@@ -922,7 +922,14 @@ class DryRunBodyStore:
     def virtual_byte_length(self, digest: str) -> int | None:
         """Byte length for a dry-run snapshot body not uploaded to CAS, or None."""
 
-        return self._virtual_sizes.get(digest)
+        virtual = self._virtual_sizes.get(digest)
+        if virtual is None or digest in self._held:
+            return None
+        from cruxible_core.storage.read_positions import PositionedBodies
+
+        if PositionedBodies(self._base).verify(digest):
+            return None
+        return virtual
 
     def file_identity(self, digest: str) -> tuple[int, int, int, int, int] | None:
         held = self._held.get(digest)
@@ -944,6 +951,10 @@ class DryRunBodyStore:
     def read(self, digest: str, *, access: BodyAccessContext) -> bytes:
         held = self._held.get(digest)
         if held is None:
+            if self.virtual_byte_length(digest) is not None:
+                if not access.can_read_body:
+                    raise CasError("body access is denied")
+                raise CasError("CAS object is missing")
             return self._base.read(digest, access=access)
         if not access.can_read_body:
             raise CasError("body access is denied")

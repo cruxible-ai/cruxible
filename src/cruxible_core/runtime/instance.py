@@ -169,6 +169,7 @@ from cruxible_core.indexes.sqlite import (
     ProjectionEvicted,
     ProjectionHandle,
     ProjectionPool,
+    ProjectionTrustEpochAdvanced,
     bind_projection,
     load_projection_manifest,
     projection_tree_inventory,
@@ -3404,22 +3405,27 @@ class PlaybillInstance:
         directory = paths["projections"]
         if verified == self.accepted_coordinate():
             # The serving head is never evicted; its handle holds its piece too.
-            try:
-                return self._projection_sources(
-                    bind_current_projection(directory, expected=verified)
-                )
-            except ServingPointerMoved:
-                # A settle publishes the next serving pointer before this
-                # process advances its head. A read is a snapshot at its own
-                # coordinate: bind that coordinate's own manifest, built when it
-                # was accepted. Retention keeps the head's parent, so it is
-                # there; this never builds, and a missing one stays refused.
-                return self._projection_sources(
-                    bind_projection(
-                        directory / self._manifest_name_for_coordinate(verified, directory),
-                        expected=verified,
-                    )
-                )
+            for attempt in range(2):
+                try:
+                    try:
+                        return self._projection_sources(
+                            bind_current_projection(directory, expected=verified)
+                        )
+                    except ServingPointerMoved:
+                        # A settle publishes the next serving pointer before this
+                        # process advances its head. A read is a snapshot at its own
+                        # coordinate: bind that coordinate's own manifest, built when it
+                        # was accepted. Retention keeps the head's parent, so it is
+                        # there; this never builds, and a missing one stays refused.
+                        return self._projection_sources(
+                            bind_projection(
+                                directory / self._manifest_name_for_coordinate(verified, directory),
+                                expected=verified,
+                            )
+                        )
+                except ProjectionTrustEpochAdvanced:
+                    if attempt == 1:
+                        raise
         # Naming the manifest needs only this coordinate. The replay-proven
         # coordinates of every generation are built only for a rebuild, so a
         # bind at a base behind the head costs the same at any history length.
@@ -3433,6 +3439,7 @@ class PlaybillInstance:
             output_staging_directory=directory / f".stage-historical-bind-{secrets.token_hex(12)}"
         )
         manifest_path = directory / projection_manifest_name(request)
+        retried_trust = False
         for _attempt in range(3):
             if manifest_path.exists():
                 try:
@@ -3442,6 +3449,11 @@ class PlaybillInstance:
                         bind_projection(manifest_path, expected=verified)
                     )
                 except ProjectionEvicted:
+                    continue
+                except ProjectionTrustEpochAdvanced:
+                    if retried_trust:
+                        raise
+                    retried_trust = True
                     continue
             # Only replay-proven coordinates reach this point. Rebuild a missing
             # historical projection (never built, or evicted past retention)

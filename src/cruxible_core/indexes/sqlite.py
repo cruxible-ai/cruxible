@@ -763,6 +763,10 @@ class ProjectionEvicted(ProjectionIntegrityError):
     """The coordinate was evicted while it was being bound; binding again rebuilds it."""
 
 
+class ProjectionTrustEpochAdvanced(ProjectionIntegrityError):
+    """Same-process MVCC trust epoch advanced during attach_sources; bind may retry once."""
+
+
 def _manifest_vanished(error: BaseException) -> bool:
     """Whether a manifest refusal came from the manifest being absent (ENOENT) when read.
 
@@ -973,9 +977,9 @@ class ProjectionHandle:
 
         if isinstance(self._connection, MVCCReadConnection):
             directory = self.index_path.parent
-            if not self._connection.is_trust_epoch_current() or not mvcc_stamp_check(
-                directory, self.index_path
-            ):
+            if not self._connection.is_trust_epoch_current():
+                raise ProjectionTrustEpochAdvanced("bound typed projection file identity changed")
+            if not mvcc_stamp_check(directory, self.index_path):
                 raise ProjectionIntegrityError("bound typed projection file identity changed")
             if mvcc_is_source_authenticated(self._verification_identity):
                 return
@@ -1741,6 +1745,7 @@ __all__ = [
     "ProjectionEvicted",
     "ProjectionHandle",
     "ProjectionPool",
+    "ProjectionTrustEpochAdvanced",
     "bind_projection",
     "canonical_logical_export",
     "detect_projection_orphans",

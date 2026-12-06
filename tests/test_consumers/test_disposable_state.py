@@ -114,3 +114,50 @@ def test_consumer_runner_wakes_immediately_from_idle_backoff(
         assert time.monotonic() - t0 < 0.5
     finally:
         runner.close()
+
+
+def test_disposable_state_bounds_wal_journal_size_and_checkpoints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DisposableState sets journal_size_limit=4 MiB and runs periodic WAL checkpoints."""
+    from cruxible_core.consumers import state as state_module
+    from cruxible_core.indexes.history.history_index import (
+        WORKING_WAL_CHECKPOINT_STRIDE,
+        WORKING_WAL_JOURNAL_SIZE_LIMIT,
+    )
+
+    instance = SimpleNamespace(
+        root=str(tmp_path), descriptor=SimpleNamespace(storage=SimpleNamespace(exhaust="exhaust"))
+    )
+    state = DisposableState(
+        "next/wal_bounds", "CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT);"
+    )
+    key = state.path(instance).resolve()
+
+    assert WORKING_WAL_JOURNAL_SIZE_LIMIT == 4 * 1024 * 1024
+    assert WORKING_WAL_CHECKPOINT_STRIDE == 16
+
+    with state.open(instance) as conn:
+        assert conn is not None
+        assert conn.execute("PRAGMA journal_size_limit").fetchone() == (
+            WORKING_WAL_JOURNAL_SIZE_LIMIT,
+        )
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("INSERT INTO items VALUES (1, ?)", ("x" * 2048,))
+
+    monkeypatch.setattr(state_module, "WORKING_WAL_CHECKPOINT_STRIDE", 4)
+    for idx in range(2, 10):
+        with state.open(instance) as conn:
+            assert conn is not None
+            conn.execute("INSERT INTO items VALUES (?, ?)", (idx, "x" * 2048))
+    assert state._wal_commits[key] == 9
+
+    # Force over-limit branch with a tiny limit and verify WAL truncates cleanly.
+    monkeypatch.setattr(state_module, "WORKING_WAL_JOURNAL_SIZE_LIMIT", 1)
+    with state.open(instance) as conn:
+        assert conn is not None
+        conn.execute("PRAGMA journal_size_limit=4096")
+        conn.execute("INSERT INTO items VALUES (?, ?)", (10, "y" * 8192))
+
+    wal_path = key.with_name(key.name + "-wal")
+    assert not wal_path.exists() or wal_path.stat().st_size <= 4096
