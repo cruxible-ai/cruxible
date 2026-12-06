@@ -1286,12 +1286,21 @@ class GetBatchRequest(_StrictGetModel):
             "indexes. Other kinds retain their ordinary suggestions."
         ),
     )
+    allow_missing: bool = Field(
+        default=False,
+        description=(
+            "SDK-internal: when true, refs that fail resolution with "
+            "cruxible.get.ref_not_found are returned in `missing` instead of "
+            "failing the batch with HTTP 404."
+        ),
+    )
 
 
 class GetBatchResult(_StrictGetModel):
     tag: Literal["playbill-get-batch-result-v1"] = "playbill-get-batch-result-v1"
     coordinate: AcceptedCoordinate
     results: tuple[GetResult, ...]
+    missing: tuple[str, ...] = ()
 
 
 __all__ = [

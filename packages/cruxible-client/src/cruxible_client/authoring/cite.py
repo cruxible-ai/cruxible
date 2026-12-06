@@ -87,6 +87,7 @@ class CitationSpec:
     section: tuple[str, ...] | None = None
     anchor: str | None = None
     whole: bool = False
+    snapshot: bool = False
     source_id: str | None = None
     media_type: str | None = None
     replace: bool = False
@@ -104,12 +105,11 @@ class CitationSpec:
         ws_root = workspace.expanduser().resolve() if workspace is not None else None
         raw_path = Path(self.target).expanduser()
         has_selector = self._has_selector()
-        force_snapshot = (
-            self.whole
+        explicit_snapshot = (
+            self.snapshot
             or self.media_type is not None
             or self.replace
             or self.source_id is not None
-            or not has_selector
         )
 
         # Locate local file relative to workspace (first) or absolute/cwd.
@@ -136,9 +136,10 @@ class CitationSpec:
                 local_file = resolved_cwd
 
         if (
-            force_snapshot
+            explicit_snapshot
             or (local_file is not None and rel_workspace is None)
             or (raw_path.is_absolute() and rel_workspace is None)
+            or (rel_workspace is None and (self.whole or not has_selector))
         ):
             use_whole = self.whole or not has_selector
             if (
@@ -178,8 +179,9 @@ class CitationSpec:
             )
         if self.lines is not None:
             return FileEvidence(file=file_label, lines=self.lines)
-        assert self.anchor is not None
-        return FileEvidence.from_anchor(file_label, self.anchor)
+        if self.anchor is not None:
+            return FileEvidence.from_anchor(file_label, self.anchor)
+        return FileEvidence(file=file_label, whole=True)
 
 
 def cite(
@@ -189,6 +191,7 @@ def cite(
     section: SectionArg | None = None,
     anchor: str | None = None,
     whole: bool = False,
+    snapshot: bool = False,
     source_id: str | None = None,
     media_type: str | None = None,
     replace: bool = False,
@@ -197,10 +200,11 @@ def cite(
     """Build a unified evidence citation for a file, section, snapshot, or Capture.
 
     Accepts ``str`` / ``Path`` (including ``path:line``, ``path:start-end``, and
-    ``path#anchor`` shorthands) or a :class:`CaptureRef`. Workspace files with a
-    line, anchor, or section selector resolve to workspace citations (and are
-    auto-catalogued on write); external paths, bare whole files, and options
-    such as ``whole=True`` / ``source_id`` / ``media_type`` / ``replace=True``
+    ``path#anchor`` shorthands) or a :class:`CaptureRef`. Workspace files (with a
+    line, anchor, section selector, ``whole=True``, or bare workspace path)
+    resolve to workspace citations preserving repo-relative paths and are
+    auto-catalogued on write; external paths and snapshot options such as
+    ``snapshot=True`` / ``source_id`` / ``media_type`` / ``replace=True``
     resolve to CAS-backed snapshots automatically.
     """
     if isinstance(target, CaptureRef):
@@ -267,6 +271,7 @@ def cite(
                 for x in (norm_lines, norm_section, norm_anchor, source_id, media_type)
             )
             or whole
+            or snapshot
             or replace
         ):
             raise ValueError(
@@ -286,6 +291,7 @@ def cite(
         section=norm_section,
         anchor=norm_anchor,
         whole=whole,
+        snapshot=snapshot,
         source_id=source_id,
         media_type=media_type,
         replace=replace,

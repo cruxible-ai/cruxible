@@ -38,7 +38,12 @@ from cruxible_client.authoring.source_file import (
     read_governed_sources,
     resolve_workspace_source_path,
 )
-from cruxible_client.contracts.authoring.models import WorkingDigestCoordinate
+from cruxible_client.contracts.authoring.models import (
+    WorkingAnchorWindow,
+    WorkingDigestCoordinate,
+    WorkingSelectionObservation,
+)
+from cruxible_client.contracts.captures import FOREIGN_SOURCE_MAX_BYTES
 from cruxible_client.contracts.declared_blocks import (
     declares_projection_block,
     stamped_projection_windows,
@@ -522,6 +527,7 @@ def write_workspace(
         return cur_client, cur_id
 
     root = workspace.expanduser().resolve()
+    known_paths: dict[str, str] = {}
     if not root.is_dir():
         return _write_workspace(
             request,
@@ -531,6 +537,7 @@ def write_workspace(
             client=client,
             instance_id=instance_id,
             client_factory=_get_client if client_factory is not None else None,
+            known_paths=known_paths,
         )
     with HeldRoot(root) as held:
         outcome = _write_workspace(
@@ -541,9 +548,16 @@ def write_workspace(
             client=client,
             instance_id=instance_id,
             client_factory=_get_client if client_factory is not None else None,
+            known_paths=known_paths,
         )
     cur_client, cur_id = resolved_client[0]
-    return _with_file_paths(outcome, root, client=cur_client, instance_id=cur_id)
+    return _with_file_paths(
+        outcome,
+        root,
+        client=cur_client,
+        instance_id=cur_id,
+        known_paths=known_paths,
+    )
 
 
 def _with_file_paths(
@@ -552,6 +566,7 @@ def _with_file_paths(
     *,
     client: Any = None,
     instance_id: str | None = None,
+    known_paths: Mapping[str, str] | None = None,
 ) -> WriteOutcome:
     """The outcome, its text naming a note's (or edited section's) file by workspace path.
 
@@ -561,7 +576,20 @@ def _with_file_paths(
     if not any(change.file for change in outcome.changes) and all(doc.file for doc in outcome.docs):
         return outcome
     paths: dict[str, str] = dict(catalog_file_paths(workspace))
-    if client is not None and instance_id is not None and hasattr(client, "list_sources"):
+    if known_paths:
+        for source_id, rel_path in known_paths.items():
+            paths.setdefault(source_id, rel_path)
+    needed_ids = {
+        *(change.file for change in outcome.changes if change.file),
+        *(doc.source_id for doc in outcome.docs if not doc.file and doc.source_id),
+    }
+    missing_ids = [sid for sid in needed_ids if sid not in paths]
+    if (
+        missing_ids
+        and client is not None
+        and instance_id is not None
+        and hasattr(client, "list_sources")
+    ):
         try:
             _coord, governed = read_governed_sources(
                 client,
@@ -587,6 +615,7 @@ def _write_workspace(
     client: Any = None,
     instance_id: str | None = None,
     client_factory: Callable[[], tuple[Any, str | None]] | None = None,
+    known_paths: dict[str, str] | None = None,
 ) -> WriteOutcome:
     files: dict[Path, _File] = {}
     records: list[tuple[str, _File, DocEditObservation]] = []
@@ -604,10 +633,18 @@ def _write_workspace(
 
     governed_by_id: dict[str, SourceRegistration | None] = {}
     governed_by_locator: dict[tuple[str, str], SourceRegistration | None] = {}
+    loaded_by_file: dict[str, _File] = {}
     client_initialized = False
     local_aliases: Mapping[str, Path] = (
         load_local_root_aliases(workspace) if workspace.is_dir() else {"default": workspace}
     )
+
+    def _record_governed(reg: SourceRegistration) -> None:
+        if isinstance(reg.spec, WorkspaceSourceSpec):
+            governed_by_id[reg.source_id] = reg
+            governed_by_locator[(reg.spec.root, reg.spec.path)] = reg
+            if known_paths is not None and reg.spec.root == "default":
+                known_paths.setdefault(reg.source_id, reg.spec.path)
 
     def _ensure_client() -> tuple[Any, str | None]:
         nonlocal client_initialized, client, instance_id
@@ -620,6 +657,11 @@ def _write_workspace(
     def _lookup_source_by_id(candidate_id: str) -> SourceRegistration | None:
         if candidate_id in governed_by_id:
             return governed_by_id[candidate_id]
+        try:
+            source_path(candidate_id)
+        except SourceFormatError:
+            governed_by_id[candidate_id] = None
+            return None
         c, iid = _ensure_client()
         found: SourceRegistration | None = None
         if c is not None and iid is not None and hasattr(c, "list_sources"):
@@ -639,6 +681,7 @@ def _write_workspace(
                 )
                 if reg.source_id == candidate_id and isinstance(reg.spec, WorkspaceSourceSpec):
                     found = reg
+                    _record_governed(found)
         governed_by_id[candidate_id] = found
         return found
 
@@ -666,12 +709,15 @@ def _write_workspace(
                 )
                 if isinstance(reg.spec, WorkspaceSourceSpec):
                     found = reg
+                    _record_governed(found)
         governed_by_locator[key] = found
         return found
 
     def load(
         file: str, *, name: str | None = None, editing: bool = False, citing: bool = False
     ) -> _File:
+        if name is None and file in loaded_by_file:
+            return loaded_by_file[file]
         ws_root = "default"
         rel_path = ""
         gov_reg: SourceRegistration | None = None
@@ -705,7 +751,9 @@ def _write_workspace(
             rel_path = path.relative_to(workspace).as_posix()
             gov_reg = _lookup_source_by_locator("default", rel_path)
         if path in files:
-            return files[path]
+            existing_state = files[path]
+            loaded_by_file[file] = existing_state
+            return existing_state
         matches = () if catalog is None else catalog.entries_for_path(path)
         if len(matches) > 1 and gov_reg is None:
             raise DocSectionError(
@@ -775,6 +823,12 @@ def _write_workspace(
         state.catalogue = gov_reg is None and entry is None and not editing
         state.register_in_ledger = needs_ledger_reg
         files[path] = state
+        loaded_by_file[file] = state
+        loaded_by_file[state.source_id] = state
+        if state.rel_path:
+            loaded_by_file[state.rel_path] = state
+            if known_paths is not None and state.ws_root == "default":
+                known_paths.setdefault(state.source_id, state.rel_path)
         return state
 
     try:
@@ -878,6 +932,42 @@ def _write_workspace(
                             "file": state.source_id,
                         }
                     )
+                if ev.whole:
+                    content = state.current
+                    if not content:
+                        raise DocSectionError(
+                            "file_empty",
+                            f"{cited} is empty; a whole-file citation requires at least one byte.",
+                            repair="Cite a non-empty workspace file",
+                        )
+                    if len(content) > FOREIGN_SOURCE_MAX_BYTES:
+                        raise DocSectionError(
+                            "file_too_large",
+                            f"{cited} is {len(content)} bytes, which exceeds the "
+                            f"{FOREIGN_SOURCE_MAX_BYTES}-byte workspace citation budget.",
+                            repair=(
+                                "Cite a line range, anchor, or section, or pass "
+                                "snapshot=True for a CAS snapshot"
+                            ),
+                        )
+                    digest = "sha256:" + hashlib.sha256(content).hexdigest()
+                    observation = WorkingSelectionObservation(
+                        source_id=state.source_id,
+                        coordinate=WorkingDigestCoordinate(
+                            source_content_digest=digest,
+                            source_byte_length=len(content),
+                        ),
+                        source_content_base64=source_content_for_observation(content),
+                        selected_content_base64=base64.b64encode(content).decode("ascii"),
+                        selected_bytes_digest=digest,
+                        selector=WorkingAnchorWindow(
+                            anchor="(whole file)",
+                            start_byte=0,
+                            end_byte=len(content),
+                            observed_occurrence_count=1,
+                        ),
+                    )
+                    return ev.model_copy(update={"observation": observation})
                 if ev.lines is not None:
                     start, end = ev.lines
                     try:

@@ -219,6 +219,44 @@ def ref(model: type[S], subject_id: str) -> Ref[S]:
     return Ref(model.subject_kind(), subject_id)
 
 
+def _normalize_field_contracts(contracts: Sequence[str] | str | None) -> tuple[str, ...] | None:
+    if contracts is None:
+        return None
+    if isinstance(contracts, str):
+        if not contracts.strip():
+            raise SchemaDefinitionError("Field(..., contracts=...) must not be empty")
+        return (contracts,)
+    if isinstance(contracts, Sequence) and not isinstance(contracts, (bytes, bytearray)):
+        items = tuple(contracts)
+        if not items:
+            raise SchemaDefinitionError(
+                "Field(..., contracts=...) requires at least one CaptureContract name"
+            )
+        for item in items:
+            if not isinstance(item, str) or not item.strip():
+                raise SchemaDefinitionError(
+                    "Field(..., contracts=...) entries must be non-empty CaptureContract names"
+                )
+        if len(set(items)) != len(items):
+            raise SchemaDefinitionError("Field(..., contracts=...) names each contract once")
+        return items
+    raise SchemaDefinitionError(
+        f"Field(..., contracts=...) must be a CaptureContract name or sequence of names, "
+        f"got {type(contracts).__name__}"
+    )
+
+
+def _validate_evidence_contracts(
+    evidence: EvidenceRequirement | None,
+    contracts: tuple[str, ...] | None,
+) -> None:
+    if evidence == "none" and contracts is not None:
+        raise SchemaDefinitionError(
+            "Field() cannot combine evidence='none' with contracts=...; "
+            "omit evidence= or pass evidence='captured' or evidence='self'"
+        )
+
+
 @dataclass(frozen=True)
 class FieldSpec:
     """Declarative metadata attached via ``Annotated[T, Field(...)]`` or ``= Field(...)``."""
@@ -236,6 +274,7 @@ class FieldSpec:
     description: str | None = None
     predicate: str | None = None
     evidence: EvidenceRequirement | None = None
+    contracts: tuple[str, ...] | None = None
     ordered: bool = False
     max_items: int | None = None
     list_value: bool = False
@@ -244,6 +283,9 @@ class FieldSpec:
 
     def merge(self, other: FieldSpec) -> FieldSpec:
         """Combine two ``FieldSpec`` objects; explicit attributes in ``other`` win."""
+        merged_evidence = other.evidence if other.evidence is not None else self.evidence
+        merged_contracts = other.contracts if other.contracts is not None else self.contracts
+        _validate_evidence_contracts(merged_evidence, merged_contracts)
         return FieldSpec(
             default=other.default if other.default is not _MISSING else self.default,
             default_factory=(
@@ -261,7 +303,8 @@ class FieldSpec:
             key=self.key or other.key,
             description=other.description if other.description is not None else self.description,
             predicate=other.predicate if other.predicate is not None else self.predicate,
-            evidence=other.evidence if other.evidence is not None else self.evidence,
+            evidence=merged_evidence,
+            contracts=merged_contracts,
             ordered=self.ordered or other.ordered,
             max_items=other.max_items if other.max_items is not None else self.max_items,
             list_value=self.list_value or other.list_value,
@@ -291,6 +334,7 @@ def Field(
     description: str | None = None,
     predicate: str | None = None,
     evidence: EvidenceRequirement | None = None,
+    contracts: Sequence[str] | str | None = None,
     ordered: bool = False,
     max_items: int | None = None,
     list_value: bool = False,
@@ -302,6 +346,8 @@ def Field(
     Use either as metadata inside ``Annotated[str, Field(max_len=64)]`` or as a
     field default value ``owner: str = Field(max_len=64, role="observation")``.
     """
+    norm_contracts = _normalize_field_contracts(contracts)
+    _validate_evidence_contracts(evidence, norm_contracts)
     return FieldSpec(
         default=default,
         default_factory=default_factory,
@@ -316,6 +362,7 @@ def Field(
         description=description,
         predicate=predicate,
         evidence=evidence,
+        contracts=norm_contracts,
         ordered=ordered,
         max_items=max_items,
         list_value=list_value,
@@ -376,6 +423,8 @@ class SubjectFieldInfo:
             payload["permitted_roles"] = self.spec.permitted_roles
         if self.spec.evidence is not None:
             payload["evidence_requirement"] = self.spec.evidence
+        if self.spec.contracts is not None:
+            payload["evidence"] = self.spec.contracts
         if self.spec.canonical_form is not None:
             payload["canonical_form"] = self.spec.canonical_form
         if self.spec.referent_sensitivity is not None:
@@ -621,7 +670,17 @@ class Subject(metaclass=_SubjectMeta):
                 )
             kind_name = explicit_kind
         else:
-            kind_name = _camel_to_snake(cls.__name__)
+            inherited_kind = next(
+                (
+                    base.__subject_kind_name__
+                    for base in cls.__mro__[1:]
+                    if base is not Subject
+                    and issubclass(base, Subject)
+                    and base.__subject_kind_name__
+                ),
+                None,
+            )
+            kind_name = inherited_kind or _camel_to_snake(cls.__name__)
         cls.__subject_kind_name__ = kind_name
         cls.__subject_fields_cache__ = None
 
@@ -1117,6 +1176,18 @@ def _claim_type_matches(
         and existing.evidence_requirement != desired.evidence_requirement
     ):
         return False
+    if desired.evidence is not None:
+        from cruxible_client.contracts.public_names import stored_contract_name
+
+        wanted_contracts = {stored_contract_name(name) for name in desired.evidence}
+        existing_contracts = {
+            item.target.name
+            for rule in existing.evidence_admission_policy.rules
+            if rule.rule_id == "evidence"
+            for item in rule.capture_contracts
+        }
+        if existing_contracts != wanted_contracts:
+            return False
     if desired.canonical_form is not None and tuple(existing.canonical_form) != tuple(
         desired.canonical_form
     ):
@@ -1146,12 +1217,14 @@ def _shared_predicate_signature(info: SubjectFieldInfo) -> tuple[Any, ...]:
     canonical_form = (
         tuple(info.spec.canonical_form) if info.spec.canonical_form is not None else default_cf
     )
+    contracts = tuple(sorted(set(info.spec.contracts))) if info.spec.contracts is not None else ()
     return (
         info.cardinality,
         info.field_type.model_dump(mode="json"),
         info.spec.role,
         permitted_roles,
         evidence,
+        contracts,
         canonical_form,
         info.spec.referent_sensitivity or "identity",
     )

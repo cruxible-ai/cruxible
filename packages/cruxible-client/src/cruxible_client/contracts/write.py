@@ -384,6 +384,12 @@ class FileEvidence(_StrictWriteModel):
             }
         ),
     ] = Field(default=None, exclude_if=_omit_none, json_schema_extra=bare_json_schema)
+    whole: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        json_schema_extra=bare_json_schema,
+        description="Cite the whole workspace file as exact bytes.",
+    )
     observation: WorkingSelectionObservation | None = Field(
         default=None,
         description="Filled by the client that read the file; leave it out.",
@@ -391,7 +397,7 @@ class FileEvidence(_StrictWriteModel):
 
     if TYPE_CHECKING:
         # Static type checkers reject bare FileEvidence(file="path") with no selector;
-        # require explicit lines=, anchor=, or observation=, or use from_lines / from_anchor.
+        # require lines=, anchor=, whole=True, or observation=, or use from_lines / from_anchor.
         @overload
         def __init__(
             self,
@@ -417,9 +423,20 @@ class FileEvidence(_StrictWriteModel):
             self,
             *,
             file: str,
+            whole: Literal[True],
+            kind: Literal["file"] = "file",
+            observation: WorkingSelectionObservation | None = None,
+        ) -> None: ...
+
+        @overload
+        def __init__(
+            self,
+            *,
+            file: str,
             observation: WorkingSelectionObservation,
             kind: Literal["file"] = "file",
             lines: int | tuple[int, int] | None = None,
+            whole: bool = False,
         ) -> None: ...
 
         def __init__(self, **data: Any) -> None: ...
@@ -458,13 +475,20 @@ class FileEvidence(_StrictWriteModel):
     @model_validator(mode="after")
     def _selector(self) -> FileEvidence:
         anchored = "#" in self.file
+        if self.whole:
+            if anchored or self.lines is not None:
+                raise ValueError(
+                    "file evidence cannot combine whole=True with PATH#ANCHOR or lines"
+                )
+            return self
         if self.lines is None:
             if not anchored:
                 raise ValueError(
-                    "file evidence needs PATH#ANCHOR, or PATH with lines=N or lines=(START, END) "
-                    "(prefer FileEvidence.from_anchor(path, quote) or "
-                    "FileEvidence.from_lines(path, start, end)); for a whole-file snapshot, "
-                    "use SnapshotEvidence(snapshot=path, whole=True)"
+                    "file evidence needs PATH#ANCHOR, or PATH with lines=N or lines=(START, END), "
+                    "or whole=True (prefer FileEvidence.from_anchor(path, quote), "
+                    "FileEvidence.from_lines(path, start, end), or "
+                    "FileEvidence(file=path, whole=True)); "
+                    "for a whole-file CAS snapshot, use SnapshotEvidence(snapshot=path, whole=True)"
                 )
             return self
         if anchored:

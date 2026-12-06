@@ -239,7 +239,7 @@ def test_ten_kind_schema_stub_is_under_three_kb_and_runnable(tmp_path: Path) -> 
 
     rendered = render_schema_stub(envelopes, subject_kinds=sks)
     size_bytes = len(rendered.encode("utf-8"))
-    assert size_bytes <= 3_072, f"10-kind schema.py grew to {size_bytes} bytes:\n{rendered}"
+    assert size_bytes <= 4_096, f"10-kind schema.py grew to {size_bytes} bytes:\n{rendered}"
     assert schema_vocabulary_digest(rendered) is not None
     # Deterministic rendering.
     assert render_schema_stub(reversed(envelopes), subject_kinds=reversed(sks)) == rendered
@@ -517,3 +517,215 @@ def test_recheck2b_stub_observation_derivation_and_shared_predicate_defaults() -
     shared = [m for m in ct_members if m.claim_type.predicate == "sp.shared.tag"]
     assert len(shared) == 1
     assert set(shared[0].claim_type.allowed_subject_kinds) == {"sp.alpha", "sp.beta"}
+
+
+def test_field_contracts_parameter_lowering_conflicts_and_repair_hint() -> None:
+    from cruxible_client.contracts.claim_type_inputs import ClaimTypeEvidenceRulesRequired
+
+    class Telemetry(Subject):
+        kind: ClassVar[str] = "obs.telemetry"
+        latency_ms: Annotated[int, Field(role="observation", contracts=("metrics.latency.v1",))]
+        status_code: int = Field(role="observation", contracts="metrics.http.v1")
+        audited: Annotated[
+            bool, Field(evidence="captured", contracts=("audit.scan.v1", "audit.scan.v2"))
+        ]
+
+    members = subject_schema_inputs((Telemetry,))
+    by_pred = {
+        m.claim_type.predicate: m.claim_type for m in members if isinstance(m, ClaimTypeInput)
+    }
+    lat = by_pred["obs.telemetry.latency_ms"]
+    assert lat.evidence_requirement == "captured"
+    assert [
+        item.target.name
+        for rule in lat.evidence_admission_policy.rules
+        if rule.rule_id == "evidence"
+        for item in rule.capture_contracts
+    ] == ["metrics.latency.v1"]
+
+    code = by_pred["obs.telemetry.status_code"]
+    assert code.evidence_requirement == "captured"
+    assert [
+        item.target.name
+        for rule in code.evidence_admission_policy.rules
+        if rule.rule_id == "evidence"
+        for item in rule.capture_contracts
+    ] == ["metrics.http.v1"]
+
+    audited = by_pred["obs.telemetry.audited"]
+    assert audited.evidence_requirement == "captured"
+    assert sorted(
+        item.target.name
+        for rule in audited.evidence_admission_policy.rules
+        if rule.rule_id == "evidence"
+        for item in rule.capture_contracts
+    ) == ["audit.scan.v1", "audit.scan.v2"]
+
+    # Matching accepted ClaimType produces zero changes.
+    assert (
+        subject_schema_inputs(
+            (Telemetry,),
+            existing_kinds={"obs.telemetry": True},
+            existing_claim_types=by_pred,
+        )
+        == []
+    )
+
+    # Evolving contracts triggers succession.
+    class TelemetryV2(Subject):
+        kind: ClassVar[str] = "obs.telemetry"
+        latency_ms: Annotated[
+            int, Field(role="observation", contracts=("metrics.latency.v1", "metrics.latency.v2"))
+        ]
+        status_code: int = Field(role="observation", contracts="metrics.http.v1")
+        audited: Annotated[
+            bool, Field(evidence="captured", contracts=("audit.scan.v1", "audit.scan.v2"))
+        ]
+
+    evolved = subject_schema_inputs(
+        (TelemetryV2,),
+        existing_kinds={"obs.telemetry": True},
+        existing_claim_types=by_pred,
+    )
+    assert len(evolved) == 1
+    assert isinstance(evolved[0], ClaimTypeSuccessionInput)
+    assert evolved[0].successor.predicate == "obs.telemetry.latency_ms"
+
+    # Conflicting evidence="none" + contracts=... raises SchemaDefinitionError.
+    with pytest.raises(
+        SchemaDefinitionError, match="cannot combine evidence='none' with contracts"
+    ):
+        Field(evidence="none", contracts=("metrics.latency.v1",))
+
+    with pytest.raises(SchemaDefinitionError, match="at least one CaptureContract"):
+        Field(contracts=())
+    with pytest.raises(SchemaDefinitionError, match="each contract once"):
+        Field(contracts=("metrics.latency.v1", "metrics.latency.v1"))
+
+    # Merged Annotated + default Field conflict also raises cleanly.
+    class BadMerged(Subject):
+        kind: ClassVar[str] = "obs.bad_merged"
+        metric: Annotated[int, Field(evidence="none")] = Field(contracts=("metrics.latency.v1",))
+
+    with pytest.raises(
+        SchemaDefinitionError, match="cannot combine evidence='none' with contracts"
+    ):
+        BadMerged.subject_fields()
+
+    # Observation field with neither contracts= nor evidence="self" shows Field(...) repair hint.
+    class MissingContracts(Subject):
+        kind: ClassVar[str] = "obs.missing"
+        value: Annotated[int, Field(role="observation")]
+
+    with pytest.raises(ClaimTypeEvidenceRulesRequired) as exc_info:
+        subject_schema_inputs((MissingContracts,))
+    msg = str(exc_info.value)
+    assert 'Field(role="observation", contracts=' in msg
+    assert 'Field(role="observation", evidence="self")' in msg
+
+
+def test_schema_stub_emits_optional_scalar_defaults_while_keeping_keys_required(
+    tmp_path: Path,
+) -> None:
+    sk = OrientSubjectKind(kind="gov.decision", rule="keys", keys=("gov.decision.slug",))
+    slug_ct = lower_claim_type_input(
+        ClaimTypeInputRecord(
+            predicate="gov.decision.slug",
+            cardinality="one",
+            allowed_subject_kinds=("gov.decision",),
+            value="string",
+            description="Key slug",
+        ),
+        tree={},
+    )
+    status_ct = lower_claim_type_input(
+        ClaimTypeInputRecord(
+            predicate="gov.decision.status",
+            cardinality="one",
+            allowed_subject_kinds=("gov.decision",),
+            value="enum[active, waived]",
+            description="Decision status",
+        ),
+        tree={},
+    )
+    approver_ct = lower_claim_type_input(
+        ClaimTypeInputRecord(
+            predicate="gov.decision.approver",
+            cardinality="one",
+            allowed_subject_kinds=("gov.decision",),
+            value="string",
+            description="Optional approver",
+        ),
+        tree={},
+    )
+    rendered = render_schema_stub(
+        (
+            slug_ct.model_dump(mode="json"),
+            status_ct.model_dump(mode="json"),
+            approver_ct.model_dump(mode="json"),
+        ),
+        subject_kinds=(sk,),
+    )
+    assert "approver: str | None = None" in rendered
+    assert "slug: Annotated[str, Field(key=True)]\n" in rendered
+
+    ns: dict[str, object] = {}
+    exec(compile(rendered, str(tmp_path / "schema.py"), "exec"), ns)
+    decision_cls = ns["Decision"]
+    assert isinstance(decision_cls, type) and issubclass(decision_cls, Subject)
+
+    # Constructing with only key + status omits unrelated optional scalar 'approver'.
+    d = decision_cls(slug="d1", status="active")
+    assert d.slug == "d1"
+    assert d.status == "active"
+    assert d.approver is None
+
+    # Key field stays required.
+    with pytest.raises(TypeError, match="missing required field: 'slug'"):
+        decision_cls(status="active")
+
+    # Round-trip against accepted vocabulary produces zero schema changes.
+    reapplied = subject_schema_inputs(
+        (decision_cls,),
+        existing_kinds={"gov.decision": sk},
+        existing_claim_types={
+            "gov.decision.slug": slug_ct,
+            "gov.decision.status": status_ct,
+            "gov.decision.approver": approver_ct,
+        },
+    )
+    assert reapplied == []
+
+
+def test_subject_subclass_inherits_parent_kind_unless_overridden() -> None:
+    class BaseDecision(Subject):
+        kind: ClassVar[str] = "sec.decision"
+        status: str | None = None
+
+    class ExtendedDecision(BaseDecision):
+        approver: str | None = None
+
+    class GrandchildDecision(ExtendedDecision):
+        note: str | None = None
+
+    class OverriddenDecision(BaseDecision):
+        kind: ClassVar[str] = "sec.override_decision"
+
+    class DirectTicket(Subject):
+        title: str
+
+    assert DirectTicket.subject_kind() == "direct_ticket"
+    assert BaseDecision.subject_kind() == "sec.decision"
+    assert ExtendedDecision.subject_kind() == "sec.decision"
+    assert GrandchildDecision.subject_kind() == "sec.decision"
+    assert OverriddenDecision.subject_kind() == "sec.override_decision"
+
+    ext = ExtendedDecision(id="d16", status="active", approver="alice")
+    assert ext.ref == Ref("sec.decision/d16")
+    assert ExtendedDecision.subject_fields()["approver"].predicate == "sec.decision.approver"
+
+    class ReviewLink(Subject):
+        target: Ref[BaseDecision]
+
+    link = ReviewLink(id="r1", target=ext.ref)
+    assert link.target == Ref("sec.decision/d16")

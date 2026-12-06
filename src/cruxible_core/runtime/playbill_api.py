@@ -3503,25 +3503,44 @@ def _playbill_get(
 def playbill_get_batch(instance_id: str, *, request: GetBatchRequest) -> GetBatchResult:
     """Several references at one coordinate: each is one ``get``, pinned to the first's."""
 
+    from contextlib import nullcontext
+
+    from cruxible_client.contracts.errors import ReadRefusalError
+    from cruxible_core.service.read_refusals import resolve_read_coordinate
+
+    check_permission("cruxible_get", instance_id=instance_id)
+    instance = get_playbill_manager().get(instance_id)
+    scope = getattr(instance, "projection_scope", None)
     results: list[GetResult] = []
-    pinned: contracts.AcceptedCoordinate | str | None = request.at
-    for ref in request.refs:
-        result = _playbill_get(
-            instance_id,
-            request=GetRequest(
-                ref=ref,
-                detail=request.detail,
-                at=pinned,
-                evaluation_time=request.evaluation_time,
-                surface=request.surface,
-                full_coordinate=True,
-            ),
-            subject_suggestions=request.subject_suggestions,
+    missing: list[str] = []
+    with scope() if scope is not None else nullcontext():
+        resolved_internal = resolve_read_coordinate(instance, at=request.at)
+        pinned = contracts.AcceptedCoordinate.model_validate(
+            AcceptedCoordinate.from_internal(resolved_internal).model_dump(mode="json")
         )
-        pinned = result.accepted_coordinate
-        results.append(result)
-    assert isinstance(pinned, contracts.AcceptedCoordinate)
-    return GetBatchResult(coordinate=pinned, results=tuple(results))
+        for ref in request.refs:
+            try:
+                result = _playbill_get(
+                    instance_id,
+                    request=GetRequest(
+                        ref=ref,
+                        detail=request.detail,
+                        at=pinned,
+                        evaluation_time=request.evaluation_time,
+                        surface=request.surface,
+                        full_coordinate=True,
+                    ),
+                    subject_suggestions=request.subject_suggestions,
+                )
+            except ReadRefusalError as exc:
+                if request.allow_missing and exc.error_code == "cruxible.get.ref_not_found":
+                    missing.append(ref)
+                    continue
+                raise
+            if result.accepted_coordinate is not None:
+                pinned = result.accepted_coordinate
+            results.append(result)
+    return GetBatchResult(coordinate=pinned, results=tuple(results), missing=tuple(missing))
 
 
 __all__ = [name for name in globals() if name.startswith("playbill_")]
