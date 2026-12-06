@@ -211,6 +211,10 @@ def _status_for_error(exc: CoreError) -> int:
         return 500
     if isinstance(exc, ProposalEvaluationIntegrityError | FloorAdmissionMisuse):
         return 500
+    # ProposalStale (and ProposalReadmitRefused) subclass ProposalAdmissionError;
+    # check them before the 400 ProposalAdmissionError branch so stale conflicts return 409.
+    if isinstance(exc, ProposalStale):
+        return 409
     if isinstance(
         exc,
         (
@@ -254,7 +258,6 @@ def _status_for_error(exc: CoreError) -> int:
             ProposalIntegrityError,
             ReviewOperationalConcurrentChangeError,
             ProposalSelectorAmbiguousError,
-            ProposalStale,
         ),
     ):
         return 409
