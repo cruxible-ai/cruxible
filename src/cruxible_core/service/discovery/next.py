@@ -2790,6 +2790,7 @@ class _CitationCommitment:
     # the canonical snapshot selector JSON for incremental drift checks.
     source_kind: Literal["foreign", "snapshot"] | None = None
     selector_json: str | None = None
+    whole: bool = False
 
 
 @dataclass(frozen=True)
@@ -2988,6 +2989,7 @@ def claim_citation_commitments(
             else None
         )
         label = window.get("section") if isinstance(window, Mapping) else None
+        whole = bool(window.get("whole")) if isinstance(window, Mapping) else False
         if citation.capture_digest not in effective_captures and not isinstance(label, Mapping):
             continue
         heading_path = label.get("path") if isinstance(label, Mapping) else None
@@ -3037,6 +3039,7 @@ def claim_citation_commitments(
                 predicate=claim.statement.predicate,
                 source_kind=source_kind,
                 selector_json=selector_json,
+                whole=whole,
                 section=(
                     tuple(str(item) for item in heading_path)
                     if isinstance(heading_path, list | tuple)
@@ -3982,6 +3985,17 @@ def _source_citation_item(
     assert source_id is not None and commitment.source_digest is not None
     if observed is None:
         return _citation_unobserved_item(commitment)
+    if commitment.whole:
+        if observed.observed_source_digest != commitment.source_digest:
+            return _citation_drift_item(
+                commitment,
+                coordinate=coordinate,
+                drift_state="changed",
+                observed_window_digest=observed.observed_source_digest,
+            )
+        if _source_scan_defect_notes(observed) is not None:
+            return _citation_unobserved_item(commitment)
+        return None
     expected_source = LogicalSourceIdentity(plane="external", identity=source_id)
     proved = any(
         proof.source == expected_source

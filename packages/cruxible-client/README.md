@@ -98,7 +98,7 @@ cruxible source add|register|ingest|list               # manage workspace & snap
 cruxible principal add NAME --key-dir DIR | list       # create / list signing principals
 cruxible proposal list [--all|--status open|settled|all]  # defaults to open only
 cruxible proposal review ID [--json]                   # inspect changes before approving
-cruxible proposal approve ID --as reviewer --key PATH  # independent reviewer signature
+cruxible proposal approve ID --signer-id reviewer --key PATH  # independent reviewer signature
 cruxible proposal withdraw ID --reason TEXT            # close an unneeded proposal
 cruxible line run NAME [--json]                        # execute a bound Line
 cruxible procedure run NAME '{}' [--json]              # accepts file path, '-', or inline JSON

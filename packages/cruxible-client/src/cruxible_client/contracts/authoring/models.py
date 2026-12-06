@@ -527,12 +527,15 @@ class WorkingAnchorWindow(_StrictAuthoringModel):
     observed_occurrence_count: int = Field(ge=0)
     selected_occurrence: int | None = Field(default=None, ge=1)
     section: SectionSelector | None = None
+    whole: bool = False
 
     @model_serializer(mode="wrap")
     def _preserve_section_presence(self, handler: Any) -> dict[str, object]:
         payload = cast(dict[str, object], handler(self))
         if "section" not in self.model_fields_set:
             payload.pop("section", None)
+        if "whole" not in self.model_fields_set and not self.whole:
+            payload.pop("whole", None)
         return payload
 
     @field_validator("anchor")
@@ -553,6 +556,8 @@ class WorkingAnchorWindow(_StrictAuthoringModel):
     def _window(self) -> "WorkingAnchorWindow":
         if self.end_byte <= self.start_byte:
             raise ValueError("working selection window must cover at least one byte")
+        if self.whole and self.section is not None:
+            raise ValueError("working selection window cannot combine whole and section")
         if (
             self.selected_occurrence is not None
             and self.selected_occurrence > self.observed_occurrence_count

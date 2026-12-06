@@ -633,7 +633,8 @@ def _write_workspace(
 
     governed_by_id: dict[str, SourceRegistration | None] = {}
     governed_by_locator: dict[tuple[str, str], SourceRegistration | None] = {}
-    loaded_by_file: dict[str, _File] = {}
+    loaded_by_source_id: dict[str, _File] = {}
+    loaded_by_locator: dict[tuple[str, str], _File] = {}
     client_initialized = False
     local_aliases: Mapping[str, Path] = (
         load_local_root_aliases(workspace) if workspace.is_dir() else {"default": workspace}
@@ -716,8 +717,6 @@ def _write_workspace(
     def load(
         file: str, *, name: str | None = None, editing: bool = False, citing: bool = False
     ) -> _File:
-        if name is None and file in loaded_by_file:
-            return loaded_by_file[file]
         ws_root = "default"
         rel_path = ""
         gov_reg: SourceRegistration | None = None
@@ -728,9 +727,15 @@ def _write_workspace(
             prechecked_path = _path(workspace, catalogued_path(workspace, file))
         if prechecked_path is None:
             gov_reg = _lookup_source_by_id(file)
+            if gov_reg is None and name is None and file in loaded_by_source_id:
+                return loaded_by_source_id[file]
         if gov_reg is not None and isinstance(gov_reg.spec, WorkspaceSourceSpec):
             ws_root = gov_reg.spec.root
             rel_path = gov_reg.spec.path
+            if name is None and gov_reg.source_id in loaded_by_source_id:
+                return loaded_by_source_id[gov_reg.source_id]
+            if name is None and (ws_root, rel_path) in loaded_by_locator:
+                return loaded_by_locator[(ws_root, rel_path)]
             resolved_gov = resolve_workspace_source_path(
                 workspace, root=ws_root, path=rel_path, aliases=local_aliases
             )
@@ -749,10 +754,16 @@ def _write_workspace(
                 else _path(workspace, catalogued_path(workspace, file))
             )
             rel_path = path.relative_to(workspace).as_posix()
+            if name is None and ("default", rel_path) in loaded_by_locator:
+                return loaded_by_locator[("default", rel_path)]
             gov_reg = _lookup_source_by_locator("default", rel_path)
         if path in files:
             existing_state = files[path]
-            loaded_by_file[file] = existing_state
+            loaded_by_source_id[existing_state.source_id] = existing_state
+            if existing_state.rel_path:
+                loaded_by_locator[(existing_state.ws_root, existing_state.rel_path)] = (
+                    existing_state
+                )
             return existing_state
         matches = () if catalog is None else catalog.entries_for_path(path)
         if len(matches) > 1 and gov_reg is None:
@@ -823,10 +834,9 @@ def _write_workspace(
         state.catalogue = gov_reg is None and entry is None and not editing
         state.register_in_ledger = needs_ledger_reg
         files[path] = state
-        loaded_by_file[file] = state
-        loaded_by_file[state.source_id] = state
+        loaded_by_source_id[state.source_id] = state
         if state.rel_path:
-            loaded_by_file[state.rel_path] = state
+            loaded_by_locator[(state.ws_root, state.rel_path)] = state
             if known_paths is not None and state.ws_root == "default":
                 known_paths.setdefault(state.source_id, state.rel_path)
         return state
@@ -965,6 +975,7 @@ def _write_workspace(
                             start_byte=0,
                             end_byte=len(content),
                             observed_occurrence_count=1,
+                            whole=True,
                         ),
                     )
                     return ev.model_copy(update={"observation": observation})

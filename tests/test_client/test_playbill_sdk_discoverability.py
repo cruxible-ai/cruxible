@@ -421,3 +421,48 @@ def test_changeset_draft_exported_from_advanced_and_merges_purely() -> None:
     other_coord = ChangeSetDraft(_stub_cx("inst_1", coord_b))
     with pytest.raises(ValueError, match="different base coordinates"):
         d1.merge(other_coord)
+
+    # Identical payloads union compatible reference_expectations in both merge orders.
+    from cruxible_client.contracts.authoring.models import AuthoringReferenceExpectation
+
+    exp_a = AuthoringReferenceExpectation(
+        payload_path="members[0].claim_type",
+        artifact_kind="ClaimType",
+        address="demo.item.code",
+        minted_coordinate=coord_a,
+    )
+    exp_b = AuthoringReferenceExpectation(
+        payload_path="members[0].claim_type",
+        artifact_kind="ClaimType",
+        address="demo.item.code",
+        minted_coordinate=coord_b,
+    )
+    bare = ChangeSetDraft(cx_a)
+    bare.contract("demo.shared", fields={"id": "string"}, description="Shared.")
+    pinned = ChangeSetDraft(cx_a)
+    pinned.contract("demo.shared", fields={"id": "string"}, description="Shared.")
+    pinned._members[0] = type(pinned._members[0])(
+        payload=pinned._members[0].payload,
+        expectations=(exp_a,),
+        source_map=pinned._members[0].source_map,
+        decisions=dict(pinned._members[0].decisions),
+        procedure_spec=pinned._members[0].procedure_spec,
+    )
+    forward = bare.merge(pinned)
+    reverse = pinned.merge(bare)
+    assert forward._members[0].expectations == (exp_a,)
+    assert reverse._members[0].expectations == (exp_a,)
+    assert bare._members[0].expectations == ()
+
+    # Conflicting reference_expectations for the same reference raise ValueError.
+    pinned_conflict = ChangeSetDraft(cx_a)
+    pinned_conflict.contract("demo.shared", fields={"id": "string"}, description="Shared.")
+    pinned_conflict._members[0] = type(pinned_conflict._members[0])(
+        payload=pinned_conflict._members[0].payload,
+        expectations=(exp_b,),
+        source_map=pinned_conflict._members[0].source_map,
+        decisions=dict(pinned_conflict._members[0].decisions),
+        procedure_spec=pinned_conflict._members[0].procedure_spec,
+    )
+    with pytest.raises(ValueError, match="conflicting reference expectations"):
+        pinned.merge(pinned_conflict)

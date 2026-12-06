@@ -2107,6 +2107,38 @@ class ChangeSetDraft:
                 existing = seen_by_identity.get(identity)
                 if existing is not None:
                     if existing.payload == member.payload:
+                        exp_by_key = {
+                            (exp.payload_path, exp.artifact_kind, exp.address): exp
+                            for exp in existing.expectations
+                        }
+                        for exp in member.expectations:
+                            exp_key = (exp.payload_path, exp.artifact_kind, exp.address)
+                            prev = exp_by_key.get(exp_key)
+                            if prev is None:
+                                exp_by_key[exp_key] = exp
+                            elif prev.minted_coordinate != exp.minted_coordinate:
+                                raise ValueError(
+                                    f"cannot merge conflicting reference expectations for "
+                                    f"{identity!r} at {exp.payload_path!r} ({exp.address!r})"
+                                )
+                        merged_expectations = tuple(exp_by_key[k] for k in sorted(exp_by_key))
+                        merged_decisions = dict(existing.decisions)
+                        for d_key, d_val in member.decisions.items():
+                            if d_key in merged_decisions and merged_decisions[d_key] != d_val:
+                                raise ValueError(
+                                    f"cannot merge conflicting decisions for {identity!r} "
+                                    f"key {d_key!r}"
+                                )
+                            merged_decisions[d_key] = d_val
+                        updated = _ChangeSetMember(
+                            payload=existing.payload,
+                            expectations=merged_expectations,
+                            source_map=existing.source_map or member.source_map,
+                            decisions=merged_decisions,
+                            procedure_spec=existing.procedure_spec or member.procedure_spec,
+                        )
+                        seen_by_identity[identity] = updated
+                        merged_members[merged_members.index(existing)] = updated
                         continue
                     raise ValueError(
                         f"cannot merge conflicting members for {identity!r} in ChangeSetDraft"

@@ -153,14 +153,20 @@ def rebind_evidence(
     spec = file if file is not None else section
     assert spec is not None
     if file is not None and "#" not in file:
-        # FILE:LINE or FILE:START-END cites lines, read here like an anchor.
-        lined = FileEvidence.parse(file)
-        if lined.lines is not None:
+        if not file.strip():
+            raise ValueError("file takes FILE, FILE#ANCHOR, FILE:LINE or FILE:START-END")
+        # FILE:LINE or FILE:START-END cites lines; a bare path cites the whole file.
+        from cruxible_client.contracts.write import _LINE_SPEC
+
+        if _LINE_SPEC.fullmatch(file) is not None:
+            lined = FileEvidence.parse(file)
+            assert lined.lines is not None
             return FileEvidence(file=catalogued_path(workspace, lined.path), lines=lined.lines)
+        return FileEvidence(file=catalogued_path(workspace, file), whole=True)
     path, mark, rest = spec.partition("#")
     if not path or not mark or (file is not None and not rest):
         raise ValueError(
-            "file takes FILE#ANCHOR, FILE:LINE or FILE:START-END"
+            "file takes FILE, FILE#ANCHOR, FILE:LINE or FILE:START-END"
             if file is not None
             else "section takes FILE#Heading/Path (FILE# for the preamble)"
         )

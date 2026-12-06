@@ -112,7 +112,9 @@ if TYPE_CHECKING:
 #: recover any omitted stale tails.
 #: 23: ``claim_dependency_stale`` rows lead with ``cruxible.get`` inspect-first
 #: repairs and place ``cruxible.claim.retire`` as a secondary alternative.
-FORMAT = 23
+#: 24: ``whole`` column on ``citation_commitments`` so whole-file workspace
+#: citations compare the full source digest instead of unique substring matches.
+FORMAT = 24
 #: (<TEXT>, <CLAIM_ID>), and a due dispatch names its Line. A state built at 15 stores
 #: rows with the old commands and ids, so it must rebuild once. (15: subject-end entries
 #: per (end, pair) key; live key-object index.)
@@ -198,7 +200,7 @@ CREATE TABLE citation_commitments (
  claim_id TEXT NOT NULL, citation_id TEXT NOT NULL, commitment_digest TEXT NOT NULL,
  byte_length INTEGER NOT NULL, source_id TEXT, source_digest TEXT, original_start INTEGER,
  original_end INTEGER, lineage_note TEXT, set_arguments TEXT, section TEXT,
- source_kind TEXT, selector_json TEXT,
+ source_kind TEXT, selector_json TEXT, whole INTEGER NOT NULL DEFAULT 0,
  PRIMARY KEY(claim_id,citation_id)
 ) STRICT;
 CREATE INDEX citation_commitments_by_source ON citation_commitments(source_id,claim_id)
@@ -525,6 +527,7 @@ def _citation_row(claim_id: str, commitment: Any) -> tuple[Any, ...]:
         None if commitment.section is None else _json(list(commitment.section)),
         commitment.source_kind,
         commitment.selector_json,
+        1 if commitment.whole else 0,
     )
 
 
@@ -1669,7 +1672,8 @@ def _apply_facts(connection: sqlite3.Connection, delta: _Delta) -> set[str]:
             "INSERT INTO fact_reads VALUES (?,?)", ((key, identity) for key in sorted(facts.reads))
         )
         connection.executemany(
-            "INSERT INTO citation_commitments VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", facts.citations
+            "INSERT INTO citation_commitments VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            facts.citations,
         )
         delta.sources.update(
             str(citation[4])
@@ -2986,7 +2990,7 @@ def _served_citations(
     columns = (
         "c.claim_id,c.citation_id,c.commitment_digest,c.byte_length,c.source_id,"
         "c.source_digest,c.original_start,c.original_end,c.lineage_note,"
-        "c.set_arguments,c.section,c.source_kind,c.selector_json,"
+        "c.set_arguments,c.section,c.source_kind,c.selector_json,c.whole,"
         "f.subject_path,f.predicate"
     )
     found = (
@@ -3016,6 +3020,7 @@ def _served_citations(
             section,
             source_kind,
             selector_json,
+            whole,
             subject_path,
             predicate,
         ) = row[6:]
@@ -3039,6 +3044,7 @@ def _served_citations(
             predicate=None if predicate is None else str(predicate),
             source_kind=source_kind,
             selector_json=None if selector_json is None else str(selector_json),
+            whole=bool(whole),
         )
     unavailable_found = (
         connection.execute(

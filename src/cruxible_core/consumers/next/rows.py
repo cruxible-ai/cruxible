@@ -831,7 +831,7 @@ def snapshot_source_key(context: RowContext, source_id: str) -> KeyRows | None:
     found = context.connection.execute(
         "SELECT c.claim_id, c.citation_id, c.commitment_digest, c.byte_length, "
         "c.source_id, c.source_digest, c.original_start, c.original_end, "
-        "c.lineage_note, c.set_arguments, c.section, c.source_kind, c.selector_json, "
+        "c.lineage_note, c.set_arguments, c.section, c.source_kind, c.selector_json, c.whole, "
         "f.subject_path, f.predicate "
         "FROM citation_commitments c INDEXED BY citation_commitments_by_snapshot_source "
         "LEFT JOIN claim_facts f ON f.claim_id = c.claim_id "
@@ -868,6 +868,7 @@ def snapshot_source_key(context: RowContext, source_id: str) -> KeyRows | None:
                 section,
                 source_kind,
                 selector_json,
+                whole,
                 subject_path,
                 predicate,
             ) = row
@@ -896,6 +897,7 @@ def snapshot_source_key(context: RowContext, source_id: str) -> KeyRows | None:
                     predicate=None if predicate is None else str(predicate),
                     source_kind=source_kind,
                     selector_json=None if selector_json is None else str(selector_json),
+                    whole=bool(whole),
                 )
             )
         items, reads = snapshot_source_drift_rows(
