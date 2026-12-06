@@ -4349,10 +4349,20 @@ def proposal_group() -> None:
 @proposal_group.command("list")
 @click.option(
     "--status",
-    type=click.Choice(["open", "awaiting_readmit", "settled", "incomplete"]),
+    type=click.Choice(["open", "proposed", "awaiting_readmit", "settled", "incomplete", "all"]),
     default=None,
-    help="awaiting_readmit: the head changed what it touches since its base (named "
-    "under the row); it waits for its author's readmit.",
+    help=(
+        "Filter by status (default: open). 'proposed' is an alias for 'open'; 'all' includes "
+        "every status (same as --all). awaiting_readmit: the head changed what it touches since "
+        "its base (named under the row); it waits for its author's readmit."
+    ),
+)
+@click.option(
+    "--all",
+    "show_all",
+    is_flag=True,
+    default=False,
+    help="Include settled, awaiting_readmit, and incomplete proposals (all statuses).",
 )
 @click.option(
     "--limit",
@@ -4365,11 +4375,26 @@ def proposal_group() -> None:
 @full_ids_option
 @json_option
 @handle_errors
-def list_proposals(status: str | None, limit: int, cursor: str | None, output_json: bool) -> None:
+def list_proposals(
+    status: str | None,
+    show_all: bool,
+    limit: int,
+    cursor: str | None,
+    output_json: bool,
+) -> None:
+    if show_all and status is not None:
+        raise click.UsageError("pass --status or --all, not both")
+    effective_status: str | None
+    if show_all or status == "all":
+        effective_status = None
+    elif status is None or status == "proposed":
+        effective_status = "open"
+    else:
+        effective_status = status
     result = _server_call(
         lambda client, instance_id: client.list_proposals(
             instance_id,
-            status=cast(Any, status),
+            status=cast(Any, effective_status),
             limit=limit,
             cursor=cursor,
         ),
@@ -4386,6 +4411,10 @@ def list_proposals(status: str | None, limit: int, cursor: str | None, output_js
     ]
     for line in proposal_list_lines(result):
         echo_human(line, digests=digests)
+    if effective_status == "open" and not result.entries:
+        click.echo("No open proposals. Pass --all to include settled proposals.")
+    elif effective_status == "open" and status is None:
+        click.echo("Showing open proposals only. Pass --all to include settled proposals.")
     _echo_list_continuation(result.next_cursor)
 
 

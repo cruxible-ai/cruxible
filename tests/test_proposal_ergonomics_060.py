@@ -229,7 +229,7 @@ def test_an_ambiguous_bare_hex_prefix_refuses_naming_the_candidates(
 def _proposal_id_from_list(short_or_full: str) -> str:
     """The full id `proposal list --json` names for a printed handle or id."""
 
-    entries = _json(_ok("proposal", "list", "--json"))["entries"]
+    entries = _json(_ok("proposal", "list", "--all", "--json"))["entries"]
     handle = short_or_full.removeprefix("sha256:")
     (match,) = [
         item["proposal_id"]
@@ -321,7 +321,7 @@ def test_approve_several_lands_each_at_the_head_the_earlier_ones_moved(
     assert f"Approved 2 of 2: {base_kit[7:19]} {alpha[7:19]}" in approved.stdout
     assert "Landed at the head as" in approved.stdout
     assert _instance().accepted_coordinate().git_oid != head_before
-    entries = _json(_ok("proposal", "list", "--json"))["entries"]
+    entries = _json(_ok("proposal", "list", "--all", "--json"))["entries"]
     by_id = {entry["proposal_id"]: entry for entry in entries}
     assert by_id[base_kit]["terminal_reason"] == "accepted"
     # The proposal passed was superseded by the one landed at the new head, which settled.
@@ -370,7 +370,8 @@ def test_approve_several_stops_at_the_first_failure_and_keeps_the_earlier(
     assert payload["failed"]["message"]
     assert payload["not_attempted"] == [later]
     by_id = {
-        entry["proposal_id"]: entry for entry in _json(_ok("proposal", "list", "--json"))["entries"]
+        entry["proposal_id"]: entry
+        for entry in _json(_ok("proposal", "list", "--all", "--json"))["entries"]
     }
     assert by_id[first]["terminal_reason"] == "accepted"
     assert by_id[later]["status"] == "open"
