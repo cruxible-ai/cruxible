@@ -580,10 +580,6 @@ def _after_command_update_check(ctx: click.Context) -> None:
 
 
 _MISSING_SUBCOMMAND_HINTS: dict[tuple[str, str], str] = {
-    ("principal", "list"): (
-        "No such command 'list'. Principals are listed via orient.\n"
-        "Repair: cruxible orient --section principals"
-    ),
     ("line", "list"): (
         "No such command 'list'. Lines are listed via orient.\n"
         "Repair: cruxible orient --section lines"

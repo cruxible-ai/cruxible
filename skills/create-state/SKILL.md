@@ -5,7 +5,7 @@ description: Define or extend Cruxible vocabulary and evidence-backed values for
 
 # Create state
 
-> Start with `cruxible orient`, `cruxible next`, and `.cruxible/floor/`. Write through the typed Python SDK (`cruxible python`, typed by `.cruxible/schema.py`). When you need exact syntax, grep the `Docs:` folder printed by `cruxible orient` with `rg` instead of dumping whole doc files.
+> Start with `cruxible orient`, `cruxible next`, and `.cruxible/floor/`. Write through the typed Python SDK (`cruxible python`, typed by `.cruxible/schema.py`). When you need exact syntax, grep `python-sdk.md` or `Docs:` printed by `cruxible orient` with `rg ... | head -40` and skip `advanced-sdk.md` / `cli-reference.md` unless needed.
 
 ## 1. Inspect live state before writing
 
@@ -26,6 +26,8 @@ description: Define or extend Cruxible vocabulary and evidence-backed values for
 
 ## 4. Provenance, drift, and governance
 
+- **Primary sources, not summaries:** on both initial `tx.put` and later `tx.update` status revisions, cite the **primary authoritative source** (source code lines, raw incoming feed/packet file, or complete scan Capture), never only an audit/summary note you authored yourself.
+- **External vs. workspace `cite()`:** pass read-only external files directly as `cite("/abs/path/to/file")` (or `cruxible source ingest /abs/path`) to snapshot them into CAS without copying or renaming them into the workspace. Workspace paths (`"dir/f.py:10-20"`, bare `"dir/f.json"`, or `whole=True`) stay live `WorkspaceSourceSpec` citations preserving repo-relative paths; pass `snapshot=True` only when you explicitly want a detached CAS snapshot. Never place cited files under protected `.cruxible/`.
 - **Positive vs. negative Claims:** cite exact passages or sections for positive observations and rulings. For negative Claims ("no matches in `src/`"), cite a complete scan Capture; an unrun or incomplete scan is `unknown`.
 - **Dependencies and drift:** pin judgments to the upstream Claims they rest on so edits wake only affected dependents in `cruxible next`. Inspect drifted citations before rebinding, revising, or retiring; inspect changed dependencies before revising and re-pinning or retiring.
 - **Attestations:** record signed examination or contradiction only when requested. Attestations never rebind drifted citations or refresh dependency pins.

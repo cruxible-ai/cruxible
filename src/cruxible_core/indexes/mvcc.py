@@ -54,6 +54,7 @@ from typing import Any, Literal, cast
 
 from cruxible_client.contracts.canonical import LogicalDigest, Sha256Value, canonical_bytes
 from cruxible_client.contracts.errors import ProjectionIntegrityError, ProjectionPublicationError
+from cruxible_client.contracts.primitives import canonical_json
 from cruxible_core.compiler.projection_artifacts import ParsedProjectionTree
 from cruxible_core.derived.memo import memo_clear, memo_get, memo_put
 from cruxible_core.indexes.logical_digest import (
@@ -2179,7 +2180,7 @@ class StagedMVCCDelta:
             },
             "full_reset": self.full_reset,
         }
-        return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        return canonical_json(payload).encode("utf-8")
 
     @classmethod
     def from_bytes(cls, data: bytes) -> StagedMVCCDelta:

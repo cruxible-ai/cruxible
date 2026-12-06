@@ -1,4 +1,4 @@
-# Point or copy (D-R44)
+# Point or copy
 
 Point to source material instead of copying it into Claims unless at least one
 of these holds:
@@ -10,10 +10,12 @@ of these holds:
 
 Otherwise point to the source through a governed Document or the governed
 source registry (workspace files, remote sources, or immutable snapshots). Cite
-a file passage, section, or snapshot for a specific positive observation,
-configuration value, or ruling so the citation follows those exact bytes. A
-useful external record does not by itself justify a new Subject or mirrored
-table.
+a primary upstream file passage, section, or snapshot (never only a
+self-authored audit summary) for a specific positive observation,
+configuration value, or ruling so the citation follows those exact bytes. Pass
+external read-only files directly to `cite("/abs/path")` without copying or
+renaming them into the workspace. A useful external record does not by itself
+justify a new Subject or mirrored table.
 
 For a negative Claim, such as "no matches in `src/`," retain a complete scan as
 a Capture with its scope, query or tool, and empty matches. That is verified

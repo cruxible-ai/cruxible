@@ -2473,6 +2473,18 @@ prepare() -> Intent
 
 Compile and preflight the whole changeset as one intent.
 
+<a id="api-changesetdraft-merge"></a>
+
+### `ChangeSetDraft.merge`
+
+[Source](src/cruxible_client/authoring/sdk.py)
+
+```text
+merge(*others: ChangeSetDraft, rationale: str | None = None) -> ChangeSetDraft
+```
+
+Pure, non-mutating merge combining this draft's members with one or more `ChangeSetDraft` instances targeting the same instance and base coordinate. Deduplicates identical members, rejects conflicting payloads for the same semantic identity, and returns a single combined `ChangeSetDraft` suitable for one reviewed proposal (for example combining multiple `pipe.bind_line(...)` drafts).
+
 <a id="api-changesetdraft-preview"></a>
 
 ### `ChangeSetDraft.preview`

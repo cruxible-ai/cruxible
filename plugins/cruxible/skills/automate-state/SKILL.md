@@ -5,7 +5,7 @@ description: Author or adapt Cruxible pipelines, Procedures, Lines, Triggers, Ma
 
 # Automate state
 
-> Start with `cruxible orient`, `cruxible next`, and `.cruxible/floor/`. Author through `cruxible python` (typed by `.cruxible/schema.py`). For exact syntax, grep `Docs:` (`cruxible orient`) with `rg` instead of dumping files.
+> Start with `cruxible orient`, `cruxible next`, and `.cruxible/floor/`. Author through `cruxible python` (typed by `.cruxible/schema.py`). For exact syntax, grep `Docs:` (`cruxible orient`) with `rg ... | head -40` and skip `advanced-sdk.md` / `cli-reference.md` unless you need low-level details.
 
 Procedures and Lines keep accepted state aligned with reality at zero LLM tokens, waking `cruxible next` only for review.
 
@@ -16,9 +16,9 @@ Procedures and Lines keep accepted state aligned with reality at zero LLM tokens
 
 ## 2. Primary path: `@cx.gate` and declarative pipelines
 
-- Prefer `@cx.gate(...)` + `NeedsReview` inside `with cx.tx(...) as tx: tx.gate(fn, mandate="settle", renew_mandate=True)` for deterministic single-proposal registration and succession, or `cx.pipeline(name, inputs=..., outputs=..., refusals=...)` anchored on `Model.emit(cx, ...)` / `cx.target(...)`. Declare inputs with `cx.file_input(...)`, `cx.source_input(...)`, and `cx.state_input(...)`, and declare refusals via `NeedsReview` or `decline(...)` (`GateOutcome` `review_required`).
-- Run `pipe.preview()` before `pipe.submit()`, publish reducers with `cruxible provider publish FILE --pipeline NAME [--offline ...]` (or `pipe.publish_provider(FILE)`), and bind Line + Mandate + Trigger via `pipe.bind_line(...).preview()` / `.submit()`.
-- Import low-level `ChangeSetDraft`, `ProcedureSequence`, and `@derive` from `cruxible_client.advanced` only for kits, shared capabilities, or custom DAGs.
+- Prefer `@cx.gate(...)` + `NeedsReview` inside `with cx.tx(...) as tx: tx.gate(fn, mandate="settle", renew_mandate=True)` for deterministic single-proposal registration and succession, or `cx.pipeline(name, inputs=..., outputs=..., refusals=...)` anchored on `Model.emit(cx, ...)` / `cx.target(...)` (reducers may emit `list[T]` directly for `cardinality="many"` fields). Declare inputs with `cx.file_input(...)`, `cx.source_input(...)`, and `cx.state_input(...)`, and declare refusals via `NeedsReview` (SDK) or `decline(...)` (`from cruxible_provider_runtime import decline`, producing `GateOutcome` `review_required`).
+- Run `pipe.preview()` before `pipe.submit()`, publish reducers with `cruxible provider publish FILE --pipeline NAME --yes --json [--offline ...]` (or `pipe.publish_provider(FILE)`), and bind Line + Mandate + Trigger via `pipe.bind_line(...).preview()` / `.submit()`. Combine multiple `bind_line` drafts into one proposal with `ChangeSetDraft.merge(...)`.
+- Import low-level `ChangeSetDraft` and `ProcedureSequence` from `cruxible_client.advanced` only for kits, shared capabilities, or custom DAGs; import `@derive` and `decline` from `cruxible_provider_runtime` inside provider modules.
 
 ## 3. Govern, dispatch, and evolve
 

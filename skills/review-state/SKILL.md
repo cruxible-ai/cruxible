@@ -5,7 +5,7 @@ description: Diagnose requested questions about Cruxible state, evidence, propos
 
 # Review state
 
-> Start with `cruxible orient`, `cruxible next`, and `.cruxible/floor/`. For read or review scripts, use the typed Python SDK (`cruxible python`, typed by `.cruxible/schema.py`, with `cx.get(Model, id)` and `cx.list(Model)`). When you need exact syntax, grep the `Docs:` folder printed by `cruxible orient` with `rg` instead of dumping whole doc files.
+> Start with `cruxible orient`, `cruxible next`, and `.cruxible/floor/`. For read or review scripts, use the typed Python SDK (`cruxible python`, typed by `.cruxible/schema.py`, with `cx.get(Model, id)` and `cx.list(Model)`). When you need exact syntax, grep `python-sdk.md` or `Docs:` printed by `cruxible orient` with `rg ... | head -40` and skip `advanced-sdk.md` / `cli-reference.md` unless needed.
 
 ## 1. Read minimally and stay read-only
 
@@ -20,5 +20,5 @@ description: Diagnose requested questions about Cruxible state, evidence, propos
 
 ## 3. Independent proposal review
 
-- Never approve your own proposal, even with auth off. A separate session acting as `reviewer` inspects the candidate's value changes, citations, definitions, blast radius, and exact digest before approving.
+- Never approve your own proposal, even with auth off. Register a second principal once with `cruxible principal add reviewer --key-dir <DIR>` (list via `cruxible principal list`), list pending items with `cruxible proposal list` (defaults to open; pass `--all` for settled history), and have a separate session acting as `reviewer` inspect the candidate's value changes, citations, definitions, blast radius, and exact digest before approving.
 - Follow [governance](references/governance-flow.md) for acceptance and stale candidates, and [guarded edits](references/concurrent-edits.md) for authorized repairs.
