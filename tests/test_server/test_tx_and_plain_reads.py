@@ -386,3 +386,195 @@ def test_recheck2b_keyed_put_isolation_reused_ref_and_exact_claim_type_lookup(
         tx4.schema(PlainTicket)
     assert tx4.receipt is not None and tx4.receipt.status == "accepted"
     assert tx4.receipt.definitions >= 2
+
+
+def test_tx_rebind_unit_validation_and_receipt_summary(
+    playbill_http: tuple[TestClient, str, Path], tmp_path: Path
+) -> None:
+    """Unit validation for tx.rebind() target/evidence combinations and TxReceipt summary."""
+    from cruxible_client.authoring.sdk_types import ClaimRef
+    from cruxible_client.contracts.write import RebindChange, SelfEvidence, SlotRef
+
+    receipt = TxReceipt(status="accepted", claims_rebound=3)
+    assert receipt.claims_rebound == 3
+    assert "rebound=3" in receipt.summary()
+
+    client, instance_id, _key = playbill_http
+    ws = tmp_path / "ws_unit"
+    cx = _make_sdk(client, instance_id, ws)
+    (ws / "spec.md").write_text("# Spec\n\nRule line.\n", encoding="utf-8")
+
+    tx = cx.tx(because="Validate tx.rebind inputs", dry_run=True)
+    with pytest.raises(ValueError, match="target or from_capture"):
+        tx.rebind(file="spec.md:3")
+    with pytest.raises(ValueError, match="target or from_capture"):
+        tx.rebind("CLM-0123456789ab", from_capture="CAP-0123456789ab", capture="CAP-fedcba987654")
+    with pytest.raises(ValueError, match="not both"):
+        tx.rebind("CLM-0123456789ab", cite=cite("spec.md:3"), file="spec.md:3")
+    with pytest.raises(ValueError, match="not both"):
+        tx.rebind("CLM-0123456789ab", cite=cite("spec.md:3"), snapshot_replace=True)
+    with pytest.raises(ValueError, match="single citation"):
+        tx.rebind("CLM-0123456789ab", cite=[cite("spec.md:3")])  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="requires file, section, snapshot, or capture"):
+        tx.rebind("CLM-0123456789ab", cite=SelfEvidence(self="own words"))
+    with pytest.raises(TypeError, match="tx.rebind\\(\\) target"):
+        tx.rebind(123, file="spec.md:3")  # type: ignore[arg-type]
+
+    # Valid target shapes append RebindChange entries cleanly.
+    tx.rebind("CLM-0123456789ab", cite=cite("spec.md:3"))
+    tx.rebind(ClaimRef(address="CLM-abcdef012345", coordinate=cx.coordinate), file="spec.md:3")
+    tx.rebind(SlotRef(subject="mitigation/m1", field="owner"), section="spec.md#Spec")
+    tx.rebind((Ref("mitigation", "m2"), "owner"), cite=cite("spec.md#Rule line."))
+    tx.rebind(from_capture="CAP-0123456789ab", capture="CAP-fedcba987654")
+    assert len(tx._changes) == 5  # noqa: SLF001
+    assert all(isinstance(ch, RebindChange) for ch in tx._changes)  # noqa: SLF001
+
+
+def test_tx_rebind_batches_multiple_rebinds_atomically_and_clears_drift(
+    playbill_http: tuple[TestClient, str, Path], tmp_path: Path
+) -> None:
+    """Multiple tx.rebind() calls batch into one proposal (dry_run, never, if_allowed)."""
+    from cruxible_client.authoring.signing import LocalEd25519ApprovalSigner
+    from cruxible_client.contracts.attestations import ApprovalStatement
+
+    client, instance_id, reviewer_key_path = playbill_http
+    ws = tmp_path / "ws_rebind"
+    cx = _make_sdk(client, instance_id, ws)
+    policy = ws / "policy.md"
+    policy.write_text(
+        "# Policy\n\n"
+        "Alpha control owner is secops.\n"
+        "Beta control owner is platform.\n"
+        "Gamma control owner is infra.\n",
+        encoding="utf-8",
+    )
+
+    with cx.tx(because="Seed three mitigations backed by policy.md") as seed_tx:
+        seed_tx.schema(Mitigation)
+        r1 = seed_tx.put(
+            Mitigation(id="m1", owner="secops", active=True),
+            cite=cite("policy.md:3"),
+        )
+        seed_tx.put(
+            Mitigation(id="m2", owner="platform", active=True),
+            cite=cite("policy.md#Beta control owner is platform."),
+        )
+        r3 = seed_tx.put(
+            Mitigation(id="m3", owner="infra", active=True),
+            cite=cite("policy.md", section="Policy"),
+        )
+    assert seed_tx.receipt is not None and seed_tx.receipt.status == "accepted"
+
+    m1_owner_claim = cx.get(Mitigation, "m1").proof("owner")
+    m2_owner_claim = cx.get(Mitigation, "m2").proof("owner")
+    m3_owner_claim = cx.get(Mitigation, "m3").proof("owner")
+    assert m1_owner_claim is not None and m2_owner_claim is not None and m3_owner_claim is not None
+
+    # Edit policy.md so every cited span drifts.
+    policy.write_text(
+        "# Policy\n\n"
+        "Updated header preamble line.\n"
+        "Alpha control owner is secops (v2).\n"
+        "Beta control owner is platform (v2).\n"
+        "Gamma control owner is infra (v2).\n",
+        encoding="utf-8",
+    )
+    drifted_before = [item for item in cx.next().items if item.reason == "citation_drifted"]
+    assert len(drifted_before) >= 6
+
+    # 1. dry_run=True previews all batched rebinds without advancing head.
+    gen_before = _gen_seq(instance_id)
+    with cx.tx(because="Dry-run batched rebind", dry_run=True) as dry_tx:
+        dry_tx.rebind(m1_owner_claim, cite=cite("policy.md:4"))
+        dry_tx.rebind(m2_owner_claim.claim, file="policy.md#Beta control owner is platform (v2).")
+        dry_tx.rebind((r3, "owner"), section="policy.md#Policy")
+    assert dry_tx.receipt is not None
+    assert dry_tx.receipt.status == "would_accept"
+    assert dry_tx.receipt.claims_rebound == 3
+    assert dry_tx.receipt.proposal_id is None
+    assert _gen_seq(instance_id) == gen_before
+
+    # 2. accept="never" batches all 6 drifted claims + a mixed update into ONE single proposal.
+    m1_active_claim = cx.get(Mitigation, "m1").proof("active")
+    m2_active_claim = cx.get(Mitigation, "m2").proof("active")
+    m3_active_claim = cx.get(Mitigation, "m3").proof("active")
+    assert (
+        m1_active_claim is not None and m2_active_claim is not None and m3_active_claim is not None
+    )
+
+    with cx.tx(because="Batch drifted rebinds plus update in one proposal", accept="never") as p_tx:
+        p_tx.rebind(m1_owner_claim, cite=cite("policy.md:4"))
+        p_tx.rebind(m2_owner_claim.claim, file="policy.md#Beta control owner is platform (v2).")
+        p_tx.rebind(m2_active_claim.claim, file="policy.md#Beta control owner is platform (v2).")
+        p_tx.rebind((r3, "owner"), section="policy.md#Policy")
+        p_tx.rebind(m3_active_claim, section="policy.md#Policy")
+        p_tx.update(Mitigation, r1, active=False, cite=cite("policy.md:4"))
+    assert p_tx.receipt is not None
+    assert p_tx.receipt.status == "proposed"
+    assert p_tx.receipt.proposal_id is not None
+    assert p_tx.receipt.claims_rebound == 5
+    assert p_tx.receipt.claims_written == 1
+    assert "rebound=5" in p_tx.receipt.summary()
+    assert _gen_seq(instance_id) == gen_before
+
+    # Approve and activate that single proposal; head advances by 1 and all drift clears.
+    from cruxible_core.governance.keys import public_key_hex_from_private_file
+
+    signer = LocalEd25519ApprovalSigner.open(
+        signer_id="reviewer",
+        private_key_path=reviewer_key_path,
+        expected_public_key=public_key_hex_from_private_file(reviewer_key_path),
+        forbidden_roots=(),
+    )
+
+    def _sign_reviewer(stmt: dict[str, object]) -> dict[str, object]:
+        return signer.sign(ApprovalStatement.model_validate(stmt)).model_dump(mode="json")
+
+    cx._client.approve_proposal(
+        instance_id,
+        p_tx.receipt.proposal_id,
+        signer_id="reviewer",
+        signer=_sign_reviewer,
+        workspace=ws,
+    )
+    assert _gen_seq(instance_id) == gen_before + 1
+    assert cx.get(Mitigation, "m1").active is False
+    assert [item for item in cx.next().items if item.reason == "citation_drifted"] == []
+
+    # 3. accept="if_allowed" batches rebinds + a new put atomically into ONE accepted generation.
+    policy.write_text(
+        "# Policy\n\n"
+        "Third revision header.\n"
+        "Alpha control owner is secops (v3).\n"
+        "Beta control owner is platform (v3).\n"
+        "Gamma control owner is infra (v3).\n"
+        "Delta control owner is sre (v3).\n",
+        encoding="utf-8",
+    )
+    drifted_v3 = [item for item in cx.next().items if item.reason == "citation_drifted"]
+    assert len(drifted_v3) == 6
+
+    gen_v3 = _gen_seq(instance_id)
+    with cx.tx(because="Accept batched rebinds and new mitigation in one generation") as ok_tx:
+        for mid, target_cite in (
+            ("m1", cite("policy.md:4")),
+            ("m2", cite("policy.md#Beta control owner is platform (v3).")),
+            ("m3", cite("policy.md", section="Policy")),
+        ):
+            rec = cx.get(Mitigation, mid)
+            for fname in ("owner", "active"):
+                proof = rec.proof(fname)
+                assert proof is not None
+                ok_tx.rebind(proof, cite=target_cite)
+        ok_tx.put(
+            Mitigation(id="m4", owner="sre", active=True),
+            cite=cite("policy.md:7"),
+        )
+    assert ok_tx.receipt is not None
+    assert ok_tx.receipt.status == "accepted"
+    assert ok_tx.receipt.claims_rebound == 6
+    assert ok_tx.receipt.claims_written == 2
+    assert "rebound=6" in ok_tx.receipt.summary()
+    assert _gen_seq(instance_id) == gen_v3 + 1
+    assert cx.get(Mitigation, "m4").owner == "sre"
+    assert [item for item in cx.next().items if item.reason == "citation_drifted"] == []

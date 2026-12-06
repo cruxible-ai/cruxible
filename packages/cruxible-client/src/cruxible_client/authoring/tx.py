@@ -2,9 +2,10 @@
 
 ``with cx.tx(because=...) as tx:`` batches schema definitions (``tx.schema``),
 typed full puts (``tx.put``), typed partial patches (``tx.update``), retirements
-(``tx.retire``), dynamic escape hatches (``tx.put_raw`` / ``tx.update_raw``),
-and deterministic gate registrations or successions (``tx.gate``) into a single
-atomic proposal evaluated under one approval policy.
+(``tx.retire``), citation rebinds (``tx.rebind``), dynamic escape hatches
+(``tx.put_raw`` / ``tx.update_raw``), and deterministic gate registrations or
+successions (``tx.gate``) into a single atomic proposal evaluated under one
+approval policy.
 """
 
 from __future__ import annotations
@@ -25,6 +26,8 @@ from cruxible_client.authoring.schema import (
     subject_schema_inputs,
     to_wire_claim_value,
 )
+from cruxible_client.authoring.sdk_types import CaptureRef, ClaimRef
+from cruxible_client.authoring.write_evidence import rebind_evidence
 from cruxible_client.contracts.claim_reads import MAX_CLAIM_READ_BATCH, ClaimReadBatchRequest
 from cruxible_client.contracts.claim_types import ClaimType
 from cruxible_client.contracts.errors import (
@@ -37,13 +40,19 @@ from cruxible_client.contracts.orient import OrientSubjectKind
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.write import (
     AddChange,
+    CaptureEvidence,
     Change,
     CreateChange,
     CreatedSubject,
     CreateKeyPart,
     Evidence,
+    FileEvidence,
+    RebindChange,
     RetireChange,
+    SectionEvidence,
     SetChange,
+    SlotRef,
+    SnapshotEvidence,
     SubjectTarget,
     WriteAccept,
     WriteDefinitionInput,
@@ -98,6 +107,7 @@ class TxReceipt:
     subjects: tuple[str, ...] = ()
     claims_written: int = 0
     claims_retired: int = 0
+    claims_rebound: int = 0
     gates: tuple[str, ...] = ()
     warnings: tuple[WriteWarning, ...] = ()
     retained_citations_omitted: int = 0
@@ -120,6 +130,8 @@ class TxReceipt:
             parts.append(f"claims={self.claims_written}")
         if self.claims_retired:
             parts.append(f"retired={self.claims_retired}")
+        if self.claims_rebound:
+            parts.append(f"rebound={self.claims_rebound}")
         if self.gates:
             parts.append(f"gates={','.join(self.gates)}")
         if self.warnings or self.retained_citations_omitted:
@@ -1054,6 +1066,104 @@ class Tx:
             self._changes.append(RetireChange(target=f"{kind}/{sid}#{predicate}", reason=reason))
         return self
 
+    def rebind(
+        self,
+        target: str | ClaimRef | ClaimView | SlotRef | tuple[Ref[Any], str] | None = None,
+        *,
+        citation: str | None = None,
+        file: str | None = None,
+        section: str | None = None,
+        snapshot: str | None = None,
+        snapshot_id: str | None = None,
+        snapshot_section: str | None = None,
+        snapshot_replace: bool = False,
+        capture: str | CaptureRef | None = None,
+        from_capture: str | CaptureRef | None = None,
+        cite: CiteInput | None = None,
+    ) -> Tx:
+        """Re-cite a live Claim (or all live Claims on ``from_capture``) inside this atomic tx."""
+        self._ensure_open()
+        if (target is None) == (from_capture is None):
+            raise ValueError("tx.rebind() takes target or from_capture, not both")
+
+        resolved_target: str | SlotRef | None
+        if target is None:
+            resolved_target = None
+        elif isinstance(target, (str, SlotRef)):
+            resolved_target = target
+        elif isinstance(target, ClaimRef):
+            resolved_target = target.address
+        elif (
+            isinstance(target, tuple)
+            and len(target) == 2
+            and isinstance(target[0], Ref)
+            and isinstance(target[1], str)
+        ):
+            resolved_target = f"{target[0].canonical}#{target[1]}"
+        elif isinstance(claim_attr := getattr(target, "claim", None), str):
+            resolved_target = claim_attr
+        else:
+            raise TypeError(
+                "tx.rebind() target must be a Claim ID, 'kind/id#field' slot, "
+                f"ClaimRef, ClaimView, SlotRef, or (Ref, field), got {type(target).__name__}"
+            )
+
+        explicit_opts = (
+            file is not None
+            or section is not None
+            or snapshot is not None
+            or snapshot_id is not None
+            or snapshot_section is not None
+            or snapshot_replace
+            or capture is not None
+        )
+        if cite is not None and explicit_opts:
+            raise ValueError(
+                "tx.rebind() accepts either cite= or explicit "
+                "file=/section=/snapshot=/capture= arguments, not both"
+            )
+
+        rebind_ev: FileEvidence | SectionEvidence | CaptureEvidence | SnapshotEvidence
+        if cite is not None:
+            if isinstance(cite, Sequence) and not isinstance(cite, (str, bytes)):
+                raise ValueError("tx.rebind(cite=...) expects a single citation, not a sequence")
+            resolved_ev = self._resolve_evidence(cite)
+            if isinstance(resolved_ev, tuple):
+                raise ValueError("tx.rebind(cite=...) expects a single citation, not a sequence")
+            if not isinstance(
+                resolved_ev, (FileEvidence, SectionEvidence, CaptureEvidence, SnapshotEvidence)
+            ):
+                raise ValueError(
+                    "tx.rebind(cite=...) requires file, section, snapshot, or capture evidence, "
+                    f"got {type(resolved_ev).__name__}"
+                )
+            rebind_ev = resolved_ev
+        else:
+            rebind_ev = rebind_evidence(
+                file=file,
+                section=section,
+                snapshot=snapshot,
+                snapshot_id=snapshot_id,
+                snapshot_section=snapshot_section,
+                snapshot_replace=snapshot_replace,
+                capture=capture.capture_digest if isinstance(capture, CaptureRef) else capture,
+                workspace=self._cx._workspace_root,
+            )
+
+        self._changes.append(
+            RebindChange(
+                target=resolved_target,
+                from_capture=(
+                    from_capture.capture_digest
+                    if isinstance(from_capture, CaptureRef)
+                    else from_capture
+                ),
+                citation=citation,
+                evidence=rebind_ev,
+            )
+        )
+        return self
+
     def _wire_raw_value(self, value: Any) -> Any:
         if isinstance(value, Ref):
             if (
@@ -1372,6 +1482,9 @@ class Tx:
             1 for ch in outcome.changes if ch.op in ("set", "add") and not ch.already_live
         )
         claims_retired = sum(1 for ch in outcome.changes if ch.op == "retire")
+        claims_rebound = sum(
+            1 for ch in outcome.changes if ch.op == "rebind" and not ch.already_live
+        )
         self.receipt = TxReceipt(
             status=status,
             coordinate=outcome.accepted_coordinate or outcome.coordinate,
@@ -1380,6 +1493,7 @@ class Tx:
             subjects=outcome.subjects_added,
             claims_written=claims_written,
             claims_retired=claims_retired,
+            claims_rebound=claims_rebound,
             gates=tuple(self._gates),
             warnings=outcome.warnings,
             retained_citations_omitted=outcome.retained_citations_omitted or 0,

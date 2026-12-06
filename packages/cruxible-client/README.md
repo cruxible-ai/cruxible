@@ -44,10 +44,11 @@ with Cruxible.connect() as cx:
         )
         tx.update(Mitigation, mit, active=False, cite=cite("/abs/external/packet.md"))
         tx.note("docs/notes.md", heading="Check", under="Notes", text="Verified.", about=[dec])
+        tx.rebind("CLM-...", cite=cite("src/app.py:20-30"))  # batch multiple rebinds in one tx
         tx.retire(Decision, "old-d0", reason="superseded")
 ```
 
-- `tx.put(record, *, cite=None, based_on=None, role=None) -> Ref[S]`; `tx.update(Model, subject_id, patch=None, /, *, cite=None, based_on=None, role=None, **fields) -> Ref[S]`; dynamic: `tx.put_raw(...)`, `tx.update_raw(...)`.
+- `tx.put(record, *, cite=None, based_on=None, role=None) -> Ref[S]`; `tx.update(Model, subject_id, patch=None, /, *, cite=None, based_on=None, role=None, **fields) -> Ref[S]`; `tx.rebind(target, *, cite=None, file=None, section=None, snapshot=None, capture=None, citation=None) -> Tx`; dynamic: `tx.put_raw(...)`, `tx.update_raw(...)`.
 - `tx.receipt` returns `TxReceipt`; refusals raise `TxRefusalError` (`.error_code`, `.candidates`, `.repair_line`). Use `dry_run=True` to preview and `accept="never"` to leave a proposal for an independent `reviewer`.
 - `based_on`: accepts `"kind/id#field"`, `"CLM-<12+ hex>"`, or `(ref, "field")`. On a `cardinality="many"` field with 2+ live Claims, pin exact `"CLM-..."` IDs to avoid `based_on_ambiguous`.
 - `cite(target, *, lines=None, section=None, anchor=None, whole=False, snapshot=False, source_id=None, media_type=None, replace=False, own_words=False)`:
@@ -68,7 +69,7 @@ cx.repin(all_stale=True, because="Checked upstream change", dry_run=True)
 cx.rebind("CLM-...", file="src/app.py:20-30", because="Line shifted after refactor")
 ```
 
-Fields with 2+ contending live Claims raise `ContendedClaimError` on attribute access. `cx.rebind(...)` accepts `file=`, `section=`, `snapshot=`, `snapshot_id=`, `snapshot_section=`, `snapshot_replace=`, `capture=`, `from_capture=`, `citation=`, `because=`, `dry_run=`, `accept=`, `at=`.
+Fields with 2+ contending live Claims raise `ContendedClaimError` on attribute access. `cx.rebind(...)` accepts `file=`, `section=`, `snapshot=`, `snapshot_id=`, `snapshot_section=`, `snapshot_replace=`, `capture=`, `from_capture=`, `citation=`, `because=`, `dry_run=`, `accept=`, `at=`; batch multiple rebinds in one proposal with `tx.rebind(...)` inside `with cx.tx(...):`.
 
 ## Deterministic gates (`@cx.gate`) and pipelines (`cx.pipeline`)
 

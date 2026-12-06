@@ -3355,6 +3355,10 @@ Reads live `ClaimView` records for a Subject card at its exact coordinate via `r
 
 `retire(model: type[Subject] | str, subject_id: str | Ref[Any], *, field: str | None = None, reason: WriteRetireReason = "was-rescinded", with_claims: bool = True, cite=None) -> Tx` - retire a Subject or one field slot.
 
+### `Tx.rebind`
+
+`rebind(target=None, *, citation=None, file=None, section=None, snapshot=None, snapshot_id=None, snapshot_section=None, snapshot_replace=False, capture=None, from_capture=None, cite=None) -> Tx` - re-cite one or more live Claims (accepting `cite=` or explicit `file=`/`section=`/`snapshot=`/`capture=`) atomically inside a single proposal.
+
 ### `Tx.put_raw`
 
 `put_raw(kind: str, subject_id: str | None = None, fields: Mapping[str, Any] | None = None, *, cite=None, based_on=None, role=None, create_key=None, **extra_fields: Any) -> Ref[Any]` - dynamic escape hatch for writing untyped Subjects.
