@@ -826,26 +826,66 @@ class _AlwaysJsonCommand(click.Command):
 
 
 class _HintedGroup(click.Group):
-    """Click group that prints an explicit repair hint for common missing subcommand guesses."""
+    """Click group with repair hints for missing subcommands and optional command aliases."""
 
     def __init__(
         self,
         *args: Any,
         missing_command_hints: Mapping[str, str] | None = None,
+        command_aliases: Mapping[str, click.Command | Callable[[], click.Command]] | None = None,
         **kwargs: Any,
     ) -> None:
         self._missing_command_hints = dict(missing_command_hints or {})
+        self._command_aliases = dict(command_aliases or {})
         super().__init__(*args, **kwargs)
 
     def resolve_command(
         self, ctx: click.Context, args: list[str]
     ) -> tuple[str | None, click.Command | None, list[str]]:
+        if args and args[0] in self._command_aliases:
+            target = self._command_aliases[args[0]]
+            cmd = target() if callable(target) and not isinstance(target, click.Command) else target
+            return args[0], cmd, args[1:]
         try:
             return super().resolve_command(ctx, args)
         except click.UsageError:
             if args and args[0] in self._missing_command_hints:
                 ctx.fail(self._missing_command_hints[args[0]])
             raise
+
+
+def _path_exists(raw: str) -> bool:
+    try:
+        return Path(raw).expanduser().exists()
+    except OSError:
+        return False
+
+
+class _InlineJsonOrPayloadFile(PayloadFile):
+    """PayloadFile that also accepts an inline JSON object starting with '{'."""
+
+    def convert(self, value: Any, param: click.Parameter | None, ctx: click.Context | None) -> Any:
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped.startswith("{") and not _path_exists(value):
+                try:
+                    parsed = json.loads(stripped)
+                except json.JSONDecodeError as exc:
+                    self.fail(f"Inline JSON input is not valid JSON: {exc}", param, ctx)
+                if not isinstance(parsed, dict):
+                    self.fail("Inline JSON input must be a JSON object.", param, ctx)
+                return stripped
+        return super().convert(value, param, ctx)
+
+
+def _read_mapping_or_inline(value: str) -> dict[str, Any]:
+    stripped = value.strip()
+    if stripped.startswith("{") and not _path_exists(value):
+        parsed = json.loads(stripped)
+        if not isinstance(parsed, dict):
+            raise click.ClickException("Inline JSON input must contain one mapping")
+        return cast(dict[str, Any], parsed)
+    return _read_mapping(value)
 
 
 _AUTHORING_INPUT_ADAPTER_CACHE: TypeAdapter[AuthoringInput] | None = None
@@ -6031,18 +6071,77 @@ def propose_files(
     echo_preview_next(result.status, result.accepted_coordinate)
 
 
+def _make_principal_list_command() -> click.Command:
+    from cruxible_client.contracts._read_limits import ORIENT_DEFAULT_LIMIT, ORIENT_MAX_LIMIT
+
+    @click.command("list")
+    @click.option(
+        "--limit",
+        type=click.IntRange(1, ORIENT_MAX_LIMIT),
+        default=ORIENT_DEFAULT_LIMIT,
+        show_default=True,
+    )
+    @click.option("--cursor", default=None, help="next_cursor from the previous page.")
+    @click.option(
+        "--at",
+        "at_oid",
+        default=None,
+        help=(
+            "An accepted generation's Git OID, a unique 12+ hex prefix, or its number "
+            "(all digits, 11 or fewer, is always a generation number)."
+        ),
+    )
+    @click.option("--evaluation-time", default=None, help="Explicit ISO-8601 evaluation time.")
+    @full_ids_option
+    @json_option
+    @handle_errors
+    def list_principals(
+        limit: int,
+        cursor: str | None,
+        at_oid: str | None,
+        evaluation_time: str | None,
+        output_json: bool,
+    ) -> None:
+        """List governed principals (same data as `cruxible orient --section principals`)."""
+
+        result = _server_call(
+            lambda client, instance_id: client.orient(
+                instance_id,
+                section="principals",
+                limit=limit,
+                cursor=cursor,
+                at=at_oid,
+                evaluation_time=evaluation_time,
+                surface="cli",
+                full_ids=full_ids_requested(),
+            ),
+            command_name="cruxible orient",
+        )
+        if output_json:
+            _emit_json(result.model_dump(mode="json"))
+            return
+        principals = result.principals or ()
+        if not principals:
+            click.echo("(no principals)")
+        else:
+            click.echo("PRINCIPAL_ID  KIND  STATUS  PUBLIC_KEY")
+            full = full_ids_requested()
+            for record in principals:
+                key_shown = record.public_key if full else record.public_key[:12]
+                click.echo(f"{record.principal_id}  {record.kind}  {record.status}  {key_shown}")
+        echo_human(f"Coordinate: {result.coordinate.git_oid}")
+        _echo_list_continuation(result.next_cursor)
+
+    return list_principals
+
+
 @playbill_group.group(
     "principal",
     cls=_HintedGroup,
-    missing_command_hints={
-        "list": (
-            "No such command 'list'. Principals are listed via orient.\n"
-            "Repair: cruxible orient --section principals"
-        )
-    },
+    command_aliases={"list": _make_principal_list_command},
 )
 def principal_group() -> None:
-    """Govern ordinary/recovery public keys (list via `cruxible orient --section principals`)."""
+    """Govern ordinary/recovery public keys (`list` delegates to `orient --section principals`)."""
 
 
 @principal_group.command("add")
@@ -10922,7 +11021,7 @@ def _echo_terminal_egress(result: contracts.ProcedureRunState) -> None:
     help="Bind a Provider secret slot: slot.secret_slot=realm/name.",
 )
 @click.argument("name")
-@click.argument("input_file", type=PayloadFile())
+@click.argument("input_file", type=_InlineJsonOrPayloadFile())
 @click.option(
     "--evaluation-time",
     default=None,
@@ -10957,10 +11056,10 @@ def _echo_terminal_egress(result: contracts.ProcedureRunState) -> None:
 @click.option(
     "--parameters",
     "parameters_file",
-    type=PayloadFile(),
+    type=_InlineJsonOrPayloadFile(),
     help=(
-        "The Procedure's parameter values JSON/YAML, over its parameter_defaults "
-        "(checked against its params Contract)."
+        "The Procedure's parameter values JSON/YAML file, - for stdin, or inline JSON object, "
+        "over its parameter_defaults (checked against its params Contract)."
     ),
 )
 @json_option
@@ -10978,6 +11077,9 @@ def run_procedure(
     parameters_file: str | None,
 ) -> None:
     """Run an accepted Procedure.
+
+    INPUT_FILE may be a JSON/YAML file path, '-' for stdin, or an inline JSON object
+    such as '{}'.
 
     Exits 1 after its output (`--json` too) when the run refused or failed:
     admission_refused, node_refused, operational_failed, internal_failed.
@@ -11017,8 +11119,8 @@ def run_procedure(
             resolution_contract=resolution_contract,
             trigger_event=trigger_event,
             at=None if at is None else at.model_dump(mode="json"),
-            input=_read_mapping(input_file),
-            **({"parameters": _read_mapping(parameters_file)} if parameters_file else {}),
+            input=_read_mapping_or_inline(input_file),
+            **({"parameters": _read_mapping_or_inline(parameters_file)} if parameters_file else {}),
             bindings=bindings or None,
             secrets=secrets or None,
         ),

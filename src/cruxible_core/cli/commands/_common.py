@@ -284,6 +284,15 @@ _DIRECT_COMMIT_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
 )
 
 
+#: Commands decorated with ``change_control_options`` that accept ``--yes`` alongside ``--json``
+#: as explicit non-interactive confirmation.
+_YES_WITH_JSON_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
+    {
+        ("provider", "publish"),
+    }
+)
+
+
 def _ctx_command_path(ctx: click.Context) -> tuple[str, ...]:
     names: list[str] = []
     current: click.Context | None = ctx
@@ -320,18 +329,25 @@ def change_control_options(fn: Callable[..., Any]) -> Callable[..., Any]:
         ctx = click.get_current_context()
         if yes and output_json:
             path = _ctx_command_path(ctx)
-            cmd = " ".join(("cruxible", *path)) if path else "cruxible"
-            if path in _DIRECT_COMMIT_COMMANDS:
+            if path in _YES_WITH_JSON_COMMANDS:
+                if kwargs.get("dry_run") is not None:
+                    raise click.UsageError("--yes commits a change; drop --dry-run")
+                kwargs["dry_run"] = False
+                yes = False
+            else:
+                cmd = " ".join(("cruxible", *path)) if path else "cruxible"
+                if path in _DIRECT_COMMIT_COMMANDS:
+                    raise click.UsageError(
+                        f"--yes only confirms commands that preview by default; `{cmd}` commits "
+                        "directly and cannot be combined with --json.\n"
+                        f"Repair: rerun `{cmd}` without --yes (use --json alone or --commit --json)"
+                    )
                 raise click.UsageError(
-                    f"--yes only confirms commands that preview by default; `{cmd}` commits "
-                    "directly and cannot be combined with --json.\n"
-                    f"Repair: rerun `{cmd}` without --yes (use --json alone or --commit --json)"
+                    "--yes renders a human preview and then commits it, so it cannot be combined "
+                    "with --json.\n"
+                    f"Repair: preview with `{cmd} --json`, "
+                    "then commit with `--commit --at OID --json`"
                 )
-            raise click.UsageError(
-                "--yes renders a human preview and then commits it, so it cannot be combined "
-                "with --json.\n"
-                f"Repair: preview with `{cmd} --json`, then commit with `--commit --at OID --json`"
-            )
         if yes and kwargs.get("dry_run") is not None:
             raise click.UsageError(
                 "--yes commits a change that previews by default; drop --dry-run"

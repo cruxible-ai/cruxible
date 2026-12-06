@@ -10,6 +10,7 @@ Zero-overlap split with `cruxible files`:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
@@ -67,15 +68,31 @@ def _finish_apply(result: SourceApplyResult, *, output_json: bool) -> None:
         raise SystemExit(1)
 
 
-@click.group("source")
+class _AliasedSourceGroup(click.Group):
+    """Click group for ``cruxible source`` with ``register`` aliased to ``add``."""
+
+    _ALIASES: Mapping[str, str] = {"register": "add"}
+
+    def resolve_command(
+        self, ctx: click.Context, args: list[str]
+    ) -> tuple[str | None, click.Command | None, list[str]]:
+        if args and args[0] in self._ALIASES:
+            target = self._ALIASES[args[0]]
+            cmd = self.get_command(ctx, target)
+            if cmd is not None:
+                return target, cmd, args[1:]
+        return super().resolve_command(ctx, args)
+
+
+@click.group("source", cls=_AliasedSourceGroup)
 def source_group() -> None:
     """Governed source registry (workspace, remote, snapshot) and .cruxible/files.yaml view.
 
     `ingest` uploads any local/external file to CAS as a governed snapshot; `add`
-    registers a workspace or remote source; `remove` retires one; `list` and `show`
-    read the registry; `export`, `plan`, and `apply` manage `.cruxible/files.yaml`
-    as an optional declarative view (and import legacy `.cruxible/files.yaml` catalogs
-    in one command).
+    (alias: `register`) registers a workspace or remote source; `remove` retires one;
+    `list` and `show` read the registry; `export`, `plan`, and `apply` manage
+    `.cruxible/files.yaml` as an optional declarative view (and import legacy
+    `.cruxible/files.yaml` catalogs in one command).
     """
 
 
@@ -191,6 +208,8 @@ def source_add(
     output_json: bool,
 ) -> None:
     """Register one or more governed workspace Sources, or one remote Source, in the ledger.
+
+    Alias: `cruxible source register`.
 
     Workspace (single): `cruxible source add [--id ID] PATH [--root NAME] [--document-id ID]`
     Workspace (batch):  `cruxible source add PATH PATH [PATH ...] [--root NAME]`

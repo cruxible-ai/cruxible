@@ -419,10 +419,6 @@ def test_protected_cruxible_paths_return_typed_refusals_never_value_error(
     ("argv", "expected_fragments"),
     [
         (
-            ["principal", "list"],
-            ("No such command 'list'", "Repair: cruxible orient --section principals"),
-        ),
-        (
             ["line", "list"],
             ("No such command 'list'", "Repair: cruxible orient --section lines"),
         ),
@@ -458,7 +454,6 @@ def test_protected_cruxible_paths_return_typed_refusals_never_value_error(
         ),
     ],
     ids=[
-        "principal-list",
         "line-list",
         "orient-section-automation",
         "capture-read-json",
@@ -475,3 +470,111 @@ def test_common_cli_guesses_emit_explicit_repair_hints(
         assert fragment in result.stderr, (argv, fragment, result.stderr)
     if argv[:2] == ["line", "enable"]:
         assert "--at OID" not in result.stderr
+
+
+def test_principal_list_delegates_to_orient_principals(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    from cruxible_client.contracts import AcceptedCoordinate
+    from cruxible_client.contracts.orient import OrientResult
+    from cruxible_client.contracts.types import PrincipalRecord
+
+    seen: list[dict[str, object]] = []
+
+    class StubClient:
+        def orient(self, _instance_id: str, **kwargs: object) -> OrientResult:
+            seen.append(dict(kwargs))
+            return OrientResult.model_validate(
+                {
+                    "instance": "inst_test",
+                    "coordinate": AcceptedCoordinate(
+                        git_oid="a" * 40,
+                        semantic_root="sha256:" + "1" * 64,
+                        generation_root="sha256:" + "2" * 64,
+                        compiler_digest="sha256:" + "3" * 64,
+                    ).model_dump(mode="json"),
+                    "generation": 1,
+                    "proposed_at": "2026-11-16T00:00:00Z",
+                    "evaluation_time": "2026-11-16T00:00:00Z",
+                    "section": "principals",
+                    "principals": [
+                        PrincipalRecord(
+                            principal_id="owner",
+                            public_key="ab" * 32,
+                            kind="ordinary",
+                            status="active",
+                        ).model_dump(mode="json")
+                    ],
+                }
+            )
+
+    monkeypatch.setattr("cruxible_core.cli.commands._common._get_client", lambda: StubClient())
+    base = ["--server-url", "https://example.invalid", "--instance-id", "inst_test"]
+    runner = CliRunner()
+
+    text = runner.invoke(cli, [*base, "principal", "list"])
+    assert text.exit_code == 0, text.output
+    assert "owner" in text.stdout
+
+    as_json = runner.invoke(cli, [*base, "principal", "list", "--json"])
+    assert as_json.exit_code == 0, as_json.output
+    payload = json.loads(as_json.stdout)
+    assert payload["section"] == "principals"
+    assert payload["principals"][0]["principal_id"] == "owner"
+    assert [call["section"] for call in seen] == ["principals", "principals"]
+
+
+def test_source_register_aliases_source_add(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import json
+
+    from cruxible_client.authoring import source_file
+
+    note = tmp_path / "notes.md"
+    note.write_text("# Notes\n", encoding="utf-8")
+    seen: list[dict[str, object]] = []
+
+    class StubResult:
+        status = "accepted"
+
+        def model_dump(self, *, mode: str = "json") -> dict[str, object]:
+            return {"status": self.status, "source_id": "notes-doc"}
+
+        def __str__(self) -> str:
+            return "accepted notes-doc"
+
+    def fake_add(_client: object, _instance_id: str, **kwargs: object) -> StubResult:
+        seen.append(dict(kwargs))
+        return StubResult()
+
+    monkeypatch.setattr(source_file, "source_add_for", fake_add)
+    monkeypatch.setattr("cruxible_core.cli.commands._common._get_client", lambda: object())
+
+    runner = CliRunner()
+    help_out = runner.invoke(cli, ["source", "register", "--help"])
+    assert help_out.exit_code == 0, help_out.output
+    assert "Register one or more governed workspace Sources" in help_out.output
+
+    res = runner.invoke(
+        cli,
+        [
+            "--server-url",
+            "https://example.invalid",
+            "--instance-id",
+            "inst_test",
+            "source",
+            "register",
+            "--id",
+            "notes-doc",
+            "--workspace-root",
+            str(tmp_path),
+            str(note),
+            "--json",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert json.loads(res.stdout)["source_id"] == "notes-doc"
+    assert len(seen) == 1
+    assert seen[0]["source_id"] == "notes-doc"
+    assert seen[0]["file_path"] == str(note)

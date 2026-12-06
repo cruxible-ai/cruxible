@@ -866,6 +866,19 @@ def test_publish_renders_the_build_the_move_and_the_proposal(
     document = json.loads(as_json.output)
     assert document["package"]["version"] == "0.0.0.dev7"
     assert document["install"]["moved"][0]["identity"] == "Line:inc"
+
+    seen.clear()
+    yes_json = runner.invoke(cli, ["provider", "publish", str(file), "--yes", "--json"])
+    assert yes_json.exit_code == 0, yes_json.output
+    assert seen["dry_run"] is False
+    assert json.loads(yes_json.output)["package"]["version"] == "0.0.0.dev7"
+
+    dry_yes_json = runner.invoke(
+        cli, ["provider", "publish", str(file), "--dry-run", "--yes", "--json"]
+    )
+    assert dry_yes_json.exit_code == 2
+    assert "drop --dry-run" in dry_yes_json.output
+
     only_alone = runner.invoke(cli, ["provider", "publish", str(file), "--only", "Line:inc"])
     assert only_alone.exit_code != 0 and "requires --move" in only_alone.output
 
