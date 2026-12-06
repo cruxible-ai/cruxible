@@ -13,9 +13,15 @@ from __future__ import annotations
 import sqlite3
 import threading
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
+
+from cruxible_core.indexes.history.history_index import (
+    WORKING_WAL_CHECKPOINT_STRIDE,
+    WORKING_WAL_JOURNAL_SIZE_LIMIT,
+    configure_working_wal,
+)
 
 _LOCKS: dict[Path, threading.Lock] = {}
 #: The thread holding each path's lock: opening it again there would wait forever.
@@ -51,6 +57,7 @@ class DisposableState:
         self.directory = directory
         self.schema = schema
         self._verified: dict[Path, tuple[int, int, int]] = {}
+        self._wal_commits: dict[Path, int] = {}
         with sqlite3.connect(":memory:") as reference:
             reference.executescript(schema)
             self.expected = _schema_rows(reference)
@@ -107,6 +114,8 @@ class DisposableState:
                 return
             connection = sqlite3.connect(key, timeout=30 if budget is None else budget)
             try:
+                if create:
+                    configure_working_wal(connection)
                 verified = sig is not None and self._verified.get(key) == sig
                 if not verified:
                     if _schema_rows(connection) != self.expected:
@@ -118,8 +127,11 @@ class DisposableState:
                         self._rebuild(connection)
                 yield connection
                 if create:
-                    if connection.in_transaction:
+                    committed = connection.in_transaction
+                    if committed:
                         connection.commit()
+                    if committed or connection.total_changes > 0:
+                        self._maybe_checkpoint_wal(connection, key, timeout=budget)
                     post_sig = _stat_sig(key)
                     if post_sig is not None:
                         self._verified[key] = post_sig
@@ -134,6 +146,40 @@ class DisposableState:
                     _HOLDERS.pop(key, None)
         finally:
             lock.release()
+
+    def _maybe_checkpoint_wal(
+        self,
+        connection: sqlite3.Connection,
+        path: Path,
+        *,
+        timeout: float | None,
+    ) -> None:
+        """Bounded periodic non-blocking WAL checkpoint for disposable worker state."""
+
+        count = self._wal_commits.get(path, 0) + 1
+        self._wal_commits[path] = count
+        wal_path = path.with_name(path.name + "-wal")
+        try:
+            over_limit = wal_path.stat().st_size >= WORKING_WAL_JOURNAL_SIZE_LIMIT
+        except OSError:
+            over_limit = False
+        if not over_limit and count % WORKING_WAL_CHECKPOINT_STRIDE != 0:
+            return
+        if over_limit:
+            busy_ms = int((30.0 if timeout is None else timeout) * 1000)
+            try:
+                connection.execute("PRAGMA busy_timeout=0")
+                row = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                if row is not None and row[0] != 0:
+                    connection.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            except sqlite3.Error:
+                pass
+            finally:
+                with suppress(sqlite3.Error):
+                    connection.execute(f"PRAGMA busy_timeout={busy_ms}")
+            return
+        with suppress(sqlite3.Error):
+            connection.execute("PRAGMA wal_checkpoint(PASSIVE)")
 
     def reset(self, instance: Any) -> None:
         """Drop every table and create the schema again: an operator's repair."""
