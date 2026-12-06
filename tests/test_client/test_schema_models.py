@@ -517,3 +517,108 @@ def test_recheck2b_stub_observation_derivation_and_shared_predicate_defaults() -
     shared = [m for m in ct_members if m.claim_type.predicate == "sp.shared.tag"]
     assert len(shared) == 1
     assert set(shared[0].claim_type.allowed_subject_kinds) == {"sp.alpha", "sp.beta"}
+
+
+def test_field_contracts_parameter_lowering_conflicts_and_repair_hint() -> None:
+    from cruxible_client.contracts.claim_type_inputs import ClaimTypeEvidenceRulesRequired
+
+    class Telemetry(Subject):
+        kind: ClassVar[str] = "obs.telemetry"
+        latency_ms: Annotated[int, Field(role="observation", contracts=("metrics.latency.v1",))]
+        status_code: int = Field(role="observation", contracts="metrics.http.v1")
+        audited: Annotated[
+            bool, Field(evidence="captured", contracts=("audit.scan.v1", "audit.scan.v2"))
+        ]
+
+    members = subject_schema_inputs((Telemetry,))
+    by_pred = {
+        m.claim_type.predicate: m.claim_type for m in members if isinstance(m, ClaimTypeInput)
+    }
+    lat = by_pred["obs.telemetry.latency_ms"]
+    assert lat.evidence_requirement == "captured"
+    assert [
+        item.target.name
+        for rule in lat.evidence_admission_policy.rules
+        if rule.rule_id == "evidence"
+        for item in rule.capture_contracts
+    ] == ["metrics.latency.v1"]
+
+    code = by_pred["obs.telemetry.status_code"]
+    assert code.evidence_requirement == "captured"
+    assert [
+        item.target.name
+        for rule in code.evidence_admission_policy.rules
+        if rule.rule_id == "evidence"
+        for item in rule.capture_contracts
+    ] == ["metrics.http.v1"]
+
+    audited = by_pred["obs.telemetry.audited"]
+    assert audited.evidence_requirement == "captured"
+    assert sorted(
+        item.target.name
+        for rule in audited.evidence_admission_policy.rules
+        if rule.rule_id == "evidence"
+        for item in rule.capture_contracts
+    ) == ["audit.scan.v1", "audit.scan.v2"]
+
+    # Matching accepted ClaimType produces zero changes.
+    assert (
+        subject_schema_inputs(
+            (Telemetry,),
+            existing_kinds={"obs.telemetry": True},
+            existing_claim_types=by_pred,
+        )
+        == []
+    )
+
+    # Evolving contracts triggers succession.
+    class TelemetryV2(Subject):
+        kind: ClassVar[str] = "obs.telemetry"
+        latency_ms: Annotated[
+            int, Field(role="observation", contracts=("metrics.latency.v1", "metrics.latency.v2"))
+        ]
+        status_code: int = Field(role="observation", contracts="metrics.http.v1")
+        audited: Annotated[
+            bool, Field(evidence="captured", contracts=("audit.scan.v1", "audit.scan.v2"))
+        ]
+
+    evolved = subject_schema_inputs(
+        (TelemetryV2,),
+        existing_kinds={"obs.telemetry": True},
+        existing_claim_types=by_pred,
+    )
+    assert len(evolved) == 1
+    assert isinstance(evolved[0], ClaimTypeSuccessionInput)
+    assert evolved[0].successor.predicate == "obs.telemetry.latency_ms"
+
+    # Conflicting evidence="none" + contracts=... raises SchemaDefinitionError.
+    with pytest.raises(
+        SchemaDefinitionError, match="cannot combine evidence='none' with contracts"
+    ):
+        Field(evidence="none", contracts=("metrics.latency.v1",))
+
+    with pytest.raises(SchemaDefinitionError, match="at least one CaptureContract"):
+        Field(contracts=())
+    with pytest.raises(SchemaDefinitionError, match="each contract once"):
+        Field(contracts=("metrics.latency.v1", "metrics.latency.v1"))
+
+    # Merged Annotated + default Field conflict also raises cleanly.
+    class BadMerged(Subject):
+        kind: ClassVar[str] = "obs.bad_merged"
+        metric: Annotated[int, Field(evidence="none")] = Field(contracts=("metrics.latency.v1",))
+
+    with pytest.raises(
+        SchemaDefinitionError, match="cannot combine evidence='none' with contracts"
+    ):
+        BadMerged.subject_fields()
+
+    # Observation field with neither contracts= nor evidence="self" shows Field(...) repair hint.
+    class MissingContracts(Subject):
+        kind: ClassVar[str] = "obs.missing"
+        value: Annotated[int, Field(role="observation")]
+
+    with pytest.raises(ClaimTypeEvidenceRulesRequired) as exc_info:
+        subject_schema_inputs((MissingContracts,))
+    msg = str(exc_info.value)
+    assert 'Field(role="observation", contracts=' in msg
+    assert 'Field(role="observation", evidence="self")' in msg

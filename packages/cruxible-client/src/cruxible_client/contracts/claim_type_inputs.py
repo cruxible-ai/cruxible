@@ -519,7 +519,9 @@ class ClaimTypeEvidenceRulesRequired(FormatError):
 #: Both repairs for a captured-only field with no source: the contract one and
 #: the cheap one (a hand-cited value is normative and needs no contract).
 _EVIDENCE_RULES_REPAIR = (
-    "Repair: list its shaped CaptureContracts in evidence: [<contract name>, ...]; "
+    "Repair: list its shaped CaptureContracts in evidence: [<contract name>, ...] "
+    '(or in Python Subject models, Field(role="observation", contracts=("<contract>",)) '
+    'or Field(role="observation", evidence="self")); '
     "or, for a value cited by hand from a workspace file, permitted_roles: [normative] "
     "(a file citation needs no contract)"
 )

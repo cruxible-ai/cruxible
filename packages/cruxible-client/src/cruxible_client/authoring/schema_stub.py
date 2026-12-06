@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 from cruxible_client.authoring.floor_apply import write_workspace_file
 from cruxible_client.authoring.schema import kind_to_class_name, safe_python_field_name
 from cruxible_client.contracts.claim_types import ClaimType
+from cruxible_client.contracts.public_names import public_name
 from cruxible_client.contracts.shapes import (
     BoolType,
     DateTimeType,
@@ -289,6 +290,20 @@ def render_schema_stub(
             implicit_evidence = "captured" if set(ct.permitted_roles) == {"observation"} else "self"
             if ct.evidence_requirement != implicit_evidence:
                 field_kwargs.append(f"evidence={json.dumps(ct.evidence_requirement)}")
+            shaped_contracts = sorted(
+                {
+                    public_name(item.target.name)
+                    for rule in ct.evidence_admission_policy.rules
+                    if rule.rule_id == "evidence"
+                    for item in rule.capture_contracts
+                },
+                key=lambda item: item.encode("utf-8"),
+            )
+            if shaped_contracts:
+                contracts_tuple = ", ".join(json.dumps(c) for c in shaped_contracts)
+                if len(shaped_contracts) == 1:
+                    contracts_tuple += ","
+                field_kwargs.append(f"contracts=({contracts_tuple})")
             default_cf = ("nfc", "trim") if isinstance(ct.value, (StringType, EnumType)) else ()
             if tuple(ct.canonical_form) != default_cf:
                 cf_tuple = ", ".join(json.dumps(c) for c in ct.canonical_form)
