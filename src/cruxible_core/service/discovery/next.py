@@ -73,6 +73,7 @@ from cruxible_client.contracts.claims import (
     LiteralClaimObject,
     SubjectClaimObject,
     _is_claim_type_rederivation,
+    _statement_with_claim_type_digest,
     claim_artifact_digest,
     claim_citation_references,
     claim_path,
@@ -2950,8 +2951,8 @@ def claim_citation_commitments(
         predecessor = None if historical is None else historical[0]
         if predecessor is None:
             lineage_note = "predecessor_unresolved"
-        elif claim_statement_digest(predecessor.statement) != claim_statement_digest(
-            claim.statement
+        elif claim.statement != _statement_with_claim_type_digest(
+            predecessor.statement, claim.statement.claim_type_digest
         ):
             effective_captures.difference_update(predecessor.backing.capture_digests)
     commitments: list[_CitationCommitment] = []
