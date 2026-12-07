@@ -486,7 +486,12 @@ def _compact_change_outcome_line(
         )
         line = f"note {where} about {about} [{change.note}]"
     elif change.op in ("retire", "add", "rebind", "repin"):
-        line = f"{change.op} {target}"
+        shown_target = (
+            " ".join(part for part in (change.subject, change.field or change.predicate) if part)
+            if change.op == "repin"
+            else target
+        )
+        line = f"{change.op} {shown_target}"
     elif change.before is not None and change.before == change.after and not change.already_live:
         line = f"reobserve {target}"
     else:
@@ -533,7 +538,13 @@ def change_outcome_line(
     elif change.op == "rebind":
         line = f"rebind {target}: {_value_text(change.after)} (value unchanged)"
     elif change.op == "repin":
-        line = f"repin {target}: {_value_text(change.after)} (value unchanged)"
+        repin_target = " ".join(
+            part for part in (change.subject, change.field or change.predicate) if part
+        )
+        if change.before is None and change.after is None:
+            line = f"repin {repin_target} (pins refreshed)"
+        else:
+            line = f"repin {repin_target}: {_value_text(change.after)} (value unchanged)"
     elif change.op == "about":
         file = "-" if change.file is None else file_shown(change.file, file_paths)
         where = f"{file}#{'/'.join(change.section or ())}"

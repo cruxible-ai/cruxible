@@ -39,6 +39,7 @@ from cruxible_client.contracts.get_reads import GetCoordinate
 from cruxible_client.contracts.orient import OrientSubjectKind
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.write import (
+    AboutChange,
     AddChange,
     CaptureEvidence,
     Change,
@@ -533,6 +534,33 @@ class Tx:
                 field_path="because",
             )
 
+    def _ensure_claim_because_for_new_changes(
+        self,
+        start_len: int,
+        *,
+        minted_len: int | None = None,
+        created_snapshot: dict[tuple[str, str], str] | None = None,
+        freshly_snapshot: set[tuple[str, str]] | None = None,
+        pending_snapshot: dict[str, CreatedSubject] | None = None,
+        label_counter: int | None = None,
+    ) -> None:
+        if any(not isinstance(ch, RetireChange | AboutChange) for ch in self._changes[start_len:]):
+            try:
+                self._ensure_claim_because()
+            except TxRefusalError:
+                del self._changes[start_len:]
+                if minted_len is not None:
+                    del self._minted_ref_objects[minted_len:]
+                if created_snapshot is not None:
+                    self._created_labels = created_snapshot
+                if freshly_snapshot is not None:
+                    self._freshly_created = freshly_snapshot
+                if pending_snapshot is not None:
+                    self._pending_refs = pending_snapshot
+                if label_counter is not None:
+                    self._label_counter = label_counter
+                raise
+
     def _next_label(self, prefix: str) -> str:
         self._label_counter += 1
         clean = (
@@ -805,7 +833,12 @@ class Tx:
     ) -> Ref[S]:
         """Create or replace all fields of a typed ``Subject`` record; returns typed ``Ref[S]``."""
         self._ensure_open()
-        self._ensure_claim_because()
+        start_len = len(self._changes)
+        minted_len = len(self._minted_ref_objects)
+        created_snapshot = dict(self._created_labels)
+        freshly_snapshot = set(self._freshly_created)
+        pending_snapshot = dict(self._pending_refs)
+        label_counter = self._label_counter
         if not isinstance(record, Subject):
             raise TypeError(f"tx.put() expects a Subject instance, got {type(record).__name__}")
         model = type(record)
@@ -955,6 +988,14 @@ class Tx:
                     role=effective_role,
                 )
             )
+        self._ensure_claim_because_for_new_changes(
+            start_len,
+            minted_len=minted_len,
+            created_snapshot=created_snapshot,
+            freshly_snapshot=freshly_snapshot,
+            pending_snapshot=pending_snapshot,
+            label_counter=label_counter,
+        )
         return returned_ref
 
     def update(
@@ -971,7 +1012,7 @@ class Tx:
     ) -> Ref[S]:
         """Partially patch only the supplied fields on an existing (or same-tx) Subject."""
         self._ensure_open()
-        self._ensure_claim_because()
+        start_len = len(self._changes)
         if not (isinstance(model, type) and issubclass(model, Subject) and model is not Subject):
             raise TypeError(f"tx.update() expects a Subject subclass, got {model!r}")
         merged: dict[str, Any] = {}
@@ -1054,6 +1095,7 @@ class Tx:
                         role=effective_role,
                     )
                 )
+        self._ensure_claim_because_for_new_changes(start_len)
         return out_ref
 
     def retire(
@@ -1218,8 +1260,22 @@ class Tx:
             if isinstance(raw, (ClaimRef, SubjectRef)):
                 return raw.address
             if isinstance(raw, SlotRef):
+                if raw.subject is None:
+                    raise ValueError(
+                        "tx.repin() requires SlotRef with an explicit subject (got subject=None)."
+                    )
+                if raw.value is not None:
+                    raise ValueError(
+                        "tx.repin() does not accept SlotRef(value=...); pass the exact Claim ID "
+                        "(CLM-...) instead so the intended Claim cannot be mis-selected."
+                    )
                 return f"{raw.subject}#{raw.field}"
             if isinstance(raw, Ref):
+                if raw.pending or raw._target is not None:
+                    raise ValueError(
+                        "tx.repin() cannot target a pending same-transaction Ref; commit the "
+                        "create first or target an accepted Claim."
+                    )
                 return raw.canonical
             if (
                 isinstance(raw, tuple)
@@ -1227,6 +1283,11 @@ class Tx:
                 and isinstance(raw[0], Ref)
                 and isinstance(raw[1], str)
             ):
+                if raw[0].pending or raw[0]._target is not None:
+                    raise ValueError(
+                        "tx.repin() cannot target a pending same-transaction Ref; commit the "
+                        "create first or target an accepted Claim."
+                    )
                 return f"{raw[0].canonical}#{raw[1]}"
             if isinstance(claim_attr := getattr(raw, "claim", None), str):
                 return claim_attr
@@ -1293,7 +1354,11 @@ class Tx:
         create_if_absent: bool,
     ) -> Ref[Any]:
         self._ensure_open()
-        self._ensure_claim_because()
+        start_len = len(self._changes)
+        minted_len = len(self._minted_ref_objects)
+        created_snapshot = dict(self._created_labels)
+        pending_snapshot = dict(self._pending_refs)
+        label_counter = self._label_counter
         evidence = self._resolve_evidence(cite)
         pins = _normalize_based_on(
             based_on,
@@ -1398,6 +1463,13 @@ class Tx:
                         role=role,
                     )
                 )
+        self._ensure_claim_because_for_new_changes(
+            start_len,
+            minted_len=minted_len,
+            created_snapshot=created_snapshot,
+            pending_snapshot=pending_snapshot,
+            label_counter=label_counter,
+        )
         return out_ref
 
     def put_raw(
@@ -1615,18 +1687,21 @@ class Tx:
     def _resolve_minted_refs(self, outcome: WriteOutcome) -> None:
         if not self._minted_ref_objects:
             return
+        create_reqs = [ch for ch in self._changes if isinstance(ch, CreateChange)]
+        create_outs = [ch for ch in outcome.changes if ch.op == "create"]
         by_label: dict[str, str] = {}
-        for ch_req, ch_out in zip(self._changes, outcome.changes, strict=False):
-            if isinstance(ch_req, CreateChange) and ch_out.subject is not None:
-                by_label[ch_req.label] = ch_out.subject
+        if len(create_reqs) == len(create_outs):
+            for ch_req, ch_out in zip(create_reqs, create_outs, strict=True):
+                if ch_out.subject is not None:
+                    by_label[ch_req.label] = ch_out.subject
         for label, ref_obj in self._minted_ref_objects:
             assigned = by_label.get(label)
             if assigned is not None and "/" in assigned:
                 kind, sid = normalize_subject_ref(assigned)
                 object.__setattr__(ref_obj, "_kind", kind)
                 object.__setattr__(ref_obj, "_id", sid)
-            object.__setattr__(ref_obj, "_pending_key", None)
-            object.__setattr__(ref_obj, "_target", None)
+                object.__setattr__(ref_obj, "_pending_key", None)
+                object.__setattr__(ref_obj, "_target", None)
 
 
 def _map_status(wire_status: str) -> TxStatus:

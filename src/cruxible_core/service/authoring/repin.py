@@ -271,6 +271,17 @@ class _RepinPlan:
     explicit_claim_ids: set[str] = field(default_factory=set)
     upstream_filter_id: str | None = None
     strict_whole_subject_refusal: bool = False
+    #: First input change index that selected or propagated each Claim ID (multi-entry write mode).
+    claim_origins: dict[str, int] = field(default_factory=dict)
+    #: Every ``(change_index, claim_id)`` resolved by explicit/slot/subject/upstream selectors
+    #: BEFORE filtering out already-current non-stale Claims.
+    resolved_claims: list[tuple[int, str]] = field(default_factory=list)
+    #: Every ``(change_index, upstream_claim_id)`` resolved by ``from_upstream`` selectors.
+    from_upstreams: list[tuple[int, str]] = field(default_factory=list)
+    #: Per-entry metadata for blocked refusal enforcement in multi-entry write mode.
+    entry_seeds: dict[int, set[str]] = field(default_factory=dict)
+    strict_whole_subject_entries: set[int] = field(default_factory=set)
+    upstream_filter_by_entry: dict[int, str] = field(default_factory=dict)
 
 
 class _PerPathClaimLawMap(Mapping[tuple[str, str], Any]):
@@ -1667,25 +1678,10 @@ class _RepinPlanner:
         return False
 
     def build(self) -> _RepinPlan:
-        plan = _RepinPlan()
+        return self.build_entries(((None, self.request),))
 
-        # Validate workspace observation eagerly when supplied so malformed payloads refuse cleanly.
-        if self.request.workspace_observation is not None:
-            _obs, obs_invalid = self._parse_workspace_observation()
-            if obs_invalid:
-                raise _refuse(
-                    "cruxible.repin.workspace_observation_invalid",
-                    "workspace_observation is not a valid playbill-next-workspace-observation-v1.",
-                    repair="Observe the current workspace with the client and retry repin.",
-                    field_path="workspace_observation",
-                )
-
-        # 0. Validate selector grammar & allow_value_changed restriction.
-        modes = (
-            int(bool(self.request.targets))
-            + int(self.request.all_stale)
-            + int(self.request.from_upstream is not None)
-        )
+    def _validate_selector_request(self, req: RepinRequest) -> None:
+        modes = int(bool(req.targets)) + int(req.all_stale) + int(req.from_upstream is not None)
         if modes == 0:
             raise _refuse(
                 "cruxible.repin.selector_required",
@@ -1700,10 +1696,8 @@ class _RepinPlanner:
                 repair="Choose exactly one selector mode.",
                 field_path="targets",
             )
-        if self.request.allow_value_changed and (
-            self.request.all_stale
-            or self.request.from_upstream is not None
-            or not self.request.targets
+        if req.allow_value_changed and (
+            req.all_stale or req.from_upstream is not None or not req.targets
         ):
             raise _refuse(
                 "cruxible.repin.value_changed_requires_claim_target",
@@ -1712,20 +1706,21 @@ class _RepinPlanner:
                 repair="Name the exact Claim ID (CLM-...) or single-Claim kind/id#field slot.",
                 field_path="allow_value_changed",
             )
-        if not admits_revision_74(self.head.compiler):
-            raise _refuse(
-                "cruxible.authoring.based_on_requires_compiler_upgrade",
-                "Based-on Claim pins require compiler revision 74; this instance is on an "
-                "earlier revision.",
-                repair="Back up the instance, then run `cruxible compiler upgrade`.",
-            )
 
-        # 1. Resolve seeds according to selector mode.
+    def _resolve_selector_entry(
+        self,
+        req: RepinRequest,
+        *,
+        plan: _RepinPlan,
+        change_index: int | None,
+        allow_value_changed_claims: set[str],
+    ) -> list[str]:
+        self._validate_selector_request(req)
         seed_ids: list[str] = []
-        if self.request.all_stale:
+        if req.all_stale:
             seed_ids = self._seed_all_stale_from_next()
-        elif self.request.from_upstream is not None:
-            raw_up = self.request.from_upstream
+        elif req.from_upstream is not None:
+            raw_up = req.from_upstream
             if (slot := parse_claim_slot_ref(raw_up)) is not None:
                 kind, s_path = self._resolve_subject_path(slot[0], field_path="from_upstream")
                 info = self._resolve_field(kind, slot[1], field_path="from_upstream")
@@ -1751,12 +1746,17 @@ class _RepinPlanner:
                     raw_up, field_path="from_upstream", allow_retired=True
                 )
             plan.upstream_filter_id = upstream_id
+            if change_index is not None:
+                plan.from_upstreams.append((change_index, upstream_id))
+                plan.upstream_filter_by_entry[change_index] = upstream_id
             upstream_claim = self._claim(upstream_id)
             assert upstream_claim is not None
             current_up_digest = claim_artifact_digest(upstream_claim).tagged
             up_healthy, _up_reason = self._check_upstream_health(upstream_claim)
             dependents = self._reverse_based_on_dependents(upstream_id)
             for dep_id, pinned_digest in dependents:
+                if change_index is not None:
+                    plan.resolved_claims.append((change_index, dep_id))
                 if pinned_digest != current_up_digest or not up_healthy:
                     seed_ids.append(dep_id)
             # If the upstream itself is retired/contested/non-supported and has no
@@ -1771,12 +1771,16 @@ class _RepinPlanner:
                 )
         else:
             # Explicit targets: Claim IDs, kind/id#field slots, or whole Subject refs.
-            for idx, raw_target in enumerate(self.request.targets):
+            for idx, raw_target in enumerate(req.targets):
                 fp = f"targets[{idx}]"
                 bare = _bare_claim_id(raw_target)
                 if CLAIM_FULL_RE.fullmatch(bare) or CLAIM_PREFIX_RE.fullmatch(bare):
                     cid = self._resolve_claim_prefix(raw_target, field_path=fp)
                     plan.explicit_claim_ids.add(cid)
+                    if req.allow_value_changed:
+                        allow_value_changed_claims.add(cid)
+                    if change_index is not None:
+                        plan.resolved_claims.append((change_index, cid))
                     seed_ids.append(cid)
                 elif (slot := parse_claim_slot_ref(raw_target)) is not None:
                     kind, s_path = self._resolve_subject_path(slot[0], field_path=fp)
@@ -1789,7 +1793,7 @@ class _RepinPlanner:
                             repair="Name a live Claim ID or populated slot.",
                             field_path=fp,
                         )
-                    if self.request.allow_value_changed and len(slot_claims) > 1:
+                    if req.allow_value_changed and len(slot_claims) > 1:
                         raise _refuse(
                             "cruxible.repin.value_changed_requires_claim_target",
                             f"Slot {raw_target!r} holds {len(slot_claims)} live Claims; "
@@ -1803,15 +1807,23 @@ class _RepinPlanner:
                     if len(slot_claims) == 1 or info.claim_type.cardinality == "one":
                         for cid in slot_claims:
                             plan.explicit_claim_ids.add(cid)
+                            if req.allow_value_changed:
+                                allow_value_changed_claims.add(cid)
+                            if change_index is not None:
+                                plan.resolved_claims.append((change_index, cid))
                             seed_ids.append(cid)
                     else:
-                        # Many-valued slot in mechanical mode: seed stale based-on Claims.
+                        # Many-valued slot in mechanical mode: seed stale based-on Claims,
+                        # and record all live based-on Claims for same-write conflict checks.
                         for cid in slot_claims:
                             loaded = self._claim(cid)
-                            if loaded is not None and self._claim_has_any_stale_based_on(loaded):
-                                seed_ids.append(cid)
+                            if loaded is not None:
+                                if change_index is not None and _based_on_of(loaded):
+                                    plan.resolved_claims.append((change_index, cid))
+                                if self._claim_has_any_stale_based_on(loaded):
+                                    seed_ids.append(cid)
                 else:
-                    if self.request.allow_value_changed:
+                    if req.allow_value_changed:
                         raise _refuse(
                             "cruxible.repin.value_changed_requires_claim_target",
                             f"Target {raw_target!r} expands a whole Subject; "
@@ -1822,10 +1834,75 @@ class _RepinPlanner:
                         )
                     _kind, s_path = self._resolve_subject_path(raw_target, field_path=fp)
                     plan.strict_whole_subject_refusal = True
+                    if change_index is not None:
+                        plan.strict_whole_subject_entries.add(change_index)
                     for cid in self._live_based_on_claims_for_subject(s_path):
                         loaded = self._claim(cid)
-                        if loaded is not None and self._claim_has_any_stale_based_on(loaded):
-                            seed_ids.append(cid)
+                        if loaded is not None:
+                            if change_index is not None:
+                                plan.resolved_claims.append((change_index, cid))
+                            if self._claim_has_any_stale_based_on(loaded):
+                                seed_ids.append(cid)
+        return seed_ids
+
+    def build_entries(
+        self,
+        entries: Sequence[tuple[int | None, RepinRequest]],
+    ) -> _RepinPlan:
+        plan = _RepinPlan()
+        first_change = entries[0][0] if entries else None
+
+        # Validate workspace observation eagerly when supplied so malformed payloads refuse cleanly.
+        if self.request.workspace_observation is not None:
+            _obs, obs_invalid = self._parse_workspace_observation()
+            if obs_invalid:
+                raise WriteRefusalError(
+                    "cruxible.repin.workspace_observation_invalid",
+                    "workspace_observation is not a valid playbill-next-workspace-observation-v1.",
+                    repair_line="Observe the current workspace with the client and retry repin.",
+                    field_path="workspace_observation",
+                    change=first_change,
+                )
+
+        if not admits_revision_74(self.head.compiler):
+            raise WriteRefusalError(
+                "cruxible.authoring.based_on_requires_compiler_upgrade",
+                "Based-on Claim pins require compiler revision 74; this instance is on an "
+                "earlier revision.",
+                repair_line="Back up the instance, then run `cruxible compiler upgrade`.",
+                change=first_change,
+            )
+
+        # 1. Resolve seeds across all selectors in one pass while tracking per-entry
+        # origins and per-selector allow_value_changed authority.
+        seed_ids: list[str] = []
+        allow_value_changed_claims: set[str] = set()
+        for change_index, entry_req in entries:
+            try:
+                entry_seeds = self._resolve_selector_entry(
+                    entry_req,
+                    plan=plan,
+                    change_index=change_index,
+                    allow_value_changed_claims=allow_value_changed_claims,
+                )
+            except WriteRefusalError as exc:
+                if change_index is not None and exc.change is None:
+                    raise WriteRefusalError(
+                        exc.error_code,
+                        exc.detail,
+                        change=change_index,
+                        candidates=exc.candidates,
+                        repair_line=exc.repair_line,
+                        field_path=exc.field_path,
+                    ) from exc
+                raise
+            for cid in entry_seeds:
+                seed_ids.append(cid)
+                if change_index is not None:
+                    prev = plan.claim_origins.get(cid)
+                    if prev is None or change_index < prev:
+                        plan.claim_origins[cid] = change_index
+                    plan.entry_seeds.setdefault(change_index, set()).add(cid)
 
         # Deduplicate seeds in canonical order, keeping explicit targets that are
         # derivation/retired so they get explicit blocked reports, and dropping
@@ -1857,6 +1934,7 @@ class _RepinPlanner:
         queue: deque[str] = deque(active_seeds)
         while queue:
             current_id = queue.popleft()
+            current_origin = plan.claim_origins.get(current_id)
             current_claim = self._claim(current_id)
             if (
                 current_claim is None
@@ -1865,15 +1943,20 @@ class _RepinPlanner:
             ):
                 continue
             for dep_id, _pinned_digest in self._reverse_based_on_dependents(current_id):
+                if current_origin is not None:
+                    prev_dep = plan.claim_origins.get(dep_id)
+                    if prev_dep is None or current_origin < prev_dep:
+                        plan.claim_origins[dep_id] = current_origin
                 if dep_id not in closure_nodes:
                     closure_nodes.add(dep_id)
                     if len(closure_nodes) > _MAX_CLOSURE_VISIT:
-                        raise _refuse(
+                        raise WriteRefusalError(
                             "cruxible.repin.batch_limit_exceeded",
                             f"The affected reverse based-on closure exceeds {MAX_REPIN_CHANGES} "
                             "atomic Claim revisions.",
-                            repair="Repin a smaller subset with explicit targets or "
+                            repair_line="Repin a smaller subset with explicit targets or "
                             "--from-upstream.",
+                            change=current_origin,
                         )
                     queue.append(dep_id)
 
@@ -1996,7 +2079,7 @@ class _RepinPlanner:
                 if edge.classification == "retired_or_unverified":
                     has_retired_or_unverified = True
                 elif edge.classification == "value_changed":
-                    if not (self.request.allow_value_changed and cid in plan.explicit_claim_ids):
+                    if cid not in allow_value_changed_claims:
                         has_disallowed_value_changed = True
                     else:
                         has_update_needed = True
@@ -2827,31 +2910,32 @@ def repin_member_expectations(
     return expectations
 
 
-def plan_repin_for_write(
+def plan_repins_for_write(
     instance: PlaybillInstance,
     *,
     head: AcceptedProjectionCoordinate,
     read_at: AcceptedProjectionCoordinate,
     evaluation_time: datetime,
-    request: RepinRequest,
+    entries: Sequence[tuple[int | None, RepinRequest]],
     request_id: str | None = None,
-    change_index: int | None = None,
 ) -> tuple[_RepinPlanner, _RepinPlan, tuple[str, ...], WriteRefusal | None]:
-    """Run ``_RepinPlanner`` and all Astra Run 4 gates for one ``RepinChange`` inside ``/write``.
+    """Run one unified topologically ordered ``_RepinPlanner`` across all ``RepinChange`` items.
 
-    Returns ``(planner, plan, required_workspace_sources, ws_refusal)``. When
-    ``required_workspace_sources`` is non-empty, callers should aggregate sources across all
-    repin changes in the write and return ``ws_refusal`` before committing.
+    Preserves each selector's ``allow_value_changed`` authority and originating input change
+    index, avoids order-dependent chained repin digests, and exposes all resolved targets
+    (including fresh Claims) on ``plan.resolved_claims`` for same-write conflict checks.
     """
+    base_request = entries[0][1]
+    first_change = entries[0][0]
     planner = _RepinPlanner(
         instance,
         head=head,
         read_at=read_at,
         evaluation_time=evaluation_time,
-        request=request,
+        request=base_request,
         request_id=request_id,
     )
-    plan = planner.build()
+    plan = planner.build_entries(entries)
     blocked_items = tuple(plan.blocked.values())
 
     if planner._stale_workspace_observation_reason is not None:
@@ -2861,10 +2945,10 @@ def plan_repin_for_write(
             repair_line=(
                 "Run a fresh coverage observation for the required workspace sources and retry."
             ),
-            change=change_index,
+            change=first_change,
         )
 
-    if request.workspace_observation is None and planner.required_workspace_sources:
+    if base_request.workspace_observation is None and planner.required_workspace_sources:
         for cid in (*plan.eligible, *plan.blocked):
             loaded = planner._claim(cid)
             if loaded is not None:
@@ -2877,6 +2961,11 @@ def plan_repin_for_write(
         first_blocked = next(
             (item for item in blocked_items if item.reason == "citation_drifted"),
             blocked_items[0] if blocked_items else None,
+        )
+        ws_change = (
+            plan.claim_origins.get(first_blocked.claim, first_change)
+            if first_blocked is not None
+            else first_change
         )
         ws_refusal = WriteRefusal(
             code=(
@@ -2899,7 +2988,7 @@ def plan_repin_for_write(
                     "Supply a scoped workspace_observation covering the required workspace sources."
                 )
             ),
-            change=change_index,
+            change=ws_change,
         )
         return planner, plan, required_sources, ws_refusal
 
@@ -2914,19 +3003,58 @@ def plan_repin_for_write(
             f"cruxible.repin.{first.reason}",
             first.message,
             repair_line=first.repair,
-            change=change_index,
+            change=plan.claim_origins.get(first.claim, first_change),
         )
 
+    for entry_idx in sorted(plan.strict_whole_subject_entries):
+        seeds = plan.entry_seeds.get(entry_idx, set())
+        if seeds and not any(cid in plan.eligible for cid in seeds):
+            blocked_for_entry = [
+                plan.blocked[cid]
+                for cid in sorted(seeds, key=lambda val: val.encode("ascii"))
+                if cid in plan.blocked
+            ]
+            if blocked_for_entry:
+                first = blocked_for_entry[0]
+                raise WriteRefusalError(
+                    f"cruxible.repin.{first.reason}",
+                    first.message,
+                    repair_line=first.repair,
+                    change=entry_idx,
+                )
+
+    for entry_idx, upstream_id in sorted(plan.upstream_filter_by_entry.items()):
+        seeds = plan.entry_seeds.get(entry_idx, set())
+        if seeds and not any(cid in plan.eligible for cid in seeds):
+            upstream_caused = [
+                plan.blocked[cid]
+                for cid in sorted(seeds, key=lambda val: val.encode("ascii"))
+                if cid in plan.blocked
+                and any(
+                    edge.upstream_claim == upstream_id
+                    and edge.classification in {"value_changed", "retired_or_unverified"}
+                    for edge in plan.blocked[cid].edges
+                )
+            ]
+            if upstream_caused:
+                first = upstream_caused[0]
+                raise WriteRefusalError(
+                    f"cruxible.repin.{first.reason}",
+                    first.message,
+                    repair_line=first.repair,
+                    change=entry_idx,
+                )
+
     if not plan.eligible and blocked_items:
-        if plan.strict_whole_subject_refusal:
+        if plan.strict_whole_subject_refusal and not plan.strict_whole_subject_entries:
             first = blocked_items[0]
             raise WriteRefusalError(
                 f"cruxible.repin.{first.reason}",
                 first.message,
                 repair_line=first.repair,
-                change=change_index,
+                change=plan.claim_origins.get(first.claim, first_change),
             )
-        if plan.upstream_filter_id is not None:
+        if plan.upstream_filter_id is not None and not plan.upstream_filter_by_entry:
             upstream_caused = [
                 item
                 for item in blocked_items
@@ -2942,7 +3070,7 @@ def plan_repin_for_write(
                     f"cruxible.repin.{first.reason}",
                     first.message,
                     repair_line=first.repair,
-                    change=change_index,
+                    change=plan.claim_origins.get(first.claim, first_change),
                 )
 
     if plan.eligible and not _check_inputs_unchanged_since(
@@ -2953,10 +3081,31 @@ def plan_repin_for_write(
             "One or more repin targets or upstreams changed since the coordinate you read at.",
             repair_line="Re-read the stale queue and run repin again against the current head.",
             field_path="at",
-            change=change_index,
+            change=first_change,
         )
 
     return planner, plan, (), None
+
+
+def plan_repin_for_write(
+    instance: PlaybillInstance,
+    *,
+    head: AcceptedProjectionCoordinate,
+    read_at: AcceptedProjectionCoordinate,
+    evaluation_time: datetime,
+    request: RepinRequest,
+    request_id: str | None = None,
+    change_index: int | None = None,
+) -> tuple[_RepinPlanner, _RepinPlan, tuple[str, ...], WriteRefusal | None]:
+    """Run ``_RepinPlanner`` and all Astra Run 4 gates for one ``RepinChange`` inside ``/write``."""
+    return plan_repins_for_write(
+        instance,
+        head=head,
+        read_at=read_at,
+        evaluation_time=evaluation_time,
+        entries=((change_index, request),),
+        request_id=request_id,
+    )
 
 
 def _build_repin_change_set(

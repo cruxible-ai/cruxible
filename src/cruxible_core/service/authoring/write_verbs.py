@@ -900,6 +900,12 @@ class _Planned:
     based_on_targets: tuple[_PinTarget, ...] | None = None
     #: Original ``_PlannedRepin`` payload when ``op == "repin"``.
     repin_planned: Any = None
+    #: Original input change index when expansion gave this item a synthetic ``index``.
+    source_index: int | None = None
+
+    @property
+    def request_index(self) -> int:
+        return self.index if self.source_index is None else self.source_index
 
 
 @dataclass
@@ -5169,7 +5175,7 @@ class _Planner:
         touched: dict[str, int] = {}
         slots: dict[tuple[str, str], int] = {}
         non_repin_touched_claims: set[str] = set()
-        non_repin_touched_slots: set[tuple[str, str]] = set()
+        non_repin_touched_slots: set[tuple[str, str, str | None]] = set()
         repin_entries: list[tuple[int, RepinChange]] = []
         for index, change in order:
             if isinstance(change, RepinChange):
@@ -5198,8 +5204,19 @@ class _Planner:
                     )
                 touched[claim] = index
                 non_repin_touched_claims.add(claim)
+            if planned.pin is not None and (
+                planned.member is not None or planned.retires is not None
+            ):
+                non_repin_touched_slots.add(
+                    (planned.pin.subject_path, planned.pin.predicate, planned.pin.qualifier)
+                )
             if planned.slot is not None and planned.member is not None:
-                non_repin_touched_slots.add(planned.slot)
+                slot_qual = (
+                    planned.member.statement.qualifier
+                    if isinstance(planned.member, ClaimAuthoringPayload)
+                    else None
+                )
+                non_repin_touched_slots.add((planned.slot[0], planned.slot[1], slot_qual))
             if isinstance(change, SetChange) and planned.slot is not None:
                 if planned.slot in slots:
                     subject = planned.outcome["subject"]
@@ -5237,98 +5254,70 @@ class _Planner:
         base_index: int,
         touched: dict[str, int],
         non_repin_touched_claims: set[str],
-        non_repin_touched_slots: set[tuple[str, str]],
+        non_repin_touched_slots: set[tuple[str, str, str | None]],
     ) -> None:
+        from cruxible_client.contracts.authoring.models import ClaimTypeSuccessionMember
         from cruxible_client.contracts.repin import MAX_REPIN_CHANGES, RepinRequest
         from cruxible_core.service.authoring.repin import (
             RepinNeedsWorkspaceError,
+            _based_on_of,
             _subject_ref_of,
             build_repin_member,
-            plan_repin_for_write,
+            plan_repins_for_write,
         )
 
         evaluation_time = utc_now()
-        required_ws: set[str] = set()
-        first_ws_refusal: WriteRefusal | None = None
-        seen_repin_claims: dict[str, int] = {}
-        planned_items: list[tuple[int, Any]] = []
-        for change_index, change in repin_entries:
-            req = RepinRequest(
-                targets=change.targets,
-                all_stale=change.all_stale,
-                from_upstream=change.from_upstream,
-                allow_value_changed=change.allow_value_changed,
-                because=self.request.because,
-                dry_run=self.request.dry_run,
-                accept=self.request.accept,
-                at=self.request.at,
-                surface=self.request.surface,
-                full_coordinate=self.request.full_coordinate,
-                full_ids=self.request.full_ids,
-                workspace_observation=self.request.workspace_observation,
-            )
-            planner, rplan, req_sources, ws_refusal = plan_repin_for_write(
-                self.instance,
-                head=self.head,
-                read_at=self.read_at,
-                evaluation_time=evaluation_time,
-                request=req,
-                request_id=self._request_id,
-                change_index=change_index,
-            )
-            self.plan.repin_planners.append(planner)
-            if req_sources:
-                required_ws.update(req_sources)
-                if first_ws_refusal is None and ws_refusal is not None:
-                    first_ws_refusal = ws_refusal
-                continue
-            for item in rplan.eligible.values():
-                if item.claim_id in seen_repin_claims:
-                    continue
-                seen_repin_claims[item.claim_id] = change_index
-                planned_items.append((change_index, item))
-
-        if required_ws:
-            refusal = first_ws_refusal or WriteRefusal(
-                code="cruxible.repin.citation_drifted",
-                message=(
-                    "Fresh workspace observation is required to verify affected workspace "
-                    "citations."
-                ),
-                repair=(
-                    "Supply a scoped workspace_observation covering the required workspace sources."
+        request_entries = tuple(
+            (
+                change_index,
+                RepinRequest(
+                    targets=change.targets,
+                    all_stale=change.all_stale,
+                    from_upstream=change.from_upstream,
+                    allow_value_changed=change.allow_value_changed,
+                    because=self.request.because,
+                    dry_run=self.request.dry_run,
+                    accept=self.request.accept,
+                    at=self.request.at,
+                    surface=self.request.surface,
+                    full_coordinate=self.request.full_coordinate,
+                    full_ids=self.request.full_ids,
+                    workspace_observation=self.request.workspace_observation,
                 ),
             )
-            raise RepinNeedsWorkspaceError(
-                refusal=refusal,
-                required_workspace_sources=tuple(sorted(required_ws)),
-            )
+            for change_index, change in repin_entries
+        )
+        planner, rplan, required_ws, ws_refusal = plan_repins_for_write(
+            self.instance,
+            head=self.head,
+            read_at=self.read_at,
+            evaluation_time=evaluation_time,
+            entries=request_entries,
+            request_id=self._request_id,
+        )
+        self.plan.repin_planners.append(planner)
 
-        if len(self.plan.changes) + len(planned_items) > MAX_REPIN_CHANGES:
-            raise _refuse(
-                "cruxible.write.too_many_changes",
-                f"the expanded write holds {len(self.plan.changes) + len(planned_items)} changes; "
-                f"one write holds at most {MAX_REPIN_CHANGES}",
-                repair="Split the repin targets across smaller transactions",
-                field_path="changes",
-            )
+        # Include qualified slots of every retired/revised Claim (including individual
+        # Claim retirements and Subject retirements via ``retires_also``).
+        for touched_cid in non_repin_touched_claims:
+            touched_claim = planner._claim(touched_cid)
+            if touched_claim is not None:
+                non_repin_touched_slots.add(
+                    (
+                        touched_claim.statement.subject.artifact_path,
+                        touched_claim.statement.predicate,
+                        touched_claim.statement.qualifier,
+                    )
+                )
 
-        succeeded_predicates: set[str] = set()
-        for def_member in self.plan.definition_members:
-            succ_pred = getattr(def_member, "predicate", None)
-            if isinstance(succ_pred, str) and getattr(def_member, "kind", None) in (
-                "claim_type_succession",
-                None,
-            ):
-                if getattr(def_member, "revises", None) is not None or (
-                    hasattr(def_member, "lifecycle")
-                    and getattr(def_member.lifecycle, "predecessor_digest", None) is not None
-                ):
-                    succeeded_predicates.add(succ_pred)
+        succeeded_predicates: set[str] = {
+            def_member.successor.identity.name
+            for def_member in self.plan.definition_members
+            if isinstance(def_member, ClaimTypeSuccessionMember)
+            and def_member.successor.lifecycle.predecessor_digest is not None
+        }
 
-        next_idx = base_index
-        for change_index, item in planned_items:
-            cid = item.claim_id
+        def _check_claim_conflicts(change_index: int, cid: str) -> None:
             if cid in touched:
                 raise _refuse(
                     "cruxible.write.claim_changed_twice",
@@ -5336,12 +5325,16 @@ class _Planner:
                     change=change_index,
                     repair="Keep one change per Claim in a write",
                 )
-            sub_path = item.claim.statement.subject.artifact_path
-            own_slot = (sub_path, item.predicate)
-            if own_slot in non_repin_touched_slots:
+            loaded = planner._claim(cid)
+            if loaded is None:
+                return
+            sub_path = loaded.statement.subject.artifact_path
+            pred = loaded.statement.predicate
+            qual = loaded.statement.qualifier
+            if (sub_path, pred, qual) in non_repin_touched_slots:
                 raise _refuse(
                     "cruxible.repin.slot_changed_in_same_write",
-                    f"repin target {cid} shares slot {sub_path}#{item.predicate} with another "
+                    f"repin target {cid} shares slot {sub_path}#{pred} with another "
                     "change in the same write",
                     change=change_index,
                     repair=(
@@ -5349,15 +5342,16 @@ class _Planner:
                         "repinning it."
                     ),
                 )
-            if item.predicate in succeeded_predicates:
+            if pred in succeeded_predicates:
                 raise _refuse(
                     "cruxible.repin.upstream_changed_in_same_write",
-                    f"repin target {cid} uses ClaimType {item.predicate!r}, which is succeeded "
+                    f"repin target {cid} uses ClaimType {pred!r}, which is succeeded "
                     "in the same write",
                     change=change_index,
                     repair="Settle the ClaimType succession first, then repin dependent Claims.",
                 )
-            for upstream_id in item.based_on or ():
+            for pin in _based_on_of(loaded):
+                upstream_id = pin.target.name
                 if upstream_id in non_repin_touched_claims:
                     raise _refuse(
                         "cruxible.repin.upstream_changed_in_same_write",
@@ -5367,10 +5361,100 @@ class _Planner:
                         repair="Settle the upstream Claim first, then repin dependents "
                         "(or revise the dependent with explicit based_on= in this write).",
                     )
-            for _u_id, u_sub_path, u_pred, _u_qual, _u_live in item.upstream_slots:
+                up_claim = planner._claim(upstream_id)
+                if up_claim is not None:
+                    u_slot = (
+                        up_claim.statement.subject.artifact_path,
+                        up_claim.statement.predicate,
+                        up_claim.statement.qualifier,
+                    )
+                    if u_slot in non_repin_touched_slots or (
+                        up_claim.statement.predicate in succeeded_predicates
+                    ):
+                        raise _refuse(
+                            "cruxible.repin.upstream_changed_in_same_write",
+                            f"repin target {cid} depends on slot "
+                            f"{u_slot[0]}#{u_slot[1]}, which is modified in the same write",
+                            change=change_index,
+                            repair="Settle the upstream change first, then repin dependents "
+                            "(or revise the dependent with explicit based_on= in this write).",
+                        )
+
+        # Check every resolved ``from_upstream`` target and every explicitly/slot/subject
+        # selected Claim BEFORE filtering out fresh Claims at the starting head.
+        for change_index, upstream_id in rplan.from_upstreams:
+            if upstream_id in non_repin_touched_claims:
+                raise _refuse(
+                    "cruxible.repin.upstream_changed_in_same_write",
+                    f"repin from_upstream {upstream_id} is modified in the same write",
+                    change=change_index,
+                    repair="Settle the upstream Claim first, then repin dependents.",
+                )
+            up_claim = planner._claim(upstream_id)
+            if up_claim is not None:
+                u_slot = (
+                    up_claim.statement.subject.artifact_path,
+                    up_claim.statement.predicate,
+                    up_claim.statement.qualifier,
+                )
+                if u_slot in non_repin_touched_slots or (
+                    up_claim.statement.predicate in succeeded_predicates
+                ):
+                    raise _refuse(
+                        "cruxible.repin.upstream_changed_in_same_write",
+                        f"repin from_upstream slot {u_slot[0]}#{u_slot[1]} is modified in the "
+                        "same write",
+                        change=change_index,
+                        repair="Settle the upstream change first, then repin dependents.",
+                    )
+        checked_resolved: set[str] = set()
+        for change_index, cid in rplan.resolved_claims:
+            if cid in checked_resolved:
+                continue
+            checked_resolved.add(cid)
+            _check_claim_conflicts(change_index, cid)
+
+        if required_ws:
+            refusal = ws_refusal or WriteRefusal(
+                code="cruxible.repin.citation_drifted",
+                message=(
+                    "Fresh workspace observation is required to verify affected workspace "
+                    "citations."
+                ),
+                repair=(
+                    "Supply a scoped workspace_observation covering the required workspace sources."
+                ),
+                change=repin_entries[0][0],
+            )
+            raise RepinNeedsWorkspaceError(
+                refusal=refusal,
+                required_workspace_sources=tuple(sorted(required_ws)),
+            )
+
+        planned_items = [
+            (rplan.claim_origins.get(item.claim_id, repin_entries[0][0]), item)
+            for item in rplan.eligible.values()
+        ]
+        if len(self.plan.changes) + len(planned_items) > MAX_REPIN_CHANGES:
+            raise _refuse(
+                "cruxible.write.too_many_changes",
+                f"the expanded write holds {len(self.plan.changes) + len(planned_items)} changes; "
+                f"one write holds at most {MAX_REPIN_CHANGES}",
+                repair="Split the repin targets across smaller transactions",
+                field_path="changes",
+            )
+
+        next_idx = base_index
+        for change_index, item in planned_items:
+            cid = item.claim_id
+            _check_claim_conflicts(change_index, cid)
+            sub_path = item.claim.statement.subject.artifact_path
+            own_slot = (sub_path, item.predicate)
+            for _u_id, u_sub_path, u_pred, u_qual, _u_live in item.upstream_slots:
                 if (
                     u_sub_path,
                     u_pred,
+                    u_qual,
                 ) in non_repin_touched_slots or u_pred in succeeded_predicates:
                     raise _refuse(
                         "cruxible.repin.upstream_changed_in_same_write",
@@ -5392,12 +5476,21 @@ class _Planner:
                     key=lambda val: val.encode("ascii"),
                 )
             )
+            live = self.slot_claims(sub_path, item.predicate, item.claim.statement.qualifier)
+            raw_value = next((entry.value for entry in live if entry.claim_id == cid), None)
+            shown_value = summary_value(
+                raw_value, read_whole=whole_value_read(cid, self.head.git_oid)
+            )
             planned_repin = _Planned(
                 index=next_idx,
+                source_index=change_index,
                 op="repin",
                 outcome={
                     "subject": subject_ref,
+                    "field": item.field,
                     "predicate": item.predicate,
+                    "before": shown_value,
+                    "after": shown_value,
                     "claim": cid,
                     "revises": cid,
                     "based_on": item.based_on,
@@ -5448,6 +5541,9 @@ class _Lowered:
     payload: ChangeSetAuthoringPayload
     claim_ids: tuple[str, ...]
     identity_by_change: dict[int, str]
+    # Maps canonical member identity back to the caller's original request change index
+    # (distinct from synthetic expansion indices used for expanded repins).
+    request_change_by_identity: dict[str, int] = field(default_factory=dict)
     # Every accepted Claim the write revises, retires or dispositions, pinned to
     # the version planning read: admission refuses when one has moved since.
     expectations: tuple[AuthoringReferenceExpectation | AuthoringSlotExpectation, ...] = ()
@@ -5632,10 +5728,16 @@ def _lower(
         )
     else:
         merged_expectations = base_expectations
+    request_change_by_identity = {
+        identity: planned_by_index[index].request_index
+        for identity, (index, _member) in by_identity.items()
+        if index is not None and index in planned_by_index
+    }
     return _Lowered(
         payload=ChangeSetAuthoringPayload(members=tuple(members), rationale=rationale),
         claim_ids=tuple(claim_ids),
         identity_by_change=identity_by_change,
+        request_change_by_identity=request_change_by_identity,
         expectations=merged_expectations,
     )
 
@@ -6609,10 +6711,16 @@ def _preflight_refusal(result: PreflightResult, lowered: _Lowered | None = None)
         position = element[len("members[") :].split("]", 1)[0]
         if position.isdigit():
             identity = authoring_member_identity(lowered.payload.members[int(position)])
-            change = next(
-                (index for index, value in lowered.identity_by_change.items() if value == identity),
-                None,
-            )
+            change = lowered.request_change_by_identity.get(identity)
+            if change is None:
+                change = next(
+                    (
+                        index
+                        for index, value in lowered.identity_by_change.items()
+                        if value == identity
+                    ),
+                    None,
+                )
     repair = first.repairs[0].description if first.repairs else None
     return WriteRefusal(
         code=first.code,
@@ -7132,19 +7240,56 @@ def _service_write(
                         handoff=handoff,
                     )
         except (SettlementIntegrityError, ProposalStale) as exc:
-            if (
-                plan.repin_planners
-                and isinstance(exc, ProposalStale)
-                and exc.reason is not None
-                and exc.reason.startswith("cruxible.repin.")
-            ):
-                return refuse(
-                    WriteRefusal(
-                        code=exc.reason,
-                        message=exc.detail or str(exc),
-                        repair="Run the write again with a fresh workspace observation.",
+            if plan.repin_planners and isinstance(exc, ProposalStale) and exc.reason is not None:
+                if exc.reason == "cruxible.repin.workspace_observation_required":
+                    return refuse(
+                        WriteRefusal(
+                            code=exc.reason,
+                            message=exc.detail or str(exc),
+                            repair=(
+                                "Supply a scoped workspace_observation covering the required "
+                                "workspace sources."
+                            ),
+                        ),
+                        required_workspace_sources=tuple(exc.required_workspace_sources),
                     )
-                )
+                if exc.reason.startswith("cruxible.repin.") or exc.reason in {
+                    "input_unavailable",
+                    "origin_cycle",
+                }:
+                    refusal_code = (
+                        exc.reason
+                        if exc.reason.startswith("cruxible.repin.")
+                        else "cruxible.repin.inputs_moved"
+                    )
+                    repair_by_reason = {
+                        "cruxible.repin.workspace_observation_stale": (
+                            "Run a fresh coverage observation for the required workspace sources "
+                            "and retry."
+                        ),
+                        "cruxible.repin.workspace_observation_invalid": (
+                            "Observe the current workspace with the client and retry."
+                        ),
+                        "cruxible.repin.citation_drifted": (
+                            "Inspect drifted citations, rebind or restate them, and retry."
+                        ),
+                        "cruxible.repin.retired_or_unverified": (
+                            "Inspect the upstream Claim(s), then revise or retire dependents "
+                            "manually."
+                        ),
+                    }
+                    repair_msg = repair_by_reason.get(
+                        exc.reason,
+                        "Replan and resubmit the write against the current accepted head.",
+                    )
+                    return refuse(
+                        WriteRefusal(
+                            code=refusal_code,
+                            message=exc.detail or str(exc),
+                            repair=repair_msg,
+                        ),
+                        required_workspace_sources=tuple(exc.required_workspace_sources),
+                    )
             # A lost-head write may recompile once. A pin/lowering refusal
             # still reports the write's existing slot/head repair below.
             if instance.accepted_coordinate().git_oid == evaluated_at.git_oid:
@@ -7674,6 +7819,7 @@ def _dry_run(
         actor=caller.actor,
         payload=lowered.payload,
         canonical_timestamp=timestamp,
+        reference_expectations=lowered.expectations,
         intent_id=operation,
         dry_run_snapshot_sizes=dry_run_snapshot_sizes or None,
     )

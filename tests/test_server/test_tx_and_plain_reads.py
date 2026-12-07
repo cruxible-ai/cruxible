@@ -773,3 +773,274 @@ def test_r5_client_validation_contracts_at_suffix_because_limit_and_rebind_repai
         with cx.tx(because="Attempt cross-origin rebind") as rb:
             rb.rebind(owner_proof, cite=cite(str(ext)))
     assert "tx.update(..., cite=...)" in (rebind_exc.value.repair_line or "")
+
+
+def test_tx_repin_astra_soundness_regressions(
+    playbill_http: tuple[TestClient, str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression coverage for Astra review findings on RepinChange and Tx."""
+    from cruxible_client.contracts.errors import ProposalStale
+    from cruxible_client.contracts.text_display import change_outcome_line
+    from cruxible_client.contracts.write import ChangeOutcome, RepinChange, SlotRef, WriteRequest
+
+    class MintedNote(Subject):
+        kind = "ast.note"
+        minted = True
+        body: str
+
+    class TagHolder(Subject):
+        kind = "ast.holder"
+        tags: list[str] = []
+        opt: str | None = None
+
+    class ChainNode(Subject):
+        kind = "ast.node"
+        status: str
+
+    client, instance_id, _key = playbill_http
+    ws = tmp_path / "ws_astra"
+    ws.mkdir(parents=True, exist_ok=True)
+    doc = ws / "src.md"
+    doc.write_text("# Src\n\nline alpha\nline beta\nline gamma\n", encoding="utf-8")
+    cx = _make_sdk(client, instance_id, ws)
+
+    with cx.tx(because="Seed regression models") as seed:
+        seed.schema(MintedNote, TagHolder, ChainNode)
+        seed.put(TagHolder(id="h1", tags=["red", "blue"], opt="present"), cite=cite("src.md:3"))
+        seed.put(ChainNode(id="a", status="ready"), cite=cite("src.md:3"))
+
+    # P1#1: no-op repin preceding two minted creates must map each Ref to its own Subject.
+    with cx.tx(because="No-op repin plus two minted creates") as tx_mint:
+        tx_mint.repin(all_stale=True)
+        ref1 = tx_mint.put(MintedNote(body="first"), cite=cite("src.md:3"))
+        ref2 = tx_mint.put(MintedNote(body="second"), cite=cite("src.md:4"))
+    assert not ref1.pending and not ref2.pending
+    assert ref1.id != ref2.id
+    assert cx.get(MintedNote, ref1.id).body == "first"
+    assert cx.get(MintedNote, ref2.id).body == "second"
+
+    # P2#5: SlotRef(value=...) and pending Refs rejected before submission.
+    with pytest.raises(ValueError, match=r"SlotRef\(value=\.\.\.\)"):
+        with cx.tx(because="Reject value-scoped SlotRef") as tx_bad:
+            tx_bad.repin(SlotRef(subject="ast.holder/h1", field="tags", value="red"))
+    with pytest.raises(ValueError, match="pending same-transaction Ref"):
+        with cx.tx(because="Reject pending Ref") as tx_bad2:
+            pending_ref = tx_bad2.put(MintedNote(body="tmp"), cite=cite("src.md:3"))
+            tx_bad2.repin(pending_ref)
+    with pytest.raises(ValueError, match="pending same-transaction Ref"):
+        with cx.tx(because="Reject pending tuple Ref") as tx_bad3:
+            pending_ref2 = tx_bad3.put(MintedNote(body="tmp2"), cite=cite("src.md:3"))
+            tx_bad3.repin((pending_ref2, "body"))
+
+    # P2#10: retire-only tx.update(field=None) permits long/multiline change-set because=.
+    long_reason = "retire optional field\n" + ("z" * 290)
+    with cx.tx(because=long_reason) as tx_ret_only:
+        tx_ret_only.update(TagHolder, "h1", opt=None)
+    assert cx.get(TagHolder, "h1").opt is None
+
+    # Adding a Claim-emitting change with the same long because= fails and rolls back cleanly.
+    with pytest.raises(TxRefusalError) as rat_exc:
+        with cx.tx(because=long_reason) as tx_mix_bad:
+            tx_mix_bad.update(TagHolder, "h1", opt="back", cite=cite("src.md:3"))
+    assert rat_exc.value.error_code == "cruxible.claim.rationale_invalid"
+
+    # Build fresh chain B -> A and D -> (A, B).
+    a_proof = cx.get(ChainNode, "a").proof("status")
+    assert a_proof is not None
+    with cx.tx(because="Create B resting on A") as tx_b:
+        tx_b.put(ChainNode(id="b", status="ok"), cite=cite("src.md:3"), based_on=[a_proof.claim])
+    b_proof = cx.get(ChainNode, "b").proof("status")
+    assert b_proof is not None
+    with cx.tx(because="Create D resting on A and B") as tx_d:
+        tx_d.put(
+            ChainNode(id="d", status="derived_ok"),
+            cite=cite("src.md:3"),
+            based_on=[a_proof.claim, b_proof.claim],
+        )
+    d_proof = cx.get(ChainNode, "d").proof("status")
+    assert d_proof is not None
+
+    # P1#3a: mixed write modifying A and explicitly repinning fresh D must refuse.
+    with pytest.raises(TxRefusalError) as fresh_exc:
+        with cx.tx(because="Change A and repin fresh D") as tx_fresh:
+            tx_fresh.update(ChainNode, "a", status="changed", cite=cite("src.md:4"))
+            tx_fresh.repin(d_proof.claim)
+    assert fresh_exc.value.error_code == "cruxible.repin.upstream_changed_in_same_write"
+
+    # P1#3b: retiring a sibling Claim in a many upstream slot while repinning dependent refuses.
+    tag_claims = cx.get(TagHolder, "h1").claims("tags")
+    red_claim = next(c.claim for c in tag_claims if c.value == "red")
+    blue_claim = next(c.claim for c in tag_claims if c.value == "blue")
+    with cx.tx(because="Create tag dependent resting on blue") as tx_td:
+        tx_td.put(
+            ChainNode(id="td", status="watching"), cite=cite("src.md:3"), based_on=[blue_claim]
+        )
+    td_proof = cx.get(ChainNode, "td").proof("status")
+    assert td_proof is not None
+    # Make blue stale via same-value reobservation? Also works while fresh!
+    with pytest.raises(TxRefusalError) as sib_exc:
+        with cx.tx(because="Retire red sibling and repin td", dry_run=True) as tx_sib:
+            tx_sib._changes.append(  # noqa: SLF001
+                __import__(
+                    "cruxible_client.contracts.write", fromlist=["RetireChange"]
+                ).RetireChange(target=red_claim, reason="was-rescinded")
+            )
+            tx_sib.repin(td_proof.claim)
+    assert sib_exc.value.error_code == "cruxible.repin.upstream_changed_in_same_write"
+
+    # Meaning-preserving revision to A so B and D become stale together.
+    with cx.tx(because="Meaning-preserving reobservation of A") as tx_reobs:
+        tx_reobs.rebind(a_proof.claim, cite=cite("src.md:4"))
+
+    # P2#1: reversed selector order (D then B) succeeds identically to (B then D).
+    with cx.tx(because="Chained repin reversed order", dry_run=True) as tx_rev:
+        tx_rev.repin(d_proof.claim)
+        tx_rev.repin(b_proof.claim)
+    assert tx_rev.receipt is not None
+    assert tx_rev.receipt.status == "would_accept"
+    assert tx_rev.receipt.claims_repinned == 2
+
+    # P3#1: repin outcome populates field and unchanged value (no false null).
+    repin_outs = [ch for ch in tx_rev.receipt.outcome.changes if ch.op == "repin"]
+    assert len(repin_outs) == 2
+    by_sub = {ch.subject: ch for ch in repin_outs}
+    assert by_sub["ast.node/b"].field == "status"
+    assert by_sub["ast.node/b"].before == "ok"
+    assert by_sub["ast.node/b"].after == "ok"
+    rendered = change_outcome_line(by_sub["ast.node/b"])
+    assert rendered.startswith("repin ast.node/b status: ok (value unchanged)"), rendered
+    sparse = ChangeOutcome(op="repin", subject="ast.node/b", predicate="ast.node.status")
+    assert change_outcome_line(sparse) == "repin ast.node/b ast.node.status (pins refreshed)"
+
+    # P2#2: missing target in second change reports change == 1 (not None).
+    raw_outcome = cx._client.write(  # noqa: SLF001
+        instance_id,
+        request=WriteRequest(
+            because="Missing target in second repin change",
+            dry_run=True,
+            changes=(
+                RepinChange(targets=(b_proof.claim,)),
+                RepinChange(targets=("ast.node/does-not-exist#status",)),
+            ),
+        ),
+    )
+    assert raw_outcome.refused and raw_outcome.refusal is not None
+    assert raw_outcome.refusal.change == 1
+
+    # P2#3: dry-run forwards merged reference/slot expectations to coordinator.preview().
+    from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
+
+    seen_expectations: list[object] = []
+    orig_preview = AuthoringIntentCoordinator.preview
+
+    def _spy_preview(self: object, *args: object, **kwargs: object) -> object:
+        seen_expectations.append(kwargs.get("reference_expectations"))
+        return orig_preview(self, *args, **kwargs)
+
+    monkeypatch.setattr(AuthoringIntentCoordinator, "preview", _spy_preview)
+    with cx.tx(because="Dry-run repin checks expectations", dry_run=True) as tx_exp:
+        tx_exp.repin(b_proof.claim)
+    assert seen_expectations and seen_expectations[-1]
+    monkeypatch.undo()
+
+    # P2#4: immediate activation ProposalStale preserves required_workspace_sources
+    # and maps input_unavailable.
+    import cruxible_core.service.authoring.documents as docs_mod
+
+    orig_activate = docs_mod.service_activate_playbill_proposal
+
+    def _raise_ws_req(*_a: object, **_kw: object) -> object:
+        raise ProposalStale(
+            "PRP-test",
+            reason="cruxible.repin.workspace_observation_required",
+            detail="needs fresh workspace observation",
+            required_workspace_sources=("src-ws-1",),
+        )
+
+    monkeypatch.setattr(docs_mod, "service_activate_playbill_proposal", _raise_ws_req)
+    ws_out = cx._client.write(  # noqa: SLF001
+        instance_id,
+        request=WriteRequest(
+            because="Trigger activation ws_req",
+            changes=(RepinChange(targets=(b_proof.claim,)),),
+            workspace_observation=cx._client.write(  # noqa: SLF001
+                instance_id,
+                request=WriteRequest(
+                    because="probe",
+                    dry_run=True,
+                    changes=(RepinChange(targets=(b_proof.claim,)),),
+                ),
+            ).required_workspace_sources
+            and None,
+        ),
+    )
+    # Wait: if planning already needed workspace observation, pass a fresh one directly.
+    from cruxible_client.authoring.workspace import observe_next_workspace_with_coverage
+
+    assert ws_out.required_workspace_sources
+    req_sources = ws_out.required_workspace_sources
+    obs, _ = observe_next_workspace_with_coverage(
+        cx._client,  # noqa: SLF001
+        instance_id,
+        ws,
+        only_source_ids=frozenset(req_sources),
+        resolve_coordinate=lambda: cx._client.whoami(instance_id).coordinate,  # noqa: SLF001
+    )
+    ws_out = cx._client.write(  # noqa: SLF001
+        instance_id,
+        request=WriteRequest(
+            because="Trigger activation ws_req with obs",
+            changes=(RepinChange(targets=(b_proof.claim,)),),
+            workspace_observation=obs,
+        ),
+    )
+    assert ws_out.refused and ws_out.refusal is not None
+    assert ws_out.refusal.code == "cruxible.repin.workspace_observation_required"
+    assert ws_out.required_workspace_sources == ("src-ws-1",)
+
+    def _raise_unavail(*_a: object, **_kw: object) -> object:
+        raise ProposalStale("PRP-test2", reason="input_unavailable", detail="origin missing")
+
+    obs2, _ = observe_next_workspace_with_coverage(
+        cx._client,  # noqa: SLF001
+        instance_id,
+        ws,
+        only_source_ids=frozenset(req_sources),
+        resolve_coordinate=lambda: cx._client.whoami(instance_id).coordinate,  # noqa: SLF001
+    )
+    monkeypatch.setattr(docs_mod, "service_activate_playbill_proposal", _raise_unavail)
+    unavail_out = cx._client.write(  # noqa: SLF001
+        instance_id,
+        request=WriteRequest(
+            because="Trigger activation input_unavailable",
+            changes=(RepinChange(targets=(b_proof.claim,)),),
+            workspace_observation=obs2,
+        ),
+    )
+    assert unavail_out.refused and unavail_out.refusal is not None
+    assert unavail_out.refusal.code == "cruxible.repin.inputs_moved"
+    monkeypatch.setattr(docs_mod, "service_activate_playbill_proposal", orig_activate)
+
+    # P2#1 per-selector allow_value_changed isolation: value-change A, allow on B, forbid on D.
+    with cx.tx(because="Value change on A") as tx_vc:
+        tx_vc.update(ChainNode, "a", status="v2", cite=cite("src.md:5"))
+    with pytest.raises(TxRefusalError) as vc_exc:
+        with cx.tx(because="Allow value change on B only", dry_run=True) as tx_vc_iso:
+            tx_vc_iso.repin(b_proof.claim, allow_value_changed=True)
+            tx_vc_iso.repin(d_proof.claim, allow_value_changed=False)
+    assert vc_exc.value.error_code == "cruxible.repin.value_changed"
+
+    # P2#2: ClaimTypeSuccessionMember on upstream predicate refuses at change=0.
+    class ChainNodeV2(Subject):
+        kind = "ast.node"
+        status: Annotated[str, Field(max_len=120, description="Updated status predicate")]
+
+    with pytest.raises(TxRefusalError) as succ_exc:
+        with cx.tx(because="Succeed ast.node.status and repin B", dry_run=True) as tx_succ:
+            tx_succ.schema(ChainNodeV2)
+            tx_succ.repin(b_proof.claim, allow_value_changed=True)
+    assert succ_exc.value.error_code == "cruxible.repin.upstream_changed_in_same_write"
+    assert succ_exc.value.outcome is not None and succ_exc.value.outcome.refusal is not None
+    assert succ_exc.value.outcome.refusal.change == 0
