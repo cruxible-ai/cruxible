@@ -2687,6 +2687,279 @@ def validate_repin_settlement_eligibility(
 # -- Lowering, expectations, summary, and shortening ------------------------------------
 
 
+class RepinNeedsWorkspaceError(Exception):
+    """Raised when a repin inside ``/write`` needs a scoped client workspace observation."""
+
+    def __init__(
+        self,
+        *,
+        refusal: WriteRefusal,
+        required_workspace_sources: tuple[str, ...],
+    ) -> None:
+        self.refusal = refusal
+        self.required_workspace_sources = required_workspace_sources
+        super().__init__(refusal.message)
+
+
+def build_repin_member(item: _PlannedRepin, *, because: str) -> ClaimAuthoringPayload:
+    """Build the canonical ``ClaimAuthoringPayload`` for one eligible ``_PlannedRepin``."""
+    claim = item.claim
+    dispositions = tuple(
+        AuthoringExistingClaimDisposition(claim_id=other_id, disposition="not_tested")
+        for other_id in sorted(
+            (other for other in item.slot_live_claims if other != item.claim_id),
+            key=lambda val: val.encode("ascii"),
+        )
+    )
+    authored_obj = (
+        AuthoringNoneClaimObject(of=claim.statement.object.of)
+        if isinstance(claim.statement.object, NoneClaimObject)
+        else claim.statement.object
+    )
+    return ClaimAuthoringPayload(
+        statement=AuthoringClaimStatement(
+            subject=claim.statement.subject,
+            predicate=claim.statement.predicate,
+            qualifier=claim.statement.qualifier,
+            object=authored_obj,
+            role=claim.statement.role,
+            effective_from=claim.statement.effective_from,
+            effective_until=claim.statement.effective_until,
+        ),
+        rationale=because,
+        source=InheritedBackingSource(
+            expected_predecessor_digest=item.before_digest,
+            expected_upstream_pins=item.expected_upstream_pins,
+        ),
+        revises=item.claim_id,
+        existing_claim_dispositions=dispositions,
+        based_on=item.based_on,
+    )
+
+
+def repin_member_expectations(
+    member_obj: ClaimAuthoringPayload,
+    planned: _PlannedRepin,
+    *,
+    position: int,
+    planned_at: AcceptedProjectionCoordinate,
+) -> list[AuthoringReferenceExpectation | AuthoringSlotExpectation]:
+    """Return all reference and slot expectations pinning one repin member at ``position``."""
+    public_coord = AcceptedCoordinate.from_internal(planned_at)
+    prefix = f"members[{position}]"
+    expectations: list[AuthoringReferenceExpectation | AuthoringSlotExpectation] = [
+        AuthoringReferenceExpectation(
+            payload_path=f"{prefix}.revises",
+            artifact_kind="Claim",
+            address=planned.claim_id,
+            minted_coordinate=public_coord,
+        )
+    ]
+    upstream_slot_by_id = {row[0]: row[1:] for row in planned.upstream_slots}
+    for ordinal, upstream_id in enumerate(member_obj.based_on or ()):
+        expectations.append(
+            AuthoringReferenceExpectation(
+                payload_path=f"{prefix}.based_on[{ordinal}]",
+                artifact_kind="Claim",
+                address=upstream_id,
+                minted_coordinate=public_coord,
+            )
+        )
+        u_slot = upstream_slot_by_id.get(upstream_id)
+        if u_slot is not None:
+            u_subject_path, u_predicate, u_qualifier, u_live = u_slot
+            expectations.append(
+                AuthoringSlotExpectation(
+                    payload_path=f"{prefix}.based_on[{ordinal}].slot",
+                    subject_path=u_subject_path,
+                    predicate=u_predicate,
+                    qualifier=u_qualifier,
+                    live_claims=u_live,
+                    minted_coordinate=public_coord,
+                )
+            )
+    expectations.append(
+        AuthoringReferenceExpectation(
+            payload_path=f"{prefix}.statement.predicate",
+            artifact_kind="ClaimType",
+            address=planned.predicate,
+            minted_coordinate=public_coord,
+        )
+    )
+    subject_path_val = planned.claim.statement.subject.artifact_path
+    if subject_path_val.startswith("subjects/"):
+        expectations.append(
+            AuthoringReferenceExpectation(
+                payload_path=f"{prefix}.statement.subject",
+                artifact_kind="Subject",
+                address=_subject_ref_of(subject_path_val),
+                minted_coordinate=public_coord,
+            )
+        )
+    elif subject_path_val.startswith("claim-types/"):
+        expectations.append(
+            AuthoringReferenceExpectation(
+                payload_path=f"{prefix}.statement.subject",
+                artifact_kind="ClaimType",
+                address=subject_path_val.removeprefix("claim-types/").removesuffix(".json"),
+                minted_coordinate=public_coord,
+            )
+        )
+    for ordinal, disp in enumerate(member_obj.existing_claim_dispositions):
+        expectations.append(
+            AuthoringReferenceExpectation(
+                payload_path=f"{prefix}.existing_claim_dispositions[{ordinal}].claim_id",
+                artifact_kind="Claim",
+                address=disp.claim_id,
+                minted_coordinate=public_coord,
+            )
+        )
+    expectations.append(
+        AuthoringSlotExpectation(
+            payload_path=prefix,
+            subject_path=subject_path_val,
+            predicate=planned.predicate,
+            qualifier=planned.claim.statement.qualifier,
+            live_claims=planned.slot_live_claims,
+            minted_coordinate=public_coord,
+        )
+    )
+    return expectations
+
+
+def plan_repin_for_write(
+    instance: PlaybillInstance,
+    *,
+    head: AcceptedProjectionCoordinate,
+    read_at: AcceptedProjectionCoordinate,
+    evaluation_time: datetime,
+    request: RepinRequest,
+    request_id: str | None = None,
+    change_index: int | None = None,
+) -> tuple[_RepinPlanner, _RepinPlan, tuple[str, ...], WriteRefusal | None]:
+    """Run ``_RepinPlanner`` and all Astra Run 4 gates for one ``RepinChange`` inside ``/write``.
+
+    Returns ``(planner, plan, required_workspace_sources, ws_refusal)``. When
+    ``required_workspace_sources`` is non-empty, callers should aggregate sources across all
+    repin changes in the write and return ``ws_refusal`` before committing.
+    """
+    planner = _RepinPlanner(
+        instance,
+        head=head,
+        read_at=read_at,
+        evaluation_time=evaluation_time,
+        request=request,
+        request_id=request_id,
+    )
+    plan = planner.build()
+    blocked_items = tuple(plan.blocked.values())
+
+    if planner._stale_workspace_observation_reason is not None:
+        raise WriteRefusalError(
+            "cruxible.repin.workspace_observation_stale",
+            planner._stale_workspace_observation_reason,
+            repair_line=(
+                "Run a fresh coverage observation for the required workspace sources and retry."
+            ),
+            change=change_index,
+        )
+
+    if request.workspace_observation is None and planner.required_workspace_sources:
+        for cid in (*plan.eligible, *plan.blocked):
+            loaded = planner._claim(cid)
+            if loaded is not None:
+                planner.collect_workspace_sources(loaded)
+                for pin in _based_on_of(loaded):
+                    up = planner._claim(pin.target.name)
+                    if up is not None:
+                        planner.collect_workspace_sources(up)
+        required_sources = planner.required_workspace_sources
+        first_blocked = next(
+            (item for item in blocked_items if item.reason == "citation_drifted"),
+            blocked_items[0] if blocked_items else None,
+        )
+        ws_refusal = WriteRefusal(
+            code=(
+                f"cruxible.repin.{first_blocked.reason}"
+                if first_blocked is not None
+                else "cruxible.repin.citation_drifted"
+            ),
+            message=(
+                first_blocked.message
+                if first_blocked is not None
+                else (
+                    "Fresh workspace observation is required to verify affected workspace "
+                    "citations."
+                )
+            ),
+            repair=(
+                first_blocked.repair
+                if first_blocked is not None
+                else (
+                    "Supply a scoped workspace_observation covering the required workspace "
+                    "sources."
+                )
+            ),
+            change=change_index,
+        )
+        return planner, plan, required_sources, ws_refusal
+
+    blocked_explicit = [
+        plan.blocked[cid]
+        for cid in sorted(plan.explicit_claim_ids, key=lambda val: val.encode("ascii"))
+        if cid in plan.blocked
+    ]
+    if blocked_explicit:
+        first = blocked_explicit[0]
+        raise WriteRefusalError(
+            f"cruxible.repin.{first.reason}",
+            first.message,
+            repair_line=first.repair,
+            change=change_index,
+        )
+
+    if not plan.eligible and blocked_items:
+        if plan.strict_whole_subject_refusal:
+            first = blocked_items[0]
+            raise WriteRefusalError(
+                f"cruxible.repin.{first.reason}",
+                first.message,
+                repair_line=first.repair,
+                change=change_index,
+            )
+        if plan.upstream_filter_id is not None:
+            upstream_caused = [
+                item
+                for item in blocked_items
+                if any(
+                    edge.upstream_claim == plan.upstream_filter_id
+                    and edge.classification in {"value_changed", "retired_or_unverified"}
+                    for edge in item.edges
+                )
+            ]
+            if upstream_caused:
+                first = upstream_caused[0]
+                raise WriteRefusalError(
+                    f"cruxible.repin.{first.reason}",
+                    first.message,
+                    repair_line=first.repair,
+                    change=change_index,
+                )
+
+    if plan.eligible and not _check_inputs_unchanged_since(
+        instance, read_at=read_at, head=head, plan=plan
+    ):
+        raise WriteRefusalError(
+            "cruxible.repin.inputs_moved",
+            "One or more repin targets or upstreams changed since the coordinate you read at.",
+            repair_line="Re-read the stale queue and run repin again against the current head.",
+            field_path="at",
+            change=change_index,
+        )
+
+    return planner, plan, (), None
+
+
 def _build_repin_change_set(
     plan: _RepinPlan,
     *,
@@ -2701,38 +2974,7 @@ def _build_repin_change_set(
 
     members_by_identity: dict[str, tuple[ClaimAuthoringPayload, _PlannedRepin]] = {}
     for item in plan.eligible.values():
-        claim = item.claim
-        dispositions = tuple(
-            AuthoringExistingClaimDisposition(claim_id=other_id, disposition="not_tested")
-            for other_id in sorted(
-                (other for other in item.slot_live_claims if other != item.claim_id),
-                key=lambda val: val.encode("ascii"),
-            )
-        )
-        authored_obj = (
-            AuthoringNoneClaimObject(of=claim.statement.object.of)
-            if isinstance(claim.statement.object, NoneClaimObject)
-            else claim.statement.object
-        )
-        member = ClaimAuthoringPayload(
-            statement=AuthoringClaimStatement(
-                subject=claim.statement.subject,
-                predicate=claim.statement.predicate,
-                qualifier=claim.statement.qualifier,
-                object=authored_obj,
-                role=claim.statement.role,
-                effective_from=claim.statement.effective_from,
-                effective_until=claim.statement.effective_until,
-            ),
-            rationale=because,
-            source=InheritedBackingSource(
-                expected_predecessor_digest=item.before_digest,
-                expected_upstream_pins=item.expected_upstream_pins,
-            ),
-            revises=item.claim_id,
-            existing_claim_dispositions=dispositions,
-            based_on=item.based_on,
-        )
+        member = build_repin_member(item, because=because)
         members_by_identity[authoring_member_identity(member)] = (member, item)
 
     ordered_identities = sorted(members_by_identity, key=lambda val: val.encode("utf-8"))
@@ -2745,91 +2987,15 @@ def _build_repin_change_set(
     # Reuse lowering's canonical same-write topological ordering to double-check acyclicity.
     claim_staging_order(members, range(len(members)), claim_id_of)
 
-    public_coord = AcceptedCoordinate.from_internal(planned_at)
     expectations: list[AuthoringReferenceExpectation | AuthoringSlotExpectation] = []
     for position, identity in enumerate(ordered_identities):
         member_obj, planned = members_by_identity[identity]
-        prefix = f"members[{position}]"
-        # Pin the exact Claim revision being revised.
-        expectations.append(
-            AuthoringReferenceExpectation(
-                payload_path=f"{prefix}.revises",
-                artifact_kind="Claim",
-                address=planned.claim_id,
-                minted_coordinate=public_coord,
-            )
-        )
-        # Pin every based-on upstream Claim (and its slot membership) at planned_at
-        # so approval is bound to the exact classified upstream revisions and replans
-        # if any upstream revises, retires, or becomes contested before activation.
-        upstream_slot_by_id = {row[0]: row[1:] for row in planned.upstream_slots}
-        for ordinal, upstream_id in enumerate(member_obj.based_on or ()):
-            expectations.append(
-                AuthoringReferenceExpectation(
-                    payload_path=f"{prefix}.based_on[{ordinal}]",
-                    artifact_kind="Claim",
-                    address=upstream_id,
-                    minted_coordinate=public_coord,
-                )
-            )
-            u_slot = upstream_slot_by_id.get(upstream_id)
-            if u_slot is not None:
-                u_subject_path, u_predicate, u_qualifier, u_live = u_slot
-                expectations.append(
-                    AuthoringSlotExpectation(
-                        payload_path=f"{prefix}.based_on[{ordinal}].slot",
-                        subject_path=u_subject_path,
-                        predicate=u_predicate,
-                        qualifier=u_qualifier,
-                        live_claims=u_live,
-                        minted_coordinate=public_coord,
-                    )
-                )
-        # Pin the ClaimType and Subject shell.
-        expectations.append(
-            AuthoringReferenceExpectation(
-                payload_path=f"{prefix}.statement.predicate",
-                artifact_kind="ClaimType",
-                address=planned.predicate,
-                minted_coordinate=public_coord,
-            )
-        )
-        subject_path_val = planned.claim.statement.subject.artifact_path
-        if subject_path_val.startswith("subjects/"):
-            expectations.append(
-                AuthoringReferenceExpectation(
-                    payload_path=f"{prefix}.statement.subject",
-                    artifact_kind="Subject",
-                    address=_subject_ref_of(subject_path_val),
-                    minted_coordinate=public_coord,
-                )
-            )
-        elif subject_path_val.startswith("claim-types/"):
-            expectations.append(
-                AuthoringReferenceExpectation(
-                    payload_path=f"{prefix}.statement.subject",
-                    artifact_kind="ClaimType",
-                    address=subject_path_val.removeprefix("claim-types/").removesuffix(".json"),
-                    minted_coordinate=public_coord,
-                )
-            )
-        for ordinal, disp in enumerate(member_obj.existing_claim_dispositions):
-            expectations.append(
-                AuthoringReferenceExpectation(
-                    payload_path=f"{prefix}.existing_claim_dispositions[{ordinal}].claim_id",
-                    artifact_kind="Claim",
-                    address=disp.claim_id,
-                    minted_coordinate=public_coord,
-                )
-            )
-        expectations.append(
-            AuthoringSlotExpectation(
-                payload_path=prefix,
-                subject_path=subject_path_val,
-                predicate=planned.predicate,
-                qualifier=planned.claim.statement.qualifier,
-                live_claims=planned.slot_live_claims,
-                minted_coordinate=public_coord,
+        expectations.extend(
+            repin_member_expectations(
+                member_obj,
+                planned,
+                position=position,
+                planned_at=planned_at,
             )
         )
 

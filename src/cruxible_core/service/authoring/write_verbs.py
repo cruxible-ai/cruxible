@@ -209,6 +209,7 @@ from cruxible_client.contracts.write import (
     NewerCaptureNotCitableWarning,
     NoneValue,
     RebindChange,
+    RepinChange,
     RetireChange,
     SectionEvidence,
     SelfEvidence,
@@ -672,7 +673,7 @@ def _with_default_subject(request: WriteRequest) -> WriteRequest:
 
     changes: list[Change] = []
     for index, change in enumerate(request.changes):
-        if isinstance(change, CreateChange | RebindChange):
+        if isinstance(change, CreateChange | RebindChange | RepinChange):
             pass
         elif isinstance(change, AboutChange):
             if not change.subjects and not change.unlink:
@@ -859,7 +860,7 @@ class _Planned:
     """One change resolved against accepted state, before its member is built."""
 
     index: int
-    op: Literal["create", "set", "add", "retire", "rebind", "about"]
+    op: Literal["create", "set", "add", "retire", "rebind", "repin", "about"]
     outcome: dict[str, Any]
     member: AuthoringChangeSetMember | None = None
     slot: tuple[str, str] | None = None
@@ -897,6 +898,8 @@ class _Planned:
     # key Claim a creation of this write states (its id derives from the
     # operation lowering runs under).
     based_on_targets: tuple[_PinTarget, ...] | None = None
+    #: Original ``_PlannedRepin`` payload when ``op == "repin"``.
+    repin_planned: Any = None
 
 
 @dataclass
@@ -917,6 +920,8 @@ class _Plan:
     source_members: list[SourceAuthoringPayload] = field(default_factory=list)
     #: Schema and automation definition members authored atomically with this write.
     definition_members: list[AuthoringChangeSetMember] = field(default_factory=list)
+    #: Active repin planners created during this write (reused during lowering).
+    repin_planners: list[Any] = field(default_factory=list)
 
 
 class _Planner:
@@ -927,11 +932,13 @@ class _Planner:
         head: AcceptedProjectionCoordinate,
         read_at: AcceptedProjectionCoordinate,
         request: WriteRequest,
+        request_id: str | None = None,
     ) -> None:
         self.instance = instance
         self.head = head
         self.read_at = read_at
         self.request = request
+        self._request_id = request_id
         self.vocabulary: QueryVocabulary = load_query_vocabulary(instance, head)
         self.plan = _Plan()
         self._subject_exists: dict[str, bool] = {}
@@ -5157,7 +5164,13 @@ class _Planner:
         order = _creates_in_key_order(order)
         touched: dict[str, int] = {}
         slots: dict[tuple[str, str], int] = {}
+        non_repin_touched_claims: set[str] = set()
+        non_repin_touched_slots: set[tuple[str, str]] = set()
+        repin_entries: list[tuple[int, RepinChange]] = []
         for index, change in order:
+            if isinstance(change, RepinChange):
+                repin_entries.append((index, change))
+                continue
             if isinstance(change, CreateChange):
                 self._add_planned(self.create_change(index, change))
                 continue
@@ -5180,6 +5193,9 @@ class _Planner:
                         repair="Keep one change per Claim in a write",
                     )
                 touched[claim] = index
+                non_repin_touched_claims.add(claim)
+            if planned.slot is not None and planned.member is not None:
+                non_repin_touched_slots.add(planned.slot)
             if isinstance(change, SetChange) and planned.slot is not None:
                 if planned.slot in slots:
                     subject = planned.outcome["subject"]
@@ -5198,9 +5214,199 @@ class _Planner:
                     )
                 slots[planned.slot] = index
             self._add_planned(planned)
+        if repin_entries:
+            self._plan_repins(
+                repin_entries,
+                base_index=len(order),
+                touched=touched,
+                non_repin_touched_claims=non_repin_touched_claims,
+                non_repin_touched_slots=non_repin_touched_slots,
+            )
         self.plan.changes.sort(key=lambda item: item.index)
         self.resolve_based_on()
         return self.plan
+
+    def _plan_repins(
+        self,
+        repin_entries: Sequence[tuple[int, RepinChange]],
+        *,
+        base_index: int,
+        touched: dict[str, int],
+        non_repin_touched_claims: set[str],
+        non_repin_touched_slots: set[tuple[str, str]],
+    ) -> None:
+        from cruxible_client.contracts.repin import MAX_REPIN_CHANGES, RepinRequest
+        from cruxible_core.service.authoring.repin import (
+            RepinNeedsWorkspaceError,
+            _subject_ref_of,
+            build_repin_member,
+            plan_repin_for_write,
+        )
+
+        evaluation_time = utc_now()
+        required_ws: set[str] = set()
+        first_ws_refusal: WriteRefusal | None = None
+        seen_repin_claims: dict[str, int] = {}
+        planned_items: list[tuple[int, Any]] = []
+        for change_index, change in repin_entries:
+            req = RepinRequest(
+                targets=change.targets,
+                all_stale=change.all_stale,
+                from_upstream=change.from_upstream,
+                allow_value_changed=change.allow_value_changed,
+                because=self.request.because,
+                dry_run=self.request.dry_run,
+                accept=self.request.accept,
+                at=self.request.at,
+                surface=self.request.surface,
+                full_coordinate=self.request.full_coordinate,
+                full_ids=self.request.full_ids,
+                workspace_observation=self.request.workspace_observation,
+            )
+            planner, rplan, req_sources, ws_refusal = plan_repin_for_write(
+                self.instance,
+                head=self.head,
+                read_at=self.read_at,
+                evaluation_time=evaluation_time,
+                request=req,
+                request_id=self._request_id,
+                change_index=change_index,
+            )
+            self.plan.repin_planners.append(planner)
+            if req_sources:
+                required_ws.update(req_sources)
+                if first_ws_refusal is None and ws_refusal is not None:
+                    first_ws_refusal = ws_refusal
+                continue
+            for item in rplan.eligible.values():
+                if item.claim_id in seen_repin_claims:
+                    continue
+                seen_repin_claims[item.claim_id] = change_index
+                planned_items.append((change_index, item))
+
+        if required_ws:
+            refusal = first_ws_refusal or WriteRefusal(
+                code="cruxible.repin.citation_drifted",
+                message=(
+                    "Fresh workspace observation is required to verify affected workspace "
+                    "citations."
+                ),
+                repair=(
+                    "Supply a scoped workspace_observation covering the required workspace "
+                    "sources."
+                ),
+            )
+            raise RepinNeedsWorkspaceError(
+                refusal=refusal,
+                required_workspace_sources=tuple(sorted(required_ws)),
+            )
+
+        if len(self.plan.changes) + len(planned_items) > MAX_REPIN_CHANGES:
+            raise _refuse(
+                "cruxible.write.too_many_changes",
+                f"the expanded write holds {len(self.plan.changes) + len(planned_items)} changes; "
+                f"one write holds at most {MAX_REPIN_CHANGES}",
+                repair="Split the repin targets across smaller transactions",
+                field_path="changes",
+            )
+
+        succeeded_predicates: set[str] = set()
+        for def_member in self.plan.definition_members:
+            succ_pred = getattr(def_member, "predicate", None)
+            if isinstance(succ_pred, str) and getattr(def_member, "kind", None) in (
+                "claim_type_succession",
+                None,
+            ):
+                if getattr(def_member, "revises", None) is not None or (
+                    hasattr(def_member, "lifecycle")
+                    and getattr(def_member.lifecycle, "predecessor_digest", None) is not None
+                ):
+                    succeeded_predicates.add(succ_pred)
+
+        next_idx = base_index
+        for change_index, item in planned_items:
+            cid = item.claim_id
+            if cid in touched:
+                raise _refuse(
+                    "cruxible.write.claim_changed_twice",
+                    f"changes {touched[cid]} and {change_index} both change {cid}",
+                    change=change_index,
+                    repair="Keep one change per Claim in a write",
+                )
+            sub_path = item.claim.statement.subject.artifact_path
+            own_slot = (sub_path, item.predicate)
+            if own_slot in non_repin_touched_slots:
+                raise _refuse(
+                    "cruxible.repin.slot_changed_in_same_write",
+                    f"repin target {cid} shares slot {sub_path}#{item.predicate} with another "
+                    "change in the same write",
+                    change=change_index,
+                    repair=(
+                        "Settle the slot change first or update this Claim directly instead of "
+                        "repinning it."
+                    ),
+                )
+            if item.predicate in succeeded_predicates:
+                raise _refuse(
+                    "cruxible.repin.upstream_changed_in_same_write",
+                    f"repin target {cid} uses ClaimType {item.predicate!r}, which is succeeded "
+                    "in the same write",
+                    change=change_index,
+                    repair="Settle the ClaimType succession first, then repin dependent Claims.",
+                )
+            for upstream_id in item.based_on or ():
+                if upstream_id in non_repin_touched_claims:
+                    raise _refuse(
+                        "cruxible.repin.upstream_changed_in_same_write",
+                        f"repin target {cid} depends on {upstream_id}, which is modified in the "
+                        "same write",
+                        change=change_index,
+                        repair="Settle the upstream Claim first, then repin dependents "
+                        "(or revise the dependent with explicit based_on= in this write).",
+                    )
+            for _u_id, u_sub_path, u_pred, _u_qual, _u_live in item.upstream_slots:
+                if (
+                    u_sub_path,
+                    u_pred,
+                ) in non_repin_touched_slots or u_pred in succeeded_predicates:
+                    raise _refuse(
+                        "cruxible.repin.upstream_changed_in_same_write",
+                        f"repin target {cid} depends on slot {u_sub_path}#{u_pred}, which is "
+                        "modified in the same write",
+                        change=change_index,
+                        repair="Settle the upstream change first, then repin dependents "
+                        "(or revise the dependent with explicit based_on= in this write).",
+                    )
+            touched[cid] = change_index
+            member = build_repin_member(item, because=self.request.because)
+            subject_ref = (
+                _subject_ref_of(sub_path) if sub_path.startswith("subjects/") else sub_path
+            )
+            existing_siblings = tuple(
+                other
+                for other in sorted(
+                    (o for o in item.slot_live_claims if o != cid),
+                    key=lambda val: val.encode("ascii"),
+                )
+            )
+            planned_repin = _Planned(
+                index=next_idx,
+                op="repin",
+                outcome={
+                    "subject": subject_ref,
+                    "predicate": item.predicate,
+                    "claim": cid,
+                    "revises": cid,
+                    "based_on": item.based_on,
+                },
+                member=member,
+                slot=own_slot,
+                revises=cid,
+                existing=existing_siblings,
+                repin_planned=item,
+            )
+            next_idx += 1
+            self._add_planned(planned_repin)
 
 
 def _first_cycle(edges: Mapping[int, set[int]]) -> tuple[int, ...]:
@@ -5380,13 +5586,54 @@ def _lower(
             message.removeprefix(f"{RATIONALE_TOO_LONG}: "),
             repair=hand_edit_repair(RATIONALE_TOO_LONG, required_change=RATIONALE_TOO_LONG_REPAIR),
         )
+    repin_extra_expectations: list[AuthoringReferenceExpectation | AuthoringSlotExpectation] = []
+    if plan.repin_planners:
+        from cruxible_core.service.authoring.repin import repin_member_expectations
+
+        for position, member in enumerate(members):
+            index = change_of_position[position]
+            if not isinstance(member, ClaimAuthoringPayload) or index is None:
+                continue
+            planned = planned_by_index[index]
+            if planned.repin_planned is not None:
+                repin_extra_expectations.extend(
+                    repin_member_expectations(
+                        member,
+                        planned.repin_planned,
+                        position=position,
+                        planned_at=planned_at,
+                    )
+                )
+    base_expectations = _pinned_claims(
+        members, minted=set(claim_ids), planned_at=planned_at, slots=pins
+    )
+    if repin_extra_expectations:
+        deduped: dict[
+            tuple[str, str, str],
+            AuthoringReferenceExpectation | AuthoringSlotExpectation,
+        ] = {}
+        for exp in (*base_expectations, *repin_extra_expectations):
+            key = (exp.payload_path, exp.artifact_kind, exp.address)
+            deduped[key] = exp
+        merged_expectations: tuple[
+            AuthoringReferenceExpectation | AuthoringSlotExpectation, ...
+        ] = tuple(
+            sorted(
+                deduped.values(),
+                key=lambda item: (
+                    item.payload_path.encode("utf-8"),
+                    item.artifact_kind.encode("ascii"),
+                    item.address.encode("utf-8"),
+                ),
+            )
+        )
+    else:
+        merged_expectations = base_expectations
     return _Lowered(
         payload=ChangeSetAuthoringPayload(members=tuple(members), rationale=rationale),
         claim_ids=tuple(claim_ids),
         identity_by_change=identity_by_change,
-        expectations=_pinned_claims(
-            members, minted=set(claim_ids), planned_at=planned_at, slots=pins
-        ),
+        expectations=merged_expectations,
     )
 
 
@@ -6553,72 +6800,87 @@ def service_playbill_write(
     # opens.
     # One Capture verification context for the whole write: planning, lowering,
     # preflight, admission and an activation in the same call.
-    with (
-        preview_guards(request.dry_run),
-        read_request(instance) if request.dry_run else nullcontext(),
-        instance.capture_verification_request(),
-    ):
-        confirmations: dict[int, str] = {}
-        if request.doc_confirmations:
-            from cruxible_core.service.authoring.doc_writes import confirm_doc_edits
+    import secrets as _secrets
 
-            try:
-                outcome = confirm_doc_edits(
-                    instance, tokens=request.doc_confirmations, actor=caller.actor
-                )
-            except WriteRefusalError as error:
-                outcome = WriteOutcome(
-                    status="refused",
-                    coordinate=compact_coordinate(instance, instance.accepted_coordinate()),
-                    refusal=_refusal(error),
-                )
-        else:
-            outcome = _service_write(instance, request=request, caller=caller)
-            if not request.dry_run and outcome.status in ("accepted", "awaiting_approval"):
-                from cruxible_core.service.authoring.doc_writes import prepare_doc_edits
+    from cruxible_core.service.authoring.repin import observation_receipt_from_payload
 
-                confirmations = prepare_doc_edits(
-                    instance, request=request, outcome=outcome, actor=caller.actor
-                )
-        if request.docs:
-            outcome = outcome.model_copy(
-                update={
-                    # Only a new section is known to be uncited: a replaced one may
-                    # be cited, and the write does not read who cites it.
-                    "hint": DOCS_ONLY_HINT
-                    if not request.changes
-                    and not outcome.refused
-                    and all(
-                        isinstance(edit, DocEditObservation)
-                        and edit.op == "append"
-                        and edit.before_digest is None
-                        for edit in request.docs
+    obs_token = observation_receipt_from_payload(request.workspace_observation)
+    request_id = _secrets.token_hex(8)
+    try:
+        with (
+            preview_guards(request.dry_run),
+            read_request(instance) if request.dry_run else nullcontext(),
+            instance.capture_verification_request(),
+        ):
+            confirmations: dict[int, str] = {}
+            if request.doc_confirmations:
+                from cruxible_core.service.authoring.doc_writes import confirm_doc_edits
+
+                try:
+                    outcome = confirm_doc_edits(
+                        instance, tokens=request.doc_confirmations, actor=caller.actor
                     )
-                    else None,
-                    "docs": tuple(
-                        DocOutcome(
-                            source_id=edit.source_id,
-                            section=edit.section,
-                            before_digest=edit.before_digest,
-                            after_digest=edit.after_digest,
-                            confirmation=confirmations.get(index),
-                        )
-                        for index, edit in enumerate(request.docs)
-                        if isinstance(edit, DocEditObservation)
-                    ),
-                }
-            )
-        if not outcome.refused:
-            spelled = _prefixed_id_hint(request, outcome)
-            if spelled is not None:
+                except WriteRefusalError as error:
+                    outcome = WriteOutcome(
+                        status="refused",
+                        coordinate=compact_coordinate(instance, instance.accepted_coordinate()),
+                        refusal=_refusal(error),
+                    )
+            else:
+                outcome = _service_write(
+                    instance,
+                    request=request,
+                    caller=caller,
+                    obs_token=obs_token,
+                    request_id=request_id,
+                )
+                if not request.dry_run and outcome.status in ("accepted", "awaiting_approval"):
+                    from cruxible_core.service.authoring.doc_writes import prepare_doc_edits
+
+                    confirmations = prepare_doc_edits(
+                        instance, request=request, outcome=outcome, actor=caller.actor
+                    )
+            if request.docs:
                 outcome = outcome.model_copy(
                     update={
-                        "hint": spelled if outcome.hint is None else f"{outcome.hint} {spelled}"
+                        # Only a new section is known to be uncited: a replaced one may
+                        # be cited, and the write does not read who cites it.
+                        "hint": DOCS_ONLY_HINT
+                        if not request.changes
+                        and not outcome.refused
+                        and all(
+                            isinstance(edit, DocEditObservation)
+                            and edit.op == "append"
+                            and edit.before_digest is None
+                            for edit in request.docs
+                        )
+                        else None,
+                        "docs": tuple(
+                            DocOutcome(
+                                source_id=edit.source_id,
+                                section=edit.section,
+                                before_digest=edit.before_digest,
+                                after_digest=edit.after_digest,
+                                confirmation=confirmations.get(index),
+                            )
+                            for index, edit in enumerate(request.docs)
+                            if isinstance(edit, DocEditObservation)
+                        ),
                     }
                 )
-        if request.full_coordinate and outcome.accepted_coordinate is None:
-            pinned = resolve_read_coordinate(instance, outcome.coordinate.git_oid)
-            outcome = outcome.model_copy(update={"accepted_coordinate": _full(pinned)})
+            if not outcome.refused:
+                spelled = _prefixed_id_hint(request, outcome)
+                if spelled is not None:
+                    outcome = outcome.model_copy(
+                        update={
+                            "hint": spelled if outcome.hint is None else f"{outcome.hint} {spelled}"
+                        }
+                    )
+            if request.full_coordinate and outcome.accepted_coordinate is None:
+                pinned = resolve_read_coordinate(instance, outcome.coordinate.git_oid)
+                outcome = outcome.model_copy(update={"accepted_coordinate": _full(pinned)})
+    finally:
+        instance.consume_coverage_observation_receipt(obs_token, request_id=request_id)
     if outcome.hint is None and _all_uncovered(outcome):
         outcome = outcome.model_copy(update={"hint": ALL_UNCOVERED_HINT})
     if not request.full_ids:
@@ -6650,15 +6912,28 @@ def _service_write(
     *,
     request: WriteRequest,
     caller: WriteCaller,
+    obs_token: str | None = None,
+    request_id: str | None = None,
 ) -> WriteOutcome:
+    from cruxible_core.service.authoring.repin import (
+        RepinNeedsWorkspaceError,
+        _active_repin_planner,
+        active_repin_workspace_observation,
+    )
+
     head = instance.accepted_coordinate()
     refused: WriteStatus = "would_refuse" if request.dry_run else "refused"
 
-    def refuse(refusal: WriteRefusal) -> WriteOutcome:
+    def refuse(
+        refusal: WriteRefusal,
+        *,
+        required_workspace_sources: tuple[str, ...] = (),
+    ) -> WriteOutcome:
         return WriteOutcome(
             status=refused,
             coordinate=compact_coordinate(instance, head),
             refusal=refusal,
+            required_workspace_sources=required_workspace_sources,
         )
 
     try:
@@ -6667,7 +6942,9 @@ def _service_write(
         validate_doc_edits(instance, request.docs)
         request = _with_default_subject(request)
         read_at = resolve_read_coordinate(instance, request.at) if request.at is not None else head
-        plan = _Planner(instance, head=head, read_at=read_at, request=request).build()
+        plan = _Planner(
+            instance, head=head, read_at=read_at, request=request, request_id=request_id
+        ).build()
         if (
             all(item.member is None for item in plan.changes)
             and not plan.pending
@@ -6679,6 +6956,11 @@ def _service_write(
         # states names that Claim's id, which derives from the operation.
         operation = AuthoringIntentCoordinator.for_instance(instance).store.mint_intent_id()
         lowered = _lower(plan, because=request.because, planned_at=head, operation=operation)
+    except RepinNeedsWorkspaceError as ws_err:
+        return refuse(
+            ws_err.refusal,
+            required_workspace_sources=ws_err.required_workspace_sources,
+        )
     except (WriteRefusalError, ReadRefusalError) as error:
         return refuse(_refusal(error))
     # The candidate admission evaluated, kept so an accepted write reports the
@@ -6686,6 +6968,18 @@ def _service_write(
     admitted: list[CandidateRecord] = []
     coordinator = _coordinator(instance, lowered.claim_ids, admitted=admitted)
     timestamp = canonical_candidate_timestamp(utc_now())
+    repin_planner_ctx = (
+        _active_repin_planner(plan.repin_planners[0]) if plan.repin_planners else nullcontext()
+    )
+    repin_obs_ctx = (
+        active_repin_workspace_observation(
+            request.workspace_observation,
+            allow_same_request_token=obs_token,
+            request_id=request_id,
+        )
+        if plan.repin_planners
+        else nullcontext()
+    )
     if _restates_only(plan, request) and _previews_unchanged(
         coordinator, caller=caller, lowered=lowered, timestamp=timestamp, operation=operation
     ):
@@ -6695,17 +6989,18 @@ def _service_write(
     if request.dry_run:
         # A minted id is assigned from the submitted operation, which a dry run
         # never makes: it reports the Subjects whose ids are known now.
-        return _dry_run(
-            instance,
-            head=head,
-            coordinator=coordinator,
-            caller=caller,
-            request=request,
-            plan=plan,
-            lowered=lowered,
-            timestamp=timestamp,
-            operation=operation,
-        )
+        with repin_obs_ctx, repin_planner_ctx:
+            return _dry_run(
+                instance,
+                head=head,
+                coordinator=coordinator,
+                caller=caller,
+                request=request,
+                plan=plan,
+                lowered=lowered,
+                timestamp=timestamp,
+                operation=operation,
+            )
     view = coordinator.create(
         actor=caller.actor,
         payload=lowered.payload,
@@ -6716,7 +7011,10 @@ def _service_write(
     # This write activates what it admits, in this request: its submission is
     # handed to that activation instead of read back.
     handoff = SettlementHandoff(instance.prepared_evaluations)
-    submitted = coordinator.submit(view.intent.intent_id, actor=caller.actor, settlement=handoff)
+    with repin_obs_ctx, repin_planner_ctx:
+        submitted = coordinator.submit(
+            view.intent.intent_id, actor=caller.actor, settlement=handoff
+        )
     intent = submitted.intent
     try:
         _bind_pending(
@@ -6765,6 +7063,8 @@ def _service_write(
         )
     assert status.proposal_id is not None
     proposal_id = status.proposal_id
+    if plan.repin_planners:
+        instance.mark_repin_proposal_epoch(proposal_id)
     evaluated_at = _evaluated_head(instance, intent, head)
     reason = _approval_reason(
         requires_approval=status.state == "awaiting_external_approval",
@@ -6799,13 +7099,49 @@ def _service_write(
 
         handoff.before_activate = _capture_pre_blast_radius
         try:
-            receipt = service_activate_playbill_proposal(
-                instance,
-                proposal_id=proposal_id,
-                activated_by=caller.actor.actor_id,
-                handoff=handoff,
-            )
-        except (SettlementIntegrityError, ProposalStale):
+            with (
+                active_repin_workspace_observation(
+                    request.workspace_observation,
+                    allow_same_request_token=obs_token,
+                    request_id=request_id,
+                )
+                if plan.repin_planners
+                else nullcontext(),
+                _active_repin_planner(plan.repin_planners[0])
+                if plan.repin_planners
+                else nullcontext(),
+            ):
+                if plan.repin_planners:
+                    receipt = service_activate_playbill_proposal(
+                        instance,
+                        proposal_id=proposal_id,
+                        activated_by=caller.actor.actor_id,
+                        handoff=handoff,
+                        workspace_observation=request.workspace_observation,
+                        _same_request_observation_receipt=obs_token,
+                        _same_request_id=request_id,
+                    )
+                else:
+                    receipt = service_activate_playbill_proposal(
+                        instance,
+                        proposal_id=proposal_id,
+                        activated_by=caller.actor.actor_id,
+                        handoff=handoff,
+                    )
+        except (SettlementIntegrityError, ProposalStale) as exc:
+            if (
+                plan.repin_planners
+                and isinstance(exc, ProposalStale)
+                and exc.reason is not None
+                and exc.reason.startswith("cruxible.repin.")
+            ):
+                return refuse(
+                    WriteRefusal(
+                        code=exc.reason,
+                        message=exc.detail or str(exc),
+                        repair="Run the write again with a fresh workspace observation.",
+                    )
+                )
             # A lost-head write may recompile once. A pin/lowering refusal
             # still reports the write's existing slot/head repair below.
             if instance.accepted_coordinate().git_oid == evaluated_at.git_oid:

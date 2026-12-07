@@ -5136,10 +5136,32 @@ class Cruxible:
     def _write(self, request: WriteRequest) -> WriteOutcome:
         """Send one write and answer its outcome, or raise its refusal."""
 
+        def _submit(observed: WriteRequest) -> WriteOutcome:
+            outcome = self._client.write(self._instance_id, request=observed)
+            if (
+                outcome.refused
+                and outcome.required_workspace_sources
+                and observed.workspace_observation is None
+            ):
+                workspace_observation, _scanned = observe_next_workspace_with_coverage(
+                    self._client,
+                    self._instance_id,
+                    self._workspace_root,
+                    only_source_ids=frozenset(outcome.required_workspace_sources),
+                    resolve_coordinate=lambda: self._client.whoami(self._instance_id).coordinate,
+                )
+                outcome = self._client.write(
+                    self._instance_id,
+                    request=observed.model_copy(
+                        update={"workspace_observation": workspace_observation}
+                    ),
+                )
+            return outcome
+
         outcome = write_workspace(
             request,
             workspace=self._workspace_root,
-            submit=lambda observed: self._client.write(self._instance_id, request=observed),
+            submit=_submit,
             client=self._client,
             instance_id=self._instance_id,
         )

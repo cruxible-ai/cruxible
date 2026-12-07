@@ -26,7 +26,7 @@ from cruxible_client.authoring.schema import (
     subject_schema_inputs,
     to_wire_claim_value,
 )
-from cruxible_client.authoring.sdk_types import CaptureRef, ClaimRef
+from cruxible_client.authoring.sdk_types import CaptureRef, ClaimRef, SubjectRef
 from cruxible_client.authoring.write_evidence import rebind_evidence
 from cruxible_client.contracts.claim_reads import MAX_CLAIM_READ_BATCH, ClaimReadBatchRequest
 from cruxible_client.contracts.claim_types import ClaimType
@@ -48,6 +48,7 @@ from cruxible_client.contracts.write import (
     Evidence,
     FileEvidence,
     RebindChange,
+    RepinChange,
     RetireChange,
     SectionEvidence,
     SetChange,
@@ -108,6 +109,7 @@ class TxReceipt:
     claims_written: int = 0
     claims_retired: int = 0
     claims_rebound: int = 0
+    claims_repinned: int = 0
     pipelines: tuple[str, ...] = ()
     warnings: tuple[WriteWarning, ...] = ()
     retained_citations_omitted: int = 0
@@ -132,6 +134,8 @@ class TxReceipt:
             parts.append(f"retired={self.claims_retired}")
         if self.claims_rebound:
             parts.append(f"rebound={self.claims_rebound}")
+        if self.claims_repinned:
+            parts.append(f"repinned={self.claims_repinned}")
         if self.pipelines:
             parts.append(f"pipelines={','.join(self.pipelines)}")
         if self.warnings or self.retained_citations_omitted:
@@ -1164,6 +1168,79 @@ class Tx:
         )
         return self
 
+    def repin(
+        self,
+        targets: str
+        | ClaimRef
+        | ClaimView
+        | SubjectRef
+        | SlotRef
+        | Ref[Any]
+        | tuple[Ref[Any], str]
+        | Sequence[
+            str | ClaimRef | ClaimView | SubjectRef | SlotRef | Ref[Any] | tuple[Ref[Any], str]
+        ]
+        | None = None,
+        *,
+        all_stale: bool = False,
+        from_upstream: str | ClaimRef | ClaimView | SlotRef | tuple[Ref[Any], str] | None = None,
+        allow_value_changed: bool = False,
+    ) -> Tx:
+        """Re-pin stale ``based-on`` Claims onto current upstream versions inside this atomic tx."""
+        self._ensure_open()
+
+        def _norm_target(raw: Any) -> str:
+            if isinstance(raw, str):
+                return raw
+            if isinstance(raw, (ClaimRef, SubjectRef)):
+                return raw.address
+            if isinstance(raw, SlotRef):
+                return f"{raw.subject}#{raw.field}"
+            if isinstance(raw, Ref):
+                return raw.canonical
+            if (
+                isinstance(raw, tuple)
+                and len(raw) == 2
+                and isinstance(raw[0], Ref)
+                and isinstance(raw[1], str)
+            ):
+                return f"{raw[0].canonical}#{raw[1]}"
+            if isinstance(claim_attr := getattr(raw, "claim", None), str):
+                return claim_attr
+            raise TypeError(
+                "tx.repin() target must be a Claim ID, 'kind/id', 'kind/id#field', "
+                f"Ref, (Ref, field), ClaimRef, SubjectRef, SlotRef, or ClaimView, "
+                f"got {type(raw).__name__}"
+            )
+
+        norm_targets: tuple[str, ...]
+        if targets is None:
+            norm_targets = ()
+        elif (
+            isinstance(targets, (str, ClaimRef, SubjectRef, SlotRef, Ref))
+            or (
+                isinstance(targets, tuple)
+                and len(targets) == 2
+                and isinstance(targets[0], Ref)
+                and isinstance(targets[1], str)
+            )
+            or isinstance(getattr(targets, "claim", None), str)
+        ):
+            norm_targets = (_norm_target(targets),)
+        else:
+            norm_targets = tuple(_norm_target(item) for item in targets)
+
+        upstream_ref = None if from_upstream is None else _norm_target(from_upstream)
+        self._changes.append(
+            RepinChange(
+                targets=norm_targets,
+                all_stale=all_stale,
+                from_upstream=upstream_ref,
+                allow_value_changed=allow_value_changed,
+            )
+        )
+        return self
+
     def _wire_raw_value(self, value: Any) -> Any:
         if isinstance(value, Ref):
             if (
@@ -1486,6 +1563,9 @@ class Tx:
         claims_rebound = sum(
             1 for ch in outcome.changes if ch.op == "rebind" and not ch.already_live
         )
+        claims_repinned = sum(
+            1 for ch in outcome.changes if ch.op == "repin" and not ch.already_live
+        )
         self.receipt = TxReceipt(
             status=status,
             coordinate=outcome.accepted_coordinate or outcome.coordinate,
@@ -1495,6 +1575,7 @@ class Tx:
             claims_written=claims_written,
             claims_retired=claims_retired,
             claims_rebound=claims_rebound,
+            claims_repinned=claims_repinned,
             pipelines=tuple(self._pipelines),
             warnings=outcome.warnings,
             retained_citations_omitted=outcome.retained_citations_omitted or 0,

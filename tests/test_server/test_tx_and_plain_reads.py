@@ -578,3 +578,147 @@ def test_tx_rebind_batches_multiple_rebinds_atomically_and_clears_drift(
     assert _gen_seq(instance_id) == gen_v3 + 1
     assert cx.get(Mitigation, "m4").owner == "sre"
     assert [item for item in cx.next().items if item.reason == "citation_drifted"] == []
+
+
+def test_tx_repin_batches_atomically_and_enforces_safety_invariants(
+    playbill_http: tuple[TestClient, str, Path], tmp_path: Path
+) -> None:
+    """tx.repin() batches with tx.update() and tx.rebind() under all Astra Run 4 repin laws."""
+    client, instance_id, reviewer_key_path = playbill_http
+    ws = tmp_path / "ws"
+    ws.mkdir(parents=True, exist_ok=True)
+    p1_file = ws / "p1.md"
+    p1_file.write_text("# P1\n\nHost check holds (v1).\n", encoding="utf-8")
+    p2_file = ws / "p2.md"
+    p2_file.write_text("# P2\n\nUnrelated control holds (v1).\n", encoding="utf-8")
+    d_file = ws / "d.md"
+    d_file.write_text("# Decision\n\nIngress relies on P1.\n", encoding="utf-8")
+
+    cx = _make_sdk(client, instance_id, ws)
+    with cx.tx(because="Seed premises and dependent decision") as seed:
+        seed.schema(Premise, Mitigation, Decision)
+        m1 = seed.put(Mitigation(id="m1", owner="sec", active=True), cite=cite("p1.md:3"))
+        m2 = seed.put(Mitigation(id="m2", owner="ops", active=True), cite=cite("p2.md:3"))
+        seed.put(
+            Decision(id="d1", status="active", note="Use strict host checks", depends_on=[m1]),
+            cite=cite("d.md:3"),
+            based_on=[(m1, "active")],
+        )
+        _ = m2
+
+    # When nothing is stale, standalone tx.repin(all_stale=True) is unchanged.
+    with cx.tx(because="No-op repin when nothing is stale") as noop_tx:
+        noop_tx.repin(all_stale=True)
+    assert noop_tx.receipt is not None
+    assert noop_tx.receipt.status == "unchanged"
+    assert noop_tx.receipt.claims_repinned == 0
+
+    # Meaning-preserving rebind of m1#active creates a stale based-on pin on d1.
+    p1_file.write_text("# P1\n\nHeader added.\nHost check holds (v2).\n", encoding="utf-8")
+    m1_active = cx.get(Mitigation, "m1").proof("active")
+    assert m1_active is not None
+    with cx.tx(because="Rebind m1#active after header shift") as rb_tx:
+        rb_tx.rebind(m1_active, cite=cite("p1.md:4"))
+    assert rb_tx.receipt is not None and rb_tx.receipt.status == "accepted"
+
+    stale_before = [item for item in cx.next().items if item.reason == "claim_dependency_stale"]
+    assert stale_before, "expected stale dependency after m1#active rebind"
+
+    # Also drift m2#owner so we combine tx.repin + tx.rebind + tx.update in ONE generation.
+    p2_file.write_text("# P2\n\nShifted.\nUnrelated control holds (v2).\n", encoding="utf-8")
+    m2_owner = cx.get(Mitigation, "m2").proof("owner")
+    assert m2_owner is not None
+
+    # Refuses when same write modifies an upstream Claim that tx.repin depends on.
+    with pytest.raises(TxRefusalError) as up_exc:
+        with cx.tx(because="Conflicting upstream update and repin") as bad_tx:
+            bad_tx.update(Mitigation, "m1", active=False, cite=cite("p1.md:4"))
+            bad_tx.repin(all_stale=True)
+    assert up_exc.value.error_code == "cruxible.repin.upstream_changed_in_same_write"
+
+    # Refuses when same write also modifies the repin target Claim itself.
+    with pytest.raises(TxRefusalError) as dup_exc:
+        with cx.tx(because="Conflicting target update and repin") as bad_tx2:
+            bad_tx2.update(Decision, "d1", status="waived_temporary", cite=cite("d.md:3"))
+            bad_tx2.repin("decision/d1#status")
+    assert dup_exc.value.error_code == "cruxible.write.claim_changed_twice"
+
+    # Dry-run reports would_accept and claims_repinned without advancing generation.
+    gen_before = _gen_seq(instance_id)
+    with cx.tx(because="Preview atomic upkeep batch", dry_run=True) as dry_tx:
+        dry_tx.repin(all_stale=True)
+        dry_tx.rebind(m2_owner, cite=cite("p2.md:4"))
+        dry_tx.update(Mitigation, "m2", active=False, cite=cite("p2.md:4"))
+    assert dry_tx.receipt is not None
+    assert dry_tx.receipt.status == "would_accept"
+    assert dry_tx.receipt.claims_repinned == 3
+    assert dry_tx.receipt.claims_rebound == 1
+    assert dry_tx.receipt.claims_written == 1
+    assert "repinned=3" in dry_tx.receipt.summary()
+    assert _gen_seq(instance_id) == gen_before
+
+    # Live commit lands repin + rebind + update in ONE single generation.
+    with cx.tx(because="Atomic upkeep: repin d1, rebind m2#owner, update m2#active") as ok_tx:
+        ok_tx.repin(all_stale=True)
+        ok_tx.rebind(m2_owner, cite=cite("p2.md:4"))
+        ok_tx.update(Mitigation, "m2", active=False, cite=cite("p2.md:4"))
+    assert ok_tx.receipt is not None
+    assert ok_tx.receipt.status == "accepted"
+    assert ok_tx.receipt.claims_repinned == 3
+    assert ok_tx.receipt.claims_rebound == 1
+    assert ok_tx.receipt.claims_written == 1
+    assert _gen_seq(instance_id) == gen_before + 1
+    assert [item for item in cx.next().items if item.reason == "claim_dependency_stale"] == []
+
+    # Value-changed upstream refuses unless allow_value_changed=True on an explicit Claim ID.
+    with cx.tx(because="Flip m1#active to false") as flip_tx:
+        flip_tx.update(Mitigation, "m1", active=False, cite=cite("p1.md:4"))
+    assert flip_tx.receipt is not None and flip_tx.receipt.status == "accepted"
+
+    d1_status_proof = cx.get(Decision, "d1").proof("status")
+    assert d1_status_proof is not None
+    with pytest.raises(TxRefusalError) as vc_exc:
+        with cx.tx(because="Disallow silent value_changed repin") as vc_bad:
+            vc_bad.repin(d1_status_proof)
+    assert vc_exc.value.error_code == "cruxible.repin.value_changed"
+
+    with cx.tx(because="Explicitly allow value_changed repin on d1#status") as vc_ok:
+        vc_ok.repin(d1_status_proof, allow_value_changed=True)
+    assert vc_ok.receipt is not None
+    assert vc_ok.receipt.status == "accepted"
+    assert vc_ok.receipt.claims_repinned == 1
+
+    # accept="never" stages repin + update in one proposal approved and activated by reviewer.
+    d1_note_proof = cx.get(Decision, "d1").proof("note")
+    assert d1_note_proof is not None
+    gen_prop = _gen_seq(instance_id)
+    with cx.tx(because="Propose value_changed repin plus note update", accept="never") as prop_tx:
+        prop_tx.repin(d1_note_proof, allow_value_changed=True)
+        prop_tx.update(Mitigation, "m2", owner="sre", cite=cite("p2.md:4"))
+    assert prop_tx.receipt is not None
+    assert prop_tx.receipt.status == "proposed"
+    assert prop_tx.receipt.proposal_id is not None
+    assert prop_tx.receipt.claims_repinned == 1
+    assert prop_tx.receipt.claims_written == 1
+
+    from cruxible_client.authoring.signing import LocalEd25519ApprovalSigner
+    from cruxible_client.contracts.attestations import ApprovalStatement
+    from cruxible_core.governance.keys import public_key_hex_from_private_file
+
+    signer = LocalEd25519ApprovalSigner.open(
+        signer_id="reviewer",
+        private_key_path=reviewer_key_path,
+        expected_public_key=public_key_hex_from_private_file(reviewer_key_path),
+        forbidden_roots=(),
+    )
+    cx._client.approve_proposal(
+        instance_id,
+        prop_tx.receipt.proposal_id,
+        signer_id="reviewer",
+        signer=lambda stmt: signer.sign(ApprovalStatement.model_validate(stmt)).model_dump(
+            mode="json"
+        ),
+        workspace=ws,
+    )
+    assert _gen_seq(instance_id) == gen_prop + 1
+    assert cx.get(Mitigation, "m2").owner == "sre"

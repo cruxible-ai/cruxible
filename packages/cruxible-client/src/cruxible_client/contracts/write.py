@@ -271,7 +271,7 @@ WriteStatus = Literal[
     "would_await_approval",
     "would_refuse",
 ]
-WriteOp = Literal["create", "set", "add", "retire", "rebind", "about"]
+WriteOp = Literal["create", "set", "add", "retire", "rebind", "repin", "about"]
 ApprovalReason = Literal[
     "independent_approval_required", "activation_not_permitted", "accept_never"
 ]
@@ -1316,6 +1316,72 @@ class RebindChange(_StrictWriteModel):
         return self
 
 
+class RepinChange(_StrictWriteModel):
+    """Re-pin stale based-on Claim pins onto current upstream versions; the value stays."""
+
+    op: Literal["repin"] = "repin"
+    targets: tuple[str, ...] = Field(
+        default=(),
+        max_length=500,
+        exclude_if=_omit_empty,
+        description=(
+            "Claim IDs (CLM-...), kind/id#field slots, or whole Subject refs (kind/id) to repin."
+        ),
+    )
+    all_stale: bool = Field(
+        default=False,
+        description=(
+            "Select all stale based-on Claims whose upstream changes are proven meaning-preserving."
+        ),
+    )
+    from_upstream: str | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description="Select stale based-on dependents of this upstream Claim ID or slot.",
+    )
+    allow_value_changed: bool = Field(
+        default=False,
+        description=(
+            "Allow repinning value_changed edges on explicitly named unambiguous Claim targets "
+            "(never whole-Subject expansion, all_stale, or from_upstream)."
+        ),
+    )
+
+    @field_validator("targets")
+    @classmethod
+    def _clean_targets(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        cleaned: list[str] = []
+        for item in value:
+            stripped = item.strip()
+            if not stripped:
+                raise ValueError("repin targets must be non-empty references")
+            cleaned.append(stripped)
+        return tuple(cleaned)
+
+    @field_validator("from_upstream")
+    @classmethod
+    def _clean_from_upstream(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("from_upstream must be a non-empty Claim ID or slot reference")
+        return stripped
+
+    @model_validator(mode="after")
+    def _one_selector(self) -> RepinChange:
+        selectors = (
+            int(bool(self.targets)) + int(self.all_stale) + int(self.from_upstream is not None)
+        )
+        if selectors != 1:
+            raise ValueError(
+                "a repin change requires exactly one of targets, all_stale, or from_upstream"
+            )
+        if self.allow_value_changed and not self.targets:
+            raise ValueError("allow_value_changed=True requires explicit unambiguous Claim targets")
+        return self
+
+
 class AboutChange(_StrictWriteModel):
     """Link a workspace section ``about`` Subjects: a note, never a Claim (D-R12).
 
@@ -1371,7 +1437,7 @@ class AboutChange(_StrictWriteModel):
 
 
 Change = Annotated[
-    CreateChange | SetChange | AddChange | RetireChange | RebindChange | AboutChange,
+    CreateChange | SetChange | AddChange | RetireChange | RebindChange | RepinChange | AboutChange,
     Field(discriminator="op"),
 ]
 
@@ -1628,6 +1694,14 @@ class WriteRequest(_WriteRequestBase):
         max_length=500,
         exclude_if=_omit_empty,
         description="Writer-side acknowledgement of edits whose local file CAS succeeded.",
+    )
+    workspace_observation: dict[str, Any] | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description=(
+            "Client-side workspace citation observation (playbill-next-workspace-observation-v1) "
+            "used to verify affected workspace citations for repin changes in this write."
+        ),
     )
 
     @model_validator(mode="after")
@@ -1961,6 +2035,14 @@ class WriteOutcome(_StrictWriteModel):
         ),
     )
     refusal: WriteRefusal | None = Field(default=None, exclude_if=_omit_none)
+    required_workspace_sources: tuple[str, ...] = Field(
+        default=(),
+        exclude_if=_omit_empty,
+        description=(
+            "Workspace source IDs that must be observed and supplied in workspace_observation "
+            "when this write includes repin changes affecting workspace-cited Claims."
+        ),
+    )
     next: str | None = Field(default=None, exclude_if=_omit_none)
     # Display only, never serialized: the workspace catalog's file names to their
     # paths, as the client's workspace write read it, so text names a note's or
@@ -2043,6 +2125,7 @@ __all__ = [
     "MAX_REBIND_FROM_CAPTURE",
     "MAX_WRITE_EVIDENCE_ITEMS",
     "RebindChange",
+    "RepinChange",
     "RetireChange",
     "SelfEvidence",
     "SetChange",
