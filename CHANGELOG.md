@@ -51,45 +51,57 @@ the project's own state instance.
   in `cruxible orient` and `cruxible skills install` for direct `rg`/`grep`
   lookup without dumping whole files into agent context.
 - **Same-write Subject creation and Note linking:** `AboutChange.subjects`,
-  `NoteAuthoringPayload.about_creations`, and `World.write` (`w.note(...)`)
-  now link newly created minted or keyed Subjects to a Note in one atomic
-  write, including Subjects referenced only by a Note.
-- **Python automation authoring builders and top-level SDK exports:** added
-  `cx.change_set(...)` with `.contract(...)` and `.capability(...)` builders,
-  lazy top-level `cruxible_client` exports for automation authoring inputs, and
-  discoverability pointers (`cx.world()`, `cx.change_set()`, `cx.attest()`,
-  `cx.rebind()`) across `World.describe()` and `world.pyi`.
+  `NoteAuthoringPayload.about_creations`, and `tx.note(...)` now link newly
+  created minted or keyed Subjects to a Note in one atomic write, including
+  Subjects referenced only by a Note.
+- **Typed `Subject` models, `cite()`, atomic `cx.tx`, and `.cruxible/schema.py`
+  stubs:** added plain typed `Subject` subclasses (`Ref[K]`, `ref`,
+  `Field(..., contracts=)` with unversioned contract validation, optional scalar
+  defaults, and parent `kind` inheritance), plain-value `cx.get` and `cx.list`
+  reads, the unified `cite()` evidence constructor (including
+  `FileEvidence(whole=True)` preserving live `WorkspaceSourceSpec` and automatic
+  CAS snapshotting for external paths), atomic `with cx.tx(because=...) as tx:`
+  writes (`tx.schema`, `tx.put`, `tx.update`, `tx.retire`, `tx.note`, batched
+  `tx.rebind` with `claims_rebound` accounting, additive `RepinChange` +
+  `tx.repin` with `claims_repinned` / `WriteRequest.workspace_observation` /
+  `WriteOutcome.required_workspace_sources`, and `tx.stage` for single-tx
+  automation registration and succession), pure `ChangeSetDraft.merge()`, and
+  generated `.cruxible/schema.py` stubs with `*Patch` and `*Row` `TypedDict`s
+  (with collision prevention).
 - **Bounded recursive `**` globs in `workspace.files@1`:** added strictly
   no-follow NFA traversal with `MAX_GLOB_DEPTH = 32`, global scan bounds,
   protected-path exclusions, per-file invocation receipts, and root-binding
   containment checks across runs.
-- **Safe classified batch-repin (`cx.repin` / `cruxible repin`):** added a
-  governed batch-repin verb across service, HTTP route, SDK, and CLI that
-  classifies upstream changes against exact pinned historical Claim revisions
-  (meaning and value, including enum member semantics, role, qualifier, and
-  effective intervals), enforces per-Claim eligibility and `based-on`-only pin
-  updates, checks each repinned Claim's own evidence and version-bound
-  attestation support without silent rebinds, and traverses indexed reverse
-  `based-on` edges in topological order with diamond deduplication, cycle
-  refusal, and a 500-change atomic limit.
+- **Safe classified batch-repin (`cx.repin` / `tx.repin` / `cruxible repin`):**
+  added a governed batch-repin verb across service, HTTP route, SDK (standalone
+  and inside atomic `cx.tx`), and CLI that classifies upstream changes against
+  exact pinned historical Claim revisions (meaning and value, including enum
+  member semantics, role, qualifier, and effective intervals), enforces
+  per-Claim eligibility and `based-on`-only pin updates, checks each repinned
+  Claim's own evidence and version-bound attestation support without silent
+  rebinds, and traverses indexed reverse `based-on` edges in topological order
+  with diamond deduplication, cycle refusal, and a 500-change atomic limit.
 - **Typed `FileEvidence` selector factories and multi-citation writes:** added
   `FileEvidence.from_lines(path, start, end)` and
   `FileEvidence.from_anchor(path, quote)` with static constructor overloads so
   bare `FileEvidence(file=...)` fails type checking, and allowed passing a
   sequence of independent primary citations (`evidence=[...]`) in one write.
 - **End-to-end single-valued `list<T>` collection Claims:** extended
-  `ClaimValue`, `.cruxible/world.pyi`, `World` writes, batched `WriteChange`,
+  `ClaimValue`, `.cruxible/schema.py`, `cx.tx` writes, batched `WriteChange`,
   and schema-aware CLI `set` to carry typed collection literals while refusing
   lists on scalar `cardinality="one"` fields, preserving `cardinality="many"`
   expansion, and keeping ordinary strings starting with `[` as strings.
-- **Declarative pipelines, unified single-pass preview, and governed automation
-  succession:** added `cx.pipeline(...)`, `cx.file_input(...)`,
-  `cx.source_input(...)`, `cx.state_input(...)`, `ChangeSetDraft.preview()`,
+- **Declarative pipelines, `fn=` inference, `pipe.test()`, and governed
+  automation succession:** added `cx.pipeline(..., fn=...)` with non-evaluating
+  AST and module-scoped output inference (`ForwardRef`, `Field(predicate=...)`,
+  `Sequence[PipelineTarget]`), local dry-run testing via `pipe.test()` with JSON
+  row validation against contracts, `cx.file_input(...)`, `cx.source_input(...)`,
+  `cx.state_input(..., model=..., field=...)`, `tx.stage(...)` with stale-preview
+  guards and `mandate="none"` retirement, `ChangeSetDraft.preview()`,
   `cx.automation(name).succeed(...)`, and Mandate renewal across the SDK and
-  server, synthesizing Contracts, CaptureContracts, pure Capabilities,
-  refusals, ClaimType evidence rules, and Procedures pinned to one accepted
-  coordinate with single-pass local plus daemon preflight and atomic Line
-  carry-over.
+  server, synthesizing Contracts, CaptureContracts, pure Capabilities, refusals,
+  ClaimType evidence rules, and Procedures pinned to one accepted coordinate
+  with single-pass local plus daemon preflight and atomic Line carry-over.
 - **Atomic grouped-target `ClaimsStep` and multi-output pipelines (compiler
   revision 77, graph format 9):** extended `ClaimsNode` and `ClaimsStep` with
   named target `groups` expanded into one atomic terminal delivery under one
@@ -115,9 +127,46 @@ the project's own state instance.
   wired governed source captures and direct `capture<K>` inputs into Procedure
   and Line admission, and enabled data-only baseline Claim updates via
   `state_input` without rebuilding or re-approving pipelines.
+- **Single-WAL temporal MVCC projection database and schema v44 interning:**
+  consolidated per-generation projection snapshots into one WAL-backed temporal
+  MVCC SQLite database with `WITHOUT ROWID` tables, partial literal storage, and
+  alias-only vocabulary interning.
+- **v4 shared Python runtime seal and provider environment GC:** adopted the v4
+  shared Python runtime seal in core with operator-reload venv symlink
+  preservation, loader closure checks, and V2/V3 verification, plus safe
+  mark-sweep GC for provider environments and custody with in-flight environment
+  pinning and bounded settlement cleanup.
+- **CLI discovery, flags, and batch read additions:** added `cruxible line
+  list`, grouped root `cruxible --help` sections, CLI command aliases and inline
+  JSON input support, `provider publish --yes --json`,
+  `GetBatchRequest.allow_missing`, and ISO/UTC timestamps with millisecond
+  latency on daemon HTTP access logs.
+- **Floor ripgrep ignore and payload bounds:** added floor `.ignore`
+  generation, a retained-citation cap, and physical string byte bounds.
 
 ### Changed
 
+- **Primary `cruxible_client` surface tightened to 18 exports:** moved low-level
+  authoring, DAG, source, signing, and contract APIs (including
+  `ChangeSetDraft`, `cx.change_set(...)` builders, and procedure sequence
+  helpers) to `cruxible_client.advanced`, leaving 15 lazy primary exports plus
+  `advanced`, `contracts`, and `errors` at top level. Replaced the long SDK
+  README with a compact one-page guide in `packages/cruxible-client/README.md`
+  and moved the legacy reference to `docs/advanced-sdk.md`. Note: bounded
+  read-only `cx.sql` is deferred to `0.7.1` due to SQLite `set_authorizer`
+  CTE/`TEMP VIEW` ambiguity.
+- **Unified automation authoring on `cx.pipeline` and `tx.stage`:** replaced
+  separate gate and pipeline registration flows with `cx.pipeline(...)` plus
+  `tx.stage(...)` inside atomic `cx.tx`, keeping `GateOutcome` and `decline()`.
+- **`cruxible proposal list` defaults to open proposals:** lists only open
+  proposals by default and accepts `--all` to include closed proposals.
+- **Storage, ledger, and proposal-review compaction:** compacted finished
+  authoring-intent receipts with tightened draft TTL (keeping wire validity),
+  retired withdrawn and rejected candidate files to compact locators (checking
+  shared proposals under the review lock), lowered `LEDGER_COMPACTION_STRIDE` to
+  16, bounded SQLite WAL sizes with `DisposableState` worker DB checkpointing,
+  and deduplicated detailed `ProposalReview` member payloads (including explicit
+  create/delete dispositions and redaction notices).
 - **Compact `cruxible proposal review --json` and `readmit --json` by default:** default JSON
   reviews now omit full change lists, summary groups, and expanded blast
   radius (cutting typical multi-ClaimType succession reviews by >90%) while
@@ -131,8 +180,9 @@ the project's own state instance.
   files and shared references into command-minimal, schema-independent
   governance pointers built around `cruxible orient`, `cruxible next`,
   `.cruxible/floor/`, the typed Python SDK (`cruxible python`,
-  `.cruxible/world.pyi`), and grepping the bundled `Docs:` folder, and
-  refreshed `plugins/cruxible/` mirrors.
+  `.cruxible/schema.py`), ephemeral independent reviewer + compact paged
+  `--json --include-changes` workflows, and grepping the bundled `Docs:` folder,
+  and refreshed `plugins/cruxible/` mirrors.
 - **Inspect-first `next` repairs for `claim_dependency_stale`:** prioritized
   read/inspect repairs before re-pinning and ensured many-valued Claim repair
   commands emit unambiguous 12-hex `CLM-` handles.
@@ -140,31 +190,79 @@ the project's own state instance.
   accumulating citations across sources and now emits a
   `CitationsRetainedWarning` (`cruxible.write.citations_retained`) naming
   retained citations and an accurate `rebind` command.
-- **Compact MCP payloads, `WriteOutcome`, and `world.pyi` stubs:** compacted
+- **Compact MCP payloads, `WriteOutcome`, and `schema.py` stubs:** compacted
   MCP `content[0].text` and `structuredContent` across `orient`, `get`, `next`,
   `write`, `query`, and default tools (grouping `citation_source_unobserved`,
   compacting multi-source `stale_inputs`, and hoisting drifted `field_ref`),
-  compacted bulk `WriteOutcome` text, extracted static stub types into
-  `cruxible_client.authoring.world_stub_bases`, and added a `Cruxible.connect()`
-  quickstart header to `world.pyi`.
+  compacted bulk `WriteOutcome` text, updated `cruxible stub` help text, and
+  generated concise typed `.cruxible/schema.py` stubs directly from accepted
+  ClaimTypes.
 - **Faster CLI startup and daemon discovery reads:** deferred heavy contract
   and CLI imports and split thin read/backlinks command modules (cutting
-  `--help` and read/write CLI cold starts by roughly 5x to 9x), scoped
+  `--help` and read/write CLI cold starts by roughly 5x to 9x), eliminated
+  duplicate `GET /version` probes in the CLI and `cruxible python`, scoped
   discovery reads to one projection bind with per-coordinate `QueryVocabulary`
-  caching, and added a 1-line filter hint when `cruxible query` output is
+  caching, switched SDK ClaimType lookups to bounded keyed/batched reads with
+  accepted-predicate and per-write source caches (avoiding orient scans and 404
+  storms), and added a 1-line filter hint when `cruxible query` output is
   truncated.
 - **Lower default projection retention:** lowered default retained projection
   generations to 8 with hardened live eviction.
 - **0.7.0 skills, plugin, and agent docs refresh:** updated all five core
   skills (`survey`, `create-state`, `automate-state`, `adopt-kit`,
   `review-state`), `plugins/cruxible/` mirrors, `docs/for-ai-agents.md`,
-  `docs/documents-and-notes.md`, `docs/evolving-your-vocabulary.md`, and
-  `docs/kits.md` to adopt the `0.7.0` primary paths (`source add`, `backlinks
-  --file`, `get --detail dependents`, `changes/INDEX`, `cruxible python
-  --check`).
+  `docs/documents-and-notes.md`, `docs/evolving-your-vocabulary.md`,
+  `docs/lines-and-automation.md`, and `docs/kits.md` to adopt the `0.7.0`
+  primary paths (`source add`, `backlinks --file`, `get --detail dependents`,
+  `changes/INDEX`, `cruxible python --check`, `cx.tx`, and `cx.pipeline`).
+
+### Removed
+
+- **Legacy `World` / `.cruxible/world.pyi` Python authoring surface (breaking):**
+  removed `cx.world()`, `World`, and `.cruxible/world.pyi` generation in favor
+  of plain typed `Subject` models, `.cruxible/schema.py`, atomic
+  `cx.tx(because=...)`, and plain-value `cx.get` / `cx.list`. Low-level APIs
+  remain available under `cruxible_client.advanced`.
+- **Interim `@cx.gate` decorator:** removed during `0.7.0` development after
+  unifying gate and pipeline authoring onto `cx.pipeline(...)` and
+  `tx.stage(...)` (`GateOutcome` and `decline()` remain unchanged).
 
 ### Fixed
 
+- **HTTP 409 conflict mapping for stale proposals:** mapped `ProposalStale` and
+  `ProposalReadmitRefused` to HTTP 409 before `ProposalAdmissionError` so
+  clients distinguish stale-head conflicts from malformed proposals.
+- **Concurrent automation definition guards and `Tx` `Ref` safety:** guarded
+  concurrent automation definitions across plan, submit, activate, and
+  recompile; bound pending `Ref` handles to their owning `Tx` and preserved
+  positional minted `Ref` resolution across key restatements; enforced 280-char
+  single-line `because=` validation with staged `_docs` rollback; and hardened
+  Line option scoping, socket identity checks, and succession options.
+- **`RepinChange`, `rebind`, and citation edge cases:** hardened `RepinChange`
+  union topological planning, `explicit_origins` refusal indices, repin outcome
+  reads, and O(1) `served_claim_value` formatting; flattened tuple
+  `SnapshotEvidence` in dry-run writes and rebind keys; fixed mixed snapshot and
+  foreign-source citation CAS resolution during `dry_run` while keeping dry-run
+  CAS reads side-effect-free; fixed whole-file drift, two-root cache keys, and
+  rebind parsing; pointed cross-origin `rebind` repair hints to
+  `tx.update(..., cite=...)`; and added `Field(contracts=)` repair hints to
+  `ClaimTypeEvidenceRulesRequired`.
+- **`cardinality="many"` extraction and `state_input` validation:** supported
+  `cardinality="many"` list extraction in `extract` and `claims_terminal` while
+  keeping scalar extraction strict and computing list absence from full
+  enumeration; validated canonical `state_input` subject IDs and accepted
+  compact `QuerySpecInput` envelopes.
+- **MVCC projection isolation and scale hardening:** eliminated `LEFT JOIN`
+  materializations and connection-pool churn for O(delta) scale, prevented
+  spurious MVCC trust invalidation under concurrent read and write, fixed
+  isolation, eviction locking, stamp drift, digest seek, and writer exit
+  cleanup, and wrapped corrupt-DB bind errors cleanly.
+- **Retired authoring origins and macOS Seatbelt compatibility:** allowed
+  `lowering_origin` to resolve retired superseded authoring origins, and added
+  a Darwin `libproc` fallback when macOS Seatbelt denies setuid `ps`.
+- **Offline `provider publish --find-links`:** passed `--no-index` on offline
+  `provider publish --find-links` calls so isolated installs do not probe remote
+  package indexes.
 - **Click 8.0-8.3 compatibility:** avoided runtime subscripting of
   `click.Choice[str]` in CLI option definitions so Click 8.0-8.3 imports
   cleanly without `TypeError`.
@@ -213,13 +311,11 @@ the project's own state instance.
   knowable target-compatible locked closure of missing wheels in one refusal,
   and CI provisions the full locked wheelhouse via
   `scripts/provision_provider_wheelhouse.py`.
-- **Canonical Subject handle round-trips and blank-workspace notes:** accepted
-  `WorldSubjectEdit` symmetrically with `WorldNewSubject` and `SubjectRef` in
-  setters, composite keys, and `w.note(about=[...])`, canonicalized Subject
-  reference lookups and equality across handle spellings, and enabled explicit
-  root-heading scaffolding on missing or empty Markdown files for `w.note` /
-  `w.section` while preserving misspelled-heading typo refusals on populated
-  documents.
+- **Canonical Subject reference equality and blank-workspace notes:**
+  canonicalized Subject reference lookups and equality across handle spellings,
+  and enabled explicit root-heading scaffolding on missing or empty Markdown
+  files for notes and sections while preserving misspelled-heading typo refusals
+  on populated documents.
 - **CLI and authoring parity fixes:** resolved unique abbreviated `AIT-`
   intent prefixes in `authoring submit`, preflighted `--signer-key` custody and
   principal match before side effects in `principal add`, accepted
