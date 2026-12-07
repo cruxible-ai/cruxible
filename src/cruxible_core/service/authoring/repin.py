@@ -269,6 +269,8 @@ class _RepinPlan:
     eligible: dict[str, _PlannedRepin] = field(default_factory=dict)
     blocked: dict[str, RepinBlockedClaim] = field(default_factory=dict)
     explicit_claim_ids: set[str] = field(default_factory=set)
+    #: Earliest input change index that explicitly targeted each Claim ID (multi-entry write mode).
+    explicit_origins: dict[str, int] = field(default_factory=dict)
     upstream_filter_id: str | None = None
     strict_whole_subject_refusal: bool = False
     #: First input change index that selected or propagated each Claim ID (multi-entry write mode).
@@ -1777,6 +1779,8 @@ class _RepinPlanner:
                 if CLAIM_FULL_RE.fullmatch(bare) or CLAIM_PREFIX_RE.fullmatch(bare):
                     cid = self._resolve_claim_prefix(raw_target, field_path=fp)
                     plan.explicit_claim_ids.add(cid)
+                    if change_index is not None:
+                        plan.explicit_origins.setdefault(cid, change_index)
                     if req.allow_value_changed:
                         allow_value_changed_claims.add(cid)
                     if change_index is not None:
@@ -1807,6 +1811,8 @@ class _RepinPlanner:
                     if len(slot_claims) == 1 or info.claim_type.cardinality == "one":
                         for cid in slot_claims:
                             plan.explicit_claim_ids.add(cid)
+                            if change_index is not None:
+                                plan.explicit_origins.setdefault(cid, change_index)
                             if req.allow_value_changed:
                                 allow_value_changed_claims.add(cid)
                             if change_index is not None:
@@ -3003,7 +3009,9 @@ def plan_repins_for_write(
             f"cruxible.repin.{first.reason}",
             first.message,
             repair_line=first.repair,
-            change=plan.claim_origins.get(first.claim, first_change),
+            change=plan.explicit_origins.get(
+                first.claim, plan.claim_origins.get(first.claim, first_change)
+            ),
         )
 
     for entry_idx in sorted(plan.strict_whole_subject_entries):

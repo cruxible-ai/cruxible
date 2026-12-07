@@ -10,6 +10,7 @@ approval policy.
 
 from __future__ import annotations
 
+import secrets
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
@@ -148,12 +149,32 @@ class TxReceipt:
         return self.summary()
 
 
+def _assert_ref_owned(ref_obj: Ref[Any], *, owner_tx_id: str | None) -> None:
+    """Reject unresolved pending ``Ref`` values created by another transaction."""
+    if ref_obj._pending_key is None and ref_obj._target is None:
+        return
+    if owner_tx_id is None or ref_obj._owner_tx_id != owner_tx_id:
+        raise ValueError(
+            f"pending Ref {ref_obj!r} belongs to another or uncommitted transaction; "
+            "commit that transaction first before referencing it here."
+        )
+
+
+def _assert_refs_owned_in_value(value: Any, *, owner_tx_id: str) -> None:
+    if isinstance(value, Ref):
+        _assert_ref_owned(value, owner_tx_id=owner_tx_id)
+    elif isinstance(value, list):
+        for item in value:
+            _assert_refs_owned_in_value(item, owner_tx_id=owner_tx_id)
+
+
 def _normalize_based_on(
     value: Any,
     *,
     pending_refs: Mapping[str, CreatedSubject],
     created_labels: Mapping[tuple[str, str], str] | None = None,
     active_labels: Collection[str] = (),
+    owner_tx_id: str | None = None,
 ) -> tuple[Any, ...] | None:
     if value is None:
         return None
@@ -179,6 +200,7 @@ def _normalize_based_on(
             and isinstance(item[1], str)
         ):
             ref_obj, field_name = item
+            _assert_ref_owned(ref_obj, owner_tx_id=owner_tx_id)
             if (
                 ref_obj._target is not None
                 and isinstance(ref_obj._target, CreatedSubject)
@@ -192,6 +214,7 @@ def _normalize_based_on(
             else:
                 out.append(f"{ref_obj.canonical}#{field_name}")
         elif isinstance(item, Ref):
+            _assert_ref_owned(item, owner_tx_id=owner_tx_id)
             if item._pending_key is not None and item._pending_key in pending_refs:
                 raise ValueError(
                     "based_on needs a Claim id or 'kind/id#field' slot, "
@@ -484,6 +507,7 @@ class Tx:
         self._sources: list[WriteSourceRegistration] = []
         self._pipelines: list[str] = []
         self._staged_pipelines: list[tuple[Any, AcceptedCoordinate]] = []
+        self._tx_id = secrets.token_hex(8)
         self._label_counter = 0
         self._active_labels: set[str] = set()
         self._created_labels: dict[tuple[str, str], str] = {}
@@ -539,7 +563,9 @@ class Tx:
         self,
         start_len: int,
         *,
+        docs_len: int | None = None,
         minted_len: int | None = None,
+        active_labels_snapshot: set[str] | None = None,
         created_snapshot: dict[tuple[str, str], str] | None = None,
         freshly_snapshot: set[tuple[str, str]] | None = None,
         pending_snapshot: dict[str, CreatedSubject] | None = None,
@@ -550,8 +576,12 @@ class Tx:
                 self._ensure_claim_because()
             except TxRefusalError:
                 del self._changes[start_len:]
+                if docs_len is not None:
+                    del self._docs[docs_len:]
                 if minted_len is not None:
                     del self._minted_ref_objects[minted_len:]
+                if active_labels_snapshot is not None:
+                    self._active_labels = active_labels_snapshot
                 if created_snapshot is not None:
                     self._created_labels = created_snapshot
                 if freshly_snapshot is not None:
@@ -768,6 +798,7 @@ class Tx:
 
     def _wire_value(self, info: SubjectFieldInfo, value: Any) -> Any:
         if isinstance(value, Ref):
+            _assert_ref_owned(value, owner_tx_id=self._tx_id)
             if (
                 value._target is not None
                 and isinstance(value._target, CreatedSubject)
@@ -835,7 +866,9 @@ class Tx:
         """Create or replace all fields of a typed ``Subject`` record; returns typed ``Ref[S]``."""
         self._ensure_open()
         start_len = len(self._changes)
+        docs_len = len(self._docs)
         minted_len = len(self._minted_ref_objects)
+        active_labels_snapshot = set(self._active_labels)
         created_snapshot = dict(self._created_labels)
         freshly_snapshot = set(self._freshly_created)
         pending_snapshot = dict(self._pending_refs)
@@ -845,6 +878,8 @@ class Tx:
         model = type(record)
         kind = model.subject_kind()
         fields = model.subject_fields()
+        for fname in fields:
+            _assert_refs_owned_in_value(getattr(record, fname), owner_tx_id=self._tx_id)
         key_infos = model.key_fields()
         kind_info = self._kind_info(kind)
         evidence = self._resolve_evidence(cite)
@@ -853,6 +888,7 @@ class Tx:
             pending_refs=self._pending_refs,
             created_labels=self._created_labels,
             active_labels=self._active_labels,
+            owner_tx_id=self._tx_id,
         )
 
         target: SubjectTarget
@@ -883,11 +919,15 @@ class Tx:
             skip_key_preds = {kf.predicate for kf in key_infos}
             if existing_sid is not None:
                 self._created_labels[(kind, existing_sid)] = label
-                returned_ref = Ref(kind, existing_sid, target=created_target)
+                returned_ref = Ref(
+                    kind, existing_sid, target=created_target, owner_tx_id=self._tx_id
+                )
                 self._minted_ref_objects.append((label, returned_ref))
             else:
                 self._pending_refs[label] = created_target
-                returned_ref = Ref(kind, label, pending_key=label, target=created_target)
+                returned_ref = Ref(
+                    kind, label, pending_key=label, target=created_target, owner_tx_id=self._tx_id
+                )
                 self._minted_ref_objects.append((label, returned_ref))
         elif resolved_sid is not None:
             is_minted = model.minted or (kind_info is not None and kind_info.rule == "minted")
@@ -917,13 +957,18 @@ class Tx:
                     self._created_labels[(kind, existing_sid)] = label
                 target = created_target
                 skip_key_preds.add(key_pred)
-                returned_ref = Ref(kind, existing_sid or resolved_sid, target=created_target)
+                returned_ref = Ref(
+                    kind,
+                    existing_sid or resolved_sid,
+                    target=created_target,
+                    owner_tx_id=self._tx_id,
+                )
                 self._minted_ref_objects.append((label, returned_ref))
             elif (kind, resolved_sid) in self._created_labels:
                 existing_sid = self._resolve_existing_subject_id(kind, resolved_sid, ())
                 label = self._created_labels[(kind, resolved_sid)]
                 target = CreatedSubject(created=label)
-                returned_ref = Ref(kind, resolved_sid, target=target)
+                returned_ref = Ref(kind, resolved_sid, target=target, owner_tx_id=self._tx_id)
                 self._minted_ref_objects.append((label, returned_ref))
             else:
                 existing_sid = self._resolve_existing_subject_id(kind, resolved_sid, ())
@@ -940,7 +985,9 @@ class Tx:
                 if existing_sid is None:
                     self._freshly_created.add((kind, resolved_sid))
                 target = created_target
-                returned_ref = Ref(kind, resolved_sid, target=created_target)
+                returned_ref = Ref(
+                    kind, resolved_sid, target=created_target, owner_tx_id=self._tx_id
+                )
                 self._minted_ref_objects.append((label, returned_ref))
         else:
             label = self._next_label(kind)
@@ -948,7 +995,9 @@ class Tx:
             created_target = CreatedSubject(created=label)
             self._pending_refs[label] = created_target
             target = created_target
-            returned_ref = Ref(kind, label, pending_key=label, target=created_target)
+            returned_ref = Ref(
+                kind, label, pending_key=label, target=created_target, owner_tx_id=self._tx_id
+            )
             self._minted_ref_objects.append((label, returned_ref))
 
         reconcile_sid = existing_sid
@@ -991,7 +1040,9 @@ class Tx:
             )
         self._ensure_claim_because_for_new_changes(
             start_len,
+            docs_len=docs_len,
             minted_len=minted_len,
+            active_labels_snapshot=active_labels_snapshot,
             created_snapshot=created_snapshot,
             freshly_snapshot=freshly_snapshot,
             pending_snapshot=pending_snapshot,
@@ -1014,6 +1065,8 @@ class Tx:
         """Partially patch only the supplied fields on an existing (or same-tx) Subject."""
         self._ensure_open()
         start_len = len(self._changes)
+        docs_len = len(self._docs)
+        active_labels_snapshot = set(self._active_labels)
         if not (isinstance(model, type) and issubclass(model, Subject) and model is not Subject):
             raise TypeError(f"tx.update() expects a Subject subclass, got {model!r}")
         merged: dict[str, Any] = {}
@@ -1029,7 +1082,11 @@ class Tx:
         if unknown:
             names = ", ".join(sorted(unknown))
             raise TypeError(f"{model.__name__} has no field(s): {names}")
+        for fv in merged.values():
+            _assert_refs_owned_in_value(fv, owner_tx_id=self._tx_id)
 
+        if isinstance(subject_id, Ref):
+            _assert_ref_owned(subject_id, owner_tx_id=self._tx_id)
         if (
             isinstance(subject_id, Ref)
             and subject_id._target is not None
@@ -1059,6 +1116,7 @@ class Tx:
             pending_refs=self._pending_refs,
             created_labels=self._created_labels,
             active_labels=self._active_labels,
+            owner_tx_id=self._tx_id,
         )
 
         for name, raw_val in merged.items():
@@ -1096,7 +1154,11 @@ class Tx:
                         role=effective_role,
                     )
                 )
-        self._ensure_claim_because_for_new_changes(start_len)
+        self._ensure_claim_because_for_new_changes(
+            start_len,
+            docs_len=docs_len,
+            active_labels_snapshot=active_labels_snapshot,
+        )
         return out_ref
 
     def retire(
@@ -1120,6 +1182,8 @@ class Tx:
             schema_fields = model.subject_fields()
         else:
             raise TypeError(f"tx.retire() expects a Subject subclass or kind name, got {model!r}")
+        if isinstance(subject_id, Ref):
+            _assert_ref_owned(subject_id, owner_tx_id=self._tx_id)
         sid = _bare_subject_id(kind, subject_id)
         if field is None:
             self._changes.append(
@@ -1168,6 +1232,7 @@ class Tx:
             and isinstance(target[0], Ref)
             and isinstance(target[1], str)
         ):
+            _assert_ref_owned(target[0], owner_tx_id=self._tx_id)
             resolved_target = f"{target[0].canonical}#{target[1]}"
         elif isinstance(claim_attr := getattr(target, "claim", None), str):
             resolved_target = claim_attr
@@ -1328,6 +1393,7 @@ class Tx:
 
     def _wire_raw_value(self, value: Any) -> Any:
         if isinstance(value, Ref):
+            _assert_ref_owned(value, owner_tx_id=self._tx_id)
             if (
                 value._target is not None
                 and isinstance(value._target, CreatedSubject)
@@ -1355,8 +1421,15 @@ class Tx:
         create_if_absent: bool,
     ) -> Ref[Any]:
         self._ensure_open()
+        if create_key is not None:
+            for kv in create_key.values():
+                _assert_refs_owned_in_value(kv, owner_tx_id=self._tx_id)
+        for fv in fields.values():
+            _assert_refs_owned_in_value(fv, owner_tx_id=self._tx_id)
         start_len = len(self._changes)
+        docs_len = len(self._docs)
         minted_len = len(self._minted_ref_objects)
+        active_labels_snapshot = set(self._active_labels)
         created_snapshot = dict(self._created_labels)
         pending_snapshot = dict(self._pending_refs)
         label_counter = self._label_counter
@@ -1366,6 +1439,7 @@ class Tx:
             pending_refs=self._pending_refs,
             created_labels=self._created_labels,
             active_labels=self._active_labels,
+            owner_tx_id=self._tx_id,
         )
         target: SubjectTarget
         out_ref: Ref[Any]
@@ -1386,12 +1460,14 @@ class Tx:
             if subject_id:
                 sid = _bare_subject_id(kind, subject_id)
                 self._created_labels[(kind, sid)] = label
-                out_ref = Ref(kind, sid, target=created)
+                out_ref = Ref(kind, sid, target=created, owner_tx_id=self._tx_id)
                 self._pending_refs[str(out_ref)] = created
                 self._minted_ref_objects.append((label, out_ref))
             else:
                 self._pending_refs[label] = created
-                out_ref = Ref(kind, label, pending_key=label, target=created)
+                out_ref = Ref(
+                    kind, label, pending_key=label, target=created, owner_tx_id=self._tx_id
+                )
                 self._minted_ref_objects.append((label, out_ref))
         elif subject_id is None or subject_id == "":
             label = self._next_label(kind)
@@ -1399,7 +1475,7 @@ class Tx:
             created = CreatedSubject(created=label)
             self._pending_refs[label] = created
             target = created
-            out_ref = Ref(kind, label, pending_key=label, target=created)
+            out_ref = Ref(kind, label, pending_key=label, target=created, owner_tx_id=self._tx_id)
             self._minted_ref_objects.append((label, out_ref))
         else:
             sid = _bare_subject_id(kind, subject_id)
@@ -1407,7 +1483,7 @@ class Tx:
                 label = self._created_labels[(kind, sid)]
                 created = CreatedSubject(created=label)
                 target = created
-                out_ref = Ref(kind, sid, target=created)
+                out_ref = Ref(kind, sid, target=created, owner_tx_id=self._tx_id)
                 self._minted_ref_objects.append((label, out_ref))
             elif create_if_absent:
                 kind_info = self._kind_info(kind)
@@ -1425,7 +1501,7 @@ class Tx:
                     self._created_labels[(kind, sid)] = label
                     target = created
                     skip_key_preds.add(key_pred)
-                    out_ref = Ref(kind, sid, target=created)
+                    out_ref = Ref(kind, sid, target=created, owner_tx_id=self._tx_id)
                     self._pending_refs[str(out_ref)] = created
                     self._minted_ref_objects.append((label, out_ref))
                 else:
@@ -1466,7 +1542,9 @@ class Tx:
                 )
         self._ensure_claim_because_for_new_changes(
             start_len,
+            docs_len=docs_len,
             minted_len=minted_len,
+            active_labels_snapshot=active_labels_snapshot,
             created_snapshot=created_snapshot,
             pending_snapshot=pending_snapshot,
             label_counter=label_counter,
@@ -1510,6 +1588,8 @@ class Tx:
         **extra_fields: Any,
     ) -> Ref[Any]:
         """Dynamic escape hatch for partially patching untyped/generic subjects."""
+        if isinstance(subject_id, Ref):
+            _assert_ref_owned(subject_id, owner_tx_id=self._tx_id)
         sid = _bare_subject_id(kind, subject_id)
         merged = {**(dict(fields) if fields else {}), **extra_fields}
         return self._write_raw(
@@ -1591,12 +1671,15 @@ class Tx:
         targets: list[str | CreatedSubject] = []
         for item in about:
             if isinstance(item, Ref):
+                _assert_ref_owned(item, owner_tx_id=self._tx_id)
                 if (
                     item._target is not None
                     and isinstance(item._target, CreatedSubject)
                     and item._target.created in self._active_labels
                 ):
                     targets.append(item._target)
+                elif item._pending_key is not None and item._pending_key in self._pending_refs:
+                    targets.append(self._pending_refs[item._pending_key])
                 else:
                     pending = self._pending_refs.get(str(item))
                     targets.append(pending if pending is not None else str(item))
@@ -1717,12 +1800,18 @@ class Tx:
     def _resolve_minted_refs(self, outcome: WriteOutcome) -> None:
         if not self._minted_ref_objects:
             return
-        create_reqs = [ch for ch in self._changes if isinstance(ch, CreateChange)]
-        create_outs = [ch for ch in outcome.changes if ch.op == "create"]
+        non_exp_reqs = [
+            ch for ch in self._changes if not isinstance(ch, RebindChange | RepinChange)
+        ]
+        non_exp_outs = [ch for ch in outcome.changes if ch.op not in ("rebind", "repin")]
         by_label: dict[str, str] = {}
-        if len(create_reqs) == len(create_outs):
-            for ch_req, ch_out in zip(create_reqs, create_outs, strict=True):
-                if ch_out.subject is not None:
+        if len(non_exp_reqs) == len(non_exp_outs):
+            for ch_req, ch_out in zip(non_exp_reqs, non_exp_outs, strict=True):
+                if (
+                    isinstance(ch_req, CreateChange)
+                    and ch_out.op == "create"
+                    and ch_out.subject is not None
+                ):
                     by_label[ch_req.label] = ch_out.subject
         for label, ref_obj in self._minted_ref_objects:
             assigned = by_label.get(label)
@@ -1732,6 +1821,7 @@ class Tx:
                 object.__setattr__(ref_obj, "_id", sid)
                 object.__setattr__(ref_obj, "_pending_key", None)
                 object.__setattr__(ref_obj, "_target", None)
+                object.__setattr__(ref_obj, "_owner_tx_id", None)
 
 
 def _map_status(wire_status: str) -> TxStatus:

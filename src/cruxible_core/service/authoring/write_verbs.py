@@ -928,6 +928,10 @@ class _Plan:
     definition_members: list[AuthoringChangeSetMember] = field(default_factory=list)
     #: Active repin planners created during this write (reused during lowering).
     repin_planners: list[Any] = field(default_factory=list)
+    #: Automation definition (label, path) pairs authored in this write for race guards.
+    automation_definition_paths: list[tuple[str, str]] = field(default_factory=list)
+    #: Procedure names that already existed at ``read_at`` (pinned via reference expectations).
+    existing_procedure_names: set[str] = field(default_factory=set)
 
 
 class _Planner:
@@ -2744,60 +2748,38 @@ class _Planner:
                 repair="Fix the invalid definition member in definitions",
             ) from exc
         assert isinstance(lowered_set, ChangeSetAuthoringPayload)
-        if self.read_at.git_oid != self.head.git_oid:
-            from cruxible_client.contracts.authoring.models import (
-                LineAuthoringPayload,
-                ProcedureAuthoringPayload,
-                ProcedureMandateAuthoringPayload,
-                TriggerAuthoringPayload,
-            )
-            from cruxible_client.contracts.procedure_mandates import procedure_mandate_path
+        checked_paths = automation_definition_paths(lowered_set.members)
+        if checked_paths:
+            self.plan.automation_definition_paths.extend(checked_paths)
+            from cruxible_client.contracts.authoring.models import ProcedureAuthoringPayload
             from cruxible_client.contracts.procedures.artifacts import procedure_path
-            from cruxible_client.contracts.procedures.line_specs import line_spec_path
-            from cruxible_client.contracts.triggers import trigger_path
 
-            checked_paths: list[tuple[str, str]] = []
             for member in lowered_set.members:
                 if isinstance(member, ProcedureAuthoringPayload):
-                    defn = member.definition
-                    if isinstance(defn, Mapping):
-                        raw_ident = defn.get("identity")
-                        pname = defn.get("name") or (
-                            raw_ident.get("name") if isinstance(raw_ident, Mapping) else None
-                        )
-                    else:
-                        pname = getattr(defn, "name", None) or getattr(
-                            getattr(defn, "identity", None), "name", None
-                        )
-                    if isinstance(pname, str):
-                        checked_paths.append((f"Procedure:{pname}", procedure_path(pname)))
-                elif isinstance(member, LineAuthoringPayload):
-                    checked_paths.append((f"Line:{member.name}", line_spec_path(member.name)))
-                elif isinstance(member, ProcedureMandateAuthoringPayload):
-                    checked_paths.append(
-                        (
-                            f"ProcedureMandate:{member.name}",
-                            procedure_mandate_path(member.name),
-                        )
+                    name_and_field = _procedure_member_name_and_field(member)
+                    if name_and_field is not None:
+                        pname, _field = name_and_field
+                        if (
+                            self.instance.blob_at(self.read_at.git_oid, procedure_path(pname))
+                            is not None
+                        ):
+                            self.plan.existing_procedure_names.add(pname)
+            if self.read_at.git_oid != self.head.git_oid:
+                moved = automation_definition_moved(
+                    self.instance,
+                    read_at=self.read_at,
+                    head=self.head,
+                    paths=checked_paths,
+                    read_seq=self.read_sequence(),
+                )
+                if moved is not None:
+                    label, seq, actor = moved
+                    raise _refuse(
+                        "cruxible.write.slot_changed",
+                        f"{label} changed after your read: revised in generation {seq} by {actor}",
+                        field_path="$.definitions",
+                        repair="Re-read the definition and rebuild against the new head",
                     )
-                elif isinstance(member, TriggerAuthoringPayload):
-                    checked_paths.append((f"Trigger:{member.name}", trigger_path(member.name)))
-            if checked_paths:
-                read_seq = self.read_sequence()
-                with self.instance.accepted_history_reader(
-                    at=AcceptedCoordinate.from_internal(self.head)
-                ) as history:
-                    for label, art_path in checked_paths:
-                        location = history.latest_member(art_path)
-                        if location is not None and location.sequence > read_seq:
-                            actor = history.generation(location.sequence).actor_id
-                            raise _refuse(
-                                "cruxible.write.slot_changed",
-                                f"{label} changed after your read: revised in generation "
-                                f"{location.sequence} by {actor or 'unknown'}",
-                                field_path="$.definitions",
-                                repair="Re-read the definition and rebuild against the new head",
-                            )
         self.plan.definition_members.extend(lowered_set.members)
 
         predicates = dict(self.vocabulary.predicates)
@@ -5530,8 +5512,9 @@ class _Planner:
                     key=lambda val: val.encode("ascii"),
                 )
             )
-            live = self.slot_claims(sub_path, item.predicate, item.claim.statement.qualifier)
-            raw_value = next((entry.value for entry in live if entry.claim_id == cid), None)
+            from cruxible_core.service.discovery.claim_lines import served_claim_value
+
+            raw_value = served_claim_value(item.claim.statement.object)
             shown_value = summary_value(
                 raw_value, read_whole=whole_value_read(cid, self.head.git_oid)
             )
@@ -5622,6 +5605,7 @@ def _lower(
     *,
     because: str,
     planned_at: AcceptedProjectionCoordinate,
+    read_at: AcceptedProjectionCoordinate | None = None,
     operation: str,
 ) -> _Lowered:
     """Fold the plan into one change set, filling every disposition the slot law demands.
@@ -5739,7 +5723,27 @@ def _lower(
             message.removeprefix(f"{RATIONALE_TOO_LONG}: "),
             repair=hand_edit_repair(RATIONALE_TOO_LONG, required_change=RATIONALE_TOO_LONG_REPAIR),
         )
-    repin_extra_expectations: list[AuthoringReferenceExpectation | AuthoringSlotExpectation] = []
+    extra_expectations: list[AuthoringReferenceExpectation | AuthoringSlotExpectation] = []
+    if plan.existing_procedure_names:
+        from cruxible_client.contracts.authoring.models import ProcedureAuthoringPayload
+
+        pin_coord = AcceptedCoordinate.from_internal(read_at or planned_at)
+        for position, member in enumerate(members):
+            if not isinstance(member, ProcedureAuthoringPayload):
+                continue
+            name_and_field = _procedure_member_name_and_field(member)
+            if name_and_field is None:
+                continue
+            pname, rel_field = name_and_field
+            if pname in plan.existing_procedure_names:
+                extra_expectations.append(
+                    AuthoringReferenceExpectation(
+                        payload_path=f"members[{position}].{rel_field}",
+                        artifact_kind="Procedure",
+                        address=pname,
+                        minted_coordinate=pin_coord,
+                    )
+                )
     if plan.repin_planners:
         from cruxible_core.service.authoring.repin import repin_member_expectations
 
@@ -5749,7 +5753,7 @@ def _lower(
                 continue
             planned = planned_by_index[index]
             if planned.repin_planned is not None:
-                repin_extra_expectations.extend(
+                extra_expectations.extend(
                     repin_member_expectations(
                         member,
                         planned.repin_planned,
@@ -5760,12 +5764,12 @@ def _lower(
     base_expectations = _pinned_claims(
         members, minted=set(claim_ids), planned_at=planned_at, slots=pins
     )
-    if repin_extra_expectations:
+    if extra_expectations:
         deduped: dict[
             tuple[str, str, str],
             AuthoringReferenceExpectation | AuthoringSlotExpectation,
         ] = {}
-        for exp in (*base_expectations, *repin_extra_expectations):
+        for exp in (*base_expectations, *extra_expectations):
             key = (exp.payload_path, exp.artifact_kind, exp.address)
             deduped[key] = exp
         merged_expectations: tuple[
@@ -7120,7 +7124,13 @@ def _service_write(
         # Minted before lowering: a pin on a key Claim this write's creation
         # states names that Claim's id, which derives from the operation.
         operation = AuthoringIntentCoordinator.for_instance(instance).store.mint_intent_id()
-        lowered = _lower(plan, because=request.because, planned_at=head, operation=operation)
+        lowered = _lower(
+            plan,
+            because=request.because,
+            planned_at=head,
+            read_at=read_at,
+            operation=operation,
+        )
     except RepinNeedsWorkspaceError as ws_err:
         return refuse(
             ws_err.refusal,
@@ -7145,6 +7155,26 @@ def _service_write(
         if plan.repin_planners
         else nullcontext()
     )
+    if plan.automation_definition_paths:
+        live_head = instance.accepted_coordinate()
+        moved = automation_definition_moved(
+            instance,
+            read_at=read_at,
+            head=live_head,
+            paths=plan.automation_definition_paths,
+        )
+        if moved is not None:
+            label, seq, actor = moved
+            return refuse(
+                WriteRefusal(
+                    code="cruxible.write.slot_changed",
+                    message=(
+                        f"{label} changed after your read: revised in generation {seq} by {actor}"
+                    ),
+                    field_path="$.definitions",
+                    repair="Re-read the definition and rebuild against the new head",
+                )
+            )
     if _restates_only(plan, request) and _previews_unchanged(
         coordinator, caller=caller, lowered=lowered, timestamp=timestamp, operation=operation
     ):
@@ -7170,15 +7200,39 @@ def _service_write(
         actor=caller.actor,
         payload=lowered.payload,
         canonical_timestamp=timestamp,
+        base_coordinate=(
+            AcceptedCoordinate.from_internal(head) if plan.automation_definition_paths else None
+        ),
         reference_expectations=lowered.expectations or None,
         intent_id=operation,
     )
     # This write activates what it admits, in this request: its submission is
     # handed to that activation instead of read back.
     handoff = SettlementHandoff(instance.prepared_evaluations)
+
+    def _check_automation_head(
+        evaluated_at: AcceptedProjectionCoordinate,
+        _tree: Mapping[str, bytes],
+    ) -> None:
+        if (
+            automation_definition_moved(
+                instance,
+                read_at=read_at,
+                head=evaluated_at,
+                paths=plan.automation_definition_paths,
+            )
+            is not None
+        ):
+            from cruxible_core.proposals.proposals import ProposalHeadMovedError
+
+            raise ProposalHeadMovedError("automation definition changed after read coordinate")
+
     with repin_obs_ctx, repin_planner_ctx:
         submitted = coordinator.submit(
-            view.intent.intent_id, actor=caller.actor, settlement=handoff
+            view.intent.intent_id,
+            actor=caller.actor,
+            settlement=handoff,
+            check_head=_check_automation_head if plan.automation_definition_paths else None,
         )
     intent = submitted.intent
     try:
@@ -7250,6 +7304,23 @@ def _service_write(
             cand: CandidateRecord,
             cand_tree: Mapping[str, bytes],
         ) -> None:
+            if plan.automation_definition_paths:
+                moved = automation_definition_moved(
+                    instance,
+                    read_at=read_at,
+                    head=base,
+                    paths=plan.automation_definition_paths,
+                )
+                if moved is not None:
+                    label, seq, actor = moved
+                    raise ProposalStale(
+                        proposal_id,
+                        reason="changed_since_base",
+                        detail=(
+                            f"{label} changed after your read: "
+                            f"revised in generation {seq} by {actor}"
+                        ),
+                    )
             written = frozenset(member.path for member in getattr(cand, "members", ()))
             captured_blast[0] = _write_blast_radius(
                 instance,
@@ -7350,42 +7421,45 @@ def _service_write(
                 raise
             receipt = None
         if isinstance(receipt, ProposalRecompiled):
-            # Only a Procedure's proposal recompiles to already-live; a write's names one.
-            assert receipt.proposal_id is not None
-            checked_at = instance.coordinate_for_oid(receipt.accepted_coordinate.git_oid)
-            approval = _approval(
-                instance,
-                checked_at,
-                reason="independent_approval_required",
-                minimum=1,
-                caller=caller,
-                surface=request.surface,
-                proposal_id=receipt.proposal_id,
-            )
-            recompiled_written, recompiled_blobs = _proposal_candidate_lookup(
-                instance, receipt.proposal_id, plan
-            )
-            recompiled_blast_radius = _write_blast_radius(
-                instance,
-                checked_at,
-                plan,
-                changes,
-                written_paths=recompiled_written,
-                candidate_bytes=recompiled_blobs,
-                check_slots=True,
-            )
-            return WriteOutcome(
-                status="awaiting_approval",
-                changes=changes,
-                subjects_added=subjects_added,
-                proposal=WriteProposalRef(
-                    proposal_id=receipt.proposal_id, state="awaiting_external_approval"
-                ),
-                coordinate=compact_coordinate(instance, checked_at),
-                approval=approval,
-                blast_radius=recompiled_blast_radius,
-                next=approval.approve or approval.activate,
-            )
+            if receipt.proposal_id is None and plan.automation_definition_paths:
+                receipt = None
+            else:
+                # Only a Procedure's proposal recompiles to already-live; a write's names one.
+                assert receipt.proposal_id is not None
+                checked_at = instance.coordinate_for_oid(receipt.accepted_coordinate.git_oid)
+                approval = _approval(
+                    instance,
+                    checked_at,
+                    reason="independent_approval_required",
+                    minimum=1,
+                    caller=caller,
+                    surface=request.surface,
+                    proposal_id=receipt.proposal_id,
+                )
+                recompiled_written, recompiled_blobs = _proposal_candidate_lookup(
+                    instance, receipt.proposal_id, plan
+                )
+                recompiled_blast_radius = _write_blast_radius(
+                    instance,
+                    checked_at,
+                    plan,
+                    changes,
+                    written_paths=recompiled_written,
+                    candidate_bytes=recompiled_blobs,
+                    check_slots=True,
+                )
+                return WriteOutcome(
+                    status="awaiting_approval",
+                    changes=changes,
+                    subjects_added=subjects_added,
+                    proposal=WriteProposalRef(
+                        proposal_id=receipt.proposal_id, state="awaiting_external_approval"
+                    ),
+                    coordinate=compact_coordinate(instance, checked_at),
+                    approval=approval,
+                    blast_radius=recompiled_blast_radius,
+                    next=approval.approve or approval.activate,
+                )
         if (
             receipt is not None
             and receipt.proposal_id != proposal_id
@@ -7607,6 +7681,90 @@ def _previews_unchanged(
     if computed.result.verdict != "passed" or computed.lowered is None:
         return False
     return computed.lowered.idempotent
+
+
+def _procedure_member_name_and_field(member: Any) -> tuple[str, str] | None:
+    """Return ``(procedure_name, payload_relative_field)`` for a ``ProcedureAuthoringPayload``."""
+    defn = member.definition
+    if isinstance(defn, Mapping):
+        top_name = defn.get("name")
+        if isinstance(top_name, str) and top_name:
+            return top_name, "definition.name"
+        raw_ident = defn.get("identity")
+        if isinstance(raw_ident, Mapping):
+            ident_name = raw_ident.get("name")
+            if isinstance(ident_name, str) and ident_name:
+                return ident_name, "definition.identity.name"
+        return None
+    top_name = getattr(defn, "name", None)
+    if isinstance(top_name, str) and top_name:
+        return top_name, "definition.name"
+    ident_name = getattr(getattr(defn, "identity", None), "name", None)
+    if isinstance(ident_name, str) and ident_name:
+        return ident_name, "definition.identity.name"
+    return None
+
+
+def automation_definition_paths(
+    members: Sequence[AuthoringChangeSetMember],
+) -> tuple[tuple[str, str], ...]:
+    """Return ``(label, ledger_path)`` pairs for automation definitions in ``members``."""
+    from cruxible_client.contracts.authoring.models import (
+        LineAuthoringPayload,
+        ProcedureAuthoringPayload,
+        ProcedureMandateAuthoringPayload,
+        TriggerAuthoringPayload,
+    )
+    from cruxible_client.contracts.procedure_mandates import procedure_mandate_path
+    from cruxible_client.contracts.procedures.artifacts import procedure_path
+    from cruxible_client.contracts.procedures.line_specs import line_spec_path
+    from cruxible_client.contracts.triggers import trigger_path
+
+    checked: list[tuple[str, str]] = []
+    for member in members:
+        if isinstance(member, ProcedureAuthoringPayload):
+            name_and_field = _procedure_member_name_and_field(member)
+            if name_and_field is not None:
+                pname, _rel = name_and_field
+                checked.append((f"Procedure:{pname}", procedure_path(pname)))
+        elif isinstance(member, LineAuthoringPayload):
+            checked.append((f"Line:{member.name}", line_spec_path(member.name)))
+        elif isinstance(member, ProcedureMandateAuthoringPayload):
+            checked.append((f"ProcedureMandate:{member.name}", procedure_mandate_path(member.name)))
+        elif isinstance(member, TriggerAuthoringPayload):
+            checked.append((f"Trigger:{member.name}", trigger_path(member.name)))
+    return tuple(checked)
+
+
+def automation_definition_moved(
+    instance: PlaybillInstance,
+    *,
+    read_at: AcceptedCoordinate | AcceptedProjectionCoordinate,
+    head: AcceptedCoordinate | AcceptedProjectionCoordinate,
+    paths: Sequence[tuple[str, str]],
+    read_seq: int | None = None,
+) -> tuple[str, int, str] | None:
+    """Return ``(label, sequence, actor_id)`` for any automation path revised after ``read_at``."""
+    if not paths or read_at.git_oid == head.git_oid:
+        return None
+    read_public = (
+        read_at
+        if isinstance(read_at, AcceptedCoordinate)
+        else AcceptedCoordinate.from_internal(read_at)
+    )
+    head_public = (
+        head if isinstance(head, AcceptedCoordinate) else AcceptedCoordinate.from_internal(head)
+    )
+    if read_seq is None:
+        with instance.accepted_history_reader(at=read_public) as read_history:
+            read_seq = int(read_history.sequence)
+    with instance.accepted_history_reader(at=head_public) as history:
+        for label, art_path in paths:
+            location = history.latest_member(art_path)
+            if location is not None and location.sequence > read_seq:
+                actor = history.generation(location.sequence).actor_id or "unknown"
+                return (label, int(location.sequence), actor)
+    return None
 
 
 def _slot_moved(

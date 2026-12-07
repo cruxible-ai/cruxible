@@ -133,7 +133,7 @@ class Ref(Generic[K_co]):
     the same canonical ``kind/id`` and the bare string ``"kind/id"``.
     """
 
-    __slots__ = ("_id", "_kind", "_pending_key", "_target")
+    __slots__ = ("_id", "_kind", "_owner_tx_id", "_pending_key", "_target")
 
     def __init__(
         self,
@@ -142,6 +142,7 @@ class Ref(Generic[K_co]):
         *,
         pending_key: str | None = None,
         target: Any | None = None,
+        owner_tx_id: str | None = None,
     ) -> None:
         if subject_id is None:
             kind, sid = normalize_subject_ref(ref_or_kind)
@@ -154,6 +155,7 @@ class Ref(Generic[K_co]):
         self._id = sid
         self._pending_key = pending_key
         self._target = target
+        self._owner_tx_id = owner_tx_id
 
     @classmethod
     def parse(cls, raw: str) -> Ref[Any]:

@@ -198,6 +198,29 @@ def _authoring_input(
         ) from exc
     # Keep every resolved name, minted id, timestamp and expectation. Pins have
     # their own anchor coordinates: changing the base cannot neutralize them.
+    origin_base_oid = origin.evaluation.evaluated_base_oid
+    if origin_base_oid != head.git_oid and isinstance(intent.payload, ChangeSetAuthoringPayload):
+        from cruxible_core.service.authoring.write_verbs import (
+            automation_definition_moved,
+            automation_definition_paths,
+        )
+
+        auto_paths = automation_definition_paths(intent.payload.members)
+        if auto_paths:
+            base_coord = instance.coordinate_for_oid(origin_base_oid)
+            moved = automation_definition_moved(
+                instance, read_at=base_coord, head=head, paths=auto_paths
+            )
+            if moved is not None:
+                label, seq, actor = moved
+                raise ProposalStale(
+                    admission.proposal_id,
+                    reason="changed_since_base",
+                    detail=(
+                        f"{label} changed at the head since its base: "
+                        f"revised in generation {seq} by {actor}"
+                    ),
+                )
     intent = intent.model_copy(update={"base_coordinate": head})
     computed = compute_preflight(
         instance, intent=intent, actor=AuthenticatedActor(actor_id=admission.actor_id)

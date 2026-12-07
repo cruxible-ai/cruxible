@@ -1032,6 +1032,16 @@ def test_tx_repin_astra_soundness_regressions(
             tx_vc_iso.repin(d_proof.claim, allow_value_changed=False)
     assert vc_exc.value.error_code == "cruxible.repin.value_changed"
 
+    # P2#7: all_stale at index 0 + explicit value-changed target at index 1 reports change == 1.
+    with pytest.raises(TxRefusalError) as vc_origin_exc:
+        with cx.tx(because="all_stale then explicit value-changed D", dry_run=True) as tx_origin:
+            tx_origin.repin(all_stale=True)
+            tx_origin.repin(d_proof.claim)
+    assert vc_origin_exc.value.error_code == "cruxible.repin.value_changed"
+    assert vc_origin_exc.value.outcome is not None
+    assert vc_origin_exc.value.outcome.refusal is not None
+    assert vc_origin_exc.value.outcome.refusal.change == 1
+
     # P2#2: ClaimTypeSuccessionMember on upstream predicate refuses at change=0.
     class ChainNodeV2(Subject):
         kind = "ast.node"
@@ -1044,3 +1054,127 @@ def test_tx_repin_astra_soundness_regressions(
     assert succ_exc.value.error_code == "cruxible.repin.upstream_changed_in_same_write"
     assert succ_exc.value.outcome is not None and succ_exc.value.outcome.refusal is not None
     assert succ_exc.value.outcome.refusal.change == 0
+
+
+def test_tx_minted_ref_resolution_ownership_rollback_and_repin_slot_reads(
+    playbill_http: tuple[TestClient, str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Astra R2 P1#2, P2#2, and P2#8 regressions."""
+    import cruxible_core.service.authoring.write_verbs as wv_mod
+    from cruxible_client.authoring.tx import TxRefusalError
+
+    class Item(Subject):
+        kind = "r2.item"
+        title: str
+
+    class Ticket(Subject):
+        kind = "r2.ticket"
+        minted = True
+        title: str
+        linked: Ref[Ticket] | None = None
+
+    class TagHolder(Subject):
+        kind = "r2.tags"
+        tags: list[str]
+
+    client, instance_id, _key = playbill_http
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "notes.md").write_text("# Notes\n\nline one\nline two\n", encoding="utf-8")
+    cx = _make_sdk(client, instance_id, ws)
+
+    with cx.tx(because="Register r2 schemas") as s:
+        s.schema(Item, Ticket, TagHolder)
+
+    # P1#2a: keyed create + update_raw restating id (extra op='create' outcome) + minted create.
+    with cx.tx(because="Restate key id alongside minted ticket") as tx_mix:
+        m1 = tx_mix.put(Item(id="m1", title="first"))
+        tx_mix.update_raw("r2.item", "m1", {"r2.item.id": "m1"})
+        t1 = tx_mix.put(Ticket(title="minted-one"))
+    assert tx_mix.receipt is not None and tx_mix.receipt.status == "accepted"
+    assert sum(1 for ch in tx_mix.receipt.outcome.changes if ch.op == "create") == 3
+    assert not m1.pending and m1.canonical == "r2.item/m1"
+    assert not t1.pending and t1.kind == "r2.ticket" and not t1.id.startswith("tx_")
+    assert cx.get(Ticket, t1.id).title == "minted-one"
+
+    # P1#2b: unresolved pending Ref from tx1 cannot be linked inside tx2 (same tx_ticket_1 label).
+    with cx.tx(because="Dry-run minted ticket", dry_run=True) as tx1:
+        pending_ref = tx1.put(Ticket(title="ghost"))
+    assert pending_ref.pending
+
+    with cx.tx(because="Real tx with colliding label") as tx2:
+        real_t = tx2.put(Ticket(title="real"))
+        with pytest.raises(ValueError, match="another or uncommitted transaction"):
+            tx2.put(Ticket(title="bad-link", linked=pending_ref))
+        with pytest.raises(ValueError, match="another or uncommitted transaction"):
+            tx2.update(Ticket, pending_ref, title="hijack")
+        with pytest.raises(ValueError, match="another or uncommitted transaction"):
+            tx2.put_raw("r2.ticket", None, {"title": "raw-bad", "linked": pending_ref})
+        with pytest.raises(ValueError, match="another or uncommitted transaction"):
+            tx2.update_raw("r2.ticket", pending_ref, {"title": "raw-hijack"})
+        with pytest.raises(ValueError, match="another or uncommitted transaction"):
+            tx2.note("notes.md", text="bad about", about=[pending_ref])
+        with pytest.raises(ValueError, match="another or uncommitted transaction"):
+            tx2.put(Item(id="m2", title="bad-pin"), based_on=(pending_ref, "title"))
+    assert tx2.receipt is not None and tx2.receipt.status == "accepted"
+    assert len(tx2.receipt.outcome.changes) == 2
+    assert cx.get(Ticket, real_t.id).title == "real"
+
+    # P2#2: update_raw(..., cite=cx.section(...)) with >280-char because= rolls back _docs.
+    long_reason = "x" * 281
+    with cx.tx(because=long_reason) as tx_rb:
+        with pytest.raises(TxRefusalError):
+            tx_rb.update_raw(
+                "r2.item",
+                "m1",
+                {"title": "never"},
+                cite=cx.section("notes.md", heading="Ghost", body="should not persist"),
+            )
+    assert tx_rb.receipt is not None and tx_rb.receipt.status == "unchanged"
+    assert "should not persist" not in (ws / "notes.md").read_text(encoding="utf-8")
+
+    # P2#8: repinning a many-valued slot formats before/after with zero slot_claims reads.
+    with cx.tx(because="Seed upstream and many-valued dependent") as tx_seed:
+        tx_seed.put(Item(id="up", title="v1"), cite=cite("notes.md:3"))
+    up_claim = cx.get(Item, "up").proof("title")
+    assert up_claim is not None
+    with cx.tx(because="Seed dependent tags") as tx_tags:
+        tx_tags.put(
+            TagHolder(id="th1", tags=["alpha", "beta", "gamma"]),
+            cite=cite("notes.md:3"),
+            based_on=[up_claim.claim],
+        )
+    with cx.tx(because="Meaning-preserving rebind of upstream") as tx_rebind:
+        tx_rebind.rebind(up_claim.claim, cite=cite("notes.md:4"))
+
+    orig_slot_claims = wv_mod._Planner.slot_claims  # noqa: SLF001
+    orig_plan_repins = wv_mod._Planner._plan_repins  # noqa: SLF001
+    in_plan_repins = False
+    slot_claims_calls = 0
+
+    def _counting_slot_claims(self: object, *args: object, **kwargs: object) -> object:
+        nonlocal slot_claims_calls
+        if in_plan_repins:
+            slot_claims_calls += 1
+        return orig_slot_claims(self, *args, **kwargs)
+
+    def _wrapped_plan_repins(self: object, *args: object, **kwargs: object) -> object:
+        nonlocal in_plan_repins
+        in_plan_repins = True
+        try:
+            return orig_plan_repins(self, *args, **kwargs)
+        finally:
+            in_plan_repins = False
+
+    monkeypatch.setattr(wv_mod._Planner, "slot_claims", _counting_slot_claims)  # noqa: SLF001
+    monkeypatch.setattr(wv_mod._Planner, "_plan_repins", _wrapped_plan_repins)  # noqa: SLF001
+    with cx.tx(because="Repin all three tag claims") as tx_rep:
+        tx_rep.repin("r2.tags/th1#tags")
+    assert tx_rep.receipt is not None and tx_rep.receipt.status == "accepted"
+    assert tx_rep.receipt.claims_repinned == 3
+    assert slot_claims_calls == 0
+    repin_vals = sorted(str(ch.after) for ch in tx_rep.receipt.outcome.changes if ch.op == "repin")
+    assert repin_vals == ["alpha", "beta", "gamma"]
+    assert all(ch.before == ch.after for ch in tx_rep.receipt.outcome.changes if ch.op == "repin")

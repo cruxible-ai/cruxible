@@ -937,6 +937,8 @@ class AuthoringIntentCoordinator:
         *,
         actor: AuthenticatedActor,
         settlement: SettlementHandoff | None = None,
+        check_head: Callable[[AcceptedProjectionCoordinate, Mapping[str, bytes]], None]
+        | None = None,
     ) -> AuthoringSubmitResult:
         """Preflight and admit one intent.
 
@@ -996,7 +998,40 @@ class AuthoringIntentCoordinator:
                 )
             if computed.lowered is not None:
                 self._record_reobservations(computed.lowered, actor_id=actor.actor_id)
+
+            def moved_on() -> AuthoringSubmitResult:
+                latest = AcceptedCoordinate.from_internal(self.instance.accepted_coordinate())
+                status = CandidateStatus(
+                    state="conflicted_after_rebase",
+                    current_accepted_coordinate=latest,
+                    path_to_acceptance=(
+                        AcceptanceCondition(
+                            condition="repreflight_after_concurrent_acceptance",
+                            owner="daemon",
+                            action="Retry submit; the coordinator will rebase and preflight.",
+                            satisfied=False,
+                        ),
+                    ),
+                )
+                return AuthoringSubmitResult(
+                    intent=preflighted.model_copy(update={"candidate_status": status}),
+                    status=status,
+                    workspace_advertisement=self.instance.advertise_workspace(),
+                )
+
             if computed.lowered is not None and computed.lowered.idempotent:
+                if check_head is not None:
+                    cert_coord = computed.result.certificate.accepted_coordinate
+                    evaluated_coord = self.instance.resolve_accepted_coordinate(
+                        git_oid=cert_coord.git_oid,
+                        semantic_root=cert_coord.semantic_root,
+                        generation_root=cert_coord.generation_root,
+                        compiler_digest=cert_coord.compiler_digest,
+                    )
+                    try:
+                        check_head(evaluated_coord, computed.evaluated_tree)
+                    except ProposalHeadMovedError:
+                        return moved_on()
                 accepted = AcceptedCoordinate.from_internal(self.instance.accepted_coordinate())
                 status = CandidateStatus(
                     state="accepted",
@@ -1053,35 +1088,17 @@ class AuthoringIntentCoordinator:
             )
 
             def at_certificate(
-                evaluated_at: AcceptedProjectionCoordinate, _tree: Mapping[str, bytes]
+                evaluated_at: AcceptedProjectionCoordinate, tree: Mapping[str, bytes]
             ) -> None:
                 # Refused before evaluation; the service then holds this head
                 # unchanged through publication.
-                if AcceptedCoordinate.from_internal(evaluated_at) != bound:
+                if pins_slots and AcceptedCoordinate.from_internal(evaluated_at) != bound:
                     raise ProposalHeadMovedError(
                         "accepted main moved after preflight; preflight again at the current head"
                     )
+                if check_head is not None:
+                    check_head(evaluated_at, tree)
                 return None
-
-            def moved_on() -> AuthoringSubmitResult:
-                latest = AcceptedCoordinate.from_internal(self.instance.accepted_coordinate())
-                status = CandidateStatus(
-                    state="conflicted_after_rebase",
-                    current_accepted_coordinate=latest,
-                    path_to_acceptance=(
-                        AcceptanceCondition(
-                            condition="repreflight_after_concurrent_acceptance",
-                            owner="daemon",
-                            action="Retry submit; the coordinator will rebase and preflight.",
-                            satisfied=False,
-                        ),
-                    ),
-                )
-                return AuthoringSubmitResult(
-                    intent=preflighted.model_copy(update={"candidate_status": status}),
-                    status=status,
-                    workspace_advertisement=self.instance.advertise_workspace(),
-                )
 
             try:
                 result = self.instance.proposal_service().submit(
@@ -1114,7 +1131,7 @@ class AuthoringIntentCoordinator:
                         bound.git_oid,
                         computed.evaluation.candidate.candidate_digest,
                     ),
-                    authorize=at_certificate if pins_slots else None,
+                    authorize=at_certificate if (pins_slots or check_head is not None) else None,
                     handoff=settlement,
                 )
             except ProposalHeadMovedError:

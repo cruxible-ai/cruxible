@@ -537,3 +537,124 @@ def test_tx_stage_enforces_stale_preview_instance_binding_and_first_reg_options(
         tx_raw.add_definitions(*stale_defs)
         tx_raw.commit()
     assert race_exc.value.error_code == "cruxible.write.slot_changed"
+
+
+def test_automation_definition_concurrent_races_refuse(
+    playbill_http: tuple[TestClient, str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Astra R2 P1#1: concurrent automation definition races refuse across plan/submit/activate."""
+    import cruxible_core.service.authoring.write_verbs as wv_mod
+    from cruxible_client.authoring.tx import TxRefusalError
+    from cruxible_client.contracts.errors import CruxibleError
+    from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
+
+    client, instance_id, _key = playbill_http
+    cx = _make_sdk(client, instance_id, tmp_path / "ws")
+
+    with cx.tx(because="Seed feed contract and Advisory vocabulary") as seed:
+        seed.add_definitions(
+            CaptureContractInput(
+                kind="capture_contract",
+                capture_contract=CaptureContractInputRecord(
+                    name="sec.feed",
+                    shape="http_response",
+                    grade="observed",
+                ),
+            )
+        )
+        seed.schema(Advisory)
+
+    feed = cx.file_input(
+        "feed", capture_contract="sec.feed", logical_source="sec.feed", path="feeds/a.json"
+    )
+    first_a = cx.pipeline(
+        "sec.concurrent", inputs=[feed], outputs=Advisory.emit(cx), description="First A"
+    )
+    first_b = cx.pipeline(
+        "sec.concurrent", inputs=[feed], outputs=Advisory.emit(cx), description="First B"
+    )
+    defs_a = compile_pipeline_definitions(cx, first_a)[1]
+    defs_b = compile_pipeline_definitions(cx, first_b)[1]
+
+    # Case 1 (first-registration): commit B right after A finishes _Planner.build().
+    orig_build = wv_mod._Planner.build  # noqa: SLF001
+    injected = False
+
+    def _build_then_race(self: object) -> object:
+        nonlocal injected
+        result = orig_build(self)
+        if not injected and self.request.because == "Register A":  # type: ignore[attr-defined]
+            injected = True
+            tx_b = cx.tx(because="Register B first")
+            tx_b.add_definitions(*defs_b)
+            tx_b.commit()
+        return result
+
+    monkeypatch.setattr(wv_mod._Planner, "build", _build_then_race)  # noqa: SLF001
+    with pytest.raises(TxRefusalError) as exc1:
+        tx_a = cx.tx(because="Register A")
+        tx_a.add_definitions(*defs_a)
+        tx_a.commit()
+    assert exc1.value.error_code == "cruxible.write.slot_changed"
+    monkeypatch.setattr(wv_mod._Planner, "build", orig_build)  # noqa: SLF001
+
+    got_first = cx._get("Procedure:sec.concurrent", "proof", None, None)  # noqa: SLF001
+    assert "First B" in str(got_first.model_dump(mode="json"))
+
+    # Case 2 (succession): commit B right after A creates its intent, inside coordinator.submit().
+    succ_a = cx.pipeline(
+        "sec.concurrent", inputs=[feed], outputs=Advisory.emit(cx), description="Succ A"
+    )
+    succ_b = cx.pipeline(
+        "sec.concurrent", inputs=[feed], outputs=Advisory.emit(cx), description="Succ B"
+    )
+    sdefs_a = compile_pipeline_definitions(cx, succ_a)[1]
+    sdefs_b = compile_pipeline_definitions(cx, succ_b)[1]
+
+    orig_submit = AuthoringIntentCoordinator.submit
+    injected_sub = False
+
+    def _submit_then_race(
+        self: AuthoringIntentCoordinator, intent_id: str, **kwargs: object
+    ) -> object:
+        nonlocal injected_sub
+        if not injected_sub:
+            injected_sub = True
+            tx_sb = cx.tx(because="Succession B inside submit")
+            tx_sb.add_definitions(*sdefs_b)
+            tx_sb.commit()
+        return orig_submit(self, intent_id, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(AuthoringIntentCoordinator, "submit", _submit_then_race)
+    with pytest.raises(TxRefusalError) as exc2:
+        tx_sa = cx.tx(because="Succession A")
+        tx_sa.add_definitions(*sdefs_a)
+        tx_sa.commit()
+    assert exc2.value.error_code == "cruxible.write.slot_changed"
+    monkeypatch.setattr(AuthoringIntentCoordinator, "submit", orig_submit)
+
+    got_succ = cx._get("Procedure:sec.concurrent", "proof", None, None)  # noqa: SLF001
+    assert "Succ B" in str(got_succ.model_dump(mode="json"))
+
+    # Case 3 (deferred accept='never' activation): B lands after A's proposal is admitted.
+    def_a = cx.pipeline(
+        "sec.concurrent", inputs=[feed], outputs=Advisory.emit(cx), description="Deferred A"
+    )
+    def_b = cx.pipeline(
+        "sec.concurrent", inputs=[feed], outputs=Advisory.emit(cx), description="Deferred B"
+    )
+    ddefs_a = compile_pipeline_definitions(cx, def_a)[1]
+    ddefs_b = compile_pipeline_definitions(cx, def_b)[1]
+    with cx.tx(because="Propose Deferred A", accept="never") as tx_da:
+        tx_da.add_definitions(*ddefs_a)
+    assert tx_da.receipt is not None and tx_da.receipt.proposal_id is not None
+    with cx.tx(because="Accept Deferred B") as tx_db:
+        tx_db.add_definitions(*ddefs_b)
+    assert tx_db.receipt is not None and tx_db.receipt.status == "accepted"
+
+    with pytest.raises(CruxibleError):
+        cx._client.activate_proposal(instance_id, tx_da.receipt.proposal_id)  # noqa: SLF001
+    got_def = cx._get("Procedure:sec.concurrent", "proof", None, None)  # noqa: SLF001
+    assert "Deferred B" in str(got_def.model_dump(mode="json"))
