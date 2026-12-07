@@ -1782,10 +1782,28 @@ class Tx:
                         current=current_coord,
                     )
                 staged_pipe._assert_coordinate_current()
-            if request_at is None:
+            if request_at is None or request_at == "head":
                 request_at = self._staged_pipelines[0][1]
-        if (request_at is None or request_at == "head") and self._observed_clear_at is not None:
-            request_at = self._observed_clear_at
+        if self._observed_clear_at is not None:
+            if request_at is None or request_at == "head":
+                request_at = self._observed_clear_at
+            else:
+                req_oid = (
+                    request_at.git_oid
+                    if isinstance(request_at, AcceptedCoordinate)
+                    else str(request_at)
+                )
+                clear_oid = self._observed_clear_at.git_oid
+                if req_oid != clear_oid and not clear_oid.startswith(req_oid):
+                    raise TxRefusalError(
+                        "cruxible.write.slot_changed",
+                        (
+                            "Skipped empty scalar clear was observed at coordinate "
+                            f"{clear_oid[:12]}, which disagrees with staged transaction "
+                            f"coordinate {req_oid[:12]}."
+                        ),
+                        repair_line="Refresh and rebuild the transaction at the current head.",
+                    )
 
         request = WriteRequest(
             because=self._because,

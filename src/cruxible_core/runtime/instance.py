@@ -809,6 +809,7 @@ class PlaybillInstance:
         self._coverage_observation_epoch: int = 0
         self._evicted_min_observation_epoch: int = 0
         self._coverage_observations: OrderedDict[str, _CoverageObservationReceipt] = OrderedDict()
+        self._coverage_observation_bytes_total = 0
         self._proposal_min_observation_epochs: OrderedDict[str, int] = OrderedDict()
 
     @contextmanager
@@ -821,15 +822,22 @@ class PlaybillInstance:
     _MAX_UNRESERVED_COVERAGE_OBSERVATIONS = 512
     _MAX_COVERAGE_OBSERVATION_BYTES = 32 * 1024 * 1024
 
+    def _clear_receipt_bytes_locked(self, entry: _CoverageObservationReceipt) -> None:
+        if entry.source_bytes is not None:
+            self._coverage_observation_bytes_total = max(
+                0, self._coverage_observation_bytes_total - entry.source_bytes_total
+            )
+            entry.source_bytes = None
+            entry.source_bytes_total = 0
+
     def _trim_coverage_observation_bytes_locked(self) -> None:
         """Drop retained raw source bytes once total exceeds the in-memory cap."""
 
-        total = sum(entry.source_bytes_total for entry in self._coverage_observations.values())
-        if total <= self._MAX_COVERAGE_OBSERVATION_BYTES:
+        if self._coverage_observation_bytes_total <= self._MAX_COVERAGE_OBSERVATION_BYTES:
             return
         for pass_consumed in (True, False):
             for entry in self._coverage_observations.values():
-                if total <= self._MAX_COVERAGE_OBSERVATION_BYTES:
+                if self._coverage_observation_bytes_total <= self._MAX_COVERAGE_OBSERVATION_BYTES:
                     return
                 if entry.source_bytes is None:
                     continue
@@ -837,9 +845,7 @@ class PlaybillInstance:
                     continue
                 if not pass_consumed and entry.reserved_by is not None:
                     continue
-                total -= entry.source_bytes_total
-                entry.source_bytes = None
-                entry.source_bytes_total = 0
+                self._clear_receipt_bytes_locked(entry)
 
     def _trim_coverage_observations_locked(self) -> None:
         """Bound unreserved and consumed receipts to 512 without evicting active reservations.
@@ -874,7 +880,8 @@ class PlaybillInstance:
                 )
             if evict_key is None:
                 break
-            del self._coverage_observations[evict_key]
+            evicted = self._coverage_observations.pop(evict_key)
+            self._clear_receipt_bytes_locked(evicted)
             non_reserved -= 1
 
     def record_coverage_observation(
@@ -905,8 +912,10 @@ class PlaybillInstance:
                 source_bytes=retained_bytes,
                 source_bytes_total=retained_total,
             )
+            self._coverage_observation_bytes_total += retained_total
             self._trim_coverage_observations_locked()
-            self._trim_coverage_observation_bytes_locked()
+            if retained_total:
+                self._trim_coverage_observation_bytes_locked()
             return token
 
     def mark_repin_proposal_epoch(self, proposal_id: str) -> int:
@@ -1059,8 +1068,7 @@ class PlaybillInstance:
                 entry.reserved_by = request_id
             else:
                 entry.consumed = True
-                entry.source_bytes = None
-                entry.source_bytes_total = 0
+                self._clear_receipt_bytes_locked(entry)
             return True, None
 
     def consume_coverage_observation_receipt(
@@ -1085,8 +1093,7 @@ class PlaybillInstance:
                 return
             entry.consumed = True
             entry.reserved_by = None
-            entry.source_bytes = None
-            entry.source_bytes_total = 0
+            self._clear_receipt_bytes_locked(entry)
             self._trim_coverage_observations_locked()
 
     @staticmethod

@@ -1696,6 +1696,31 @@ def test_scalar_clear_strict_coordinate_and_next_facts_format_bump(
     assert guarded._observed_clear_at is not None  # noqa: SLF001
     assert not any(isinstance(ch, RetireChange) for ch in guarded._changes)  # noqa: SLF001
 
+    # Astra R2 P1: A-to-B race where an unpinned empty clear observes A, another writer fills
+    # the slot at B, and the same tx then stages a pipeline previewed at B MUST refuse.
+    mixed = cx.tx(because="Mixed unpinned clear at A plus pipeline at B", at=None)
+    mixed.update(NoteItem, "n1", note=None)
+    with cx.tx(because="Concurrent writer fills note at B") as fill_tx:
+        fill_tx.update(NoteItem, "n1", note="filled-at-B", cite=cite("spec.md:3"))
+    cx.refresh()
+    pipe_b = cx.pipeline(
+        "test.note_sync",
+        inputs={
+            "feed": cx.file_input(
+                "feed",
+                capture_contract="test.note_feed",
+                logical_source="note-feed",
+                path_param="path",
+            )
+        },
+        outputs=[NoteItem.emit(cx, fields=("status",))],
+    )
+    mixed.stage(pipe_b)
+    with pytest.raises(TxRefusalError) as race_exc:
+        mixed.commit()
+    assert race_exc.value.error_code == "cruxible.write.slot_changed"
+    assert cx.get(NoteItem, "n1").note == "filled-at-B"
+
     # On a read error, fail closed (emit RetireChange instead of silently dropping the clear).
     def _fail_fetch(*args: object, **kwargs: object) -> object:
         raise CruxibleError("transient read error")
