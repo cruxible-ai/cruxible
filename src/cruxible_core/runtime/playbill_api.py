@@ -1154,18 +1154,20 @@ def playbill_list_sources(
         )
         return SourceListResponse(git_oid=coordinate.git_oid, items=items, next_cursor=None)
     if source_ids is not None:
-        batch = tuple(dict.fromkeys(source_ids))[:500]
-        rows = sources_by_ids_with_digests(
+        batch = tuple(dict.fromkeys(sid for sid in source_ids if sid))[:500]
+        rows, next_cursor = sources_by_ids_with_digests(
             instance,
             coordinate,
             batch,
             source_class=source_class,
             include_retired=include_retired,
+            after=after,
+            limit=max(1, min(limit, 500)),
         )
         return SourceListResponse(
             git_oid=coordinate.git_oid,
             items=tuple(SourceListItem(source=src, artifact_digest=digest) for src, digest in rows),
-            next_cursor=None,
+            next_cursor=next_cursor,
         )
     if path is not None:
         if source_class is not None and source_class != "workspace":

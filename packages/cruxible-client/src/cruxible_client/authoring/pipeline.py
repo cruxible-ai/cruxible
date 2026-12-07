@@ -2006,9 +2006,19 @@ class PipelineDraft:
                 f"pipeline {self.name!r}: invalid file_input CaptureContract name "
                 f"{cc_name!r}: {exc}"
             ) from exc
-        proof = self._fetch_proof(reader, f"CaptureContract:{cc_name}")
+        from cruxible_client._error_base import CoreError
+
+        try:
+            res = reader._get(f"CaptureContract:{cc_name}", "proof", None, None)  # noqa: SLF001
+        except CoreError as exc:
+            if getattr(exc, "error_code", None) == "cruxible.get.ref_not_found":
+                return record
+            raise
+        proof = res.proof if isinstance(res.proof, Mapping) else None
         if proof is None:
-            return record
+            raise PipelineError(
+                f"pipeline {self.name!r}: CaptureContract {cc_name!r} proof response was empty"
+            )
         env = proof.get("envelope")
         if not isinstance(env, Mapping):
             raise PipelineError(
@@ -3722,11 +3732,63 @@ def _definition_signature(defn: WriteDefinitionInput) -> str:
     return json.dumps(defn.model_dump(mode="json", by_alias=True), sort_keys=True)
 
 
+def _capture_contract_input_name(item: CaptureContractInput) -> str:
+    cc = item.capture_contract
+    return cc.name if isinstance(cc, CaptureContractInputRecord) else cc.identity.name
+
+
+def _validate_staged_file_input_capture_contract(
+    pipeline_name: str,
+    cc_name: str,
+    item: CaptureContractInput,
+) -> None:
+    explicit = item.capture_contract
+    lowered: CaptureContractAny
+    if isinstance(explicit, CaptureContractInputRecord):
+        try:
+            lowered = lower_capture_contract_input(explicit, predecessor=None)
+        except (CaptureFormatError, ValidationError) as exc:
+            raise PipelineError(
+                f"pipeline {pipeline_name!r}: staged CaptureContract "
+                f"{cc_name!r} is incompatible with file_input: {exc}"
+            ) from exc
+    else:
+        lowered = explicit
+    _validate_file_input_capture_contract(pipeline_name, cc_name, lowered)
+
+
+def _reconcile_explicit_capture_contract(
+    existing_defs: list[WriteDefinitionInput],
+    member: WriteDefinitionInput,
+    *,
+    auto_input_capture_contracts: dict[str, str],
+) -> bool:
+    """Replace an earlier auto-synthesized file_input CaptureContract when explicitly added."""
+
+    if not isinstance(member, CaptureContractInput):
+        return False
+    cc_name = _capture_contract_input_name(member)
+    owner_pipeline = auto_input_capture_contracts.get(cc_name)
+    if owner_pipeline is None:
+        return False
+    _validate_staged_file_input_capture_contract(owner_pipeline, cc_name, member)
+    for idx, existing in enumerate(existing_defs):
+        if (
+            isinstance(existing, CaptureContractInput)
+            and _capture_contract_input_name(existing) == cc_name
+        ):
+            existing_defs[idx] = member
+            auto_input_capture_contracts.pop(cc_name, None)
+            return True
+    return False
+
+
 def _merge_staged_pipeline_definitions(
     existing_defs: list[WriteDefinitionInput],
     new_defs: Sequence[WriteDefinitionInput],
     *,
     pipeline: PipelineDraft,
+    auto_input_capture_contracts: dict[str, str] | None = None,
 ) -> list[WriteDefinitionInput]:
     """Filter duplicate synthesized definitions when staging multiple Lines in one tx.
 
@@ -3735,15 +3797,13 @@ def _merge_staged_pipeline_definitions(
     other definitions reach the server unchanged.
     """
 
-    def _cc_name(item: CaptureContractInput) -> str:
-        cc = item.capture_contract
-        return cc.name if isinstance(cc, CaptureContractInputRecord) else cc.identity.name
-
     synth = pipeline._synthesize()
     auto_input_cc_names = {rec.name for rec in synth.input_capture_contracts_to_author}
     seen_sigs = {_definition_signature(item) for item in existing_defs}
     existing_ccs: dict[str, CaptureContractInput] = {
-        _cc_name(item): item for item in existing_defs if isinstance(item, CaptureContractInput)
+        _capture_contract_input_name(item): item
+        for item in existing_defs
+        if isinstance(item, CaptureContractInput)
     }
     to_append: list[WriteDefinitionInput] = []
     for defn in new_defs:
@@ -3751,23 +3811,15 @@ def _merge_staged_pipeline_definitions(
         if sig in seen_sigs:
             continue
         if isinstance(defn, CaptureContractInput):
-            defn_name = _cc_name(defn)
+            defn_name = _capture_contract_input_name(defn)
             if defn_name in auto_input_cc_names and defn_name in existing_ccs:
-                explicit = existing_ccs[defn_name].capture_contract
-                lowered: CaptureContractAny
-                if isinstance(explicit, CaptureContractInputRecord):
-                    try:
-                        lowered = lower_capture_contract_input(explicit, predecessor=None)
-                    except (CaptureFormatError, ValidationError) as exc:
-                        raise PipelineError(
-                            f"pipeline {pipeline.name!r}: staged CaptureContract "
-                            f"{defn_name!r} is incompatible with file_input: {exc}"
-                        ) from exc
-                else:
-                    lowered = explicit
-                _validate_file_input_capture_contract(pipeline.name, defn_name, lowered)
+                _validate_staged_file_input_capture_contract(
+                    pipeline.name, defn_name, existing_ccs[defn_name]
+                )
                 continue
             existing_ccs[defn_name] = defn
+            if auto_input_capture_contracts is not None and defn_name in auto_input_cc_names:
+                auto_input_capture_contracts[defn_name] = pipeline.name
         seen_sigs.add(sig)
         to_append.append(defn)
     return to_append

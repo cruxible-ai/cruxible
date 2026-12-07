@@ -218,26 +218,43 @@ def sources_by_ids_with_digests(
     *,
     source_class: SourceClass | None = None,
     include_retired: bool = False,
-) -> tuple[tuple[SourceRegistration, str], ...]:
-    """Batched O(len(source_ids)) lookup returning ``(SourceRegistration, artifact_digest)``."""
+    after: str | None = None,
+    limit: int | None = None,
+) -> tuple[tuple[tuple[SourceRegistration, str], ...], str | None]:
+    """Batched O(len(source_ids)) lookup returning ``(items, next_cursor)``."""
 
     if not source_ids:
-        return ()
+        return (), None
     identities = tuple(
-        dict.fromkeys(sid if sid.startswith("Source:") else f"Source:{sid}" for sid in source_ids)
+        dict.fromkeys(
+            sid if sid.startswith("Source:") else f"Source:{sid}" for sid in source_ids if sid
+        )
     )
+    if not identities:
+        return (), None
     placeholders = ",".join("?" for _ in identities)
+    clauses = [f"identity IN ({placeholders})"]
+    params: list[Any] = list(identities)
+    if source_class is not None:
+        clauses.append("source_class=?")
+        params.append(source_class)
+    if not include_retired:
+        clauses.append("lifecycle='live'")
+    if after is not None:
+        clauses.append("identity>?")
+        params.append(after)
     sql = (
-        "SELECT identity, artifact_digest, source_class, lifecycle FROM sources "
-        f"WHERE identity IN ({placeholders}) ORDER BY identity"
+        "SELECT identity, artifact_digest FROM sources "
+        f"WHERE {' AND '.join(clauses)} ORDER BY identity"
     )
+    if limit is not None:
+        sql += " LIMIT ?"
+        params.append(limit + 1)
     with instance.bind_accepted_projection(coordinate) as projection:
-        rows = [
-            (str(row[0]), str(row[1]))
-            for row in projection.typed.connection.execute(sql, identities)
-            if (source_class is None or str(row[2]) == source_class)
-            and (include_retired or str(row[3]) == "live")
-        ]
+        raw_rows = list(projection.typed.connection.execute(sql, params))
+        truncated = limit is not None and len(raw_rows) > limit
+        page_rows = raw_rows[:limit] if limit is not None else raw_rows
+        rows = [(str(row[0]), str(row[1])) for row in page_rows]
         matched_ids = [ident for ident, _ in rows]
         parsed = (
             projection.typed.sources_batch(matched_ids)
@@ -249,7 +266,8 @@ def sources_by_ids_with_digests(
         source = parsed.get(ident)
         if isinstance(source, SourceRegistration):
             items.append((source, digest))
-    return tuple(items)
+    next_cursor = rows[-1][0] if truncated and rows else None
+    return tuple(items), next_cursor
 
 
 __all__ = [

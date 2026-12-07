@@ -2254,3 +2254,20 @@ def test_approval_challenge_required_workspace_sources_avoids_409_and_batches_so
     assert getattr(receipt2, "activation", None) is not None
     assert receipt2.activation.status == "accepted"  # type: ignore[union-attr]
     assert approval_statuses == [409, 200], approval_statuses
+
+    # Astra R1 P2 #6: source_ids batch reads honor limit/after pagination and empty list.
+    empty_page = transport.list_sources(instance_id, source_ids=[])
+    assert empty_page.items == ()
+    assert empty_page.next_cursor is None
+    two_ids = ("doc-s1.md", "doc-s2.md")
+    first_page = transport.list_sources(instance_id, source_ids=two_ids, limit=1)
+    assert len(first_page.items) == 1
+    assert first_page.next_cursor is not None
+    second_page = transport.list_sources(
+        instance_id, source_ids=two_ids, limit=1, after=first_page.next_cursor
+    )
+    assert len(second_page.items) == 1
+    assert second_page.next_cursor is None
+    assert {first_page.items[0].source.source_id, second_page.items[0].source.source_id} == set(
+        two_ids
+    )

@@ -501,6 +501,8 @@ class Tx:
         self._dry_run = dry_run
         self._accept: WriteAccept = write_accept(accept)
         self._at = at
+        self._observed_clear_at: AcceptedCoordinate | None = None
+        self._auto_input_capture_contracts: dict[str, str] = {}
         self._definitions: list[WriteDefinitionInput] = []
         self._changes: list[Change] = []
         self._docs: list[Any] = []
@@ -716,6 +718,43 @@ class Tx:
         self._existing_claims_cache[path] = rows
         return rows
 
+    def _scalar_slot_has_live_claim(
+        self,
+        kind: str,
+        sid: str,
+        predicate: str,
+        target: str | CreatedSubject,
+    ) -> bool:
+        """Strictly check whether a scalar slot holds a live Claim at a pinned coordinate.
+
+        Fail-closed on read failures (returns ``True`` so ``RetireChange`` is sent to the
+        server for authoritative validation instead of silently dropping a clear). When
+        ``self._at`` is unset, records the read coordinate so commit carries a guard.
+        """
+        if any(
+            isinstance(change, SetChange) and change.subject == target and change.field == predicate
+            for change in self._changes
+        ):
+            return True
+        path = f"subjects/{kind}/{sid}.json"
+        unpinned = self._at is None or self._at == "head"
+        pin_at = self._observed_clear_at if unpinned else self._at
+        try:
+            claims_map, coord = _fetch_live_claims_for_subjects(
+                self._cx,
+                (path,),
+                at=pin_at,
+                predicates=(predicate,),
+            )
+        except (ReadRefusalError, CruxibleError):
+            return True
+        if unpinned and self._observed_clear_at is None and coord is not None:
+            self._observed_clear_at = coord
+        return any(
+            view.predicate == predicate and view.qualifier is None
+            for view in claims_map.get(path, ())
+        )
+
     def _resolve_existing_subject_id(
         self,
         kind: str,
@@ -793,7 +832,18 @@ class Tx:
     def add_definitions(self, *members: WriteDefinitionInput) -> Tx:
         """Append canonical definition input members into this atomic transaction."""
         self._ensure_open()
-        self._definitions.extend(members)
+        if self._auto_input_capture_contracts:
+            from cruxible_client.authoring.pipeline import _reconcile_explicit_capture_contract
+
+            for member in members:
+                if not _reconcile_explicit_capture_contract(
+                    self._definitions,
+                    member,
+                    auto_input_capture_contracts=self._auto_input_capture_contracts,
+                ):
+                    self._definitions.append(member)
+        else:
+            self._definitions.extend(members)
         return self
 
     def _wire_value(self, info: SubjectFieldInfo, value: Any) -> Any:
@@ -1138,10 +1188,7 @@ class Tx:
                 )
             elif coerced is None:
                 if sid is not None and (kind, sid) not in self._freshly_created:
-                    if any(
-                        view.predicate == info.predicate and view.qualifier is None
-                        for view in self._existing_claims(kind, sid)
-                    ):
+                    if self._scalar_slot_has_live_claim(kind, sid, info.predicate, target):
                         self._changes.append(
                             RetireChange(
                                 target=f"{kind}/{sid}#{info.predicate}", reason="was-rescinded"
@@ -1650,7 +1697,12 @@ class Tx:
             trigger_name=trigger_name,
             findings=findings,
         )
-        merged_defs = _merge_staged_pipeline_definitions(self._definitions, defs, pipeline=pipeline)
+        merged_defs = _merge_staged_pipeline_definitions(
+            self._definitions,
+            defs,
+            pipeline=pipeline,
+            auto_input_capture_contracts=self._auto_input_capture_contracts,
+        )
         self._definitions.extend(merged_defs)
         if name not in self._pipelines:
             self._pipelines.append(name)
@@ -1732,6 +1784,8 @@ class Tx:
                 staged_pipe._assert_coordinate_current()
             if request_at is None:
                 request_at = self._staged_pipelines[0][1]
+        if (request_at is None or request_at == "head") and self._observed_clear_at is not None:
+            request_at = self._observed_clear_at
 
         request = WriteRequest(
             because=self._because,

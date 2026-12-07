@@ -714,7 +714,8 @@ class CruxibleClient:
         if source_id is not None:
             params["source_id"] = source_id
         if source_ids is not None:
-            params["source_ids"] = list(source_ids)
+            ids = list(source_ids)
+            params["source_ids"] = ids if ids else [""]
         if root is not None:
             params["root"] = root
         if path is not None:

@@ -947,3 +947,82 @@ def test_tx_stage_deduplicates_definitions_across_multiple_parameterized_lines(
     assert tx_dup.receipt is not None and tx_dup.receipt.status == "accepted"
     assert tx_dup.receipt.pipelines == ("sec.multi_line",)
     assert cx._get("CaptureContract:sec.param_feed", "proof", None, None).proof is not None  # noqa: SLF001
+
+    # Astra R1 P2 #5: tx.stage(pipe) followed by tx.add_definitions(explicit_cc) reconciles cleanly.
+    from cruxible_client._error_base import CoreError
+    from cruxible_client.authoring.pipeline import PipelineError
+    from cruxible_client.contracts.authoring.models import CaptureContractInputRecord
+
+    pipe_rev = cx.pipeline(
+        "sec.rev_order",
+        inputs={
+            "feed": cx.file_input(
+                "feed",
+                capture_contract="sec.rev_feed",
+                logical_source="rev-feed",
+                path_param="path",
+            ),
+        },
+        outputs=Advisory.emit(cx),
+        description="Verify reverse-order explicit CaptureContract reconciliation.",
+    )
+    explicit_ok = CaptureContractInput(
+        kind="capture_contract",
+        capture_contract=CaptureContractInputRecord(
+            name="sec.rev_feed",
+            shape="http_response",
+            grade="observed",
+        ),
+    )
+    with cx.tx(because="Stage then override with explicit CaptureContract", dry_run=True) as tx_rev:
+        tx_rev.stage(pipe_rev)
+        tx_rev.add_definitions(explicit_ok)
+    rev_ccs = [
+        d.capture_contract
+        for d in tx_rev._definitions  # noqa: SLF001
+        if isinstance(d, CaptureContractInput)
+        and isinstance(d.capture_contract, CaptureContractInputRecord)
+        and d.capture_contract.name == "sec.rev_feed"
+    ]
+    assert len(rev_ccs) == 1 and rev_ccs[0].shape == "http_response"
+
+    explicit_bad = CaptureContractInput(
+        kind="capture_contract",
+        capture_contract=CaptureContractInputRecord(
+            name="sec.rev_feed",
+            shape="procedure_output",
+            grade="derived",
+        ),
+    )
+    tx_rev_bad = cx.tx(because="Reject incompatible reverse-order CaptureContract", dry_run=True)
+    tx_rev_bad.stage(pipe_rev)
+    with pytest.raises(PipelineError, match="incompatible with file_input"):
+        tx_rev_bad.add_definitions(explicit_bad)
+
+    # Astra R1 P2 #4: transient read failure must NOT be treated as missing CaptureContract.
+    pipe_err = cx.pipeline(
+        "sec.err_order",
+        inputs={
+            "feed": cx.file_input(
+                "feed",
+                capture_contract="sec.transient_feed",
+                logical_source="err-feed",
+                path_param="path",
+            ),
+        },
+        outputs=Advisory.emit(cx),
+    )
+    cx_cls = type(cx)
+    orig_get = cx_cls._get  # noqa: SLF001
+
+    def _boom_get(self: object, ref: str, *args: object, **kwargs: object) -> object:
+        if ref == "CaptureContract:sec.transient_feed":
+            raise CoreError("transient backend failure")
+        return orig_get(self, ref, *args, **kwargs)  # type: ignore[arg-type]
+
+    cx_cls._get = _boom_get  # type: ignore[method-assign]  # noqa: SLF001
+    try:
+        with pytest.raises(CoreError, match="transient backend failure"):
+            pipe_err._synthesize()  # noqa: SLF001
+    finally:
+        cx_cls._get = orig_get  # type: ignore[method-assign]  # noqa: SLF001

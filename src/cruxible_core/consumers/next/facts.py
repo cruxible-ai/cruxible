@@ -114,7 +114,10 @@ if TYPE_CHECKING:
 #: repairs and place ``cruxible.claim.retire`` as a secondary alternative.
 #: 24: ``whole`` column on ``citation_commitments`` so whole-file workspace
 #: citations compare the full source digest instead of unique substring matches.
-FORMAT = 24
+#: 25: ``claim_citation_commitments`` keeps carried-over citations visible across
+#: ClaimType succession (ignoring ``claim_type_digest``-only statement changes), so
+#: states built at 24 must rebuild once to recover any masked commitments.
+FORMAT = 25
 #: (<TEXT>, <CLAIM_ID>), and a due dispatch names its Line. A state built at 15 stores
 #: rows with the old commands and ids, so it must rebuild once. (15: subject-end entries
 #: per (end, pair) key; live key-object index.)

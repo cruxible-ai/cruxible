@@ -1648,3 +1648,62 @@ def test_same_tx_repin_rejects_expired_capture_ambiguous_span_and_moved_source(
         ok, reason = planner._check_upstream_health(m1_art)  # noqa: SLF001
     assert not ok
     assert reason == "upstream_rebind_loses_support"
+
+
+def test_scalar_clear_strict_coordinate_and_next_facts_format_bump(
+    playbill_http: tuple[TestClient, str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Astra R1 P2 #1 & #2: facts.FORMAT bumped to 25; scalar clear is strict and pinned."""
+    from cruxible_client.authoring import tx as tx_mod
+    from cruxible_client.contracts.errors import CruxibleError
+    from cruxible_client.contracts.write import RetireChange
+    from cruxible_core.consumers.next import facts
+
+    assert facts.FORMAT == 25
+
+    client, instance_id, _reviewer_key = playbill_http
+    ws = tmp_path / "ws"
+    ws.mkdir(parents=True, exist_ok=True)
+    f = ws / "spec.md"
+    f.write_text("# Spec\n\nFact one.\n", encoding="utf-8")
+    cx = _make_sdk(client, instance_id, ws)
+
+    class NoteItem(Subject):
+        kind = "test.note_item"
+        status: str
+        note: str | None = None
+
+    with cx.tx(because="Seed item with note") as seed:
+        seed.schema(NoteItem)
+        seed.put(NoteItem(id="n1", status="open", note="hi"), cite=cite("spec.md:3"))
+    coord_with_note = cx._client.head(instance_id).coordinate  # noqa: SLF001
+
+    with cx.tx(because="Clear note") as clear_tx:
+        clear_tx.update(NoteItem, "n1", note=None)
+    assert clear_tx.receipt is not None and clear_tx.receipt.status == "accepted"
+
+    # Reading at the earlier coordinate (where note was live) MUST emit RetireChange.
+    pinned = cx.tx(because="Pinned clear checks at=", at=coord_with_note, dry_run=True)
+    pinned.update(NoteItem, "n1", status="closed", note=None)
+    assert any(
+        isinstance(ch, RetireChange) and ch.target == "test.note_item/n1#test.note_item.note"
+        for ch in pinned._changes  # noqa: SLF001
+    )
+
+    # With unpinned at=None, skipping an empty clear records _observed_clear_at guard.
+    guarded = cx.tx(because="Empty clear pins observed head", at=None, dry_run=True)
+    guarded.update(NoteItem, "n1", status="closed", note=None)
+    assert guarded._observed_clear_at is not None  # noqa: SLF001
+    assert not any(isinstance(ch, RetireChange) for ch in guarded._changes)  # noqa: SLF001
+
+    # On a read error, fail closed (emit RetireChange instead of silently dropping the clear).
+    def _fail_fetch(*args: object, **kwargs: object) -> object:
+        raise CruxibleError("transient read error")
+
+    monkeypatch.setattr(tx_mod, "_fetch_live_claims_for_subjects", _fail_fetch)
+    fallback = cx.tx(because="Read error must not drop clear", dry_run=True)
+    fallback.update(NoteItem, "n1", status="closed", note=None)
+    assert any(
+        isinstance(ch, RetireChange) and ch.target == "test.note_item/n1#test.note_item.note"
+        for ch in fallback._changes  # noqa: SLF001
+    )
