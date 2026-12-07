@@ -1137,12 +1137,16 @@ class Tx:
                     sync_removals=True,
                 )
             elif coerced is None:
-                if sid is not None:
-                    self._changes.append(
-                        RetireChange(
-                            target=f"{kind}/{sid}#{info.predicate}", reason="was-rescinded"
+                if sid is not None and (kind, sid) not in self._freshly_created:
+                    if any(
+                        view.predicate == info.predicate and view.qualifier is None
+                        for view in self._existing_claims(kind, sid)
+                    ):
+                        self._changes.append(
+                            RetireChange(
+                                target=f"{kind}/{sid}#{info.predicate}", reason="was-rescinded"
+                            )
                         )
-                    )
             else:
                 self._changes.append(
                     SetChange(

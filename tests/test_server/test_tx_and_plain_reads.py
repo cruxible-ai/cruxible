@@ -1178,3 +1178,54 @@ def test_tx_minted_ref_resolution_ownership_rollback_and_repin_slot_reads(
     repin_vals = sorted(str(ch.after) for ch in tx_rep.receipt.outcome.changes if ch.op == "repin")
     assert repin_vals == ["alpha", "beta", "gamma"]
     assert all(ch.before == ch.after for ch in tx_rep.receipt.outcome.changes if ch.op == "repin")
+
+
+def test_tx_update_none_noop_when_scalar_slot_empty(
+    playbill_http: tuple[TestClient, str, Path], tmp_path: Path
+) -> None:
+    """A3: tx.update(..., field=None) is a no-op when the scalar slot has no live Claim."""
+    client, instance_id, _key = playbill_http
+    ws = tmp_path / "ws"
+    ws.mkdir(parents=True, exist_ok=True)
+    src = ws / "policy.md"
+    src.write_text("# Policy\n\nInitial ruling.\nUpdated ruling.\n", encoding="utf-8")
+
+    cx = _make_sdk(client, instance_id, ws)
+    with cx.tx(because="Seed decision with empty note slot") as seed:
+        seed.schema(Premise, Mitigation, Decision)
+        seed.put(Decision(id="d1", status="active"), cite=cite("policy.md:3"))
+    assert cx.get(Decision, "d1").note is None
+
+    # Solo None patch on an already-empty scalar slot is unchanged (no slot_empty error).
+    with cx.tx(because="Clear already empty note") as noop_tx:
+        noop_tx.update(Decision, "d1", note=None)
+    assert noop_tx.receipt is not None and noop_tx.receipt.status == "unchanged"
+
+    # Mixed read-modify-write patch carrying an already-empty note=None succeeds cleanly.
+    with cx.tx(because="Update status while leaving note empty") as patch_tx:
+        patch_tx.update(Decision, "d1", status="accepted_risk", note=None, cite=cite("policy.md:4"))
+    assert patch_tx.receipt is not None and patch_tx.receipt.status == "accepted"
+    assert cx.get(Decision, "d1").status == "accepted_risk"
+    assert cx.get(Decision, "d1").note is None
+
+    # Setting a value and clearing it with None still retires the live Claim.
+    with cx.tx(because="Set note value") as set_tx:
+        set_tx.update(Decision, "d1", note="temporary exception", cite=cite("policy.md:4"))
+    assert cx.get(Decision, "d1").note == "temporary exception"
+
+    with cx.tx(because="Retire live note value") as retire_tx:
+        retire_tx.update(Decision, "d1", note=None)
+    assert retire_tx.receipt is not None and retire_tx.receipt.status == "accepted"
+    assert cx.get(Decision, "d1").note is None
+
+    # Clearing again after retirement is also a clean no-op.
+    with cx.tx(because="Clear retired note slot") as second_noop:
+        second_noop.update(Decision, "d1", note=None)
+    assert second_noop.receipt is not None and second_noop.receipt.status == "unchanged"
+
+    # Freshly created subject in same tx followed by string-id update(..., note=None).
+    with cx.tx(because="Create d2 and patch empty note") as fresh_tx:
+        fresh_tx.put(Decision(id="d2", status="active"), cite=cite("policy.md:3"))
+        fresh_tx.update(Decision, "d2", note=None)
+    assert fresh_tx.receipt is not None and fresh_tx.receipt.status == "accepted"
+    assert cx.get(Decision, "d2").note is None
