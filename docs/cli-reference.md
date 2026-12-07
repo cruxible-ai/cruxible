@@ -2983,6 +2983,8 @@ PRD-c1… rollout-healthy procedure_unit satisfied run=RUN-3f…
 ## line
 
 ~~~text
+cruxible line list [--limit N] [--cursor CURSOR] [--at OID] [--evaluation-time TS]
+  [--full-ids] [--json]
 cruxible line enable [LINE]... [--runbook RUNBOOK] [--dry-run|--commit] [--at OID] [--yes]
   [--json]
 cruxible line disable LINE [--dry-run|--commit] [--at OID] [--yes] [--json]

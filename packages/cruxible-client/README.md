@@ -1,7 +1,7 @@
 # Cruxible Python SDK
 
 Typed, governed state for `cruxible python SCRIPT` (static type-check: `cruxible python --check SCRIPT`).
-When searching bundled docs with `rg`, pipe to `| head -40` and skip `advanced-sdk.md` / `cli-reference.md` (780+ KB) unless you need low-level detail. Generated `.cruxible/schema.py` holds `Subject` classes and `Patch` `TypedDict`s (refresh via `cruxible stub --out .cruxible/schema.py` or `cx.stub()`).
+When searching bundled docs with `rg`, pipe to `| head -40` and skip `advanced-sdk.md` / `cli-reference.md` (780+ KB) unless you need low-level detail. Generated `.cruxible/schema.py` holds `Subject` classes, `*Patch` `TypedDict`s, and `*Row` `TypedDict`s for pipeline reducers (refresh via `cruxible stub --out .cruxible/schema.py` or `cx.stub()`).
 
 ## Defining a vocabulary
 
@@ -10,7 +10,7 @@ Declare `Subject` subclasses inline or import from `schema`. Non-key scalar fiel
 ```python
 from datetime import date
 from typing import Annotated, Literal
-from cruxible_client import Cruxible, Field, NeedsReview, Ref, Subject, cite
+from cruxible_client import Cruxible, Field, Ref, Subject, cite
 
 class Mitigation(Subject):
     owner: str
@@ -20,14 +20,14 @@ class Decision(Subject):
     kind = "sec.decision"
     status: Literal["active", "waived_temporary", "accepted_risk", "invalidated"]
     summary: Annotated[str, Field(max_len=400)]
-    scan_ok: Annotated[bool | None, Field(role="observation", contracts=("sec.scan@1",))] = None
+    scan_ok: Annotated[bool | None, Field(role="observation", contracts=("sec.scan",))] = None
     depends_on: list[Ref[Mitigation]] = []
     review_by: date | None = None
 ```
 
-- Types: `str`, `int`, `float`, `bool`, `date`, `datetime`, `Literal[...]`, `list[T]` (maps to `cardinality="many"`), `T | None`, `Ref[K]` / `Ref[A | B]`. Strings have no 256-char default cap (64 KiB UTF-8 max).
+- Types: `str`, `int`, `float`, `bool`, `date`, `datetime`, `Literal[...]`, `list[T]` (maps to `cardinality="many"`), `T | None`, `Ref[K]` / `Ref[A | B]` (`.id`, `.kind`, `.canonical`). Strings have no 256-char default cap (64 KiB UTF-8 max).
 - `Field(*, default=..., max_len=None, min_len=None, pattern=None, min=None, max=None, role=None, permitted_roles=None, key=False, description=None, predicate=None, evidence=None, contracts=None, ordered=False, max_items=None, list_value=False)`.
-- `role="observation"` requires explicit `contracts=("contract@1",)` (or `evidence="self"` / `evidence="none"`).
+- `role="observation"` requires explicit unversioned `contracts=("sec.scan",)` (no `@version` suffix; or `evidence="self"` / `evidence="none"`).
 - `tx.schema(...)` creates/extends kinds and fields atomically with value writes. For **enum succession** colliding with a `tx.update` on the same Claim, submit the schema change in its own proposal first.
 
 ## Atomic writes (`cx.tx`), `based_on`, and evidence (`cite`)
@@ -44,12 +44,13 @@ with Cruxible.connect() as cx:
         )
         tx.update(Mitigation, mit, active=False, cite=cite("/abs/external/packet.md"))
         tx.note("docs/notes.md", heading="Check", under="Notes", text="Verified.", about=[dec])
-        tx.rebind("CLM-...", cite=cite("src/app.py:20-30"))  # batch multiple rebinds in one tx
+        tx.rebind("CLM-...", cite=cite("src/app.py:20-30"))  # batch rebinds in one tx
+        tx.repin(all_stale=True)                           # batch stale repins in the same tx
         tx.retire(Decision, "old-d0", reason="superseded")
 ```
 
-- `tx.put(record, *, cite=None, based_on=None, role=None) -> Ref[S]`; `tx.update(Model, subject_id, patch=None, /, *, cite=None, based_on=None, role=None, **fields) -> Ref[S]`; `tx.rebind(target, *, cite=None, file=None, section=None, snapshot=None, capture=None, citation=None) -> Tx`; dynamic: `tx.put_raw(...)`, `tx.update_raw(...)`.
-- `tx.receipt` returns `TxReceipt`; refusals raise `TxRefusalError` (`.error_code`, `.candidates`, `.repair_line`). Use `dry_run=True` to preview and `accept="never"` to leave a proposal for an independent `reviewer`.
+- `tx.put(record, *, cite=None, based_on=None, role=None) -> Ref[S]`; `tx.update(Model, subject_id, patch=None, /, *, cite=None, based_on=None, role=None, **fields) -> Ref[S]` (partial patch: only supplied fields change); `tx.rebind(target, *, cite=None, file=None, section=None, snapshot=None, capture=None, citation=None) -> Tx`; `tx.repin(targets=None, *, all_stale=False, from_upstream=None, allow_value_changed=False) -> Tx`; `tx.stage(pipe, ...) -> Tx`; dynamic: `tx.put_raw(...)`, `tx.update_raw(...)`.
+- `because=` on `cx.tx(...)` must be a single line `<= 280` chars for Claim writes (checked client-side before sending). `tx.receipt` returns `TxReceipt`; refusals raise `TxRefusalError` (`.error_code`, `.candidates`, `.repair_line`). Use `dry_run=True` to preview and `accept="never"` to leave a proposal for an independent `reviewer`.
 - `based_on`: accepts `"kind/id#field"`, `"CLM-<12+ hex>"`, or `(ref, "field")`. On a `cardinality="many"` field with 2+ live Claims, pin exact `"CLM-..."` IDs to avoid `based_on_ambiguous`.
 - `cite(target, *, lines=None, section=None, anchor=None, whole=False, snapshot=False, source_id=None, media_type=None, replace=False, own_words=False)`:
   - **Workspace paths** (`"dir/f.py:10-20"`, `"dir/f.md#anchor"`, `section=("H1", "H2")`, bare `"dir/f.json"`, or `whole=True`) stay live `WorkspaceSourceSpec` citations preserving portable repo-relative paths and drift checks.
@@ -69,24 +70,32 @@ cx.repin(all_stale=True, because="Checked upstream change", dry_run=True)
 cx.rebind("CLM-...", file="src/app.py:20-30", because="Line shifted after refactor")
 ```
 
-Fields with 2+ contending live Claims raise `ContendedClaimError` on attribute access. `cx.rebind(...)` accepts `file=`, `section=`, `snapshot=`, `snapshot_id=`, `snapshot_section=`, `snapshot_replace=`, `capture=`, `from_capture=`, `citation=`, `because=`, `dry_run=`, `accept=`, `at=`; batch multiple rebinds in one proposal with `tx.rebind(...)` inside `with cx.tx(...):`.
+Fields with 2+ contending live Claims raise `ContendedClaimError` on attribute access. `cx.rebind(...)` accepts `file=`, `section=`, `snapshot=`, `snapshot_id=`, `snapshot_section=`, `snapshot_replace=`, `capture=`, `from_capture=`, `citation=`, `because=`, `dry_run=`, `accept=`, `at=`; batch multiple rebinds and stale repins in one proposal with `tx.rebind(...)` and `tx.repin(...)` inside `with cx.tx(...):`.
 
-## Deterministic gates (`@cx.gate`) and pipelines (`cx.pipeline`)
+## Deterministic pipelines (`cx.pipeline`) and `tx.stage`
 
 ```python
-@cx.gate(name="sec.check_mfa", inputs={"scan": cx.source_input("scan", capture_contract="sec.raw_scan")})
-def check_mfa(scan: dict) -> Decision:
-    if scan.get("ambiguous"):
-        raise NeedsReview("Manual review required", code="ambiguous_scan")
-    return Decision(id=scan["id"], status="active", summary="MFA verified")
+from cruxible_provider_runtime import decline  # plain reducer; do NOT decorate with @derive
 
-with cx.tx(because="Register or succeed gate", accept="never") as tx:
-    tx.gate(check_mfa, mandate="settle", expires="P30D", renew_mandate=True)
+def check_mfa(scan) -> list[DecisionRow]:  # or return a TypedDict of list[*Row] for multi-target
+    data = scan.json() if hasattr(scan, "json") else scan
+    if data.get("ambiguous"):
+        raise decline("ambiguous_scan", "Manual review required")
+    return [{"id": data["id"], "status": "active", "summary": "MFA verified"}]
+
+pipe = cx.pipeline(
+    "sec.check_mfa",
+    inputs={"scan": cx.source_input("scan", capture_contract="sec.raw_scan")},
+    fn=check_mfa,  # infers outputs from return type & validates parameter names
+    refusals={"ambiguous_scan": "Manual review required"},
+)
+rows, verdict = pipe.test(scan={"id": "d1", "ambiguous": False})  # local dry check -> GateOutcome
+with cx.tx(because="Register or succeed pipeline", accept="never") as tx:
+    tx.stage(pipe, mandate="settle", expires="P30D", renew_mandate=True)
 ```
 
-- Multi-input / multi-target automation: `pipe = cx.pipeline(name, inputs={"feed": cx.file_input(path_param="archive"), "state": cx.state_input(Model)}, outputs=[Model.emit(cx, fields=...)], refusals=[...])`. Reducer outputs may emit `list[T]` directly for `cardinality="many"` fields (including `[]`).
-- Bind lines with `pipe.bind_line(name, parameters={"archive": "feeds/tick_01.json"}, mandate="settle", expires="P30D")`. Combine multiple line drafts into one proposal with `ChangeSetDraft.merge(d1, d2, ...)` (never mutate `._members`). Renew mandates with `cx.line(name).renew_mandate(...).preview()`.
-- Provider package helpers live in **`cruxible_provider_runtime`** (`from cruxible_provider_runtime import decline, derive`; `CaptureView.raw_bytes()` / `.text()`), published via `cruxible provider publish FILE --pipeline NAME --yes --json [--offline ...]`.
+- Multi-input / multi-target: pass `inputs={"feed": cx.file_input("feed", capture_contract="...", logical_source="...", path_param="archive"), "waivers": cx.state_input("waivers", model=Waiver, field="active")}` and `outputs=[Model.emit(cx, fields=...), ...]` (or `outputs={...}` or `fn=`). Reducers emit `list[T]` directly for `cardinality="many"` fields (including `[]`). `state_input(..., model=M, field="...")` always takes an explicit `field=`.
+- Publish standalone reducer modules with `cruxible provider publish FILE --pipeline NAME --yes --json [--offline ...]` (do not decorate `--pipeline` reducers with `@derive`; `CaptureView` provides `.json()`, `.text()`, `.raw_bytes()`). Or bind Lines outside `tx.stage` via `pipe.bind_line(name, parameters={...}, mandate="settle", expires="P30D")`; merge drafts with `ChangeSetDraft.merge(d1, d2, ...)`. Renew mandates with `cx.line(name).renew_mandate(...).preview()`.
 
 ## CLI quick reference
 
@@ -98,14 +107,14 @@ cruxible query KIND [--limit N] [--json]               # list Subjects of a kind
 cruxible source add|register|ingest|list               # manage workspace & snapshot sources
 cruxible principal add NAME --key-dir DIR | list       # create / list signing principals
 cruxible proposal list [--all|--status open|settled|all]  # defaults to open only
-cruxible proposal review ID [--json]                   # inspect changes before approving
+cruxible proposal review ID [--json] [--include-changes]  # compact diff (avoid --detail --json)
 cruxible proposal approve ID --signer-id reviewer --key PATH  # independent reviewer signature
 cruxible proposal withdraw ID --reason TEXT            # close an unneeded proposal
-cruxible line run NAME [--json]                        # execute a bound Line
+cruxible line list|run NAME [--json]                   # list or execute bound Lines
 cruxible procedure run NAME '{}' [--json]              # accepts file path, '-', or inline JSON
 cruxible repin ... | cruxible rebind ...               # refresh stale pins / drifted cites
 ```
 
 ## Exports
 
-Primary (`cruxible_client`): `Cruxible`, `CruxibleClient`, `Subject`, `Ref`, `ref`, `Field`, `Tx`, `TxReceipt`, `TxRefusalError`, `TxStatus`, `cite`, `CitationSpec`, `gate`, `GateFunction`, `GateSpec`, `GateOutcome`, `NeedsReview`, `ContendedClaimError`, `SchemaDefinitionError`, `advanced`, `contracts`, `errors`. Low-level (`cruxible_client.advanced`, `docs/advanced-sdk.md`): includes `ChangeSetDraft` and `ProcedureSequence`.
+Primary (`cruxible_client`, 18 exports): `Cruxible`, `CruxibleClient`, `Subject`, `Ref`, `ref`, `Field`, `Tx`, `TxReceipt`, `TxRefusalError`, `TxStatus`, `cite`, `CitationSpec`, `GateOutcome`, `ContendedClaimError`, `SchemaDefinitionError`, `advanced`, `contracts`, `errors`. Low-level (`cruxible_client.advanced`, `docs/advanced-sdk.md`): includes `ChangeSetDraft` and `ProcedureSequence`.

@@ -485,7 +485,7 @@ The value verbs on each surface:
 
 | | One change | Several, atomically |
 |---|---|---|
-| SDK | `cx.set(...)`, `cx.retire(...)`, `cx.rebind(...)` | `with cx.tx(because=...) as tx:` (`tx.schema`, `tx.put`, `tx.update`, `tx.retire`, `tx.note`, `tx.gate`) |
+| SDK | `cx.set(...)`, `cx.retire(...)`, `cx.rebind(...)`, `cx.repin(...)` | `with cx.tx(because=...) as tx:` (`tx.schema`, `tx.put`, `tx.update`, `tx.rebind`, `tx.repin`, `tx.retire`, `tx.note`, `tx.stage`) |
 | CLI | `cruxible set`, `add`, `retire`, `rebind` | `cruxible write FILE` or `write -` |
 | MCP (optional) | `cruxible_set`, `cruxible_retire` | `cruxible_write` (`set`, `add`, `retire` changes, plus `docs`) |
 

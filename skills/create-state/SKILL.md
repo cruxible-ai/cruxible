@@ -20,7 +20,7 @@ description: Define or extend Cruxible vocabulary and evidence-backed values for
 
 ## 3. Write atomically through the typed Python SDK
 
-- Prefer `cruxible python` with `Subject` classes (`.cruxible/schema.py` or inline), `cx.tx(because=...)` (`schema`, `put`, `update`, `retire`, `note`), and `cite(...)` for atomic writes.
+- Prefer `cruxible python` with `Subject` classes (`.cruxible/schema.py` or inline), `cx.tx(because=...)` (`schema`, `put`, `update`, `rebind`, `repin`, `retire`, `note`, `stage`), and `cite(...)` for atomic writes (keep `because=` single-line and `<= 280` chars).
 - For new kinds or fields, grep the `SDK doc:` file from `cruxible orient` for `Defining a vocabulary`.
 - Dry-run first, confirm verdicts are supported and inspect blast radius, then commit.
 

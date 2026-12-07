@@ -1,6 +1,6 @@
 # Advanced Python SDK Reference
 
-> For the one-page primary SDK guide (`Subject`, `cx.tx`, `cite`, `@cx.gate`), see `packages/cruxible-client/README.md` (`python-sdk.md`). Low-level APIs live under `cruxible_client.advanced`.
+> For the one-page primary SDK guide (`Subject`, `cx.tx`, `cite`, `cx.pipeline`, `tx.stage`), see `packages/cruxible-client/README.md` (`python-sdk.md`). Low-level APIs live under `cruxible_client.advanced`.
 
 `cruxible-client` is the Python client for a Cruxible daemon; `pip install
 cruxible` installs it together with the daemon, CLI and MCP server. It is the
@@ -1600,7 +1600,8 @@ pipeline(
     name: str,
     *,
     inputs: PipelineInput | Sequence[PipelineInput] | Mapping[str, PipelineInput],
-    outputs: PipelineTarget | Mapping[str, PipelineTarget],
+    outputs: PipelineTarget | Sequence[PipelineTarget] | Mapping[str, PipelineTarget] | None = None,
+    fn: Callable[..., Any] | None = None,
     refusals: Sequence[str | PipelineRefusalSpec] | Mapping[str, str | Mapping[str, Any]] = (),
     description: str | None = None,
     rationale: str | None = None,
@@ -1611,7 +1612,7 @@ pipeline(
 ) -> PipelineDraft
 ```
 
-Builds a declarative single-target or multi-target pipeline anchored on typed `World` targets (`w.<kind>.emit(...)`) and typed inputs (`cx.file_input(...)`, `cx.source_input(...)`, `cx.state_input(...)`). Synthesizes row Contracts, a derived CaptureContract, wrapper Contracts, a pure Capability, an optional refusal Contract, additive ClaimType evidence admission rules, and a Procedure graph pinned at one accepted coordinate. Call `.preview()`, `.submit()`, `.publish_provider(file)`, and `.bind_line(...)` on the returned `PipelineDraft`.
+Builds a declarative single-target or multi-target pipeline anchored on typed targets (`Model.emit(cx, ...)`, `w.<kind>.emit(...)`, or inferred from `fn=` return annotations including `*Row` `TypedDict`s) and typed inputs (`cx.file_input(...)`, `cx.source_input(...)`, `cx.state_input(...)`). Synthesizes row Contracts, a derived CaptureContract, wrapper Contracts, a pure Capability, an optional refusal Contract, additive ClaimType evidence admission rules, and a Procedure graph pinned at one accepted coordinate. Call `.test(**inputs)`, `.preview()`, `.submit()`, `.publish_provider(file)`, and `.bind_line(...)` on the returned `PipelineDraft`, or stage registration/succession atomically inside `cx.tx(...)` via `tx.stage(pipe, ...)`.
 
 <a id="api-cruxible-file-input"></a>
 
@@ -1672,6 +1673,8 @@ state_input(
     *,
     query: str | None = None,
     claim_type: str | None = None,
+    model: type[Any] | None = None,
+    field: str | None = None,
     subject: str | None = None,
     subject_kind: str | None = None,
     subject_param: str | None = None,
@@ -1681,7 +1684,7 @@ state_input(
 ) -> StatePipelineInput
 ```
 
-Declares one accepted-state input for `Cruxible.pipeline`, reading either an accepted `QueryDefinition` (`query`) or accepted Claims (`claim_type`) directly into the pipeline reducer without rebuilding or re-approving the pipeline when baseline data changes. For `claim_type` reads, `subject` must be a bare canonical subject id (for example `"w01"`, not `"waiver/w01"`).
+Declares one accepted-state input for `Cruxible.pipeline`, reading an accepted `QueryDefinition` (`query`), accepted Claims by predicate (`claim_type`), or a typed `Subject` field (`model=` with explicit `field=`) directly into the pipeline reducer without rebuilding or re-approving the pipeline when baseline data changes. For `claim_type` or `model`/`field` reads, `subject` must be a bare canonical subject id (for example `"w01"`, not `"waiver/w01"`).
 
 <a id="api-cruxible-admit-source-capture"></a>
 
@@ -3307,7 +3310,7 @@ Opens an atomic transaction context manager that submits staged definitions, Cla
 
 `stub(*, out: str | Path | None = None) -> str`
 
-Generates plain typed `Subject` subclasses and `Patch` `TypedDict`s for the accepted vocabulary (`.cruxible/schema.py`).
+Generates plain typed `Subject` subclasses, `*Patch` `TypedDict`s, and `*Row` `TypedDict`s for the accepted vocabulary (`.cruxible/schema.py`).
 
 ### `Cruxible.list`
 
@@ -3315,11 +3318,11 @@ Generates plain typed `Subject` subclasses and `Patch` `TypedDict`s for the acce
 
 Reads Subjects of `model`'s kind as plain typed `Subject` instances.
 
-### `Cruxible.gate`
+### `PipelineDraft.test`
 
-`gate(name: str | None = None, *, inputs: Any = None, reads: Any = None, mandate: Literal["propose", "settle"] | None = None, create: Literal["never", "if_absent"] = "if_absent", role: Any = None, refusals: Mapping[str, str] | Sequence[Any] | None = None, description: str | None = None) -> Callable[[Callable[..., Any]], GateFunction]`
+`test(fn: Callable[..., Any] | None = None, /, **inputs: Any) -> tuple[dict[str, list[dict[str, Any]]] | None, GateOutcome]`
 
-Decorator that declares a deterministic gate compiling onto the declarative pipeline / Line machinery. Return values populate target Subject fields; raising `NeedsReview` records a typed `GateOutcome` refusal.
+Runs a plain pipeline reducer locally against synthetic `inputs`, validates record-set names, key presence, field names, `many` lists, and `EnumType` members, and maps declared `Declined` refusals (`raise decline(...)`) to `GateOutcome(status="review_required")`.
 
 ### `Cruxible.target`
 
@@ -3349,7 +3352,7 @@ Reads live `ClaimView` records for a Subject card at its exact coordinate via `r
 
 ### `Tx.update`
 
-`update(model: type[S], subject_id: str | Ref[S], *, cite=None, based_on=None, role=None, **fields: Any) -> Ref[S]` - partially patch selected fields on an existing typed `Subject`.
+`update(model: type[S], subject_id: str | Ref[S], patch: Mapping[str, Any] | None = None, /, *, cite=None, based_on=None, role=None, **fields: Any) -> Ref[S]` - partially patch selected fields on an existing typed `Subject` (only supplied fields change).
 
 ### `Tx.retire`
 
@@ -3359,6 +3362,10 @@ Reads live `ClaimView` records for a Subject card at its exact coordinate via `r
 
 `rebind(target=None, *, citation=None, file=None, section=None, snapshot=None, snapshot_id=None, snapshot_section=None, snapshot_replace=False, capture=None, from_capture=None, cite=None) -> Tx` - re-cite one or more live Claims (accepting `cite=` or explicit `file=`/`section=`/`snapshot=`/`capture=`) atomically inside a single proposal.
 
+### `Tx.repin`
+
+`repin(targets=None, *, all_stale=False, from_upstream=None, allow_value_changed=False) -> Tx` - refresh stale upstream dependency pins (`RepinChange`) atomically inside a single proposal. Auto-observes required workspace sources when the daemon requests `required_workspace_sources`.
+
 ### `Tx.put_raw`
 
 `put_raw(kind: str, subject_id: str | None = None, fields: Mapping[str, Any] | None = None, *, cite=None, based_on=None, role=None, create_key=None, **extra_fields: Any) -> Ref[Any]` - dynamic escape hatch for writing untyped Subjects.
@@ -3367,9 +3374,9 @@ Reads live `ClaimView` records for a Subject card at its exact coordinate via `r
 
 `update_raw(kind: str, subject_id: str | Ref[Any], fields: Mapping[str, Any] | None = None, *, cite=None, based_on=None, role=None, **extra_fields: Any) -> Ref[Any]` - dynamic escape hatch for patching untyped Subjects.
 
-### `Tx.gate`
+### `Tx.stage`
 
-`gate(fn: Any, *, bindings=None, provider=None, operation=None, mandate=None, expires=None, schedule=None, carry_lines=True, renew_mandate=True, line_name=None, mandate_name=None, trigger_name=None, findings=None) -> Tx` - register or succeed a `@cx.gate` function (with single-proposal `settle` Mandate renewal when `renew_mandate=True`, `T-S4`).
+`stage(pipeline: Any, *, bindings=None, provider=None, operation=None, parameters=None, mandate=None, expires=None, schedule=None, carry_lines=True, renew_mandate=True, line_name=None, mandate_name=None, trigger_name=None, findings=None) -> Tx` - register or succeed a `PipelineDraft` (with optional single-proposal `settle` Mandate renewal when `renew_mandate=True`, `T-S4`).
 
 ### `Tx.note`
 
@@ -3377,7 +3384,7 @@ Reads live `ClaimView` records for a Subject card at its exact coordinate via `r
 
 ### `Tx.commit`
 
-`commit() -> TxReceipt` - submit staged definitions, value changes, notes, and gates as one atomic proposal (called automatically on normal `__exit__`).
+`commit() -> TxReceipt` - submit staged definitions, value changes, notes, and pipelines as one atomic proposal (called automatically on normal `__exit__`).
 
 ## `Subject`
 

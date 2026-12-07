@@ -20,5 +20,6 @@ description: Diagnose requested questions about Cruxible state, evidence, propos
 
 ## 3. Independent proposal review
 
-- Never approve your own proposal, even with auth off. Register a second principal once with `cruxible principal add reviewer --key-dir <DIR>` (list via `cruxible principal list`), list pending items with `cruxible proposal list` (defaults to open; pass `--all` for settled history), and have a separate session acting as `reviewer` inspect the candidate's value changes, citations, definitions, blast radius, and exact digest before approving.
+- Never approve your own proposal, even with auth off. Register a second principal once with `cruxible principal add reviewer --key-dir <DIR>` (list via `cruxible principal list`), list pending items with `cruxible proposal list` (defaults to open; pass `--all` for settled history), and spawn a fresh ephemeral reviewer per batched proposal rather than reusing one long-lived reviewer across sessions so context stays small and bounded.
+- Inspect proposals with `cruxible proposal review ID --json --include-changes` (compact summary plus changes; avoid `--detail --json` on large batched proposals unless full expanded records are needed), verifying value changes, citations, definitions, blast radius, and exact digest before approving.
 - Follow [governance](references/governance-flow.md) for acceptance and stale candidates, and [guarded edits](references/concurrent-edits.md) for authorized repairs.
