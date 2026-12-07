@@ -1,7 +1,7 @@
 """Low-level authoring, DAG, pipeline, kit, source, signing, and contract APIs.
 
 Most scripts should use the primary surface from ``cruxible_client`` instead:
-``Cruxible``, ``Subject``, ``Ref``, ``Field``, ``cite``, ``gate``, ``NeedsReview``,
+``Cruxible``, ``Subject``, ``Ref``, ``Field``, ``cite``, ``cx.pipeline(...)``,
 ``cx.tx(...)``, ``cx.get(...)``, and ``cx.list(...)``.
 """
 

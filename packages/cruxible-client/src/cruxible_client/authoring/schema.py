@@ -845,7 +845,7 @@ class Subject(metaclass=_SubjectMeta):
         records: str | None = None,
     ) -> Any:
         """Build a canonical ``PipelineTarget`` targeting this ``Subject`` kind."""
-        from cruxible_client.authoring.gate import build_subject_pipeline_target
+        from cruxible_client.authoring.pipeline import build_subject_pipeline_target
 
         return build_subject_pipeline_target(
             cx,

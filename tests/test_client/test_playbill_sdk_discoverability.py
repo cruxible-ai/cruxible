@@ -127,14 +127,15 @@ def test_the_package_dir_lists_every_lazily_loaded_name() -> None:
         "Ref",
         "Field",
         "cite",
-        "gate",
-        "NeedsReview",
+        "GateOutcome",
         "Tx",
         "CruxibleClient",
         "advanced",
         "__version__",
     } <= set(listed)
     assert "World" not in set(listed)
+    for removed in ("gate", "GateFunction", "GateSpec", "NeedsReview"):
+        assert removed not in set(listed)
     assert set(cruxible_client.__all__) <= set(listed)
     assert listed == sorted(listed)
     assert "Next:" in (cruxible_client.__dir__.__doc__ or "")

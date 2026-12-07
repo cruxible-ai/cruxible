@@ -1,17 +1,20 @@
-"""Tests for annotated @cx.gate, NeedsReview, and single-transaction gate succession (T-S4)."""
+"""Tests for unified cx.pipeline, tx.stage(), and single-transaction succession (T-S4)."""
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, ClassVar, Literal
+from typing import ClassVar, Literal
 
 import pytest
 from fastapi.testclient import TestClient
 
-from cruxible_client import Cruxible, GateOutcome, NeedsReview, Subject, gate
+from cruxible_client import Cruxible, Subject
 from cruxible_client.advanced import CaptureContractInput, CaptureContractInputRecord
+from cruxible_client.authoring.pipeline import compile_pipeline_definitions
+from cruxible_client.contracts.authoring.inputs import LineInput, ProcedureMandateInput
 from cruxible_client.contracts.procedure_mandates import ProcedureMandate
+from cruxible_client.contracts.procedures.authored import ClaimsSubjectSpec, ClaimTemplateSpec
 from cruxible_client.contracts.procedures.line_specs import LineSpec, line_spec_digest
 from cruxible_client.transport.http import CruxibleClient
 from cruxible_core.runtime.playbill_manager import get_playbill_manager
@@ -51,79 +54,27 @@ def _gen_seq(instance_id: str) -> int:
         return int(history.sequence)
 
 
-def test_gate_decorator_derives_contracts_and_maps_needs_review() -> None:
-    @gate(
-        "sec.triage",
-        refusals={"ambiguous_waiver": "Multiple active waivers conflict."},
-    )
-    def triage(feed: dict[str, Any], waivers: list[Waiver]) -> list[Advisory | Tick]:
-        """Classify advisories against active waivers."""
-        if feed.get("ambiguous"):
-            raise NeedsReview(
-                "two active waivers disagree on ADV-1",
-                code="ambiguous_waiver",
-                affected_identities=["sec.advisory/adv-1"],
-                repair="Retire one conflicting waiver.",
-            )
-        if not feed.get("items"):
-            return []
-        active = {w.id for w in waivers if w.status == "active"}
-        out: list[Advisory | Tick] = []
-        for item in feed["items"]:
-            aid = item["id"]
-            out.append(
-                Advisory(
-                    id=aid,
-                    status="not_affected" if aid in active else "affected",
-                )
-            )
-        out.append(Tick(id="t1", checked=True))
-        return out
+def test_tx_stage_rejects_non_pipeline_draft(
+    playbill_http: tuple[TestClient, str, Path], tmp_path: Path
+) -> None:
+    client, instance_id, _key = playbill_http
+    cx = _make_sdk(client, instance_id, tmp_path / "ws")
 
-    assert triage.spec.name == "sec.triage"
-    assert [(p.name, p.kind) for p in triage.spec.params] == [
-        ("feed", "input"),
-        ("waivers", "state"),
-    ]
-    assert triage.spec.outputs == (Advisory, Tick)
-    assert set(triage.spec.refusal_codes) == {"ambiguous_waiver", "needs_review"}
-
-    # Plain call preserves raw Python behavior
-    raw = triage({"items": [{"id": "adv-1"}]}, [Waiver(id="adv-1", status="active")])
-    assert len(raw) == 2 and isinstance(raw[0], Advisory) and raw[0].status == "not_affected"
-
-    # invoke() serializes subjects and returns GateOutcome
-    rows, outcome = triage.invoke(
-        {"items": [{"id": "adv-1"}]}, [Waiver(id="adv-1", status="active")]
-    )
-    assert outcome == GateOutcome(status="settled", cause="settled")
-    assert rows is not None
-    assert rows["advisory"] == [{"id": "adv-1", "status": "not_affected"}]
-    assert rows["tick"] == [{"id": "t1", "checked": True}]
-
-    empty_rows, empty_outcome = triage.invoke({"items": []}, [])
-    assert empty_outcome == GateOutcome(status="no_changes", cause="no_changes")
-    assert empty_rows is not None and empty_rows["advisory"] == []
-
-    declined_rows, declined = triage.invoke({"ambiguous": True}, [])
-    assert declined_rows is None
-    assert declined.status == "review_required"
-    assert declined.cause == "declared_domain_refusal"
-    assert declined.code == "ambiguous_waiver"
-    assert declined.message == "two active waivers disagree on ADV-1"
-    assert declined.affected_identities == ("sec.advisory/adv-1",)
-    assert declined.retryable is False
+    assert not hasattr(cx, "gate")
+    with pytest.raises(TypeError, match=r"PipelineDraft"):
+        with cx.tx(because="Reject invalid stage object") as tx:
+            assert not hasattr(tx, "gate")
+            tx.stage(object())
 
 
-def test_tx_gate_registers_and_succeeds_in_one_atomic_transaction(
+def test_tx_stage_registers_and_succeeds_in_one_atomic_transaction(
     playbill_http: tuple[TestClient, str, Path], tmp_path: Path
 ) -> None:
     client, instance_id, _key = playbill_http
     workspace = tmp_path / "ws"
     cx = _make_sdk(client, instance_id, workspace)
 
-    # Seed vocabulary + feed capture contract first (then test gate create in 1 tx).
-    with cx.tx(because="Seed feed contract and gate vocabulary") as seed:
+    with cx.tx(because="Seed feed contract and pipeline vocabulary") as seed:
         seed.add_definitions(
             CaptureContractInput(
                 kind="capture_contract",
@@ -143,46 +94,49 @@ def test_tx_gate_registers_and_succeeds_in_one_atomic_transaction(
         logical_source="sec.feed",
         path="feeds/advisories.json",
     )
-
-    @cx.gate(
-        "sec.triage",
-        inputs={"feed": feed_input},
-        refusals={"ambiguous_waiver": "Conflicting waivers."},
+    waivers_input = cx.state_input(
+        "waivers",
+        claim_type="sec.waiver.status",
+        subject_kind="sec.waiver",
+        all=1000,
     )
-    def triage_v1(feed: dict[str, Any], waivers: list[Waiver]) -> list[Advisory]:
-        """Triage advisories v1."""
-        del feed, waivers
-        return []
+
+    pipe_v1 = cx.pipeline(
+        "sec.triage",
+        inputs=[feed_input, waivers_input],
+        outputs=Advisory.emit(cx),
+        refusals={"ambiguous_waiver": "Conflicting waivers."},
+        description="Triage advisories v1.",
+    )
 
     gen_before = _gen_seq(instance_id)
-    with cx.tx(because="Register sec.triage gate v1") as reg_tx:
-        reg_tx.gate(triage_v1)
+    with cx.tx(because="Register sec.triage pipeline v1") as reg_tx:
+        reg_tx.stage(pipe_v1)
     assert reg_tx.receipt is not None
     assert reg_tx.receipt.status == "accepted"
-    assert reg_tx.receipt.gates == ("sec.triage",)
+    assert reg_tx.receipt.pipelines == ("sec.triage",)
+    assert "pipelines=sec.triage" in reg_tx.receipt.summary()
     assert _gen_seq(instance_id) == gen_before + 1
 
-    # Verify compiled rev-77 Procedure exists with refusal contract
     proc_v1 = cx._get("Procedure:sec.triage", "proof", None, None)  # noqa: SLF001
     assert proc_v1.proof is not None
     v1_digest = proc_v1.proof["artifact_digest"]
 
-    # Succeed gate v1 -> v2 (adding Tick output) in ONE atomic transaction!
-    @cx.gate(
+    # Succeed pipeline v1 -> v2 (adding Tick output) in ONE atomic transaction.
+    pipe_v2 = cx.pipeline(
         "sec.triage",
-        inputs={"feed": feed_input},
+        inputs=[feed_input, waivers_input],
+        outputs={"advisories": Advisory.emit(cx), "ticks": Tick.emit(cx)},
         refusals={"ambiguous_waiver": "Conflicting waivers."},
+        description="Triage advisories v2 with tick emission.",
     )
-    def triage_v2(feed: dict[str, Any], waivers: list[Waiver]) -> list[Advisory | Tick]:
-        """Triage advisories v2 with tick emission."""
-        del feed, waivers
-        return []
 
     gen_v1 = _gen_seq(instance_id)
-    with cx.tx(because="Succeed sec.triage gate to v2") as succ_tx:
-        succ_tx.gate(triage_v2)
+    with cx.tx(because="Succeed sec.triage pipeline to v2") as succ_tx:
+        succ_tx.stage(pipe_v2)
     assert succ_tx.receipt is not None
     assert succ_tx.receipt.status == "accepted"
+    assert succ_tx.receipt.pipelines == ("sec.triage",)
     assert _gen_seq(instance_id) == gen_v1 + 1
 
     proc_v2 = cx._get("Procedure:sec.triage", "proof", None, None)  # noqa: SLF001
@@ -190,17 +144,64 @@ def test_tx_gate_registers_and_succeeds_in_one_atomic_transaction(
     assert proc_v2.proof["artifact_digest"] != v1_digest
 
 
-def test_single_tx_gate_succession_renews_settle_mandate_without_demotion(
+def test_tx_stage_registers_new_line_parameters_and_mandate_definitions(
+    playbill_http: tuple[TestClient, str, Path], tmp_path: Path
+) -> None:
+    client, instance_id, _key = playbill_http
+    cx = _make_sdk(client, instance_id, tmp_path / "ws")
+
+    with cx.tx(because="Seed feed contract and Advisory vocabulary") as seed:
+        seed.add_definitions(
+            CaptureContractInput(
+                kind="capture_contract",
+                capture_contract=CaptureContractInputRecord(
+                    name="sec.feed",
+                    shape="http_response",
+                    grade="observed",
+                ),
+            )
+        )
+        seed.schema(Advisory)
+
+    pipe = cx.pipeline(
+        "sec.triage_param",
+        inputs=[
+            cx.file_input(
+                "feed",
+                capture_contract="sec.feed",
+                logical_source="sec.feed",
+                path_param="archive",
+            )
+        ],
+        outputs=Advisory.emit(cx),
+    )
+
+    name, members = compile_pipeline_definitions(
+        cx,
+        pipe,
+        provider="triage_prov/1.0.0",
+        operation="reduce",
+        parameters={"archive": "feeds/tick_01.json"},
+        mandate="settle",
+        expires="P30D",
+    )
+    assert name == "sec.triage_param"
+    line_inputs = [m for m in members if isinstance(m, LineInput)]
+    mandate_inputs = [m for m in members if isinstance(m, ProcedureMandateInput)]
+    assert len(line_inputs) == 1
+    assert line_inputs[0].bindings["reduce"] == "triage_prov/1.0.0#reduce"
+    assert line_inputs[0].parameters == {"archive": "feeds/tick_01.json"}
+    assert len(mandate_inputs) == 1
+    assert mandate_inputs[0].grants == "settle"
+
+
+def test_single_tx_pipeline_succession_renews_settle_mandate_without_demotion(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """T-S4: Procedure succession + Line carry + settle Mandate renewal land in ONE proposal."""
-    from datetime import timedelta
-
     from cruxible_client.advanced import ProcedureSequence
     from cruxible_client.authoring.procedures import item
-    from cruxible_client.contracts.authoring.inputs import LineInput, ProcedureMandateInput
-    from cruxible_client.contracts.procedures.authored import ClaimsSubjectSpec, ClaimTemplateSpec
     from tests.test_server.test_automation_succession_f53 import (
         _approve_and_activate,
         _bootstrap_independent_instance,
@@ -241,13 +242,12 @@ def test_single_tx_gate_succession_renews_settle_mandate_without_demotion(
             ),
         )
 
-        # Preview shows carried Line + renewed_settle Mandate (no demotion to propose!).
         succ = cx.automation("sec.ingest").succeed(
             procedure=seq_v2,
             carry_lines=True,
             renew_mandate=True,
             mandate_expires="P30D",
-            rationale="T-S4 single-proposal gate succession with renewed settle mandate.",
+            rationale="T-S4 single-proposal pipeline succession with renewed settle mandate.",
         )
         preview = succ.preview()
         assert preview.ready, (preview.local_diagnostics, preview.diagnostics)
@@ -256,7 +256,6 @@ def test_single_tx_gate_succession_renews_settle_mandate_without_demotion(
         assert preview.affected_mandates[0].old_grants == "settle"
         assert preview.affected_mandates[0].new_grants == "settle"
 
-        # Single proposal + single independent review advances ledger by exactly 1 generation!
         gen_before = _gen_seq(instance_id)
         intent = succ.submit(accept="never")
         assert intent.proposal_id is not None
@@ -282,10 +281,6 @@ def test_single_tx_gate_succession_renews_settle_mandate_without_demotion(
         assert mandate_after.subject_creation == ("sec.advisory",)
         assert mandate_after.expires_at - mandate_after.valid_from == timedelta(days=30)
 
-        # Also verify compile_gate_definitions() emits Line carry + renewed settle Mandate
-        # in the same atomic member batch when succeeding an existing gate with a settle Mandate.
-        from cruxible_client.authoring.gate import compile_gate_definitions
-
         class SeededAdvisory(Subject):
             kind: ClassVar[str] = "sec.advisory"
             key: ClassVar[tuple[str, ...]] = ("slug",)
@@ -298,16 +293,16 @@ def test_single_tx_gate_succession_renews_settle_mandate_without_demotion(
             logical_source="feed.v3",
             path="feeds/v3.json",
         )
+        pipe_v3 = cx.pipeline(
+            "sec.ingest",
+            inputs=[feed_input],
+            outputs=SeededAdvisory.emit(cx),
+            description="Pipeline v3 succession.",
+        )
 
-        @cx.gate("sec.ingest", inputs={"feed": feed_input}, mandate="settle")
-        def gate_v3(feed: dict[str, Any]) -> list[SeededAdvisory]:
-            """Gate v3 succession."""
-            del feed
-            return []
-
-        name, members = compile_gate_definitions(
+        name, members = compile_pipeline_definitions(
             cx,
-            gate_v3,
+            pipe_v3,
             bindings={"reduce": "triage_prov/2.0.0#reduce"},
             renew_mandate=True,
             expires="P45D",
@@ -322,7 +317,7 @@ def test_single_tx_gate_succession_renews_settle_mandate_without_demotion(
         assert mandate_inputs[0].name == "sec.ingest.mandate"
         assert mandate_inputs[0].grants == "settle"
 
-        # Review 1B P1 #8: renewing a settle Mandate on a successor gate that adds a new
+        # Renewing a settle Mandate on a successor pipeline that adds a new
         # output kind/predicate must NOT silently widen scope or subject_creation.
         class ExtraFinding(Subject):
             kind: ClassVar[str] = "sec.extra_finding"
@@ -330,15 +325,19 @@ def test_single_tx_gate_succession_renews_settle_mandate_without_demotion(
             slug: str
             note: str
 
-        @cx.gate("sec.ingest", inputs={"feed": feed_input}, mandate="settle")
-        def gate_v4(feed: dict[str, Any]) -> list[SeededAdvisory | ExtraFinding]:
-            """Gate v4 adding an extra output."""
-            del feed
-            return []
+        pipe_v4 = cx.pipeline(
+            "sec.ingest",
+            inputs=[feed_input],
+            outputs={
+                "advisory": SeededAdvisory.emit(cx),
+                "extra_finding": ExtraFinding.emit(cx),
+            },
+            description="Pipeline v4 adding an extra output.",
+        )
 
-        _n4, members_v4 = compile_gate_definitions(
+        _n4, members_v4 = compile_pipeline_definitions(
             cx,
-            gate_v4,
+            pipe_v4,
             bindings={"reduce": "triage_prov/2.0.0#reduce"},
             renew_mandate=True,
             expires="P45D",
@@ -350,56 +349,3 @@ def test_single_tx_gate_succession_renews_settle_mandate_without_demotion(
     finally:
         for _ in gen:
             pass
-
-
-def test_review1b_gate_colliding_output_names_and_readme_example() -> None:
-    """Review 1B P2 #2 & P2 #3: colliding output record sets match; README example runs."""
-    from cruxible_client import NeedsReview, gate
-
-    class OpsSecTicket(Subject):
-        kind: ClassVar[str] = "ops.sec_ticket"
-        title: str
-
-    class OpsTicket(Subject):
-        kind: ClassVar[str] = "ops.ticket"
-        title: str
-
-    class SecTicket(Subject):
-        kind: ClassVar[str] = "sec.ticket"
-        title: str
-
-    @gate("dual.tickets")
-    def emit_both(raw: dict[str, Any]) -> list[OpsSecTicket | OpsTicket | SecTicket]:
-        del raw
-        return [
-            OpsSecTicket(id="os1", title="ops-sec"),
-            OpsTicket(id="o1", title="ops"),
-            SecTicket(id="s1", title="sec"),
-        ]
-
-    rs_map = emit_both._output_record_set_names()  # noqa: SLF001
-    assert len(set(rs_map.values())) == 3
-    records, outcome = emit_both.invoke({})
-    assert outcome.status == "settled"
-    assert records is not None
-    assert set(records.keys()) == set(rs_map.values())
-    assert len(records[rs_map["ops.sec_ticket"]]) == 1
-    assert len(records[rs_map["ops.ticket"]]) == 1
-    assert len(records[rs_map["sec.ticket"]]) == 1
-
-    # README gate pattern: raises NeedsReview(reason, code=...) or returns Subject.
-    class ReadmeDecision(Subject):
-        kind: ClassVar[str] = "sec.decision"
-        status: Literal["active", "waived"]
-        summary: str
-
-    @gate(name="sec.check_mfa")
-    def check_mfa(scan: dict[str, Any]) -> ReadmeDecision:
-        if scan.get("ambiguous"):
-            raise NeedsReview("Manual review required", code="ambiguous_scan")
-        return ReadmeDecision(id=scan["id"], status="active", summary="MFA verified")
-
-    rec_ok, out_ok = check_mfa.invoke({"id": "d1", "ambiguous": False})
-    assert out_ok.status == "settled" and rec_ok is not None
-    rec_nr, out_nr = check_mfa.invoke({"id": "d2", "ambiguous": True})
-    assert rec_nr is None and out_nr.status == "review_required" and out_nr.code == "ambiguous_scan"

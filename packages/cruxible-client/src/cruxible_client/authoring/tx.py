@@ -3,8 +3,8 @@
 ``with cx.tx(because=...) as tx:`` batches schema definitions (``tx.schema``),
 typed full puts (``tx.put``), typed partial patches (``tx.update``), retirements
 (``tx.retire``), citation rebinds (``tx.rebind``), dynamic escape hatches
-(``tx.put_raw`` / ``tx.update_raw``), and deterministic gate registrations or
-successions (``tx.gate``) into a single atomic proposal evaluated under one
+(``tx.put_raw`` / ``tx.update_raw``), and deterministic pipeline registrations or
+successions (``tx.stage``) into a single atomic proposal evaluated under one
 approval policy.
 """
 
@@ -108,7 +108,7 @@ class TxReceipt:
     claims_written: int = 0
     claims_retired: int = 0
     claims_rebound: int = 0
-    gates: tuple[str, ...] = ()
+    pipelines: tuple[str, ...] = ()
     warnings: tuple[WriteWarning, ...] = ()
     retained_citations_omitted: int = 0
     outcome: WriteOutcome | None = None
@@ -132,8 +132,8 @@ class TxReceipt:
             parts.append(f"retired={self.claims_retired}")
         if self.claims_rebound:
             parts.append(f"rebound={self.claims_rebound}")
-        if self.gates:
-            parts.append(f"gates={','.join(self.gates)}")
+        if self.pipelines:
+            parts.append(f"pipelines={','.join(self.pipelines)}")
         if self.warnings or self.retained_citations_omitted:
             total_w = len(self.warnings) + self.retained_citations_omitted
             parts.append(f"warnings={total_w}")
@@ -477,7 +477,7 @@ class Tx:
         self._changes: list[Change] = []
         self._docs: list[Any] = []
         self._sources: list[WriteSourceRegistration] = []
-        self._gates: list[str] = []
+        self._pipelines: list[str] = []
         self._label_counter = 0
         self._active_labels: set[str] = set()
         self._created_labels: dict[tuple[str, str], str] = {}
@@ -1349,13 +1349,14 @@ class Tx:
             create_if_absent=False,
         )
 
-    def gate(
+    def stage(
         self,
-        fn: Any,
+        pipeline: Any,
         *,
         bindings: Mapping[str, str] | None = None,
         provider: str | None = None,
         operation: str | None = None,
+        parameters: Mapping[str, Any] | None = None,
         mandate: Literal["settle", "propose", "none"] | None = None,
         expires: Any = None,
         schedule: Any = None,
@@ -1366,16 +1367,17 @@ class Tx:
         trigger_name: str | None = None,
         findings: Any = None,
     ) -> Tx:
-        """Register or succeed a deterministic ``@cx.gate`` function inside this atomic tx."""
+        """Stage a ``PipelineDraft`` for registration or single-tx succession inside this tx."""
         self._ensure_open()
-        from cruxible_client.authoring.gate import compile_gate_definitions
+        from cruxible_client.authoring.pipeline import compile_pipeline_definitions
 
-        name, defs = compile_gate_definitions(
+        name, defs = compile_pipeline_definitions(
             self._cx,
-            fn,
+            pipeline,
             bindings=bindings,
             provider=provider,
             operation=operation,
+            parameters=parameters,
             mandate=mandate,
             expires=expires,
             schedule=schedule,
@@ -1385,10 +1387,9 @@ class Tx:
             mandate_name=mandate_name,
             trigger_name=trigger_name,
             findings=findings,
-            pending_definitions=tuple(self._definitions),
         )
         self._definitions.extend(defs)
-        self._gates.append(name)
+        self._pipelines.append(name)
         return self
 
     def note(
@@ -1428,7 +1429,7 @@ class Tx:
         return self
 
     def commit(self) -> TxReceipt:
-        """Submit all staged definitions, value changes, and gates as one atomic proposal."""
+        """Submit all staged definitions, value changes, and pipelines as one atomic proposal."""
         if self._closed:
             assert self.receipt is not None
             return self._receipt_or_raise()
@@ -1494,7 +1495,7 @@ class Tx:
             claims_written=claims_written,
             claims_retired=claims_retired,
             claims_rebound=claims_rebound,
-            gates=tuple(self._gates),
+            pipelines=tuple(self._pipelines),
             warnings=outcome.warnings,
             retained_citations_omitted=outcome.retained_citations_omitted or 0,
             outcome=outcome,
