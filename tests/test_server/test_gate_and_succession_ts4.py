@@ -707,3 +707,243 @@ def test_automation_definition_concurrent_races_refuse(
         cx._client.activate_proposal(instance_id, tx_da.receipt.proposal_id)  # noqa: SLF001
     got_def = cx._get("Procedure:sec.concurrent", "proof", None, None)  # noqa: SLF001
     assert "Deferred B" in str(got_def.model_dump(mode="json"))
+
+
+def test_pipeline_auto_authors_missing_file_input_capture_contracts_and_checks_conflicts(
+    playbill_http: tuple[TestClient, str, Path], tmp_path: Path
+) -> None:
+    """D1: missing file_input CaptureContracts synthesize as foreign_span/observed."""
+    from cruxible_client.authoring.pipeline import PipelineError
+
+    client, instance_id, _key = playbill_http
+    cx = _make_sdk(client, instance_id, tmp_path / "ws")
+
+    with cx.tx(because="Seed vocabulary only") as seed:
+        seed.schema(Waiver, Advisory, Tick)
+    assert seed.receipt is not None and seed.receipt.status == "accepted"
+
+    # Two file_inputs sharing one missing CaptureContract deduplicate and auto-author.
+    feed_a = cx.file_input(
+        "feed_a",
+        capture_contract="sec.auto_feed",
+        logical_source="sec.feed_a",
+        path="feeds/a.json",
+    )
+    feed_b = cx.file_input(
+        "feed_b",
+        capture_contract="sec.auto_feed",
+        logical_source="sec.feed_b",
+        path="feeds/b.json",
+    )
+    pipe = cx.pipeline(
+        "sec.auto_triage",
+        inputs=[feed_a, feed_b],
+        outputs=Advisory.emit(cx),
+        description="Auto-author missing file_input contract.",
+    )
+    plan = pipe.plan()
+    assert plan.created_artifacts.count("CaptureContract:sec.auto_feed") == 1
+    with cx.tx(because="Stage pipeline without pre-authoring file_input contract") as tx:
+        tx.stage(pipe)
+    assert tx.receipt is not None and tx.receipt.status == "accepted"
+
+    got = cx._get("CaptureContract:sec.auto_feed", "proof", None, None).proof  # noqa: SLF001
+    assert isinstance(got, dict)
+    env = got["envelope"]
+    assert env["shape"] == "foreign_span"
+    assert env["epistemic_grade"] == "observed"
+
+    # Re-planning after acceptance reuses the contract cleanly (no created artifacts).
+    pipe_again = cx.pipeline(
+        "sec.auto_triage",
+        inputs=[feed_a, feed_b],
+        outputs=Advisory.emit(cx),
+        description="Auto-author missing file_input contract.",
+    )
+    plan2 = pipe_again.plan()
+    assert plan2.created_artifacts == ()
+    assert "CaptureContract:sec.auto_feed" in plan2.reused_artifacts
+
+    # Explicit compatible CaptureContract staged earlier in the same tx is preserved.
+    explicit_feed = cx.file_input(
+        "explicit",
+        capture_contract="sec.explicit_http",
+        logical_source="sec.explicit_http",
+        path="feeds/http.json",
+    )
+    pipe_explicit = cx.pipeline(
+        "sec.explicit_triage",
+        inputs=[explicit_feed],
+        outputs=Advisory.emit(cx),
+        description="Preserve explicit staged CaptureContract.",
+    )
+    with cx.tx(because="Stage explicit http_response then pipeline") as tx_exp:
+        tx_exp.add_definitions(
+            CaptureContractInput(
+                kind="capture_contract",
+                capture_contract=CaptureContractInputRecord(
+                    name="sec.explicit_http",
+                    shape="http_response",
+                    grade="observed",
+                ),
+            )
+        )
+        tx_exp.stage(pipe_explicit)
+    assert tx_exp.receipt is not None and tx_exp.receipt.status == "accepted"
+    got_exp = cx._get("CaptureContract:sec.explicit_http", "proof", None, None).proof  # noqa: SLF001
+    assert isinstance(got_exp, dict)
+    assert got_exp["envelope"]["shape"] == "http_response"
+
+    # Conflicting staged CaptureContract in same tx is refused.
+    bad_staged_feed = cx.file_input(
+        "bad_staged",
+        capture_contract="sec.bad_staged",
+        logical_source="sec.bad_staged",
+        path="feeds/bad.json",
+    )
+    pipe_bad_staged = cx.pipeline(
+        "sec.bad_staged_triage",
+        inputs=[bad_staged_feed],
+        outputs=Advisory.emit(cx),
+        description="Refuse incompatible staged CaptureContract.",
+    )
+    with pytest.raises(PipelineError, match="incompatible with file_input"):
+        with cx.tx(because="Stage incompatible database_snapshot contract") as tx_bad:
+            tx_bad.add_definitions(
+                CaptureContractInput(
+                    kind="capture_contract",
+                    capture_contract=CaptureContractInputRecord(
+                        name="sec.bad_staged",
+                        shape="database_snapshot",
+                        grade="observed",
+                    ),
+                )
+            )
+            tx_bad.stage(pipe_bad_staged)
+
+    # Conflicting accepted CaptureContract (derived / incompatible shape) is refused.
+    derived_ref = cx.file_input(
+        "derived_in",
+        capture_contract="sec.auto_triage.derived",
+        logical_source="sec.auto_triage.derived",
+        path="feeds/derived.json",
+    )
+    with pytest.raises(PipelineError, match="epistemic_grade='derived'"):
+        cx.pipeline(
+            "sec.bad_derived",
+            inputs=[derived_ref],
+            outputs=Advisory.emit(cx),
+            description="Refuse derived contract.",
+        ).plan()
+
+    with cx.tx(because="Seed incompatible database_snapshot contract") as seed_bad:
+        seed_bad.add_definitions(
+            CaptureContractInput(
+                kind="capture_contract",
+                capture_contract=CaptureContractInputRecord(
+                    name="sec.db_snap",
+                    shape="database_snapshot",
+                    grade="observed",
+                ),
+            )
+        )
+    db_ref = cx.file_input(
+        "db_in",
+        capture_contract="sec.db_snap",
+        logical_source="sec.db_snap",
+        path="feeds/db.json",
+    )
+    with pytest.raises(PipelineError, match="incompatible with file_input"):
+        cx.pipeline(
+            "sec.bad_shape",
+            inputs=[db_ref],
+            outputs=Advisory.emit(cx),
+            description="Refuse database_snapshot contract.",
+        ).plan()
+
+    # Colliding with the pipeline's own derived output CaptureContract is refused.
+    self_ref = cx.file_input(
+        "self_in",
+        capture_contract="sec.self_collide.derived",
+        logical_source="sec.self_collide",
+        path="feeds/self.json",
+    )
+    with pytest.raises(PipelineError, match="collides with the pipeline's derived output"):
+        cx.pipeline(
+            "sec.self_collide",
+            inputs=[self_ref],
+            outputs=Advisory.emit(cx),
+            description="Refuse collision with derived contract.",
+        ).plan()
+
+
+def test_tx_stage_deduplicates_definitions_across_multiple_parameterized_lines(
+    playbill_http: tuple[TestClient, str, Path], tmp_path: Path
+) -> None:
+    """D1 bonus: staging multiple Lines for one pipeline in one tx avoids path collisions."""
+    client, instance_id, _key = playbill_http
+    cx = _make_sdk(client, instance_id, tmp_path / "ws")
+
+    with cx.tx(because="Seed vocabulary") as seed:
+        seed.schema(Waiver, Advisory, Tick)
+
+    param_feed = cx.file_input(
+        "feed",
+        capture_contract="sec.param_feed",
+        logical_source="sec.param_feed",
+    )
+    pipe = cx.pipeline(
+        "sec.multi_line",
+        inputs=[param_feed],
+        outputs=Advisory.emit(cx),
+        description="Parameterized pipeline staged across two Lines.",
+    )
+    tx = cx.tx(because="Stage two distinct parameterized Lines in one tx", dry_run=True)
+    tx.stage(
+        pipe,
+        provider="triage_prov/1.0.0",
+        operation="reduce",
+        line_name="sec.multi_line.us",
+        parameters={"path": "feeds/us.json"},
+        mandate="none",
+    )
+    tx.stage(
+        pipe,
+        provider="triage_prov/1.0.0",
+        operation="reduce",
+        line_name="sec.multi_line.eu",
+        parameters={"path": "feeds/eu.json"},
+        mandate="none",
+    )
+    line_names = [d.name for d in tx._definitions if isinstance(d, LineInput)]  # noqa: SLF001
+    assert line_names == ["sec.multi_line.us", "sec.multi_line.eu"]
+    proc_defs = [d for d in tx._definitions if d.kind == "procedure"]  # noqa: SLF001
+    assert len(proc_defs) == 1
+    cc_names = [
+        d.capture_contract.name
+        for d in tx._definitions  # noqa: SLF001
+        if isinstance(d, CaptureContractInput)
+    ]
+    assert cc_names == ["sec.param_feed", "sec.multi_line.derived"]
+    assert tx._pipelines == ["sec.multi_line"]  # noqa: SLF001
+
+    # Conflicting parameters on the same line_name are NOT silently dropped.
+    tx.stage(
+        pipe,
+        provider="triage_prov/1.0.0",
+        operation="reduce",
+        line_name="sec.multi_line.us",
+        parameters={"path": "feeds/other.json"},
+        mandate="none",
+    )
+    assert [d.name for d in tx._definitions if isinstance(d, LineInput)].count(  # noqa: SLF001
+        "sec.multi_line.us"
+    ) == 2
+
+    # Also test end-to-end acceptance when staging the same pipeline twice with no provider.
+    with cx.tx(because="Stage auto-authored pipeline twice without duplicate collision") as tx_dup:
+        tx_dup.stage(pipe)
+        tx_dup.stage(pipe)
+    assert tx_dup.receipt is not None and tx_dup.receipt.status == "accepted"
+    assert tx_dup.receipt.pipelines == ("sec.multi_line",)
+    assert cx._get("CaptureContract:sec.param_feed", "proof", None, None).proof is not None  # noqa: SLF001

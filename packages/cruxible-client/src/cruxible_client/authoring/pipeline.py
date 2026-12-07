@@ -35,7 +35,7 @@ from typing import (
     is_typeddict,
 )
 
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 from cruxible_client.authoring.procedures import Sequence as ProcedureSequence
 from cruxible_client.authoring.procedures import item
@@ -63,7 +63,11 @@ from cruxible_client.contracts.capture_contract_inputs import (
     CaptureContractInputRecord,
     lower_capture_contract_input,
 )
-from cruxible_client.contracts.captures import CaptureContractAny, capture_retention_policy
+from cruxible_client.contracts.captures import (
+    CaptureContractAny,
+    CaptureFormatError,
+    capture_retention_policy,
+)
 from cruxible_client.contracts.claim_types import (
     ClaimType,
     EvidenceRequirement,
@@ -102,7 +106,11 @@ from cruxible_client.contracts.sources import (
     WorkspaceSourceSpec,
 )
 from cruxible_client.contracts.subjects import subject_path
-from cruxible_client.contracts.workspace_file import WORKSPACE_FILE_OPERATION
+from cruxible_client.contracts.workspace_file import (
+    WORKSPACE_FILE_OPERATION,
+    WorkspaceReadShapeRefused,
+    workspace_read_shape,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from cruxible_client.authoring.automation import AutomationSuccessionDraft
@@ -1753,11 +1761,38 @@ def _format_expires(
     raise PipelineError(f"unsupported expires value: {type(expires).__name__}")
 
 
+def _validate_file_input_capture_contract(
+    pipeline_name: str, cc_name: str, contract: CaptureContractAny
+) -> None:
+    """Ensure an accepted or staged CaptureContract is compatible with ``file_input``."""
+
+    if contract.lifecycle.state != "live":
+        raise PipelineError(f"pipeline {pipeline_name!r}: CaptureContract {cc_name!r} is retired")
+    if capture_retention_policy(contract).body_retention == "never_materialize":
+        raise PipelineError(
+            f"pipeline {pipeline_name!r}: CaptureContract {cc_name!r} declares "
+            "body_retention='never_materialize' and cannot supply bytes to a reducer"
+        )
+    if contract.epistemic_grade == "derived":
+        raise PipelineError(
+            f"pipeline {pipeline_name!r}: CaptureContract {cc_name!r} declares "
+            "epistemic_grade='derived'; file_input requires an observed CaptureContract"
+        )
+    try:
+        workspace_read_shape(contract)
+    except WorkspaceReadShapeRefused as exc:
+        raise PipelineError(
+            f"pipeline {pipeline_name!r}: CaptureContract {cc_name!r} is incompatible "
+            f"with file_input: {exc}"
+        ) from exc
+
+
 @dataclass
 class _SynthesizedMembers:
     plan: PipelinePlan
     contracts_to_author: tuple[tuple[str, int, dict[str, str], str | None], ...]
     capture_contract_to_author: CaptureContractInputRecord | None
+    input_capture_contracts_to_author: tuple[CaptureContractInputRecord, ...]
     capability_to_author: tuple[str, int, str, str, str] | None
     claim_type_successions: tuple[ClaimType, ...]
     procedure_sequence: ProcedureSequence
@@ -1946,6 +1981,48 @@ class PipelineDraft:
                 )
             ordinal += 1
 
+    def _resolve_file_input_capture_contract(
+        self,
+        reader: Cruxible,
+        *,
+        cc_name: str,
+        derived_cc_name: str,
+    ) -> CaptureContractInputRecord | None:
+        """Validate an existing ``file_input`` CaptureContract or synthesize a default one."""
+
+        if cc_name == derived_cc_name:
+            raise PipelineError(
+                f"pipeline {self.name!r}: file_input CaptureContract {cc_name!r} collides "
+                "with the pipeline's derived output CaptureContract"
+            )
+        try:
+            record = CaptureContractInputRecord(
+                name=cc_name,
+                shape="foreign_span",
+                grade="observed",
+            )
+        except ValidationError as exc:
+            raise PipelineError(
+                f"pipeline {self.name!r}: invalid file_input CaptureContract name "
+                f"{cc_name!r}: {exc}"
+            ) from exc
+        proof = self._fetch_proof(reader, f"CaptureContract:{cc_name}")
+        if proof is None:
+            return record
+        env = proof.get("envelope")
+        if not isinstance(env, Mapping):
+            raise PipelineError(
+                f"pipeline {self.name!r}: CaptureContract {cc_name!r} proof has no envelope"
+            )
+        try:
+            existing = _CAPTURE_CONTRACT_ADAPTER.validate_python(env)
+        except Exception as exc:
+            raise PipelineError(
+                f"pipeline {self.name!r}: CaptureContract {cc_name!r} could not be parsed: {exc}"
+            ) from exc
+        _validate_file_input_capture_contract(self.name, cc_name, existing)
+        return None
+
     def _synthesize(self) -> _SynthesizedMembers:
         if self._cached_synth is not None:
             return self._cached_synth
@@ -2025,12 +2102,26 @@ class PipelineDraft:
         )
 
         used_path_params: set[str] = set()
+        seen_file_ccs: set[str] = set()
+        input_ccs_to_author: list[CaptureContractInputRecord] = []
         source_bindings_meta: list[dict[str, object]] = []
         direct_source_rules_meta: dict[str, dict[str, object]] = {}
         for inp in self.inputs:
             if isinstance(inp, FilePipelineInput):
                 needs_workspace_file = True
                 cc_clean = inp.capture_contract.removeprefix("CaptureContract:")
+                if cc_clean not in seen_file_ccs:
+                    seen_file_ccs.add(cc_clean)
+                    input_cc_rec = self._resolve_file_input_capture_contract(
+                        reader,
+                        cc_name=cc_clean,
+                        derived_cc_name=derived_cc_name,
+                    )
+                    if input_cc_rec is not None:
+                        input_ccs_to_author.append(input_cc_rec)
+                        created.append(f"CaptureContract:{cc_clean}")
+                    else:
+                        reused.append(f"CaptureContract:{cc_clean}")
                 reduce_in_fields[inp.name] = f"capture<{cc_clean}>"
                 if inp.path is None:
                     param_name = inp.path_param
@@ -2639,6 +2730,10 @@ class PipelineDraft:
             "claim_type_evidence_updates": ct_evidence_updated,
             "spec": seq.spec().model_dump(mode="json"),
         }
+        if input_ccs_to_author:
+            plan_digest_payload["input_capture_contracts"] = [
+                rec.name for rec in input_ccs_to_author
+            ]
         plan_digest = "sha256:" + hashlib.sha256(canonical_bytes(plan_digest_payload)).hexdigest()
 
         plan = PipelinePlan(
@@ -2663,6 +2758,7 @@ class PipelineDraft:
             plan=plan,
             contracts_to_author=tuple(contracts_to_author),
             capture_contract_to_author=cc_to_author,
+            input_capture_contracts_to_author=tuple(input_ccs_to_author),
             capability_to_author=capability_to_author,
             claim_type_successions=tuple(claim_type_successions),
             procedure_sequence=seq,
@@ -2883,6 +2979,8 @@ class PipelineDraft:
         draft = self._pinned_reader().change_set(rationale=rationale or self.rationale)
         for c_name, c_ver, c_fields, c_desc in synth.contracts_to_author:
             draft.contract(c_name, version=c_ver, fields=c_fields, description=c_desc)
+        for input_cc in synth.input_capture_contracts_to_author:
+            draft.capture_contract(input_cc)
         if synth.capture_contract_to_author is not None:
             draft.capture_contract(synth.capture_contract_to_author)
         if synth.capability_to_author is not None:
@@ -3579,6 +3677,13 @@ def _synth_to_inputs(pipe: PipelineDraft) -> list[WriteDefinitionInput]:
                 fields=cast(dict[str, str | ContractFieldInput], field_inputs),
             )
         )
+    for input_cc in synth.input_capture_contracts_to_author:
+        out.append(
+            CaptureContractInput(
+                kind="capture_contract",
+                capture_contract=input_cc,
+            )
+        )
     if synth.capture_contract_to_author is not None:
         out.append(
             CaptureContractInput(
@@ -3611,6 +3716,58 @@ def _synth_to_inputs(pipe: PipelineDraft) -> list[WriteDefinitionInput]:
         )
     out.append(ProcedureInput(kind="procedure", spec=synth.procedure_sequence.spec()))
     return out
+
+
+def _definition_signature(defn: WriteDefinitionInput) -> str:
+    return json.dumps(defn.model_dump(mode="json", by_alias=True), sort_keys=True)
+
+
+def _merge_staged_pipeline_definitions(
+    existing_defs: list[WriteDefinitionInput],
+    new_defs: Sequence[WriteDefinitionInput],
+    *,
+    pipeline: PipelineDraft,
+) -> list[WriteDefinitionInput]:
+    """Filter duplicate synthesized definitions when staging multiple Lines in one tx.
+
+    Preserves explicit ``CaptureContractInput`` definitions already staged in the same
+    transaction (refusing incompatible shapes/grades) while letting genuine conflicts on
+    other definitions reach the server unchanged.
+    """
+
+    synth = pipeline._synthesize()
+    auto_input_cc_names = {rec.name for rec in synth.input_capture_contracts_to_author}
+    seen_sigs = {_definition_signature(item) for item in existing_defs}
+    existing_ccs: dict[str, CaptureContractInput] = {
+        item.capture_contract.name: item
+        for item in existing_defs
+        if isinstance(item, CaptureContractInput)
+    }
+    to_append: list[WriteDefinitionInput] = []
+    for defn in new_defs:
+        sig = _definition_signature(defn)
+        if sig in seen_sigs:
+            continue
+        if (
+            isinstance(defn, CaptureContractInput)
+            and defn.capture_contract.name in auto_input_cc_names
+            and defn.capture_contract.name in existing_ccs
+        ):
+            explicit = existing_ccs[defn.capture_contract.name].capture_contract
+            try:
+                lowered = lower_capture_contract_input(explicit, predecessor=None)
+            except (CaptureFormatError, ValidationError) as exc:
+                raise PipelineError(
+                    f"pipeline {pipeline.name!r}: staged CaptureContract "
+                    f"{explicit.name!r} is incompatible with file_input: {exc}"
+                ) from exc
+            _validate_file_input_capture_contract(pipeline.name, explicit.name, lowered)
+            continue
+        seen_sigs.add(sig)
+        if isinstance(defn, CaptureContractInput):
+            existing_ccs[defn.capture_contract.name] = defn
+        to_append.append(defn)
+    return to_append
 
 
 def _procedure_exists(cx: Cruxible, name: str, *, coordinate: AcceptedCoordinate) -> bool:

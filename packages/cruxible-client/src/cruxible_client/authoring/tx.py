@@ -1629,6 +1629,7 @@ class Tx:
         self._ensure_open()
         from cruxible_client.authoring.pipeline import (
             _expected_pipeline_coordinate,
+            _merge_staged_pipeline_definitions,
             compile_pipeline_definitions,
         )
 
@@ -1649,8 +1650,10 @@ class Tx:
             trigger_name=trigger_name,
             findings=findings,
         )
-        self._definitions.extend(defs)
-        self._pipelines.append(name)
+        merged_defs = _merge_staged_pipeline_definitions(self._definitions, defs, pipeline=pipeline)
+        self._definitions.extend(merged_defs)
+        if name not in self._pipelines:
+            self._pipelines.append(name)
         self._staged_pipelines.append((pipeline, _expected_pipeline_coordinate(pipeline)))
         return self
 
