@@ -8,6 +8,7 @@ When searching bundled docs with `rg`, pipe to `| head -40` and skip `advanced-s
 Declare `Subject` subclasses inline or import from `schema`. Non-key scalar fields in generated stubs default to `T | None = None`; subclassing a concrete `Subject` inherits its parent `kind` unless overridden.
 
 ```python
+from __future__ import annotations
 from datetime import date
 from typing import Annotated, Literal
 from cruxible_client import Cruxible, Field, Ref, Subject, cite
@@ -25,7 +26,7 @@ class Decision(Subject):
     review_by: date | None = None
 ```
 
-- Types: `str`, `int`, `float`, `bool`, `date`, `datetime`, `Literal[...]`, `list[T]` (maps to `cardinality="many"`), `T | None`, `Ref[K]` / `Ref[A | B]` (`.id`, `.kind`, `.canonical`). Strings have no 256-char default cap (64 KiB UTF-8 max).
+- Types: `str`, `int`, `float`, `bool`, `date`, `datetime`, `Literal[...]`, `list[T]` (maps to `cardinality="many"`), `T | None`, `Ref[K]` / `Ref[A | B]` (construct via `Ref(kind, id)` or `Ref("kind/id")`; `.id`, `.kind`, `.canonical`). `Subject.to_dict()` returns a plain dict. Strings have no 256-char default cap (64 KiB UTF-8 max).
 - `Field(*, default=..., max_len=None, min_len=None, pattern=None, min=None, max=None, role=None, permitted_roles=None, key=False, description=None, predicate=None, evidence=None, contracts=None, ordered=False, max_items=None, list_value=False)`.
 - `role="observation"` requires explicit unversioned `contracts=("sec.scan",)` (no `@version` suffix; or `evidence="self"` / `evidence="none"`).
 - `tx.schema(...)` creates/extends kinds and fields atomically with value writes. For **enum succession** colliding with a `tx.update` on the same Claim, submit the schema change in its own proposal first.
@@ -43,26 +44,26 @@ with Cruxible.connect() as cx:
             based_on=["mitigation/m1#active"],
         )
         tx.note("docs/notes.md", heading="Check", under="Notes", text="Verified.", about=[dec])
-        tx.rebind("CLM-...", cite=cite("src/app.py:20-30"))  # batch rebinds in one tx
-        tx.repin(all_stale=True)                           # batch stale repins in the same tx
-        tx.retire(Decision, "old-d0", reason="superseded")
+        tx.rebind("CLM-...", citation="CAP-...", cite=cite("src/app.py:20-30"))  # batch rebinds
+        tx.repin(all_stale=True)  # allowed over pure citation-only tx.rebind in the same tx
+        tx.retire(Decision, "old-d0", reason="superseded")  # was-rescinded | was-wrong | superseded
     with cx.tx(because="Disable m1 after packet review") as tx2:  # separate tx avoids slot_set_twice
         tx2.update(Mitigation, mit, active=False, cite=cite("/abs/external/packet.md"))
 ```
 
-- `tx.put(record, *, cite=None, based_on=None, role=None) -> Ref[S]`; `tx.update(Model, subject_id, patch=None, /, *, cite=None, based_on=None, role=None, **fields) -> Ref[S]` (partial patch: only supplied fields change); `tx.rebind(target, *, cite=None, file=None, section=None, snapshot=None, capture=None, citation=None) -> Tx`; `tx.repin(targets=None, *, all_stale=False, from_upstream=None, allow_value_changed=False) -> Tx`; `tx.stage(pipe, ...) -> Tx`; dynamic: `tx.put_raw(...)`, `tx.update_raw(...)`.
+- `tx.put(record, *, cite=None, based_on=None, role=None) -> Ref[S]`; `tx.update(Model, subject_id, patch=None, /, *, cite=None, based_on=None, role=None, **fields) -> Ref[S]` (partial patch; scalar `None` on an empty slot is a no-op); `tx.rebind(target, *, cite=None, file=None, section=None, snapshot=None, capture=None, citation=None) -> Tx` (`citation=` selects one held `CAP-` handle); `tx.repin(targets=None, *, all_stale=False, from_upstream=None, allow_value_changed=False) -> Tx` (same-tx ok over pure citation-only `tx.rebind`; value changes still refuse); `tx.retire(..., reason='was-rescinded' | 'was-wrong' | 'superseded')`; `tx.stage(pipe, ...) -> Tx`; dynamic: `tx.put_raw(...)`, `tx.update_raw(...)`.
 - `because=` on `cx.tx(...)` must be a single line `<= 280` chars for Claim writes (checked client-side before sending). `tx.receipt` returns `TxReceipt`; refusals raise `TxRefusalError` (`.error_code`, `.candidates`, `.repair_line`). Use `dry_run=True` to preview and `accept="never"` to leave a proposal for an independent `reviewer`.
 - `based_on`: accepts `"kind/id#field"`, `"CLM-<12+ hex>"`, or `(ref, "field")`. On a `cardinality="many"` field with 2+ live Claims, pin exact `"CLM-..."` IDs to avoid `based_on_ambiguous`.
 - `cite(target, *, lines=None, section=None, anchor=None, whole=False, snapshot=False, source_id=None, media_type=None, replace=False, own_words=False)`:
   - **Workspace paths** (`"dir/f.py:10-20"`, `"dir/f.md#anchor"`, `section=("H1", "H2")`, bare `"dir/f.json"`, or `whole=True`) stay live `WorkspaceSourceSpec` citations preserving portable repo-relative paths and drift checks.
   - **External paths** (`"/abs/path/packet.md"`) snapshot directly into CAS with zero copying or renaming into the workspace. Pass `snapshot=True` (or `source_id=` / `replace=` / `media_type=`) to force a detached CAS snapshot of a workspace file.
   - Existing Captures accept `CaptureRef` or `"CAP-..."`. Never place cited files under protected `.cruxible/`.
-  - **Always cite primary upstream sources** (code lines, raw feeds/packets, complete scan Captures) on both initial `put` and `update` status revisions, never only self-authored audit summaries.
+  - **Always cite primary upstream sources** (code lines, raw feeds/packets, complete scan Captures) on both initial `put` and `update` status revisions, never only self-authored audit summaries. When a verbal or meeting ruling is also referenced by an incoming file or packet, cite both the referencing primary source and the recorded note.
 
 ## Plain-value reads, `repin`, and `rebind`
 
 ```python
-d = cx.get(Decision, "d1")                  # canonical lowercase ID; plain values + bare Ref[K]
+d = cx.get(Decision, "d1")                  # canonical lowercase ID; d.to_dict() for plain dict
 rows = cx.list(Decision, status="active")   # list[Decision]
 d.proof("status")                           # winning ClaimView provenance
 d.claims("status")                          # all live ClaimViews (also d.conflicts())
@@ -71,7 +72,7 @@ cx.repin(all_stale=True, because="Checked upstream change", dry_run=True)
 cx.rebind("CLM-...", file="src/app.py:20-30", because="Line shifted after refactor")
 ```
 
-Fields with 2+ contending live Claims raise `ContendedClaimError` on attribute access. `cx.rebind(...)` accepts `file=`, `section=`, `snapshot=`, `snapshot_id=`, `snapshot_section=`, `snapshot_replace=`, `capture=`, `from_capture=`, `citation=`, `because=`, `dry_run=`, `accept=`, `at=`; batch multiple rebinds and stale repins in one proposal with `tx.rebind(...)` and `tx.repin(...)` inside `with cx.tx(...):`.
+Fields with 2+ contending live Claims raise `ContendedClaimError` on attribute access. `cx.rebind(...)` accepts `file=`, `section=`, `snapshot=`, `snapshot_id=`, `snapshot_section=`, `snapshot_replace=`, `capture=`, `from_capture=`, `citation=`, `because=`, `dry_run=`, `accept=`, `at=`. Inside `cx.tx(...)`, `tx.repin(...)` is allowed over pure citation-only `tx.rebind(...)` on upstream Claims; value-changing upstream modifications still require a separate transaction.
 
 ## Deterministic pipelines (`cx.pipeline`) and `tx.stage`
 
@@ -98,13 +99,13 @@ with cx.tx(because="Register pipeline", accept="never") as tx:
 
 ```text
 cruxible orient [--section lines|principals|sources]   # map workspace, Docs: dir, and head
-cruxible next [--json]                                 # review queue (drifted, stale, open)
+cruxible next [--json] [--verbose]                     # compact JSON (alternatives w/ --verbose)
 cruxible get REF [--detail summary|evidence|why|history|incoming|proof|full]
-cruxible query KIND [--limit N] [--json]               # list Subjects of a kind
+cruxible query KIND [--limit N] [--all] [--json]       # default 50, max 5000 (or --all)
 cruxible source add|register|ingest|list               # manage workspace & snapshot sources
 cruxible principal add NAME --key-dir DIR | list       # create / list signing principals
 cruxible proposal list [--all|--status open|settled|all]  # defaults to open only
-cruxible proposal review ID [--json] [--include-changes]  # paged diff (--changes-from N)
+cruxible proposal review ID [--json] [--include-changes]  # --changes-from N --changes-limit 50..200
 cruxible proposal approve ID --signer-id reviewer --key PATH  # independent reviewer signature
 cruxible proposal withdraw ID --reason TEXT            # close an unneeded proposal
 cruxible line list [--json]                            # list bound Lines

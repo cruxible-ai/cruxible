@@ -215,6 +215,41 @@ the project's own state instance.
   `docs/lines-and-automation.md`, and `docs/kits.md` to adopt the `0.7.0`
   primary paths (`source add`, `backlinks --file`, `get --detail dependents`,
   `changes/INDEX`, `cruxible python --check`, `cx.tx`, and `cx.pipeline`).
+- **Flattened core skills, pipeline guide refresh, and `.cruxible/schema.py`
+  quickstart header:** folded core copy-in, data-readiness, compare-and-set,
+  governance, and lean-session workflow rules plus canonical snippets directly
+  into `create-state`, `automate-state`, and `review-state` skills (refreshed in
+  `plugins/cruxible/`), updated `docs/lines-and-automation.md` to
+  `cx.pipeline(..., fn=...)`, `*Row` `TypedDict`s, `pipe.test()`,
+  `state_input(model=, field=)`, and `tx.stage(...)`, added a 5-line quickstart
+  docstring to generated `.cruxible/schema.py` stubs, and tightened the
+  one-page SDK guide in `packages/cruxible-client/README.md`.
+- **Higher review page size, citation hoisting, and compact `next --json`:**
+  raised `ProposalReviewSummary` default page size from `10` to `50` with
+  `changes_limit` (`1..200`, CLI `--changes-limit`, implying
+  `--include-changes`), hoisted repeated identical `ReviewCitation` entries to
+  `citations` (`citation_refs`) and repeated excerpt text (`>= 40` chars) across
+  distinct `CAP-` handles to `cited_texts` (`text_ref`) while keeping per-Claim
+  handles intact, dropped redundant `accepted_coordinate` / `expected_coordinate`
+  fields from `citation_drifted` rows, and made `cruxible next --json` emit
+  compact single-line JSON omitting `repair.alternatives` unless `--verbose` is
+  passed.
+- **Upfront scoped workspace observation on `ApprovalChallenge`:** surfaced
+  `required_workspace_sources` on `ApprovalChallenge` (omitted when empty) and
+  added batched `source_ids` lookup (`GET /{instance_id}/sources`, max 500) so
+  SDK, CLI, and MCP approval clients observe required workspace sources once
+  upfront instead of hitting an expected HTTP 409 round-trip (retaining the 409
+  fallback retry).
+- **Auto-authored `file_input` `CaptureContract`s and `tx.stage` deduplication:**
+  `cx.pipeline(...)` now auto-synthesizes missing `cx.file_input(...)`
+  `CaptureContract`s (`shape="foreign_span"`, `grade="observed"`) while
+  validating and reusing compatible accepted contracts, and repeated
+  `tx.stage(...)` calls in one transaction deduplicate shared pipeline
+  definitions across parameterized Lines.
+- **Direct-commit `--yes` no-op and `query --limit` help:** direct-commit CLI
+  commands now accept `--yes` as a harmless no-op (including with `--json`,
+  still rejecting `--yes --dry-run`), and `cruxible query --help` notes the
+  default `50`, max `5000`, and `--all`.
 
 ### Removed
 
@@ -229,6 +264,22 @@ the project's own state instance.
 
 ### Fixed
 
+- **Carried-over citations preserved across ClaimType succession:** updated
+  `claim_citation_commitments` to ignore `claim_type_digest`-only differences
+  between a Claim revision and its predecessor so ClaimType succession neither
+  hides carried-over citations nor resurrects stale `citation_drifted` rows on
+  a subsequent statement-preserving `repin`.
+- **Same-transaction `tx.repin` over citation-only `tx.rebind` and detailed
+  `rebind_unmatched` refusals:** allowed `tx.repin(...)` in the same `cx.tx`
+  when upstream Claims modified in that write are pure citation-only `rebind`
+  operations (still refusing value-changing upstream edits), and included the
+  offending Claim ID plus dropped vs. replacement `CAP-` handles, roles,
+  origins, sources, and `CaptureContract` identities in
+  `cruxible.claim.rebind_unmatched`.
+- **Empty scalar `tx.update(..., field=None)` no-op:** skipped emitting
+  `RetireChange` in `tx.update` when a scalar slot has no live Claim (or was
+  freshly created in the same transaction) instead of failing with
+  `cruxible.write.nothing_to_retire`.
 - **HTTP 409 conflict mapping for stale proposals:** mapped `ProposalStale` and
   `ProposalReadmitRefused` to HTTP 409 before `ProposalAdmissionError` so
   clients distinguish stale-head conflicts from malformed proposals.

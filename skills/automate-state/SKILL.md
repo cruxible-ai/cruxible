@@ -5,23 +5,55 @@ description: Author or adapt Cruxible pipelines, Procedures, Lines, Triggers, Ma
 
 # Automate state
 
-> Start with `cruxible orient`, `cruxible next`, and `.cruxible/floor/`. Author through `cruxible python` (typed by `.cruxible/schema.py`). For exact syntax, grep `Docs:` (`cruxible orient`) with `rg ... | head -40` and skip `advanced-sdk.md` / `cli-reference.md` unless you need low-level details.
+> Start with `cruxible orient`, `cruxible next`, and `.cruxible/floor/`. Author through `cruxible python` typed by `.cruxible/schema.py`. Check `python-sdk.md` (`SDK doc:` from `cruxible orient`) first, then `lines-and-automation.md` in `Docs:` if needed (`rg ... | head -40`; skip `advanced-sdk.md` and `cli-reference.md` unless needed).
 
 Procedures and Lines keep accepted state aligned with reality at zero LLM tokens, waking `cruxible next` only for review.
 
-## 1. Inspect live state first
+## 1. Inspect live state and keep sessions lean
 
-- Run `cruxible orient` and `cruxible next`, and check `.cruxible/floor/`.
-- Grep `Docs:` (`lines-and-automation.md`) and `SDK doc:` (`python-sdk.md`) for the construct you need.
+- Accepted state and `.cruxible/floor/` are the durable memory; avoid parallel session logs or re-reading old one-off scripts.
+- Run `cruxible orient` and `cruxible next`, and inspect `.cruxible/schema.py` (`*Row` `TypedDict`s for pipeline reducers). Filter JSON inline instead of writing temp files.
+- Point to source material rather than copying raw fast-moving payloads into Claims; hold only coarse durable facts and preserve exact provenance.
 
-## 2. Primary path: declarative pipelines (`cx.pipeline`) and `tx.stage`
+## 2. Canonical pipeline (`cx.pipeline`, `pipe.test`, `tx.stage`)
 
-- Use `cx.pipeline(name, inputs=..., outputs=..., fn=..., refusals=...)` as the single primary automation surface: pass `fn=` to validate keyword-callable parameter names and infer outputs (non-evaluating) from `*Row` `TypedDict`s generated in `.cruxible/schema.py` (`list[ModelRow]` for one target or a `TypedDict` mapping record-set names to `list[ModelRow]` for multiple targets), or pass explicit `outputs=` via `Model.emit(cx, ...)` / `cx.target(...)`. Reducers emit plain wire dicts (never `Subject` instances), with `list[T]` directly for `cardinality="many"` fields. Declare inputs with `cx.file_input(...)`, `cx.source_input(...)`, and `cx.state_input(..., model=Model, field="...")` (explicit `field=` required). Declare typed refusals with `raise decline(code, message)` from `cruxible_provider_runtime` (producing `GateOutcome` `status="review_required"`).
-- Check reducers locally with `pipe.test(**inputs)` (validates required keys, emitted fields, and contract types) before publishing. Publish plain synchronous reducers with `cruxible provider publish FILE --pipeline NAME --yes --json [--offline ...]` (or `pipe.publish_provider(FILE)`); do not decorate `--pipeline` reducers with `@derive`.
-- Stage atomic single-proposal pipeline registration or succession with `with cx.tx(because=..., accept="never") as tx: tx.stage(pipe, ...)`. On first registration, `tx.stage(pipe)` registers the Procedure only; pass `provider=`/`bindings=` whenever staging a Line, Mandate, or Trigger (`mandate="settle", expires="P30D"`). On succession, carried Lines renew `settle` Mandates when `renew_mandate=True`, `mandate="none"` retires active Mandates, and `line_name=` scopes overrides to one Line when multiple Lines carry. Alternatively use `pipe.preview()` / `pipe.submit()` and `pipe.bind_line(name, max_authority="settle", mandate="settle", ...).preview()` / `.submit()` (`ChangeSetDraft.merge(...)` combines drafts). Inspect bound Lines via `cruxible line list`.
-- Import low-level `ChangeSetDraft` and `ProcedureSequence` from `cruxible_client.advanced` only for kits, shared capabilities, or custom DAGs; use `@derive` from `cruxible_provider_runtime` only for standalone non-`--pipeline` provider modules.
+```python
+from __future__ import annotations
 
-## 3. Govern, dispatch, and evolve
+from cruxible_client import Cruxible
+from cruxible_provider_runtime import decline  # plain sync reducer; no @derive decorator
+from schema import DecisionRow, Waiver
 
-- Never approve your own proposal; an independent `reviewer` approves the exact candidate. Admit observations with `cx.admit_source_capture(...)`, backfill pre-Line arrivals with `cruxible line evaluate NAME --backfill`, and drain obligations with `cruxible line dispatch NAME` (or `--resolve OCC_ID --because TEXT`).
-- Succeed via `cx.automation(name).succeed(procedure=..., carry_lines=True).preview()`, renew via `cx.line(name).renew_mandate(...).preview()`, and follow [copy-in](references/copy-in.md), [guarded edits](references/concurrent-edits.md), and [governance](references/governance-flow.md).
+def check_scan(feed, waivers) -> list[DecisionRow]:  # multi-target: TypedDict of list[*Row]
+    data = feed.json() if hasattr(feed, "json") else feed
+    if data.get("ambiguous"):
+        raise decline("ambiguous_scan", "Manual review required")
+    skip = {row["id"] for row in waivers if row.get("active")}
+    return [{"id": r["id"], "status": "active", "depends_on": []} for r in data["items"] if r["id"] not in skip]
+
+with Cruxible.connect() as cx:
+    pipe = cx.pipeline(
+        "sec.check_scan",
+        inputs={
+            "feed": cx.file_input("feed", capture_contract="sec.raw_scan", logical_source="scan-feed"),
+            "waivers": cx.state_input("waivers", model=Waiver, field="active"),  # field= required
+        },
+        fn=check_scan,
+        refusals={"ambiguous_scan": "Manual review required"},
+    )
+    rows, verdict = pipe.test(feed={"items": [{"id": "d1"}]}, waivers=[])
+    with cx.tx(because="Register sec.check_scan pipeline", accept="never") as tx:
+        tx.stage(pipe)  # later pass provider="pkg/0.1.0", mandate="settle", expires="P30D" to bind Line
+```
+
+- Missing `cx.file_input(...)` `CaptureContract`s are auto-synthesized (`shape="foreign_span"`, `grade="observed"`) and included in the same proposal; compatible existing contracts are reused intact. Multiple `tx.stage(...)` calls in one `cx.tx` automatically deduplicate shared pipeline definitions across parameterized Lines.
+- Reducers emit plain wire dicts (never `Subject` instances), with `list[T]` directly for `cardinality="many"` fields (including `[]`). Declared `decline(code, message)` produces `GateOutcome` `status="review_required"`.
+- Publish plain reducers with `cruxible provider publish FILE --pipeline NAME --yes --json [--offline ...]` (or `pipe.publish_provider(FILE)`).
+- On succession, `tx.stage(pipe, carry_lines=True, renew_mandate=True)` carries Lines and renews `settle` Mandates (`mandate="none"` retires active Mandates; `line_name=` scopes overrides to one Line). Inspect bound Lines via `cruxible line list`.
+- Legacy/low-level options (`pipe.preview()`, `pipe.submit()`, `pipe.bind_line(...)`, `ChangeSetDraft.merge(...)`, `ProcedureSequence`, and `@derive` for non-`--pipeline` modules) remain available under `cruxible_client.advanced` only for kits, shared capabilities, or custom DAGs.
+
+## 3. Govern, enable, dispatch, and evolve
+
+- Never self-approve proposals (even with auth off). Commit with `accept="never"`, trust `tx.receipt` instead of dumping full `proposal review` in the writer session, and wait once on an independent `reviewer` rather than polling `cruxible proposal list`. Reconcile stale-coordinate refusals against the new head instead of blindly retrying.
+- Enable a Line (`cruxible line enable NAME`) before dispatching; manual `cruxible line dispatch NAME` refuses with `line_not_enabled` while disabled. Admit observations with `cx.admit_source_capture(...)`, backfill pre-Line arrivals with `cruxible line evaluate NAME --backfill`, and drain obligations with `cruxible line dispatch NAME` (or `--resolve OCC_ID --because TEXT`).
+- Evolve via `tx.stage(...)` succession, `cx.automation(name).succeed(procedure=..., carry_lines=True).preview()`, or `cx.line(name).renew_mandate(...).preview()`.

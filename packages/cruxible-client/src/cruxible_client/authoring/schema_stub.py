@@ -510,6 +510,11 @@ def render_schema_stub(
             f"(floor keeps {SCHEMA_PATH} current).",
             f"{_DIGEST_PREFIX}{digest}",
             "# Plain typed Subject classes. Type-check with `cruxible python --check script.py`.",
+            '"""Quickstart: `with Cruxible.connect() as cx:` / `with cx.tx(because="...") as tx:`.',
+            "Verbs: `tx.put(rec, cite=...)`, `tx.update(Model, id, **fields)`, `tx.rebind(...)`,",
+            '`tx.repin(all_stale=True)`, `tx.retire(Model, id, reason="superseded")`.',
+            'Reads: `cx.get(Model, id)`, `cx.list(Model)`; `Ref(kind, id)`, `cite("path:1-5")`.',
+            '"""',
         )
     )
     return header + "\n" + body

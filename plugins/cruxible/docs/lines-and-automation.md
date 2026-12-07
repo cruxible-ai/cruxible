@@ -38,27 +38,31 @@ multi-step DAGs.
 ## Declarative pipelines (`cx.pipeline`)
 
 `cx.pipeline(...)` is the primary authoring path for turning governed inputs
-into Claims with a plain Python reducer. Given typed `World` targets
-(`w.<kind>.emit(...)`) and typed inputs (`cx.file_input(...)`,
+into Claims with a plain Python reducer. Given a typed reducer `fn=` annotated
+with generated `*Row` `TypedDict`s from `.cruxible/schema.py` (or explicit
+`outputs=[Model.emit(cx, ...)]`) and typed inputs (`cx.file_input(...)`,
 `cx.source_input(...)`, `cx.state_input(...)`), Cruxible deterministically
 synthesizes and pins the row Contracts, derived CaptureContract, wrapper
 Contracts, pure Capability, optional refusal Contract, additive ClaimType
-evidence admission rules, and Procedure graph at one accepted coordinate.
+evidence admission rules, and Procedure graph at one accepted coordinate. When
+a `cx.file_input(...)` names a `CaptureContract` that does not exist yet,
+`cx.pipeline(...)` auto-authors it (`shape="foreign_span"`, `grade="observed"`)
+in the same proposal; existing compatible `CaptureContract`s are reused intact.
 
 - **Inputs:** combine `cx.file_input(...)` (workspace file read through the
   builtin), `cx.source_input(...)` (a live governed workspace, snapshot, or
   remote `SourceRegistration` via `source_id=`, or a direct `capture<K>`
   parameter via `param=`, with optional `max_age`, `on_stale`,
   `on_unavailable`, `on_oversized`, and `origins`), and `cx.state_input(...)`
-  (an accepted `QueryDefinition` via `query=` or Claims via `claim_type=`, so
-  reviewed data-only baseline updates take effect on the next run with zero
-  rebuild and zero Mandate re-approval).
-- **Single-target or atomic multi-target outputs:** pass one target
-  (`outputs=cx.target("catalog.part", ...)` or `Part.emit(cx, ...)`) or a named mapping
-  (`outputs={"parts": cx.target("catalog.part", ...), "batches": cx.target("catalog.batch", ...)}`).
-  A multi-target pipeline compiles to an atomic grouped `ClaimsStep` checked
-  under one live Mandate over the whole candidate: if any group is out of scope,
-  nothing settles.
+  (accepted Claims via `model=Model, field="..."`, so reviewed data-only
+  baseline updates take effect on the next run with zero rebuild and zero
+  Mandate re-approval; low-level `query=` and `claim_type=` remain supported).
+- **Single-target or atomic multi-target outputs:** annotate `fn=` with
+  `-> list[ModelRow]` for one target or a `TypedDict` mapping named groups to
+  `list[*Row]` for multiple targets (or pass explicit `outputs=` via
+  `Model.emit(cx, ...)`). A multi-target pipeline compiles to an atomic grouped
+  `ClaimsStep` checked under one live Mandate over the whole candidate: if any
+  group is out of scope, nothing settles.
 - **Typed domain refusals (`decline`):** pass `refusals={code: description}`
   (or a sequence of codes). In the reducer, raise
   `decline(code, message, affected_identities=[...], repair=...)` from
@@ -67,56 +71,30 @@ evidence admission rules, and Procedure graph at one accepted coordinate.
   runs, Runbooks, and `cruxible next`, distinct from unknown exceptions
   (`status="operational_failure"`, `retryable=True`).
 
-### 1. Preview and submit the pipeline
+### 1. Write a plain reducer, test locally, and stage the pipeline
+
+A pipeline reducer is a plain synchronous Python function (no `@derive`
+decorator). Each `CaptureView` parameter reads `.json()` / `.text()` /
+`.raw_bytes()`, each `state_input` receives the projected rows, and the return
+value is a list of plain wire dicts (single-target) or a dict keyed by the
+output `TypedDict` fields (multi-target):
 
 ~~~python
-from cruxible_client import Cruxible
+from __future__ import annotations
 
-with Cruxible.connect() as cx:
-    pipe = cx.pipeline(
-        "catalog.supplier_sync",
-        inputs=[
-            cx.source_input(
-                "feed",
-                source_id="acme-discontinued-feed",
-                capture_contract="catalog.acme_raw",
-            ),
-            cx.state_input("overrides", query="catalog.active_overrides"),
-        ],
-        outputs={
-            "parts": cx.target("catalog.part", fields=("discontinued",), create="if_absent"),
-            "batches": cx.target("catalog.batch", fields=("item_count",), create="if_absent"),
-        },
-        refusals={
-            "ambiguous_override": "Multiple active overrides conflict for one part.",
-        },
-        rationale="Sync supplier discontinuation feed against governed overrides.",
-    )
-    preview = pipe.preview()  # unified local shape checks + daemon preflight
-    assert preview.ready, (preview.local_diagnostics, preview.diagnostics)
-    intent = pipe.submit(accept="never")
-    # Independent reviewer approves and activates intent.proposal_id.
-~~~
+from typing import TypedDict
 
-For low-level `cx.change_set(...)` drafts, `draft.preview()` runs the same
-unified single-pass local plus daemon preflight (catching protected workspace
-paths, duplicate implicit key writes, derive output grade mismatches, and
-ClaimType evidence admission gaps together before submission).
-
-### 2. Write a plain reducer and publish with `--pipeline`
-
-A pipeline reducer is a plain Python function (no `@derive` boilerplate needed):
-each `CaptureView` parameter reads `.json()` / `.text` / `.raw_bytes`, each
-`state_input` receives the projected rows, and the return value is a list of
-dicts (single-target) or a dict keyed by the `outputs={...}` names
-(multi-target):
-
-~~~python
 from cruxible_provider_runtime import decline
+from schema import BatchRow, PartRow
 
 
-def reduce(feed, overrides):
-    data = feed.json()
+class SyncOutputs(TypedDict):
+    parts: list[PartRow]
+    batches: list[BatchRow]
+
+
+def reduce(feed, overrides) -> SyncOutputs:
+    data = feed.json() if hasattr(feed, "json") else feed
     if data.get("conflicting_override"):
         raise decline(
             "ambiguous_override",
@@ -124,85 +102,128 @@ def reduce(feed, overrides):
             affected_identities=["catalog.part/af-208"],
             repair="Supersede the older override before re-running.",
         )
-    skip = {row["part"] for row in overrides}
-    parts = [
-        {"name": row["part"], "discontinued": True}
+    skip = {row["id"] for row in overrides if row.get("active")}
+    parts: list[PartRow] = [
+        {"id": row["part"], "discontinued": True}
         for row in data["items"]
         if row["part"] not in skip
     ]
-    batches = [{"batch_id": data["batch_id"], "item_count": len(parts)}]
+    batches: list[BatchRow] = [{"id": data["batch_id"], "item_count": len(parts)}]
     return {"parts": parts, "batches": batches}
 ~~~
 
-Publish the reducer against the accepted pipeline definition (pass `--offline`
-with local wheel paths in offline environments, or call
-`pipe.publish_provider(file, offline=True, ...)` from Python):
-
-~~~bash
-cruxible provider publish supplier_reducer.py --pipeline catalog.supplier_sync
-cruxible provider publish supplier_reducer.py --pipeline catalog.supplier_sync \
-  --offline --runtime-wheel wheels/cruxible_provider_runtime-*.whl
-~~~
-
-### 3. Bind Line, Mandate, and Trigger, then admit and dispatch
-
-Once the provider registration proposal is approved and activated, bind the
-Line, Mandate, and optional Trigger in one reviewed changeset:
+Validate locally with `pipe.test(...)` and register the pipeline atomically via
+`tx.stage(pipe)` (with `accept="never"` so an independent reviewer approves the
+proposal):
 
 ~~~python
+from __future__ import annotations
+
 from cruxible_client import Cruxible
-from cruxible_client.contracts.authoring.models import CaptureLandingByNameSchedule
+from schema import Override
+from supplier_reducer import reduce
 
 with Cruxible.connect() as cx:
     pipe = cx.pipeline(
         "catalog.supplier_sync",
-        inputs=[
-            cx.source_input(
+        inputs={
+            "feed": cx.source_input(
                 "feed",
                 source_id="acme-discontinued-feed",
                 capture_contract="catalog.acme_raw",
             ),
-            cx.state_input("overrides", query="catalog.active_overrides"),
-        ],
-        outputs={
-            "parts": cx.target("catalog.part", fields=("discontinued",), create="if_absent"),
-            "batches": cx.target("catalog.batch", fields=("item_count",), create="if_absent"),
+            "overrides": cx.state_input("overrides", model=Override, field="active"),
         },
+        fn=reduce,
+        refusals={
+            "ambiguous_override": "Multiple active overrides conflict for one part.",
+        },
+        rationale="Sync supplier discontinuation feed against governed overrides.",
+    )
+    rows, verdict = pipe.test(
+        feed={"batch_id": "b1", "items": [{"part": "af-208"}]},
+        overrides=[],
+    )
+    assert verdict.status == "settled"
+    with cx.tx(because="Register catalog.supplier_sync pipeline", accept="never") as tx:
+        tx.stage(pipe)
+    # Independent reviewer approves and activates tx.receipt.proposal_id.
+~~~
+
+### 2. Publish the reducer with `--pipeline`
+
+Once the pipeline registration proposal is accepted, publish the reducer file
+against it (pass `--offline` with local wheel paths in offline environments, or
+call `pipe.publish_provider(file, offline=True, ...)` from Python):
+
+~~~bash
+cruxible provider publish supplier_reducer.py --pipeline catalog.supplier_sync --yes --json
+cruxible provider publish supplier_reducer.py --pipeline catalog.supplier_sync \
+  --yes --json --offline --runtime-wheel wheels/cruxible_provider_runtime-*.whl
+~~~
+
+### 3. Bind Line, Mandate, and Trigger, then enable and dispatch
+
+Once the provider registration proposal is approved and activated, bind the
+Line, Mandate, and optional Trigger in one reviewed `cx.tx` via `tx.stage(...)`
+(multiple `tx.stage(...)` calls in one transaction automatically deduplicate
+shared pipeline definitions for parameterized Lines):
+
+~~~python
+from __future__ import annotations
+
+from cruxible_client import Cruxible
+from cruxible_client.contracts.authoring.models import CaptureLandingByNameSchedule
+from schema import Override
+from supplier_reducer import reduce
+
+with Cruxible.connect() as cx:
+    pipe = cx.pipeline(
+        "catalog.supplier_sync",
+        inputs={
+            "feed": cx.source_input(
+                "feed",
+                source_id="acme-discontinued-feed",
+                capture_contract="catalog.acme_raw",
+            ),
+            "overrides": cx.state_input("overrides", model=Override, field="active"),
+        },
+        fn=reduce,
         refusals={"ambiguous_override": "Multiple active overrides conflict for one part."},
     )
-    bind_draft = pipe.bind_line(
-        "catalog.supplier_sync",
-        max_authority="settle",
-        mandate="settle",
-        allow_create=True,
-        expires="P30D",
-        trigger=(
-            "catalog.on_acme_feed",
-            CaptureLandingByNameSchedule(
+    with cx.tx(because="Bind supplier_sync Line and Mandate", accept="never") as tx:
+        tx.stage(
+            pipe,
+            line_name="catalog.supplier_sync",
+            provider="supplier-reducer/0.1.0",
+            mandate="settle",
+            expires="P30D",
+            trigger_name="catalog.on_acme_feed",
+            schedule=CaptureLandingByNameSchedule(
                 kind="capture_landing_by_name",
                 capture_contract="catalog.acme_raw",
             ),
-        ),
-    )
-    assert bind_draft.preview().ready
-    bind_intent = bind_draft.submit(accept="never")
+        )
 ~~~
 
-Admit external source observations via `cx.admit_source_capture(...)`, import
-any pre-Line arrivals explicitly with `--backfill`, and drain pending
-obligations with `cruxible line dispatch`:
+Enable the Line before dispatching (manual dispatch refuses with
+`line_not_enabled` while disabled), admit external observations via
+`cx.admit_source_capture(...)`, backfill pre-Line arrivals with `--backfill`,
+and drain pending obligations with `cruxible line dispatch`:
 
 ~~~bash
-cruxible line enable catalog.supplier_sync --yes
+cruxible line enable catalog.supplier_sync
 cruxible line evaluate catalog.supplier_sync --backfill --limit 25
 cruxible line dispatch catalog.supplier_sync
 cruxible line dispatch catalog.supplier_sync --resolve OCC_ID --because "Reviewed and resolved"
 ~~~
 
-When the pipeline or its Mandate needs to evolve later, use first-class
-succession and renewal rather than manual JSON rewiring:
-`cx.automation("catalog.supplier_sync").succeed(procedure=next_pipe, carry_lines=True).preview()`
-and `cx.line("catalog.supplier_sync").renew_mandate(mandate_name, preserve_scope=True, expires="P30D").preview()`.
+When the pipeline or its Mandate needs to evolve later, re-stage `pipe` with
+`tx.stage(next_pipe, carry_lines=True, renew_mandate=True)` for single-proposal
+succession, or use `cx.automation("catalog.supplier_sync").succeed(...)` and
+`cx.line("catalog.supplier_sync").renew_mandate(mandate_name, preserve_scope=True, expires="P30D").preview()`.
+Low-level `pipe.preview()`, `pipe.submit()`, `pipe.bind_line(...)`, and
+`ChangeSetDraft.merge(...)` remain available when assembling custom drafts.
 
 ## A worked example: discontinued parts
 
