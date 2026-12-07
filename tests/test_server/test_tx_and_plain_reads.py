@@ -1407,3 +1407,244 @@ def test_same_tx_repin_over_citation_only_rebind_and_detailed_rebind_unmatched(
     assert "doc-p2.md" in held_msg
     assert "CaptureContract:playbill.foreign-source.doc-p1.md" in held_msg
     assert "CaptureContract:playbill.foreign-source.doc-p2.md" in held_msg
+
+
+def test_same_tx_repin_rejects_expired_capture_ambiguous_span_and_moved_source(
+    playbill_http: tuple[TestClient, str, Path], tmp_path: Path
+) -> None:
+    """Astra R1 P1 #1/#2/#3: reject expired captures, ambiguous spans, and moved sources."""
+    from datetime import UTC, datetime
+
+    from cruxible_client.contracts.captures import (
+        SourceEffectiveTime,
+        capture_digest,
+        parse_capture_envelope,
+        render_capture_envelope,
+    )
+    from cruxible_client.contracts.claims import (
+        claim_artifact_digest,
+        claim_path,
+        parse_claim,
+    )
+    from cruxible_client.contracts.repin import RepinRequest
+    from cruxible_client.contracts.sources import WorkspaceSourceSpec
+    from cruxible_client.contracts.write import WriteSourceRegistration
+    from cruxible_core.service.authoring.repin import _RepinPlanner
+    from cruxible_core.service.discovery.next import _CITATION_READER
+    from cruxible_core.storage.read_positions import read_body
+
+    client, instance_id, _reviewer_key = playbill_http
+    ws = tmp_path / "ws"
+    ws.mkdir(parents=True, exist_ok=True)
+    p1 = ws / "p1.md"
+    p1.write_text("# P1\n\nUnique control v1.\n", encoding="utf-8")
+    p1_moved = ws / "p1_moved.md"
+    p1_moved.write_text("# P1\n\nCompletely different moved file.\n", encoding="utf-8")
+    d1_f = ws / "d1.md"
+    d1_f.write_text("# D1\n\nDecision rests on P1.\n", encoding="utf-8")
+
+    cx = _make_sdk(client, instance_id, ws)
+    with cx.tx(because="Seed m1 and dependent d1") as seed:
+        seed.schema(Premise, Mitigation, Decision)
+        m1 = seed.put(Mitigation(id="m1", owner="sec", active=True), cite=cite("p1.md:3"))
+        seed.put(
+            Decision(id="d1", status="active", depends_on=[m1]),
+            cite=cite("d1.md:3"),
+            based_on=[(m1, "active")],
+        )
+
+    m1_claim = cx.get(Mitigation, "m1").proof("active")
+    d1_claim = cx.get(Decision, "d1").proof("status")
+    assert m1_claim is not None and d1_claim is not None
+
+    # P1 #2: Ambiguous replacement span (bytes occur twice) MUST NOT pass server-side repin
+    # verification even when a caller bypasses the client-side lines_not_unique helper.
+    import hashlib
+
+    from cruxible_client.authoring.workspace import observe_next_workspace_with_coverage
+    from cruxible_core.storage.cas import dry_run_bodies
+
+    p1_dup = b"# P1\n\nRepeated line.\nRepeated line.\n"
+    p1.write_bytes(p1_dup)
+    dup_digest = "sha256:" + hashlib.sha256(p1_dup).hexdigest()
+    needle = b"Repeated line.\n"
+    needle_digest = "sha256:" + hashlib.sha256(needle).hexdigest()
+    instance = get_playbill_manager().get(instance_id)
+    head = instance.accepted_coordinate()
+    tree = instance.tree_at(head.git_oid)
+    m1_art = parse_claim(tree[claim_path(m1_claim.claim)], path=claim_path(m1_claim.claim))
+    orig_env = parse_capture_envelope(
+        read_body(
+            instance.body_store(),
+            m1_art.backing.citations[0].capture_digest,
+            access=_CITATION_READER,
+        )
+    )
+    dup_coord = dict(orig_env.source.coordinate)  # type: ignore[union-attr]
+    dup_coord["source_content_digest"] = dup_digest
+    dup_env = orig_env.model_copy(
+        update={
+            "source": orig_env.source.model_copy(update={"coordinate": dup_coord}),
+            "commitment": orig_env.commitment.model_copy(
+                update={"digest": needle_digest, "byte_length": len(needle)}
+            ),
+        }
+    )
+    dup_cap_digest = capture_digest(dup_env).tagged
+    dup_cap_bytes = render_capture_envelope(dup_env)
+    dup_cit = m1_art.backing.citations[0].model_copy(
+        update={"capture_digest": dup_cap_digest, "citation_id": f"cit:{dup_cap_digest[7:39]}"}
+    )
+    dup_mappings = tuple(
+        mapping.model_copy(
+            update={
+                "source_capture_digest": dup_cap_digest,
+                "spans": tuple(
+                    sp.model_copy(update={"content_digest": needle_digest}) for sp in mapping.spans
+                ),
+            }
+        )
+        for mapping in m1_art.backing.source_mappings
+    )
+    staged_dup = m1_art.model_copy(
+        update={
+            "lifecycle": m1_art.lifecycle.model_copy(
+                update={"predecessor_digest": claim_artifact_digest(m1_art).tagged}
+            ),
+            "backing": m1_art.backing.model_copy(
+                update={
+                    "capture_digests": (dup_cap_digest,),
+                    "citations": (dup_cit,),
+                    "source_mappings": dup_mappings,
+                }
+            ),
+        }
+    )
+    ws_obs, _coord = observe_next_workspace_with_coverage(
+        cx._client,  # noqa: SLF001
+        instance_id,
+        ws,
+        only_source_ids=("doc-p1.md",),
+    )
+    with dry_run_bodies():
+        dry_store = instance.body_store()
+        dry_store.store(needle)
+        dry_store.store(dup_cap_bytes)
+        dup_planner = _RepinPlanner(
+            instance,
+            head=head,
+            read_at=head,
+            evaluation_time=datetime.now(UTC),
+            request=RepinRequest(
+                all_stale=True,
+                because="check ambiguous staged span",
+                workspace_observation=ws_obs,
+            ),
+            staged_rebinds={m1_claim.claim: staged_dup},
+        )
+        dup_ok, dup_reason = dup_planner._check_upstream_health(m1_art)  # noqa: SLF001
+    assert not dup_ok
+    assert dup_reason == "upstream_workspace_citation_drifted"
+
+    # Whole-file replacement citation on the same file STILL succeeds via digest verification.
+    with cx.tx(because="Whole-file rebind plus repin succeeds", dry_run=True) as whole_tx:
+        whole_tx.rebind(m1_claim.claim, cite=cite("p1.md", whole=True))
+        whole_tx.repin(d1_claim.claim)
+    assert whole_tx.receipt is not None and whole_tx.receipt.status == "would_accept"
+
+    # P1 #3: Moving workspace source locator in the same write MUST refuse repin.
+    p1.write_text("# P1\n\nUnique control v2.\n", encoding="utf-8")
+    with pytest.raises(TxRefusalError) as move_exc:
+        with cx.tx(because="Move workspace source and repin in one tx") as move_tx:
+            move_tx._sources.append(  # noqa: SLF001
+                WriteSourceRegistration(
+                    source_id="doc-p1.md",
+                    spec=WorkspaceSourceSpec(root="default", path="p1_moved.md"),
+                    replace=True,
+                )
+            )
+            move_tx.rebind(m1_claim.claim, cite=cite("p1.md:3"))
+            move_tx.repin(d1_claim.claim)
+    assert move_exc.value.error_code == "cruxible.repin.workspace_observation_stale"
+    assert "changed locator" in str(move_exc.value)
+
+    # P1 #1: Staged rebind replacing a fresh Capture with an expired replayable Capture MUST fail
+    # (with a positive control proving a future effective_until Capture passes proposed_verdict).
+    from datetime import timedelta
+
+    now = datetime.now(UTC)
+    fresh_env = orig_env.model_copy(
+        update={
+            "source_effective_time": SourceEffectiveTime(
+                effective_from=datetime(2019, 1, 1, tzinfo=UTC),
+                effective_until=now + timedelta(hours=1),
+            )
+        }
+    )
+    expired_env = orig_env.model_copy(
+        update={
+            "source_effective_time": SourceEffectiveTime(
+                effective_from=datetime(2019, 1, 1, tzinfo=UTC),
+                effective_until=datetime(2020, 1, 1, tzinfo=UTC),
+            )
+        }
+    )
+    with dry_run_bodies():
+        dry_store = instance.body_store()
+        fresh_digest = capture_digest(fresh_env).tagged
+        dry_store.store(render_capture_envelope(fresh_env))
+        fresh_cit = m1_art.backing.citations[0].model_copy(
+            update={"capture_digest": fresh_digest, "citation_id": f"cit:{fresh_digest[7:39]}"}
+        )
+        staged_fresh = m1_art.model_copy(
+            update={
+                "lifecycle": m1_art.lifecycle.model_copy(
+                    update={"predecessor_digest": claim_artifact_digest(m1_art).tagged}
+                ),
+                "backing": m1_art.backing.model_copy(
+                    update={"capture_digests": (fresh_digest,), "citations": (fresh_cit,)}
+                ),
+            }
+        )
+        fresh_planner = _RepinPlanner(
+            instance,
+            head=head,
+            read_at=head,
+            evaluation_time=now,
+            request=RepinRequest(all_stale=True, because="check fresh staged capture"),
+            staged_rebinds={m1_claim.claim: staged_fresh},
+        )
+        fresh_ev = fresh_planner._evaluate_claim_evidence(m1_art, successor=staged_fresh)  # noqa: SLF001
+        assert fresh_ev is not None and fresh_ev.proposed_verdict is not None
+        assert fresh_ev.proposed_verdict.verdict == "supported"
+        assert fresh_ev.proposed_verdict.currency == "current"
+
+        expired_digest = capture_digest(expired_env).tagged
+        dry_store.store(render_capture_envelope(expired_env))
+        expired_cit = m1_art.backing.citations[0].model_copy(
+            update={
+                "capture_digest": expired_digest,
+                "citation_id": f"cit:{expired_digest[7:39]}",
+            }
+        )
+        staged_expired = m1_art.model_copy(
+            update={
+                "lifecycle": m1_art.lifecycle.model_copy(
+                    update={"predecessor_digest": claim_artifact_digest(m1_art).tagged}
+                ),
+                "backing": m1_art.backing.model_copy(
+                    update={"capture_digests": (expired_digest,), "citations": (expired_cit,)}
+                ),
+            }
+        )
+        planner = _RepinPlanner(
+            instance,
+            head=head,
+            read_at=head,
+            evaluation_time=now,
+            request=RepinRequest(all_stale=True, because="check expired staged capture"),
+            staged_rebinds={m1_claim.claim: staged_expired},
+        )
+        ok, reason = planner._check_upstream_health(m1_art)  # noqa: SLF001
+    assert not ok
+    assert reason == "upstream_rebind_loses_support"

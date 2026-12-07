@@ -35,16 +35,17 @@ Implements all four Astra Run 4 rules:
 from __future__ import annotations
 
 import contextvars
+import hashlib
 import heapq
 import json
 import secrets
 import shlex
-from collections import deque
+from collections import ChainMap, deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from pydantic import ValidationError
 
@@ -725,18 +726,31 @@ class _RepinPlanner:
             # attached to the predecessor digest do not carry over to the successor.
             proposed_verdict: ClaimVerdictResult | None = None
             if successor is not None:
+                successor_captures = captures
+                if set(successor.backing.capture_digests) != set(claim.backing.capture_digests):
+                    rebuilt = self._staged_successor_verdict_captures(
+                        successor=successor,
+                        claim_type=claim_type,
+                        predecessor_captures=captures,
+                        providers=providers,
+                        store=store,
+                    )
+                    if rebuilt is None:
+                        self._evidence_checks[cache_key] = None
+                        return None
+                    successor_captures = rebuilt
                 successor_reading = reobservations_at(
                     self.instance,
                     coordinate=self.head,
                     claim=successor,
-                    captures=captures,
+                    captures=successor_captures,
                     at=self.evaluation_time,
                 )
                 proposed_verdict = evaluate_claim_verdict(
                     claim_statement_digest=accepted.statement_digest,
                     rule=rule,
                     evaluation_time=self.evaluation_time,
-                    captures=captures,
+                    captures=successor_captures,
                     attestations=(),
                     providers=providers,
                     claim_effective_from=successor.statement.effective_from,
@@ -766,6 +780,160 @@ class _RepinPlanner:
             check = None
         self._evidence_checks[cache_key] = check
         return check
+
+    def _staged_successor_verdict_captures(
+        self,
+        *,
+        successor: ClaimArtifact,
+        claim_type: Any,
+        predecessor_captures: tuple[Any, ...],
+        providers: Mapping[str, Any],
+        store: Any,
+    ) -> tuple[Any, ...] | None:
+        """Build exact ``CaptureVerdictEvidence`` for a staged citation-only rebind successor."""
+
+        from cruxible_client.contracts.captures import (
+            capture_contract_is_self_asserted,
+            capture_contract_path,
+            parse_capture_envelope,
+        )
+        from cruxible_client.contracts.claim_types import effective_evidence_requirement
+        from cruxible_client.contracts.claims import (
+            _request_verdict_capture,
+            capture_citation_eligible,
+            evaluate_capture_evidence_admissions,
+        )
+        from cruxible_core.authoring.lowering import (
+            AuthoringLoweringError,
+            _capture_contract_at_base,
+        )
+        from cruxible_core.service.discovery.next import _CITATION_READER
+        from cruxible_core.storage.read_positions import read_body
+
+        prev_by_digest = {item.capture_digest: item for item in predecessor_captures}
+        kept_set = set(successor.backing.capture_digests)
+        evidence_items = [item for item in predecessor_captures if item.capture_digest in kept_set]
+        new_digests = sorted(
+            (digest for digest in kept_set if digest not in prev_by_digest),
+            key=lambda item: item.encode("ascii"),
+        )
+        if not new_digests:
+            return tuple(
+                sorted(evidence_items, key=lambda item: item.capture_digest.encode("ascii"))
+            )
+        overlay_tree: Mapping[str, bytes] = (
+            self.head_tree
+            if self._staged_source_tree is None
+            else ChainMap(cast(Any, self._staged_source_tree), cast(Any, self.head_tree))
+        )
+        staged_cc_paths = frozenset(
+            capture_contract_path(pin.target.name)
+            for pin in successor.pins
+            if pin.role == "capture-contract"
+        )
+        contract_cache: dict[str, Any] = {}
+
+        def _resolve_contract(digest: str) -> Any:
+            if digest in contract_cache:
+                return contract_cache[digest]
+            try:
+                resolved = _capture_contract_at_base(
+                    self.instance,
+                    base=self.head,
+                    base_tree=overlay_tree,
+                    contract_digest=digest,
+                    staged_paths=staged_cc_paths,
+                )
+            except AuthoringLoweringError:
+                resolved = None
+            contract_cache[digest] = resolved
+            return resolved
+
+        evidence_requirement = effective_evidence_requirement(claim_type)
+        for cap_digest in new_digests:
+            try:
+                envelope = parse_capture_envelope(
+                    read_body(store, cap_digest, access=_CITATION_READER)
+                )
+            except (CruxibleError, ValueError):
+                return None
+            resolved_contract = _resolve_contract(envelope.capture_contract_digest)
+            if resolved_contract is None:
+                return None
+            eligible = capture_citation_eligible(
+                successor,
+                claim_type=claim_type,
+                capture_contract=resolved_contract,
+                capture_digest=cap_digest,
+                envelope=envelope,
+                historical_capture_contract=_resolve_contract,
+            )
+            if not eligible and evidence_requirement != "none":
+                continue
+            decisions = (
+                evaluate_capture_evidence_admissions(
+                    successor,
+                    claim_type=claim_type,
+                    capture_digest=cap_digest,
+                    capture_contract=resolved_contract,
+                    envelope=envelope,
+                    verified_attestations=(),
+                    historical_capture_contract=_resolve_contract,
+                )
+                if eligible
+                else ()
+            )
+            capture_admissions: set[str] = set()
+            for decision in decisions:
+                admission = decision.trace.result
+                if admission.verdict == "eligible" and admission.admission is not None:
+                    capture_admissions.add(admission.admission)
+            if "derivational" in capture_admissions:
+                capture_admission: Literal["origin_only", "direct", "derivational"] = "derivational"
+            elif "direct" in capture_admissions:
+                capture_admission = "direct"
+            else:
+                capture_admission = "origin_only"
+            producer_provider = providers.get(envelope.producer.qualified)
+            control_domain = (
+                producer_provider.control_domain
+                if producer_provider is not None
+                else f"{envelope.producer.kind.casefold()}.{envelope.producer.name}"
+            )
+            upstream_prov = (
+                () if producer_provider is None else producer_provider.upstream_provenance
+            )
+            replay_ok = _current_replay_available(
+                self.instance, cap_digest, readers={}, store=store
+            )
+            evidence_items.append(
+                _request_verdict_capture(
+                    capture_digest=cap_digest,
+                    admission=capture_admission,
+                    basis_kind=(
+                        "arithmetic_derived"
+                        if capture_admission == "derivational"
+                        else ("replay_verified" if capture_admission == "direct" else "origin_only")
+                    ),
+                    producer=envelope.producer,
+                    control_domain=control_domain,
+                    upstream_provenance=upstream_prov,
+                    epistemic_grade=resolved_contract.contract.epistemic_grade,
+                    provenance_grade=(
+                        "self-asserted"
+                        if capture_contract_is_self_asserted(resolved_contract.contract)
+                        else "daemon-fetched"
+                    ),
+                    observed_at=envelope.observed_at,
+                    source_effective_until=(
+                        None
+                        if envelope.source_effective_time is None
+                        else envelope.source_effective_time.effective_until
+                    ),
+                    current_replay_available=replay_ok,
+                )
+            )
+        return tuple(sorted(evidence_items, key=lambda item: item.capture_digest.encode("ascii")))
 
     def _has_door_or_threshold_block(self, claim: ClaimArtifact) -> bool:
         """Check contradicting door attestations and consequence thresholds for one Claim."""
@@ -954,11 +1122,59 @@ class _RepinPlanner:
         if reason is None and foreign_commitments:
             workspace_commitments: list[tuple[Any, Any]] = []
             for commitment in foreign_commitments:
-                src_raw = self._source_blob(commitment.source_id)
+                s_path = source_path(commitment.source_id)
+                head_src_raw = self.head_tree.get(s_path)
+                staged_src_raw = (
+                    None
+                    if self._staged_source_tree is None
+                    else self._staged_source_tree.get(s_path)
+                )
                 reg: Any = None
-                if src_raw is not None:
+                if staged_src_raw is not None and staged_src_raw != head_src_raw:
                     try:
-                        parsed_reg = parse_source(src_raw, path=source_path(commitment.source_id))
+                        staged_reg = parse_source(staged_src_raw, path=s_path)
+                    except SourceFormatError:
+                        reason = "workspace_citation_drifted"
+                        break
+                    head_reg: Any = None
+                    if head_src_raw is not None:
+                        try:
+                            head_reg = parse_source(head_src_raw, path=s_path)
+                        except SourceFormatError:
+                            head_reg = None
+                    if staged_reg.lifecycle.state != "live":
+                        reason = "workspace_citation_gone"
+                        break
+                    if isinstance(staged_reg.spec, (SnapshotSourceSpec, RemoteSourceSpec)):
+                        if head_reg is not None and isinstance(head_reg.spec, WorkspaceSourceSpec):
+                            if self._stale_workspace_observation_reason is None:
+                                self._stale_workspace_observation_reason = (
+                                    f"Workspace source {commitment.source_id!r} changed class in "
+                                    "the same write; commit the source update before repinning "
+                                    "dependents."
+                                )
+                            reason = "workspace_observation_stale"
+                            break
+                        continue
+                    if (
+                        head_reg is None
+                        or head_reg.lifecycle.state != "live"
+                        or not isinstance(head_reg.spec, WorkspaceSourceSpec)
+                        or (staged_reg.spec.root, staged_reg.spec.path)
+                        != (head_reg.spec.root, head_reg.spec.path)
+                    ):
+                        if self._stale_workspace_observation_reason is None:
+                            self._stale_workspace_observation_reason = (
+                                f"Workspace source {commitment.source_id!r} changed locator in "
+                                "the same write; commit the source move before repinning "
+                                "dependents."
+                            )
+                        reason = "workspace_observation_stale"
+                        break
+                    reg = staged_reg
+                elif head_src_raw is not None:
+                    try:
+                        parsed_reg = parse_source(head_src_raw, path=s_path)
                     except SourceFormatError:
                         reason = "workspace_citation_drifted"
                         break
@@ -1030,7 +1246,12 @@ class _RepinPlanner:
                             )
                             break
                     if reason is None:
+                        from cruxible_core.service.discovery.next import _CITATION_READER
+                        from cruxible_core.storage.read_positions import read_body
+
                         required_by_source: dict[str, tuple[str, set[tuple[str, int]]]] = {}
+                        required_staged_spans: dict[str, tuple[str, set[tuple[str, bytes]]]] = {}
+                        body_store = self.read_context.body_store()
                         for commitment, _reg in workspace_commitments:
                             if commitment.source_id is None:
                                 continue
@@ -1043,9 +1264,9 @@ class _RepinPlanner:
                                 pair_entry = (src_obs.observed_source_digest, set())
                                 required_by_source[commitment.source_id] = pair_entry
                             # Newly added staged-rebind citations are not yet in the accepted
-                            # head when /coverage/resolve runs; verify the exact source_content
-                            # digest against the receipt, and require span commitment proofs for
-                            # every kept citation or any added citation from a different digest.
+                            # head when /coverage/resolve runs: keep the digest-only check for
+                            # whole-file citations, and verify exact unique byte occurrence in
+                            # the receipt's server-verified working bytes for span citations.
                             exact_staged_addition = (
                                 added_citation_ids is not None
                                 and commitment.citation_id in added_citation_ids
@@ -1055,23 +1276,54 @@ class _RepinPlanner:
                                 pair_entry[1].add(
                                     (commitment.commitment_digest, commitment.byte_length)
                                 )
+                            elif not commitment.whole:
+                                try:
+                                    needle = read_body(
+                                        body_store,
+                                        commitment.commitment_digest,
+                                        access=_CITATION_READER,
+                                    )
+                                except CruxibleError:
+                                    reason = "unavailable_citation"
+                                    break
+                                if (
+                                    not needle
+                                    or len(needle) != commitment.byte_length
+                                    or "sha256:" + hashlib.sha256(needle).hexdigest()
+                                    != commitment.commitment_digest
+                                ):
+                                    reason = "workspace_citation_drifted"
+                                    break
+                                span_entry = required_staged_spans.get(commitment.source_id)
+                                if span_entry is None:
+                                    span_entry = (src_obs.observed_source_digest, set())
+                                    required_staged_spans[commitment.source_id] = span_entry
+                                span_entry[1].add((commitment.commitment_digest, needle))
                         if reason is None and required_by_source:
                             ok, stale_detail = self.instance.verify_coverage_observation_receipt(
                                 obs.observation_receipt,
                                 coordinate_oid=self.head.git_oid,
                                 required_commitments=required_by_source,
+                                required_staged_spans=required_staged_spans or None,
                                 proposal_id=self._proposal_id,
                                 allow_same_request_token=self._allow_same_request_token,
                                 request_id=self._request_id,
                             )
                             if not ok:
-                                if self._stale_workspace_observation_reason is None:
-                                    self._stale_workspace_observation_reason = (
-                                        stale_detail
-                                        or "workspace_observation does not carry a fresh "
-                                        "single-use server coverage receipt."
-                                    )
-                                reason = "workspace_observation_stale"
+                                if stale_detail and stale_detail.startswith("staged_span_drifted:"):
+                                    reason = "workspace_citation_drifted"
+                                elif stale_detail and stale_detail.startswith(
+                                    "staged_span_unobserved:"
+                                ):
+                                    reason = "workspace_citation_unobserved"
+                                else:
+                                    if self._stale_workspace_observation_reason is None:
+                                        self._stale_workspace_observation_reason = (
+                                            stale_detail
+                                            or "workspace_observation does not carry a fresh "
+                                            "single-use server coverage receipt."
+                                        )
+                                    reason = "workspace_observation_stale"
                 elif obs.drift_observations is not None:
                     if self._stale_workspace_observation_reason is None:
                         self._stale_workspace_observation_reason = (
@@ -2603,7 +2855,10 @@ def validate_inherited_backing_lowering(
             proposal_id=bound_proposal_id,
             allow_same_request_token=bound_same_req,
             request_id=bound_request_id,
+            staged_source_tree=candidate_base_tree,
         )
+    if planner._staged_source_tree is None:
+        planner._staged_source_tree = candidate_base_tree
 
     for expected_pin in expected_upstream_pins:
         u_id = expected_pin.claim_id
@@ -2650,6 +2905,13 @@ def validate_inherited_backing_lowering(
                 != claim_artifact_digest(head_claim_parsed).tagged
                 or non_based_on_staged != non_based_on_head
             ):
+                from cruxible_client.contracts.captures import capture_contract_path
+
+                rebind_cc_paths = frozenset(
+                    capture_contract_path(p.target.name)
+                    for p in staged_claim_parsed.pins
+                    if p.role == "capture-contract"
+                )
                 rebind_ok, _rebind_msg = _check_staged_citation_only_rebind(
                     instance,
                     base=base,
@@ -2657,6 +2919,7 @@ def validate_inherited_backing_lowering(
                     head_claim=head_claim_parsed,
                     staged_claim=staged_claim_parsed,
                     store=planner.read_context.body_store(),
+                    staged_paths=rebind_cc_paths,
                 )
                 if not rebind_ok:
                     return (
@@ -2897,6 +3160,7 @@ def validate_repin_settlement_eligibility(
         proposal_id=proposal_id,
         allow_same_request_token=allow_same_request_token,
         request_id=request_id,
+        staged_source_tree=candidate_tree,
     )
     if workspace_observation is not None:
         _obs, obs_invalid = planner._parse_workspace_observation()

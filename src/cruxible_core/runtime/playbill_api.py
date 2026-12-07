@@ -3315,10 +3315,13 @@ def playbill_resolve_coverage(
         paths=claim_paths,
     )
     obs_digests: dict[str, str] = {}
+    obs_b64: dict[str, str] = {}
     for obs in observations:
         if obs.source.plane == "external":
             obs_digests[obs.source.identity] = obs.content_digest
+            obs_b64[obs.source.identity] = obs.content_base64
     verified_sources: dict[str, tuple[str, frozenset[tuple[str, int]]]] = {}
+    verified_bytes: dict[str, bytes] = {}
     ambiguous_source_ids: set[str] = set()
     for span in result.spans:
         if span.request.source.plane != "external":
@@ -3328,6 +3331,7 @@ def playbill_resolve_coverage(
             continue
         if source_id in verified_sources:
             verified_sources.pop(source_id, None)
+            verified_bytes.pop(source_id, None)
             ambiguous_source_ids.add(source_id)
             continue
         source_digest = obs_digests.get(source_id)
@@ -3358,10 +3362,14 @@ def playbill_resolve_coverage(
                     occurrences_by_key.setdefault(key, set()).add(card.occurrence_identity_digest)
         unique_verified = frozenset(key for key, ids in occurrences_by_key.items() if len(ids) == 1)
         verified_sources[source_id] = (source_digest, unique_verified)
+        raw_b64 = obs_b64.get(source_id)
+        if raw_b64 is not None:
+            verified_bytes[source_id] = base64.b64decode(raw_b64, validate=True)
     observation_receipt = (
         instance.record_coverage_observation(
             coordinate_oid=result.at.git_oid,
             verified_sources=verified_sources,
+            source_bytes=verified_bytes,
         )
         if verified_sources
         else None

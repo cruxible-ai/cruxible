@@ -7308,7 +7308,7 @@ def _service_write(
     coordinator = _coordinator(instance, lowered.claim_ids, admitted=admitted)
     repin_planner_ctx = (
         _active_repin_planner(plan.repin_planners[0])
-        if plan.repin_planners and not plan.uses_staged_rebinds
+        if plan.repin_planners and not plan.uses_staged_rebinds and not plan.source_members
         else nullcontext()
     )
     repin_obs_ctx = (
@@ -7509,7 +7509,7 @@ def _service_write(
                 if plan.repin_planners
                 else nullcontext(),
                 _active_repin_planner(plan.repin_planners[0])
-                if plan.repin_planners and not plan.uses_staged_rebinds
+                if plan.repin_planners and not plan.uses_staged_rebinds and not plan.source_members
                 else nullcontext(),
             ):
                 if plan.repin_planners:

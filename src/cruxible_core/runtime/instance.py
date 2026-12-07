@@ -677,6 +677,8 @@ class _CoverageObservationReceipt:
     coordinate_oid: str
     epoch: int
     verified_sources: dict[str, tuple[str, frozenset[tuple[str, int]]]]
+    source_bytes: dict[str, bytes] | None = None
+    source_bytes_total: int = 0
     consumed: bool = False
     reserved_by: str | None = None
 
@@ -817,6 +819,27 @@ class PlaybillInstance:
             yield
 
     _MAX_UNRESERVED_COVERAGE_OBSERVATIONS = 512
+    _MAX_COVERAGE_OBSERVATION_BYTES = 32 * 1024 * 1024
+
+    def _trim_coverage_observation_bytes_locked(self) -> None:
+        """Drop retained raw source bytes once total exceeds the in-memory cap."""
+
+        total = sum(entry.source_bytes_total for entry in self._coverage_observations.values())
+        if total <= self._MAX_COVERAGE_OBSERVATION_BYTES:
+            return
+        for pass_consumed in (True, False):
+            for entry in self._coverage_observations.values():
+                if total <= self._MAX_COVERAGE_OBSERVATION_BYTES:
+                    return
+                if entry.source_bytes is None:
+                    continue
+                if pass_consumed and not entry.consumed:
+                    continue
+                if not pass_consumed and entry.reserved_by is not None:
+                    continue
+                total -= entry.source_bytes_total
+                entry.source_bytes = None
+                entry.source_bytes_total = 0
 
     def _trim_coverage_observations_locked(self) -> None:
         """Bound unreserved and consumed receipts to 512 without evicting active reservations.
@@ -859,9 +882,18 @@ class PlaybillInstance:
         *,
         coordinate_oid: str,
         verified_sources: Mapping[str, tuple[str, frozenset[tuple[str, int]]]],
+        source_bytes: Mapping[str, bytes] | None = None,
     ) -> str:
         """Mint one single-use receipt binding a coverage scan to its coordinate and digests."""
 
+        retained_bytes: dict[str, bytes] | None = None
+        retained_total = 0
+        if source_bytes:
+            filtered = {sid: raw for sid, raw in source_bytes.items() if sid in verified_sources}
+            candidate_total = sum(len(raw) for raw in filtered.values())
+            if filtered and candidate_total <= self._MAX_COVERAGE_OBSERVATION_BYTES:
+                retained_bytes = filtered
+                retained_total = candidate_total
         with self._coverage_observation_lock:
             self._coverage_observation_epoch += 1
             epoch = self._coverage_observation_epoch
@@ -870,8 +902,11 @@ class PlaybillInstance:
                 coordinate_oid=coordinate_oid,
                 epoch=epoch,
                 verified_sources=dict(verified_sources),
+                source_bytes=retained_bytes,
+                source_bytes_total=retained_total,
             )
             self._trim_coverage_observations_locked()
+            self._trim_coverage_observation_bytes_locked()
             return token
 
     def mark_repin_proposal_epoch(self, proposal_id: str) -> int:
@@ -894,6 +929,7 @@ class PlaybillInstance:
         *,
         coordinate_oid: str,
         required_commitments: Mapping[str, tuple[str, set[tuple[str, int]]]],
+        required_staged_spans: Mapping[str, tuple[str, set[tuple[str, bytes]]]] | None = None,
         proposal_id: str | None = None,
         allow_same_request_token: str | None = None,
         request_id: str | None = None,
@@ -970,10 +1006,61 @@ class PlaybillInstance:
                         f"workspace_observation commitment proofs for {source_id!r} disagree "
                         "with the server coverage receipt.",
                     )
+            if required_staged_spans:
+                for source_id, (expected_source_digest, spans) in required_staged_spans.items():
+                    recorded = entry.verified_sources.get(source_id)
+                    if recorded is None:
+                        return (
+                            False,
+                            f"workspace_observation observation_receipt did not verify workspace "
+                            f"source {source_id!r}.",
+                        )
+                    recorded_digest, recorded_commitments = recorded
+                    if recorded_digest != expected_source_digest:
+                        return (
+                            False,
+                            f"workspace_observation source digest for {source_id!r} disagrees "
+                            "with the server coverage receipt.",
+                        )
+                    haystack = (
+                        None if entry.source_bytes is None else entry.source_bytes.get(source_id)
+                    )
+                    for commitment_digest, needle in spans:
+                        if (commitment_digest, len(needle)) in recorded_commitments:
+                            continue
+                        if not needle:
+                            return (
+                                False,
+                                f"staged_span_drifted: replacement span {commitment_digest[:19]} "
+                                f"in {source_id!r} is empty and cannot match uniquely.",
+                            )
+                        if haystack is None:
+                            return (
+                                False,
+                                f"staged_span_unobserved: coverage receipt for {source_id!r} did "
+                                "not retain bytes to verify staged span uniqueness; run a fresh "
+                                "coverage observation.",
+                            )
+                        first = haystack.find(needle)
+                        if first < 0:
+                            return (
+                                False,
+                                f"staged_span_drifted: replacement span {commitment_digest[:19]} "
+                                f"does not occur in observed workspace source {source_id!r}.",
+                            )
+                        if haystack.find(needle, first + 1) >= 0:
+                            return (
+                                False,
+                                f"staged_span_drifted: replacement span {commitment_digest[:19]} "
+                                f"occurs multiple times (ambiguous) in observed workspace source "
+                                f"{source_id!r}.",
+                            )
             if request_id is not None:
                 entry.reserved_by = request_id
             else:
                 entry.consumed = True
+                entry.source_bytes = None
+                entry.source_bytes_total = 0
             return True, None
 
     def consume_coverage_observation_receipt(
@@ -998,6 +1085,8 @@ class PlaybillInstance:
                 return
             entry.consumed = True
             entry.reserved_by = None
+            entry.source_bytes = None
+            entry.source_bytes_total = 0
             self._trim_coverage_observations_locked()
 
     @staticmethod
