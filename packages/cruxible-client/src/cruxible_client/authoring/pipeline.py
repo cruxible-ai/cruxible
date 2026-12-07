@@ -10,14 +10,29 @@ underlying ledger artifacts or the low-level ``ChangeSetDraft`` API.
 
 from __future__ import annotations
 
+import ast
 import hashlib
+import inspect
 import re
-from collections.abc import Mapping, Sequence
+import sys
+import types
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Literal,
+    TypeAlias,
+    Union,
+    cast,
+    get_args,
+    get_origin,
+    get_type_hints,
+    is_typeddict,
+)
 
 from pydantic import TypeAdapter
 
@@ -53,6 +68,7 @@ from cruxible_client.contracts.claim_types import (
     EvidenceRequirement,
     claim_type_digest,
 )
+from cruxible_client.contracts.gate_outcome import GateOutcome
 from cruxible_client.contracts.policies import (
     CaptureContractAdmission,
     ClaimEvidenceAdmissionRule,
@@ -67,7 +83,14 @@ from cruxible_client.contracts.procedures.line_specs import LineFindings
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.query.authored import AuthoredQueryDefinition, QuerySpecInput
 from cruxible_client.contracts.query.definitions import QueryDefinition, QueryDefinitionSpec
-from cruxible_client.contracts.shapes import Contract, ContractRef, parse_contract_ref, render_type
+from cruxible_client.contracts.shapes import (
+    Contract,
+    ContractRef,
+    EnumType,
+    parse_contract_ref,
+    parse_type,
+    render_type,
+)
 from cruxible_client.contracts.sources import (
     WORKSPACE_ROOT_DEFAULT,
     RemoteSourceSpec,
@@ -450,24 +473,377 @@ def _normalize_inputs(
     return result
 
 
+def _assign_unique_record_set_names(
+    targets: Sequence[PipelineTarget],
+) -> tuple[tuple[str, PipelineTarget], ...]:
+    used: set[str] = set()
+    entries: list[tuple[str, PipelineTarget]] = []
+    for target in targets:
+        rec_name = target.records_name or _default_record_set_name(target.subject_kind)
+        if rec_name in used:
+            base = target.subject_kind.replace(".", "_")
+            rec_name = base
+            idx = 2
+            while rec_name in used:
+                rec_name = f"{base}_{idx}"
+                idx += 1
+        _check_field_identifier(rec_name, label="output record set name")
+        used.add(rec_name)
+        entries.append((rec_name, target))
+    return tuple(entries)
+
+
 def _normalize_outputs(
-    outputs: PipelineTarget | Mapping[str, PipelineTarget],
+    outputs: PipelineTarget | Sequence[PipelineTarget] | Mapping[str, PipelineTarget],
 ) -> tuple[tuple[str, PipelineTarget], ...]:
     if isinstance(outputs, PipelineTarget):
         rec_name = outputs.records_name or _default_record_set_name(outputs.subject_kind)
         _check_field_identifier(rec_name, label="record set name")
         return ((rec_name, outputs),)
+    if isinstance(outputs, Sequence) and not isinstance(outputs, (str, bytes, bytearray)):
+        if not outputs:
+            raise PipelineError(
+                "pipeline outputs must be a PipelineTarget or non-empty sequence/mapping"
+            )
+        for idx, target in enumerate(outputs):
+            if not isinstance(target, PipelineTarget):
+                raise PipelineError(
+                    f"pipeline output[{idx}] must be a PipelineTarget from Model.emit(cx, ...)"
+                )
+        return _assign_unique_record_set_names(outputs)
     if not isinstance(outputs, Mapping) or not outputs:
-        raise PipelineError("pipeline outputs must be a PipelineTarget or non-empty mapping")
+        raise PipelineError(
+            "pipeline outputs must be a PipelineTarget or non-empty sequence/mapping"
+        )
     entries: list[tuple[str, PipelineTarget]] = []
     for key, target in outputs.items():
         _check_field_identifier(key, label="output record set name")
         if not isinstance(target, PipelineTarget):
             raise PipelineError(
-                f"pipeline output {key!r} must be a PipelineTarget from w.<kind>.emit(...)"
+                f"pipeline output {key!r} must be a PipelineTarget from Model.emit(cx, ...)"
             )
         entries.append((key, target))
     return tuple(entries)
+
+
+def _validate_reducer_signature(
+    fn: Callable[..., Any],
+    *,
+    name: str,
+    inputs: tuple[PipelineInput, ...],
+) -> inspect.Signature:
+    if not callable(fn):
+        raise PipelineError(f"pipeline {name!r}: fn= must be callable, got {type(fn).__name__}")
+    if inspect.iscoroutinefunction(fn):
+        raise PipelineError(
+            f"pipeline {name!r}: reducer {getattr(fn, '__name__', repr(fn))!r} is async; "
+            "pipeline reducers must be plain synchronous functions"
+        )
+    if inspect.isgeneratorfunction(fn):
+        raise PipelineError(
+            f"pipeline {name!r}: reducer {getattr(fn, '__name__', repr(fn))!r} is a generator; "
+            "pipeline reducers must return their output directly"
+        )
+    sig = inspect.signature(fn)
+    declared = {inp.name for inp in inputs}
+    for param_name, param in sig.parameters.items():
+        if param.kind is inspect.Parameter.VAR_POSITIONAL:
+            raise PipelineError(
+                f"pipeline {name!r}: reducer parameter *{param_name} is not supported; "
+                "use named parameters matching declared inputs"
+            )
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            continue
+        if param.default is inspect.Parameter.empty and param_name not in declared:
+            known = ", ".join(sorted(declared))
+            raise PipelineError(
+                f"pipeline {name!r}: reducer parameter {param_name!r} does not match any "
+                f"declared input ({known})"
+            )
+    return sig
+
+
+def _resolve_model_from_type(
+    obj: Any,
+    *,
+    localns: Mapping[str, Any],
+) -> type[Subject] | None:
+    if _is_subject_type(obj):
+        return cast("type[Subject]", obj)
+    if isinstance(obj, type) and is_typeddict(obj):
+        td_name = obj.__name__
+        if td_name.endswith("Row") and len(td_name) > 3:
+            base_name = td_name[:-3]
+            mod = sys.modules.get(obj.__module__)
+            if mod is not None:
+                mod_candidate = getattr(mod, base_name, None)
+                if _is_subject_type(mod_candidate):
+                    return cast("type[Subject]", mod_candidate)
+            ns_candidate = localns.get(base_name)
+            if _is_subject_type(ns_candidate):
+                return cast("type[Subject]", ns_candidate)
+    return None
+
+
+def _is_union_origin(origin: Any) -> bool:
+    return origin is Union or origin is types.UnionType
+
+
+def _unwrap_models_from_annotation(
+    ann: Any,
+    *,
+    label: str,
+    localns: Mapping[str, Any],
+) -> tuple[type[Subject], ...]:
+    origin = get_origin(ann)
+    inner = ann
+    if origin in (list, tuple, Sequence) or (
+        isinstance(origin, type) and issubclass(origin, Sequence) and origin is not str
+    ):
+        args = get_args(ann)
+        if not args:
+            raise PipelineError(
+                f"{label}: parameterized sequence annotation required (for example list[ModelRow])"
+            )
+        inner = args[0]
+
+    inner_origin = get_origin(inner)
+    members = get_args(inner) if _is_union_origin(inner_origin) else (inner,)
+    models: list[type[Subject]] = []
+    for member in members:
+        if member is type(None):
+            continue
+        resolved = _resolve_model_from_type(member, localns=localns)
+        if resolved is None:
+            raise PipelineError(
+                f"{label}: expected Subject or *Row TypedDict (or list[ModelRow]), got {member!r}"
+            )
+        if resolved not in models:
+            models.append(resolved)
+    if not models:
+        raise PipelineError(f"{label}: return annotation must name at least one Subject or *Row")
+    return tuple(models)
+
+
+def _is_type_checking_guard(test: ast.expr) -> bool:
+    if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
+        return True
+    return isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+
+
+def _extract_type_checking_typeddicts(
+    fn: Callable[..., Any],
+) -> dict[str, dict[str, ast.expr]]:
+    """Read ``class Name(TypedDict):`` definitions declared inside ``if TYPE_CHECKING:``."""
+    try:
+        src_file = inspect.getsourcefile(fn)
+    except TypeError:
+        return {}
+    if not src_file:
+        return {}
+    try:
+        source = Path(src_file).read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=src_file)
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return {}
+    found: dict[str, dict[str, ast.expr]] = {}
+
+    def _collect(body: Sequence[ast.stmt]) -> None:
+        for stmt in body:
+            if isinstance(stmt, ast.If) and _is_type_checking_guard(stmt.test):
+                _collect(stmt.body)
+            elif isinstance(stmt, ast.ClassDef):
+                is_td = any(
+                    (isinstance(b, ast.Name) and b.id == "TypedDict")
+                    or (isinstance(b, ast.Attribute) and b.attr == "TypedDict")
+                    for b in stmt.bases
+                )
+                if not is_td:
+                    continue
+                fields: dict[str, ast.expr] = {}
+                for item_stmt in stmt.body:
+                    if isinstance(item_stmt, ast.AnnAssign) and isinstance(
+                        item_stmt.target, ast.Name
+                    ):
+                        fields[item_stmt.target.id] = item_stmt.annotation
+                found[stmt.name] = fields
+
+    _collect(tree.body)
+    return found
+
+
+def _resolve_ast_model_name(
+    node: ast.expr,
+    *,
+    localns: Mapping[str, Any],
+    label: str,
+) -> tuple[type[Subject], ...]:
+    if isinstance(node, ast.Subscript):
+        base = node.value
+        base_name = (
+            base.id
+            if isinstance(base, ast.Name)
+            else (base.attr if isinstance(base, ast.Attribute) else "")
+        )
+        if base_name in ("list", "List", "Sequence", "tuple", "Tuple"):
+            sl = node.slice
+            if base_name in ("tuple", "Tuple") and isinstance(sl, ast.Tuple) and sl.elts:
+                sl = sl.elts[0]
+            return _resolve_ast_model_name(sl, localns=localns, label=label)
+        if base_name == "Union" and isinstance(node.slice, ast.Tuple):
+            models: list[type[Subject]] = []
+            for elt in node.slice.elts:
+                for m in _resolve_ast_model_name(elt, localns=localns, label=label):
+                    if m not in models:
+                        models.append(m)
+            return tuple(models)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        left = _resolve_ast_model_name(node.left, localns=localns, label=label)
+        right = _resolve_ast_model_name(node.right, localns=localns, label=label)
+        merged: list[type[Subject]] = list(left)
+        for m in right:
+            if m not in merged:
+                merged.append(m)
+        return tuple(merged)
+    if isinstance(node, ast.Constant) and node.value is None:
+        return ()
+    if isinstance(node, ast.Name):
+        sym = node.id
+        direct = localns.get(sym)
+        resolved = _resolve_model_from_type(direct, localns=localns)
+        if resolved is not None:
+            return (resolved,)
+        if sym.endswith("Row") and len(sym) > 3:
+            base_obj = localns.get(sym[:-3])
+            if _is_subject_type(base_obj):
+                return (cast("type[Subject]", base_obj),)
+        raise PipelineError(
+            f"{label}: unresolved output type {sym!r}; import the Subject class "
+            "or pass outputs= explicitly"
+        )
+    raise PipelineError(
+        f"{label}: unsupported return annotation {ast.unparse(node)!r}; "
+        "return list[ModelRow], list[Model], a TypedDict mapping record sets, "
+        "or pass outputs= explicitly"
+    )
+
+
+def _infer_outputs_from_fn(
+    cx: Cruxible,
+    fn: Callable[..., Any],
+    *,
+    name: str,
+) -> PipelineTarget | Sequence[PipelineTarget] | Mapping[str, PipelineTarget]:
+    from cruxible_client.authoring.schema import _REGISTERED_MODELS_BY_NAME
+
+    label = f"pipeline {name!r} return"
+    fn_globals = getattr(fn, "__globals__", None)
+    localns: dict[str, Any] = dict(_REGISTERED_MODELS_BY_NAME)
+    if isinstance(fn_globals, Mapping):
+        localns.update(fn_globals)
+
+    raw_annotations = getattr(fn, "__annotations__", None) or {}
+    if "return" not in raw_annotations:
+        raise PipelineError(
+            f"pipeline {name!r}: pass outputs= or annotate fn='s return type "
+            "(for example '-> list[AdvisoryRow]' or a record-set TypedDict)"
+        )
+
+    # First try runtime resolution (injecting *Row -> Subject aliases when missing from globals).
+    eval_ns = dict(localns)
+    for cls_name, cls_obj in list(localns.items()):
+        if _is_subject_type(cls_obj):
+            row_key = f"{cls_name}Row"
+            eval_ns.setdefault(row_key, cls_obj)
+
+    try:
+        hints = get_type_hints(fn, globalns=fn_globals, localns=eval_ns, include_extras=True)
+        ret_ann = hints.get("return")
+    except NameError:
+        ret_ann = None
+
+    if ret_ann is not None:
+        if isinstance(ret_ann, type) and is_typeddict(ret_ann):
+            single_model = _resolve_model_from_type(ret_ann, localns=localns)
+            if single_model is not None:
+                return build_subject_pipeline_target(cx, single_model)
+            td_hints = get_type_hints(ret_ann, globalns=fn_globals, localns=eval_ns)
+            if not td_hints:
+                raise PipelineError(f"{label}: TypedDict {ret_ann.__name__!r} has no fields")
+            mapped: dict[str, PipelineTarget] = {}
+            for rs_name, rs_ann in td_hints.items():
+                models = _unwrap_models_from_annotation(
+                    rs_ann, label=f"{label}[{rs_name!r}]", localns=localns
+                )
+                if len(models) != 1:
+                    raise PipelineError(
+                        f"{label}[{rs_name!r}]: each TypedDict record set must map to one "
+                        "Subject or *Row type"
+                    )
+                mapped[rs_name] = build_subject_pipeline_target(cx, models[0], records=rs_name)
+            return mapped
+        models = _unwrap_models_from_annotation(ret_ann, label=label, localns=localns)
+        if len(models) == 1:
+            return build_subject_pipeline_target(cx, models[0])
+        return tuple(build_subject_pipeline_target(cx, m) for m in models)
+
+    # Fallback: resolve string return annotations referencing TYPE_CHECKING-only *Row or TypedDict.
+    raw_ret = raw_annotations["return"]
+    if not isinstance(raw_ret, str):
+        raise PipelineError(f"{label}: could not resolve return annotation {raw_ret!r}")
+    try:
+        ret_expr = ast.parse(raw_ret, mode="eval").body
+    except SyntaxError as exc:
+        raise PipelineError(f"{label}: invalid return annotation {raw_ret!r}: {exc}") from exc
+
+    if isinstance(ret_expr, ast.Name):
+        tc_tds = _extract_type_checking_typeddicts(fn)
+        td_fields = tc_tds.get(ret_expr.id)
+        if td_fields is not None:
+            if not td_fields:
+                raise PipelineError(f"{label}: TypedDict {ret_expr.id!r} has no fields")
+            mapped_ast: dict[str, PipelineTarget] = {}
+            for rs_name, field_node in td_fields.items():
+                models = _resolve_ast_model_name(
+                    field_node, localns=localns, label=f"{label}[{rs_name!r}]"
+                )
+                if len(models) != 1:
+                    raise PipelineError(
+                        f"{label}[{rs_name!r}]: each TypedDict record set must map to one "
+                        "Subject or *Row type"
+                    )
+                mapped_ast[rs_name] = build_subject_pipeline_target(cx, models[0], records=rs_name)
+            return mapped_ast
+
+    models_ast = _resolve_ast_model_name(ret_expr, localns=localns, label=label)
+    if not models_ast:
+        raise PipelineError(f"{label}: return annotation must name at least one Subject or *Row")
+    if len(models_ast) == 1:
+        return build_subject_pipeline_target(cx, models_ast[0])
+    return tuple(build_subject_pipeline_target(cx, m) for m in models_ast)
+
+
+def _extract_declined(
+    exc: BaseException,
+) -> tuple[str, str, tuple[str, ...], str | None] | None:
+    """Return ``(code, message, affected_identities, repair)`` for runtime ``Declined`` errors."""
+    refusal = getattr(exc, "refusal", None)
+    if refusal is not None and type(exc).__name__ == "Declined":
+        code = getattr(refusal, "code", None)
+        message = getattr(refusal, "message", None)
+        detail = getattr(refusal, "detail", None)
+        if isinstance(code, str) and isinstance(message, str):
+            affected: tuple[str, ...] = ()
+            repair: str | None = None
+            if isinstance(detail, Mapping):
+                raw_aff = detail.get("affected_identities")
+                if isinstance(raw_aff, Sequence) and not isinstance(raw_aff, (str, bytes)):
+                    affected = tuple(str(x) for x in raw_aff)
+                raw_rep = detail.get("repair")
+                if isinstance(raw_rep, str) and raw_rep.strip():
+                    repair = raw_rep
+            return code, message, affected, repair
+    return None
 
 
 def _normalize_refusals(
@@ -563,7 +939,11 @@ class PipelineDraft:
         *,
         name: str,
         inputs: PipelineInput | Sequence[PipelineInput] | Mapping[str, PipelineInput],
-        outputs: PipelineTarget | Mapping[str, PipelineTarget],
+        outputs: PipelineTarget
+        | Sequence[PipelineTarget]
+        | Mapping[str, PipelineTarget]
+        | None = None,
+        fn: Callable[..., Any] | None = None,
         refusals: Sequence[str | PipelineRefusalSpec] | Mapping[str, str | Mapping[str, Any]] = (),
         description: str | None = None,
         rationale: str | None = None,
@@ -575,9 +955,22 @@ class PipelineDraft:
         self._cx = cx
         self.name = _check_pipeline_name(name)
         self.inputs = _normalize_inputs(inputs)
-        self.outputs = _normalize_outputs(outputs)
+        if fn is not None:
+            _validate_reducer_signature(fn, name=self.name, inputs=self.inputs)
+        if outputs is None:
+            if fn is None:
+                raise PipelineError(
+                    f"pipeline {self.name!r}: pass outputs= or fn= with a typed return annotation"
+                )
+            resolved_outputs = _infer_outputs_from_fn(cx, fn, name=self.name)
+        else:
+            resolved_outputs = outputs
+        self._fn = fn
+        self.outputs = _normalize_outputs(resolved_outputs)
         self.refusals = _normalize_refusals(refusals)
-        self.description = description or f"Declarative pipeline {self.name}."
+        raw_doc = (getattr(fn, "__doc__", None) or "").strip() if fn else ""
+        fn_doc = raw_doc.splitlines()[0] if raw_doc else ""
+        self.description = description or fn_doc or f"Declarative pipeline {self.name}."
         self.rationale = rationale or f"Define declarative pipeline {self.name}."
         self._explicit_capture_contract = (
             None
@@ -1442,6 +1835,167 @@ class PipelineDraft:
         )
         self._cached_synth = synth
         return synth
+
+    def test(
+        self,
+        fn: Callable[..., Any] | None = None,
+        /,
+        **inputs: Any,
+    ) -> tuple[dict[str, list[dict[str, Any]]] | None, GateOutcome]:
+        """Run a plain reducer locally and validate outputs and refusals before publishing."""
+        reducer = self._fn if fn is None else fn
+        if reducer is None:
+            raise PipelineError(
+                f"pipeline {self.name!r}: pass a reducer function to pipe.test(fn, **inputs) "
+                "or bind fn= in cx.pipeline(...)"
+            )
+        sig = _validate_reducer_signature(reducer, name=self.name, inputs=self.inputs)
+        declared_inputs = {inp.name for inp in self.inputs}
+        unknown_inputs = sorted(set(inputs) - declared_inputs)
+        if unknown_inputs:
+            known = ", ".join(sorted(declared_inputs))
+            raise PipelineError(
+                f"pipeline {self.name!r}: unknown test input(s) {', '.join(unknown_inputs)}; "
+                f"declared inputs: {known}"
+            )
+        has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        missing_required = [
+            p_name
+            for p_name, p in sig.parameters.items()
+            if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            and p.default is inspect.Parameter.empty
+            and p_name not in inputs
+        ]
+        if missing_required:
+            raise PipelineError(
+                f"pipeline {self.name!r}: missing required test input(s): "
+                + ", ".join(missing_required)
+            )
+        call_args = (
+            dict(inputs) if has_var_kw else {k: v for k, v in inputs.items() if k in sig.parameters}
+        )
+        try:
+            returned = reducer(**call_args)
+        except Exception as exc:
+            declined = _extract_declined(exc)
+            if declined is None:
+                raise
+            code, message, affected, repair = declined
+            declared_codes = {r.code for r in self.refusals}
+            if code not in declared_codes:
+                known_codes = ", ".join(sorted(declared_codes)) or "none"
+                raise PipelineError(
+                    f"pipeline {self.name!r}: reducer declined with undeclared code {code!r}; "
+                    f"declared refusals: {known_codes}"
+                ) from exc
+            return None, GateOutcome(
+                status="review_required",
+                cause="declared_domain_refusal",
+                code=code,
+                message=message,
+                affected_identities=affected,
+                repair=repair,
+                retryable=False,
+            )
+
+        expected_sets = dict(self.outputs)
+        if isinstance(returned, list) and len(self.outputs) == 1:
+            raw_doc: dict[str, Any] = {self.outputs[0][0]: returned}
+        elif isinstance(returned, Mapping):
+            raw_doc = {str(k): v for k, v in returned.items()}
+        else:
+            raise PipelineError(
+                f"pipeline {self.name!r}: reducer {getattr(reducer, '__name__', repr(reducer))!r} "
+                "must return a mapping (or list of rows for a single-target pipeline), "
+                f"got {type(returned).__name__}"
+            )
+
+        unknown_sets = sorted(set(raw_doc) - set(expected_sets))
+        if unknown_sets:
+            raise PipelineError(
+                f"pipeline {self.name!r}: reducer returned unknown record set(s) "
+                f"{', '.join(unknown_sets)}; expected: {', '.join(sorted(expected_sets))}"
+            )
+        missing_sets = sorted(set(expected_sets) - set(raw_doc))
+        if missing_sets:
+            raise PipelineError(
+                f"pipeline {self.name!r}: reducer omitted record set(s) "
+                f"{', '.join(missing_sets)}; expected: {', '.join(sorted(expected_sets))}"
+            )
+
+        normalized: dict[str, list[dict[str, Any]]] = {}
+        total_rows = 0
+        for rs_name, target in self.outputs:
+            raw_rows = raw_doc[rs_name]
+            if not isinstance(raw_rows, list):
+                raise PipelineError(
+                    f"pipeline {self.name!r}: record set {rs_name!r} must be a list of dicts, "
+                    f"got {type(raw_rows).__name__}"
+                )
+            key_fields = {kp.source_field for kp in target.key_parts}
+            field_by_name = {f.row_field: f for f in target.fields}
+            allowed_keys = key_fields | set(field_by_name)
+            parsed_enums: dict[str, tuple[str, ...]] = {}
+            for fname, fspec in field_by_name.items():
+                try:
+                    parsed_ft = parse_type(fspec.value_type)
+                except Exception:
+                    parsed_ft = None
+                if isinstance(parsed_ft, EnumType):
+                    parsed_enums[fname] = parsed_ft.members
+            checked_rows: list[dict[str, Any]] = []
+            for idx, row in enumerate(raw_rows):
+                if not isinstance(row, Mapping):
+                    raise PipelineError(
+                        f"pipeline {self.name!r}: {rs_name}[{idx}] must be a dict, "
+                        f"got {type(row).__name__}"
+                    )
+                row_dict = {str(k): v for k, v in row.items()}
+                extra = sorted(set(row_dict) - allowed_keys)
+                if extra:
+                    raise PipelineError(
+                        f"pipeline {self.name!r}: {rs_name}[{idx}] has unknown field(s) "
+                        f"{', '.join(extra)}; allowed: {', '.join(sorted(allowed_keys))}"
+                    )
+                for kf in sorted(key_fields):
+                    kval = row_dict.get(kf)
+                    if kval is None or (isinstance(kval, str) and not kval):
+                        raise PipelineError(
+                            f"pipeline {self.name!r}: {rs_name}[{idx}] is missing required key "
+                            f"field {kf!r}"
+                        )
+                for fname, fspec in field_by_name.items():
+                    if fname not in row_dict or row_dict[fname] is None:
+                        continue
+                    fval = row_dict[fname]
+                    if fspec.cardinality == "many":
+                        if not isinstance(fval, list):
+                            raise PipelineError(
+                                f"pipeline {self.name!r}: {rs_name}[{idx}].{fname} has "
+                                f"cardinality='many' and must be a list, got {type(fval).__name__}"
+                            )
+                        if fname in parsed_enums:
+                            bad_items = [
+                                item_v for item_v in fval if item_v not in parsed_enums[fname]
+                            ]
+                            if bad_items:
+                                raise PipelineError(
+                                    f"pipeline {self.name!r}: {rs_name}[{idx}].{fname} contains "
+                                    f"invalid enum value(s) {bad_items!r}; "
+                                    f"allowed: {', '.join(parsed_enums[fname])}"
+                                )
+                    elif fname in parsed_enums and fval not in parsed_enums[fname]:
+                        raise PipelineError(
+                            f"pipeline {self.name!r}: {rs_name}[{idx}].{fname} got invalid enum "
+                            f"value {fval!r}; allowed: {', '.join(parsed_enums[fname])}"
+                        )
+                checked_rows.append(row_dict)
+            normalized[rs_name] = checked_rows
+            total_rows += len(checked_rows)
+
+        if total_rows == 0:
+            return normalized, GateOutcome(status="no_changes", cause="no_changes")
+        return normalized, GateOutcome(status="settled", cause="settled")
 
     def plan(self) -> PipelinePlan:
         """Compute the exact synthesized artifact inventory at the pinned coordinate."""

@@ -157,6 +157,39 @@ def _render_type_expr(
     return "Any", kwargs
 
 
+def _render_wire_type_expr(
+    field_type: FieldType,
+    *,
+    enum_aliases: Mapping[tuple[str, ...], str],
+    imports: set[str],
+) -> str:
+    """Return the JSON-wire Python type expression for ``*Row`` pipeline ``TypedDict``s."""
+    if isinstance(field_type, (StringType, DateType, DateTimeType, SubjectType)):
+        return "str"
+    if isinstance(field_type, BoolType):
+        return "bool"
+    if isinstance(field_type, IntType):
+        return "int"
+    if isinstance(field_type, NumberType):
+        return "float"
+    if isinstance(field_type, EnumType):
+        alias = enum_aliases.get(field_type.members)
+        if alias is not None:
+            return alias
+        imports.add("Literal")
+        members = ", ".join(json.dumps(member) for member in field_type.members)
+        return f"Literal[{members}]"
+    if isinstance(field_type, ListType):
+        inner = _render_wire_type_expr(
+            field_type.item,
+            enum_aliases=enum_aliases,
+            imports=imports,
+        )
+        return f"list[{inner}]"
+    imports.add("Any")
+    return "Any"
+
+
 def _collect_ref_kinds(field_type: FieldType, out: set[str]) -> None:
     if isinstance(field_type, SubjectType):
         out.update(field_type.subject_kinds)
@@ -259,20 +292,33 @@ def render_schema_stub(
             cls_lines.append("    minted = True")
 
         patch_lines: list[str] = []
+        row_key_lines: list[str] = []
+        row_value_lines: list[str] = []
         taken: set[str] = set()
         key_field_names: list[str] = []
         cts = fields_by_kind.get(kind, [])
         # Emit required (non-default) fields before defaulted list[T] fields.
         rendered_rows: list[tuple[bool, str, str]] = []
         implicit_id_key = kind_meta.get(kind) == (f"{kind}.id",)
+        implicit_id_wire_type = "str"
         for ct in cts:
             if implicit_id_key and ct.predicate == f"{kind}.id":
+                implicit_id_wire_type = _render_wire_type_expr(
+                    ct.value,
+                    enum_aliases=enum_aliases,
+                    imports=imports,
+                )
                 continue
             attr = _field_name_for_kind(kind, ct.predicate, taken)
             taken.add(attr)
             base_expr, field_kwargs = _render_type_expr(
                 ct.value,
                 class_names=class_names,
+                enum_aliases=enum_aliases,
+                imports=imports,
+            )
+            wire_expr = _render_wire_type_expr(
+                ct.value,
                 enum_aliases=enum_aliases,
                 imports=imports,
             )
@@ -318,16 +364,19 @@ def render_schema_stub(
             if ct.cardinality == "many":
                 plain_expr = f"list[{base_expr}]"
                 patch_expr = plain_expr
+                row_value_lines.append(f"    {attr}: list[{wire_expr}]")
                 default_suffix = " = []"
                 has_default = True
             elif ct.predicate in key_preds:
                 plain_expr = base_expr
                 patch_expr = base_expr
+                row_key_lines.append(f"    {attr}: Required[{wire_expr}]")
                 default_suffix = ""
                 has_default = False
             else:
                 plain_expr = f"{base_expr} | None"
                 patch_expr = f"{base_expr} | None"
+                row_value_lines.append(f"    {attr}: {wire_expr} | None")
                 default_suffix = " = None"
                 has_default = True
 
@@ -371,13 +420,27 @@ def render_schema_stub(
             body_blocks[-1] += f"\n\nclass {cls_name}Patch(TypedDict, total=False):\n" + "\n".join(
                 patch_lines
             )
+        if kind_rules.get(kind) != "minted" and row_value_lines:
+            if implicit_id_key:
+                row_key_lines = [f"    id: Required[{implicit_id_wire_type}]", *row_key_lines]
+            elif not row_key_lines and not kind_meta.get(kind):
+                row_key_lines = ["    id: Required[str]"]
+            row_lines = [*row_key_lines, *row_value_lines]
+            imports.add("TypedDict")
+            if row_key_lines:
+                imports.add("Required")
+            body_blocks[-1] += f"\n\nclass {cls_name}Row(TypedDict, total=False):\n" + "\n".join(
+                row_lines
+            )
 
     import_lines = ["from __future__ import annotations", ""]
     dt_names = sorted(name for name in ("date", "datetime") if name in imports)
     if dt_names:
         import_lines.append(f"from datetime import {', '.join(dt_names)}")
     typing_names = sorted(
-        name for name in ("Annotated", "Any", "ClassVar", "Literal", "TypedDict") if name in imports
+        name
+        for name in ("Annotated", "Any", "ClassVar", "Literal", "Required", "TypedDict")
+        if name in imports
     )
     if typing_names:
         import_lines.append(f"from typing import {', '.join(typing_names)}")

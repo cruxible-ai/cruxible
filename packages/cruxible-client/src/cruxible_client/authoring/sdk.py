@@ -10,7 +10,7 @@ import re
 import time
 import unicodedata
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from enum import Enum
@@ -5007,6 +5007,8 @@ class Cruxible:
         *,
         query: str | None = None,
         claim_type: str | None = None,
+        model: type[Any] | None = None,
+        field: str | None = None,
         subject: str | None = None,
         subject_kind: str | None = None,
         subject_param: str | None = None,
@@ -5016,15 +5018,58 @@ class Cruxible:
     ) -> StatePipelineInput:
         """Declare one accepted-state query or Claim read input for a pipeline.
 
+        Pass ``query=`` for a named query, ``claim_type=`` for a predicate, or
+        ``model=Model, field="attr"`` to derive the ClaimType predicate and
+        ``subject_kind`` from a typed ``Subject`` subclass.
+
         Next: pass the returned input to ``cx.pipeline(..., inputs=...)``.
         """
+        from cruxible_client.authoring.pipeline import PipelineError, _is_subject_type
+
+        resolved_claim_type = claim_type
+        resolved_kind = subject_kind
+        if model is not None:
+            if not _is_subject_type(model):
+                raise PipelineError(
+                    f"state_input {name!r}: model= must be a Subject subclass, got {model!r}"
+                )
+            if query is not None or claim_type is not None:
+                raise PipelineError(
+                    f"state_input {name!r}: do not combine model= with query= or claim_type="
+                )
+            if not field:
+                raise PipelineError(
+                    f"state_input {name!r}: model={model.__name__} requires field='...' "
+                    "(multi-field Subject hydration is not implicit; pass query= for a multi-field "
+                    "read or one state_input per field)"
+                )
+            model_kind = model.subject_kind()
+            if subject_kind is not None and subject_kind != model_kind:
+                raise PipelineError(
+                    f"state_input {name!r}: subject_kind={subject_kind!r} conflicts with "
+                    f"{model.__name__}.subject_kind() ({model_kind!r})"
+                )
+            model_fields = model.subject_fields()
+            if field in model_fields:
+                resolved_claim_type = model_fields[field].predicate
+            elif field == "id" and not model.key_fields() and not model.minted:
+                resolved_claim_type = f"{model_kind}.id"
+            else:
+                avail = ", ".join(sorted(model_fields)) or "none"
+                raise PipelineError(
+                    f"state_input {name!r}: {model.__name__} has no field {field!r} "
+                    f"(available: {avail})"
+                )
+            resolved_kind = model_kind
+        elif field is not None:
+            raise PipelineError(f"state_input {name!r}: field= requires model=")
 
         return StatePipelineInput(
             name=name,
             query=query,
-            claim_type=claim_type,
+            claim_type=resolved_claim_type,
             subject=subject,
-            subject_kind=subject_kind,
+            subject_kind=resolved_kind,
             subject_param=subject_param,
             params=tuple(sorted((params or {}).items())),
             all=all,
@@ -5036,7 +5081,11 @@ class Cruxible:
         name: str,
         *,
         inputs: PipelineInput | Sequence[PipelineInput] | Mapping[str, PipelineInput],
-        outputs: PipelineTarget | Mapping[str, PipelineTarget],
+        outputs: PipelineTarget
+        | Sequence[PipelineTarget]
+        | Mapping[str, PipelineTarget]
+        | None = None,
+        fn: Callable[..., Any] | None = None,
         refusals: Sequence[str | PipelineRefusalSpec] | Mapping[str, str | Mapping[str, Any]] = (),
         description: str | None = None,
         rationale: str | None = None,
@@ -5045,15 +5094,17 @@ class Cruxible:
         hard_caps: ProcedureLimits | None = None,
         decoding_limits: Mapping[str, int] | None = None,
     ) -> PipelineDraft:
-        """Build a declarative pipeline anchored on ``World`` targets and typed inputs.
+        """Build a declarative pipeline anchored on typed ``Subject`` targets and inputs.
 
         Deterministically synthesizes row Contracts, derived CaptureContract,
         wrapper Contracts, pure Capability, optional refusal Contract, additive
         ClaimType evidence admission rules, and Procedure graph at one accepted
-        coordinate.
+        coordinate. Pass ``fn=`` to validate reducer parameter names against
+        ``inputs=``, infer ``outputs=`` from its return annotation when omitted,
+        and bind it for ``pipe.test(**inputs)``.
 
-        Next: ``pipe.preview()``, ``pipe.submit()``, ``pipe.publish_provider(file)``,
-        then ``pipe.bind_line(...).submit()``.
+        Next: ``pipe.test(**inputs)``, ``tx.stage(pipe)`` or ``pipe.submit()``,
+        ``pipe.publish_provider(file)``, then ``pipe.bind_line(...).submit()``.
         """
 
         return PipelineDraft(
@@ -5061,6 +5112,7 @@ class Cruxible:
             name=name,
             inputs=inputs,
             outputs=outputs,
+            fn=fn,
             refusals=refusals,
             description=description,
             rationale=rationale,
