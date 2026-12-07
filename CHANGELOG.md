@@ -7,6 +7,8 @@ that lands it; entries move under a version heading when the release is
 tagged. Work items for these changes live on the active release line in
 the project's own state instance.
 
+## [0.7.0] - 2026-12-07
+
 ### Added
 
 - **Governed source registry and `SnapshotEvidence` (compiler revision 76):**
