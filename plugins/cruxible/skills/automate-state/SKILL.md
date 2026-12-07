@@ -20,31 +20,41 @@ Procedures and Lines keep accepted state aligned with reality at zero LLM tokens
 ```python
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from cruxible_client import Cruxible
 from cruxible_provider_runtime import decline  # plain sync reducer; no @derive decorator
-from schema import DecisionRow, Waiver
 
-def check_scan(feed, waivers) -> list[DecisionRow]:  # multi-target: TypedDict of list[*Row]
+if TYPE_CHECKING:
+    from schema import DecisionRow  # guard schema imports so provider publish stays standalone
+
+def check_scan(feed, policy) -> list[DecisionRow]:  # multi-target: TypedDict of list[*Row]
     data = feed.json() if hasattr(feed, "json") else feed
-    if data.get("ambiguous"):
-        raise decline("ambiguous_scan", "Manual review required")
-    skip = {row["id"] for row in waivers if row.get("active")}
-    return [{"id": r["id"], "status": "active", "depends_on": []} for r in data["items"] if r["id"] not in skip]
+    if policy.get("value"):  # state_input(model=..., field=...) supplies {subject, value, ...}
+        raise decline("scan_frozen", "Manual review required")
+    return [{"id": r["id"], "status": "active", "depends_on": []} for r in data["items"]]
+
+from schema import ScanPolicy  # authoring script import (not inside published reducer module)
 
 with Cruxible.connect() as cx:
     pipe = cx.pipeline(
         "sec.check_scan",
         inputs={
             "feed": cx.file_input("feed", capture_contract="sec.raw_scan", logical_source="scan-feed"),
-            "waivers": cx.state_input("waivers", model=Waiver, field="active"),  # field= required
+            "policy": cx.state_input("policy", model=ScanPolicy, field="freeze", subject="default"),
         },
         fn=check_scan,
-        refusals={"ambiguous_scan": "Manual review required"},
+        refusals={"scan_frozen": "Manual review required"},
     )
-    rows, verdict = pipe.test(feed={"items": [{"id": "d1"}]}, waivers=[])
+    rows, verdict = pipe.test(
+        feed={"items": [{"id": "d1"}]},
+        policy={"subject": "sec.scan_policy/default", "value": False},
+    )
     with cx.tx(because="Register sec.check_scan pipeline", accept="never") as tx:
         tx.stage(pipe)  # later pass provider="pkg/0.1.0", mandate="settle", expires="P30D" to bind Line
 ```
+
+- `cx.state_input(name, model=M, field="...")` yields one Claim view record (`{"subject": ..., "value": ...}`) and requires `subject="id"` (or adds a `<name>_subject` Line parameter); use `query="domain.query_name"` for a multi-Subject row list. In standalone reducer modules passed to `cruxible provider publish`, keep `schema` `*Row` imports under `if TYPE_CHECKING:`.
 
 - Missing `cx.file_input(...)` `CaptureContract`s are auto-synthesized (`shape="foreign_span"`, `grade="observed"`) and included in the same proposal; compatible existing contracts are reused intact. Multiple `tx.stage(...)` calls in one `cx.tx` automatically deduplicate shared pipeline definitions across parameterized Lines.
 - Reducers emit plain wire dicts (never `Subject` instances), with `list[T]` directly for `cardinality="many"` fields (including `[]`). Declared `decline(code, message)` produces `GateOutcome` `status="review_required"`.

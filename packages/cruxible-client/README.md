@@ -44,14 +44,14 @@ with Cruxible.connect() as cx:
             based_on=["mitigation/m1#active"],
         )
         tx.note("docs/notes.md", heading="Check", under="Notes", text="Verified.", about=[dec])
-        tx.rebind("CLM-...", citation="CAP-...", cite=cite("src/app.py:20-30"))  # batch rebinds
+        tx.rebind("CLM-...", citation="a1b2c3d4e5f6", cite=cite("src/app.py:20-30"))  # batch rebinds
         tx.repin(all_stale=True)  # allowed over pure citation-only tx.rebind in the same tx
         tx.retire(Decision, "old-d0", reason="superseded")  # was-rescinded | was-wrong | superseded
     with cx.tx(because="Disable m1 after packet review") as tx2:  # separate tx avoids slot_set_twice
         tx2.update(Mitigation, mit, active=False, cite=cite("/abs/external/packet.md"))
 ```
 
-- `tx.put(record, *, cite=None, based_on=None, role=None) -> Ref[S]`; `tx.update(Model, subject_id, patch=None, /, *, cite=None, based_on=None, role=None, **fields) -> Ref[S]` (partial patch; scalar `None` on an empty slot is a no-op); `tx.rebind(target, *, cite=None, file=None, section=None, snapshot=None, capture=None, citation=None) -> Tx` (`citation=` selects one held `CAP-` handle); `tx.repin(targets=None, *, all_stale=False, from_upstream=None, allow_value_changed=False) -> Tx` (same-tx ok over pure citation-only `tx.rebind`; value changes still refuse); `tx.retire(..., reason='was-rescinded' | 'was-wrong' | 'superseded')`; `tx.stage(pipe, ...) -> Tx`; dynamic: `tx.put_raw(...)`, `tx.update_raw(...)`.
+- `tx.put(record, *, cite=None, based_on=None, role=None) -> Ref[S]`; `tx.update(Model, subject_id, patch=None, /, *, cite=None, based_on=None, role=None, **fields) -> Ref[S]` (partial patch; scalar `None` on an empty slot is a no-op); `tx.rebind(target, *, cite=None, file=None, section=None, snapshot=None, capture=None, citation=None) -> Tx` (`citation=` takes a citation digest or 12+ hex prefix); `tx.repin(targets=None, *, all_stale=False, from_upstream=None, allow_value_changed=False) -> Tx` (same-tx ok over pure citation-only `tx.rebind`; value changes still refuse); `tx.retire(..., reason='was-rescinded' | 'was-wrong' | 'superseded')`; `tx.stage(pipe, ...) -> Tx`; dynamic: `tx.put_raw(...)`, `tx.update_raw(...)`.
 - `because=` on `cx.tx(...)` must be a single line `<= 280` chars for Claim writes (checked client-side before sending). `tx.receipt` returns `TxReceipt`; refusals raise `TxRefusalError` (`.error_code`, `.candidates`, `.repair_line`). Use `dry_run=True` to preview and `accept="never"` to leave a proposal for an independent `reviewer`.
 - `based_on`: accepts `"kind/id#field"`, `"CLM-<12+ hex>"`, or `(ref, "field")`. On a `cardinality="many"` field with 2+ live Claims, pin exact `"CLM-..."` IDs to avoid `based_on_ambiguous`.
 - `cite(target, *, lines=None, section=None, anchor=None, whole=False, snapshot=False, source_id=None, media_type=None, replace=False, own_words=False)`:
@@ -92,7 +92,7 @@ with cx.tx(because="Register pipeline", accept="never") as tx:
     tx.stage(pipe)  # add provider="pkg/1.0.0", mandate="settle", expires="P30D" to bind Line+Mandate
 ```
 
-- Multi-input / multi-target: pass `inputs={"feed": cx.file_input("feed", capture_contract="...", logical_source="...", path_param="archive"), "waivers": cx.state_input("waivers", model=Waiver, field="active")}` and `outputs=[Model.emit(cx, fields=...), ...]` (or `outputs={...}` or `fn=`). Reducers emit plain dicts (`list[T]` for `cardinality="many"`, including `[]`). `state_input(..., model=M, field="...")` always requires `field=`.
+- Multi-input / multi-target: pass `inputs={"feed": cx.file_input("feed", capture_contract="...", logical_source="...", path_param="archive"), "policy": cx.state_input("policy", model=Policy, field="active", subject="default")}` (single `{subject, value}` Claim view; use `query=` for row lists) and `outputs=[Model.emit(cx, fields=...), ...]` (or `outputs={...}` or `fn=`). Reducers emit plain dicts (`list[T]` for `cardinality="many"`, including `[]`). `state_input(..., model=M, field="...")` always requires `field=`.
 - Publish standalone reducers with `cruxible provider publish FILE --pipeline NAME --yes --json [--offline ...]` (no `@derive`; `CaptureView` has `.json()`, `.text()`, `.raw_bytes()`). On succession, `tx.stage(pipe, line_name=..., mandate="settle"|"propose"|"none", renew_mandate=True)` carries Lines; `pipe.bind_line(name, max_authority="settle", parameters={...}, mandate="settle", expires="P30D")` returns a `ChangeSetDraft` (call `.submit()` or combine via `ChangeSetDraft.merge(d1, d2, ...)`; `cx.line(name).renew_mandate(...).preview()` renews).
 
 ## CLI quick reference

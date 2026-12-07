@@ -36,7 +36,7 @@ with Cruxible.connect() as cx:
             based_on=[(mit, "active")],
         )
         tx.update(Mitigation, "m2", active=False, cite=cite("docs/spec.md:20-25"))
-        tx.rebind("CLM-...", citation="CAP-...", cite=cite("src/app.py:12-18"))
+        tx.rebind("CLM-...", citation="a1b2c3d4e5f6", cite=cite("src/app.py:12-18"))
         tx.repin(all_stale=True)  # allowed in the same tx over pure citation-only tx.rebind
         tx.retire(Decision, "old-d0", reason="superseded")  # was-rescinded | was-wrong | superseded
     receipt = tx.receipt  # trust tx.receipt; do not dump full proposal review before handing off

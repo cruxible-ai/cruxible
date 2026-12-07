@@ -52,9 +52,12 @@ in the same proposal; existing compatible `CaptureContract`s are reused intact.
   remote `SourceRegistration` via `source_id=`, or a direct `capture<K>`
   parameter via `param=`, with optional `max_age`, `on_stale`,
   `on_unavailable`, `on_oversized`, and `origins`), and `cx.state_input(...)`
-  (accepted Claims via `model=Model, field="..."`, so reviewed data-only
+  (either a single Claim view record `{subject, value, ...}` via
+  `model=Model, field="...", subject="id"` -- omitting `subject=` adds a
+  required `<name>_subject` parameter; `all=N` reads up to `N` Claims on that
+  Subject -- or a multi-Subject row list via `query=`, so reviewed data-only
   baseline updates take effect on the next run with zero rebuild and zero
-  Mandate re-approval; low-level `query=` and `claim_type=` remain supported).
+  Mandate re-approval).
 - **Single-target or atomic multi-target outputs:** annotate `fn=` with
   `-> list[ModelRow]` for one target or a `TypedDict` mapping named groups to
   `list[*Row]` for multiple targets (or pass explicit `outputs=` via
@@ -73,17 +76,23 @@ in the same proposal; existing compatible `CaptureContract`s are reused intact.
 
 A pipeline reducer is a plain synchronous Python function (no `@derive`
 decorator). Each `CaptureView` parameter reads `.json()` / `.text()` /
-`.raw_bytes()`, each `state_input` receives the projected rows, and the return
-value is a list of plain wire dicts (single-target) or a dict keyed by the
-output `TypedDict` fields (multi-target):
+`.raw_bytes()`, each `state_input(model=..., field=...)` receives a Claim view
+dict containing `"subject"` and `"value"` (or a list of rows for `query=`), and
+the return value is a list of plain wire dicts (single-target) or a dict keyed
+by the output `TypedDict` fields (multi-target). Keep `.cruxible/schema.py`
+imports under `if TYPE_CHECKING:` with `from __future__ import annotations` so
+the isolated provider packager does not import workspace-only modules at
+runtime:
 
 ~~~python
 from __future__ import annotations
 
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict
 
 from cruxible_provider_runtime import decline
-from schema import BatchRow, PartRow
+
+if TYPE_CHECKING:
+    from schema import BatchRow, PartRow
 
 
 class SyncOutputs(TypedDict):
@@ -91,34 +100,31 @@ class SyncOutputs(TypedDict):
     batches: list[BatchRow]
 
 
-def reduce(feed, overrides) -> SyncOutputs:
+def reduce(feed, policy) -> SyncOutputs:
     data = feed.json() if hasattr(feed, "json") else feed
-    if data.get("conflicting_override"):
+    if policy.get("value"):
         raise decline(
-            "ambiguous_override",
-            "Two active overrides conflict for catalog.part/af-208.",
-            affected_identities=["catalog.part/af-208"],
-            repair="Supersede the older override before re-running.",
+            "sync_frozen",
+            "Catalog sync is frozen by governed policy.",
+            affected_identities=[policy["subject"]],
+            repair="Clear catalog.sync_policy/default#freeze before re-running.",
         )
-    skip = {row["id"] for row in overrides if row.get("active")}
     parts: list[PartRow] = [
-        {"id": row["part"], "discontinued": True}
-        for row in data["items"]
-        if row["part"] not in skip
+        {"id": row["part"], "discontinued": True} for row in data["items"]
     ]
     batches: list[BatchRow] = [{"id": data["batch_id"], "item_count": len(parts)}]
     return {"parts": parts, "batches": batches}
 ~~~
 
-Validate locally with `pipe.test(...)` and register the pipeline atomically via
-`tx.stage(pipe)` (with `accept="never"` so an independent reviewer approves the
-proposal):
+Validate locally with `pipe.test(...)` using the same input shapes the Line
+supplies at runtime, then register the pipeline atomically via `tx.stage(pipe)`
+(with `accept="never"` so an independent reviewer approves the proposal):
 
 ~~~python
 from __future__ import annotations
 
 from cruxible_client import Cruxible
-from schema import Override
+from schema import SyncPolicy
 from supplier_reducer import reduce
 
 with Cruxible.connect() as cx:
@@ -130,17 +136,19 @@ with Cruxible.connect() as cx:
                 source_id="acme-discontinued-feed",
                 capture_contract="catalog.acme_raw",
             ),
-            "overrides": cx.state_input("overrides", model=Override, field="active"),
+            "policy": cx.state_input(
+                "policy", model=SyncPolicy, field="freeze", subject="default"
+            ),
         },
         fn=reduce,
         refusals={
-            "ambiguous_override": "Multiple active overrides conflict for one part.",
+            "sync_frozen": "Catalog sync is frozen by governed policy.",
         },
-        rationale="Sync supplier discontinuation feed against governed overrides.",
+        rationale="Sync supplier discontinuation feed under governed freeze policy.",
     )
     rows, verdict = pipe.test(
         feed={"batch_id": "b1", "items": [{"part": "af-208"}]},
-        overrides=[],
+        policy={"subject": "catalog.sync_policy/default", "value": False},
     )
     assert verdict.status == "settled"
     with cx.tx(because="Register catalog.supplier_sync pipeline", accept="never") as tx:
@@ -172,7 +180,7 @@ from __future__ import annotations
 
 from cruxible_client import Cruxible
 from cruxible_client.contracts.authoring.models import CaptureLandingByNameSchedule
-from schema import Override
+from schema import SyncPolicy
 from supplier_reducer import reduce
 
 with Cruxible.connect() as cx:
@@ -184,10 +192,12 @@ with Cruxible.connect() as cx:
                 source_id="acme-discontinued-feed",
                 capture_contract="catalog.acme_raw",
             ),
-            "overrides": cx.state_input("overrides", model=Override, field="active"),
+            "policy": cx.state_input(
+                "policy", model=SyncPolicy, field="freeze", subject="default"
+            ),
         },
         fn=reduce,
-        refusals={"ambiguous_override": "Multiple active overrides conflict for one part."},
+        refusals={"sync_frozen": "Catalog sync is frozen by governed policy."},
     )
     with cx.tx(because="Bind supplier_sync Line and Mandate", accept="never") as tx:
         tx.stage(
