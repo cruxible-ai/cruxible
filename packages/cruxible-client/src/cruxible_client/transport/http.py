@@ -693,6 +693,7 @@ class CruxibleClient:
         include_retired: bool = False,
         cited_only: bool = False,
         source_id: str | None = None,
+        source_ids: tuple[str, ...] | list[str] | None = None,
         root: str | None = None,
         path: str | None = None,
         after: str | None = None,
@@ -712,6 +713,8 @@ class CruxibleClient:
             params["cited_only"] = "true"
         if source_id is not None:
             params["source_id"] = source_id
+        if source_ids is not None:
+            params["source_ids"] = list(source_ids)
         if root is not None:
             params["root"] = root
         if path is not None:
@@ -1339,13 +1342,16 @@ class CruxibleClient:
             # Any pre-landing static observation predates the landed successor.
             remaining_static_obs = None
         attestation = signer(dict(challenge.statement))
+        submit_initial_obs: Mapping[str, Any] | None = remaining_static_obs
+        if has_observer and challenge.required_workspace_sources:
+            submit_initial_obs = _fresh_observation(challenge.required_workspace_sources)
         try:
             return self.submit_approval(
                 instance_id,
                 target_proposal_id,
                 attestation=attestation,
                 hold=hold,
-                workspace_observation=remaining_static_obs,
+                workspace_observation=submit_initial_obs,
             )
         except ProposalStale as exc:
             if (

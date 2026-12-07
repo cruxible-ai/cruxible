@@ -675,6 +675,7 @@ def handle_playbill_submit_approval(
     *,
     hold: bool = False,
     reviewed_candidate_digest: str | None = None,
+    required_workspace_sources: tuple[str, ...] = (),
 ) -> contracts.ProposalApprovalResult:
     from cruxible_client.contracts.errors import ProposalStale
 
@@ -682,6 +683,16 @@ def handle_playbill_submit_approval(
     attestation_payload = public_attestation.model_dump(mode="json")
 
     def _submit(client: CruxibleClient) -> contracts.ProposalApprovalResult:
+        submit_kwargs: dict[str, Any] = {}
+        workspace = optional_mcp_workspace_root() if required_workspace_sources else None
+        if workspace is not None and required_workspace_sources:
+            observed_upfront, _scanned = observe_next_workspace_with_coverage(
+                client,
+                instance_id,
+                workspace,
+                only_source_ids=frozenset(required_workspace_sources),
+            )
+            submit_kwargs["workspace_observation"] = observed_upfront
         try:
             return client.submit_approval(
                 instance_id,
@@ -689,6 +700,7 @@ def handle_playbill_submit_approval(
                 attestation=attestation_payload,
                 hold=hold,
                 reviewed_candidate_digest=reviewed_candidate_digest,
+                **submit_kwargs,
             )
         except ProposalStale as exc:
             workspace = optional_mcp_workspace_root()
@@ -766,12 +778,17 @@ def handle_playbill_approve(
     attestation = key_signer.sign(statement)
     # A signer registered after the proposal's base: the challenge landed it at
     # the head, and the landed proposal is the one this signature is for.
+    req_sources = tuple(getattr(challenge, "required_workspace_sources", ()))
+    submit_extra: dict[str, Any] = (
+        {"required_workspace_sources": req_sources} if req_sources else {}
+    )
     result = handle_playbill_submit_approval(
         instance_id,
         challenge.proposal_id,
         attestation.model_dump(mode="json"),
         hold=hold,
         reviewed_candidate_digest=candidate_digest,
+        **submit_extra,
     )
     if (
         candidate_digest is None
@@ -785,6 +802,10 @@ def handle_playbill_approve(
         landed = handle_playbill_prepare_approval(
             instance_id, result.proposal_id, signer_id=signer, include_body=False
         )
+        landed_sources = tuple(getattr(landed, "required_workspace_sources", ()))
+        landed_extra: dict[str, Any] = (
+            {"required_workspace_sources": landed_sources} if landed_sources else {}
+        )
         result = handle_playbill_submit_approval(
             instance_id,
             result.proposal_id,
@@ -792,6 +813,7 @@ def handle_playbill_approve(
                 mode="json"
             ),
             hold=hold,
+            **landed_extra,
         )
     return result
 

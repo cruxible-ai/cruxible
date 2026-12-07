@@ -2100,3 +2100,157 @@ def test_finding5_capacity_eviction_retains_active_reserved_observation_receipt(
     for tok, req_id in live_tokens[2:]:
         instance.consume_coverage_observation_receipt(tok, request_id=req_id)
     assert len(instance._coverage_observations) <= 512
+
+
+def test_approval_challenge_required_workspace_sources_avoids_409_and_batches_sources(
+    playbill_http: tuple[Any, str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A5: ApprovalChallenge surfaces required_workspace_sources and batches GET /sources."""
+    from typing import ClassVar
+
+    from cruxible_client import Subject, cite
+    from cruxible_client.authoring.signing import LocalEd25519ApprovalSigner
+    from cruxible_client.authoring.workspace import observe_next_workspace_with_coverage
+    from cruxible_client.contracts.attestations import ApprovalStatement
+
+    class SourceItem(Subject):
+        kind: ClassVar[str] = "a5.item"
+        status: str
+
+    http, instance_id, reviewer_key_path = playbill_http
+    cx, instance, workspace = _context(playbill_http, tmp_path)
+    files = {}
+    for name in ("s1.md", "s2.md", "s3.md", "s4.md"):
+        p = workspace / name
+        p.write_text(f"# {name}\n\n{name} initial.\n", encoding="utf-8")
+        files[name] = p
+
+    with cx.tx(because="Seed four workspace-backed claims") as seed:
+        seed.schema(SourceItem)
+        refs = [
+            seed.put(SourceItem(id=f"u{i}", status="ok"), cite=cite(f"s{i}.md:3"))
+            for i in range(1, 5)
+        ]
+        seed.put(
+            SourceItem(id="dep", status="ready"),
+            cite=cite("s4.md:3"),
+            based_on=[(r, "status") for r in refs[:3]],
+        )
+
+    # Multi-source scoped observation issues 1 batched GET /sources instead of 4.
+    transport = cx._client  # noqa: SLF001
+    source_get_calls: list[str] = []
+    orig_get = transport._client.get  # noqa: SLF001
+
+    def _counting_get(url: str, *args: Any, **kwargs: Any) -> Any:
+        if url.endswith("/sources"):
+            source_get_calls.append(url)
+        return orig_get(url, *args, **kwargs)
+
+    monkeypatch.setattr(transport._client, "get", _counting_get)  # noqa: SLF001
+    _obs, scanned = observe_next_workspace_with_coverage(
+        transport,
+        instance_id,
+        workspace,
+        only_source_ids=frozenset({"doc-s1.md", "doc-s2.md", "doc-s3.md", "doc-s4.md"}),
+    )
+    assert scanned is not None
+    assert len(source_get_calls) == 1, source_get_calls
+
+    # Rebind u1 so dep is pin-stale, then create a pending repin proposal.
+    files["s1.md"].write_text("# s1.md\n\nHeader.\ns1.md v2.\n", encoding="utf-8")
+    u1_proof = cx.get(SourceItem, "u1").proof("status")
+    assert u1_proof is not None
+    with cx.tx(because="Rebind u1 after header shift") as rb:
+        rb.rebind(u1_proof, cite=cite("s1.md:4"))
+
+    with cx.tx(because="Pending non-repin proposal", accept="never") as non_repin:
+        non_repin.update(SourceItem, "u2", status="ok2", cite=cite("s2.md:3"))
+    assert non_repin.receipt is not None and non_repin.receipt.proposal_id is not None
+    non_repin_ch = transport.prepare_approval(
+        instance_id, non_repin.receipt.proposal_id, signer_id="reviewer"
+    )
+    assert non_repin_ch.required_workspace_sources == ()
+    assert "required_workspace_sources" not in non_repin_ch.model_dump(mode="json")
+
+    with cx.tx(because="Pending repin proposal", accept="never") as prop_tx:
+        prop_tx.repin(all_stale=True)
+    assert prop_tx.receipt is not None and prop_tx.receipt.proposal_id is not None
+    pid = prop_tx.receipt.proposal_id
+
+    ch = transport.prepare_approval(instance_id, pid, signer_id="reviewer")
+    assert ch.required_workspace_sources == (
+        "doc-s1.md",
+        "doc-s2.md",
+        "doc-s3.md",
+        "doc-s4.md",
+    )
+
+    reviewer_principal = instance.generation_for_semantic_root(
+        instance.accepted_coordinate().semantic_root
+    ).principals.require_active("reviewer")
+    rev_signer = LocalEd25519ApprovalSigner.open(
+        signer_id="reviewer",
+        private_key_path=reviewer_key_path,
+        expected_public_key=reviewer_principal.public_key,
+        forbidden_roots=(workspace, instance.root),
+    )
+
+    def _sign(stmt: dict[str, Any]) -> dict[str, Any]:
+        return rev_signer.sign(ApprovalStatement.model_validate(stmt)).model_dump(mode="json")
+
+    approval_statuses: list[int] = []
+    source_get_calls.clear()
+    orig_post = transport._client.post  # noqa: SLF001
+
+    def _counting_post(url: str, *args: Any, **kwargs: Any) -> Any:
+        resp = orig_post(url, *args, **kwargs)
+        if url.endswith("/approvals"):
+            approval_statuses.append(resp.status_code)
+        return resp
+
+    monkeypatch.setattr(transport._client, "post", _counting_post)  # noqa: SLF001
+    receipt = transport.approve_proposal(
+        instance_id,
+        pid,
+        signer_id="reviewer",
+        signer=_sign,
+        workspace=workspace,
+    )
+    assert getattr(receipt, "activation", None) is not None
+    assert receipt.activation.status == "accepted"  # type: ignore[union-attr]
+    # Zero synthetic HTTP 409 responses on POST /approvals, and 1 batched GET /sources!
+    assert approval_statuses == [200], approval_statuses
+    assert len(source_get_calls) == 1, source_get_calls
+
+    # Fallback retry on 409 still succeeds if challenge omits required_workspace_sources.
+    files["s2.md"].write_text("# s2.md\n\nHeader.\ns2.md v2.\n", encoding="utf-8")
+    u2_proof = cx.get(SourceItem, "u2").proof("status")
+    assert u2_proof is not None
+    with cx.tx(because="Rebind u2 for fallback check") as rb2:
+        rb2.rebind(u2_proof, cite=cite("s2.md:4"))
+    with cx.tx(because="Pending repin proposal 2", accept="never") as prop_tx2:
+        prop_tx2.repin(all_stale=True)
+    assert prop_tx2.receipt is not None and prop_tx2.receipt.proposal_id is not None
+    pid2 = prop_tx2.receipt.proposal_id
+
+    orig_prepare = transport.prepare_approval
+
+    def _stripped_prepare(*args: Any, **kwargs: Any) -> Any:
+        raw = orig_prepare(*args, **kwargs)
+        return raw.model_copy(update={"required_workspace_sources": ()})
+
+    monkeypatch.setattr(transport, "prepare_approval", _stripped_prepare)
+    approval_statuses.clear()
+    receipt2 = transport.approve_proposal(
+        instance_id,
+        pid2,
+        signer_id="reviewer",
+        signer=_sign,
+        workspace=workspace,
+    )
+    assert getattr(receipt2, "activation", None) is not None
+    assert receipt2.activation.status == "accepted"  # type: ignore[union-attr]
+    assert approval_statuses == [409, 200], approval_statuses

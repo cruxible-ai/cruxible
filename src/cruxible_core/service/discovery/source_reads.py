@@ -211,10 +211,52 @@ def sources_by_ids(
     return found
 
 
+def sources_by_ids_with_digests(
+    instance: PlaybillInstance,
+    coordinate: AcceptedProjectionCoordinate,
+    source_ids: tuple[str, ...],
+    *,
+    source_class: SourceClass | None = None,
+    include_retired: bool = False,
+) -> tuple[tuple[SourceRegistration, str], ...]:
+    """Batched O(len(source_ids)) lookup returning ``(SourceRegistration, artifact_digest)``."""
+
+    if not source_ids:
+        return ()
+    identities = tuple(
+        dict.fromkeys(sid if sid.startswith("Source:") else f"Source:{sid}" for sid in source_ids)
+    )
+    placeholders = ",".join("?" for _ in identities)
+    sql = (
+        "SELECT identity, artifact_digest, source_class, lifecycle FROM sources "
+        f"WHERE identity IN ({placeholders}) ORDER BY identity"
+    )
+    with instance.bind_accepted_projection(coordinate) as projection:
+        rows = [
+            (str(row[0]), str(row[1]))
+            for row in projection.typed.connection.execute(sql, identities)
+            if (source_class is None or str(row[2]) == source_class)
+            and (include_retired or str(row[3]) == "live")
+        ]
+        matched_ids = [ident for ident, _ in rows]
+        parsed = (
+            projection.typed.sources_batch(matched_ids)
+            if hasattr(projection.typed, "sources_batch")
+            else {ident: projection.typed.source(ident) for ident in matched_ids}
+        )
+    items: list[tuple[SourceRegistration, str]] = []
+    for ident, digest in rows:
+        source = parsed.get(ident)
+        if isinstance(source, SourceRegistration):
+            items.append((source, digest))
+    return tuple(items)
+
+
 __all__ = [
     "list_registered_sources",
     "source_by_id",
     "source_card",
     "sources_by_ids",
+    "sources_by_ids_with_digests",
     "workspace_source_by_locator",
 ]

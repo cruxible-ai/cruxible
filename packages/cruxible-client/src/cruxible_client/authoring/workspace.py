@@ -2346,20 +2346,55 @@ def observe_next_workspace_with_coverage(
         governed: dict[str, SourceRegistration] = {}
         try:
             if only_set is not None:
-                for sid in sorted(only_set, key=lambda item: item.encode("utf-8")):
-                    page = cast(Any, client).list_sources(
-                        instance_id,
-                        source_id=sid,
-                        include_retired=False,
-                        limit=1,
+                ordered_ids = sorted(only_set, key=lambda item: item.encode("utf-8"))
+                list_fn = cast(Any, client).list_sources
+                supports_batch = False
+                if len(ordered_ids) > 1:
+                    import inspect
+
+                    try:
+                        sig_params = inspect.signature(list_fn).parameters
+                    except (TypeError, ValueError):
+                        sig_params = {}
+                    supports_batch = "source_ids" in sig_params or any(
+                        p.kind is inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
                     )
-                    if not page.items:
-                        continue
-                    reg = SourceRegistration.model_validate(
-                        page.items[0].source.model_dump(mode="json")
-                    )
-                    if reg.lifecycle.state == "live" and isinstance(reg.spec, WorkspaceSourceSpec):
-                        governed[sid] = reg
+                if supports_batch:
+                    for start in range(0, len(ordered_ids), 500):
+                        chunk = ordered_ids[start : start + 500]
+                        page = list_fn(
+                            instance_id,
+                            source_ids=chunk,
+                            include_retired=False,
+                            limit=len(chunk),
+                        )
+                        for entry in page.items:
+                            reg = SourceRegistration.model_validate(
+                                entry.source.model_dump(mode="json")
+                            )
+                            if (
+                                reg.source_id in only_set
+                                and reg.lifecycle.state == "live"
+                                and isinstance(reg.spec, WorkspaceSourceSpec)
+                            ):
+                                governed[reg.source_id] = reg
+                else:
+                    for sid in ordered_ids:
+                        page = list_fn(
+                            instance_id,
+                            source_id=sid,
+                            include_retired=False,
+                            limit=1,
+                        )
+                        if not page.items:
+                            continue
+                        reg = SourceRegistration.model_validate(
+                            page.items[0].source.model_dump(mode="json")
+                        )
+                        if reg.lifecycle.state == "live" and isinstance(
+                            reg.spec, WorkspaceSourceSpec
+                        ):
+                            governed[sid] = reg
             else:
                 _coord, governed = read_governed_sources(
                     cast(Any, client),

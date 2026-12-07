@@ -5133,23 +5133,11 @@ def _approve_one(
         payload: dict[str, Any],
         *,
         reviewed_digest: str | None = None,
+        required_workspace_sources: tuple[str, ...] = (),
     ) -> contracts.ProposalApprovalResult:
         from cruxible_client.contracts.errors import ProposalStale
 
-        try:
-            return client.submit_approval(
-                instance_id,
-                target_proposal_id,
-                attestation=payload,
-                hold=hold,
-                reviewed_candidate_digest=reviewed_digest,
-            )
-        except ProposalStale as exc:
-            if (
-                exc.reason != "cruxible.repin.workspace_observation_required"
-                or not exc.required_workspace_sources
-            ):
-                raise
+        def _observe_sources(source_ids: tuple[str, ...]) -> dict[str, Any]:
             from cruxible_client.authoring.workspace import observe_next_workspace_with_coverage
             from cruxible_core.cli.commands.read_commands import _local_workspace_root
 
@@ -5158,15 +5146,35 @@ def _approve_one(
                 client,
                 instance_id,
                 ws,
-                only_source_ids=frozenset(exc.required_workspace_sources),
+                only_source_ids=frozenset(source_ids),
             )
+            return observed
+
+        submit_kwargs: dict[str, Any] = {}
+        if required_workspace_sources:
+            submit_kwargs["workspace_observation"] = _observe_sources(required_workspace_sources)
+        try:
             return client.submit_approval(
                 instance_id,
                 target_proposal_id,
                 attestation=payload,
                 hold=hold,
                 reviewed_candidate_digest=reviewed_digest,
-                workspace_observation=observed,
+                **submit_kwargs,
+            )
+        except ProposalStale as exc:
+            if (
+                exc.reason != "cruxible.repin.workspace_observation_required"
+                or not exc.required_workspace_sources
+            ):
+                raise
+            return client.submit_approval(
+                instance_id,
+                target_proposal_id,
+                attestation=payload,
+                hold=hold,
+                reviewed_candidate_digest=reviewed_digest,
+                workspace_observation=_observe_sources(exc.required_workspace_sources),
             )
 
     result = _server_call(
@@ -5176,6 +5184,7 @@ def _approve_one(
             resolved_id,
             attestation_payload,
             reviewed_digest=candidate_digest,
+            required_workspace_sources=tuple(getattr(challenge, "required_workspace_sources", ())),
         ),
         command_name="cruxible proposal approve",
     )
@@ -5195,13 +5204,16 @@ def _approve_one(
         def _approve_landed(
             client: CruxibleClient, instance_id: str
         ) -> contracts.ProposalApprovalResult:
-            challenge = _prepare_with_scoped_workspace(client, instance_id, landed)
-            statement = ApprovalStatement.model_validate(challenge.statement)
+            landed_challenge = _prepare_with_scoped_workspace(client, instance_id, landed)
+            statement = ApprovalStatement.model_validate(landed_challenge.statement)
             return _submit_with_scoped_workspace(
                 client,
                 instance_id,
                 landed,
                 signer.sign(statement).model_dump(mode="json"),
+                required_workspace_sources=tuple(
+                    getattr(landed_challenge, "required_workspace_sources", ())
+                ),
             )
 
         result = _server_call(_approve_landed, command_name="cruxible proposal approve")

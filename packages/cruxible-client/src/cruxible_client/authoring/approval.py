@@ -305,14 +305,35 @@ def approve_reviewed(
         raise ApprovalReviewMismatch("Signer returned an invalid or substituted approval") from exc
     expected_digest = approval_digest(attestation).tagged
     attestation_payload = attestation.model_dump(mode="json")
-    try:
-        raw_receipt = cx._client.submit_approval(
+    observed_upfront = None
+    if challenge.required_workspace_sources and cx._workspace is not None:
+        from cruxible_client.authoring.workspace import observe_next_workspace_with_coverage
+
+        observed_upfront, _scanned = observe_next_workspace_with_coverage(
+            cx._client,
             cx._instance_id,
-            proposal_id,
-            attestation=attestation_payload,
-            hold=hold,
-            reviewed_candidate_digest=reviewed.candidate_digest,
+            cx._workspace,
+            only_source_ids=frozenset(challenge.required_workspace_sources),
+            resolve_coordinate=lambda: cx._client.whoami(cx._instance_id).coordinate,
         )
+    try:
+        if observed_upfront is not None:
+            raw_receipt = cx._client.submit_approval(
+                cx._instance_id,
+                proposal_id,
+                attestation=attestation_payload,
+                hold=hold,
+                reviewed_candidate_digest=reviewed.candidate_digest,
+                workspace_observation=observed_upfront,
+            )
+        else:
+            raw_receipt = cx._client.submit_approval(
+                cx._instance_id,
+                proposal_id,
+                attestation=attestation_payload,
+                hold=hold,
+                reviewed_candidate_digest=reviewed.candidate_digest,
+            )
     except ProposalStale as exc:
         if (
             exc.reason != "cruxible.repin.workspace_observation_required"

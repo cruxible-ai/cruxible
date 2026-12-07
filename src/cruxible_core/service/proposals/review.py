@@ -40,6 +40,7 @@ from cruxible_client.contracts.errors import (
     ApprovalSignerAfterBase,
     ProposalIntegrityError,
     ProposalReviewOptionsInvalid,
+    ProposalStale,
     ReviewedCandidateChanged,
 )
 from cruxible_client.contracts.proposal_models import (
@@ -212,6 +213,9 @@ class ApprovalChallenge(_StrictReviewModel):
     signer_key_history_ref: str
     statement: ApprovalStatement
     review: ProposalReview
+    required_workspace_sources: tuple[str, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
 
 
 def _text_body(media_type: str, body: bytes) -> str | None:
@@ -815,6 +819,25 @@ def service_prepare_playbill_approval(
         )
     principal = generation.principals.require_active(signer_id)
     _refuse_ineligible_signer(principal, review)
+    required_workspace_sources: tuple[str, ...] = ()
+    if any(member.artifact_kind == "claim" for member in review.complete_members):
+        from cruxible_core.service.authoring.repin import (
+            inherited_backing_members_for_proposal,
+            required_workspace_sources_for_inherited_members,
+        )
+
+        try:
+            inspected = service_inspect_playbill_proposal(instance, proposal_id=proposal_id)
+            inherited = inherited_backing_members_for_proposal(instance, inspected.proposal)
+            if inherited:
+                required_workspace_sources = required_workspace_sources_for_inherited_members(
+                    instance,
+                    base=instance.accepted_coordinate(),
+                    inherited_members=inherited,
+                )
+        except ProposalStale:
+            # Leave submit/activate as the fail-closed authority for pruned/cyclic intents.
+            required_workspace_sources = ()
     return ApprovalChallenge(
         proposal_id=proposal_id,
         signer_principal=principal,
@@ -825,6 +848,7 @@ def service_prepare_playbill_approval(
             payload_digest=review.candidate_digest,
         ),
         review=review,
+        required_workspace_sources=required_workspace_sources,
     )
 
 

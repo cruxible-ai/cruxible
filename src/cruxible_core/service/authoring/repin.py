@@ -344,7 +344,7 @@ class _RepinPlanner:
         self._request_id = request_id
         self.read_context = ClaimVerdictReadContext(instance, head)
         self.head_tree = self.read_context.tree
-        self.vocabulary: QueryVocabulary = load_query_vocabulary(instance, head)
+        self._vocabulary: QueryVocabulary | None = None
         self._claims: dict[str, ClaimArtifact | None] = {}
         self._claim_types: dict[str, ClaimType | None] = {}
         self._hist_claims: dict[
@@ -367,6 +367,12 @@ class _RepinPlanner:
         self._own_evidence_failure: dict[
             str, tuple[RepinBlockedReason, str, str | None] | None
         ] = {}
+
+    @property
+    def vocabulary(self) -> QueryVocabulary:
+        if self._vocabulary is None:
+            self._vocabulary = load_query_vocabulary(self.instance, self.head)
+        return self._vocabulary
 
     @property
     def required_workspace_sources(self) -> tuple[str, ...]:

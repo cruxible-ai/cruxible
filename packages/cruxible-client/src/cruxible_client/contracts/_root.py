@@ -1204,6 +1204,9 @@ class ApprovalChallenge(BaseModel):
     signer_key_history_ref: str
     statement: dict[str, Any]
     review: ProposalReview
+    required_workspace_sources: tuple[str, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
 
 
 class ActivationReceipt(BaseModel):
