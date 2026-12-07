@@ -483,6 +483,7 @@ class Tx:
         self._docs: list[Any] = []
         self._sources: list[WriteSourceRegistration] = []
         self._pipelines: list[str] = []
+        self._staged_pipelines: list[tuple[Any, AcceptedCoordinate]] = []
         self._label_counter = 0
         self._active_labels: set[str] = set()
         self._created_labels: dict[tuple[str, str], str] = {}
@@ -1542,7 +1543,10 @@ class Tx:
     ) -> Tx:
         """Stage a ``PipelineDraft`` for registration or single-tx succession inside this tx."""
         self._ensure_open()
-        from cruxible_client.authoring.pipeline import compile_pipeline_definitions
+        from cruxible_client.authoring.pipeline import (
+            _expected_pipeline_coordinate,
+            compile_pipeline_definitions,
+        )
 
         name, defs = compile_pipeline_definitions(
             self._cx,
@@ -1563,6 +1567,7 @@ class Tx:
         )
         self._definitions.extend(defs)
         self._pipelines.append(name)
+        self._staged_pipelines.append((pipeline, _expected_pipeline_coordinate(pipeline)))
         return self
 
     def note(
@@ -1613,6 +1618,31 @@ class Tx:
 
         from cruxible_client.contracts.write import WriteRequest
 
+        request_at = self._at
+        if self._staged_pipelines:
+            from cruxible_client.authoring.pipeline import (
+                PipelineStalePreviewError,
+                _assert_pipeline_belongs_to,
+            )
+
+            head = self._cx._client.head(self._cx._instance_id)
+            current_coord = (
+                None
+                if head.coordinate is None
+                else AcceptedCoordinate.model_validate(head.coordinate.model_dump(mode="json"))
+            )
+            for staged_pipe, expected_coord in self._staged_pipelines:
+                _assert_pipeline_belongs_to(self._cx, staged_pipe)
+                if current_coord is not None and current_coord.git_oid != expected_coord.git_oid:
+                    raise PipelineStalePreviewError(
+                        staged_pipe.name,
+                        previewed=expected_coord,
+                        current=current_coord,
+                    )
+                staged_pipe._assert_coordinate_current()
+            if request_at is None:
+                request_at = self._staged_pipelines[0][1]
+
         request = WriteRequest(
             because=self._because,
             definitions=tuple(self._definitions),
@@ -1621,7 +1651,7 @@ class Tx:
             sources=tuple(self._sources),
             dry_run=self._dry_run,
             accept=self._accept,
-            at=self._at,
+            at=request_at,
             surface="sdk",
             full_coordinate=True,
         )

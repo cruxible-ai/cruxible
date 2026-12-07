@@ -2765,6 +2765,40 @@ def _merge_reduce_bindings(
     return merged
 
 
+def _same_instance_session(left: Cruxible, right: Cruxible) -> bool:
+    if left is right:
+        return True
+    if left._instance_id != right._instance_id:
+        return False
+    left_client = getattr(left, "_client", None)
+    right_client = getattr(right, "_client", None)
+    if left_client is right_client:
+        return True
+    if getattr(left_client, "base_url", None) != getattr(right_client, "base_url", None):
+        return False
+    left_inner = getattr(getattr(left_client, "_client", None), "_client", None)
+    right_inner = getattr(getattr(right_client, "_client", None), "_client", None)
+    left_app = getattr(left_inner, "app", None)
+    right_app = getattr(right_inner, "app", None)
+    if left_app is not None or right_app is not None:
+        return left_app is right_app
+    return True
+
+
+def _assert_pipeline_belongs_to(cx: Cruxible, pipe: PipelineDraft) -> None:
+    if not _same_instance_session(pipe._cx, cx):
+        raise PipelineError(
+            f"PipelineDraft {pipe.name!r} was created on instance {pipe._cx._instance_id!r} "
+            f"and cannot be staged on a transaction for instance {cx._instance_id!r}."
+        )
+
+
+def _expected_pipeline_coordinate(pipe: PipelineDraft) -> AcceptedCoordinate:
+    if pipe._last_preview is not None and pipe._last_preview.coordinate is not None:
+        return pipe._last_preview.coordinate
+    return pipe._coordinate
+
+
 def compile_pipeline_definitions(
     cx: Cruxible,
     pipe: PipelineDraft,
@@ -2788,6 +2822,15 @@ def compile_pipeline_definitions(
         raise TypeError(
             f"tx.stage() expects a PipelineDraft from cx.pipeline(...), got {type(pipe).__name__}"
         )
+    _assert_pipeline_belongs_to(cx, pipe)
+    pipe._assert_coordinate_current()
+
+    if operation is not None and provider is None:
+        raise PipelineError("operation= requires provider= when staging a pipeline.")
+    if trigger_name is not None and schedule is None:
+        raise PipelineError("trigger_name= requires schedule= when staging a pipeline.")
+    if mandate == "none" and (expires is not None or mandate_name is not None):
+        raise PipelineError("mandate='none' cannot be combined with expires= or mandate_name=.")
 
     eff_mandate: PipelineMandateMode = "settle" if mandate is None else mandate
     eff_expires = "P30D" if expires is None else expires
@@ -2798,6 +2841,17 @@ def compile_pipeline_definitions(
         override_bindings=bindings,
         provider=provider,
         operation=operation,
+    )
+    has_line_options = bool(
+        eff_bindings
+        or schedule is not None
+        or line_name is not None
+        or parameters is not None
+        or mandate is not None
+        or expires is not None
+        or mandate_name is not None
+        or trigger_name is not None
+        or findings is not None
     )
 
     members: list[WriteDefinitionInput] = _synth_to_inputs(pipe)
@@ -2812,6 +2866,14 @@ def compile_pipeline_definitions(
             _propose_namespace_for_demoted,
         )
 
+        if not carry_lines:
+            if has_line_options:
+                raise PipelineError(
+                    "Cannot pass Line, Mandate, or Trigger options when carry_lines=False "
+                    f"while succeeding pipeline {pipe.name!r}."
+                )
+            return pipe.name, tuple(members)
+
         succ = pipe.succeed(
             carry_lines=carry_lines,
             bindings=eff_bindings or None,
@@ -2819,14 +2881,46 @@ def compile_pipeline_definitions(
             mandate_expires=eff_expires,
         )
         closure = succ._compute_closure()
-        if carry_lines:
+        if closure.affected_lines:
+            affected_names = [line_summary.name for line_summary in closure.affected_lines]
+            if line_name is not None:
+                if line_name not in affected_names:
+                    raise PipelineError(
+                        f"line_name={line_name!r} is not bound to pipeline {pipe.name!r} "
+                        f"(carried lines: {', '.join(affected_names)})."
+                    )
+                override_lines = {line_name}
+            else:
+                if len(affected_names) > 1 and (
+                    parameters is not None or schedule is not None or mandate_name is not None
+                ):
+                    raise PipelineError(
+                        f"Pipeline {pipe.name!r} has multiple carried lines "
+                        f"({', '.join(affected_names)}); pass line_name= to target one Line "
+                        "for parameters=, schedule=, or mandate_name=."
+                    )
+                override_lines = set(affected_names)
+
+            if mandate_name is not None:
+                matching_mandates = [
+                    m.name
+                    for m in closure.affected_mandates
+                    if m.line in override_lines and m.name == mandate_name
+                ]
+                if not matching_mandates:
+                    raise PipelineError(
+                        f"mandate_name={mandate_name!r} does not match an active Mandate on "
+                        f"targeted line(s): {', '.join(sorted(override_lines))}."
+                    )
+
             for line_summary in closure.affected_lines:
                 spec = closure.line_specs[line_summary.name]
+                is_target = line_summary.name in override_lines
                 carried_bindings = _line_bindings_for_carry(
                     spec,
                     old_slot_caps=closure.old_slot_caps,
                     new_slot_caps=closure.new_slot_caps,
-                    override_bindings=eff_bindings or None,
+                    override_bindings=(eff_bindings or None) if is_target else None,
                 )
                 carried_secrets = _line_secrets_for_carry(
                     spec,
@@ -2837,7 +2931,7 @@ def compile_pipeline_definitions(
                 carried_budgets = _line_budgets_for_carry(spec)
                 line_params = (
                     dict(parameters)
-                    if parameters is not None
+                    if is_target and parameters is not None
                     else dict(cast(Mapping[str, Any], spec.parameters))
                 )
                 members.append(
@@ -2847,7 +2941,9 @@ def compile_pipeline_definitions(
                         procedure_name=pipe.name,
                         bindings=carried_bindings,
                         secrets=cast(Any, carried_secrets),
-                        findings=findings or spec.findings,
+                        findings=(
+                            findings if is_target and findings is not None else spec.findings
+                        ),
                         acquisition=cast(Any, carried_acq),
                         max_authority=spec.max_authority,
                         trigger_input=spec.trigger_input,
@@ -2858,15 +2954,41 @@ def compile_pipeline_definitions(
                 )
             for m_summary in closure.affected_mandates:
                 m_spec = closure.mandate_specs[m_summary.name]
-                if (
+                is_target_mandate = m_summary.line in override_lines and (
+                    mandate_name is None or m_summary.name == mandate_name
+                )
+                if is_target_mandate and eff_mandate == "none":
+                    members.append(
+                        ProcedureMandateInput(
+                            kind="procedure_mandate",
+                            name=m_summary.name,
+                            line_name=m_summary.line,
+                            grants="propose",
+                            namespace=_propose_namespace_for_demoted(m_spec),
+                            valid_from=m_spec.valid_from,
+                            expires_at=m_spec.expires_at,
+                            suspended=m_spec.suspended,
+                            retire=True,
+                        )
+                    )
+                elif (
                     renew_mandate
-                    and eff_mandate == "settle"
                     and m_spec.grants == "settle"
                     and m_spec.scope
+                    and (eff_mandate == "settle" if is_target_mandate else True)
                 ):
-                    members.append(
-                        succ._renewed_settle_mandate_input(m_summary.name, m_summary.line, m_spec)
+                    renewed = succ._renewed_settle_mandate_input(
+                        m_summary.name, m_summary.line, m_spec
                     )
+                    if not is_target_mandate and expires is not None:
+                        renewed = renewed.model_copy(
+                            update={
+                                "expires": None,
+                                "valid_from": m_spec.valid_from,
+                                "expires_at": m_spec.expires_at,
+                            }
+                        )
+                    members.append(renewed)
                 else:
                     members.append(
                         ProcedureMandateInput(
@@ -2880,9 +3002,25 @@ def compile_pipeline_definitions(
                             suspended=m_spec.suspended,
                         )
                     )
-        return pipe.name, tuple(members)
+            if schedule is not None:
+                trig_line = next(iter(override_lines))
+                members.append(
+                    TriggerInput(
+                        kind="trigger",
+                        name=trigger_name or f"{trig_line}.trigger",
+                        schedule=schedule,
+                        line_name=trig_line,
+                    )
+                )
+            return pipe.name, tuple(members)
 
-    if eff_bindings or schedule is not None or line_name is not None or parameters is not None:
+    if has_line_options:
+        if not eff_bindings:
+            raise PipelineError(
+                f"Staging a Line, Mandate, or Trigger for {pipe.name!r} requires provider= or "
+                "bindings= (publish the reducer first, or omit Line/Mandate/Trigger options to "
+                "register only the Procedure)."
+            )
         max_auth: Literal["observe", "propose", "settle"] = (
             "settle" if eff_mandate == "settle" else "propose"
         )

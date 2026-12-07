@@ -346,6 +346,194 @@ def test_single_tx_pipeline_succession_renews_settle_mandate_without_demotion(
         assert len(m_v4) == 1
         assert [s.claim_type for s in (m_v4[0].scope or ())] == ["sec.advisory.status"]
         assert m_v4[0].subject_creation == ("sec.advisory",)
+
+        # P1#4: mandate="none" on succession retires an existing settle Mandate (no propose leak).
+        _n_none, members_none = compile_pipeline_definitions(
+            cx,
+            pipe_v3,
+            bindings={"reduce": "triage_prov/2.0.0#reduce"},
+            mandate="none",
+        )
+        m_none = [m for m in members_none if isinstance(m, ProcedureMandateInput)]
+        assert len(m_none) == 1
+        assert m_none[0].retire is True
+
+        # P2#6: succession preserves schedule= and trigger_name= instead of silently dropping them.
+        from cruxible_client.contracts.authoring.inputs import TriggerInput
+        from cruxible_client.contracts.triggers import CadenceSchedule
+
+        sched = CadenceSchedule(interval_seconds=3600)
+        _n_sched, members_sched = compile_pipeline_definitions(
+            cx,
+            pipe_v3,
+            bindings={"reduce": "triage_prov/2.0.0#reduce"},
+            schedule=sched,
+            trigger_name="sec.ingest.hourly",
+        )
+        trigs = [m for m in members_sched if isinstance(m, TriggerInput)]
+        assert len(trigs) == 1
+        assert trigs[0].name == "sec.ingest.hourly"
+        assert trigs[0].line_name == "sec.ingest.line"
+
+        # P2#6: unknown line_name= rejected; carry_lines=False with line options rejected.
+        from cruxible_client.advanced import PipelineError
+
+        with pytest.raises(PipelineError, match="not bound to pipeline"):
+            compile_pipeline_definitions(cx, pipe_v3, line_name="missing.line")
+        with pytest.raises(PipelineError, match="carry_lines=False"):
+            compile_pipeline_definitions(
+                cx, pipe_v3, carry_lines=False, parameters={"archive": "x.json"}
+            )
+
+        # Add a second Line ("sec.ingest.test") with a propose Mandate so we verify:
+        # (a) line_name= scopes bindings/parameters/mandate ONLY to the targeted Line, and
+        # (b) mandate="none" retires BOTH settle (checked above) and propose Mandates!
+        prod_line = LineSpec.model_validate(line_after_proof["envelope"])
+        with cx.tx(because="Add second line sec.ingest.test", accept="never") as add_line_tx:
+            add_line_tx.add_definitions(
+                LineInput(
+                    kind="line",
+                    name="sec.ingest.test",
+                    procedure_name="sec.ingest",
+                    bindings={},
+                    max_authority="propose",
+                    parameters={},
+                ),
+                ProcedureMandateInput(
+                    kind="procedure_mandate",
+                    name="sec.ingest.test.mandate",
+                    line_name="sec.ingest.test",
+                    grants="propose",
+                    namespace=("claims", "subjects/sec.advisory"),
+                    expires="P14D",
+                ),
+            )
+        assert add_line_tx.receipt is not None and add_line_tx.receipt.proposal_id is not None
+        _approve_and_activate(cx, reviewer_key, add_line_tx.receipt.proposal_id)
+
+        pipe_v5 = cx.pipeline(
+            "sec.ingest",
+            inputs=[feed_input],
+            outputs=SeededAdvisory.emit(cx),
+            description="Pipeline v5 multi-line scoping check.",
+        )
+        # Passing parameters= with 2 carried lines and no line_name= refuses.
+        with pytest.raises(PipelineError, match="multiple carried lines"):
+            compile_pipeline_definitions(cx, pipe_v5, parameters={"env": "staging"})
+
+        # Targeting line_name="sec.ingest.test" applies overrides & mandate="none" ONLY to test.
+        _n5, members_v5 = compile_pipeline_definitions(
+            cx,
+            pipe_v5,
+            line_name="sec.ingest.test",
+            bindings={"reduce": "triage_prov/9.0.0#reduce"},
+            parameters={"env": "canary"},
+            mandate="none",
+        )
+        lines_v5 = {m.name: m for m in members_v5 if isinstance(m, LineInput)}
+        assert lines_v5["sec.ingest.test"].parameters == {"env": "canary"}
+        assert lines_v5["sec.ingest.test"].bindings["reduce"] == "triage_prov/9.0.0#reduce"
+        assert lines_v5["sec.ingest.line"].parameters == dict(prod_line.parameters)
+        assert lines_v5["sec.ingest.line"].bindings.get("reduce") != "triage_prov/9.0.0#reduce"
+        mandates_v5 = {m.name: m for m in members_v5 if isinstance(m, ProcedureMandateInput)}
+        # Existing propose mandate on targeted test line is retired (P1#4 propose -> none).
+        assert mandates_v5["sec.ingest.test.mandate"].retire is True
+        # Existing settle mandate on untargeted prod line stays renewed settle.
+        assert mandates_v5["sec.ingest.mandate"].retire is False
+        assert mandates_v5["sec.ingest.mandate"].grants == "settle"
+
+        # Verify live retirement using the exact ProcedureMandateInput emitted for BOTH
+        # propose -> none and settle -> none transitions.
+        with cx.tx(
+            because="Retire propose and settle mandates via emitted inputs", accept="never"
+        ) as ret_tx:
+            ret_tx.add_definitions(
+                mandates_v5["sec.ingest.test.mandate"],
+                m_none[0],
+            )
+        assert ret_tx.receipt is not None and ret_tx.receipt.proposal_id is not None
+        _approve_and_activate(cx, reviewer_key, ret_tx.receipt.proposal_id)
+        for mname in ("sec.ingest.test.mandate", "sec.ingest.mandate"):
+            retired_proof = cx._get(f"ProcedureMandate:{mname}", "proof", None, None).proof  # noqa: SLF001
+            assert isinstance(retired_proof, dict)
+            assert ProcedureMandate.model_validate(retired_proof["envelope"]).lifecycle.state == (
+                "retired"
+            )
     finally:
         for _ in gen:
             pass
+
+
+def test_tx_stage_enforces_stale_preview_instance_binding_and_first_reg_options(
+    playbill_http: tuple[TestClient, str, Path], tmp_path: Path
+) -> None:
+    """P1#2 + P2#6: tx.stage enforces stale-preview guard, instance check, and Line options."""
+    from cruxible_client.advanced import PipelineError, PipelineStalePreviewError
+    from cruxible_client.authoring.tx import TxRefusalError
+
+    client, instance_id, _key = playbill_http
+    cx = _make_sdk(client, instance_id, tmp_path / "ws")
+
+    with cx.tx(because="Seed feed contract and Advisory vocabulary") as seed:
+        seed.add_definitions(
+            CaptureContractInput(
+                kind="capture_contract",
+                capture_contract=CaptureContractInputRecord(
+                    name="sec.feed",
+                    shape="http_response",
+                    grade="observed",
+                ),
+            )
+        )
+        seed.schema(Advisory)
+
+    feed = cx.file_input(
+        "feed", capture_contract="sec.feed", logical_source="sec.feed", path="feeds/a.json"
+    )
+    draft_a = cx.pipeline(
+        "sec.race", inputs=[feed], outputs=Advisory.emit(cx), description="Draft A"
+    )
+    draft_a.preview()
+
+    # P2#6: first registration with mandate=/expires= but no provider=/bindings= refuses.
+    with pytest.raises(PipelineError, match="requires provider= or bindings="):
+        with cx.tx(because="Reject silent drop of mandate") as bad_tx:
+            bad_tx.stage(draft_a, mandate="settle", expires="P30D")
+
+    # P1#2 (instance mismatch): draft bound to another instance_id refuses.
+    other_cx = object.__new__(Cruxible)
+    other_cx._client = cx._client  # noqa: SLF001
+    other_cx._instance_id = "inst_other"  # noqa: SLF001
+    with pytest.raises(PipelineError, match="cannot be staged on a transaction for instance"):
+        compile_pipeline_definitions(other_cx, draft_a)
+
+    # Stage draft_a while head is fresh, then accept draft_b BEFORE draft_a's tx commits!
+    tx_a = cx.tx(because="Commit stale draft A after concurrent B")
+    tx_a.stage(draft_a)
+
+    draft_b = cx.pipeline(
+        "sec.race", inputs=[feed], outputs=Advisory.emit(cx), description="Draft B"
+    )
+    with cx.tx(because="Accept concurrent draft B") as tx_b:
+        tx_b.stage(draft_b)
+    assert tx_b.receipt is not None and tx_b.receipt.status == "accepted"
+
+    # Committing tx_a (staged before B landed) raises PipelineStalePreviewError!
+    with pytest.raises(PipelineStalePreviewError):
+        tx_a.commit()
+
+    # Staging stale draft_a in a fresh tx also raises PipelineStalePreviewError!
+    with pytest.raises(PipelineStalePreviewError):
+        with cx.tx(because="Stage already-stale draft A") as tx_a2:
+            tx_a2.stage(draft_a)
+
+    # Server-side read_at guard also rejects direct stale /write overwriting Procedure:sec.race.
+    stale_defs = compile_pipeline_definitions(
+        cx,
+        cx.pipeline("sec.race", inputs=[feed], outputs=Advisory.emit(cx), description="Draft C"),
+    )[1]
+    with pytest.raises(TxRefusalError) as race_exc:
+        tx_raw = cx.tx(because="Stale at= procedure write", at=draft_a.coordinate)
+        tx_raw.add_definitions(*stale_defs)
+        tx_raw.commit()
+    assert race_exc.value.error_code == "cruxible.write.slot_changed"

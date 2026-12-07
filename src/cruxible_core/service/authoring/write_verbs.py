@@ -2744,6 +2744,60 @@ class _Planner:
                 repair="Fix the invalid definition member in definitions",
             ) from exc
         assert isinstance(lowered_set, ChangeSetAuthoringPayload)
+        if self.read_at.git_oid != self.head.git_oid:
+            from cruxible_client.contracts.authoring.models import (
+                LineAuthoringPayload,
+                ProcedureAuthoringPayload,
+                ProcedureMandateAuthoringPayload,
+                TriggerAuthoringPayload,
+            )
+            from cruxible_client.contracts.procedure_mandates import procedure_mandate_path
+            from cruxible_client.contracts.procedures.artifacts import procedure_path
+            from cruxible_client.contracts.procedures.line_specs import line_spec_path
+            from cruxible_client.contracts.triggers import trigger_path
+
+            checked_paths: list[tuple[str, str]] = []
+            for member in lowered_set.members:
+                if isinstance(member, ProcedureAuthoringPayload):
+                    defn = member.definition
+                    if isinstance(defn, Mapping):
+                        raw_ident = defn.get("identity")
+                        pname = defn.get("name") or (
+                            raw_ident.get("name") if isinstance(raw_ident, Mapping) else None
+                        )
+                    else:
+                        pname = getattr(defn, "name", None) or getattr(
+                            getattr(defn, "identity", None), "name", None
+                        )
+                    if isinstance(pname, str):
+                        checked_paths.append((f"Procedure:{pname}", procedure_path(pname)))
+                elif isinstance(member, LineAuthoringPayload):
+                    checked_paths.append((f"Line:{member.name}", line_spec_path(member.name)))
+                elif isinstance(member, ProcedureMandateAuthoringPayload):
+                    checked_paths.append(
+                        (
+                            f"ProcedureMandate:{member.name}",
+                            procedure_mandate_path(member.name),
+                        )
+                    )
+                elif isinstance(member, TriggerAuthoringPayload):
+                    checked_paths.append((f"Trigger:{member.name}", trigger_path(member.name)))
+            if checked_paths:
+                read_seq = self.read_sequence()
+                with self.instance.accepted_history_reader(
+                    at=AcceptedCoordinate.from_internal(self.head)
+                ) as history:
+                    for label, art_path in checked_paths:
+                        location = history.latest_member(art_path)
+                        if location is not None and location.sequence > read_seq:
+                            actor = history.generation(location.sequence).actor_id
+                            raise _refuse(
+                                "cruxible.write.slot_changed",
+                                f"{label} changed after your read: revised in generation "
+                                f"{location.sequence} by {actor or 'unknown'}",
+                                field_path="$.definitions",
+                                repair="Re-read the definition and rebuild against the new head",
+                            )
         self.plan.definition_members.extend(lowered_set.members)
 
         predicates = dict(self.vocabulary.predicates)
