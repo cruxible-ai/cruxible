@@ -13,7 +13,7 @@ import hashlib
 import json
 import keyword
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -56,31 +56,60 @@ def _leaf_class_name(kind: str) -> str:
     return name
 
 
-def _assign_class_names(kinds: Iterable[str]) -> dict[str, str]:
-    """Use short leaf PascalCase names when unique; qualify with namespace on collision."""
+_RESERVED_STUB_NAMES = frozenset(
+    {
+        "Annotated",
+        "Any",
+        "ClassVar",
+        "Field",
+        "Literal",
+        "Ref",
+        "Required",
+        "Subject",
+        "TypedDict",
+        "date",
+        "datetime",
+    }
+)
+
+
+def _assign_class_names(
+    kinds: Iterable[str],
+    *,
+    patch_kinds: Collection[str] = (),
+    row_kinds: Collection[str] = (),
+) -> dict[str, str]:
+    """Allocate collision-free Subject, ``*Patch``, and ``*Row`` class names together."""
     ordered = sorted(set(kinds), key=lambda k: k.encode("utf-8"))
+    patch_set = set(patch_kinds)
+    row_set = set(row_kinds)
     leaf_counts: dict[str, int] = {}
     for kind in ordered:
         leaf = _leaf_class_name(kind)
         leaf_counts[leaf] = leaf_counts.get(leaf, 0) + 1
 
+    def _companion_names(kind: str, base_name: str) -> tuple[str, ...]:
+        names = [base_name]
+        if kind in patch_set:
+            names.append(f"{base_name}Patch")
+        if kind in row_set:
+            names.append(f"{base_name}Row")
+        return tuple(names)
+
     assigned: dict[str, str] = {}
-    used: set[str] = {"Subject", "Ref", "Field"}
+    used: set[str] = set(_RESERVED_STUB_NAMES)
     for kind in ordered:
-        candidate = (
-            _leaf_class_name(kind)
-            if leaf_counts[_leaf_class_name(kind)] == 1
-            else kind_to_class_name(kind)
-        )
-        if candidate in used:
+        leaf = _leaf_class_name(kind)
+        candidate = leaf if leaf_counts[leaf] == 1 else kind_to_class_name(kind)
+        if any(name in used for name in _companion_names(kind, candidate)):
             candidate = kind_to_class_name(kind)
         suffix = 2
         base = candidate
-        while candidate in used:
+        while any(name in used for name in _companion_names(kind, candidate)):
             candidate = f"{base}{suffix}"
             suffix += 1
         assigned[kind] = candidate
-        used.add(candidate)
+        used.update(_companion_names(kind, candidate))
     return assigned
 
 
@@ -248,8 +277,26 @@ def render_schema_stub(
             all_kinds.add(kind)
             fields_by_kind.setdefault(kind, []).append(ct)
 
-    class_names = _assign_class_names(all_kinds)
-    # Hoist long enum literals (each appears on both Subject and Patch).
+    patch_kinds: set[str] = set()
+    row_kinds: set[str] = set()
+    for kind in all_kinds:
+        cts_for_kind = fields_by_kind.get(kind, [])
+        implicit_id = kind_meta.get(kind) == (f"{kind}.id",)
+        non_implicit_cts = [
+            ct for ct in cts_for_kind if not (implicit_id and ct.predicate == f"{kind}.id")
+        ]
+        if non_implicit_cts:
+            patch_kinds.add(kind)
+        key_preds_for_kind = set(kind_meta.get(kind, ()))
+        has_row_values = any(
+            ct.cardinality == "many" or ct.predicate not in key_preds_for_kind
+            for ct in non_implicit_cts
+        )
+        if kind_rules.get(kind) != "minted" and has_row_values:
+            row_kinds.add(kind)
+
+    class_names = _assign_class_names(all_kinds, patch_kinds=patch_kinds, row_kinds=row_kinds)
+    # Hoist long enum literals (each appears on Subject, Patch, and Row).
     enum_counts: dict[tuple[str, ...], int] = {}
     enum_hint_name: dict[tuple[str, ...], str] = {}
     for ct in parsed_types:
@@ -261,7 +308,13 @@ def render_schema_stub(
             enum_hint_name.setdefault(ft.members, _leaf_class_name(ct.predicate))
     enum_aliases: dict[tuple[str, ...], str] = {}
     enum_alias_lines: list[str] = []
-    used_aliases = set(class_names.values()) | {"Subject", "Ref", "Field"}
+    used_aliases = set(_RESERVED_STUB_NAMES)
+    for kind, cls_name in class_names.items():
+        used_aliases.add(cls_name)
+        if kind in patch_kinds:
+            used_aliases.add(f"{cls_name}Patch")
+        if kind in row_kinds:
+            used_aliases.add(f"{cls_name}Row")
     imports: set[str] = set()
     for members, count in sorted(enum_counts.items(), key=lambda item: item[0]):
         literal_text = ", ".join(json.dumps(m) for m in members)
@@ -370,13 +423,13 @@ def render_schema_stub(
             elif ct.predicate in key_preds:
                 plain_expr = base_expr
                 patch_expr = base_expr
-                row_key_lines.append(f"    {attr}: Required[{wire_expr}]")
+                row_key_lines.append(f"    {attr}: {wire_expr}")
                 default_suffix = ""
                 has_default = False
             else:
                 plain_expr = f"{base_expr} | None"
                 patch_expr = f"{base_expr} | None"
-                row_value_lines.append(f"    {attr}: {wire_expr} | None")
+                row_value_lines.append(f"    {attr}: {wire_expr}")
                 default_suffix = " = None"
                 has_default = True
 
@@ -422,16 +475,12 @@ def render_schema_stub(
             )
         if kind_rules.get(kind) != "minted" and row_value_lines:
             if implicit_id_key:
-                row_key_lines = [f"    id: Required[{implicit_id_wire_type}]", *row_key_lines]
+                row_key_lines = [f"    id: {implicit_id_wire_type}", *row_key_lines]
             elif not row_key_lines and not kind_meta.get(kind):
-                row_key_lines = ["    id: Required[str]"]
+                row_key_lines = ["    id: str"]
             row_lines = [*row_key_lines, *row_value_lines]
             imports.add("TypedDict")
-            if row_key_lines:
-                imports.add("Required")
-            body_blocks[-1] += f"\n\nclass {cls_name}Row(TypedDict, total=False):\n" + "\n".join(
-                row_lines
-            )
+            body_blocks[-1] += f"\n\nclass {cls_name}Row(TypedDict):\n" + "\n".join(row_lines)
 
     import_lines = ["from __future__ import annotations", ""]
     dt_names = sorted(name for name in ("date", "datetime") if name in imports)

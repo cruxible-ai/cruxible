@@ -135,16 +135,19 @@ def test_schema_stub_emits_wire_row_typeddicts(
     _seed(cx)
 
     rendered = cx.stub()
-    assert "Required" in rendered
-    assert "class AdvisoryRow(TypedDict, total=False):" in rendered
-    assert "    id: Required[str]" in rendered
-    assert "    due_on: str | None" in rendered
-    assert "    owner: str | None" in rendered
+    assert "class AdvisoryRow(TypedDict):" in rendered
+    assert "    id: str" in rendered
+    assert "    due_on: str\n" in rendered
+    assert "    owner: str\n" in rendered
     assert "    tags: list[str]" in rendered
+    assert (
+        "due_on: str | None"
+        not in rendered.split("class AdvisoryRow(TypedDict):")[1].split("\n\nclass ")[0]
+    )
 
-    assert "class CompositeRow(TypedDict, total=False):" in rendered
-    assert "    pkg: Required[str]" in rendered
-    assert "    cve: Required[str]" in rendered
+    assert "class CompositeRow(TypedDict):" in rendered
+    assert "    pkg: str" in rendered
+    assert "    cve: str" in rendered
 
     # Minted kinds and fieldless kinds cannot be pipeline targets, so no *Row is emitted.
     assert "class Event(Subject):" in rendered
@@ -194,7 +197,14 @@ def test_pipeline_fn_inference_type_checking_typeddict_and_param_validation(
     assert len(set(rs_names)) == 2
     assert rs_names == ["ticket", "sec_ticket"]
 
-    # Standalone reducer module using TYPE_CHECKING-only *Row and TriageOut TypedDict.
+    # Write generated .cruxible/schema.py so TYPE_CHECKING `from schema import ...` resolves
+    # strictly from the workspace schema module without any global bare-name registry.
+    ws_schema = tmp_path / "ws" / ".cruxible" / "schema.py"
+    ws_schema.parent.mkdir(parents=True, exist_ok=True)
+    ws_schema.write_text(cx.stub(), encoding="utf-8")
+
+    # Standalone reducer module using TYPE_CHECKING-only *Row and TriageOut TypedDict,
+    # plus a postponed unimported/side-effect input annotation that MUST NOT be evaluated.
     reducer_file = tmp_path / "standalone_reducer.py"
     reducer_file.write_text(
         "from __future__ import annotations\n"
@@ -204,7 +214,7 @@ def test_pipeline_fn_inference_type_checking_typeddict_and_param_validation(
         "    class TriageOut(TypedDict):\n"
         "        advisories: list[AdvisoryRow]\n"
         "        ticks: list[TickRow]\n"
-        "def triage(feed: Any, waivers: list[dict[str, Any]]) -> TriageOut:\n"
+        "def triage(feed: NeverEvaluatedBoom(1 / 0), waivers: list[dict[str, Any]]) -> TriageOut:\n"
         '    """Classify feed rows against active waivers."""\n'
         "    active = {w['id'] for w in waivers if w.get('active')}\n"
         "    advs = [\n"
@@ -213,6 +223,8 @@ def test_pipeline_fn_inference_type_checking_typeddict_and_param_validation(
         "            'status': 'waived' if row['id'] in active else 'open',\n"
         "            'summary': row['summary'],\n"
         "            'tags': row.get('tags', []),\n"
+        "            'due_on': '2026-11-01',\n"
+        "            'owner': 'erg.owner/o1',\n"
         "        }\n"
         "        for row in feed['items']\n"
         "    ]\n"
@@ -268,8 +280,8 @@ def test_pipeline_fn_inference_type_checking_typeddict_and_param_validation(
     with pytest.raises(PipelineError, match=r"generator"):
         cx.pipeline("erg.gen", fn=gen_fn, inputs=[feed], outputs=Advisory.emit(cx))
 
-    # Runtime TypedDict with Subject/Row inference.
-    class AdvisoryRow(TypedDict, total=False):
+    # Partial *Row TypedDict infers only its declared emitted fields.
+    class AdvisoryRow(TypedDict):
         id: str
         status: Literal["open", "waived", "resolved"]
         summary: str
@@ -278,6 +290,7 @@ def test_pipeline_fn_inference_type_checking_typeddict_and_param_validation(
         return [{"id": x["id"], "status": "open", "summary": x["s"]} for x in feed]
 
     single_pipe = cx.pipeline("erg.single", fn=single_fn, inputs=[feed])
+    assert [f.row_field for f in single_pipe.outputs[0][1].fields] == ["status", "summary"]
     rows, out = single_pipe.test(feed=[{"id": "a2", "s": "CSRF"}])
     assert out.status == "settled"
     assert rows == {"advisory": [{"id": "a2", "status": "open", "summary": "CSRF"}]}
@@ -285,6 +298,37 @@ def test_pipeline_fn_inference_type_checking_typeddict_and_param_validation(
     empty_rows, empty_out = single_pipe.test(feed=[])
     assert empty_out == GateOutcome(status="no_changes", cause="no_changes")
     assert empty_rows == {"advisory": []}
+
+    # P2#8: reject positional-only param, bare Subject return, bare Row, tuple, and union list.
+    def pos_only(feed: Any, /) -> list[AdvisoryRow]:
+        del feed
+        return []
+
+    def bare_subject(feed: Any) -> list[Advisory]:
+        del feed
+        return []
+
+    def bare_row(feed: Any) -> AdvisoryRow:
+        del feed
+        return {"id": "a1", "status": "open", "summary": "x"}
+
+    def het_tuple(feed: Any) -> tuple[AdvisoryRow, AdvisoryRow]:
+        raise NotImplementedError
+
+    def union_list(feed: Any) -> list[AdvisoryRow | Tick]:
+        del feed
+        return []
+
+    with pytest.raises(PipelineError, match=r"positional-only"):
+        cx.pipeline("erg.pos", fn=pos_only, inputs=[feed])
+    with pytest.raises(PipelineError, match=r"AdvisoryRow"):
+        cx.pipeline("erg.subj", fn=bare_subject, inputs=[feed])
+    with pytest.raises(PipelineError, match=r"list\[ModelRow\]"):
+        cx.pipeline("erg.barerow", fn=bare_row, inputs=[feed])
+    with pytest.raises(PipelineError, match=r"tuple return annotations.*not supported"):
+        cx.pipeline("erg.tup", fn=het_tuple, inputs=[feed])
+    with pytest.raises(PipelineError, match=r"multi-target union annotations"):
+        cx.pipeline("erg.uni", fn=union_list, inputs=[feed])
 
 
 def test_pipeline_test_catches_refusals_and_row_defects(
@@ -332,20 +376,155 @@ def test_pipeline_test_catches_refusals_and_row_defects(
     with pytest.raises(PipelineError, match=r"undeclared code 'typo_code'"):
         pipe.test(refuses_undeclared, feed={})
 
+    valid_row = {
+        "id": "a1",
+        "status": "open",
+        "summary": "XSS",
+        "tags": ["web"],
+        "due_on": "2026-11-01",
+        "owner": "erg.owner/o1",
+    }
+
     with pytest.raises(PipelineError, match=r"unknown field\(s\) staus"):
-        pipe.test(lambda feed: [{"id": "a1", "staus": "open"}], feed={})
+        pipe.test(lambda feed: [{**valid_row, "staus": "open"}], feed={})
 
     with pytest.raises(PipelineError, match=r"missing required key field 'id'"):
-        pipe.test(lambda feed: [{"status": "open"}], feed={})
+        pipe.test(lambda feed: [{k: v for k, v in valid_row.items() if k != "id"}], feed={})
 
-    with pytest.raises(PipelineError, match=r"invalid enum value 'closed'"):
-        pipe.test(lambda feed: [{"id": "a1", "status": "closed"}], feed={})
+    # P2#7: missing required emitted field, None on non-optional field, invalid key/scalar/list/ref.
+    with pytest.raises(PipelineError, match=r"missing required emitted field"):
+        pipe.test(lambda feed: [{"id": "x"}], feed={})
+
+    with pytest.raises(PipelineError, match=r"cannot be None"):
+        pipe.test(lambda feed: [{**valid_row, "due_on": None}], feed={})
+
+    with pytest.raises(PipelineError, match=r"failed key contract"):
+        pipe.test(lambda feed: [{**valid_row, "id": []}], feed={})
+
+    with pytest.raises(PipelineError, match=r"failed row contract"):
+        pipe.test(lambda feed: [{**valid_row, "summary": {"k": "v"}}], feed={})
+
+    with pytest.raises(PipelineError, match=r"failed row contract"):
+        pipe.test(lambda feed: [{**valid_row, "tags": [99]}], feed={})
+
+    with pytest.raises(PipelineError, match=r"failed row contract"):
+        pipe.test(lambda feed: [{**valid_row, "due_on": "not-a-date"}], feed={})
+
+    with pytest.raises(PipelineError, match=r"failed row contract"):
+        pipe.test(lambda feed: [{**valid_row, "owner": "erg.waiver/w1"}], feed={})
+
+    with pytest.raises(PipelineError, match=r"failed row contract"):
+        pipe.test(lambda feed: [{**valid_row, "status": "closed"}], feed={})
 
     with pytest.raises(PipelineError, match=r"cardinality='many' and must be a list"):
-        pipe.test(lambda feed: [{"id": "a1", "tags": "not-a-list"}], feed={})
+        pipe.test(lambda feed: [{**valid_row, "tags": "not-a-list"}], feed={})
 
     with pytest.raises(PipelineError, match=r"unknown test input"):
         pipe.test(lambda feed: [], feeed={})
 
     with pytest.raises(PipelineError, match=r"unknown record set"):
         pipe.test(lambda feed: {"wrong": []}, feed={})
+
+
+def test_pipeline_inference_module_isolation_and_stub_name_collisions(
+    playbill_http: tuple[TestClient, str, Path], tmp_path: Path
+) -> None:
+    """P1#5 + P2#9: no cross-module TicketRow hijack, and no Subject/*Row/*Patch name collisions."""
+    import ast
+    import types
+
+    client, instance_id, _key = playbill_http
+    cx = _make_sdk(client, instance_id, tmp_path / "ws_iso")
+    _seed(cx)
+
+    # Register alpha.ticket and beta.ticket both with bare Python class name `Ticket`.
+    alpha_mod = types.ModuleType("alpha_iso_mod")
+    beta_mod = types.ModuleType("beta_iso_mod")
+    alpha_ticket = type(
+        "Ticket",
+        (Subject,),
+        {"kind": "alpha.ticket", "__annotations__": {"title": str}, "__module__": "alpha_iso_mod"},
+    )
+    beta_ticket = type(
+        "Ticket",
+        (Subject,),
+        {"kind": "beta.ticket", "__annotations__": {"title": str}, "__module__": "beta_iso_mod"},
+    )
+    alpha_mod.Ticket = alpha_ticket  # type: ignore[attr-defined]
+    beta_mod.Ticket = beta_ticket  # type: ignore[attr-defined]
+
+    class Incident(Subject):
+        kind: ClassVar[str] = "incident"
+        title: str
+
+    class IncidentRowKind(Subject):
+        kind: ClassVar[str] = "incident_row"
+        note: str
+
+    class AnyKind(Subject):
+        kind: ClassVar[str] = "any"
+        label: str
+
+    with cx.tx(because="Register colliding Ticket, incident/incident_row, and any kinds") as tx:
+        tx.schema(alpha_ticket, beta_ticket, Incident, IncidentRowKind, AnyKind)
+
+    # P1#5: `from alpha_iso_mod import TicketRow` MUST select alpha.ticket, never beta.ticket!
+    feed = cx.file_input(
+        "feed", capture_contract="erg.feed", logical_source="erg.feed", path_param="archive"
+    )
+    red_path = tmp_path / "alpha_reducer.py"
+    red_path.write_text(
+        "from __future__ import annotations\n"
+        "from typing import TYPE_CHECKING, Any\n"
+        "if TYPE_CHECKING:\n"
+        "    from alpha_iso_mod import TicketRow as AlphaRow\n"
+        "def reduce(feed: Any) -> list[AlphaRow]:\n"
+        "    return [{'id': 't1', 'title': 'ok'}]\n",
+        encoding="utf-8",
+    )
+    missing_path = tmp_path / "missing_reducer.py"
+    missing_path.write_text(
+        "from __future__ import annotations\n"
+        "from typing import TYPE_CHECKING, Any\n"
+        "if TYPE_CHECKING:\n"
+        "    from missing_iso_mod import TicketRow\n"
+        "def reduce(feed: Any) -> list[TicketRow]:\n"
+        "    return []\n",
+        encoding="utf-8",
+    )
+    sys.modules["alpha_iso_mod"] = alpha_mod
+    sys.modules["beta_iso_mod"] = beta_mod
+    try:
+        spec = importlib.util.spec_from_file_location("alpha_reducer_mod", red_path)
+        assert spec is not None and spec.loader is not None
+        rmod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = rmod
+        spec.loader.exec_module(rmod)
+        pipe = cx.pipeline("erg.alpha_only", fn=rmod.reduce, inputs=[feed])
+        assert pipe.outputs[0][1].subject_kind == "alpha.ticket"
+
+        mspec = importlib.util.spec_from_file_location("missing_reducer_mod", missing_path)
+        assert mspec is not None and mspec.loader is not None
+        mmod = importlib.util.module_from_spec(mspec)
+        sys.modules[mspec.name] = mmod
+        mspec.loader.exec_module(mmod)
+        with pytest.raises(PipelineError, match=r"could not resolve type-only import"):
+            cx.pipeline("erg.missing", fn=mmod.reduce, inputs=[feed])
+    finally:
+        for mod_key in (
+            "alpha_iso_mod",
+            "beta_iso_mod",
+            "alpha_reducer_mod",
+            "missing_reducer_mod",
+        ):
+            sys.modules.pop(mod_key, None)
+
+    # P2#9: generated schema.py has zero duplicate class names and never shadows typing.Any.
+    rendered = cx.stub()
+    tree = ast.parse(rendered)
+    class_defs = [node.name for node in tree.body if isinstance(node, ast.ClassDef)]
+    assert len(class_defs) == len(set(class_defs)), f"Duplicate class defs: {class_defs}"
+    assert "Any" not in class_defs
+    assert "Incident" in class_defs
+    assert "IncidentRow" in class_defs
+    assert "IncidentRow2" in class_defs

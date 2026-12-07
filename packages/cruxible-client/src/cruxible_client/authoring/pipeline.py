@@ -23,14 +23,13 @@ from enum import Enum
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
+    Annotated,
     Any,
     Literal,
     TypeAlias,
-    Union,
     cast,
     get_args,
     get_origin,
-    get_type_hints,
     is_typeddict,
 )
 
@@ -84,9 +83,11 @@ from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.query.authored import AuthoredQueryDefinition, QuerySpecInput
 from cruxible_client.contracts.query.definitions import QueryDefinition, QueryDefinitionSpec
 from cruxible_client.contracts.shapes import (
+    MAX_LIST_ITEMS,
     Contract,
     ContractRef,
-    EnumType,
+    FieldInvalid,
+    check_value,
     parse_contract_ref,
     parse_type,
     render_type,
@@ -547,6 +548,11 @@ def _validate_reducer_signature(
     sig = inspect.signature(fn)
     declared = {inp.name for inp in inputs}
     for param_name, param in sig.parameters.items():
+        if param.kind is inspect.Parameter.POSITIONAL_ONLY:
+            raise PipelineError(
+                f"pipeline {name!r}: positional-only reducer parameter {param_name!r} is not "
+                "supported; pipeline runners invoke reducers with keyword arguments"
+            )
         if param.kind is inspect.Parameter.VAR_POSITIONAL:
             raise PipelineError(
                 f"pipeline {name!r}: reducer parameter *{param_name} is not supported; "
@@ -563,66 +569,18 @@ def _validate_reducer_signature(
     return sig
 
 
-def _resolve_model_from_type(
-    obj: Any,
-    *,
-    localns: Mapping[str, Any],
-) -> type[Subject] | None:
-    if _is_subject_type(obj):
-        return cast("type[Subject]", obj)
-    if isinstance(obj, type) and is_typeddict(obj):
-        td_name = obj.__name__
-        if td_name.endswith("Row") and len(td_name) > 3:
-            base_name = td_name[:-3]
-            mod = sys.modules.get(obj.__module__)
-            if mod is not None:
-                mod_candidate = getattr(mod, base_name, None)
-                if _is_subject_type(mod_candidate):
-                    return cast("type[Subject]", mod_candidate)
-            ns_candidate = localns.get(base_name)
-            if _is_subject_type(ns_candidate):
-                return cast("type[Subject]", ns_candidate)
-    return None
+@dataclass(frozen=True)
+class _ModuleTypeContext:
+    typeddicts: dict[str, dict[str, ast.expr]]
+    from_imports: dict[str, tuple[str | None, int, str]]
+    module_imports: dict[str, str]
+    subject_kinds: dict[str, str]
 
 
-def _is_union_origin(origin: Any) -> bool:
-    return origin is Union or origin is types.UnionType
-
-
-def _unwrap_models_from_annotation(
-    ann: Any,
-    *,
-    label: str,
-    localns: Mapping[str, Any],
-) -> tuple[type[Subject], ...]:
-    origin = get_origin(ann)
-    inner = ann
-    if origin in (list, tuple, Sequence) or (
-        isinstance(origin, type) and issubclass(origin, Sequence) and origin is not str
-    ):
-        args = get_args(ann)
-        if not args:
-            raise PipelineError(
-                f"{label}: parameterized sequence annotation required (for example list[ModelRow])"
-            )
-        inner = args[0]
-
-    inner_origin = get_origin(inner)
-    members = get_args(inner) if _is_union_origin(inner_origin) else (inner,)
-    models: list[type[Subject]] = []
-    for member in members:
-        if member is type(None):
-            continue
-        resolved = _resolve_model_from_type(member, localns=localns)
-        if resolved is None:
-            raise PipelineError(
-                f"{label}: expected Subject or *Row TypedDict (or list[ModelRow]), got {member!r}"
-            )
-        if resolved not in models:
-            models.append(resolved)
-    if not models:
-        raise PipelineError(f"{label}: return annotation must name at least one Subject or *Row")
-    return tuple(models)
+@dataclass(frozen=True)
+class _ResolvedRowTarget:
+    model_or_kind: type[Subject] | str
+    row_fields: tuple[str, ...] | None = None
 
 
 def _is_type_checking_guard(test: ast.expr) -> bool:
@@ -631,100 +589,635 @@ def _is_type_checking_guard(test: ast.expr) -> bool:
     return isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
 
 
-def _extract_type_checking_typeddicts(
-    fn: Callable[..., Any],
-) -> dict[str, dict[str, ast.expr]]:
-    """Read ``class Name(TypedDict):`` definitions declared inside ``if TYPE_CHECKING:``."""
+def _default_kind_from_cls_name(class_name: str) -> str:
+    step = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", class_name)
+    return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", step).lower()
+
+
+def _parse_class_typeddict_fields(stmt: ast.ClassDef) -> dict[str, ast.expr] | None:
+    is_td = any(
+        (isinstance(b, ast.Name) and b.id == "TypedDict")
+        or (isinstance(b, ast.Attribute) and b.attr == "TypedDict")
+        for b in stmt.bases
+    )
+    if not is_td:
+        return None
+    fields: dict[str, ast.expr] = {}
+    for item_stmt in stmt.body:
+        if isinstance(item_stmt, ast.AnnAssign) and isinstance(item_stmt.target, ast.Name):
+            fields[item_stmt.target.id] = item_stmt.annotation
+    return fields
+
+
+def _extract_explicit_subject_kind(stmt: ast.ClassDef) -> str | None:
+    for item_stmt in stmt.body:
+        if isinstance(item_stmt, ast.Assign):
+            for target in item_stmt.targets:
+                if (
+                    isinstance(target, ast.Name)
+                    and target.id == "kind"
+                    and isinstance(item_stmt.value, ast.Constant)
+                    and isinstance(item_stmt.value.value, str)
+                ):
+                    return item_stmt.value.value
+        elif (
+            isinstance(item_stmt, ast.AnnAssign)
+            and isinstance(item_stmt.target, ast.Name)
+            and item_stmt.target.id == "kind"
+            and isinstance(item_stmt.value, ast.Constant)
+            and isinstance(item_stmt.value.value, str)
+        ):
+            return item_stmt.value.value
+    return None
+
+
+def _parse_module_type_context(
+    src_path: Path,
+    *,
+    enclosing_qualname: str | None = None,
+) -> _ModuleTypeContext:
+    """Parse type-only imports, ``TypedDict``s, and ``Subject`` kinds without executing code."""
+    empty = _ModuleTypeContext({}, {}, {}, {})
     try:
-        src_file = inspect.getsourcefile(fn)
-    except TypeError:
-        return {}
-    if not src_file:
-        return {}
-    try:
-        source = Path(src_file).read_text(encoding="utf-8")
-        tree = ast.parse(source, filename=src_file)
+        source = src_path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(src_path))
     except (OSError, SyntaxError, UnicodeDecodeError):
-        return {}
-    found: dict[str, dict[str, ast.expr]] = {}
+        return empty
+
+    typeddicts: dict[str, dict[str, ast.expr]] = {}
+    from_imports: dict[str, tuple[str | None, int, str]] = {}
+    module_imports: dict[str, str] = {}
+    raw_classes: list[ast.ClassDef] = []
 
     def _collect(body: Sequence[ast.stmt]) -> None:
         for stmt in body:
             if isinstance(stmt, ast.If) and _is_type_checking_guard(stmt.test):
                 _collect(stmt.body)
+            elif isinstance(stmt, ast.ImportFrom):
+                for alias in stmt.names:
+                    if alias.name == "*":
+                        continue
+                    local_name = alias.asname or alias.name
+                    from_imports[local_name] = (stmt.module, stmt.level, alias.name)
+            elif isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    local_name = alias.asname or alias.name.partition(".")[0]
+                    module_imports[local_name] = alias.name
             elif isinstance(stmt, ast.ClassDef):
-                is_td = any(
-                    (isinstance(b, ast.Name) and b.id == "TypedDict")
-                    or (isinstance(b, ast.Attribute) and b.attr == "TypedDict")
-                    for b in stmt.bases
-                )
-                if not is_td:
-                    continue
-                fields: dict[str, ast.expr] = {}
-                for item_stmt in stmt.body:
-                    if isinstance(item_stmt, ast.AnnAssign) and isinstance(
-                        item_stmt.target, ast.Name
-                    ):
-                        fields[item_stmt.target.id] = item_stmt.annotation
-                found[stmt.name] = fields
+                raw_classes.append(stmt)
+                td_fields = _parse_class_typeddict_fields(stmt)
+                if td_fields is not None:
+                    typeddicts[stmt.name] = td_fields
 
     _collect(tree.body)
-    return found
+
+    # Also collect enclosing function scopes (lexical to fn.__qualname__) without eval().
+    if enclosing_qualname and ".<locals>." in enclosing_qualname:
+        parts = [p for p in enclosing_qualname.split(".") if p != "<locals>"]
+        cur_body: Sequence[ast.stmt] = tree.body
+        for scope_name in parts[:-1]:
+            matched_node = next(
+                (
+                    s
+                    for s in cur_body
+                    if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                    and s.name == scope_name
+                ),
+                None,
+            )
+            if matched_node is None:
+                break
+            _collect(matched_node.body)
+            cur_body = matched_node.body
+
+    subject_kinds: dict[str, str] = {}
+    subject_names: set[str] = {"Subject"}
+    changed = True
+    while changed:
+        changed = False
+        for stmt in raw_classes:
+            if stmt.name in subject_kinds:
+                continue
+            base_names = [
+                b.id
+                if isinstance(b, ast.Name)
+                else (b.attr if isinstance(b, ast.Attribute) else "")
+                for b in stmt.bases
+            ]
+            parent_subject = next((bn for bn in base_names if bn in subject_names), None)
+            if parent_subject is None:
+                continue
+            explicit_kind = _extract_explicit_subject_kind(stmt)
+            if explicit_kind is not None:
+                subject_kinds[stmt.name] = explicit_kind
+            elif parent_subject != "Subject" and parent_subject in subject_kinds:
+                subject_kinds[stmt.name] = subject_kinds[parent_subject]
+            else:
+                subject_kinds[stmt.name] = _default_kind_from_cls_name(stmt.name)
+            subject_names.add(stmt.name)
+            changed = True
+
+    return _ModuleTypeContext(
+        typeddicts=typeddicts,
+        from_imports=from_imports,
+        module_imports=module_imports,
+        subject_kinds=subject_kinds,
+    )
 
 
-def _resolve_ast_model_name(
+def _resolve_relative_module_name(
+    current_module: str | None, module: str | None, level: int
+) -> str | None:
+    if level == 0:
+        return module
+    if not current_module:
+        return None
+    mod_obj = sys.modules.get(current_module)
+    pkg = getattr(mod_obj, "__package__", None)
+    if not pkg:
+        pkg = current_module.rpartition(".")[0]
+    parts = pkg.split(".") if pkg else []
+    if level - 1 > len(parts):
+        return None
+    prefix = parts[: len(parts) - (level - 1)]
+    if module:
+        prefix.extend(module.split("."))
+    return ".".join(prefix) if prefix else None
+
+
+def _locate_module_file(
+    resolved_mod: str | None,
+    *,
+    raw_module: str | None,
+    level: int,
+    src_path: Path | None,
+    workspace: Path | None,
+) -> Path | None:
+    candidates: list[Path] = []
+    if level > 0 and src_path is not None:
+        base_dir = src_path.parent
+        for _ in range(level - 1):
+            base_dir = base_dir.parent
+        if raw_module:
+            rel_parts = raw_module.split(".")
+            candidates.append(base_dir.joinpath(*rel_parts).with_suffix(".py"))
+            candidates.append(base_dir.joinpath(*rel_parts, "__init__.py"))
+        else:
+            candidates.append(base_dir / "__init__.py")
+    elif resolved_mod:
+        mod_parts = resolved_mod.split(".")
+        if src_path is not None:
+            candidates.append(src_path.parent.joinpath(*mod_parts).with_suffix(".py"))
+            candidates.append(src_path.parent.joinpath(*mod_parts, "__init__.py"))
+        if resolved_mod == "schema" and workspace is not None:
+            candidates.append(workspace / ".cruxible" / "schema.py")
+        if workspace is not None:
+            candidates.append(workspace.joinpath(*mod_parts).with_suffix(".py"))
+            candidates.append(workspace.joinpath(*mod_parts, "__init__.py"))
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _fn_local_scope(fn: Callable[..., Any]) -> dict[str, Any]:
+    scope: dict[str, Any] = {}
+    fn_globals = getattr(fn, "__globals__", None)
+    if isinstance(fn_globals, Mapping):
+        scope.update(fn_globals)
+    code = getattr(fn, "__code__", None)
+    closure = getattr(fn, "__closure__", None)
+    if code is not None and closure:
+        for var_name, cell in zip(code.co_freevars, closure, strict=False):
+            try:
+                scope[var_name] = cell.cell_contents
+            except ValueError:
+                continue
+    return scope
+
+
+def _typeddict_raw_annotations(td_cls: type[Any]) -> dict[str, Any]:
+    merged: dict[str, Any] = {}
+    for base in reversed(td_cls.__mro__):
+        if base is dict or base is object:
+            continue
+        raw = base.__dict__.get("__annotations__")
+        if isinstance(raw, Mapping):
+            merged.update(raw)
+    return merged
+
+
+def _reject_subject_return(cls_name: str, *, label: str) -> PipelineError:
+    return PipelineError(
+        f"{label}: pipeline reducers return plain wire dicts, not Subject instances "
+        f"({cls_name}); annotate with list[{cls_name}Row] from .cruxible/schema.py "
+        f"or pass outputs={cls_name}.emit(cx) explicitly"
+    )
+
+
+def _resolve_row_from_module_obj(
+    mod_obj: types.ModuleType,
+    symbol: str,
+    *,
+    label: str,
+) -> _ResolvedRowTarget:
+    obj = getattr(mod_obj, symbol, None)
+    if _is_subject_type(obj):
+        raise _reject_subject_return(obj.__name__, label=label)
+    if isinstance(obj, type) and is_typeddict(obj):
+        td_name = obj.__name__
+        if td_name.endswith("Row") and len(td_name) > 3:
+            base_name = td_name[:-3]
+            defining_mod = sys.modules.get(obj.__module__) or mod_obj
+            base_obj = getattr(defining_mod, base_name, None)
+            if _is_subject_type(base_obj):
+                raw_anns = _typeddict_raw_annotations(obj)
+                return _ResolvedRowTarget(
+                    model_or_kind=cast("type[Subject]", base_obj),
+                    row_fields=tuple(raw_anns) if raw_anns else None,
+                )
+        raise PipelineError(
+            f"{label}: TypedDict {mod_obj.__name__}.{symbol} does not match a Subject class "
+            "named '<Name>' for '<Name>Row'; pass outputs= explicitly"
+        )
+    if symbol.endswith("Row") and len(symbol) > 3:
+        base_name = symbol[:-3]
+        base_obj = getattr(mod_obj, base_name, None)
+        if _is_subject_type(base_obj):
+            return _ResolvedRowTarget(model_or_kind=cast("type[Subject]", base_obj))
+    raise PipelineError(
+        f"{label}: module {mod_obj.__name__!r} does not define {symbol!r} "
+        "(or a matching base Subject class); pass outputs= explicitly"
+    )
+
+
+def _resolve_row_from_module_file(
+    mod_path: Path,
+    symbol: str,
+    *,
+    label: str,
+) -> _ResolvedRowTarget:
+    ctx = _parse_module_type_context(mod_path)
+    if symbol in ctx.subject_kinds:
+        raise _reject_subject_return(symbol, label=label)
+    if symbol.endswith("Row") and len(symbol) > 3:
+        base_name = symbol[:-3]
+        if base_name in ctx.subject_kinds:
+            td_fields = ctx.typeddicts.get(symbol)
+            return _ResolvedRowTarget(
+                model_or_kind=ctx.subject_kinds[base_name],
+                row_fields=tuple(td_fields) if td_fields else None,
+            )
+    raise PipelineError(
+        f"{label}: {mod_path} does not define {symbol!r} with a matching base Subject class; "
+        "pass outputs= explicitly"
+    )
+
+
+def _resolve_runtime_row_object(
+    obj: Any,
+    *,
+    scope: Mapping[str, Any],
+    label: str,
+) -> _ResolvedRowTarget:
+    if _is_subject_type(obj):
+        raise _reject_subject_return(obj.__name__, label=label)
+    if isinstance(obj, type) and is_typeddict(obj):
+        td_name = obj.__name__
+        if td_name.endswith("Row") and len(td_name) > 3:
+            base_name = td_name[:-3]
+            mod_obj = sys.modules.get(obj.__module__)
+            mod_base = getattr(mod_obj, base_name, None) if mod_obj is not None else None
+            if _is_subject_type(mod_base):
+                raw_anns = _typeddict_raw_annotations(obj)
+                return _ResolvedRowTarget(
+                    model_or_kind=cast("type[Subject]", mod_base),
+                    row_fields=tuple(raw_anns) if raw_anns else None,
+                )
+            scope_base = scope.get(base_name)
+            if _is_subject_type(scope_base):
+                raw_anns = _typeddict_raw_annotations(obj)
+                return _ResolvedRowTarget(
+                    model_or_kind=cast("type[Subject]", scope_base),
+                    row_fields=tuple(raw_anns) if raw_anns else None,
+                )
+    raise PipelineError(
+        f"{label}: expected a *Row TypedDict inside list[ModelRow], got {obj!r}; "
+        "pass outputs= explicitly if using an untyped dict"
+    )
+
+
+def _unwrap_runtime_wrapper(ann: Any, *, label: str) -> Any:
+    while True:
+        origin = get_origin(ann)
+        if origin is Annotated:
+            args = get_args(ann)
+            if not args:
+                raise PipelineError(f"{label}: empty Annotated[...] annotation")
+            ann = args[0]
+            continue
+        origin_name = getattr(origin, "__name__", "") or getattr(origin, "_name", "")
+        if origin_name == "Required":
+            args = get_args(ann)
+            if len(args) != 1:
+                raise PipelineError(f"{label}: invalid Required[...] annotation")
+            ann = args[0]
+            continue
+        if origin_name == "NotRequired":
+            raise PipelineError(
+                f"{label}: NotRequired[...] record sets are not supported; every declared "
+                "record set must be returned"
+            )
+        return ann
+
+
+def _unwrap_runtime_list_of_row(
+    ann: Any,
+    *,
+    scope: Mapping[str, Any],
+    mod_ctx: _ModuleTypeContext,
+    current_module: str | None,
+    src_path: Path | None,
+    workspace: Path | None,
+    label: str,
+) -> _ResolvedRowTarget:
+    if isinstance(ann, str):
+        try:
+            expr = ast.parse(ann, mode="eval").body
+        except SyntaxError as exc:
+            raise PipelineError(f"{label}: invalid annotation {ann!r}: {exc}") from exc
+        return _unwrap_ast_list_of_row(
+            expr,
+            scope=scope,
+            mod_ctx=mod_ctx,
+            current_module=current_module,
+            src_path=src_path,
+            workspace=workspace,
+            label=label,
+        )
+    unwrapped = _unwrap_runtime_wrapper(ann, label=label)
+    origin = get_origin(unwrapped)
+    if origin is tuple:
+        raise PipelineError(
+            f"{label}: tuple return annotations are not supported; return list[ModelRow] "
+            "for a single target or a TypedDict mapping record-set names to list[ModelRow]"
+        )
+    if origin is not list:
+        raise PipelineError(
+            f"{label}: pipeline reducers must return list[ModelRow] (single target) or a "
+            f"TypedDict mapping record-set names to list[ModelRow], got {ann!r}"
+        )
+    args = get_args(unwrapped)
+    if len(args) != 1:
+        raise PipelineError(f"{label}: parameterized list[ModelRow] annotation is required")
+    elem = _unwrap_runtime_wrapper(args[0], label=label)
+    elem_origin = get_origin(elem)
+    if elem_origin is types.UnionType or getattr(elem_origin, "_name", "") == "Union":
+        raise PipelineError(
+            f"{label}: multi-target union lists are not supported; return a TypedDict "
+            "mapping each record-set name to list[ModelRow]"
+        )
+    if isinstance(elem, str):
+        try:
+            elem_expr = ast.parse(elem, mode="eval").body
+        except SyntaxError as exc:
+            raise PipelineError(f"{label}: invalid element annotation {elem!r}: {exc}") from exc
+        return _resolve_ast_row_symbol(
+            elem_expr,
+            scope=scope,
+            mod_ctx=mod_ctx,
+            current_module=current_module,
+            src_path=src_path,
+            workspace=workspace,
+            label=label,
+        )
+    return _resolve_runtime_row_object(elem, scope=scope, label=label)
+
+
+def _unwrap_ast_wrapper(node: ast.expr, *, label: str) -> ast.expr:
+    while isinstance(node, ast.Subscript):
+        base_name = _ast_dotted_leaf(node.value)
+        if base_name == "Annotated":
+            if isinstance(node.slice, ast.Tuple) and node.slice.elts:
+                node = node.slice.elts[0]
+                continue
+            raise PipelineError(f"{label}: invalid Annotated[...] annotation")
+        if base_name == "Required":
+            node = node.slice
+            continue
+        if base_name == "NotRequired":
+            raise PipelineError(
+                f"{label}: NotRequired[...] record sets are not supported; every declared "
+                "record set must be returned"
+            )
+        break
+    return node
+
+
+def _ast_dotted_leaf(node: ast.expr) -> str:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return ""
+
+
+def _resolve_ast_import(
+    raw_module: str | None,
+    level: int,
+    orig_name: str,
+    *,
+    current_module: str | None,
+    src_path: Path | None,
+    workspace: Path | None,
+    label: str,
+) -> _ResolvedRowTarget:
+    resolved_mod = _resolve_relative_module_name(current_module, raw_module, level)
+    if resolved_mod is not None and resolved_mod in sys.modules:
+        mod_obj = sys.modules[resolved_mod]
+        if isinstance(mod_obj, types.ModuleType):
+            return _resolve_row_from_module_obj(mod_obj, orig_name, label=label)
+    mod_file = _locate_module_file(
+        resolved_mod,
+        raw_module=raw_module,
+        level=level,
+        src_path=src_path,
+        workspace=workspace,
+    )
+    if mod_file is not None:
+        return _resolve_row_from_module_file(mod_file, orig_name, label=label)
+    shown_mod = "." * level + (raw_module or "")
+    raise PipelineError(
+        f"{label}: could not resolve type-only import 'from {shown_mod} import {orig_name}'; "
+        "generate .cruxible/schema.py with `cruxible stub`, import the defining module, "
+        "or pass outputs= explicitly"
+    )
+
+
+def _resolve_ast_row_symbol(
     node: ast.expr,
     *,
-    localns: Mapping[str, Any],
+    scope: Mapping[str, Any],
+    mod_ctx: _ModuleTypeContext,
+    current_module: str | None,
+    src_path: Path | None,
+    workspace: Path | None,
     label: str,
-) -> tuple[type[Subject], ...]:
-    if isinstance(node, ast.Subscript):
-        base = node.value
-        base_name = (
-            base.id
-            if isinstance(base, ast.Name)
-            else (base.attr if isinstance(base, ast.Attribute) else "")
-        )
-        if base_name in ("list", "List", "Sequence", "tuple", "Tuple"):
-            sl = node.slice
-            if base_name in ("tuple", "Tuple") and isinstance(sl, ast.Tuple) and sl.elts:
-                sl = sl.elts[0]
-            return _resolve_ast_model_name(sl, localns=localns, label=label)
-        if base_name == "Union" and isinstance(node.slice, ast.Tuple):
-            models: list[type[Subject]] = []
-            for elt in node.slice.elts:
-                for m in _resolve_ast_model_name(elt, localns=localns, label=label):
-                    if m not in models:
-                        models.append(m)
-            return tuple(models)
+) -> _ResolvedRowTarget:
+    node = _unwrap_ast_wrapper(node, label=label)
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-        left = _resolve_ast_model_name(node.left, localns=localns, label=label)
-        right = _resolve_ast_model_name(node.right, localns=localns, label=label)
-        merged: list[type[Subject]] = list(left)
-        for m in right:
-            if m not in merged:
-                merged.append(m)
-        return tuple(merged)
-    if isinstance(node, ast.Constant) and node.value is None:
-        return ()
+        raise PipelineError(
+            f"{label}: multi-target union annotations ({ast.unparse(node)!r}) are not supported; "
+            "return a TypedDict mapping each record-set name to list[ModelRow]"
+        )
+    if isinstance(node, ast.Subscript) and _ast_dotted_leaf(node.value) == "Union":
+        raise PipelineError(
+            f"{label}: multi-target union annotations ({ast.unparse(node)!r}) are not supported; "
+            "return a TypedDict mapping each record-set name to list[ModelRow]"
+        )
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+        mod_alias = node.value.id
+        runtime_mod = scope.get(mod_alias)
+        if isinstance(runtime_mod, types.ModuleType):
+            return _resolve_row_from_module_obj(runtime_mod, node.attr, label=label)
+        imported_mod_name = mod_ctx.module_imports.get(mod_alias)
+        if imported_mod_name is not None:
+            return _resolve_ast_import(
+                imported_mod_name,
+                0,
+                node.attr,
+                current_module=current_module,
+                src_path=src_path,
+                workspace=workspace,
+                label=label,
+            )
+        raise PipelineError(
+            f"{label}: unresolved module prefix {mod_alias!r} in {ast.unparse(node)!r}"
+        )
     if isinstance(node, ast.Name):
         sym = node.id
-        direct = localns.get(sym)
-        resolved = _resolve_model_from_type(direct, localns=localns)
-        if resolved is not None:
-            return (resolved,)
-        if sym.endswith("Row") and len(sym) > 3:
-            base_obj = localns.get(sym[:-3])
-            if _is_subject_type(base_obj):
-                return (cast("type[Subject]", base_obj),)
+        if sym in scope:
+            return _resolve_runtime_row_object(scope[sym], scope=scope, label=label)
+        if sym in mod_ctx.from_imports:
+            raw_mod, level, orig_name = mod_ctx.from_imports[sym]
+            return _resolve_ast_import(
+                raw_mod,
+                level,
+                orig_name,
+                current_module=current_module,
+                src_path=src_path,
+                workspace=workspace,
+                label=label,
+            )
+        if sym in mod_ctx.subject_kinds:
+            raise _reject_subject_return(sym, label=label)
+        if sym in mod_ctx.typeddicts and sym.endswith("Row") and len(sym) > 3:
+            base_name = sym[:-3]
+            td_fields = tuple(mod_ctx.typeddicts[sym]) or None
+            if base_name in scope and _is_subject_type(scope[base_name]):
+                return _ResolvedRowTarget(
+                    model_or_kind=cast("type[Subject]", scope[base_name]),
+                    row_fields=td_fields,
+                )
+            if base_name in mod_ctx.subject_kinds:
+                return _ResolvedRowTarget(
+                    model_or_kind=mod_ctx.subject_kinds[base_name],
+                    row_fields=td_fields,
+                )
+            if base_name in mod_ctx.from_imports:
+                raw_mod, level, orig_base = mod_ctx.from_imports[base_name]
+                resolved_base = _resolve_ast_import(
+                    raw_mod,
+                    level,
+                    f"{orig_base}Row",
+                    current_module=current_module,
+                    src_path=src_path,
+                    workspace=workspace,
+                    label=label,
+                )
+                return _ResolvedRowTarget(
+                    model_or_kind=resolved_base.model_or_kind,
+                    row_fields=td_fields,
+                )
         raise PipelineError(
-            f"{label}: unresolved output type {sym!r}; import the Subject class "
-            "or pass outputs= explicitly"
+            f"{label}: unresolved output type {sym!r}; import the *Row TypedDict from "
+            ".cruxible/schema.py (or its defining module) or pass outputs= explicitly"
         )
     raise PipelineError(
+        f"{label}: unsupported return element annotation {ast.unparse(node)!r}; "
+        "return list[ModelRow] or a TypedDict mapping record sets to list[ModelRow]"
+    )
+
+
+def _unwrap_ast_list_of_row(
+    node: ast.expr,
+    *,
+    scope: Mapping[str, Any],
+    mod_ctx: _ModuleTypeContext,
+    current_module: str | None,
+    src_path: Path | None,
+    workspace: Path | None,
+    label: str,
+) -> _ResolvedRowTarget:
+    node = _unwrap_ast_wrapper(node, label=label)
+    if isinstance(node, ast.Subscript):
+        base_name = _ast_dotted_leaf(node.value)
+        if base_name in ("tuple", "Tuple"):
+            raise PipelineError(
+                f"{label}: tuple return annotations ({ast.unparse(node)!r}) are not supported; "
+                "return list[ModelRow] for a single target or a TypedDict mapping record-set "
+                "names to list[ModelRow]"
+            )
+        if base_name in ("list", "List"):
+            if isinstance(node.slice, ast.Tuple):
+                raise PipelineError(
+                    f"{label}: list[...] expects exactly one *Row element type, "
+                    f"got {ast.unparse(node)!r}"
+                )
+            return _resolve_ast_row_symbol(
+                node.slice,
+                scope=scope,
+                mod_ctx=mod_ctx,
+                current_module=current_module,
+                src_path=src_path,
+                workspace=workspace,
+                label=label,
+            )
+    raise PipelineError(
         f"{label}: unsupported return annotation {ast.unparse(node)!r}; "
-        "return list[ModelRow], list[Model], a TypedDict mapping record sets, "
-        "or pass outputs= explicitly"
+        "return list[ModelRow] (single target) or a TypedDict mapping record sets to "
+        "list[ModelRow], or pass outputs= explicitly"
+    )
+
+
+def _build_inferred_target(
+    cx: Cruxible,
+    resolved: _ResolvedRowTarget,
+    *,
+    records: str | None = None,
+    label: str,
+) -> PipelineTarget:
+    if resolved.row_fields is None:
+        return build_subject_pipeline_target(cx, resolved.model_or_kind, records=records)
+    full = build_subject_pipeline_target(cx, resolved.model_or_kind, records=records)
+    key_fields = {kp.source_field for kp in full.key_parts}
+    missing_keys = sorted(key_fields - set(resolved.row_fields))
+    if missing_keys:
+        raise PipelineError(
+            f"{label}: Row TypedDict is missing required key field(s): {', '.join(missing_keys)}"
+        )
+    emit_fields = tuple(f for f in resolved.row_fields if f not in key_fields)
+    if not emit_fields:
+        raise PipelineError(
+            f"{label}: Row TypedDict must declare at least one non-key emitted field"
+        )
+    if set(emit_fields) == {f.row_field for f in full.fields}:
+        return full
+    return build_subject_pipeline_target(
+        cx,
+        resolved.model_or_kind,
+        fields=emit_fields,
+        records=records,
     )
 
 
@@ -733,94 +1226,142 @@ def _infer_outputs_from_fn(
     fn: Callable[..., Any],
     *,
     name: str,
-) -> PipelineTarget | Sequence[PipelineTarget] | Mapping[str, PipelineTarget]:
-    from cruxible_client.authoring.schema import _REGISTERED_MODELS_BY_NAME
-
+) -> PipelineTarget | Mapping[str, PipelineTarget]:
+    """Infer pipeline target(s) strictly from ``fn``'s return annotation without calling eval()."""
     label = f"pipeline {name!r} return"
-    fn_globals = getattr(fn, "__globals__", None)
-    localns: dict[str, Any] = dict(_REGISTERED_MODELS_BY_NAME)
-    if isinstance(fn_globals, Mapping):
-        localns.update(fn_globals)
-
     raw_annotations = getattr(fn, "__annotations__", None) or {}
     if "return" not in raw_annotations:
         raise PipelineError(
             f"pipeline {name!r}: pass outputs= or annotate fn='s return type "
             "(for example '-> list[AdvisoryRow]' or a record-set TypedDict)"
         )
-
-    # First try runtime resolution (injecting *Row -> Subject aliases when missing from globals).
-    eval_ns = dict(localns)
-    for cls_name, cls_obj in list(localns.items()):
-        if _is_subject_type(cls_obj):
-            row_key = f"{cls_name}Row"
-            eval_ns.setdefault(row_key, cls_obj)
-
-    try:
-        hints = get_type_hints(fn, globalns=fn_globals, localns=eval_ns, include_extras=True)
-        ret_ann = hints.get("return")
-    except NameError:
-        ret_ann = None
-
-    if ret_ann is not None:
-        if isinstance(ret_ann, type) and is_typeddict(ret_ann):
-            single_model = _resolve_model_from_type(ret_ann, localns=localns)
-            if single_model is not None:
-                return build_subject_pipeline_target(cx, single_model)
-            td_hints = get_type_hints(ret_ann, globalns=fn_globals, localns=eval_ns)
-            if not td_hints:
-                raise PipelineError(f"{label}: TypedDict {ret_ann.__name__!r} has no fields")
-            mapped: dict[str, PipelineTarget] = {}
-            for rs_name, rs_ann in td_hints.items():
-                models = _unwrap_models_from_annotation(
-                    rs_ann, label=f"{label}[{rs_name!r}]", localns=localns
-                )
-                if len(models) != 1:
-                    raise PipelineError(
-                        f"{label}[{rs_name!r}]: each TypedDict record set must map to one "
-                        "Subject or *Row type"
-                    )
-                mapped[rs_name] = build_subject_pipeline_target(cx, models[0], records=rs_name)
-            return mapped
-        models = _unwrap_models_from_annotation(ret_ann, label=label, localns=localns)
-        if len(models) == 1:
-            return build_subject_pipeline_target(cx, models[0])
-        return tuple(build_subject_pipeline_target(cx, m) for m in models)
-
-    # Fallback: resolve string return annotations referencing TYPE_CHECKING-only *Row or TypedDict.
     raw_ret = raw_annotations["return"]
-    if not isinstance(raw_ret, str):
-        raise PipelineError(f"{label}: could not resolve return annotation {raw_ret!r}")
+    scope = _fn_local_scope(fn)
+    current_module = getattr(fn, "__module__", None)
     try:
-        ret_expr = ast.parse(raw_ret, mode="eval").body
-    except SyntaxError as exc:
-        raise PipelineError(f"{label}: invalid return annotation {raw_ret!r}: {exc}") from exc
+        raw_src = inspect.getsourcefile(fn)
+    except TypeError:
+        raw_src = None
+    src_path = Path(raw_src) if raw_src else None
+    workspace = getattr(cx, "_workspace", None)
+    mod_ctx = (
+        _parse_module_type_context(src_path, enclosing_qualname=getattr(fn, "__qualname__", None))
+        if src_path is not None
+        else _ModuleTypeContext({}, {}, {}, {})
+    )
 
-    if isinstance(ret_expr, ast.Name):
-        tc_tds = _extract_type_checking_typeddicts(fn)
-        td_fields = tc_tds.get(ret_expr.id)
-        if td_fields is not None:
-            if not td_fields:
-                raise PipelineError(f"{label}: TypedDict {ret_expr.id!r} has no fields")
-            mapped_ast: dict[str, PipelineTarget] = {}
-            for rs_name, field_node in td_fields.items():
-                models = _resolve_ast_model_name(
-                    field_node, localns=localns, label=f"{label}[{rs_name!r}]"
-                )
-                if len(models) != 1:
-                    raise PipelineError(
-                        f"{label}[{rs_name!r}]: each TypedDict record set must map to one "
-                        "Subject or *Row type"
+    # Case 1: postponed string annotation (`from __future__ import annotations`).
+    if isinstance(raw_ret, str):
+        try:
+            ret_expr = ast.parse(raw_ret, mode="eval").body
+        except SyntaxError as exc:
+            raise PipelineError(f"{label}: invalid return annotation {raw_ret!r}: {exc}") from exc
+        ret_expr = _unwrap_ast_wrapper(ret_expr, label=label)
+        if isinstance(ret_expr, ast.Name):
+            sym = ret_expr.id
+            runtime_obj = scope.get(sym)
+            if isinstance(runtime_obj, type) and is_typeddict(runtime_obj):
+                raw_ret = runtime_obj
+            elif sym in mod_ctx.typeddicts and not (sym.endswith("Row") and len(sym) > 3):
+                td_fields = mod_ctx.typeddicts[sym]
+                if not td_fields:
+                    raise PipelineError(f"{label}: TypedDict {sym!r} has no fields")
+                mapped_ast: dict[str, PipelineTarget] = {}
+                for rs_name, field_node in td_fields.items():
+                    resolved_rs = _unwrap_ast_list_of_row(
+                        field_node,
+                        scope=scope,
+                        mod_ctx=mod_ctx,
+                        current_module=current_module,
+                        src_path=src_path,
+                        workspace=workspace,
+                        label=f"{label}[{rs_name!r}]",
                     )
-                mapped_ast[rs_name] = build_subject_pipeline_target(cx, models[0], records=rs_name)
-            return mapped_ast
+                    mapped_ast[rs_name] = _build_inferred_target(
+                        cx,
+                        resolved_rs,
+                        records=rs_name,
+                        label=f"{label}[{rs_name!r}]",
+                    )
+                return mapped_ast
+            else:
+                if _is_subject_type(runtime_obj):
+                    raise _reject_subject_return(runtime_obj.__name__, label=label)
+                raise PipelineError(
+                    f"{label}: pipeline reducers must return list[ModelRow] (single target) or "
+                    f"a record-set TypedDict mapping names to list[ModelRow], got {raw_ret!r}"
+                )
+        else:
+            resolved_single = _unwrap_ast_list_of_row(
+                ret_expr,
+                scope=scope,
+                mod_ctx=mod_ctx,
+                current_module=current_module,
+                src_path=src_path,
+                workspace=workspace,
+                label=label,
+            )
+            return _build_inferred_target(cx, resolved_single, label=label)
 
-    models_ast = _resolve_ast_model_name(ret_expr, localns=localns, label=label)
-    if not models_ast:
-        raise PipelineError(f"{label}: return annotation must name at least one Subject or *Row")
-    if len(models_ast) == 1:
-        return build_subject_pipeline_target(cx, models_ast[0])
-    return tuple(build_subject_pipeline_target(cx, m) for m in models_ast)
+    # Case 2: already-evaluated runtime annotation object (never re-evaluated via get_type_hints).
+    unwrapped = _unwrap_runtime_wrapper(raw_ret, label=label)
+    if _is_subject_type(unwrapped):
+        raise _reject_subject_return(unwrapped.__name__, label=label)
+    if isinstance(unwrapped, type) and is_typeddict(unwrapped):
+        td_name = unwrapped.__name__
+        if td_name.endswith("Row") and len(td_name) > 3:
+            raise PipelineError(
+                f"{label}: single-target reducers must return list[{td_name}], not bare {td_name}"
+            )
+        raw_td_fields = _typeddict_raw_annotations(unwrapped)
+        if not raw_td_fields:
+            raise PipelineError(f"{label}: TypedDict {td_name!r} has no fields")
+        td_mod_name = unwrapped.__module__
+        td_mod = sys.modules.get(td_mod_name)
+        td_scope = dict(scope)
+        if td_mod is not None:
+            td_scope.update(vars(td_mod))
+        try:
+            td_raw_src = inspect.getsourcefile(unwrapped)
+        except TypeError:
+            td_raw_src = None
+        td_src_path = Path(td_raw_src) if td_raw_src else src_path
+        td_ctx = (
+            _parse_module_type_context(
+                td_src_path, enclosing_qualname=getattr(unwrapped, "__qualname__", None)
+            )
+            if td_src_path is not None
+            else mod_ctx
+        )
+        mapped: dict[str, PipelineTarget] = {}
+        for rs_name, rs_ann in raw_td_fields.items():
+            resolved_rs = _unwrap_runtime_list_of_row(
+                rs_ann,
+                scope=td_scope,
+                mod_ctx=td_ctx,
+                current_module=td_mod_name,
+                src_path=td_src_path,
+                workspace=workspace,
+                label=f"{label}[{rs_name!r}]",
+            )
+            mapped[rs_name] = _build_inferred_target(
+                cx,
+                resolved_rs,
+                records=rs_name,
+                label=f"{label}[{rs_name!r}]",
+            )
+        return mapped
+
+    resolved_rt = _unwrap_runtime_list_of_row(
+        unwrapped,
+        scope=scope,
+        mod_ctx=mod_ctx,
+        current_module=current_module,
+        src_path=src_path,
+        workspace=workspace,
+        label=label,
+    )
+    return _build_inferred_target(cx, resolved_rt, label=label)
 
 
 def _extract_declined(
@@ -1932,17 +2473,21 @@ class PipelineDraft:
                     f"pipeline {self.name!r}: record set {rs_name!r} must be a list of dicts, "
                     f"got {type(raw_rows).__name__}"
                 )
-            key_fields = {kp.source_field for kp in target.key_parts}
+            key_part_by_field = {kp.source_field: kp for kp in target.key_parts}
+            key_types = {kp.source_field: parse_type(kp.value_type) for kp in target.key_parts}
             field_by_name = {f.row_field: f for f in target.fields}
-            allowed_keys = key_fields | set(field_by_name)
-            parsed_enums: dict[str, tuple[str, ...]] = {}
-            for fname, fspec in field_by_name.items():
-                try:
-                    parsed_ft = parse_type(fspec.value_type)
-                except Exception:
-                    parsed_ft = None
-                if isinstance(parsed_ft, EnumType):
-                    parsed_enums[fname] = parsed_ft.members
+            row_contract_spellings = {
+                f.row_field: (
+                    f"list<{f.value_type}>{{max_items: {MAX_LIST_ITEMS}}}"
+                    if f.cardinality == "many" and not f.value_type.startswith("list<")
+                    else f.value_type
+                )
+                for f in target.fields
+            }
+            row_contract_types = {
+                fname: parse_type(spelling) for fname, spelling in row_contract_spellings.items()
+            }
+            allowed_keys = set(key_part_by_field) | set(field_by_name)
             checked_rows: list[dict[str, Any]] = []
             for idx, row in enumerate(raw_rows):
                 if not isinstance(row, Mapping):
@@ -1957,37 +2502,59 @@ class PipelineDraft:
                         f"pipeline {self.name!r}: {rs_name}[{idx}] has unknown field(s) "
                         f"{', '.join(extra)}; allowed: {', '.join(sorted(allowed_keys))}"
                     )
-                for kf in sorted(key_fields):
-                    kval = row_dict.get(kf)
-                    if kval is None or (isinstance(kval, str) and not kval):
+                row_loc = f"/{rs_name}/{idx}"
+                for kf in sorted(key_part_by_field):
+                    if kf not in row_dict or row_dict[kf] is None:
                         raise PipelineError(
                             f"pipeline {self.name!r}: {rs_name}[{idx}] is missing required key "
                             f"field {kf!r}"
                         )
-                for fname, fspec in field_by_name.items():
-                    if fname not in row_dict or row_dict[fname] is None:
-                        continue
-                    fval = row_dict[fname]
-                    if fspec.cardinality == "many":
-                        if not isinstance(fval, list):
-                            raise PipelineError(
-                                f"pipeline {self.name!r}: {rs_name}[{idx}].{fname} has "
-                                f"cardinality='many' and must be a list, got {type(fval).__name__}"
-                            )
-                        if fname in parsed_enums:
-                            bad_items = [
-                                item_v for item_v in fval if item_v not in parsed_enums[fname]
-                            ]
-                            if bad_items:
-                                raise PipelineError(
-                                    f"pipeline {self.name!r}: {rs_name}[{idx}].{fname} contains "
-                                    f"invalid enum value(s) {bad_items!r}; "
-                                    f"allowed: {', '.join(parsed_enums[fname])}"
-                                )
-                    elif fname in parsed_enums and fval not in parsed_enums[fname]:
+                    kval = row_dict[kf]
+                    if isinstance(kval, str) and not kval:
                         raise PipelineError(
-                            f"pipeline {self.name!r}: {rs_name}[{idx}].{fname} got invalid enum "
-                            f"value {fval!r}; allowed: {', '.join(parsed_enums[fname])}"
+                            f"pipeline {self.name!r}: {rs_name}[{idx}] is missing required key "
+                            f"field {kf!r}"
+                        )
+                    k_res = check_value(kval, key_types[kf], at=row_loc, field=kf)
+                    if isinstance(k_res, FieldInvalid):
+                        kp_spec = key_part_by_field[kf]
+                        prob = k_res.problem
+                        raise PipelineError(
+                            f"pipeline {self.name!r}: {rs_name}[{idx}].{prob.field or kf} failed "
+                            f"key contract {kp_spec.value_type!r} ({prob.code}: {prob.lexeme!r})"
+                        )
+                for fname in sorted(field_by_name):
+                    fspec = field_by_name[fname]
+                    spelling = row_contract_spellings[fname]
+                    is_optional = spelling.rstrip().endswith("?")
+                    ft = row_contract_types[fname]
+                    if fname not in row_dict:
+                        if is_optional:
+                            continue
+                        raise PipelineError(
+                            f"pipeline {self.name!r}: {rs_name}[{idx}] is missing required "
+                            f"emitted field {fname!r}"
+                        )
+                    fval = row_dict[fname]
+                    if fval is None:
+                        if is_optional:
+                            continue
+                        raise PipelineError(
+                            f"pipeline {self.name!r}: {rs_name}[{idx}].{fname} cannot be None "
+                            f"(required by row contract {spelling!r})"
+                        )
+                    if fspec.cardinality == "many" and not isinstance(fval, list):
+                        raise PipelineError(
+                            f"pipeline {self.name!r}: {rs_name}[{idx}].{fname} has "
+                            f"cardinality='many' and must be a list, got {type(fval).__name__}"
+                        )
+                    f_res = check_value(fval, ft, at=row_loc, field=fname)
+                    if isinstance(f_res, FieldInvalid):
+                        prob = f_res.problem
+                        raise PipelineError(
+                            f"pipeline {self.name!r}: {rs_name}[{idx}].{prob.field or fname} "
+                            f"failed row contract {spelling!r} "
+                            f"({prob.code}: {prob.lexeme!r})"
                         )
                 checked_rows.append(row_dict)
             normalized[rs_name] = checked_rows
