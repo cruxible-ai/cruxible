@@ -4807,6 +4807,13 @@ def review_proposal(
             if projection is not None:
                 observation["projection_coverage"] = projection
         resolved_id = client.resolve_proposal_selector(instance_id, proposal_id).proposal_id
+        extra_kwargs: dict[str, Any] = {}
+        if changes_limit is not None:
+            extra_kwargs["changes_limit"] = changes_limit
+        if not (detail or want_changes):
+            extra_kwargs["include_changes"] = False
+        if not (detail or want_blast_radius):
+            extra_kwargs["include_blast_radius"] = False
         return client.review_proposal(
             instance_id,
             resolved_id,
@@ -4824,11 +4831,9 @@ def review_proposal(
             item_reasons_after=item_reasons_after,
             item_reasons_limit=item_reasons_limit,
             changes_from=effective_changes_from,
-            **({} if changes_limit is None else {"changes_limit": changes_limit}),
             definitions_from=definitions_from,
             groups=grouped,
-            **({} if (detail or want_changes) else {"include_changes": False}),
-            **({} if (detail or want_blast_radius) else {"include_blast_radius": False}),
+            **extra_kwargs,
         )
 
     result = _server_call(

@@ -730,7 +730,12 @@ def review_change_lines(
         else item.citations
     )
     for citation in change_citations:
-        if cited_texts and citation.text is None and citation.text_ref in cited_texts:
+        if (
+            cited_texts
+            and citation.text is None
+            and citation.text_ref is not None
+            and citation.text_ref in cited_texts
+        ):
             citation = citation.model_copy(
                 update={"text": cited_texts[citation.text_ref], "text_ref": None}
             )

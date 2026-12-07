@@ -2352,6 +2352,7 @@ def observe_next_workspace_with_coverage(
                 if len(ordered_ids) > 1:
                     import inspect
 
+                    sig_params: Mapping[str, inspect.Parameter] = {}
                     try:
                         sig_params = inspect.signature(list_fn).parameters
                     except (TypeError, ValueError):

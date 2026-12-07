@@ -3735,37 +3735,40 @@ def _merge_staged_pipeline_definitions(
     other definitions reach the server unchanged.
     """
 
+    def _cc_name(item: CaptureContractInput) -> str:
+        cc = item.capture_contract
+        return cc.name if isinstance(cc, CaptureContractInputRecord) else cc.identity.name
+
     synth = pipeline._synthesize()
     auto_input_cc_names = {rec.name for rec in synth.input_capture_contracts_to_author}
     seen_sigs = {_definition_signature(item) for item in existing_defs}
     existing_ccs: dict[str, CaptureContractInput] = {
-        item.capture_contract.name: item
-        for item in existing_defs
-        if isinstance(item, CaptureContractInput)
+        _cc_name(item): item for item in existing_defs if isinstance(item, CaptureContractInput)
     }
     to_append: list[WriteDefinitionInput] = []
     for defn in new_defs:
         sig = _definition_signature(defn)
         if sig in seen_sigs:
             continue
-        if (
-            isinstance(defn, CaptureContractInput)
-            and defn.capture_contract.name in auto_input_cc_names
-            and defn.capture_contract.name in existing_ccs
-        ):
-            explicit = existing_ccs[defn.capture_contract.name].capture_contract
-            try:
-                lowered = lower_capture_contract_input(explicit, predecessor=None)
-            except (CaptureFormatError, ValidationError) as exc:
-                raise PipelineError(
-                    f"pipeline {pipeline.name!r}: staged CaptureContract "
-                    f"{explicit.name!r} is incompatible with file_input: {exc}"
-                ) from exc
-            _validate_file_input_capture_contract(pipeline.name, explicit.name, lowered)
-            continue
-        seen_sigs.add(sig)
         if isinstance(defn, CaptureContractInput):
-            existing_ccs[defn.capture_contract.name] = defn
+            defn_name = _cc_name(defn)
+            if defn_name in auto_input_cc_names and defn_name in existing_ccs:
+                explicit = existing_ccs[defn_name].capture_contract
+                lowered: CaptureContractAny
+                if isinstance(explicit, CaptureContractInputRecord):
+                    try:
+                        lowered = lower_capture_contract_input(explicit, predecessor=None)
+                    except (CaptureFormatError, ValidationError) as exc:
+                        raise PipelineError(
+                            f"pipeline {pipeline.name!r}: staged CaptureContract "
+                            f"{defn_name!r} is incompatible with file_input: {exc}"
+                        ) from exc
+                else:
+                    lowered = explicit
+                _validate_file_input_capture_contract(pipeline.name, defn_name, lowered)
+                continue
+            existing_ccs[defn_name] = defn
+        seen_sigs.add(sig)
         to_append.append(defn)
     return to_append
 

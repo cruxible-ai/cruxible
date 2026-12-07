@@ -5423,7 +5423,7 @@ class _Planner:
                 changed_map = dict(lowered_rebinds.changed_members)
                 staged_source_tree = changed_map
                 lazy_head_tree = ClaimVerdictReadContext(self.instance, self.head).tree
-                overlay_tree: Mapping[str, bytes] = ChainMap(changed_map, lazy_head_tree)
+                overlay_tree: Mapping[str, bytes] = ChainMap(changed_map, cast(Any, lazy_head_tree))
                 body_store = self.instance.body_store()
                 for cid, planned_rb in rebind_planned.items():
                     c_path = claim_path(cid)
