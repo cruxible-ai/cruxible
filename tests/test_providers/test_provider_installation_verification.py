@@ -482,7 +482,10 @@ def test_v4_reloaded_venv_symlink_preserves_pyvenv_sys_prefix(tmp_path: Path) ->
             [str(reloaded.interpreter_path), "-c", "import sys; print(sys.prefix)"],
             capture_output=True,
             text=True,
-            check=True,
+            check=False,
+        )
+        assert proc.returncode == 0, (
+            f"rc={proc.returncode}\nstdout={proc.stdout!r}\nstderr={proc.stderr!r}"
         )
         assert Path(proc.stdout.strip()).resolve() == venv_root.resolve()
     finally:

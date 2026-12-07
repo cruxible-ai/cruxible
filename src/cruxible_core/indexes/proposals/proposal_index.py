@@ -826,6 +826,7 @@ class ProposalIndex:
                         )
                         if after != before:
                             self._on_commit(before, after)
+                        if after != before or self._stamp != after:
                             marker.update(database_stamp=after)
                             self._write_marker(evidence.root, marker)
                             self._stamp = after
