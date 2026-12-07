@@ -1,7 +1,7 @@
 # Cruxible Python SDK
 
 Typed, governed state for `cruxible python SCRIPT` (static type-check: `cruxible python --check SCRIPT`).
-When searching bundled docs with `rg`, pipe to `| head -40` and skip `advanced-sdk.md` / `cli-reference.md` (780+ KB) unless you need low-level detail. Generated `.cruxible/schema.py` holds `Subject` classes, `*Patch` `TypedDict`s, and `*Row` `TypedDict`s for pipeline reducers (refresh via `cruxible stub --out .cruxible/schema.py` or `cx.stub()`).
+When searching bundled docs with `rg`, pipe to `| head -40` and skip `advanced-sdk.md` / `cli-reference.md` (780+ KB) unless you need low-level detail. Generated `.cruxible/schema.py` holds `Subject` classes, `*Patch` `TypedDict`s, and `*Row` `TypedDict`s for pipeline reducers (refresh file via `cruxible stub --out .cruxible/schema.py`; `cx.stub()` returns the source text).
 
 ## Defining a vocabulary
 
@@ -92,7 +92,7 @@ with cx.tx(because="Register pipeline", accept="never") as tx:
 ```
 
 - Multi-input / multi-target: pass `inputs={"feed": cx.file_input("feed", capture_contract="...", logical_source="...", path_param="archive"), "waivers": cx.state_input("waivers", model=Waiver, field="active")}` and `outputs=[Model.emit(cx, fields=...), ...]` (or `outputs={...}` or `fn=`). Reducers emit plain dicts (`list[T]` for `cardinality="many"`, including `[]`). `state_input(..., model=M, field="...")` always requires `field=`.
-- Publish standalone reducers with `cruxible provider publish FILE --pipeline NAME --yes --json [--offline ...]` (no `@derive`; `CaptureView` has `.json()`, `.text()`, `.raw_bytes()`). On succession, `tx.stage(pipe, line_name=..., mandate="settle"|"propose"|"none", renew_mandate=True)` carries Lines; `bind_line(name, max_authority="settle", parameters={...}, mandate="settle", expires="P30D")` creates a Line directly (`ChangeSetDraft.merge(d1, d2, ...)` combines drafts; `cx.line(name).renew_mandate(...).preview()` renews).
+- Publish standalone reducers with `cruxible provider publish FILE --pipeline NAME --yes --json [--offline ...]` (no `@derive`; `CaptureView` has `.json()`, `.text()`, `.raw_bytes()`). On succession, `tx.stage(pipe, line_name=..., mandate="settle"|"propose"|"none", renew_mandate=True)` carries Lines; `pipe.bind_line(name, max_authority="settle", parameters={...}, mandate="settle", expires="P30D")` returns a `ChangeSetDraft` (call `.submit()` or combine via `ChangeSetDraft.merge(d1, d2, ...)`; `cx.line(name).renew_mandate(...).preview()` renews).
 
 ## CLI quick reference
 

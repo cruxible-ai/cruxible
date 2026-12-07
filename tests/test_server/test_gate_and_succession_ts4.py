@@ -417,9 +417,33 @@ def test_single_tx_pipeline_succession_renews_settle_mandate_without_demotion(
             outputs=SeededAdvisory.emit(cx),
             description="Pipeline v5 multi-line scoping check.",
         )
-        # Passing parameters= with 2 carried lines and no line_name= refuses.
-        with pytest.raises(PipelineError, match="multiple carried lines"):
-            compile_pipeline_definitions(cx, pipe_v5, parameters={"env": "staging"})
+        # Passing overrides with 2 carried lines and no line_name= refuses (P2#3).
+        from cruxible_client.contracts.procedures.line_specs import LineFindings
+
+        for bad_kwargs in (
+            {"parameters": {"env": "staging"}},
+            {"mandate": "propose"},
+            {"expires": "P7D"},
+            {"bindings": {"reduce": "triage_prov/9.0.0#reduce"}},
+            {"findings": LineFindings()},
+        ):
+            with pytest.raises(PipelineError, match="multiple carried lines"):
+                compile_pipeline_definitions(cx, pipe_v5, **bad_kwargs)
+
+        # P2#3: targeted propose successor Mandate honors explicit expires= override.
+        _np, members_propose_exp = compile_pipeline_definitions(
+            cx,
+            pipe_v5,
+            line_name="sec.ingest.test",
+            mandate="propose",
+            expires="P45D",
+        )
+        m_prop_map = {
+            m.name: m for m in members_propose_exp if isinstance(m, ProcedureMandateInput)
+        }
+        assert m_prop_map["sec.ingest.test.mandate"].grants == "propose"
+        assert m_prop_map["sec.ingest.test.mandate"].expires == "P45D"
+        assert m_prop_map["sec.ingest.test.mandate"].valid_from is None
 
         # Targeting line_name="sec.ingest.test" applies overrides & mandate="none" ONLY to test.
         _n5, members_v5 = compile_pipeline_definitions(
@@ -537,6 +561,31 @@ def test_tx_stage_enforces_stale_preview_instance_binding_and_first_reg_options(
         tx_raw.add_definitions(*stale_defs)
         tx_raw.commit()
     assert race_exc.value.error_code == "cruxible.write.slot_changed"
+
+    # P2#1: _same_instance_session distinguishes Unix socket paths for same instance_id.
+    from cruxible_client.authoring.pipeline import _same_instance_session
+    from cruxible_client.transport.http import CruxibleClient
+
+    sock_a = tmp_path / "a.sock"
+    sock_b = tmp_path / "b.sock"
+    sub_dir = tmp_path / "sub"
+    sub_dir.mkdir()
+    cx_sock_a = object.__new__(Cruxible)
+    cx_sock_a._instance_id = "inst_same"  # noqa: SLF001
+    cx_sock_a._client = CruxibleClient(socket_path=sock_a)  # noqa: SLF001
+    cx_sock_b = object.__new__(Cruxible)
+    cx_sock_b._instance_id = "inst_same"  # noqa: SLF001
+    cx_sock_b._client = CruxibleClient(socket_path=sock_b)  # noqa: SLF001
+    cx_sock_a_rel = object.__new__(Cruxible)
+    cx_sock_a_rel._instance_id = "inst_same"  # noqa: SLF001
+    cx_sock_a_rel._client = CruxibleClient(socket_path=sub_dir / ".." / "a.sock")  # noqa: SLF001
+    try:
+        assert _same_instance_session(cx_sock_a, cx_sock_b) is False
+        assert _same_instance_session(cx_sock_a, cx_sock_a_rel) is True
+    finally:
+        cx_sock_a._client.close()  # noqa: SLF001
+        cx_sock_b._client.close()  # noqa: SLF001
+        cx_sock_a_rel._client.close()  # noqa: SLF001
 
 
 def test_automation_definition_concurrent_races_refuse(

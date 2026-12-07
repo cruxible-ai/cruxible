@@ -528,3 +528,166 @@ def test_pipeline_inference_module_isolation_and_stub_name_collisions(
     assert "Incident" in class_defs
     assert "IncidentRow" in class_defs
     assert "IncidentRow2" in class_defs
+
+
+def test_pipeline_inference_shadowing_lazy_mod_forwardref_predicates_and_json_rows(
+    playbill_http: tuple[TestClient, str, Path],
+    tmp_path: Path,
+) -> None:
+    """Astra R2 P1#3, P2#4, P2#5, and P2#6 regressions."""
+    import importlib.util
+    import sys
+    import types
+    from datetime import date
+    from typing import TypedDict
+
+    from cruxible_client.advanced import PipelineError
+
+    client, instance_id, _key = playbill_http
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    cx = _make_sdk(client, instance_id, ws)
+
+    class AlphaTicket(Subject):
+        kind = "r2alpha.ticket"
+        title: str
+
+    class BetaTicket(Subject):
+        kind = "r2beta.ticket"
+        title: str
+
+    class WorkItem(Subject):
+        kind = "r2.work"
+        details_summary: Annotated[str, Field(predicate="r2.work.details.summary")]
+        due_date: date | None = None
+
+    with cx.tx(because="Seed r2 pipeline ergonomics schemas") as seed:
+        seed.add_definitions(
+            CaptureContractInput(
+                kind="capture_contract",
+                capture_contract=CaptureContractInputRecord(
+                    name="r2.feed", shape="http_response", grade="observed"
+                ),
+            )
+        )
+        seed.schema(AlphaTicket, BetaTicket, WorkItem)
+
+    # Write generated .cruxible/schema.py so type-only `from schema import WorkItemRow` works.
+    schema_dir = ws / ".cruxible"
+    schema_dir.mkdir(parents=True, exist_ok=True)
+    (schema_dir / "schema.py").write_text(cx.stub(), encoding="utf-8")
+
+    alpha_mod = types.ModuleType("r2_alpha_mod")
+
+    class _AlphaRow(TypedDict):
+        id: str
+        title: str
+
+    _AlphaRow.__name__ = "TicketRow"
+    _AlphaRow.__module__ = "r2_alpha_mod"
+    AlphaTicket.__module__ = "r2_alpha_mod"
+    alpha_mod.__dict__["Ticket"] = AlphaTicket
+    alpha_mod.__dict__["TicketRow"] = _AlphaRow
+
+    beta_mod = types.ModuleType("r2_beta_mod")
+
+    class _BetaRow(TypedDict):
+        id: str
+        title: str
+
+    _BetaRow.__name__ = "TicketRow"
+    _BetaRow.__module__ = "r2_beta_mod"
+    BetaTicket.__module__ = "r2_beta_mod"
+    beta_mod.__dict__["Ticket"] = BetaTicket
+    beta_mod.__dict__["TicketRow"] = _BetaRow
+
+    lazy_calls: list[str] = []
+    lazy_mod = types.ModuleType("r2_lazy_mod")
+
+    def _boom_getattr(name: str) -> object:
+        lazy_calls.append(name)
+        raise RuntimeError(f"lazy __getattr__ called for {name}")
+
+    lazy_mod.__dict__["__getattr__"] = _boom_getattr
+
+    shadow_path = tmp_path / "r2_shadow.py"
+    shadow_path.write_text(
+        "from __future__ import annotations\n"
+        "from typing import TYPE_CHECKING, Any, TypedDict\n"
+        "from r2_beta_mod import TicketRow\n"
+        "class Results(TypedDict):\n"
+        "    tickets: list[TicketRow]\n"
+        "def multi_reduce(feed: Any) -> Results:\n"
+        "    return {'tickets': [{'id': 'b1', 'title': 'ok'}]}\n"
+        "def make_inner():\n"
+        "    if TYPE_CHECKING:\n"
+        "        from r2_alpha_mod import TicketRow\n"
+        "    def inner_reduce(feed: Any) -> list[TicketRow]:\n"
+        "        return [{'id': 'a1', 'title': 'ok'}]\n"
+        "    return inner_reduce\n"
+        "def make_lazy():\n"
+        "    if TYPE_CHECKING:\n"
+        "        from r2_lazy_mod import MissingRow\n"
+        "    def lazy_reduce(feed: Any) -> list[MissingRow]:\n"
+        "        return []\n"
+        "    return lazy_reduce\n"
+        "if TYPE_CHECKING:\n"
+        "    from schema import WorkRow\n"
+        "def work_reduce(feed: Any) -> list[WorkRow]:\n"
+        "    return [{'id': 'w1', 'details_summary': 'ok', 'due_date': '2026-11-01'}]\n",
+        encoding="utf-8",
+    )
+
+    feed = cx.file_input(
+        "feed", capture_contract="r2.feed", logical_source="r2.feed", path_param="archive"
+    )
+    sys.modules["r2_alpha_mod"] = alpha_mod
+    sys.modules["r2_beta_mod"] = beta_mod
+    sys.modules["r2_lazy_mod"] = lazy_mod
+    try:
+        spec = importlib.util.spec_from_file_location("r2_shadow_mod", shadow_path)
+        assert spec is not None and spec.loader is not None
+        smod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = smod
+        spec.loader.exec_module(smod)
+
+        # P1#3a: enclosing function TYPE_CHECKING import shadows module-level runtime import.
+        inner_pipe = cx.pipeline("r2.shadow_inner", fn=smod.make_inner(), inputs=[feed])
+        assert inner_pipe.outputs[0][1].subject_kind == "r2alpha.ticket"
+
+        # P1#3b: lazy module __getattr__ is never invoked during inference.
+        with pytest.raises(PipelineError, match="does not define 'MissingRow'"):
+            cx.pipeline("r2.lazy_mod", fn=smod.make_lazy(), inputs=[feed])
+        assert lazy_calls == []
+
+        # P2#4: module-level TypedDict with ForwardRef field annotation on Python 3.12.
+        multi_pipe = cx.pipeline("r2.multi_fwd", fn=smod.multi_reduce, inputs=[feed])
+        assert multi_pipe.outputs[0][0] == "tickets"
+        assert multi_pipe.outputs[0][1].subject_kind == "r2beta.ticket"
+
+        # P2#5: type-only import from on-disk .cruxible/schema.py preserves Field(predicate=...).
+        work_pipe = cx.pipeline("r2.work_pred", fn=smod.work_reduce, inputs=[feed])
+        by_rf = {f.row_field: f.predicate for f in work_pipe.outputs[0][1].fields}
+        assert by_rf["details_summary"] == "r2.work.details.summary"
+
+        # P2#6: pipe.test() rejects Python date objects, NaN floats, and non-str keys.
+        with pytest.raises(PipelineError, match="JSON-serializable"):
+            work_pipe.test(
+                lambda feed: [{"id": "w1", "details_summary": "ok", "due_date": date(2026, 11, 1)}],
+                feed={},
+            )
+        with pytest.raises(PipelineError, match="JSON-serializable"):
+            work_pipe.test(
+                lambda feed: [
+                    {"id": "w1", "details_summary": float("nan"), "due_date": "2026-11-01"}
+                ],
+                feed={},
+            )
+        with pytest.raises(PipelineError, match="string keys"):
+            work_pipe.test(lambda feed: [{1: "bad"}], feed={})
+        ok_rows, ok_verdict = work_pipe.test(feed={})
+        assert ok_verdict.status == "settled"
+        assert ok_rows["work"][0]["details_summary"] == "ok"
+    finally:
+        for mod_key in ("r2_alpha_mod", "r2_beta_mod", "r2_lazy_mod", "r2_shadow_mod"):
+            sys.modules.pop(mod_key, None)
