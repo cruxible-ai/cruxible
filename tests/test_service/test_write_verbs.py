@@ -2534,7 +2534,11 @@ def test_rebind_names_the_citation_when_none_of_that_file_is_held(
     )
     assert refusal.code == "cruxible.write.citation_not_held"
     assert len(refusal.candidates) == 1 and len(refusal.candidates[0]) == 12
-    assert refusal.repair == 'Name one of the listed citations with citation: "<ID>"'
+    assert refusal.repair == (
+        'Name one of the listed citations with citation: "<ID>"; to switch between a workspace '
+        "file and a snapshot (or a different source), use tx.update(..., cite=...) / set instead "
+        "of rebind."
+    )
 
 
 def test_an_indented_anchor_tells_equal_lines_at_different_depths_apart(

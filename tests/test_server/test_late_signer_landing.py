@@ -194,7 +194,7 @@ def test_a_byte_landing_the_head_refuses_publishes_nothing(
         headers=LATE,
     )
 
-    assert refused.status_code == 400, refused.text
+    assert refused.status_code == 409, refused.text
     assert refused.json()["context"]["recompile_reason"] == "evaluation_refused"
     assert instance.proposal_evidence().list_admissions() == admissions
     assert instance.proposal_evidence().read_withdrawal(document) is None

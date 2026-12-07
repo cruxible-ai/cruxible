@@ -172,7 +172,15 @@ def test_existing_capture_submits_through_real_proposal_and_retry_is_idempotent(
         "cruxible.authoring.existing_capture_already_associated"
     )
     assert retry.last_preflight is None
-    assert coordinator.submit(retry.intent_id, actor=actor) == repeated
+    retried = coordinator.submit(retry.intent_id, actor=actor)
+    expected = repeated.model_copy(
+        update={
+            "intent": repeated.intent.model_copy(
+                update={"last_preflight": None, "reference_expectations": None}
+            )
+        }
+    )
+    assert retried == expected
 
 
 def _self_asserted(contract: CaptureContract) -> CaptureContract:

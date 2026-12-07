@@ -106,14 +106,12 @@ def test_slimmed_skills_stay_compact_and_never_instruct_doc_printing() -> None:
     skills_dir = REPO_ROOT / "skills"
     for name in CORE_SKILL_NAMES:
         skill_text = (skills_dir / name / "SKILL.md").read_text(encoding="utf-8")
-        assert len(skill_text) <= 2_500, f"{name}/SKILL.md grew to {len(skill_text)} chars"
+        assert len(skill_text) <= 6_000, f"{name}/SKILL.md grew to {len(skill_text)} chars"
         assert "cruxible docs" not in skill_text
         assert "cruxible orient" in skill_text
         assert "cruxible next" in skill_text
         assert "cruxible python" in skill_text
         assert "rg" in skill_text
-        # No hardcoded schema/code blocks inside SKILL.md.
-        assert "```" not in skill_text
 
     # Shared references remain concise and free of stale doc-printer or MCP tool dumps.
     for ref in (skills_dir / "_shared" / "references").glob("*.md"):

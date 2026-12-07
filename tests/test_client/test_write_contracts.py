@@ -122,9 +122,10 @@ def test_one_slot_ref_names_a_subject_field_everywhere() -> None:
     """R11: one SlotRef, the write contract's, everywhere; no Procedure slot reference ships."""
 
     import cruxible_client
+    from cruxible_client import advanced
     from cruxible_client.authoring import sdk, sdk_types
 
-    assert cruxible_client.SlotRef is SlotRef
+    assert advanced.SlotRef is SlotRef
     assert sdk.SlotRef is SlotRef
     assert not hasattr(sdk_types, "SlotRef")
     assert not hasattr(sdk, "WriteSlotRef")

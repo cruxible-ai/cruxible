@@ -440,27 +440,27 @@ PAGES: dict[str, WorldBuilder] = {
 
 #: (doc, block line) -> why that block is not run.
 NOT_RUN: dict[tuple[str, int], str] = {
-    ("lines-and-automation.md", 70): (
-        "declarative cx.pipeline(...) example: its governed Source, CaptureContract and "
-        "QueryDefinition are not seeded in the car_parts page world"
-    ),
-    ("lines-and-automation.md", 112): (
-        "plain pipeline reducer: it imports `decline` from `cruxible-provider-runtime` 0.6.0, "
+    ("lines-and-automation.md", 87): (
+        "plain pipeline reducer: it imports `decline` from `cruxible-provider-runtime`, "
         "which runs inside the provider harness"
     ),
-    ("lines-and-automation.md", 150): (
-        "declarative pipe.bind_line(...) example: requires the accepted pipeline and published "
-        "provider build from the preceding steps"
+    ("lines-and-automation.md", 123): (
+        "declarative cx.pipeline(...) example: imports the generated `schema` stub and "
+        "`supplier_reducer` module from the preceding step"
     ),
-    ("lines-and-automation.md", 339): (
+    ("lines-and-automation.md", 178): (
+        "declarative pipe.bind_line(...) example: requires the accepted pipeline, generated "
+        "`schema` stub, and published provider build from the preceding steps"
+    ),
+    ("lines-and-automation.md", 370): (
         "the Procedure's shape: its slot, CaptureContract and row Contract are not accepted "
         "in the page world"
     ),
-    ("lines-and-automation.md", 1033): (
-        "a single-file provider: it imports `cruxible-provider-runtime` 0.6.0, which the "
+    ("lines-and-automation.md", 1064): (
+        "a single-file provider: it imports `cruxible-provider-runtime`, which the "
         "test environment does not pin, and runs only inside the provider harness"
     ),
-    ("cli-reference.md", 5099): (
+    ("cli-reference.md", 5102): (
         "a script `cruxible python --check` type-checks: it imports the generated "
         "`schema` stub, which exists only on the checker's path"
     ),

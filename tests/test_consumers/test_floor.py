@@ -722,11 +722,11 @@ def test_delivery_keeps_the_world_stub_current_rendering_only_on_vocabulary_chan
         return real(envelopes, **values)
 
     monkeypatch.setattr(floor, "render_vocabulary_stub", counted)
-    stub = workspace / ".cruxible" / "world.pyi"
+    stub = workspace / ".cruxible" / "schema.py"
 
     refresh_floor(instance, instance_id)
     first = stub.read_text(encoding="utf-8")
-    assert first.startswith("# playbill-world-stub-v2:")
+    assert first.startswith("# cruxible-schema-v1") or "cruxible-schema-v1" in first.splitlines()[0]
     ast.parse(first)
     assert len(renders) == 1
 

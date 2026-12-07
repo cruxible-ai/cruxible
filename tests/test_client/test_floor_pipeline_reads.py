@@ -220,7 +220,8 @@ def test_git_info_fifo_swap_refuses_or_persists_through_the_held_descriptor(
             assert call_with_fifo_timeout(info, write)[1].status == "written"
             assert (held / "exclude").read_bytes() == (
                 old_bytes
-                + b"/.cruxible/coverage.json\n/.cruxible/identity.json\n/.cruxible/world.pyi\n"
+                + b"/.cruxible/coverage.json\n/.cruxible/identity.json\n"
+                + b"/.cruxible/world.pyi\n/.cruxible/schema.py\n"
                 + b"/.cruxible/files.local.yaml\n/.cruxible/files.yaml.lock\n"
                 + b"/.cruxible/floor-index.cache.json\n"
             )

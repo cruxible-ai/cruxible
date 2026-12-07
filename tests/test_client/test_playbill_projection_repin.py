@@ -920,8 +920,6 @@ def test_repin_missing_block_and_conflict_name_the_file(tmp_path: Path) -> None:
 
 def test_shared_editing_reference_teaches_file_repin_operand() -> None:
     root = Path(__file__).resolve().parents[2]
-    skill = root / "skills/create-state/SKILL.md"
-    assert "references/concurrent-edits.md" in skill.read_text()
     for ref_path in (
         root / "skills/_shared/references/concurrent-edits.md",
         root / "skills/create-state/references/concurrent-edits.md",

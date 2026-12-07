@@ -270,7 +270,7 @@ def test_first_run_from_an_empty_folder_needs_no_git_and_no_flags(
     coverage = json.loads(coverage_path.read_text(encoding="utf-8"))
     instance_id = coverage["instance_id"]
     assert coverage["server_socket"] == str(socket)
-    assert (folder / ".cruxible" / "world.pyi").is_file()
+    assert (folder / ".cruxible" / "schema.py").is_file()
     assert "Workspace refs: not_git" in initialized.stdout
     assert LEDGER_MIRROR_OFF in initialized.stdout
     assert not (folder / ".git").exists()

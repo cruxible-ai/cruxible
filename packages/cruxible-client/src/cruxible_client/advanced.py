@@ -10,7 +10,15 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    pass
+    from cruxible_client.contracts.write import (
+        FileEvidence as FileEvidence,
+    )
+    from cruxible_client.contracts.write import (
+        SlotRef as SlotRef,
+    )
+    from cruxible_client.contracts.write import (
+        SnapshotEvidence as SnapshotEvidence,
+    )
 
 _EXPORTS: dict[str, tuple[str, str]] = {
     "AbsentSubject": ("cruxible_client.authoring.sdk_types", "AbsentSubject"),
