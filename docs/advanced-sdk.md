@@ -1612,7 +1612,7 @@ pipeline(
 ) -> PipelineDraft
 ```
 
-Builds a declarative single-target or multi-target pipeline anchored on typed targets (`Model.emit(cx, ...)`, `w.<kind>.emit(...)`, or inferred from `fn=` return annotations including `*Row` `TypedDict`s) and typed inputs (`cx.file_input(...)`, `cx.source_input(...)`, `cx.state_input(...)`). Synthesizes row Contracts, a derived CaptureContract, wrapper Contracts, a pure Capability, an optional refusal Contract, additive ClaimType evidence admission rules, and a Procedure graph pinned at one accepted coordinate. Call `.test(**inputs)`, `.preview()`, `.submit()`, `.publish_provider(file)`, and `.bind_line(...)` on the returned `PipelineDraft`, or stage registration/succession atomically inside `cx.tx(...)` via `tx.stage(pipe, ...)`.
+Builds a declarative single-target or multi-target pipeline anchored on typed targets (`Model.emit(cx, ...)`, `w.<kind>.emit(...)`, or inferred without `eval()` from `fn=` `*Row` `TypedDict` return annotations) and typed inputs (`cx.file_input(...)`, `cx.source_input(...)`, `cx.state_input(...)`). Synthesizes row Contracts, a derived CaptureContract, wrapper Contracts, a pure Capability, an optional refusal Contract, additive ClaimType evidence admission rules, and a Procedure graph pinned at one accepted coordinate. Call `.test(**inputs)`, `.preview()`, `.submit()`, `.publish_provider(file)`, and `.bind_line(...)` on the returned `PipelineDraft`, or stage registration/succession atomically inside `cx.tx(...)` via `tx.stage(pipe, ...)`.
 
 <a id="api-cruxible-file-input"></a>
 
@@ -3308,9 +3308,9 @@ Opens an atomic transaction context manager that submits staged definitions, Cla
 
 ### `Cruxible.stub`
 
-`stub(*, out: str | Path | None = None) -> str`
+`stub() -> str`
 
-Generates plain typed `Subject` subclasses, `*Patch` `TypedDict`s, and `*Row` `TypedDict`s for the accepted vocabulary (`.cruxible/schema.py`).
+Returns the rendered `.cruxible/schema.py` source text containing plain typed `Subject` subclasses, `*Patch` `TypedDict`s, and `*Row` `TypedDict`s for the accepted vocabulary (use `cruxible stub --out .cruxible/schema.py` to write from the CLI).
 
 ### `Cruxible.list`
 
@@ -3376,7 +3376,7 @@ Reads live `ClaimView` records for a Subject card at its exact coordinate via `r
 
 ### `Tx.stage`
 
-`stage(pipeline: Any, *, bindings=None, provider=None, operation=None, parameters=None, mandate=None, expires=None, schedule=None, carry_lines=True, renew_mandate=True, line_name=None, mandate_name=None, trigger_name=None, findings=None) -> Tx` - register or succeed a `PipelineDraft` (with optional single-proposal `settle` Mandate renewal when `renew_mandate=True`, `T-S4`).
+`stage(pipeline: Any, *, bindings=None, provider=None, operation=None, parameters=None, mandate=None, expires=None, schedule=None, carry_lines=True, renew_mandate=True, line_name=None, mandate_name=None, trigger_name=None, findings=None) -> Tx` - register or succeed a `PipelineDraft` (enforcing originating-instance binding and stale-preview checks at both `stage()` and `commit()`). On first registration, omitting Line options registers only the Procedure; passing Line/Mandate/Trigger options requires `provider=` or `bindings=`. On succession, `renew_mandate=True` renews `settle` Mandates in one proposal (`T-S4`), `mandate="none"` retires active Mandates, and `line_name=` scopes overrides to one carried Line.
 
 ### `Tx.note`
 

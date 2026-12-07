@@ -5312,9 +5312,9 @@ class _Planner:
     ) -> None:
         from cruxible_client.contracts.authoring.models import ClaimTypeSuccessionMember
         from cruxible_client.contracts.repin import MAX_REPIN_CHANGES, RepinRequest
+        from cruxible_core.authoring.lowering import _based_on_of
         from cruxible_core.service.authoring.repin import (
             RepinNeedsWorkspaceError,
-            _based_on_of,
             _subject_ref_of,
             build_repin_member,
             plan_repins_for_write,

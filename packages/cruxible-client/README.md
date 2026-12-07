@@ -42,11 +42,12 @@ with Cruxible.connect() as cx:
             cite=[cite("docs/adr.md#mfa"), cite("feeds/tick_01.json", whole=True)],
             based_on=["mitigation/m1#active"],
         )
-        tx.update(Mitigation, mit, active=False, cite=cite("/abs/external/packet.md"))
         tx.note("docs/notes.md", heading="Check", under="Notes", text="Verified.", about=[dec])
         tx.rebind("CLM-...", cite=cite("src/app.py:20-30"))  # batch rebinds in one tx
         tx.repin(all_stale=True)                           # batch stale repins in the same tx
         tx.retire(Decision, "old-d0", reason="superseded")
+    with cx.tx(because="Disable m1 after packet review") as tx2:  # separate tx avoids slot_set_twice
+        tx2.update(Mitigation, mit, active=False, cite=cite("/abs/external/packet.md"))
 ```
 
 - `tx.put(record, *, cite=None, based_on=None, role=None) -> Ref[S]`; `tx.update(Model, subject_id, patch=None, /, *, cite=None, based_on=None, role=None, **fields) -> Ref[S]` (partial patch: only supplied fields change); `tx.rebind(target, *, cite=None, file=None, section=None, snapshot=None, capture=None, citation=None) -> Tx`; `tx.repin(targets=None, *, all_stale=False, from_upstream=None, allow_value_changed=False) -> Tx`; `tx.stage(pipe, ...) -> Tx`; dynamic: `tx.put_raw(...)`, `tx.update_raw(...)`.
@@ -75,27 +76,23 @@ Fields with 2+ contending live Claims raise `ContendedClaimError` on attribute a
 ## Deterministic pipelines (`cx.pipeline`) and `tx.stage`
 
 ```python
+from schema import DecisionRow  # or guard under `if TYPE_CHECKING:` with future annotations
 from cruxible_provider_runtime import decline  # plain reducer; do NOT decorate with @derive
 
-def check_mfa(scan) -> list[DecisionRow]:  # or return a TypedDict of list[*Row] for multi-target
+def check_mfa(scan) -> list[DecisionRow]:  # multi-target: TypedDict of list[*Row]
     data = scan.json() if hasattr(scan, "json") else scan
     if data.get("ambiguous"):
         raise decline("ambiguous_scan", "Manual review required")
-    return [{"id": data["id"], "status": "active", "summary": "MFA verified"}]
+    return [{"id": data["id"], "status": "active", "summary": "MFA verified", "scan_ok": True, "depends_on": [], "review_by": "2027-01-01"}]
 
-pipe = cx.pipeline(
-    "sec.check_mfa",
-    inputs={"scan": cx.source_input("scan", capture_contract="sec.raw_scan")},
-    fn=check_mfa,  # infers outputs from return type & validates parameter names
-    refusals={"ambiguous_scan": "Manual review required"},
-)
-rows, verdict = pipe.test(scan={"id": "d1", "ambiguous": False})  # local dry check -> GateOutcome
-with cx.tx(because="Register or succeed pipeline", accept="never") as tx:
-    tx.stage(pipe, mandate="settle", expires="P30D", renew_mandate=True)
+pipe = cx.pipeline("sec.check_mfa", inputs={"scan": cx.source_input("scan", capture_contract="sec.raw_scan")}, fn=check_mfa, refusals={"ambiguous_scan": "Manual review required"})
+rows, verdict = pipe.test(scan={"id": "d1", "ambiguous": False})  # checks row contract -> GateOutcome
+with cx.tx(because="Register pipeline", accept="never") as tx:
+    tx.stage(pipe)  # add provider="pkg/1.0.0", mandate="settle", expires="P30D" to bind Line+Mandate
 ```
 
-- Multi-input / multi-target: pass `inputs={"feed": cx.file_input("feed", capture_contract="...", logical_source="...", path_param="archive"), "waivers": cx.state_input("waivers", model=Waiver, field="active")}` and `outputs=[Model.emit(cx, fields=...), ...]` (or `outputs={...}` or `fn=`). Reducers emit `list[T]` directly for `cardinality="many"` fields (including `[]`). `state_input(..., model=M, field="...")` always takes an explicit `field=`.
-- Publish standalone reducer modules with `cruxible provider publish FILE --pipeline NAME --yes --json [--offline ...]` (do not decorate `--pipeline` reducers with `@derive`; `CaptureView` provides `.json()`, `.text()`, `.raw_bytes()`). Or bind Lines outside `tx.stage` via `pipe.bind_line(name, parameters={...}, mandate="settle", expires="P30D")`; merge drafts with `ChangeSetDraft.merge(d1, d2, ...)`. Renew mandates with `cx.line(name).renew_mandate(...).preview()`.
+- Multi-input / multi-target: pass `inputs={"feed": cx.file_input("feed", capture_contract="...", logical_source="...", path_param="archive"), "waivers": cx.state_input("waivers", model=Waiver, field="active")}` and `outputs=[Model.emit(cx, fields=...), ...]` (or `outputs={...}` or `fn=`). Reducers emit plain dicts (`list[T]` for `cardinality="many"`, including `[]`). `state_input(..., model=M, field="...")` always requires `field=`.
+- Publish standalone reducers with `cruxible provider publish FILE --pipeline NAME --yes --json [--offline ...]` (no `@derive`; `CaptureView` has `.json()`, `.text()`, `.raw_bytes()`). On succession, `tx.stage(pipe, line_name=..., mandate="settle"|"propose"|"none", renew_mandate=True)` carries Lines; `bind_line(name, max_authority="settle", parameters={...}, mandate="settle", expires="P30D")` creates a Line directly (`ChangeSetDraft.merge(d1, d2, ...)` combines drafts; `cx.line(name).renew_mandate(...).preview()` renews).
 
 ## CLI quick reference
 
@@ -107,10 +104,11 @@ cruxible query KIND [--limit N] [--json]               # list Subjects of a kind
 cruxible source add|register|ingest|list               # manage workspace & snapshot sources
 cruxible principal add NAME --key-dir DIR | list       # create / list signing principals
 cruxible proposal list [--all|--status open|settled|all]  # defaults to open only
-cruxible proposal review ID [--json] [--include-changes]  # compact diff (avoid --detail --json)
+cruxible proposal review ID [--json] [--include-changes]  # paged diff (--changes-from N)
 cruxible proposal approve ID --signer-id reviewer --key PATH  # independent reviewer signature
 cruxible proposal withdraw ID --reason TEXT            # close an unneeded proposal
-cruxible line list|run NAME [--json]                   # list or execute bound Lines
+cruxible line list [--json]                            # list bound Lines
+cruxible line run NAME [--json]                        # execute a bound Line
 cruxible procedure run NAME '{}' [--json]              # accepts file path, '-', or inline JSON
 cruxible repin ... | cruxible rebind ...               # refresh stale pins / drifted cites
 ```

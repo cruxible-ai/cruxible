@@ -822,7 +822,7 @@ def _resolve_row_from_module_obj(
     label: str,
 ) -> _ResolvedRowTarget:
     obj = getattr(mod_obj, symbol, None)
-    if _is_subject_type(obj):
+    if _is_subject_type(obj) and isinstance(obj, type):
         raise _reject_subject_return(obj.__name__, label=label)
     if isinstance(obj, type) and is_typeddict(obj):
         td_name = obj.__name__
@@ -880,7 +880,7 @@ def _resolve_runtime_row_object(
     scope: Mapping[str, Any],
     label: str,
 ) -> _ResolvedRowTarget:
-    if _is_subject_type(obj):
+    if _is_subject_type(obj) and isinstance(obj, type):
         raise _reject_subject_return(obj.__name__, label=label)
     if isinstance(obj, type) and is_typeddict(obj):
         td_name = obj.__name__
@@ -1285,7 +1285,7 @@ def _infer_outputs_from_fn(
                     )
                 return mapped_ast
             else:
-                if _is_subject_type(runtime_obj):
+                if _is_subject_type(runtime_obj) and isinstance(runtime_obj, type):
                     raise _reject_subject_return(runtime_obj.__name__, label=label)
                 raise PipelineError(
                     f"{label}: pipeline reducers must return list[ModelRow] (single target) or "
@@ -1498,6 +1498,7 @@ class PipelineDraft:
         self.inputs = _normalize_inputs(inputs)
         if fn is not None:
             _validate_reducer_signature(fn, name=self.name, inputs=self.inputs)
+        resolved_outputs: PipelineTarget | Sequence[PipelineTarget] | Mapping[str, PipelineTarget]
         if outputs is None:
             if fn is None:
                 raise PipelineError(

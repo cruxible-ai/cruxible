@@ -5039,13 +5039,14 @@ baseline to the new head; `next` names a file behind accepted state as
 cruxible stub [--out PATH]
 ~~~
 
-Writes a `.pyi` typing this instance's accepted vocabulary -- its Subject
-kinds, every predicate, and each enum member a literal schema names -- so an
-editor and a model complete the real vocabulary instead of `Any`. Subjects are
-typed by kind (`world.<kind>["<id>"]`, iteration, `in`), never one attribute
-per Subject, so the stub depends on the vocabulary alone: it does not grow with
-the data and changes only when a ClaimType does. Without `--out` the stub goes
-to standard output.
+Writes a compact runnable `schema.py` Python module typing this instance's accepted
+vocabulary -- plain `Subject` subclasses, `*Patch` `TypedDict`s for partial `tx.update`
+calls, and `*Row` `TypedDict`s for pipeline reducers, covering each Subject kind,
+predicate, and enum literal (distinct from the low-level World `.pyi` stub used with
+`cx.world()`). Kinds are typed at the schema level, never one attribute per Subject,
+so the generated module depends on the vocabulary alone: it does not grow with the
+data and changes only when a SubjectKind or ClaimType does. Without `--out` the
+module source goes to standard output.
 
 The stub names in a header comment the digest of the vocabulary it types, and
 is byte-identical for that vocabulary, so a regenerated stub shows the
