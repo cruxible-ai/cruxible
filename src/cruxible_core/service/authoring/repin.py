@@ -2896,8 +2896,7 @@ def plan_repin_for_write(
                 first_blocked.repair
                 if first_blocked is not None
                 else (
-                    "Supply a scoped workspace_observation covering the required workspace "
-                    "sources."
+                    "Supply a scoped workspace_observation covering the required workspace sources."
                 )
             ),
             change=change_index,

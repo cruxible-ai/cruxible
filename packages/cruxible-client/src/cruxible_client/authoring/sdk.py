@@ -317,6 +317,7 @@ from cruxible_client.contracts.write import (
     FileEvidence,
     NoneValue,
     RebindChange,
+    RepinChange,
     ReplaceSection,
     RetireChange,
     RetireRequest,
@@ -3203,6 +3204,14 @@ class WriteBatch:
             if isinstance(item, RebindChange) and item.from_capture is not None
             else f"{item.op} {item.target}"
             if isinstance(item, RetireChange | RebindChange)
+            else (
+                "repin all_stale"
+                if item.all_stale
+                else f"repin from {item.from_upstream}"
+                if item.from_upstream is not None
+                else f"repin {', '.join(item.targets)}"
+            )
+            if isinstance(item, RepinChange)
             else f"create {item.subject_kind} as {item.label}"
             if isinstance(item, CreateChange)
             else f"about {item.ref or item.file + '#' + '/'.join(item.section)}"

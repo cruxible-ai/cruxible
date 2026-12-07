@@ -1247,7 +1247,7 @@ class Tx:
                 and isinstance(targets[0], Ref)
                 and isinstance(targets[1], str)
             )
-            or isinstance(getattr(targets, "claim", None), str)
+            or not isinstance(targets, Sequence)
         ):
             norm_targets = (_norm_target(targets),)
         else:
