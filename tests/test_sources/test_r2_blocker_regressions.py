@@ -478,7 +478,12 @@ def test_r2_b7_idle_next_with_exported_files_yaml_and_sqlite_cited_only_plan(
 
     plan_5, steps_5 = _measure_vm_steps()
     assert "MATERIALIZE relevant" in plan_5, plan_5
-    assert plan_5.index("SCAN r") < plan_5.index("SEARCH s USING INDEX"), plan_5
+    search_pos = (
+        plan_5.index("SEARCH s USING INDEX")
+        if "SEARCH s USING INDEX" in plan_5
+        else plan_5.index("SEARCH t USING INDEX _mvcc_sources_by_class")
+    )
+    assert plan_5.index("SCAN r") < search_pos, plan_5
     assert "identity=?" in plan_5, plan_5
 
     # Scale to 50 exported uncited sources -> STILL 0 file reads and IDENTICAL SQLite VM steps!

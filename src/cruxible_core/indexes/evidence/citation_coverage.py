@@ -214,7 +214,8 @@ def coverage_rows(
             if version == 2:
                 trust = trust_of(str(capture["contract_digest"]))
             for use in reader._rows(
-                "SELECT u.*,c.path FROM citation_uses u JOIN claims c ON c.identity=u.owner_key "
+                "SELECT u.*,c.path FROM citation_uses u INDEXED BY citations_by_capture "
+                "CROSS JOIN claims c ON c.identity=u.owner_key "
                 "WHERE u.capture_digest=? AND u.owner_kind='Claim' AND c.lifecycle='live' "
                 "ORDER BY c.path,u.use_key",
                 (digest,),

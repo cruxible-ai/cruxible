@@ -216,10 +216,10 @@ def test_exact_version_survives_successor_and_projection_rebuild(tmp_path: Path)
     old_verdict = service_evaluate_playbill_claim_verdict(
         instance, claim_identity=claim_id, evaluation_time=RECORDED_AT
     )
-    from cruxible_core.indexes.typed_sqlite import logical_export
+    from cruxible_core.indexes.sqlite import canonical_logical_export
 
     with instance.bind_accepted_projection(attested) as projection:
-        incremental_rows = logical_export(projection.typed.connection)
+        incremental_rows = canonical_logical_export(projection.typed.connection)
     # Rebuild from Git at the attested revision, before moving the head. That
     # rebuilt snapshot must remain usable after a later Claim correction.
     assert not instance.claim_attestation_evidence_store().events()
@@ -229,7 +229,7 @@ def test_exact_version_survives_successor_and_projection_rebuild(tmp_path: Path)
     instance = PlaybillInstance.open(instance.root, trust_root=instance.trust_root)
     assert instance.accepted_coordinate() == attested
     with instance.bind_accepted_projection(attested) as projection:
-        assert logical_export(projection.typed.connection) == incremental_rows
+        assert canonical_logical_export(projection.typed.connection) == incremental_rows
     claim_file = claim_path(claim_id)
     prior = parse_claim(tree[claim_file], path=claim_file)
     successor = prior.model_copy(

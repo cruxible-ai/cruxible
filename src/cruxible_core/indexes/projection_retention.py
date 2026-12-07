@@ -171,9 +171,16 @@ def evict_or_wait(
         except ProjectionIntegrityError:
             manifest = None
         if manifest is not None and isinstance(manifest.pieces[0], MVCCProjectionPiece):
-            return evict_mvcc_generation(
+            try:
+                manifest_size = manifest_path.stat().st_size
+            except OSError:
+                manifest_size = 0
+            mvcc_outcome = evict_mvcc_generation(
                 directory, manifest_name, sequence, mvcc_gen=manifest.pieces[0].mvcc_gen
             )
+            if mvcc_outcome == "evicted" and freed is not None and manifest_size > 0:
+                freed.append(manifest_size)
+            return mvcc_outcome
     elif has_mvcc_database(directory):
         orphaned_gen = (
             mvcc_gen

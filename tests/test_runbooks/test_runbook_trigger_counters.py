@@ -21,7 +21,6 @@ Two layers:
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -423,15 +422,12 @@ def test_warm_counters_match_a_full_reference_and_a_cold_rebuild_over_a_mixed_hi
     with instance.bind_accepted_projection(head) as warm:
         warm_counters = _counter_state(warm.typed.connection)
     directory = instance.root / "projections"
-    manifest = next(
-        path
-        for path in directory.glob("projection-*.json")
-        if json.loads(path.read_bytes())["git_oid"] == head.git_oid
-    )
-    data = json.loads(manifest.read_bytes())
-    piece = directory / data["pieces"][0]["name"]
-    manifest.unlink()
-    piece.unlink()
+    for manifest_path in directory.glob("projection-*.json"):
+        manifest_path.unlink()
+    for db_file in directory.glob("projection.sqlite3*"):
+        db_file.unlink()
+    for legacy_piece in directory.glob("*.sqlite3"):
+        legacy_piece.unlink()
     reopened = PlaybillInstance.open(instance.root, trust_root=instance.trust_root)
     assert reopened.accepted_coordinate() == head
     with reopened.bind_accepted_projection(head) as rebuilt:

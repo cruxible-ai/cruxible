@@ -135,5 +135,8 @@ def test_a_page_seeks_the_object_index_and_reads_only_its_rows(
             "EXPLAIN QUERY PLAN " + INCOMING_PAGE_SQL, (f"subjects/{_TARGET}.json", "", 3)
         ).fetchall()
     details = " ".join(str(row[-1]) for row in plan)
-    assert "USING INDEX claims_by_object_subject (object_path=? AND identity>?)" in details, details
+    assert (
+        "USING INDEX claims_by_object_subject (object_path=? AND identity>?)" in details
+        or "USING INDEX _mvcc_claims_by_object_subject (object_path=? AND identity>?)" in details
+    ), details
     assert "TEMP B-TREE" not in details, details

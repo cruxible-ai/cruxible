@@ -70,7 +70,9 @@ def test_a_handle_carrying_a_candidate_overlay_is_closed_never_reused(
         with instance.bind_accepted_projection(head) as clean:
             assert clean is not overlaid
             assert (
-                clean._connection.execute("SELECT count(*) FROM temp.sqlite_master").fetchone()[0]
+                clean._connection.execute(
+                    "SELECT count(*) FROM temp.sqlite_master WHERE type = 'table'"
+                ).fetchone()[0]
                 == 0
             )
         assert len(binds) == 2

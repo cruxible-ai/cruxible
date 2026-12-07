@@ -102,7 +102,6 @@ _DICT_INTERNED_COLUMNS: Mapping[str, frozenset[str]] = {
             "subject_selector_scheme",
             "predicate",
             "role",
-            "object_path",
             "object_selector_scheme",
             "shell_context_digest",
         }
@@ -138,9 +137,7 @@ _DICT_INTERNED_COLUMNS: Mapping[str, frozenset[str]] = {
     "citation_uses": frozenset({"capture_digest"}),
     "citation_group_members": frozenset({"group_key"}),
     "backlinks": frozenset({"source_id", "cited_digest", "capture_digest", "claim_subject"}),
-    "live_file_citations": frozenset(
-        {"logical_source_id", "capture_digest", "subject_path", "commitment_digest"}
-    ),
+    "live_file_citations": frozenset({"logical_source_id", "subject_path", "commitment_digest"}),
     "claim_units": frozenset({"subject_path", "predicate", "object_path"}),
     "attestations": frozenset(
         {
