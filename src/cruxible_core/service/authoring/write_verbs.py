@@ -928,6 +928,8 @@ class _Plan:
     definition_members: list[AuthoringChangeSetMember] = field(default_factory=list)
     #: Active repin planners created during this write (reused during lowering).
     repin_planners: list[Any] = field(default_factory=list)
+    #: True when repin planning resolved same-write citation-only rebinds in dry-run CAS.
+    uses_staged_rebinds: bool = False
     #: Automation definition (label, path) pairs authored in this write for race guards.
     automation_definition_paths: list[tuple[str, str]] = field(default_factory=list)
     #: Procedure names that already existed at ``read_at`` (pinned via reference expectations).
@@ -943,12 +945,18 @@ class _Planner:
         read_at: AcceptedProjectionCoordinate,
         request: WriteRequest,
         request_id: str | None = None,
+        actor: Any | None = None,
+        timestamp: str | None = None,
+        operation: str | None = None,
     ) -> None:
         self.instance = instance
         self.head = head
         self.read_at = read_at
         self.request = request
         self._request_id = request_id
+        self._actor = actor
+        self._timestamp = timestamp
+        self._operation = operation
         self.vocabulary: QueryVocabulary = load_query_vocabulary(instance, head)
         self.plan = _Plan()
         self._subject_exists: dict[str, bool] = {}
@@ -5212,6 +5220,8 @@ class _Planner:
         slots: dict[tuple[str, str], int] = {}
         non_repin_touched_claims: set[str] = set()
         non_repin_touched_slots: set[tuple[str, str, str | None]] = set()
+        all_touched_slots: set[tuple[str, str, str | None]] = set()
+        rebind_planned: dict[str, _Planned] = {}
         repin_entries: list[tuple[int, RepinChange]] = []
         for index, change in order:
             if isinstance(change, RepinChange):
@@ -5228,6 +5238,14 @@ class _Planner:
                 planned = self.about_change(index, change)
             else:
                 planned = self.claim_change(index, change)
+            is_pure_rebind = (
+                isinstance(change, RebindChange)
+                and planned.revises is not None
+                and planned.retires is None
+                and not planned.retires_also
+                and isinstance(planned.member, ClaimAuthoringPayload)
+                and bool(planned.member.replaces_citations)
+            )
             for claim in (planned.retires, planned.revises, *planned.retires_also):
                 if claim is None:
                     continue
@@ -5239,20 +5257,31 @@ class _Planner:
                         repair="Keep one change per Claim in a write",
                     )
                 touched[claim] = index
-                non_repin_touched_claims.add(claim)
+                if is_pure_rebind and claim == planned.revises:
+                    rebind_planned[claim] = planned
+                else:
+                    non_repin_touched_claims.add(claim)
             if planned.pin is not None and (
                 planned.member is not None or planned.retires is not None
             ):
-                non_repin_touched_slots.add(
-                    (planned.pin.subject_path, planned.pin.predicate, planned.pin.qualifier)
+                pin_slot = (
+                    planned.pin.subject_path,
+                    planned.pin.predicate,
+                    planned.pin.qualifier,
                 )
+                all_touched_slots.add(pin_slot)
+                if not is_pure_rebind:
+                    non_repin_touched_slots.add(pin_slot)
             if planned.slot is not None and planned.member is not None:
                 slot_qual = (
                     planned.member.statement.qualifier
                     if isinstance(planned.member, ClaimAuthoringPayload)
                     else None
                 )
-                non_repin_touched_slots.add((planned.slot[0], planned.slot[1], slot_qual))
+                member_slot = (planned.slot[0], planned.slot[1], slot_qual)
+                all_touched_slots.add(member_slot)
+                if not is_pure_rebind:
+                    non_repin_touched_slots.add(member_slot)
             if isinstance(change, SetChange) and planned.slot is not None:
                 if planned.slot in slots:
                     subject = planned.outcome["subject"]
@@ -5278,6 +5307,8 @@ class _Planner:
                 touched=touched,
                 non_repin_touched_claims=non_repin_touched_claims,
                 non_repin_touched_slots=non_repin_touched_slots,
+                all_touched_slots=all_touched_slots,
+                rebind_planned=rebind_planned,
             )
         self.plan.changes.sort(key=lambda item: item.index)
         self.resolve_based_on()
@@ -5291,16 +5322,29 @@ class _Planner:
         touched: dict[str, int],
         non_repin_touched_claims: set[str],
         non_repin_touched_slots: set[tuple[str, str, str | None]],
+        all_touched_slots: set[tuple[str, str, str | None]],
+        rebind_planned: Mapping[str, _Planned],
     ) -> None:
+        from collections import ChainMap
+        from contextlib import ExitStack
+
         from cruxible_client.contracts.authoring.models import ClaimTypeSuccessionMember
         from cruxible_client.contracts.repin import MAX_REPIN_CHANGES, RepinRequest
-        from cruxible_core.authoring.lowering import _based_on_of
+        from cruxible_core.authoring.lowering import (
+            AuthoringLoweringError,
+            _based_on_of,
+            lower_authoring,
+        )
         from cruxible_core.service.authoring.repin import (
             RepinNeedsWorkspaceError,
+            _check_staged_citation_only_rebind,
             _subject_ref_of,
             build_repin_member,
             plan_repins_for_write,
         )
+        from cruxible_core.service.evidence.evidence import ClaimVerdictReadContext
+        from cruxible_core.storage.cas import dry_run_bodies
+        from cruxible_core.storage.read_positions import read_request
 
         evaluation_time = utc_now()
         request_entries = tuple(
@@ -5323,26 +5367,138 @@ class _Planner:
             )
             for change_index, change in repin_entries
         )
-        planner, rplan, required_ws, ws_refusal = plan_repins_for_write(
-            self.instance,
-            head=self.head,
-            read_at=self.read_at,
-            evaluation_time=evaluation_time,
-            entries=request_entries,
-            request_id=self._request_id,
-        )
-        self.plan.repin_planners.append(planner)
+        staged_rebinds: dict[str, ClaimArtifact] = {}
+        staged_source_tree: dict[str, bytes] | None = None
+        with ExitStack() as stack:
+            rebind_claim_members = [
+                planned_rb.member
+                for planned_rb in rebind_planned.values()
+                if planned_rb.member is not None
+            ]
+            if (
+                rebind_claim_members
+                and self._actor is not None
+                and self._timestamp is not None
+                and self._operation is not None
+            ):
+                virtual_sizes = (
+                    _dry_run_snapshot_sizes(self.request) if self.request.dry_run else None
+                )
+                from cruxible_core.indexes.history.history_index import detached_history_reads
 
-        # Include qualified slots of every retired/revised Claim (including individual
-        # Claim retirements and Subject retirements via ``retires_also``).
+                stack.enter_context(dry_run_bodies(virtual_sizes=virtual_sizes or None))
+                stack.enter_context(read_request(self.instance))
+                stack.enter_context(detached_history_reads())
+                stack.enter_context(self.instance.capture_verification_request())
+                rebind_members: list[AuthoringChangeSetMember] = sorted(
+                    (*self.plan.source_members, *rebind_claim_members),
+                    key=lambda member: authoring_member_identity(member).encode("utf-8"),
+                )
+                rebind_payload = ChangeSetAuthoringPayload(
+                    members=tuple(rebind_members),
+                    rationale=self.request.because,
+                )
+                rebind_coord = _coordinator(self.instance, ())
+                draft_intent = rebind_coord._draft_intent(  # noqa: SLF001
+                    actor=self._actor,
+                    payload=rebind_payload,
+                    canonical_timestamp=self._timestamp,
+                    at=AcceptedCoordinate.from_internal(self.head),
+                    reference_expectations=None,
+                    intent_id=self._operation,
+                )
+                try:
+                    lowered_rebinds = lower_authoring(
+                        self.instance,
+                        intent=draft_intent,
+                        actor_id=self._actor.actor_id,
+                    )
+                except AuthoringLoweringError as exc:
+                    repair_desc = exc.repairs[0].description if exc.repairs else None
+                    raise _refuse(
+                        exc.code,
+                        exc.message,
+                        repair=repair_desc or "Fix the rebind change and retry.",
+                    ) from exc
+                changed_map = dict(lowered_rebinds.changed_members)
+                staged_source_tree = changed_map
+                lazy_head_tree = ClaimVerdictReadContext(self.instance, self.head).tree
+                overlay_tree: Mapping[str, bytes] = ChainMap(changed_map, lazy_head_tree)
+                body_store = self.instance.body_store()
+                for cid, planned_rb in rebind_planned.items():
+                    c_path = claim_path(cid)
+                    rebound_raw = changed_map.get(c_path)
+                    if rebound_raw is None:
+                        continue
+                    head_raw = lazy_head_tree.get(c_path)
+                    if head_raw is None:
+                        non_repin_touched_claims.add(cid)
+                        continue
+                    head_claim = parse_claim(head_raw, path=c_path)
+                    rebound_claim = parse_claim(rebound_raw, path=c_path)
+                    rebind_ok, mismatch_msg = _check_staged_citation_only_rebind(
+                        self.instance,
+                        base=self.head,
+                        candidate_base_tree=overlay_tree,
+                        head_claim=head_claim,
+                        staged_claim=rebound_claim,
+                        store=body_store,
+                        staged_paths=frozenset(changed_map),
+                    )
+                    if not rebind_ok:
+                        if mismatch_msg is not None:
+                            raise _refuse(
+                                "cruxible.claim.rebind_unmatched",
+                                mismatch_msg,
+                                change=planned_rb.index,
+                                repair=(
+                                    "Re-bind onto evidence with the same role, origin, and "
+                                    "CaptureContract (the same file, snapshot source, or Capture "
+                                    "contract). To switch between a workspace file and a snapshot "
+                                    "(or another source), use tx.update(..., cite=...) or set/add "
+                                    "on the new evidence, or retire the Claim."
+                                ),
+                            )
+                        non_repin_touched_claims.add(cid)
+                    else:
+                        staged_rebinds[cid] = rebound_claim
+            elif rebind_planned:
+                non_repin_touched_claims.update(rebind_planned)
+
+            planner, rplan, required_ws, ws_refusal = plan_repins_for_write(
+                self.instance,
+                head=self.head,
+                read_at=self.read_at,
+                evaluation_time=evaluation_time,
+                entries=request_entries,
+                request_id=self._request_id,
+                staged_rebinds=staged_rebinds or None,
+                staged_source_tree=staged_source_tree,
+            )
+        self.plan.repin_planners.append(planner)
+        if staged_rebinds:
+            self.plan.uses_staged_rebinds = True
+
+        # Include qualified slots of every non-rebind retired/revised Claim (including
+        # individual Claim retirements and Subject retirements via ``retires_also``).
         for touched_cid in non_repin_touched_claims:
             touched_claim = planner._claim(touched_cid)
             if touched_claim is not None:
-                non_repin_touched_slots.add(
+                t_slot = (
+                    touched_claim.statement.subject.artifact_path,
+                    touched_claim.statement.predicate,
+                    touched_claim.statement.qualifier,
+                )
+                non_repin_touched_slots.add(t_slot)
+                all_touched_slots.add(t_slot)
+        for rb_cid in rebind_planned:
+            rb_claim = planner._claim(rb_cid)
+            if rb_claim is not None:
+                all_touched_slots.add(
                     (
-                        touched_claim.statement.subject.artifact_path,
-                        touched_claim.statement.predicate,
-                        touched_claim.statement.qualifier,
+                        rb_claim.statement.subject.artifact_path,
+                        rb_claim.statement.predicate,
+                        rb_claim.statement.qualifier,
                     )
                 )
 
@@ -5367,7 +5523,7 @@ class _Planner:
             sub_path = loaded.statement.subject.artifact_path
             pred = loaded.statement.predicate
             qual = loaded.statement.qualifier
-            if (sub_path, pred, qual) in non_repin_touched_slots:
+            if (sub_path, pred, qual) in all_touched_slots:
                 raise _refuse(
                     "cruxible.repin.slot_changed_in_same_write",
                     f"repin target {cid} shares slot {sub_path}#{pred} with another "
@@ -7111,8 +7267,19 @@ def _service_write(
         validate_doc_edits(instance, request.docs)
         request = _with_default_subject(request)
         read_at = resolve_read_coordinate(instance, request.at) if request.at is not None else head
+        # Minted before planning: same-write citation-only rebinds pre-lower with
+        # the exact same timestamp and operation ID that lowering/submission uses.
+        timestamp = canonical_candidate_timestamp(utc_now())
+        operation = AuthoringIntentCoordinator.for_instance(instance).store.mint_intent_id()
         plan = _Planner(
-            instance, head=head, read_at=read_at, request=request, request_id=request_id
+            instance,
+            head=head,
+            read_at=read_at,
+            request=request,
+            request_id=request_id,
+            actor=caller.actor,
+            timestamp=timestamp,
+            operation=operation,
         ).build()
         if (
             all(item.member is None for item in plan.changes)
@@ -7121,9 +7288,6 @@ def _service_write(
             and not plan.definition_members
         ):
             return _already_done(instance, head=head, plan=plan, request=request)
-        # Minted before lowering: a pin on a key Claim this write's creation
-        # states names that Claim's id, which derives from the operation.
-        operation = AuthoringIntentCoordinator.for_instance(instance).store.mint_intent_id()
         lowered = _lower(
             plan,
             because=request.because,
@@ -7142,9 +7306,10 @@ def _service_write(
     # verdicts that evaluation computed instead of re-deriving them.
     admitted: list[CandidateRecord] = []
     coordinator = _coordinator(instance, lowered.claim_ids, admitted=admitted)
-    timestamp = canonical_candidate_timestamp(utc_now())
     repin_planner_ctx = (
-        _active_repin_planner(plan.repin_planners[0]) if plan.repin_planners else nullcontext()
+        _active_repin_planner(plan.repin_planners[0])
+        if plan.repin_planners and not plan.uses_staged_rebinds
+        else nullcontext()
     )
     repin_obs_ctx = (
         active_repin_workspace_observation(
@@ -7344,7 +7509,7 @@ def _service_write(
                 if plan.repin_planners
                 else nullcontext(),
                 _active_repin_planner(plan.repin_planners[0])
-                if plan.repin_planners
+                if plan.repin_planners and not plan.uses_staged_rebinds
                 else nullcontext(),
             ):
                 if plan.repin_planners:
@@ -7986,6 +8151,34 @@ def _unchanged_at(
     return tuple(marked)
 
 
+def _dry_run_snapshot_sizes(request: WriteRequest) -> dict[str, int]:
+    """Compute virtual CAS sizes for inline snapshot observations during dry-run preview."""
+
+    inline_snapshot_digests = {
+        ev.observation.source_content_digest
+        for change_item in request.changes
+        for ev in _iter_evidence_items(getattr(change_item, "evidence", None))
+        if isinstance(ev, SnapshotEvidence) and ev.observation is not None
+    }
+    sizes = {
+        reg.spec.body_digest: reg.spec.byte_length
+        for reg in request.sources
+        if isinstance(reg.spec, SnapshotSourceSpec)
+        and reg.spec.body_digest in inline_snapshot_digests
+    }
+    for change_item in request.changes:
+        for ev in _iter_evidence_items(getattr(change_item, "evidence", None)):
+            if (
+                isinstance(ev, SnapshotEvidence)
+                and ev.observation is not None
+                and ev.observation.source_content_digest in sizes
+            ):
+                sel = ev.observation.selector
+                if sel.mode == "span" and sel.start_byte is not None and sel.end_byte is not None:
+                    sizes[ev.observation.selected_bytes_digest] = sel.end_byte - sel.start_byte
+    return sizes
+
+
 def _dry_run(
     instance: PlaybillInstance,
     *,
@@ -8000,33 +8193,7 @@ def _dry_run(
 ) -> WriteOutcome:
     """Preview the write on its own path: preflight and evaluation, then stop (R12)."""
 
-    # Inline snapshot dry-runs intentionally skip CAS upload; carry their
-    # verified client-observed sizes into DryRunBodyStore so lowering checks
-    # every source and claim law in memory without touching CAS on disk.
-    inline_snapshot_digests = {
-        ev.observation.source_content_digest
-        for change_item in request.changes
-        for ev in _iter_evidence_items(getattr(change_item, "evidence", None))
-        if isinstance(ev, SnapshotEvidence) and ev.observation is not None
-    }
-    dry_run_snapshot_sizes = {
-        reg.spec.body_digest: reg.spec.byte_length
-        for reg in request.sources
-        if isinstance(reg.spec, SnapshotSourceSpec)
-        and reg.spec.body_digest in inline_snapshot_digests
-    }
-    for change_item in request.changes:
-        for ev in _iter_evidence_items(getattr(change_item, "evidence", None)):
-            if (
-                isinstance(ev, SnapshotEvidence)
-                and ev.observation is not None
-                and ev.observation.source_content_digest in dry_run_snapshot_sizes
-            ):
-                sel = ev.observation.selector
-                if sel.mode == "span" and sel.start_byte is not None and sel.end_byte is not None:
-                    dry_run_snapshot_sizes[ev.observation.selected_bytes_digest] = (
-                        sel.end_byte - sel.start_byte
-                    )
+    dry_run_snapshot_sizes = _dry_run_snapshot_sizes(request)
     intent, computed = coordinator.preview(
         actor=caller.actor,
         payload=lowered.payload,

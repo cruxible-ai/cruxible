@@ -146,6 +146,7 @@ from cruxible_client.contracts.claims import (
     LiteralClaimObject,
     NoneClaimObject,
     SubjectClaimObject,
+    _describe_rebind_mismatch,
     _rebind_replaces,
     _statement_with_claim_type_digest,
     build_claim_citation,
@@ -2887,8 +2888,16 @@ def _lower_claim(
                 _refuse(
                     "cruxible.claim.rebind_unmatched",
                     "replaces_citations",
-                    "A re-bind drops a citation only by replacing it: the replacement citation "
-                    "must match the dropped citation's role, origin, and CaptureContract.",
+                    _describe_rebind_mismatch(
+                        rebound.dropped,
+                        (matched_kept,),
+                        predecessor.backing.citations,
+                        store=instance.body_store(),
+                        capture_contracts={},
+                        historical_capture_contract=_resolve_rebind_contract,
+                        claim_id=identity.name,
+                        allow_held=True,
+                    ),
                     repair_kind="replace_evidence",
                     repair_description=(
                         "Re-bind onto evidence with the same role, origin, and CaptureContract "

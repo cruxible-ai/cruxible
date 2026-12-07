@@ -1229,3 +1229,181 @@ def test_tx_update_none_noop_when_scalar_slot_empty(
         fresh_tx.update(Decision, "d2", note=None)
     assert fresh_tx.receipt is not None and fresh_tx.receipt.status == "accepted"
     assert cx.get(Decision, "d2").note is None
+
+
+def test_same_tx_repin_over_citation_only_rebind_and_detailed_rebind_unmatched(
+    playbill_http: tuple[TestClient, str, Path], tmp_path: Path
+) -> None:
+    """A2: allow same-tx tx.repin over pure tx.rebind; detail rebind_unmatched errors."""
+    from cruxible_client.authoring.signing import LocalEd25519ApprovalSigner
+    from cruxible_client.contracts.attestations import ApprovalStatement
+    from cruxible_client.contracts.claims import claim_artifact_digest, claim_path, parse_claim
+    from cruxible_client.contracts.errors import ProposalStale
+
+    client, instance_id, reviewer_key_path = playbill_http
+    ws = tmp_path / "ws"
+    ws.mkdir(parents=True, exist_ok=True)
+    p1 = ws / "p1.md"
+    p1.write_text("# P1\n\nControl holds v1.\n", encoding="utf-8")
+    p2 = ws / "p2.md"
+    p2.write_text("# P2\n\nOther file v1.\n", encoding="utf-8")
+    d1_f = ws / "d1.md"
+    d1_f.write_text("# D1\n\nDecision 1 rests on P1.\n", encoding="utf-8")
+    d2_f = ws / "d2.md"
+    d2_f.write_text("# D2\n\nDecision 2 rests on D1.\n", encoding="utf-8")
+
+    cx = _make_sdk(client, instance_id, ws)
+    with cx.tx(because="Seed chain d2 -> d1 -> m1") as seed:
+        seed.schema(Premise, Mitigation, Decision)
+        m1 = seed.put(Mitigation(id="m1", owner="sec", active=True), cite=cite("p1.md:3"))
+        d1 = seed.put(
+            Decision(id="d1", status="active", depends_on=[m1]),
+            cite=cite("d1.md:3"),
+            based_on=[(m1, "active")],
+        )
+        seed.put(
+            Decision(id="d2", status="active", depends_on=[m1]),
+            cite=cite("d2.md:3"),
+            based_on=[(d1, "status")],
+        )
+
+    m1_claim = cx.get(Mitigation, "m1").proof("active")
+    d1_claim = cx.get(Decision, "d1").proof("status")
+    d2_claim = cx.get(Decision, "d2").proof("status")
+    assert m1_claim is not None and d1_claim is not None and d2_claim is not None
+
+    # 1. Drift p1.md, dry-run then execute rebind(m1) + repin(all_stale=True) in ONE generation.
+    p1.write_text("# P1\n\nAdded heading.\nControl holds v2.\n", encoding="utf-8")
+    gen_before = _gen_seq(instance_id)
+    with cx.tx(because="Preview rebind plus transitive repin", dry_run=True) as dry_tx:
+        dry_tx.rebind(m1_claim.claim, cite=cite("p1.md:4"))
+        dry_tx.repin(all_stale=True)
+    assert dry_tx.receipt is not None and dry_tx.receipt.status == "would_accept"
+    assert _gen_seq(instance_id) == gen_before
+
+    with cx.tx(because="Atomic rebind plus transitive repin") as combo_tx:
+        combo_tx.rebind(m1_claim.claim, cite=cite("p1.md:4"))
+        combo_tx.repin(all_stale=True)
+    assert combo_tx.receipt is not None and combo_tx.receipt.status == "accepted"
+    assert combo_tx.receipt.claims_repinned == 4  # d1.{status,depends_on} + d2.{status,depends_on}
+    assert _gen_seq(instance_id) == gen_before + 1
+
+    instance = get_playbill_manager().get(instance_id)
+    tree = instance.tree_at(instance.accepted_coordinate().git_oid)
+    m1_art = parse_claim(tree[claim_path(m1_claim.claim)], path=claim_path(m1_claim.claim))
+    d1_art = parse_claim(tree[claim_path(d1_claim.claim)], path=claim_path(d1_claim.claim))
+    d2_art = parse_claim(tree[claim_path(d2_claim.claim)], path=claim_path(d2_claim.claim))
+    d1_pins = {p.target.name: p.artifact_digest for p in d1_art.pins if p.role == "based-on"}
+    d2_pins = {p.target.name: p.artifact_digest for p in d2_art.pins if p.role == "based-on"}
+    assert d1_pins[m1_claim.claim] == claim_artifact_digest(m1_art).tagged
+    assert d2_pins[d1_claim.claim] == claim_artifact_digest(d1_art).tagged
+    next_items = cx.next().items
+    drifted_subjects = {it.subject_identity for it in next_items if it.reason == "citation_drifted"}
+    assert "mitigation/m1#active" not in drifted_subjects
+    assert "claim_dependency_stale" not in {it.reason for it in next_items}
+
+    # 2. Pending review (accept='never') rebind + repin(from_upstream=...) settles on approval.
+    p1.write_text("# P1\n\nAdded heading.\nMore context.\nControl holds v3.\n", encoding="utf-8")
+    with cx.tx(because="Propose atomic rebind plus repin", accept="never") as prop_tx:
+        prop_tx.rebind(m1_claim.claim, cite=cite("p1.md:5"))
+        prop_tx.repin(from_upstream=m1_claim.claim)
+    assert prop_tx.receipt is not None and prop_tx.receipt.proposal_id is not None
+    pid = prop_tx.receipt.proposal_id
+
+    rev_principal = instance.generation_for_semantic_root(
+        instance.accepted_coordinate().semantic_root
+    ).principals.require_active("reviewer")
+    rev_signer = LocalEd25519ApprovalSigner.open(
+        signer_id="reviewer",
+        private_key_path=reviewer_key_path,
+        expected_public_key=rev_principal.public_key,
+        forbidden_roots=(ws, instance.root),
+    )
+
+    def _sign(stmt: dict[str, object]) -> dict[str, object]:
+        return rev_signer.sign(ApprovalStatement.model_validate(stmt)).model_dump(mode="json")
+
+    gen_before_prop = _gen_seq(instance_id)
+    approved = cx._client.approve_proposal(  # noqa: SLF001
+        instance_id,
+        pid,
+        signer_id="reviewer",
+        signer=_sign,
+        workspace=ws,
+    )
+    assert getattr(approved, "activation", None) is not None
+    assert approved.activation.status == "accepted"  # type: ignore[union-attr]
+    assert _gen_seq(instance_id) == gen_before_prop + 1
+    cx.refresh()
+
+    # 3. If p1.md drifts again after proposal submission, approval fails closed.
+    p1.write_text("# P1\n\nControl holds v4.\n", encoding="utf-8")
+    with cx.tx(because="Propose rebind v4 plus repin", accept="never") as stale_prop:
+        stale_prop.rebind(m1_claim.claim, cite=cite("p1.md:3"))
+        stale_prop.repin(d1_claim.claim)
+    assert stale_prop.receipt is not None and stale_prop.receipt.proposal_id is not None
+    p1.write_text("# P1\n\nControl mutated to v5 before approval.\n", encoding="utf-8")
+    with pytest.raises(ProposalStale):
+        cx._client.approve_proposal(  # noqa: SLF001
+            instance_id,
+            stale_prop.receipt.proposal_id,
+            signer_id="reviewer",
+            signer=_sign,
+            workspace=ws,
+        )
+
+    # 4. Value-changing tx.update + tx.repin STILL refuses upstream_changed_in_same_write.
+    with pytest.raises(TxRefusalError) as val_exc:
+        with cx.tx(because="Refuse value change plus repin") as bad_val:
+            bad_val.update(Mitigation, "m1", active=False, cite=cite("p1.md:3"))
+            bad_val.repin(d1_claim.claim)
+    assert val_exc.value.error_code == "cruxible.repin.upstream_changed_in_same_write"
+
+    # 5. Rebinding and repinning the exact same Claim STILL refuses claim_changed_twice.
+    with pytest.raises(TxRefusalError) as twice_exc:
+        with cx.tx(because="Refuse rebind and repin same claim") as bad_twice:
+            bad_twice.rebind(d1_claim.claim, cite=cite("d1.md:3"))
+            bad_twice.repin(d1_claim.claim)
+    assert twice_exc.value.error_code == "cruxible.write.claim_changed_twice"
+
+    # 6. cruxible.claim.rebind_unmatched names Claim ID and dropped vs replacement identities.
+    m1_tree = instance.tree_at(instance.accepted_coordinate().git_oid)
+    m1_live = parse_claim(m1_tree[claim_path(m1_claim.claim)], path=claim_path(m1_claim.claim))
+    m1_cit_prefix = m1_live.backing.citations[0].citation_id.partition(":")[2][:12]
+    with pytest.raises(TxRefusalError) as unmatched_exc:
+        with cx.tx(because="Cross-file rebind should detail mismatch") as bad_rb:
+            bad_rb.rebind(m1_claim.claim, citation=m1_cit_prefix, cite=cite("p2.md:3"))
+    assert unmatched_exc.value.error_code == "cruxible.claim.rebind_unmatched"
+    msg = str(unmatched_exc.value)
+    assert m1_claim.claim in msg
+    assert "doc-p1.md" in msg
+    assert "doc-p2.md" in msg
+    assert "origin=independent" in msg
+    assert "CaptureContract:" in msg
+
+    # Same detailed mismatch when paired with tx.repin in one tx.
+    with pytest.raises(TxRefusalError) as unmatched_combo:
+        with cx.tx(because="Cross-file rebind with repin details mismatch") as bad_combo:
+            bad_combo.rebind(m1_claim.claim, citation=m1_cit_prefix, cite=cite("p2.md:3"))
+            bad_combo.repin(d1_claim.claim)
+    assert unmatched_combo.value.error_code == "cruxible.claim.rebind_unmatched"
+    combo_msg = str(unmatched_combo.value)
+    assert m1_claim.claim[:16] in combo_msg
+    assert "doc-p1.md" in combo_msg
+    assert "doc-p2.md" in combo_msg
+    assert "CaptureContract:playbill.foreign-source.doc-p1.md" in combo_msg
+    assert "CaptureContract:playbill.foreign-source.doc-p2.md" in combo_msg
+
+    # Same detailed mismatch on rev-76 held-citation lowering path (A + B -> B cross-contract).
+    with cx.tx(because="Accumulate p2 citation onto m1") as acc_tx:
+        acc_tx.update(Mitigation, "m1", active=True, cite=cite("p2.md:3"))
+    with pytest.raises(TxRefusalError) as held_exc:
+        with cx.tx(because="Attempt cross-contract held rebind") as bad_held:
+            bad_held.rebind(m1_claim.claim, citation=m1_cit_prefix, cite=cite("p2.md:3"))
+    assert held_exc.value.error_code == "cruxible.claim.rebind_unmatched"
+    held_msg = str(held_exc.value)
+    assert m1_claim.claim[:16] in held_msg
+    assert "doc-p1.md" in held_msg
+    assert "doc-p2.md" in held_msg
+    assert "CaptureContract:playbill.foreign-source.doc-p1.md" in held_msg
+    assert "CaptureContract:playbill.foreign-source.doc-p2.md" in held_msg

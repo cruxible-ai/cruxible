@@ -2180,6 +2180,91 @@ def _rebind_replaces(
     )
 
 
+def _format_rebind_citation(
+    item: ClaimCitation,
+    *,
+    store: CaptureObjectStoreProtocol,
+    capture_contracts: Mapping[str, AcceptedCaptureContract],
+    historical_capture_contract: Callable[[str], AcceptedCaptureContract | None] | None,
+) -> str:
+    """Format one dropped or replacement citation's identity for mismatch diagnostics."""
+
+    short_cap = f"CAP-{item.capture_digest.partition(':')[2][:12]}"
+    contract_id = _citation_contract(
+        item.capture_digest,
+        store=store,
+        capture_contracts=capture_contracts,
+        historical_capture_contract=historical_capture_contract,
+    )
+    envelope = _stored_capture_envelope(store, item.capture_digest)
+    if contract_id is None:
+        if envelope is not None:
+            contract_label = f"unavailable({envelope.capture_contract_digest[:19]})"
+        else:
+            contract_label = "unavailable"
+    else:
+        contract_label = contract_id
+    if envelope is None:
+        source_label = "unavailable"
+    elif isinstance(envelope.source, ExternalSourceReference):
+        source_label = envelope.source.source_identity
+    elif isinstance(envelope.source, CasSourceReference):
+        source_label = f"cas:{envelope.source.content_digest[:19]}"
+    else:
+        addr = getattr(envelope.source, "address", None)
+        source_label = getattr(addr, "artifact_path", type(envelope.source).__name__)
+    return (
+        f"{short_cap}(role={item.role}, origin={item.origin}, "
+        f"source={source_label}, contract={contract_label})"
+    )
+
+
+def _describe_rebind_mismatch(
+    dropped: Sequence[ClaimCitation],
+    current: Sequence[ClaimCitation],
+    previous: Sequence[ClaimCitation],
+    *,
+    store: CaptureObjectStoreProtocol,
+    capture_contracts: Mapping[str, AcceptedCaptureContract],
+    historical_capture_contract: Callable[[str], AcceptedCaptureContract | None] | None,
+    claim_id: str,
+    allow_held: bool = False,
+) -> str:
+    """Return a concise ``cruxible.claim.rebind_unmatched`` message naming Claim and identities."""
+
+    inherited = {item.citation_id for item in previous}
+    added = [item for item in current if item.citation_id not in inherited]
+    used_held = allow_held and not added
+    replacements = list(current) if used_held else added
+
+    def _fmt_list(items: Sequence[ClaimCitation]) -> str:
+        shown = [
+            _format_rebind_citation(
+                entry,
+                store=store,
+                capture_contracts=capture_contracts,
+                historical_capture_contract=historical_capture_contract,
+            )
+            for entry in items[:3]
+        ]
+        if len(items) > 3:
+            shown.append(f"+{len(items) - 3} more")
+        return ", ".join(shown)
+
+    dropped_desc = _fmt_list(dropped)
+    if not replacements:
+        return (
+            f"Claim {claim_id}: re-bind dropped [{dropped_desc}] with no replacement citation; "
+            "a re-bind drops a citation only by replacing it with matching role, origin, and "
+            "CaptureContract."
+        )
+    repl_desc = _fmt_list(replacements)
+    return (
+        f"Claim {claim_id}: re-bind dropped [{dropped_desc}] which does not match replacement "
+        f"[{repl_desc}]; role, origin, and CaptureContract must match."
+    )
+
+
 def _stored_capture_envelope(
     store: CaptureObjectStoreProtocol, digest: str
 ) -> CaptureEnvelopeAny | None:
@@ -2569,8 +2654,16 @@ def evaluate_claim_law(
             ):
                 return _diagnostic(
                     "cruxible.claim.rebind_unmatched",
-                    "A re-bind drops a citation only by replacing it: the same revision cites "
-                    "matching text in the same role and origin under the same CaptureContract.",
+                    _describe_rebind_mismatch(
+                        dropped,
+                        claim.backing.citations,
+                        predecessor.claim.backing.citations,
+                        store=capture_store,
+                        capture_contracts=capture_contracts,
+                        historical_capture_contract=historical_capture_contract,
+                        claim_id=claim.identity.name,
+                        allow_held=claim_rebind_held,
+                    ),
                     path=path,
                 )
             rebinding = True

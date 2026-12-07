@@ -2919,6 +2919,7 @@ def claim_citation_commitments(
     coordinate: AcceptedProjectionCoordinate,
     store: Any,
     claim_types: dict[str, ClaimType | None],
+    effective_captures_override: set[str] | None = None,
 ) -> tuple[tuple[_CitationCommitment, ...], tuple[_UnavailableCitation, ...]]:
     """One live Claim's citation commitments: what each effective citation committed to.
 
@@ -2933,28 +2934,31 @@ def claim_citation_commitments(
     has to happen is the one that fails.
     """
 
-    evidence = _claim_law_evidence(
-        instance,
-        path=claim_path(claim.identity.name),
-        at=coordinate,
-    )
-    effective_captures = {item.capture_digest for item in evidence.verdict_captures}
-    predecessor_digest = claim.lifecycle.predecessor_digest
     lineage_note: CitationLineageNote | None = None
-    if predecessor_digest is not None:
-        historical = _historical_claim(
+    if effective_captures_override is not None:
+        effective_captures = set(effective_captures_override)
+    else:
+        evidence = _claim_law_evidence(
             instance,
-            coordinate=coordinate,
-            identity=claim.identity.qualified,
-            digest=predecessor_digest,
+            path=claim_path(claim.identity.name),
+            at=coordinate,
         )
-        predecessor = None if historical is None else historical[0]
-        if predecessor is None:
-            lineage_note = "predecessor_unresolved"
-        elif claim.statement != _statement_with_claim_type_digest(
-            predecessor.statement, claim.statement.claim_type_digest
-        ):
-            effective_captures.difference_update(predecessor.backing.capture_digests)
+        effective_captures = {item.capture_digest for item in evidence.verdict_captures}
+        predecessor_digest = claim.lifecycle.predecessor_digest
+        if predecessor_digest is not None:
+            historical = _historical_claim(
+                instance,
+                coordinate=coordinate,
+                identity=claim.identity.qualified,
+                digest=predecessor_digest,
+            )
+            predecessor = None if historical is None else historical[0]
+            if predecessor is None:
+                lineage_note = "predecessor_unresolved"
+            elif claim.statement != _statement_with_claim_type_digest(
+                predecessor.statement, claim.statement.claim_type_digest
+            ):
+                effective_captures.difference_update(predecessor.backing.capture_digests)
     commitments: list[_CitationCommitment] = []
     unavailable: list[_UnavailableCitation] = []
     for citation in claim_citation_references(claim):
