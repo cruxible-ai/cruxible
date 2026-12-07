@@ -3,7 +3,7 @@
   "succession": {
     "ratified_by": "maintainer",
     "register_entry": "dd-070-unify-gate-into-pipeline-and-tx-stage",
-    "surface_digest": "sha256:42ec4ba4df4e9fe491c3347acabdd02fb56cf973dbba5166c0ce077ac8d5d72b"
+    "surface_digest": "sha256:a2160b94d0d2fc9d2aeb344fd5c1cd76accf450b1a12b6bbc265a78df48c4e79"
   },
   "surface": {
     "cli_leaves": [
@@ -506,6 +506,13 @@
         ],
         "command": "line grant",
         "delegate": "cruxible_core.cli.commands.playbill.grant_line"
+      },
+      {
+        "client_operations": [
+          "orient"
+        ],
+        "command": "line list",
+        "delegate": "cruxible_core.cli.commands.playbill._build_list_lines.<locals>._list_lines"
       },
       {
         "client_operations": [
