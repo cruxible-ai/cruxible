@@ -4682,6 +4682,12 @@ def reject_proposal(
     ),
 )
 @click.option(
+    "--changes-limit",
+    default=None,
+    type=click.IntRange(1, 200),
+    help="Value changes per page (default 50, max 200; implies --include-changes).",
+)
+@click.option(
     "--definitions-from",
     default=0,
     type=click.IntRange(0),
@@ -4737,6 +4743,7 @@ def review_proposal(
     groups_limit: int,
     findings_after: str | None,
     changes_from: int | None,
+    changes_limit: int | None,
     definitions_from: int,
     include_changes: bool,
     include_groups: bool,
@@ -4771,6 +4778,7 @@ def review_proposal(
         or expand_all
         or "changes" in expanded
         or changes_from is not None
+        or changes_limit is not None
     )
     want_blast_radius = (
         (not output_json) or include_blast_radius or expand_all or "blast-radius" in expanded
@@ -4816,6 +4824,7 @@ def review_proposal(
             item_reasons_after=item_reasons_after,
             item_reasons_limit=item_reasons_limit,
             changes_from=effective_changes_from,
+            **({} if changes_limit is None else {"changes_limit": changes_limit}),
             definitions_from=definitions_from,
             groups=grouped,
             **({} if (detail or want_changes) else {"include_changes": False}),

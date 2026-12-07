@@ -48,7 +48,11 @@ from cruxible_client.contracts.proposal_models import (
     ProposalItemReason,
     ProposalResult,
 )
-from cruxible_client.contracts.proposal_summary import ProposalReviewSummary, ReviewGuidance
+from cruxible_client.contracts.proposal_summary import (
+    REVIEW_CHANGES_PAGE,
+    ProposalReviewSummary,
+    ReviewGuidance,
+)
 from cruxible_client.contracts.refusal_receipts import (
     PriorRefusalCoverage,
     PriorRefusalReceipt,
@@ -524,6 +528,7 @@ def service_review_playbill_proposal(
     groups_limit: int = 5,
     findings_after: str | None = None,
     changes_from: int = 0,
+    changes_limit: int = REVIEW_CHANGES_PAGE,
     definitions_from: int = 0,
     groups: bool = True,
     include_changes: bool = True,
@@ -560,6 +565,7 @@ def service_review_playbill_proposal(
             findings_after=findings_after,
             access=access,
             changes_from=changes_from,
+            changes_limit=changes_limit,
             definitions_from=definitions_from,
             groups=groups,
             include_changes=include_changes,

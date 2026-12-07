@@ -1232,6 +1232,12 @@ def _query_rows(
     help="Rows per page.",
 )
 @click.option("--cursor", default=None, help="Continue a previous page of the same queue.")
+@click.option(
+    "--verbose",
+    is_flag=True,
+    default=False,
+    help="Include full repair alternatives and pretty-printed indentation in --json output.",
+)
 @brief_option
 @full_ids_option
 @json_option
@@ -1244,6 +1250,7 @@ def next_work(
     since_result_digest: str | None,
     limit: int,
     cursor: str | None,
+    verbose: bool,
     output_brief: bool,
     output_json: bool,
 ) -> None:
@@ -1294,7 +1301,23 @@ def next_work(
         command_name="cruxible next",
     )
     if output_json:
-        _emit_json(result.model_dump(mode="json"))
+        payload = result.model_dump(mode="json")
+        if verbose:
+            _emit_json(payload)
+        else:
+            from cruxible_client.contracts.primitives import compact_json
+
+            for item in payload.get("items", ()):
+                if not isinstance(item, dict):
+                    continue
+                detail_obj = item.get("detail")
+                if isinstance(detail_obj, dict):
+                    detail_obj.pop("accepted_coordinate", None)
+                    detail_obj.pop("expected_coordinate", None)
+                repair_obj = item.get("repair")
+                if isinstance(repair_obj, dict):
+                    repair_obj.pop("alternatives", None)
+            click.echo(compact_json(payload, default=str))
         return
     rendered = "\n".join(
         next_lines(

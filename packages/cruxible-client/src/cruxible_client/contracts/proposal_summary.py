@@ -73,8 +73,10 @@ class ReviewGuidance(_SummaryModel):
     title: str | None = None
 
 
-#: Value changes one summary page shows, at most.
-REVIEW_CHANGES_PAGE = 10
+#: Value changes one summary page shows by default.
+REVIEW_CHANGES_PAGE = 50
+#: Maximum value changes one summary page may request via ``changes_limit``.
+REVIEW_CHANGES_PAGE_MAX = 200
 #: Definitions one summary page shows, at most.
 REVIEW_DEFINITIONS_PAGE = 20
 #: Characters of cited text one citation shows before it is cut.
@@ -110,6 +112,8 @@ class ReviewCitation(_SummaryModel):
     section: SectionPath | None = Field(default=None, exclude_if=_omit_none)
     anchor: str | None = Field(default=None, exclude_if=_omit_none)
     text: str | None = Field(default=None, exclude_if=_omit_none)
+    #: Key into ``ProposalReviewSummary.cited_texts`` when sibling citations share identical text.
+    text_ref: str | None = Field(default=None, exclude_if=_omit_none)
     text_truncated: bool = Field(default=False, exclude_if=lambda value: not value)
     text_withheld: bool = Field(default=False, exclude_if=lambda value: not value)
     #: The Capture's retained body was erased: who, when and why. Its bytes are gone,
@@ -146,6 +150,8 @@ class ReviewChange(_SummaryModel):
     role: str | None = Field(default=None, exclude_if=_omit_none)
     rationale: str | None = Field(default=None, exclude_if=_omit_none)
     citations: tuple[ReviewCitation, ...] = Field(default=(), exclude_if=_omit_empty)
+    #: Keys into ``ProposalReviewSummary.citations`` when sibling changes share citations.
+    citation_refs: tuple[str, ...] = Field(default=(), exclude_if=_omit_empty)
     citations_more: int = Field(default=0, ge=0, exclude_if=lambda value: not value)
     based_on: tuple[ReviewBasedOn, ...] = Field(default=(), exclude_if=_omit_empty)
 
@@ -389,6 +395,12 @@ class ProposalReviewSummary(_SummaryModel):
     #: The reviewer's view: the value changes (Claims, Subjects) of this page,
     #: in the write outcome's form with what each cites, and the definitions.
     changes: tuple[ReviewChange, ...] = ()
+    #: Deduplicated citation pool referenced by ``changes[].citation_refs`` when
+    #: sibling value changes on this page share identical ``ReviewCitation`` entries.
+    citations: dict[str, ReviewCitation] = Field(default_factory=dict, exclude_if=_omit_empty)
+    #: Deduplicated cited-text pool referenced by ``ReviewCitation.text_ref`` when
+    #: distinct Captures on this page share identical excerpt bytes.
+    cited_texts: dict[str, str] = Field(default_factory=dict, exclude_if=_omit_empty)
     change_count: int = Field(default=0, ge=0)
     #: Position of the next page of changes (``changes_from``), when there is one.
     changes_next: int | None = Field(default=None, exclude_if=_omit_none)
@@ -429,6 +441,24 @@ class ProposalReviewSummary(_SummaryModel):
     #: proposed values, findings and item reasons are left out (accepted
     #: ``before`` values and the candidate digest stay).
     withheld: BodyRestricted | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    def resolve_citations(self, change: ReviewChange) -> tuple[ReviewCitation, ...]:
+        """Return ``change``'s citations with hoisted refs and texts resolved."""
+
+        raw = (
+            tuple(self.citations[ref] for ref in change.citation_refs if ref in self.citations)
+            + change.citations
+            if change.citation_refs
+            else change.citations
+        )
+        if not self.cited_texts:
+            return raw
+        return tuple(
+            cit.model_copy(update={"text": self.cited_texts[cit.text_ref], "text_ref": None})
+            if cit.text_ref is not None and cit.text_ref in self.cited_texts
+            else cit
+            for cit in raw
+        )
 
     def __str__(self) -> str:
         """The review as ``cruxible proposal review`` prints it; ``repr()`` is its first line."""

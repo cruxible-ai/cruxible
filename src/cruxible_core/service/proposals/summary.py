@@ -28,9 +28,12 @@ from cruxible_client.contracts.primitives import canonical_json
 from cruxible_client.contracts.proposal_summary import (
     REVIEW_CHANGE_COUNTS_MAX,
     REVIEW_CHANGES_PAGE,
+    REVIEW_CHANGES_PAGE_MAX,
     REVIEW_DEFINITIONS_PAGE,
     ProposalReviewSummary,
+    ReviewChange,
     ReviewChangeCount,
+    ReviewCitation,
     ReviewDefinition,
     ReviewSummaryCounts,
     ReviewSummaryGroup,
@@ -647,6 +650,7 @@ def service_review_summary(
     findings_after: str | None = None,
     access: BodyAccessContext | None = None,
     changes_from: int = 0,
+    changes_limit: int = REVIEW_CHANGES_PAGE,
     definitions_from: int = 0,
     groups: bool = True,
     include_changes: bool = True,
@@ -677,6 +681,7 @@ def service_review_summary(
     cache_key = f"{digest};{admission.proposal_id}"
     limit = max(1, min(limit, MAX_ROWS))
     groups_limit = max(1, min(groups_limit, MAX_GROUPS))
+    changes_limit = max(1, min(changes_limit, REVIEW_CHANGES_PAGE_MAX))
     if group is not None and after is not None:
         raise ProposalIntegrityError("Choose group paging or row paging, using the returned cursor")
     if rows_after is not None and group is None:
@@ -795,7 +800,7 @@ def service_review_summary(
             connection.execute(
                 "SELECT position,data FROM review_changes WHERE candidate=? AND position>=? "
                 "ORDER BY position LIMIT ?",
-                (cache_key, changes_from, REVIEW_CHANGES_PAGE + 1),
+                (cache_key, changes_from, changes_limit + 1),
             ).fetchall()
             if want_changes
             else []
@@ -941,11 +946,7 @@ def service_review_summary(
             ),
             change_count=change_count,
             changes_next=(
-                (
-                    change_records[REVIEW_CHANGES_PAGE][0]
-                    if len(change_records) > REVIEW_CHANGES_PAGE
-                    else None
-                )
+                (change_records[changes_limit][0] if len(change_records) > changes_limit else None)
                 if want_changes
                 else (0 if change_count > 0 else None)
             ),
@@ -970,7 +971,7 @@ def service_review_summary(
         instance,
         summary,
         admission,
-        [json.loads(data) for _, data in change_records[:REVIEW_CHANGES_PAGE]],
+        [json.loads(data) for _, data in change_records[:changes_limit]],
         access,
     )
 
@@ -1006,13 +1007,102 @@ def _with_changes(
         access or BodyAccessContext(principal_id="anonymous"),
         withheld=withheld,
     )
+    built_changes = [
+        review_change(row, cited=cited, reason=reason, withheld=withheld) for row in rows
+    ]
+    hoisted_changes, citation_pool, text_pool = _hoist_repeated_citations(built_changes)
     return summary.model_copy(
         update={
-            "changes": tuple(
-                review_change(row, cited=cited, reason=reason, withheld=withheld) for row in rows
-            )
+            "changes": hoisted_changes,
+            "citations": citation_pool,
+            "cited_texts": text_pool,
         }
     )
+
+
+_MIN_HOIST_TEXT_LEN = 40
+
+
+def _hoist_repeated_citations(
+    changes: list[ReviewChange],
+) -> tuple[tuple[ReviewChange, ...], dict[str, ReviewCitation], dict[str, str]]:
+    """Hoist repeated ``ReviewCitation`` entries and repeated excerpt texts on one page.
+
+    1. When identical ``ReviewCitation`` objects (including ``capture``) appear 2+ times
+       on the page, hoist them into ``citations`` and replace that change's citations
+       with ``citation_refs`` in original order.
+    2. When distinct Captures (for example sibling workspace-file Claims with distinct
+       ``CAP-`` handles) share an identical ``text`` excerpt (>= 40 chars) 2+ times
+       across the serialized ``ReviewCitation`` objects on the page, hoist that text
+       into ``cited_texts`` and point ``text_ref`` at it while keeping every Claim's
+       own ``capture`` handle, ``source``, ``section``, and ``origin`` intact.
+    """
+
+    key_counts: dict[str, int] = {}
+    per_change: list[list[tuple[str, ReviewCitation]]] = []
+    for item in changes:
+        entries: list[tuple[str, ReviewCitation]] = []
+        for citation in item.citations:
+            key = canonical_json(citation.model_dump(mode="json"))
+            key_counts[key] = key_counts.get(key, 0) + 1
+            entries.append((key, citation))
+        per_change.append(entries)
+
+    repeated = {key for key, count in key_counts.items() if count >= 2}
+    pool: dict[str, ReviewCitation] = {}
+    key_to_ref: dict[str, str] = {}
+    if repeated:
+        step1: list[ReviewChange] = []
+        for item, entries in zip(changes, per_change, strict=True):
+            if not any(key in repeated for key, _ in entries):
+                step1.append(item)
+                continue
+            refs: list[str] = []
+            for key, citation in entries:
+                ref = key_to_ref.get(key)
+                if ref is None:
+                    ref = f"c{len(pool) + 1}"
+                    key_to_ref[key] = ref
+                    pool[ref] = citation
+                refs.append(ref)
+            step1.append(item.model_copy(update={"citations": (), "citation_refs": tuple(refs)}))
+    else:
+        step1 = list(changes)
+
+    text_counts: dict[str, int] = {}
+    for citation in pool.values():
+        if citation.text is not None and len(citation.text) >= _MIN_HOIST_TEXT_LEN:
+            text_counts[citation.text] = text_counts.get(citation.text, 0) + 1
+    for item in step1:
+        for citation in item.citations:
+            if citation.text is not None and len(citation.text) >= _MIN_HOIST_TEXT_LEN:
+                text_counts[citation.text] = text_counts.get(citation.text, 0) + 1
+
+    repeated_texts = {text for text, count in text_counts.items() if count >= 2}
+    if not repeated_texts:
+        return tuple(step1), pool, {}
+
+    text_pool: dict[str, str] = {}
+    text_to_ref: dict[str, str] = {}
+
+    def _dedup_text(citation: ReviewCitation) -> ReviewCitation:
+        if citation.text is None or citation.text not in repeated_texts:
+            return citation
+        ref = text_to_ref.get(citation.text)
+        if ref is None:
+            ref = f"t{len(text_pool) + 1}"
+            text_to_ref[citation.text] = ref
+            text_pool[ref] = citation.text
+        return citation.model_copy(update={"text": None, "text_ref": ref})
+
+    pool = {ref: _dedup_text(cit) for ref, cit in pool.items()}
+    final_changes = tuple(
+        item.model_copy(update={"citations": tuple(_dedup_text(c) for c in item.citations)})
+        if item.citations and any(c.text in repeated_texts for c in item.citations)
+        else item
+        for item in step1
+    )
+    return final_changes, pool, text_pool
 
 
 def withhold_summary_values(

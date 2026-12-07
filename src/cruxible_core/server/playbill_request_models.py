@@ -27,6 +27,10 @@ from cruxible_client.contracts.documents import DocumentShell
 from cruxible_client.contracts.file_catalog import FileCompilationBundle
 from cruxible_client.contracts.ledger_mirror import MIRROR_URL_MAX_LENGTH
 from cruxible_client.contracts.placeholders import CallerText
+from cruxible_client.contracts.proposal_summary import (
+    REVIEW_CHANGES_PAGE,
+    REVIEW_CHANGES_PAGE_MAX,
+)
 from cruxible_client.contracts.types import (
     DECOMMISSION_REASON_MAX_LENGTH,
     CompilerCoordinate,
@@ -169,6 +173,7 @@ class ReviewRequest(_StrictPlaybillRequest):
     #: The reviewer's view pages by position: the previous page's
     #: ``changes_next`` and ``definitions_next``.
     changes_from: int = Field(default=0, ge=0)
+    changes_limit: int = Field(default=REVIEW_CHANGES_PAGE, ge=1, le=REVIEW_CHANGES_PAGE_MAX)
     definitions_from: int = Field(default=0, ge=0)
     #: Include the grouped rows (stored fields by kind); a group cursor implies it.
     groups: bool = True

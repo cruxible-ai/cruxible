@@ -671,6 +671,7 @@ def review_proposal(
         groups_limit=req.groups_limit,
         findings_after=req.findings_after,
         changes_from=req.changes_from,
+        changes_limit=req.changes_limit,
         definitions_from=req.definitions_from,
         groups=req.groups,
         include_changes=req.include_changes,

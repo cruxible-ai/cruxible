@@ -4144,7 +4144,6 @@ def _citation_drift_item(
     ]
     detail: dict[str, object] = {
         "accepted_claim_identity": commitment.claim_identity,
-        "accepted_coordinate": coordinate.model_dump(mode="json"),
         "citation_id": commitment.citation_id,
         "drift_state": drift_state,
         "expected_commitment_digest": commitment.commitment_digest,
@@ -4198,18 +4197,7 @@ def _citation_drift_item(
                 arguments=set_args,
             )
         )
-    alternatives.append(
-        PlaybillNextRepairV1(
-            operation="cruxible.claim.retire",
-            operands_to_add=("because",),
-            target=commitment.claim_identity,
-            required_change="retire_claim_with_attribution",
-            arguments={
-                "claim_id": claim_id,
-                "expected_coordinate": coordinate.model_dump(mode="json"),
-            },
-        )
-    )
+    alternatives.append(_retire_alternative(commitment.claim_identity, claim_id))
     return _item(
         severity="repair",
         reason="citation_drifted",
@@ -4232,20 +4220,36 @@ def _citation_drift_item(
 def _refresh_drift_coordinate(
     item: PlaybillNextItemV1, coordinate: AcceptedCoordinate
 ) -> PlaybillNextItemV1:
-    """Stamp ``coordinate`` onto a stored snapshot ``citation_drifted`` row without re-deriving."""
+    """Strip legacy per-item coordinates from stored snapshot ``citation_drifted`` rows."""
 
-    coord_json = coordinate.model_dump(mode="json")
-    if isinstance(item.detail, Mapping) and item.detail.get("accepted_coordinate") == coord_json:
-        return item
-    detail = {
-        **(item.detail if isinstance(item.detail, Mapping) else {}),
-        "accepted_coordinate": coord_json,
-    }
+    _ = coordinate
+    has_detail_coord = isinstance(item.detail, Mapping) and "accepted_coordinate" in item.detail
     repair = item.repair
-    if repair is not None and repair.alternatives:
+    has_alt_coord = bool(
+        repair is not None
+        and repair.alternatives
+        and any(
+            alt.operation == "cruxible.claim.retire"
+            and isinstance(alt.arguments, Mapping)
+            and "expected_coordinate" in alt.arguments
+            for alt in repair.alternatives
+        )
+    )
+    if not has_detail_coord and not has_alt_coord:
+        return item
+    detail = (
+        {k: v for k, v in item.detail.items() if k != "accepted_coordinate"}
+        if isinstance(item.detail, Mapping)
+        else item.detail
+    )
+    if repair is not None and has_alt_coord:
         new_alternatives = tuple(
             alt.model_copy(
-                update={"arguments": {**alt.arguments, "expected_coordinate": coord_json}}
+                update={
+                    "arguments": {
+                        k: v for k, v in alt.arguments.items() if k != "expected_coordinate"
+                    }
+                }
             )
             if alt.operation == "cruxible.claim.retire"
             and isinstance(alt.arguments, Mapping)

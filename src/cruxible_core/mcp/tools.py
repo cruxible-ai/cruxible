@@ -715,6 +715,7 @@ def register_tools(
         groups_limit: int = 5,
         findings_after: str | None = None,
         changes_from: int = 0,
+        changes_limit: Annotated[int | None, Field(ge=1, le=200)] = None,
         definitions_from: int = 0,
         groups: bool = False,
         include_changes: bool = True,
@@ -722,8 +723,9 @@ def register_tools(
     ) -> contracts.ProposalReviewResponse:
         """Proposal review: value changes with citations and definitions.
 
-        Page via changes_from/definitions_from (*_next); groups=true adds grouped
-        fields; include_changes/include_blast_radius=false trims lists; detail=true is full.
+        Page via changes_from/changes_limit (default 50, max 200) and
+        definitions_from (*_next); groups=true adds grouped fields;
+        include_changes/include_blast_radius=false trims lists; detail=true is full.
         """
         return handlers.handle_playbill_review(
             require_instance_id(instance_id),
@@ -731,6 +733,7 @@ def register_tools(
             include_body=include_body,
             detail=detail,
             changes_from=changes_from,
+            changes_limit=changes_limit,
             definitions_from=definitions_from,
             groups=groups,
             include_changes=include_changes,

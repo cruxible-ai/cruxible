@@ -1170,6 +1170,7 @@ class CruxibleClient:
         groups_limit: int = 5,
         findings_after: str | None = None,
         changes_from: int = 0,
+        changes_limit: int | None = None,
         definitions_from: int = 0,
         groups: bool = True,
         include_changes: bool = True,
@@ -1193,6 +1194,11 @@ class CruxibleClient:
             "item_reasons_after": item_reasons_after,
             "item_reasons_limit": item_reasons_limit,
         }
+        if changes_limit is not None:
+            from cruxible_client.contracts.proposal_summary import REVIEW_CHANGES_PAGE
+
+            if changes_limit != REVIEW_CHANGES_PAGE:
+                payload["changes_limit"] = changes_limit
         if not include_changes:
             payload["include_changes"] = False
         if not include_blast_radius:

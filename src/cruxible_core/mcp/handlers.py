@@ -570,12 +570,16 @@ def handle_playbill_review(
     groups_limit: int = 5,
     findings_after: str | None = None,
     changes_from: int = 0,
+    changes_limit: int | None = None,
     definitions_from: int = 0,
     groups: bool = False,
     include_changes: bool = True,
     include_blast_radius: bool = True,
 ) -> contracts.ProposalReviewResponse:
     def _review(client: CruxibleClient) -> contracts.ProposalReviewResponse:
+        extra_limit: dict[str, Any] = (
+            {} if changes_limit is None else {"changes_limit": changes_limit}
+        )
         if include_changes and include_blast_radius:
             return client.review_proposal(
                 instance_id,
@@ -593,6 +597,7 @@ def handle_playbill_review(
                 findings_after=findings_after,
                 item_reasons_after=item_reasons_after,
                 item_reasons_limit=item_reasons_limit,
+                **extra_limit,
             )
         return client.review_proposal(
             instance_id,
@@ -612,6 +617,7 @@ def handle_playbill_review(
             findings_after=findings_after,
             item_reasons_after=item_reasons_after,
             item_reasons_limit=item_reasons_limit,
+            **extra_limit,
         )
 
     return _daemon_call(

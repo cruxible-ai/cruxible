@@ -707,6 +707,8 @@ def review_change_lines(
     *,
     why: str | None = None,
     file_paths: Mapping[str, str] | None = None,
+    citations_by_id: Mapping[str, Any] | None = None,
+    cited_texts: Mapping[str, str] | None = None,
 ) -> list[str]:
     """One proposed value change: the write outcome's line, what it cites, and why.
 
@@ -721,7 +723,17 @@ def review_change_lines(
     extra = [f"role {item.role}"] if shown_role and item.change.role is None else []
     change = item.change.model_copy(update={"based_on": ()}) if item.based_on else item.change
     lines = [f"  {change_outcome_line(change, extra=extra, file_paths=file_paths)}"]
-    for citation in item.citations:
+    change_citations = (
+        tuple(citations_by_id[ref] for ref in item.citation_refs if ref in citations_by_id)
+        + item.citations
+        if item.citation_refs and citations_by_id
+        else item.citations
+    )
+    for citation in change_citations:
+        if cited_texts and citation.text is None and citation.text_ref in cited_texts:
+            citation = citation.model_copy(
+                update={"text": cited_texts[citation.text_ref], "text_ref": None}
+            )
         where = file_shown(citation.source, file_paths, public=True) if citation.source else "-"
         if citation.section:
             where += "#" + "/".join(citation.section)
@@ -1067,7 +1079,11 @@ def render_review_summary(
         for item in review.changes:
             lines.extend(
                 review_change_lines(
-                    item, why=why if isinstance(why, str) else None, file_paths=file_paths
+                    item,
+                    why=why if isinstance(why, str) else None,
+                    file_paths=file_paths,
+                    citations_by_id=review.citations or None,
+                    cited_texts=review.cited_texts or None,
                 )
             )
         if review.changes_next is not None:
