@@ -4384,8 +4384,12 @@ class _Planner:
             "Re-bind this Claim by its ID, naming one of the listed citations: "
             + _render_rebind_citation(self.request.surface, claim_id, fresh)
             if replacing is not None
-            else "Name one of the listed citations with "
-            + _option(self.request.surface, "citation", _ID)
+            else (
+                "Name one of the listed citations with "
+                + _option(self.request.surface, "citation", _ID)
+                + "; to switch between a workspace file and a snapshot (or a different source), "
+                "use tx.update(..., cite=...) / set instead of rebind."
+            )
         )
         if not named:
             raise _refuse(
@@ -5292,8 +5296,7 @@ class _Planner:
                     "citations."
                 ),
                 repair=(
-                    "Supply a scoped workspace_observation covering the required workspace "
-                    "sources."
+                    "Supply a scoped workspace_observation covering the required workspace sources."
                 ),
             )
             raise RepinNeedsWorkspaceError(

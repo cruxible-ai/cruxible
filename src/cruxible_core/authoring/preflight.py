@@ -743,8 +743,9 @@ def _compiler_diagnostic(
                 _repair(
                     "replace_evidence",
                     "Re-bind onto evidence with the same role, origin, and CaptureContract "
-                    "(the same file, snapshot source, or Capture contract), or restate the "
-                    "Claim with set/add on the new evidence, or retire it.",
+                    "(the same file, snapshot source, or Capture contract). To switch between "
+                    "a workspace file and a snapshot (or another source), use "
+                    "tx.update(..., cite=...) or set/add on the new evidence, or retire the Claim.",
                     {"offending_element": offending, **owner},
                 ),
             ),

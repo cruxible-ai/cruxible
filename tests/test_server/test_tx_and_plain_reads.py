@@ -722,3 +722,54 @@ def test_tx_repin_batches_atomically_and_enforces_safety_invariants(
     )
     assert _gen_seq(instance_id) == gen_prop + 1
     assert cx.get(Mitigation, "m2").owner == "sre"
+
+
+def test_r5_client_validation_contracts_at_suffix_because_limit_and_rebind_repair(
+    playbill_http: tuple[TestClient, str, Path], tmp_path: Path
+) -> None:
+    """Catch versioned contracts=@N, invalid tx because=, and clarify cross-origin rebind."""
+    from cruxible_client import SchemaDefinitionError
+
+    with pytest.raises(
+        SchemaDefinitionError, match=r"unversioned CaptureContract names.*sec\.scan"
+    ):
+        Field(role="observation", contracts=("sec.scan@1",))
+
+    with pytest.raises(
+        SchemaDefinitionError, match=r"unversioned CaptureContract names.*sec\.scan"
+    ):
+        Field(role="observation", contracts="sec.scan@2")
+
+    client, instance_id, _key = playbill_http
+    ws = tmp_path / "ws_val"
+    ws.mkdir(parents=True, exist_ok=True)
+    doc = ws / "doc.md"
+    doc.write_text("# Doc\n\nFact text.\n", encoding="utf-8")
+    ext = tmp_path / "external.md"
+    ext.write_text("External packet body.\n", encoding="utf-8")
+    cx = _make_sdk(client, instance_id, ws)
+
+    # Fails immediately client-side with exact length before contacting the daemon.
+    long_because = "x" * 409
+    with pytest.raises(TxRefusalError) as len_exc:
+        with cx.tx(because=long_because) as tx:
+            tx.put(Mitigation(id="m1", owner="sec", active=True))
+    assert len_exc.value.error_code == "cruxible.claim.rationale_invalid"
+    assert "409 character(s)" in str(len_exc.value)
+    assert "280" in str(len_exc.value)
+
+    with pytest.raises(TxRefusalError) as nl_exc:
+        with cx.tx(because="line one\nline two") as tx:
+            tx.update(Mitigation, "m1", active=False)
+    assert nl_exc.value.error_code == "cruxible.claim.rationale_invalid"
+
+    # Cross-origin rebind (workspace -> snapshot) names tx.update(..., cite=...) in repair line.
+    with cx.tx(because="Seed mitigation on workspace file") as seed:
+        seed.schema(Mitigation)
+        seed.put(Mitigation(id="m1", owner="sec", active=True), cite=cite("doc.md:3"))
+    owner_proof = cx.get(Mitigation, "m1").proof("owner")
+    assert owner_proof is not None
+    with pytest.raises(TxRefusalError) as rebind_exc:
+        with cx.tx(because="Attempt cross-origin rebind") as rb:
+            rb.rebind(owner_proof, cite=cite(str(ext)))
+    assert "tx.update(..., cite=...)" in (rebind_exc.value.repair_line or "")

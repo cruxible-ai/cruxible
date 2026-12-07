@@ -514,6 +514,25 @@ class Tx:
         if self._closed:
             raise RuntimeError("transaction is already closed")
 
+    def _ensure_claim_because(self) -> None:
+        from cruxible_client.contracts.shapes import CLAIM_RATIONALE_MAX, claim_rationale_problems
+        from cruxible_client.contracts.write import RATIONALE_INVALID
+
+        problems = claim_rationale_problems(self._because)
+        if problems:
+            trimmed_len = len(self._because.strip())
+            repair = (
+                f"Shorten because= to one line of at most {CLAIM_RATIONALE_MAX} characters "
+                "(put longer reasoning in a linked tx.note(...) or workspace Markdown file)."
+            )
+            raise TxRefusalError(
+                RATIONALE_INVALID,
+                f"because= is {trimmed_len} character(s) and must be one line of at most "
+                f"{CLAIM_RATIONALE_MAX} characters ({' and '.join(problems)}).",
+                repair_line=repair,
+                field_path="because",
+            )
+
     def _next_label(self, prefix: str) -> str:
         self._label_counter += 1
         clean = (
@@ -786,6 +805,7 @@ class Tx:
     ) -> Ref[S]:
         """Create or replace all fields of a typed ``Subject`` record; returns typed ``Ref[S]``."""
         self._ensure_open()
+        self._ensure_claim_because()
         if not isinstance(record, Subject):
             raise TypeError(f"tx.put() expects a Subject instance, got {type(record).__name__}")
         model = type(record)
@@ -951,6 +971,7 @@ class Tx:
     ) -> Ref[S]:
         """Partially patch only the supplied fields on an existing (or same-tx) Subject."""
         self._ensure_open()
+        self._ensure_claim_because()
         if not (isinstance(model, type) and issubclass(model, Subject) and model is not Subject):
             raise TypeError(f"tx.update() expects a Subject subclass, got {model!r}")
         merged: dict[str, Any] = {}
@@ -1087,6 +1108,7 @@ class Tx:
     ) -> Tx:
         """Re-cite a live Claim (or all live Claims on ``from_capture``) inside this atomic tx."""
         self._ensure_open()
+        self._ensure_claim_because()
         if (target is None) == (from_capture is None):
             raise ValueError("tx.rebind() takes target or from_capture, not both")
 
@@ -1188,6 +1210,7 @@ class Tx:
     ) -> Tx:
         """Re-pin stale ``based-on`` Claims onto current upstream versions inside this atomic tx."""
         self._ensure_open()
+        self._ensure_claim_because()
 
         def _norm_target(raw: Any) -> str:
             if isinstance(raw, str):
@@ -1270,6 +1293,7 @@ class Tx:
         create_if_absent: bool,
     ) -> Ref[Any]:
         self._ensure_open()
+        self._ensure_claim_because()
         evidence = self._resolve_evidence(cite)
         pins = _normalize_based_on(
             based_on,

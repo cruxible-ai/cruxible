@@ -219,24 +219,32 @@ def ref(model: type[S], subject_id: str) -> Ref[S]:
     return Ref(model.subject_kind(), subject_id)
 
 
+def _check_contract_entry(item: object) -> str:
+    if not isinstance(item, str) or not item.strip():
+        raise SchemaDefinitionError(
+            "Field(..., contracts=...) entries must be non-empty CaptureContract names"
+        )
+    if "@" in item:
+        bare = item.partition("@")[0].strip()
+        suggestion = f" (drop the '@...' suffix, e.g. {bare!r})" if bare else " (drop '@...')"
+        raise SchemaDefinitionError(
+            f"Field(..., contracts=...) expects unversioned CaptureContract names, "
+            f"got {item!r}{suggestion}"
+        )
+    return item
+
+
 def _normalize_field_contracts(contracts: Sequence[str] | str | None) -> tuple[str, ...] | None:
     if contracts is None:
         return None
     if isinstance(contracts, str):
-        if not contracts.strip():
-            raise SchemaDefinitionError("Field(..., contracts=...) must not be empty")
-        return (contracts,)
+        return (_check_contract_entry(contracts),)
     if isinstance(contracts, Sequence) and not isinstance(contracts, (bytes, bytearray)):
-        items = tuple(contracts)
+        items = tuple(_check_contract_entry(item) for item in contracts)
         if not items:
             raise SchemaDefinitionError(
                 "Field(..., contracts=...) requires at least one CaptureContract name"
             )
-        for item in items:
-            if not isinstance(item, str) or not item.strip():
-                raise SchemaDefinitionError(
-                    "Field(..., contracts=...) entries must be non-empty CaptureContract names"
-                )
         if len(set(items)) != len(items):
             raise SchemaDefinitionError("Field(..., contracts=...) names each contract once")
         return items
