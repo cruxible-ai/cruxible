@@ -45,7 +45,7 @@ the project's own state instance.
 - **Scope-backed evidence guidance for negative Claims:** documented
   scope-backed Capture patterns for negative and reachability assertions in
   `docs/evidence-and-admission.md` and `docs/security-walkthrough.md`.
-- **Wheel-bundled plain Markdown user and SDK docs:** bundled the 23 tracked
+- **Wheel-bundled plain Markdown user and SDK docs:** bundled the 24 tracked
   user Markdown guides under `docs/` plus `packages/cruxible-client/README.md`
   (as `python-sdk.md`) inside the `cruxible` wheel and sdist as plain `.md`
   files (validated by a Hatch build hook so `docs/dev/` and non-regular files

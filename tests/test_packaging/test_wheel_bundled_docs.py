@@ -5,7 +5,7 @@ from a copied project tree containing a sentinel ``docs/dev/secret.md`` and
 ``docs/assets/``, installs both wheels into a throwaway venv, and runs all
 checks from a fresh temporary working directory outside the repository checkout:
 
-1. Verifies the sdist and wheel carry exactly the 23 tracked user Markdown docs
+1. Verifies the sdist and wheel carry exactly the 24 tracked user Markdown docs
    plus ``packages/cruxible-client/README.md`` (as ``python-sdk.md`` in the
    wheel) and zero ``docs/dev/`` or ``docs/assets/`` files.
 2. Verifies ``cruxible docs`` is not registered, and that ``cruxible skills
@@ -320,7 +320,7 @@ def installed_wheel(built_artifacts: BuiltArtifacts) -> InstalledWheelEnv:
     )
 
 
-def test_built_sdist_and_wheel_carry_exact_24_docs_and_no_dev_or_assets(
+def test_built_sdist_and_wheel_carry_exact_25_docs_and_no_dev_or_assets(
     built_artifacts: BuiltArtifacts,
 ) -> None:
     with tarfile.open(built_artifacts.sdist) as archive:
@@ -336,7 +336,7 @@ def test_built_sdist_and_wheel_carry_exact_24_docs_and_no_dev_or_assets(
     assert sdist_docs == [f"docs/{name}" for name in USER_DOC_NAMES]
     assert "packages/cruxible-client/README.md" in sdist_names
     assert wheel_docs == [f"cruxible_core/bundled_docs/{name}" for name in BUNDLED_DOC_NAMES]
-    assert len(wheel_docs) == 24
+    assert len(wheel_docs) == 25
     assert not any("docs/dev" in name or "secret.md" in name for name in sdist_names)
     assert not any("docs/assets" in name for name in sdist_names)
     assert not any("dev/" in name or "secret.md" in name for name in wheel_names)

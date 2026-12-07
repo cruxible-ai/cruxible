@@ -710,8 +710,14 @@ def prepare_provider_package(
     )
     shared_runtime_dir = cache_root / "runtimes"
     builder_kwargs: dict[str, Any] = {"python_executable": sys.executable}
-    if "shared_runtime_dir" in inspect.signature(backend.UvSyncBuilder.__init__).parameters:
+    builder_params = inspect.signature(backend.UvSyncBuilder.__init__).parameters
+    if "shared_runtime_dir" in builder_params:
         builder_kwargs["shared_runtime_dir"] = shared_runtime_dir
+    if "link_mode" in builder_params and sys.platform != "darwin":
+        # On Linux filesystems without reflink support (e.g. ext4), uv 0.13+
+        # can silently fall back from --link-mode clone to hardlinks (st_nlink > 1),
+        # which the single-link execution seal rightly refuses.
+        builder_kwargs["link_mode"] = "copy"
     builder = backend.UvSyncBuilder(uv_executable(), **builder_kwargs)
     # The frozen materialization identity names the resolved code, not raw lock
     # bytes. Physical custody also retains uv.lock in its sealed inventory, so
