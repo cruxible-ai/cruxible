@@ -2888,6 +2888,7 @@ def _proposal_records(instance: PlaybillInstance, proposal_id: str) -> dict[str,
         if evaluation is None
         or evaluation.candidate_digest is None
         or "missing_candidate" in missing
+        or evidence.read_closed_locator(evaluation.candidate_digest) is not None
         else evidence.read_candidate(evaluation.candidate_digest)
     )
     return {

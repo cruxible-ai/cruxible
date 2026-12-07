@@ -1223,7 +1223,9 @@ def test_a_proposal_landed_behind_an_earlier_sibling_reviews_its_landing_verdict
     assert _reviewed_verdicts(instance, landed.proposal_id) == expected
     successor = _proposal_result(instance, landed.proposal_id)
     assert successor.candidate is not None
-    source_time = _proposal_result(instance, second).admission.admitted_at
+    source_time = _proposal_result(
+        instance, second, allow_closed_candidate=True
+    ).admission.admitted_at
     assert successor.admission.admitted_at == source_time
 
     assert _approve(instance, reviewer, landed.proposal_id).activation.status == "accepted"  # type: ignore[union-attr]

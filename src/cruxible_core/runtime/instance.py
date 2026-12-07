@@ -2834,12 +2834,6 @@ class PlaybillInstance:
         if is_previewing():
             return False
         evidence = self.proposal_evidence()
-        if outcome == "superseded":
-            try:
-                if evidence.read_admission(proposal_id).procedure_operation is not None:
-                    return False
-            except Exception:
-                return False
         name = candidate_digest.removeprefix("sha256:")
         candidate_path = evidence.candidates / f"{name}.json"
         if not candidate_path.exists():
@@ -2855,12 +2849,22 @@ class PlaybillInstance:
                 return False
             with evidence.index.read(evidence) as connection:
                 rows = connection.execute(
-                    "SELECT withdrawal_path, accepted_sequence "
+                    "SELECT withdrawal_path, accepted_sequence, admission_path "
                     "FROM proposals WHERE candidate_digest=?",
                     (candidate_digest,),
                 ).fetchall()
             if not rows or any(row[1] is not None or row[0] is None for row in rows):
                 return False
+            for row in rows:
+                admission_rel = row[2]
+                if admission_rel is None:
+                    continue
+                try:
+                    raw_admission = (evidence.root / str(admission_rel)).read_bytes()
+                    if json.loads(raw_admission).get("procedure_operation") is not None:
+                        return False
+                except (OSError, ValueError, TypeError):
+                    return False
             summary = evidence.read_candidate_review_summary_if_present(candidate_digest)
             if summary is None:
                 return False

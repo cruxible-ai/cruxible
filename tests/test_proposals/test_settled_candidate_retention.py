@@ -316,6 +316,7 @@ def test_retire_closed_candidate_checks_index_under_review_lock_and_preserves_sh
     monkeypatch.undo()
 
     events: list[str] = []
+    main_tid = threading.get_ident()
     orig_review_lock = instance.review_projection_lock
     orig_index_read = evidence.index.read
     orig_retire = type(evidence).retire_settled_candidate
@@ -325,6 +326,9 @@ def test_retire_closed_candidate_checks_index_under_review_lock_and_preserves_sh
     def tracked_review_lock():
         nonlocal lock_depth
         with orig_review_lock():
+            if threading.get_ident() != main_tid:
+                yield
+                return
             lock_depth += 1
             events.append("review_lock_enter")
             try:

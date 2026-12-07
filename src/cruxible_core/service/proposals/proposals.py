@@ -1346,7 +1346,7 @@ def service_readmit_playbill_proposal(
 def _readmit(
     instance: PlaybillInstance, mode: ChangeMode, *, proposal_id: str, actor_id: str
 ) -> PlaybillProposalReadmitResultV1:
-    source = _proposal_result(instance, proposal_id)
+    source = _proposal_result(instance, proposal_id, allow_closed_candidate=True)
     if source.admission.actor_id != actor_id:
         raise ProposalReadmitNotAuthor(proposal_id, author=source.admission.actor_id)
     from cruxible_core.service.proposals.recompile import recompiled_successor

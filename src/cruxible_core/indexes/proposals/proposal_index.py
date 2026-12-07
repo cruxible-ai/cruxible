@@ -507,6 +507,13 @@ class ProposalIndex:
             raise ProposalIntegrityError("proposal located evidence names another admission")
         proposal_id = ids.pop()
         candidate_digest = evaluation.candidate_digest if evaluation else None
+        candidate_is_closed = bool(
+            candidate_digest is not None
+            and not (
+                evidence.candidates / f"{candidate_digest.removeprefix('sha256:')}.json"
+            ).exists()
+            and evidence.read_closed_locator(candidate_digest) is not None
+        )
         summary = (
             evidence.read_candidate_review_summary_if_present(candidate_digest)
             if candidate_digest
@@ -559,6 +566,7 @@ class ProposalIndex:
             _readmits=admission.readmits.source_proposal_id
             if admission is not None and admission.readmits is not None
             else None,
+            _candidate_is_closed=candidate_is_closed,
         )
 
     def _put(
@@ -566,6 +574,16 @@ class ProposalIndex:
     ) -> None:
         row = dict(row, accepted_sequence=_accepted_sequence(connection, row["candidate_digest"]))
         readmits = row.pop("_readmits", None)
+        candidate_is_closed = row.pop("_candidate_is_closed", False)
+        if candidate_is_closed:
+            prior = connection.execute(
+                "SELECT review_commit_oid, review_context_digest "
+                "FROM proposals WHERE proposal_id=?",
+                (row["proposal_id"],),
+            ).fetchone()
+            if prior is not None and prior[0] is not None:
+                row["review_commit_oid"] = prior[0]
+                row["review_context_digest"] = prior[1]
         names = ",".join(row)
         connection.execute(
             f"INSERT OR REPLACE INTO proposals ({names}) VALUES ({','.join('?' for _ in row)})",
