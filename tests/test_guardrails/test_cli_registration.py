@@ -160,9 +160,9 @@ def test_every_command_defined_in_the_commands_package_is_reachable() -> None:
     # `kit adopt` and `kit run`; `skills list|install` add two; `hook
     # session-start|install` add two; `secret set|list|remove` add three;
     # `source ingest|add|remove|list|show|export|plan|apply` add eight while
-    # `files add|remove` leave (+6 net); `repin` adds one.
-    assert len(leaf_claims) == 136, (
-        f"expected 136 Cruxible/host leaf commands, found {len(leaf_claims)}"
+    # `files add|remove` leave (+6 net); `repin` adds one; `line list` adds one.
+    assert len(leaf_claims) == 137, (
+        f"expected 137 Cruxible/host leaf commands, found {len(leaf_claims)}"
     )
 
     reachable = set(leaf_claims)
@@ -217,10 +217,105 @@ def test_line_help_lists_exactly_the_line_verbs_each_with_help() -> None:
     # A verb row is indented two spaces; a wrapped summary continues deeper.
     rows = [row for row in listed.splitlines() if row.startswith("  ") and row[2] != " "]
     verbs = {row.split()[0]: row.split(None, 1)[1:] for row in rows}
-    assert set(verbs) == {"enable", "disable", "run", "evaluate", "dispatch", "grant"}, shown.output
+    assert set(verbs) == {
+        "list",
+        "enable",
+        "disable",
+        "run",
+        "evaluate",
+        "dispatch",
+        "grant",
+    }, shown.output
     assert all(summary and summary[0].strip() for summary in verbs.values()), shown.output
     for verb in verbs:
         page = runner.invoke(cli, ["line", verb, "--help"])
         assert page.exit_code == 0, page.output
         body = page.output.split("\n\n", 2)[1].strip()
         assert body and not body.startswith("Options:"), (verb, page.output)
+
+
+def test_root_help_groups_all_commands_without_other_section() -> None:
+    """Root CLI help groups commands into readable sections with zero ungrouped commands."""
+    from click.testing import CliRunner
+
+    from cruxible_core.cli.main import CLI_COMMANDS, cli
+
+    shown = CliRunner().invoke(cli, ["--help"])
+    assert shown.exit_code == 0, shown.output
+    for heading in (
+        "Everyday Commands:",
+        "Governance & Provenance:",
+        "Automation & Vocabulary:",
+        "Server, Clients & Admin:",
+    ):
+        assert heading in shown.output
+    assert "Other Commands:" not in shown.output
+    assert "schema.py" in shown.output
+    listed = {
+        line.split()[0]
+        for line in shown.output.split("Everyday Commands:", 1)[1].splitlines()
+        if line.startswith("  ") and len(line) > 2 and line[2] != " "
+    }
+    assert listed == set(CLI_COMMANDS)
+
+
+def test_line_list_cli_renders_text_and_json(monkeypatch: object) -> None:
+    """`cruxible line list` delegates to orient(section='lines') cleanly."""
+    import json
+    from datetime import UTC, datetime
+
+    from click.testing import CliRunner
+
+    from cruxible_client.contracts.operational_reads import OrientLine
+    from cruxible_client.contracts.orient import OrientResult
+    from cruxible_client.contracts.projection import AcceptedCoordinate
+    from cruxible_core.cli.commands import playbill as playbill_cmd
+    from cruxible_core.cli.main import cli
+
+    fake_result = OrientResult(
+        instance="inst_test",
+        coordinate=AcceptedCoordinate(
+            git_oid="a" * 40,
+            semantic_root="sha256:" + "1" * 64,
+            generation_root="sha256:" + "2" * 64,
+            compiler_digest="sha256:" + "3" * 64,
+        ),
+        generation=3,
+        proposed_at=datetime(2026, 12, 6, 12, tzinfo=UTC),
+        evaluation_time=datetime(2026, 12, 6, 12, tzinfo=UTC),
+        section="lines",
+        lines=(
+            OrientLine(
+                line="sec.triage",
+                lifecycle="live",
+                procedure="sec.triage",
+                authority="settle",
+                trigger="manual",
+                enablement="running",
+                due=0,
+                waiting=0,
+            ),
+        ),
+    )
+
+    class _StubClient:
+        def orient(self, instance_id: str, **kwargs: object) -> OrientResult:
+            assert instance_id == "inst_test"
+            assert kwargs["section"] == "lines"
+            return fake_result
+
+    monkeypatch.setattr(  # type: ignore[attr-defined]
+        playbill_cmd,
+        "_server_call",
+        lambda fn, **_kw: fn(_StubClient(), "inst_test"),
+    )
+    runner = CliRunner()
+    text_res = runner.invoke(cli, ["line", "list"])
+    assert text_res.exit_code == 0, text_res.output
+    assert "sec.triage" in text_res.output
+    assert "settle" in text_res.output
+
+    json_res = runner.invoke(cli, ["line", "list", "--json"])
+    assert json_res.exit_code == 0, json_res.output
+    payload = json.loads(json_res.output)
+    assert payload["lines"][0]["line"] == "sec.triage"

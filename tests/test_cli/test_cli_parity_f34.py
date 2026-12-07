@@ -419,10 +419,6 @@ def test_protected_cruxible_paths_return_typed_refusals_never_value_error(
     ("argv", "expected_fragments"),
     [
         (
-            ["line", "list"],
-            ("No such command 'list'", "Repair: cruxible orient --section lines"),
-        ),
-        (
             ["orient", "--section", "automation"],
             (
                 "procedures",
@@ -454,7 +450,6 @@ def test_protected_cruxible_paths_return_typed_refusals_never_value_error(
         ),
     ],
     ids=[
-        "line-list",
         "orient-section-automation",
         "capture-read-json",
         "line-enable-yes-json",

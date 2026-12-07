@@ -579,12 +579,87 @@ def _after_command_update_check(ctx: click.Context) -> None:
         return
 
 
-_MISSING_SUBCOMMAND_HINTS: dict[tuple[str, str], str] = {
-    ("line", "list"): (
-        "No such command 'list'. Lines are listed via orient.\n"
-        "Repair: cruxible orient --section lines"
+_MISSING_SUBCOMMAND_HINTS: dict[tuple[str, str], str] = {}
+
+_ROOT_HELP_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "Everyday Commands",
+        (
+            "init",
+            "orient",
+            "next",
+            "get",
+            "query",
+            "python",
+            "stub",
+            "floor",
+            "note",
+            "rebind",
+            "repin",
+            "set",
+            "add",
+            "retire",
+            "write",
+        ),
     ),
-}
+    (
+        "Governance & Provenance",
+        (
+            "proposal",
+            "principal",
+            "claim",
+            "source",
+            "capture",
+            "audit",
+            "since",
+            "backlinks",
+            "coverage",
+            "document",
+            "files",
+            "section",
+            "link",
+            "ledger",
+            "whoami",
+        ),
+    ),
+    (
+        "Automation & Vocabulary",
+        (
+            "line",
+            "procedure",
+            "provider",
+            "inbox",
+            "runbook",
+            "action",
+            "claim-type",
+            "capture-contract",
+            "vocabulary",
+            "kit",
+            "authoring",
+            "prediction",
+            "duplicates",
+            "block",
+        ),
+    ),
+    (
+        "Server, Clients & Admin",
+        (
+            "server",
+            "mcp",
+            "skills",
+            "hook",
+            "console",
+            "context",
+            "workspace",
+            "instance",
+            "host",
+            "credential",
+            "secret",
+            "compiler",
+            "body",
+        ),
+    ),
+)
 
 
 class LazyGroup(click.Group):
@@ -662,6 +737,35 @@ class LazyGroup(click.Group):
         if group is not self:
             return group.shell_complete(*args, **kwargs)
         return super().shell_complete(*args, **kwargs)
+
+    def format_commands(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
+        """Group root CLI commands by workflow while leaving subcommand groups standard."""
+        if ctx.parent is not None:
+            super().format_commands(ctx, formatter)
+            return
+        all_names = list(self.list_commands(ctx))
+        if not all_names:
+            return
+        max_len = max(len(name) for name in all_names)
+        limit = formatter.width - 6 - max_len
+        rows_by_name: dict[str, tuple[str, str]] = {}
+        for subcommand in all_names:
+            cmd = self.get_command(ctx, subcommand)
+            if cmd is None or cmd.hidden:
+                continue
+            rows_by_name[subcommand] = (subcommand, cmd.get_short_help_str(limit))
+
+        placed: set[str] = set()
+        for heading, names in _ROOT_HELP_SECTIONS:
+            section_rows = [rows_by_name[n] for n in names if n in rows_by_name]
+            if section_rows:
+                placed.update(n for n, _ in section_rows)
+                with formatter.section(heading):
+                    formatter.write_dl(section_rows)
+        remaining = [rows_by_name[n] for n in all_names if n in rows_by_name and n not in placed]
+        if remaining:
+            with formatter.section("Other Commands"):
+                formatter.write_dl(remaining)
 
 
 _COMMAND_PACKAGE = "cruxible_core.cli.commands"
@@ -1032,6 +1136,11 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
     "line": _group(
         "Enable, run, grant and recover accepted Lines.",
         {
+            "list": _command(
+                "playbill",
+                "list_lines",
+                "List accepted Lines (same data as orient --section lines).",
+            ),
             "enable": _command(
                 "playbill", "enable_line", "Enable a Line so its Triggers admit work."
             ),
@@ -1127,7 +1236,11 @@ CLI_COMMANDS: dict[str, LazyCommandSpec] = {
     "orient": _command(
         "read_commands", "orient", "Map accepted state: kinds, attention and next commands."
     ),
-    "stub": _command("playbill", "world_stub", "Write a .pyi typing the accepted world."),
+    "stub": _command(
+        "playbill",
+        "world_stub",
+        "Write a compact schema.py module typing the accepted vocabulary.",
+    ),
     "vocabulary": _group(
         "Export, plan and apply the vocabulary file (.cruxible/vocabulary.yaml).",
         {

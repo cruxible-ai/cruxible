@@ -11618,6 +11618,75 @@ def _enable_lines(
         raise SystemExit(1)
 
 
+def _build_list_lines() -> click.Command:
+    from cruxible_client.contracts._read_limits import ORIENT_DEFAULT_LIMIT, ORIENT_MAX_LIMIT
+
+    @line_group.command("list")
+    @click.option(
+        "--limit",
+        type=click.IntRange(1, ORIENT_MAX_LIMIT),
+        default=ORIENT_DEFAULT_LIMIT,
+        show_default=True,
+    )
+    @click.option("--cursor", default=None, help="next_cursor from the previous page.")
+    @click.option(
+        "--at",
+        "at_oid",
+        default=None,
+        help=(
+            "An accepted generation's Git OID, a unique 12+ hex prefix, or its number "
+            "(all digits, 11 or fewer, is always a generation number)."
+        ),
+    )
+    @click.option("--evaluation-time", default=None, help="Explicit ISO-8601 evaluation time.")
+    @full_ids_option
+    @json_option
+    @handle_errors
+    def _list_lines(
+        limit: int,
+        cursor: str | None,
+        at_oid: str | None,
+        evaluation_time: str | None,
+        output_json: bool,
+    ) -> None:
+        """List accepted Lines (same data as `cruxible orient --section lines`)."""
+
+        result = _server_call(
+            lambda client, instance_id: client.orient(
+                instance_id,
+                section="lines",
+                limit=limit,
+                cursor=cursor,
+                at=at_oid,
+                evaluation_time=evaluation_time,
+                surface="cli",
+                full_ids=full_ids_requested(),
+            ),
+            command_name="cruxible line list",
+        )
+        if output_json:
+            _emit_json(result.model_dump(mode="json"))
+            return
+        lines = result.lines or ()
+        if not lines:
+            click.echo("(no lines)")
+        else:
+            click.echo("LINE  PROCEDURE  AUTHORITY  ENABLEMENT  TRIGGER  DUE  WAITING")
+            for record in lines:
+                enabled = record.enablement or "-"
+                click.echo(
+                    f"{record.line}  {record.procedure}  {record.authority}  "
+                    f"{enabled}  {record.trigger}  {record.due}  {record.waiting}"
+                )
+        echo_human(f"Coordinate: {result.coordinate.git_oid}")
+        _echo_list_continuation(result.next_cursor)
+
+    return _list_lines
+
+
+list_lines = _build_list_lines()
+
+
 @line_group.command("enable")
 @click.argument("lines", nargs=-1, metavar="[LINE]...")
 @click.option(
@@ -12556,8 +12625,8 @@ def audit(
 def world_stub(out_path: str | None) -> None:
     """Write a compact schema.py module typing this instance's accepted vocabulary.
 
-    Emits plain typed Subject subclasses and companion *Patch TypedDicts from the
-    accepted SubjectKinds and ClaimTypes. The header stamps the vocabulary digest,
+    Emits plain typed Subject subclasses plus companion *Patch and *Row TypedDicts
+    from the accepted SubjectKinds and ClaimTypes. The header stamps the vocabulary digest,
     so output changes only when definitions move. `cruxible init` and
     `workspace attach` write it to .cruxible/schema.py, and floor delivery keeps
     that file current; this command writes it explicitly (stdout or --out).
