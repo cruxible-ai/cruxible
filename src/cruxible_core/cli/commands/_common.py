@@ -327,8 +327,13 @@ def change_control_options(fn: Callable[..., Any]) -> Callable[..., Any]:
             # --commit already commits without a preview to confirm: --yes adds nothing.
             yes = False
         ctx = click.get_current_context()
+        path = _ctx_command_path(ctx)
+        if yes and path in _DIRECT_COMMIT_COMMANDS:
+            if kwargs.get("dry_run") is True:
+                raise click.UsageError("--yes commits a change; drop --dry-run")
+            # Direct-commit commands have no preview prompt to confirm: --yes is a no-op.
+            yes = False
         if yes and output_json:
-            path = _ctx_command_path(ctx)
             if path in _YES_WITH_JSON_COMMANDS:
                 if kwargs.get("dry_run") is not None:
                     raise click.UsageError("--yes commits a change; drop --dry-run")
@@ -336,15 +341,9 @@ def change_control_options(fn: Callable[..., Any]) -> Callable[..., Any]:
                 yes = False
             else:
                 cmd = " ".join(("cruxible", *path)) if path else "cruxible"
-                if path in _DIRECT_COMMIT_COMMANDS:
-                    raise click.UsageError(
-                        f"--yes only confirms commands that preview by default; `{cmd}` commits "
-                        "directly and cannot be combined with --json.\n"
-                        f"Repair: rerun `{cmd}` without --yes (use --json alone or --commit --json)"
-                    )
                 raise click.UsageError(
-                    "--yes renders a human preview and then commits it, so it cannot be combined "
-                    "with --json.\n"
+                    "--yes renders a human preview and then commits it, so --yes cannot be "
+                    "combined with --json.\n"
                     f"Repair: preview with `{cmd} --json`, "
                     "then commit with `--commit --at OID --json`"
                 )

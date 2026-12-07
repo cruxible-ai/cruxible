@@ -919,8 +919,9 @@ def _follow_entry(spec: str, option: str) -> dict[str, str]:
     type=click.IntRange(1, QUERY_ANSWER_MAX_RESULTS),
     default=None,
     help=(
-        f"Rows to show (default {QUERY_DEFAULT_LIMIT}); past "
-        f"{QUERY_MAX_LIMIT} the CLI follows the cursor page by page."
+        f"Rows to show (default {QUERY_DEFAULT_LIMIT}, max {QUERY_ANSWER_MAX_RESULTS}); "
+        f"past {QUERY_MAX_LIMIT} the CLI follows the cursor page by page, "
+        f"or pass --all for up to {QUERY_ANSWER_MAX_RESULTS} rows."
     ),
 )
 @click.option(

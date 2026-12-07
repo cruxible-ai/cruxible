@@ -433,17 +433,9 @@ def test_protected_cruxible_paths_return_typed_refusals_never_value_error(
             ("always outputs JSON", "Repair: cruxible capture read sha256:abcd"),
         ),
         (
-            ["line", "enable", "daily-sync", "--yes", "--json"],
-            (
-                "commits directly",
-                "Repair: rerun `cruxible line enable` without --yes "
-                "(use --json alone or --commit --json)",
-            ),
-        ),
-        (
             ["kit", "remove", "acme", "--yes", "--json"],
             (
-                "cannot be combined with --json",
+                "--yes cannot be combined with --json",
                 "Repair: preview with `cruxible kit remove --json`, "
                 "then commit with `--commit --at OID --json`",
             ),
@@ -452,7 +444,6 @@ def test_protected_cruxible_paths_return_typed_refusals_never_value_error(
     ids=[
         "orient-section-automation",
         "capture-read-json",
-        "line-enable-yes-json",
         "kit-remove-yes-json",
     ],
 )
@@ -463,8 +454,43 @@ def test_common_cli_guesses_emit_explicit_repair_hints(
     assert result.exit_code == 2, result.output
     for fragment in expected_fragments:
         assert fragment in result.stderr, (argv, fragment, result.stderr)
-    if argv[:2] == ["line", "enable"]:
-        assert "--at OID" not in result.stderr
+
+
+def test_direct_commit_yes_is_noop_including_with_json(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A6: --yes is a harmless no-op on direct-commit commands, even with --json."""
+    from cruxible_core.cli.commands import playbill as playbill_cli
+
+    called: list[str] = []
+
+    class _DummyModel:
+        def model_dump(self, *, mode: str = "json") -> dict[str, object]:
+            return {"ok": True, "mode": mode}
+
+    def _fake_server_call(_fn: object, *, command_name: str = "") -> object:
+        called.append(command_name)
+        return _DummyModel()
+
+    monkeypatch.setattr(playbill_cli, "_server_call", _fake_server_call)
+    result = CliRunner().invoke(cli, ["line", "enable", "daily-sync", "--yes", "--json"])
+    assert result.exit_code == 0, result.output
+    assert called == ["cruxible line enable"]
+
+    # Contradictory --yes --dry-run still fails with UsageError.
+    conflict = CliRunner().invoke(
+        cli, ["line", "enable", "daily-sync", "--yes", "--dry-run", "--json"]
+    )
+    assert conflict.exit_code == 2
+    assert "drop --dry-run" in conflict.stderr
+
+
+def test_query_help_mentions_max_limit_and_all() -> None:
+    """A6: cruxible query --help states max limit 5000 and --all."""
+    result = CliRunner().invoke(cli, ["query", "--help"])
+    assert result.exit_code == 0, result.output
+    assert "5000" in result.output
+    assert "--all" in result.output
 
 
 def test_principal_list_delegates_to_orient_principals(monkeypatch: pytest.MonkeyPatch) -> None:
