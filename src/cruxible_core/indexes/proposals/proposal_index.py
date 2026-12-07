@@ -821,9 +821,15 @@ class ProposalIndex:
                     marker = self._sync(evidence, writer, check_review_context=review_context)
                     # A clean checkpoint needs no durable marker rewrite on a read.
                     if marker.get("clean") is True:
-                        commit_working_write(
+                        after = commit_working_write(
                             writer, self._file_stamp, before, snapshots=self._snapshots
                         )
+                        if after != before:
+                            self._on_commit(before, after)
+                            marker.update(database_stamp=after)
+                            self._write_marker(evidence.root, marker)
+                            self._stamp = after
+                            self._remember(evidence.root, marker)
                     else:
                         self._finish(evidence, writer, marker, before)
                 except BaseException:
