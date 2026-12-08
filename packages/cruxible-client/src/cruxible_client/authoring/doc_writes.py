@@ -9,15 +9,19 @@ from __future__ import annotations
 import base64
 import hashlib
 import shlex
+import threading
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
+from weakref import WeakKeyDictionary
 
 from cruxible_client._safe_files import ContainmentError, HeldRoot, read_regular_file
 from cruxible_client.authoring.files import (
+    CatalogEnsured,
     FileCatalogEditError,
     default_catalog_name,
+    ensure_catalog_entries,
     media_type_for,
 )
 from cruxible_client.authoring.page_writes import PageWriteError, replace_page_file
@@ -101,6 +105,64 @@ from cruxible_client.contracts.write import (
     WriteRequest,
     WriteSourceRegistration,
 )
+
+#: Immutable compiler rule digests shipped prior to revision 76 (`source-registry`).
+#: Preimages never change; instances whose accepted head carries one of these digests
+#: do not admit governed source records (`sources/<source_id>.json`).
+PRE_SOURCE_REGISTRY_COMPILER_DIGESTS: frozenset[str] = frozenset(
+    {
+        # rev 73: retiring-query-traversal (0.5.x)
+        "sha256:5b1e93a005c680b1709f9c58c6fba03ef8ff87f9ec4b38b1b7fab6fb04891be8",
+        # rev 74: based-on-observation-carry (0.6.x)
+        "sha256:5925eaa1f538489f6de2befc2bc44718d8d317eefa12a192d16af1f94c884dac",
+        # rev 75: provider-credentials (0.7.0 pre-rev-76)
+        "sha256:3f1f8582a81c3f5f4d89090a6f26086d2bdf2db7c1fd5bd0d6a96bc6c5b7d464",
+    }
+)
+
+_SOURCE_ADMISSION_LOCK = threading.Lock()
+# Per-client cache: instance_id -> (accepted head git_oid, admits_governed_sources).
+# Keying by head git_oid ensures a live client refreshes immediately after a governed
+# compiler upgrade advances the accepted head.
+_SOURCE_ADMISSION_CACHE: WeakKeyDictionary[Any, dict[str, tuple[str, bool]]] = WeakKeyDictionary()
+
+
+def _compiler_admits_governed_sources(compiler_digest: str) -> bool:
+    return compiler_digest not in PRE_SOURCE_REGISTRY_COMPILER_DIGESTS
+
+
+def _cached_source_admission(
+    client: Any, instance_id: str, head_git_oid: str | None
+) -> bool | None:
+    if client is None or not head_git_oid:
+        return None
+    with _SOURCE_ADMISSION_LOCK:
+        try:
+            by_instance = _SOURCE_ADMISSION_CACHE.get(client)
+        except TypeError:
+            return None
+        if by_instance is None:
+            return None
+        cached = by_instance.get(instance_id)
+        if cached is not None and cached[0] == head_git_oid:
+            return cached[1]
+    return None
+
+
+def _store_source_admission(
+    client: Any, instance_id: str, head_git_oid: str | None, admits: bool
+) -> None:
+    if client is None or not head_git_oid:
+        return
+    with _SOURCE_ADMISSION_LOCK:
+        try:
+            by_instance = _SOURCE_ADMISSION_CACHE.get(client)
+            if by_instance is None:
+                by_instance = {}
+                _SOURCE_ADMISSION_CACHE[client] = by_instance
+            by_instance[instance_id] = (head_git_oid, admits)
+        except TypeError:
+            return
 
 
 def _path(workspace: Path, file: str) -> Path:
@@ -328,13 +390,21 @@ def _observe_about(
 
 
 def _catalogue_cited(
-    request: WriteRequest, outcome: WriteOutcome, workspace: Path, states: Iterable[_File]
+    request: WriteRequest,
+    outcome: WriteOutcome,
+    workspace: Path,
+    states: Iterable[_File],
+    *,
+    persist_legacy_catalog: bool = False,
 ) -> WriteOutcome:
-    """Report newly ledger-registered workspace sources in ``outcome.catalogued``.
+    """Report newly registered workspace sources in ``outcome.catalogued``.
 
-    Writes auto-register workspace sources directly into the governed ledger
-    (``sources/<source_id>.json``) via ``WriteRequest.sources`` and never mutate
-    ``.cruxible/files.yaml``.
+    On revision 76+ instances, writes auto-register workspace sources directly
+    into the governed ledger (``sources/<source_id>.json``) via
+    ``WriteRequest.sources`` and never mutate ``.cruxible/files.yaml``.
+    On pre-revision-76 instances (``persist_legacy_catalog=True``), newly cited
+    files are persisted to the local portable ``.cruxible/files.yaml`` catalog
+    to preserve pre-0.7.0 behavior without requiring a compiler upgrade.
     """
 
     cited = [state for state in states if state.catalogue and not state.ops]
@@ -346,15 +416,62 @@ def _catalogue_cited(
         written = False
     else:
         return outcome
-    catalogued = tuple(
-        CataloguedFile(
-            file=state.rel_path or state.path.relative_to(workspace).as_posix(),
-            name=state.source_id,
-            written=written,
+    if not persist_legacy_catalog:
+        catalogued = tuple(
+            CataloguedFile(
+                file=state.rel_path or state.path.relative_to(workspace).as_posix(),
+                name=state.source_id,
+                written=written,
+            )
+            for state in cited
         )
-        for state in cited
-    )
-    return outcome.model_copy(update={"catalogued": catalogued})
+        return outcome.model_copy(update={"catalogued": catalogued})
+    entries: list[CataloguedFile] = []
+    missed: list[str] = []
+    ensured: dict[Path, CatalogEnsured] = {}
+    if written:
+        # One locked read-modify-write for every cited file, not one per file.
+        try:
+            results = ensure_catalog_entries(
+                workspace, [(state.source_id, state.path) for state in cited]
+            )
+        except (FileCatalogEditError, OSError) as exc:
+            results = tuple(
+                CatalogEnsured(
+                    state.source_id,
+                    state.path,
+                    "refused",
+                    error=exc
+                    if isinstance(exc, FileCatalogEditError)
+                    else FileCatalogEditError("catalog_invalid", str(exc)),
+                )
+                for state in cited
+            )
+        ensured = {item.path: item for item in results}
+    for state in cited:
+        relative = state.rel_path or state.path.relative_to(workspace).as_posix()
+        added = written
+        result = ensured.get(state.path)
+        if result is not None and result.status == "path_catalogued":
+            added = False
+            missed.append(
+                f"{relative} is catalogued as {result.catalogued_as} now; re-cite it "
+                "to name it that way"
+            )
+        elif result is not None and result.status == "refused":
+            added = False
+            taken = result.error is not None and result.error.reason == "entry_exists"
+            missed.append(
+                f"{state.source_id} is catalogued for another file; catalogue "
+                f"{relative} under another name in .cruxible/files.yaml and re-cite it"
+                if taken
+                else f"add {state.source_id}: {relative} to .cruxible/files.yaml"
+            )
+        entries.append(CataloguedFile(file=relative, name=state.source_id, written=added))
+    update: dict[str, object] = {"catalogued": tuple(entries)}
+    if missed:
+        update["next"] = "; ".join(filter(None, [outcome.next, *missed]))
+    return outcome.model_copy(update=update)
 
 
 def _observe_snapshot_evidence(
@@ -636,6 +753,8 @@ def _write_workspace(
     loaded_by_source_id: dict[str, _File] = {}
     loaded_by_locator: dict[tuple[str, str], _File] = {}
     client_initialized = False
+    admits_governed_sources: bool | None = None
+    observed_head_oid: str | None = None
     local_aliases: Mapping[str, Path] = (
         load_local_root_aliases(workspace) if workspace.is_dir() else {"default": workspace}
     )
@@ -655,9 +774,44 @@ def _write_workspace(
                 client, instance_id = client_factory()
         return client, instance_id
 
+    def _admits_governed_sources() -> bool:
+        nonlocal admits_governed_sources, observed_head_oid
+        if admits_governed_sources is not None:
+            return admits_governed_sources
+        c, iid = _ensure_client()
+        if c is None or iid is None or not hasattr(c, "head"):
+            admits_governed_sources = True
+            return True
+        cached = _cached_source_admission(c, iid, observed_head_oid)
+        if cached is not None:
+            admits_governed_sources = cached
+            return cached
+        try:
+            head = c.head(iid)
+        except Exception:  # noqa: BLE001 - fall back when client does not expose head
+            admits_governed_sources = True
+            return True
+        coord = getattr(head, "coordinate", None)
+        digest = getattr(coord, "compiler_digest", None)
+        git_oid = getattr(coord, "git_oid", None)
+        if isinstance(git_oid, str) and git_oid:
+            observed_head_oid = git_oid
+        admits = (
+            _compiler_admits_governed_sources(digest)
+            if isinstance(digest, str) and digest
+            else True
+        )
+        admits_governed_sources = admits
+        _store_source_admission(c, iid, observed_head_oid, admits)
+        return admits
+
     def _lookup_source_by_id(candidate_id: str) -> SourceRegistration | None:
+        nonlocal admits_governed_sources, observed_head_oid
         if candidate_id in governed_by_id:
             return governed_by_id[candidate_id]
+        if admits_governed_sources is False:
+            governed_by_id[candidate_id] = None
+            return None
         try:
             source_path(candidate_id)
         except SourceFormatError:
@@ -676,20 +830,30 @@ def _write_workspace(
                 )
             except Exception:  # noqa: BLE001 - fall back when client does not expose list_sources
                 page = None
-            if page is not None and page.items:
-                reg = SourceRegistration.model_validate(
-                    page.items[0].source.model_dump(mode="json")
-                )
-                if reg.source_id == candidate_id and isinstance(reg.spec, WorkspaceSourceSpec):
-                    found = reg
-                    _record_governed(found)
+            if page is not None:
+                page_oid = getattr(page, "git_oid", None)
+                if isinstance(page_oid, str) and page_oid:
+                    observed_head_oid = page_oid
+                if page.items:
+                    admits_governed_sources = True
+                    _store_source_admission(c, iid, observed_head_oid, True)
+                    reg = SourceRegistration.model_validate(
+                        page.items[0].source.model_dump(mode="json")
+                    )
+                    if reg.source_id == candidate_id and isinstance(reg.spec, WorkspaceSourceSpec):
+                        found = reg
+                        _record_governed(found)
         governed_by_id[candidate_id] = found
         return found
 
     def _lookup_source_by_locator(root_name: str, rel_posix: str) -> SourceRegistration | None:
+        nonlocal admits_governed_sources, observed_head_oid
         key = (root_name, rel_posix)
         if key in governed_by_locator:
             return governed_by_locator[key]
+        if admits_governed_sources is False:
+            governed_by_locator[key] = None
+            return None
         c, iid = _ensure_client()
         found: SourceRegistration | None = None
         if c is not None and iid is not None and hasattr(c, "list_sources"):
@@ -704,13 +868,19 @@ def _write_workspace(
                 )
             except Exception:  # noqa: BLE001 - fall back when client does not expose list_sources
                 page = None
-            if page is not None and page.items:
-                reg = SourceRegistration.model_validate(
-                    page.items[0].source.model_dump(mode="json")
-                )
-                if isinstance(reg.spec, WorkspaceSourceSpec):
-                    found = reg
-                    _record_governed(found)
+            if page is not None:
+                page_oid = getattr(page, "git_oid", None)
+                if isinstance(page_oid, str) and page_oid:
+                    observed_head_oid = page_oid
+                if page.items:
+                    admits_governed_sources = True
+                    _store_source_admission(c, iid, observed_head_oid, True)
+                    reg = SourceRegistration.model_validate(
+                        page.items[0].source.model_dump(mode="json")
+                    )
+                    if isinstance(reg.spec, WorkspaceSourceSpec):
+                        found = reg
+                        _record_governed(found)
         governed_by_locator[key] = found
         return found
 
@@ -791,8 +961,8 @@ def _write_workspace(
                     else default_catalog_name(workspace, path)
                 )
             )
-            needs_ledger_reg = True
-            if _lookup_source_by_id(source_id) is not None:
+            needs_ledger_reg = _admits_governed_sources()
+            if needs_ledger_reg and _lookup_source_by_id(source_id) is not None:
                 raise DocSectionError(
                     "catalog_name_exists",
                     f"Another file is already registered as {source_id}.",
@@ -1080,7 +1250,24 @@ def _write_workspace(
         }
     )
     outcome = submit(observed)
-    outcome = _catalogue_cited(request, outcome, workspace, files.values())
+    accepted_coord = outcome.accepted_coordinate
+    if accepted_coord is not None:
+        c, iid = _ensure_client()
+        if c is not None and iid is not None:
+            _store_source_admission(
+                c,
+                iid,
+                accepted_coord.git_oid,
+                _compiler_admits_governed_sources(accepted_coord.compiler_digest),
+            )
+    persist_legacy_catalog = admits_governed_sources is False
+    outcome = _catalogue_cited(
+        request,
+        outcome,
+        workspace,
+        files.values(),
+        persist_legacy_catalog=persist_legacy_catalog,
+    )
     if not records:
         return outcome
     outcomes = [
@@ -1137,7 +1324,13 @@ def _write_workspace(
                 for index, changed in zip(state.record_indices, applied, strict=True)
                 if changed and (token := outcomes[index].confirmation) is not None
             )
-            if state.entry is not None and state.entry.is_document:
+            if persist_legacy_catalog and state.entry is None:
+                # One locked, idempotent catalog merge after the file is written on
+                # pre-revision-76 instances that cannot hold governed sources yet.
+                (ensured,) = ensure_catalog_entries(workspace, [(state.source_id, state.path)])
+                if ensured.error is not None:
+                    raise ensured.error
+            elif state.entry is not None and state.entry.is_document:
                 followup = (
                     f"cruxible files propose --file {shlex.quote(state.source_id)} "
                     f"--name doc-revision --root {shlex.quote(str(workspace))}"
