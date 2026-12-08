@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import shlex
 from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
@@ -189,6 +190,7 @@ from cruxible_core.service.proposals.publications import (
 from cruxible_core.storage.cas import BodyAccessContext
 from cruxible_core.storage.read_positions import read_body
 
+_SOURCE_ID_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,127}$")
 NEXT_ITEM_ID_DOMAIN = "playbill-next-item-v1"
 NEXT_RESULT_V2_DIGEST_DOMAIN = "playbill-next-result-v2"
 DEFAULT_EXPIRING_WITHIN_MICROSECONDS = 604_800_000_000
@@ -421,6 +423,15 @@ class NextWorkspaceObservation(_StrictNextModel):
     observed_roots: tuple[str, ...] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    # Explicit workspace source ID scope scanned by this caller (e.g. from
+    # ``only_source_ids`` on repin/settlement checks). When set, workspace-source
+    # checks evaluate only these source IDs and summarize omitted unrequested
+    # cited workspace sources on ``status`` instead of emitting per-source
+    # ``citation_source_unobserved`` rows. Absent on unscoped reads (fail-closed
+    # default: every cited workspace source is checked).
+    observed_source_ids: tuple[str, ...] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     # Single-use server-issued coverage observation receipt proving this observation
     # came from a fresh coverage scan at the current accepted head.
     observation_receipt: str | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -435,6 +446,18 @@ class NextWorkspaceObservation(_StrictNextModel):
         for root in value:
             if not root or len(root) > 64:
                 raise ValueError("next observed_roots entries must be non-empty root names")
+        return value
+
+    @field_validator("observed_source_ids")
+    @classmethod
+    def _observed_source_ids(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        if value is None:
+            return None
+        if value != tuple(sorted(set(value), key=lambda item: item.encode("utf-8"))):
+            raise ValueError("next observed_source_ids must be sorted and unique")
+        for source_id in value:
+            if _SOURCE_ID_RE.fullmatch(source_id) is None:
+                raise ValueError(f"next observed_source_ids entry is invalid: {source_id!r}")
         return value
 
     @field_validator("missing_bindings")
@@ -475,6 +498,17 @@ class NextWorkspaceObservation(_StrictNextModel):
     def _floor_shape(self) -> "NextWorkspaceObservation":
         if self.floor_status == "current" and self.installed_coordinate is None:
             raise ValueError("a current floor observation requires its installed coordinate")
+        if self.observed_source_ids is not None:
+            if self.drift_observations is not None:
+                raise ValueError(
+                    "next observed_source_ids cannot be combined with drift_observations"
+                )
+            if self.source_observations is not None:
+                allowed = frozenset(self.observed_source_ids)
+                if any(item.source_id not in allowed for item in self.source_observations):
+                    raise ValueError(
+                        "next source_observations entries must be included in observed_source_ids"
+                    )
         return self
 
 
@@ -803,6 +837,15 @@ class PlaybillNextStatusV1(_StrictNextModel):
     unobserved_roots: tuple[str, ...] = Field(
         default_factory=tuple, exclude_if=lambda value: not value
     )
+    #: Explicit workspace source ID scope evaluated from
+    #: ``workspace_observation.observed_source_ids``. Omitted on unscoped reads.
+    observed_source_ids: tuple[str, ...] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    #: True when ``observed_source_ids`` was supplied and at least one live visible
+    #: cited workspace source outside that scope was omitted instead of emitting
+    #: ``citation_source_unobserved``. Omitted when False.
+    unobserved_sources_omitted: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
     def _states(self) -> "PlaybillNextStatusV1":
@@ -811,6 +854,12 @@ class PlaybillNextStatusV1(_StrictNextModel):
                 raise ValueError(f"next {facet} status has an unknown state")
         if self.blocking != (self.instance.state == "decommissioned"):
             raise ValueError("next status blocks exactly a decommissioned instance")
+        if self.unobserved_sources_omitted and self.observed_source_ids is None:
+            raise ValueError("unobserved_sources_omitted requires observed_source_ids")
+        if self.observed_source_ids is not None and self.observed_source_ids != tuple(
+            sorted(set(self.observed_source_ids), key=lambda item: item.encode("utf-8"))
+        ):
+            raise ValueError("next status observed_source_ids must be sorted and unique")
         return self
 
 
@@ -4556,12 +4605,18 @@ def _workspace_items(
     claims: tuple[ClaimArtifact, ...] | None = None,
     facts_reader: _AcceptedQueryFactsRead | None = None,
     served: ServedRows | None = None,
-) -> tuple[tuple[NextDomain, ...], tuple[PlaybillNextItemV1, ...], tuple[str, ...]]:
+) -> tuple[
+    tuple[NextDomain, ...],
+    tuple[PlaybillNextItemV1, ...],
+    tuple[str, ...],
+    tuple[str, ...] | None,
+    bool,
+]:
     """Workspace rows. ``served`` carries the maintained citation commitments a
     stored-rows read took; without it the inventory is folded from every Claim."""
 
     if observation is None:
-        return (), (), ()
+        return (), (), (), None, False
 
     def commitments() -> CitationInventory:
         if served is not None and served.citations is not None:
@@ -4589,6 +4644,8 @@ def _workspace_items(
     domains: list[NextDomain] = []
     items: list[PlaybillNextItemV1] = []
     unobserved_roots: set[str] = set()
+    observed_source_ids: tuple[str, ...] | None = None
+    unobserved_sources_omitted = False
     if observation.floor_status is not None or observation.installed_coordinate is not None:
         domains.append("workspace_floor")
         status = observation.floor_status
@@ -4655,11 +4712,20 @@ def _workspace_items(
                 )
             )
     elif (
-        observation.source_observations is not None or observation.observed_roots is not None
+        observation.source_observations is not None
+        or observation.observed_roots is not None
+        or observation.observed_source_ids is not None
     ) and access_profile.permits("instance"):
         domains.append("workspace_sources")
         source_obs = observation.source_observations or ()
         observed = {source.source_id: source for source in source_obs}
+        scope = observation.observed_source_ids
+        scope_set = None if scope is None else frozenset(scope)
+        observed_source_ids = scope
+        used_served = served is not None and served.citations is not None
+        if used_served and scope is not None:
+            assert served is not None
+            unobserved_sources_omitted = served.unobserved_sources_omitted
         inventory = commitments()
         items.extend(_citation_unavailable_item(item) for item in inventory.unavailable)
         defective_scan_notes = {
@@ -4676,6 +4742,7 @@ def _workspace_items(
                     if commitment.source_id is not None
                     and commitment.source_digest is not None
                     and commitment.source_kind != "snapshot"
+                    and (not used_served or scope_set is None or commitment.source_id in scope_set)
                 }
             )
         )
@@ -4703,10 +4770,15 @@ def _workspace_items(
                 or commitment.source_kind == "snapshot"
             ):
                 continue
+            if used_served and scope_set is not None and commitment.source_id not in scope_set:
+                continue
             reg = registered_sources.get(commitment.source_id)
             if reg is not None and reg.lifecycle.state != "live":
                 reg = None
             if reg is not None and isinstance(reg.spec, (SnapshotSourceSpec, RemoteSourceSpec)):
+                continue
+            if scope_set is not None and commitment.source_id not in scope_set:
+                unobserved_sources_omitted = True
                 continue
             if reg is not None and isinstance(reg.spec, WorkspaceSourceSpec):
                 if observation.observed_roots is not None:
@@ -4765,17 +4837,23 @@ def _workspace_items(
         tuple(domains),
         tuple(items),
         tuple(sorted(unobserved_roots, key=lambda item: item.encode("utf-8"))),
+        observed_source_ids,
+        unobserved_sources_omitted,
     )
 
 
 def _citation_request(observation: NextWorkspaceObservation | None) -> CitationRequest:
-    """The citation commitments a workspace observation asks about: its drifted ids, or
-    every commitment naming a source (an unobserved source's is a row too)."""
+    """The citation commitments a workspace observation asks about: its drifted ids,
+    its explicit ``observed_source_ids`` scope, or every commitment naming a source."""
 
     if observation is None:
         return None
     if observation.drift_observations is not None:
         return tuple(drift.citation_id for drift in observation.drift_observations)
+    if observation.observed_source_ids is not None:
+        from cruxible_core.consumers.next.facts import SourceCitationRequest
+
+        return SourceCitationRequest(observation.observed_source_ids)
     if observation.source_observations is not None or observation.observed_roots is not None:
         return "sources"
     return None
@@ -7258,6 +7336,8 @@ class _NextQueue:
     items: tuple[PlaybillNextItemV1, ...]
     held: int
     unobserved_roots: tuple[str, ...] = ()
+    observed_source_ids: tuple[str, ...] | None = None
+    unobserved_sources_omitted: bool = False
 
 
 def _next_queue(
@@ -7384,7 +7464,13 @@ def _queue_at(
             # resolved as a whole -- a missing ClaimType, an unreadable store --
             # each fold falls back to deriving what it needs and reporting on it.
             verdicts_by_identity.clear()
-    workspace_domains, workspace_items, unobserved_roots = _workspace_items(
+    (
+        workspace_domains,
+        workspace_items,
+        unobserved_roots,
+        observed_source_ids,
+        unobserved_sources_omitted,
+    ) = _workspace_items(
         instance,
         coordinate=public_coordinate,
         internal_coordinate=coordinate,
@@ -7541,6 +7627,8 @@ def _queue_at(
         items,
         held,
         unobserved_roots,
+        observed_source_ids,
+        unobserved_sources_omitted,
     )
 
 
@@ -7997,6 +8085,8 @@ def service_playbill_next(
         held=held,
         prior_refusal_coverage=instance.refusal_index().peek_coverage(instance),
         unobserved_roots=queue.unobserved_roots,
+        observed_source_ids=queue.observed_source_ids,
+        unobserved_sources_omitted=queue.unobserved_sources_omitted,
         instance=(
             PlaybillNextHealthV1(state="active")
             if terminal is None

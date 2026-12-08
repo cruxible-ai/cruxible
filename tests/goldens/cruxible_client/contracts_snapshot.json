@@ -47160,6 +47160,21 @@
               "line_dispatch": {
                 "$ref": "#/$defs/NextHealth"
               },
+              "observed_source_ids": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Observed Source Ids"
+              },
               "prior_refusal_coverage": {
                 "anyOf": [
                   {
@@ -47192,6 +47207,11 @@
                 },
                 "title": "Unobserved Roots",
                 "type": "array"
+              },
+              "unobserved_sources_omitted": {
+                "default": false,
+                "title": "Unobserved Sources Omitted",
+                "type": "boolean"
               }
             },
             "required": [
@@ -47460,6 +47480,29 @@
             "$ref": "#/$defs/NextHealth"
           }
         },
+        "observed_source_ids": {
+          "default": null,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "observed_source_ids",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Observed Source Ids"
+          }
+        },
         "prior_refusal_coverage": {
           "default": null,
           "default_json_serializable": true,
@@ -47531,6 +47574,19 @@
             },
             "title": "Unobserved Roots",
             "type": "array"
+          }
+        },
+        "unobserved_sources_omitted": {
+          "default": false,
+          "default_json_serializable": true,
+          "has_default": true,
+          "has_default_factory": false,
+          "json_name": "unobserved_sources_omitted",
+          "required": false,
+          "schema": {
+            "default": false,
+            "title": "Unobserved Sources Omitted",
+            "type": "boolean"
           }
         }
       },
@@ -47937,6 +47993,21 @@
           "line_dispatch": {
             "$ref": "#/$defs/NextHealth"
           },
+          "observed_source_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Observed Source Ids"
+          },
           "prior_refusal_coverage": {
             "anyOf": [
               {
@@ -47969,6 +48040,11 @@
             },
             "title": "Unobserved Roots",
             "type": "array"
+          },
+          "unobserved_sources_omitted": {
+            "default": false,
+            "title": "Unobserved Sources Omitted",
+            "type": "boolean"
           }
         },
         "required": [

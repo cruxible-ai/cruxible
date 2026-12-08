@@ -1905,6 +1905,15 @@ class NextStatus(BaseModel):
     #: Workspace roots cited by accepted state that this caller did not observe
     #: (absent from ``workspace_observation.observed_roots``). Omitted when empty.
     unobserved_roots: list[str] = Field(default_factory=list, exclude_if=lambda value: not value)
+    #: Explicit workspace source ID scope evaluated from
+    #: ``workspace_observation.observed_source_ids``. Omitted on unscoped reads.
+    observed_source_ids: list[str] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    #: True when ``observed_source_ids`` was supplied and at least one live visible
+    #: cited workspace source outside that scope was omitted instead of emitting
+    #: ``citation_source_unobserved``. Omitted when False.
+    unobserved_sources_omitted: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class NextResult(BaseModel):

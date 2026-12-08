@@ -641,3 +641,481 @@ def test_snapshot_replace_drift_is_o_citing_claims_across_two_instance_sizes(
         ({(rows.SNAPSHOT_SOURCE, "target-snap")}, 1, 1),
         ({(rows.SNAPSHOT_SOURCE, "target-snap")}, 1, 1),
     ]
+
+
+def _whole_file_obs(source_id: str, content: bytes) -> FileEvidence:
+    digest = _sha256(content)
+    return FileEvidence(
+        file=source_id,
+        whole=True,
+        observation=WorkingSelectionObservation(
+            source_id=source_id,
+            coordinate=WorkingDigestCoordinate(
+                source_content_digest=digest,
+                source_byte_length=len(content),
+            ),
+            selected_content_base64=base64.b64encode(content).decode("ascii"),
+            selected_bytes_digest=digest,
+            selector=WorkingAnchorWindow(
+                anchor="(whole file)",
+                start_byte=0,
+                end_byte=len(content),
+                observed_occurrence_count=1,
+                whole=True,
+            ),
+        ),
+    )
+
+
+def _source_observation(source_id: str, content: bytes) -> next_module.NextSourceObservation:
+    return next_module.NextSourceObservation(
+        source_id=source_id,
+        observed_source_digest=_sha256(content),
+        byte_length=len(content),
+        marker_summaries=(),
+        occurrences=(),
+        commitment_scan_proofs=(),
+        citation_window_observations=(),
+        scan_notes=(),
+        marker_notes=(),
+    )
+
+
+def test_scoped_observed_source_ids_omits_unrequested_sources_and_preserves_in_scope_findings(
+    tmp_path: Path,
+) -> None:
+    """Option A: opt-in ``observed_source_ids`` evaluates only requested workspace sources."""
+    import pytest
+    from pydantic import ValidationError
+
+    from cruxible_client.contracts import NextResult
+    from cruxible_core.service.discovery.next import (
+        NextCursorMismatch,
+        NextDriftObservation,
+        playbill_next_result_digest,
+    )
+
+    instance, keys = _seed_family_admitting_world(tmp_path)
+    ws_a = b"alpha whole source\n"
+    ws_b = b"beta whole source\n"
+    ws_c = b"gamma whole source\n"
+    ws_partner = b"partner whole source\n"
+    snap_bytes = b"# Snap\n\nSnapshot clause.\n"
+    remote_bytes = b"# Remote\n\nRemote clause.\n"
+    snap_stored = instance.body_store().store(snap_bytes)
+    snap_obs = select_snapshot_observation(
+        snap_bytes, source_id="a-snap-before", anchor="Snapshot clause."
+    )
+
+    outcome = service_playbill_write(
+        instance,
+        request=WriteRequest(
+            changes=(
+                SetChange(
+                    subject=f"{KIND}/c-snap",
+                    field="title",
+                    value="Snap",
+                    evidence=SnapshotEvidence(source_id="a-snap-before", observation=snap_obs),
+                ),
+                SetChange(
+                    subject=f"{KIND}/c-remote",
+                    field="title",
+                    value="Remote",
+                    evidence=_file_obs("a-remote-before", remote_bytes, "Remote clause."),
+                ),
+                SetChange(
+                    subject=f"{KIND}/c-a",
+                    field="title",
+                    value="Alpha",
+                    evidence=_whole_file_obs("ws-a", ws_a),
+                ),
+                SetChange(
+                    subject=f"{KIND}/c-b",
+                    field="title",
+                    value="Beta",
+                    evidence=_whole_file_obs("ws-b", ws_b),
+                ),
+                SetChange(
+                    subject=f"{KIND}/c-c",
+                    field="title",
+                    value="Gamma",
+                    evidence=_whole_file_obs("ws-c", ws_c),
+                ),
+                SetChange(
+                    subject=f"{KIND}/c-partner",
+                    field="title",
+                    value="Partner",
+                    evidence=_whole_file_obs("ws-partner", ws_partner),
+                ),
+            ),
+            sources=(
+                WriteSourceRegistration(
+                    source_id="a-snap-before",
+                    spec=SnapshotSourceSpec(
+                        body_digest=snap_stored.digest,
+                        byte_length=len(snap_bytes),
+                        label="snap.md",
+                    ),
+                ),
+                WriteSourceRegistration(
+                    source_id="a-remote-before",
+                    spec=RemoteSourceSpec(
+                        uri="https://docs.example.com/before",
+                        provider="web.fetch",
+                    ),
+                ),
+                WriteSourceRegistration(
+                    source_id="ws-a",
+                    spec=WorkspaceSourceSpec(root="default", path="docs/a.md"),
+                ),
+                WriteSourceRegistration(
+                    source_id="ws-b",
+                    spec=WorkspaceSourceSpec(root="default", path="docs/b.md"),
+                ),
+                WriteSourceRegistration(
+                    source_id="ws-c",
+                    spec=WorkspaceSourceSpec(root="default", path="docs/c.md"),
+                ),
+                WriteSourceRegistration(
+                    source_id="ws-partner",
+                    spec=WorkspaceSourceSpec(root="partner-repo", path="docs/partner.md"),
+                ),
+            ),
+            because="seed mixed workspace, snapshot, and remote sources",
+        ),
+        caller=_caller(keys),
+    )
+    assert outcome.status == "accepted", outcome
+
+    # 1. Fail-closed default (unscoped partial observation) keeps citation_source_unobserved
+    #    for every unobserved workspace source and omits both new status fields on the wire.
+    unscoped_obs = NextWorkspaceObservation(
+        source_observations=(_source_observation("ws-a", ws_a),),
+    )
+    assert "observed_source_ids" not in unscoped_obs.model_dump(mode="json")
+    unscoped = _assert_warm_matches_oracle(instance, workspace_observation=unscoped_obs)
+    unscoped_ids = sorted(
+        str(item.detail["source_id"])
+        for item in unscoped.items
+        if item.reason == "citation_source_unobserved"
+    )
+    assert unscoped_ids == ["ws-b", "ws-c", "ws-partner"]
+    unscoped_status_json = unscoped.model_dump(mode="json")["status"]
+    assert "observed_source_ids" not in unscoped_status_json
+    assert "unobserved_sources_omitted" not in unscoped_status_json
+    assert unscoped.result_digest == playbill_next_result_digest(unscoped)
+
+    def _cit_rows(res: Any) -> list[Any]:
+        return [
+            item
+            for item in res.items
+            if item.reason in {"citation_source_unobserved", "citation_drifted"}
+        ]
+
+    # 2. Scoped single clean source: zero citation_source_unobserved rows, compact status set,
+    #    and out-of-scope unattached root (partner-repo) is NOT leaked into unobserved_roots.
+    scoped_clean = _assert_warm_matches_oracle(
+        instance,
+        workspace_observation=NextWorkspaceObservation(
+            source_observations=(_source_observation("ws-a", ws_a),),
+            observed_roots=("default",),
+            observed_source_ids=("ws-a",),
+        ),
+    )
+    assert _cit_rows(scoped_clean) == []
+    assert scoped_clean.status.observed_source_ids == ("ws-a",)
+    assert scoped_clean.status.unobserved_sources_omitted is True
+    assert scoped_clean.status.unobserved_roots == ()
+    public = NextResult.model_validate(scoped_clean.model_dump(mode="json"))
+    assert public.status.observed_source_ids == ["ws-a"]
+    assert public.status.unobserved_sources_omitted is True
+
+    # 3. Scoped observation covering ALL cited workspace sources (while snapshot & remote stay
+    #    outside observed_source_ids): unobserved_sources_omitted is False and omitted on wire.
+    all_ws = (
+        _source_observation("ws-a", ws_a),
+        _source_observation("ws-b", ws_b),
+        _source_observation("ws-c", ws_c),
+        _source_observation("ws-partner", ws_partner),
+    )
+    scoped_all = _assert_warm_matches_oracle(
+        instance,
+        workspace_observation=NextWorkspaceObservation(
+            source_observations=all_ws,
+            observed_source_ids=("ws-a", "ws-b", "ws-c", "ws-partner"),
+        ),
+    )
+    assert _cit_rows(scoped_all) == []
+    assert scoped_all.status.observed_source_ids == ("ws-a", "ws-b", "ws-c", "ws-partner")
+    assert scoped_all.status.unobserved_sources_omitted is False
+    scoped_all_json = scoped_all.model_dump(mode="json")["status"]
+    assert scoped_all_json["observed_source_ids"] == ["ws-a", "ws-b", "ws-c", "ws-partner"]
+    assert "unobserved_sources_omitted" not in scoped_all_json
+
+    # Distinct result_digest between scoped-all and unscoped-all even when items match identically.
+    unscoped_all = _assert_warm_matches_oracle(
+        instance,
+        workspace_observation=NextWorkspaceObservation(source_observations=all_ws),
+    )
+    assert unscoped_all.items == scoped_all.items
+    assert scoped_all.result_digest != unscoped_all.result_digest
+
+    # 4. In-scope findings are still reported accurately:
+    #    - ws-a drifted -> citation_drifted(changed)
+    #    - ws-b absent in observed root -> citation_drifted(gone)
+    #    - ws-partner in unattached root -> status.unobserved_roots=("partner-repo",)
+    #    - ws-c out of scope -> omitted (unobserved_sources_omitted=True)
+    scoped_mixed = _assert_warm_matches_oracle(
+        instance,
+        workspace_observation=NextWorkspaceObservation(
+            source_observations=(_source_observation("ws-a", b"edited alpha\n"),),
+            observed_roots=("default",),
+            observed_source_ids=("ws-a", "ws-b", "ws-partner"),
+        ),
+    )
+    assert scoped_mixed.status.observed_source_ids == ("ws-a", "ws-b", "ws-partner")
+    assert scoped_mixed.status.unobserved_sources_omitted is True
+    assert scoped_mixed.status.unobserved_roots == ("partner-repo",)
+    by_src = {
+        str(item.detail["logical_source"]["identity"]): (item.reason, item.detail["drift_state"])
+        for item in _cit_rows(scoped_mixed)
+    }
+    assert by_src == {
+        "ws-a": ("citation_drifted", "changed"),
+        "ws-b": ("citation_drifted", "gone"),
+    }
+
+    # 5. In-scope unobserved without observed_roots emits citation_source_unobserved only for scope,
+    #    and pagination preserves whole-queue result_digest across every page.
+    scoped_unobs_obs = NextWorkspaceObservation(
+        source_observations=(),
+        observed_source_ids=("ws-a", "ws-b"),
+    )
+    whole = _assert_warm_matches_oracle(instance, workspace_observation=scoped_unobs_obs)
+    assert sorted(str(i.detail["source_id"]) for i in _cit_rows(whole)) == ["ws-a", "ws-b"]
+    assert whole.status.unobserved_sources_omitted is True
+    profile = CoverageAccessProfile(
+        profile_id="scoped-page", permitted_access_classes=("instance", "public")
+    )
+    pages = [
+        service_playbill_next(
+            instance,
+            request=NextRequest(
+                evaluation_time=_EVAL_TIME,
+                access_profile=profile,
+                limit=5,
+                workspace_observation=scoped_unobs_obs,
+            ),
+        )
+    ]
+    assert pages[0].next_cursor is not None
+    first_cursor = pages[0].next_cursor
+    while pages[-1].next_cursor is not None:
+        pages.append(
+            service_playbill_next(
+                instance,
+                request=NextRequest(
+                    evaluation_time=_EVAL_TIME,
+                    access_profile=profile,
+                    limit=5,
+                    cursor=pages[-1].next_cursor,
+                    workspace_observation=scoped_unobs_obs,
+                ),
+            )
+        )
+    assert tuple(item for page in pages for item in page.items) == whole.items
+    assert {page.result_digest for page in pages} == {whole.result_digest}
+    with pytest.raises(NextCursorMismatch):
+        service_playbill_next(
+            instance,
+            request=NextRequest(
+                evaluation_time=_EVAL_TIME,
+                access_profile=profile,
+                limit=5,
+                cursor=first_cursor,
+                workspace_observation=NextWorkspaceObservation(
+                    source_observations=(),
+                    observed_source_ids=("ws-a", "ws-c"),
+                ),
+            ),
+        )
+
+    # 6. Empty observed_source_ids=() stays explicit on the wire as [] with zero source rows.
+    empty_scope = _assert_warm_matches_oracle(
+        instance,
+        workspace_observation=NextWorkspaceObservation(observed_source_ids=()),
+    )
+    assert _cit_rows(empty_scope) == []
+    assert empty_scope.status.observed_source_ids == ()
+    assert empty_scope.status.unobserved_sources_omitted is True
+    assert empty_scope.model_dump(mode="json")["status"]["observed_source_ids"] == []
+
+    # 7. Access profile without "instance" permission does not disclose source scope or omission.
+    public_only = service_playbill_next(
+        instance,
+        request=NextRequest(
+            evaluation_time=_EVAL_TIME,
+            access_profile=CoverageAccessProfile(
+                profile_id="public-only", permitted_access_classes=("public",)
+            ),
+            workspace_observation=NextWorkspaceObservation(observed_source_ids=("ws-a",)),
+        ),
+    )
+    assert public_only.status.observed_source_ids is None
+    assert public_only.status.unobserved_sources_omitted is False
+
+    # 8. Fail-closed model validators.
+    with pytest.raises(ValidationError, match="sorted and unique"):
+        NextWorkspaceObservation(observed_source_ids=("ws-b", "ws-a"))
+    with pytest.raises(ValidationError, match="sorted and unique"):
+        NextWorkspaceObservation(observed_source_ids=("ws-a", "ws-a"))
+    with pytest.raises(ValidationError, match="invalid"):
+        NextWorkspaceObservation(observed_source_ids=("BAD ID",))
+    with pytest.raises(ValidationError, match="included in observed_source_ids"):
+        NextWorkspaceObservation(
+            source_observations=(_source_observation("ws-b", ws_b),),
+            observed_source_ids=("ws-a",),
+        )
+    with pytest.raises(ValidationError, match="cannot be combined with drift_observations"):
+        NextWorkspaceObservation(
+            drift_observations=(
+                NextDriftObservation(
+                    citation_id="sha256:" + "1" * 64,
+                    expected_commitment_digest="sha256:" + "2" * 64,
+                    observed_commitment_digest="sha256:" + "3" * 64,
+                ),
+            ),
+            observed_source_ids=("ws-a",),
+        )
+    with pytest.raises(ValidationError, match="unobserved_sources_omitted requires"):
+        next_module.PlaybillNextStatusV1.model_validate(
+            {
+                **scoped_clean.status.model_dump(mode="json"),
+                "observed_source_ids": None,
+                "unobserved_sources_omitted": True,
+            }
+        )
+
+
+def test_repin_and_workspace_helper_honor_observed_source_ids(tmp_path: Path) -> None:
+    """Out-of-scope sources in repin report unobserved (not gone), and helper emits scope."""
+    from types import SimpleNamespace
+
+    from cruxible_client.authoring.workspace import observe_next_workspace_with_coverage
+    from cruxible_client.contracts.claims import parse_claim
+    from cruxible_client.contracts.repin import RepinRequest
+    from cruxible_core.service.authoring.repin import _RepinPlanner
+
+    inst_dir = tmp_path / "inst"
+    inst_dir.mkdir()
+    instance, keys = _seed_family_admitting_world(inst_dir)
+    ws_a = b"alpha source\n"
+    ws_b = b"beta source\n"
+    outcome = service_playbill_write(
+        instance,
+        request=WriteRequest(
+            changes=(
+                SetChange(
+                    subject=f"{KIND}/ra",
+                    field="title",
+                    value="A",
+                    evidence=_whole_file_obs("ws-a", ws_a),
+                ),
+                SetChange(
+                    subject=f"{KIND}/rb",
+                    field="title",
+                    value="B",
+                    evidence=_whole_file_obs("ws-b", ws_b),
+                ),
+            ),
+            sources=(
+                WriteSourceRegistration(
+                    source_id="ws-a",
+                    spec=WorkspaceSourceSpec(root="default", path="docs/a.md"),
+                ),
+                WriteSourceRegistration(
+                    source_id="ws-b",
+                    spec=WorkspaceSourceSpec(root="default", path="docs/b.md"),
+                ),
+            ),
+            because="seed two workspace claims for repin scope test",
+        ),
+        caller=_caller(keys),
+    )
+    assert outcome.status == "accepted", outcome
+    head = instance.accepted_coordinate()
+    tree = instance.tree_at(head.git_oid)
+    claim_b = next(
+        parse_claim(raw, path=path)
+        for path, raw in sorted(tree.items())
+        if path.startswith("claims/")
+        and parse_claim(raw, path=path).statement.subject.artifact_path.endswith("/rb.json")
+        and parse_claim(raw, path=path).statement.predicate == f"{KIND}.title"
+    )
+
+    # Scoped to ws-a only (with observed_roots=("default",)): ws-b is UNOBSERVED, not gone.
+    out_of_scope_obs = NextWorkspaceObservation(
+        source_observations=(_source_observation("ws-a", ws_a),),
+        observed_roots=("default",),
+        observed_source_ids=("ws-a",),
+    ).model_dump(mode="json")
+    planner_unobs = _RepinPlanner(
+        instance,
+        head=head,
+        read_at=head,
+        evaluation_time=_EVAL_TIME,
+        request=RepinRequest(
+            all_stale=True,
+            because="check out-of-scope source",
+            workspace_observation=out_of_scope_obs,
+        ),
+    )
+    reason_u = planner_unobs._citation_drift_reason(claim_b)  # noqa: SLF001
+    assert reason_u == "workspace_citation_unobserved"
+    assert "ws-b" in planner_unobs._required_workspace_sources  # noqa: SLF001
+
+    # Scoped to ws-b with ws-b absent and root default observed: ws-b IS gone.
+    in_scope_missing_obs = NextWorkspaceObservation(
+        source_observations=(),
+        observed_roots=("default",),
+        observed_source_ids=("ws-b",),
+    ).model_dump(mode="json")
+    planner_gone = _RepinPlanner(
+        instance,
+        head=head,
+        read_at=head,
+        evaluation_time=_EVAL_TIME,
+        request=RepinRequest(
+            all_stale=True,
+            because="check missing in-scope source",
+            workspace_observation=in_scope_missing_obs,
+        ),
+    )
+    reason_g = planner_gone._citation_drift_reason(claim_b)  # noqa: SLF001
+    assert reason_g == "workspace_citation_gone"
+
+    # Helper emits sorted unique observed_source_ids even on empty early-return (missing file),
+    # and omits it completely when only_source_ids is None.
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    fake_client = SimpleNamespace()
+    scoped_dict, _ = observe_next_workspace_with_coverage(
+        fake_client,  # type: ignore[arg-type]
+        "inst_dummy",
+        ws_dir,
+        only_source_ids=("ws-b", "ws-a", "ws-b"),
+    )
+    assert scoped_dict["observed_source_ids"] == ["ws-a", "ws-b"]
+    unscoped_dict, _ = observe_next_workspace_with_coverage(
+        fake_client,  # type: ignore[arg-type]
+        "inst_dummy",
+        ws_dir,
+        observation={
+            "tag": "playbill-next-workspace-observation-v1",
+            "floor_status": "not_configured",
+            "installed_coordinate": None,
+            "drift_observations": None,
+            "source_observations": [],
+        },
+    )
+    assert "observed_source_ids" not in unscoped_dict

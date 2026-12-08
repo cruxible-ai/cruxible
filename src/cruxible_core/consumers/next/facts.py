@@ -46,7 +46,7 @@ import sqlite3
 import threading
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import partial
@@ -2501,6 +2501,9 @@ class ServedRows:
     #: Whether some live visible Claim's citations failed for another reason
     #: entirely (the fold refuses, as this read does too).
     citation_error: bool = False
+    #: True when ``citations`` was a ``SourceCitationRequest`` and at least one
+    #: live visible cited workspace source exists outside ``source_ids``.
+    unobserved_sources_omitted: bool = False
     #: The projection-backed Claims the read asked for, by qualified identity:
     #: (resolution status, visible), or None for a Claim whose facts failed.
     backed: dict[str, tuple[str, bool] | None] | None = None
@@ -2508,9 +2511,17 @@ class ServedRows:
     heads: ReadHeads | None = None
 
 
-#: The citation commitments a workspace read asks for: those of these citation ids, or
-#: every one naming a workspace source ("sources"), or none.
-CitationRequest = Literal["sources"] | tuple[str, ...] | None
+@dataclass(frozen=True)
+class SourceCitationRequest:
+    """Commitments for an explicit UTF-8 sorted set of workspace ``source_id``s."""
+
+    source_ids: tuple[str, ...]
+
+
+#: The citation commitments a workspace read asks for: those of these citation ids,
+#: those of an explicit sorted set of workspace source ids, every one naming a
+#: workspace source ("sources"), or none.
+CitationRequest = Literal["sources"] | SourceCitationRequest | tuple[str, ...] | None
 
 #: Recent read settlements, by (instance, stored heads, read heads).
 _OVERLAYS: OrderedDict[tuple[str, str, str], "_Settlement"] = OrderedDict()
@@ -2929,6 +2940,11 @@ def _read_served(
         )
     )
     commitments, citation_error, citations_unavailable = _served_citations(connection, citations)
+    unobserved_sources_omitted = (
+        _has_other_cited_workspace_source(connection, instance, coordinate, citations.source_ids)
+        if isinstance(citations, SourceCitationRequest)
+        else False
+    )
     return ServedRows(
         rows=items,
         holds=holds,
@@ -2937,6 +2953,7 @@ def _read_served(
         citations=commitments,
         citations_unavailable=citations_unavailable,
         citation_error=citation_error,
+        unobserved_sources_omitted=unobserved_sources_omitted,
         backed=_served_backings(connection, backed) if backed else None,
     )
 
@@ -2996,22 +3013,35 @@ def _served_citations(
         "c.set_arguments,c.section,c.source_kind,c.selector_json,c.whole,"
         "f.subject_path,f.predicate"
     )
-    found = (
-        connection.execute(
+    if citations == "sources":
+        found = connection.execute(
             f"SELECT {columns} FROM citation_commitments c "
             "INDEXED BY citation_commitments_by_source "
             "LEFT JOIN claim_facts f ON f.claim_id = c.claim_id "
             "WHERE c.source_id IS NOT NULL AND c.source_digest IS NOT NULL"
         ).fetchall()
-        if citations == "sources"
-        else _rows(
+    elif isinstance(citations, SourceCitationRequest):
+        found = (
+            _rows(
+                connection,
+                f"SELECT {columns} FROM citation_commitments c "
+                "INDEXED BY citation_commitments_by_source "
+                "LEFT JOIN claim_facts f ON f.claim_id = c.claim_id "
+                "WHERE c.source_id IS NOT NULL AND c.source_digest IS NOT NULL "
+                "AND c.source_id IN ({marks})",
+                citations.source_ids,
+            )
+            if citations.source_ids
+            else []
+        )
+    else:
+        found = _rows(
             connection,
             f"SELECT {columns} FROM citation_commitments c "
             "LEFT JOIN claim_facts f ON f.claim_id = c.claim_id "
             "WHERE c.citation_id IN ({marks})",
             tuple(sorted(set(citations))),
         )
-    )
     commitments: dict[str, Any] = {}
     for row in sorted(found, key=lambda item: (str(item[0]), str(item[1]))):
         (claim_id, citation_id, digest, length, source_id, source_digest) = row[:6]
@@ -3053,7 +3083,7 @@ def _served_citations(
         connection.execute(
             "SELECT citation_id,capture_digest,claim_id FROM citation_unavailable"
         ).fetchall()
-        if citations == "sources"
+        if citations == "sources" or isinstance(citations, SourceCitationRequest)
         else _rows(
             connection,
             "SELECT citation_id,capture_digest,claim_id FROM citation_unavailable "
@@ -3068,6 +3098,77 @@ def _served_citations(
         )
     )
     return commitments, error, unavailable
+
+
+def _has_other_cited_workspace_source(
+    connection: sqlite3.Connection,
+    instance: Any,
+    coordinate: AcceptedProjectionCoordinate,
+    source_ids: tuple[str, ...],
+) -> bool:
+    """Whether any live visible cited workspace source lies outside ``source_ids``.
+
+    Probes the ``len(source_ids) + 1`` open intervals around the sorted scope
+    via ``LIMIT 1`` seeks on ``citation_commitments_by_source`` so each check
+    stops at the first non-snapshot, non-remote source instead of scanning all
+    unrequested commitments.
+    """
+
+    from cruxible_client.contracts.sources import (
+        RemoteSourceSpec,
+        SnapshotSourceSpec,
+        SourceRegistration,
+    )
+
+    ordered = tuple(sorted(set(source_ids), key=lambda item: item.encode("utf-8")))
+    intervals: list[tuple[str | None, str | None]]
+    if not ordered:
+        intervals = [(None, None)]
+    else:
+        intervals = [
+            (None, ordered[0]),
+            *((ordered[i], ordered[i + 1]) for i in range(len(ordered) - 1)),
+            (ordered[-1], None),
+        ]
+    with ExitStack() as stack:
+        projection: Any = None
+        for lo, hi in intervals:
+            cursor = lo
+            while True:
+                clauses = [
+                    "source_id IS NOT NULL",
+                    "source_digest IS NOT NULL",
+                    "(source_kind IS NULL OR source_kind != 'snapshot')",
+                ]
+                params: list[str] = []
+                if cursor is not None:
+                    clauses.append("source_id > ?")
+                    params.append(cursor)
+                if hi is not None:
+                    clauses.append("source_id < ?")
+                    params.append(hi)
+                row = connection.execute(
+                    "SELECT source_id FROM citation_commitments "
+                    "INDEXED BY citation_commitments_by_source "
+                    f"WHERE {' AND '.join(clauses)} "
+                    "ORDER BY source_id ASC LIMIT 1",
+                    tuple(params),
+                ).fetchone()
+                if row is None:
+                    break
+                candidate = str(row[0])
+                if projection is None:
+                    projection = stack.enter_context(instance.bind_accepted_projection(coordinate))
+                raw = projection.typed.source(f"Source:{candidate}")
+                if (
+                    isinstance(raw, SourceRegistration)
+                    and raw.lifecycle.state == "live"
+                    and isinstance(raw.spec, (SnapshotSourceSpec, RemoteSourceSpec))
+                ):
+                    cursor = candidate
+                    continue
+                return True
+    return False
 
 
 def _recomposed(
@@ -3413,6 +3514,7 @@ __all__ = [
     "ClaimFactsPart",
     "ReadHeads",
     "ServedRows",
+    "SourceCitationRequest",
     "catch_up",
     "claim_status_tally",
     "Rebuilt",

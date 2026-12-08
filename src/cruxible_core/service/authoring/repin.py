@@ -1194,11 +1194,31 @@ class _RepinPlanner:
                             self._required_workspace_sources.add(commitment.source_id)
                     self._unobserved_workspace_claims.add(cid)
                     reason = "workspace_citation_unobserved"
-                elif obs.source_observations is not None or obs.observed_roots is not None:
+                elif (
+                    obs.source_observations is not None
+                    or obs.observed_roots is not None
+                    or obs.observed_source_ids is not None
+                ):
                     observed_by_source = {
                         src.source_id: src for src in (obs.source_observations or ())
                     }
-                    for commitment, reg in workspace_commitments:
+                    scoped_sources = (
+                        None
+                        if obs.observed_source_ids is None
+                        else frozenset(obs.observed_source_ids)
+                    )
+                    if scoped_sources is not None:
+                        missing_scope = [
+                            commitment.source_id
+                            for commitment, _reg in workspace_commitments
+                            if commitment.source_id is not None
+                            and commitment.source_id not in scoped_sources
+                        ]
+                        if missing_scope:
+                            self._required_workspace_sources.update(missing_scope)
+                            self._unobserved_workspace_claims.add(cid)
+                            reason = "workspace_citation_unobserved"
+                    for commitment, reg in () if reason is not None else workspace_commitments:
                         if reg is not None and isinstance(reg.spec, WorkspaceSourceSpec):
                             if (
                                 obs.observed_roots is not None

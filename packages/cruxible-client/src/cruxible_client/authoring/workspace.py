@@ -2525,6 +2525,8 @@ def observe_next_workspace_with_coverage(
         has_governed_workspace or client_supports_sources or isinstance(entries_raw, list)
     ):
         base["observed_roots"] = list(observed_roots)
+    if only_set is not None:
+        base["observed_source_ids"] = sorted(only_set, key=lambda item: item.encode("utf-8"))
 
     entries = base.get("source_observations")
     if not isinstance(entries, list) or not entries:

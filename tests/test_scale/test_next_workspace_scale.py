@@ -943,21 +943,6 @@ def test_tier1_scoped_single_file_next_coverage_payload_is_flat(
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "owner dev.roadmap_item/core-072-next-unobserved-sources-paginate-before-materialize "
-        "(blocked on frozen digest ruling): when workspace_observation observes 1 of F cited "
-        "workspace sources (observed_roots=None), playbill_next emits citation_source_unobserved "
-        "rows for all F - 1 unobserved sources (facts.py:3000, next.py:4658-4753, 7671-7880). "
-        "Frozen playbill-next-result-v2 requires every page's result_digest to equal the flat "
-        "SHA-256 over the full humanized items array after evaluation_time "
-        "(next.py:827,881,2082-2090; contracts/_root.py:1937; test_next_pages.py:99), and "
-        "_QUEUE_MEMO keeps all F - 1 items for since_result_digest diffing (next.py:8097,8162). "
-        "Requires maintainer ruling (scoped observation contract, Merkle/v3 digest, or "
-        "page-scoped digest on truncated pages)."
-    ),
-)
 def test_tier1_scoped_single_file_next_python_calls_is_flat(
     mf_session: MultiFileSession,
 ) -> None:
@@ -966,6 +951,7 @@ def test_tier1_scoped_single_file_next_python_calls_is_flat(
         observed, _http_res, _wire = _observe_via_http(
             world, only_source_ids=(world.sample_source_id,)
         )
+        assert observed.get("observed_source_ids") == [world.sample_source_id]
         req = NextRequest(
             evaluation_time=_now_iso(),
             access_profile=_ACCESS,
@@ -978,6 +964,9 @@ def test_tier1_scoped_single_file_next_python_calls_is_flat(
             res = playbill_api.playbill_next(world.instance_id, request=req)
         assert not window.unexplained, window.unexplained[:5]
         assert res.coordinate is not None
+        assert res.status.observed_source_ids == [world.sample_source_id]
+        assert res.status.unobserved_sources_omitted is True
+        assert not any(item.reason == "citation_source_unobserved" for item in res.items)
         measured[world.name] = window.counts["python_calls"]
 
     allowed = measured["small"] * RATIO + PYTHON_CALLS_SLACK
