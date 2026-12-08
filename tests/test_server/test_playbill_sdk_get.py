@@ -437,15 +437,15 @@ def test_the_compact_coordinate_passes_back_as_at_on_every_surface(
     prefix = ["--server-url", "http://testserver", "--instance-id", instance_id]
     as_json = CliRunner().invoke(cli, [*prefix, "get", ref, "--at", compact, "--json"])
     assert as_json.exit_code == 0, as_json.output
-    assert json.loads(as_json.output)["coordinate"]["git_oid"] == compact
+    assert json.loads(as_json.stdout)["coordinate"]["git_oid"] == compact
     queried_cli = CliRunner().invoke(
         cli, [*prefix, "query", "ClaimType", "--at", compact, "--json"]
     )
     assert queried_cli.exit_code == 0, queried_cli.output
-    assert json.loads(queried_cli.output)["receipt"]["coordinate"]["git_oid"] == earlier.oid
+    assert json.loads(queried_cli.stdout)["receipt"]["coordinate"]["git_oid"] == earlier.oid
     oriented_cli = CliRunner().invoke(cli, [*prefix, "orient", "--at", compact, "--json"])
     assert oriented_cli.exit_code == 0, oriented_cli.output
-    assert json.loads(oriented_cli.output)["generation"] == earlier.sequence
+    assert json.loads(oriented_cli.stdout)["generation"] == earlier.sequence
 
 
 def test_world_reads_values_subjects_and_vocabulary_through_the_read_verbs(

@@ -195,7 +195,7 @@ def test_the_cli_lists_and_judges_inbox_items(playbill_http, tmp_path, monkeypat
 
     listed = runner.invoke(commands.inbox_group, ["list", "--line", line.identity.name, "--json"])
     assert listed.exit_code == 0, listed.output
-    items = [row["item_id"] for row in json.loads(listed.output)["rows"]]
+    items = [row["item_id"] for row in json.loads(listed.stdout)["rows"]]
     assert len(items) == 3
     human = runner.invoke(commands.inbox_group, ["list", "--status", "unread"])
     assert human.exit_code == 0, human.output
@@ -213,7 +213,7 @@ def test_the_cli_lists_and_judges_inbox_items(playbill_http, tmp_path, monkeypat
     )
     assert both.exit_code != 0 and "exactly one" in both.output
     shown = runner.invoke(commands.inbox_group, ["get", items[1], "--json"])
-    detail = json.loads(shown.output)
+    detail = json.loads(shown.stdout)
     assert detail["recent_dispositions"][0]["reason"] == "noise"
 
 
