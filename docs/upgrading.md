@@ -207,22 +207,56 @@ accepted history.
 
 ## Compilers in 0.7.0
 
-This release writes compiler revision 75 (`provider-credentials`) at genesis.
-Revision 75 admits Provider builds that declare operation secret slots
-(`cruxible-provider-v7`, only on `external_read` and `external_mutation`
-operations; pure operations refuse secret slots) and Lines that bind those
-slots to logical local custody references (`cruxible-line-v9`). Secret-free
-builds and Lines remain `cruxible-provider-v6` and `cruxible-line-v8` with
-unchanged digests.
+The 0.7.x line writes compiler revision 77 (`grouped-claims-terminal`) at
+genesis and installs three new revisions added for 0.7.0:
+
+- Revision 75 (`provider-credentials`): admits Provider builds that declare
+  operation secret slots (`cruxible-provider-v7`, only on `external_read` and
+  `external_mutation` operations; pure operations refuse secret slots) and
+  Lines that bind those slots to logical local custody references
+  (`cruxible-line-v9`). Secret-free builds and Lines remain
+  `cruxible-provider-v6` and `cruxible-line-v8` with unchanged digests. Adding
+  a new secret slot to an operation during a `provider move` demotes carried
+  `settle` Mandates (`secrets_widened`), while rotating credential epochs in
+  local custody (`cruxible secret set REALM/NAME`) never touches governed Lines
+  or Mandates.
+- Revision 76 (`source-registry`): admits governed evidence source
+  registrations (`sources/<source_id>.json`, `cruxible-source-v1`), static
+  universal-CAS snapshot evidence (`snapshot=True`, `--evidence-snapshot`), and
+  re-binding onto an already-held citation.
+- Revision 77 (`grouped-claims-terminal`, genesis default): admits atomic
+  grouped-target Claims terminals (`graph_format=9`) preserving graph rule R5.
 
 It also serves revisions 73 (`retiring-query-traversal`, 0.5.x) and 74
-(`based-on-observation-carry`, 0.6.x), with one-way upgrade edges
-`73 -> 74`, `73 -> 75`, and `74 -> 75`. Existing 0.5.x and 0.6.x instances keep
-working under their recorded compiler revision until `cruxible compiler upgrade`
-adopts revision 75. Adding a new secret slot to an operation during a
-`provider move` demotes carried `settle` Mandates (`secrets_widened`), while
-rotating credential epochs in local custody (`cruxible secret set REALM/NAME`)
-never touches governed Lines or Mandates.
+(`based-on-observation-carry`, 0.6.x), along with direct one-way upgrade edges
+from every served prior revision (`73`, `74`, `75`, and `76`) to revision 77
+(plus historical intermediate edges so earlier upgrades replay cleanly).
+Existing 0.5.x, 0.6.x, and pre-revision-77 instances keep working for all
+pre-existing read and write operations under their recorded compiler revision
+without being forced to upgrade; only explicitly opting into a newer revision's
+capability requires `cruxible compiler upgrade`. On instances below revision
+76, workspace-file citations and note writes skip automatic governed source
+registration and keep recording newly cited or created files in local
+`.cruxible/files.yaml`.
+
+### Compiler deprecation notice policy
+
+Shipped compiler revisions follow a minimum two-minor deprecation notice window
+before retirement (`dd-compiler-deprecation-window-2-minors-2026-12-07`):
+
+- No revision is removed in a patch release (`deprecated_in` and
+  `removal_version` never share `(major, minor)`).
+- Every retirement goes through an explicit `deprecated` state first (unless a
+  recorded security override decision applies), carrying a decision ID, an
+  entry in `DEPRECATION_REGISTRY` and `DEPRECATIONS.md`, and a `cruxible next`
+  notice path.
+- Pre-1.0 (`0.x`), `removal_version` must be at least two minor releases after
+  `deprecated_in` (`removal_minor - deprecated_minor >= 2`, or crossing into
+  `1.0.0+` with documented notice). Post-1.0 (`1.x+`), retirement requires a
+  major version bump (`removal_major > deprecated_major`) with at least two
+  minor releases of notice.
+- All revisions currently served (`73` through `77`) are `active`; none are
+  deprecated yet.
 
 ## Compilers in 0.6.0
 

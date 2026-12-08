@@ -188,7 +188,7 @@ that mismatch instead of guessing a local instance.
 
 ### `Cruxible.connect`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 connect(
@@ -225,7 +225,7 @@ Opens a transport, checks client/daemon contract compatibility, resolves context
 
 ### `Cruxible.close`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 close() -> None
@@ -239,7 +239,7 @@ Closes an owning connection. Closing a context borrowed through at() leaves its 
 
 ### `Cruxible.coordinate`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 coordinate: AcceptedCoordinate
@@ -255,7 +255,7 @@ Git OID; `repr()` keeps every digest.
 
 ### `Cruxible.at`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 at(coordinate: AcceptedCoordinate | api.AcceptedCoordinate) -> Cruxible
@@ -273,7 +273,7 @@ Returns a borrowed pinned context without I/O. Accepted reads stay fixed; writes
 
 ### `Cruxible.refresh`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 refresh() -> api.Head
@@ -287,7 +287,7 @@ Re-reads the accepted head through `CruxibleClient.head` (a pinned context re-re
 
 ### `Cruxible.block`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 block: ProjectionBlocks
@@ -299,7 +299,7 @@ Client-only declaration stamps; prose remains wholly agent-owned.
 
 ### `Cruxible.vocabulary`
 
-[Source](src/cruxible_client/authoring/vocabulary_file.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/vocabulary_file.py)
 
 ```text
 vocabulary: Vocabulary
@@ -316,7 +316,7 @@ The workspace's vocabulary file, `.cruxible/vocabulary.yaml`: every kind and fie
 
 ### `Cruxible.__enter__`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 __enter__() -> Cruxible
@@ -326,7 +326,7 @@ __enter__() -> Cruxible
 
 ### `Cruxible.__exit__`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 __exit__(*_args: object) -> None
@@ -352,7 +352,7 @@ capture-contract and evidence-kind parameters, with no reducer digest parameter.
 
 ### `Cruxible.changes`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 changes(*, rationale: str | None=None) -> ChangeSetDraft
@@ -380,7 +380,7 @@ as `subject=` is created by the same write), sent as one change set by `.write(d
 
 ### `Cruxible.change_set`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 change_set(*, rationale: str | None = None) -> ChangeSetDraft
@@ -428,7 +428,7 @@ checker configuration.
 
 ### `Cruxible.subject`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 subject(
@@ -453,7 +453,7 @@ Builds a SubjectDraft from explicit identity, pins, and lifecycle.
 
 ### `Cruxible.claim_type`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 claim_type(
@@ -490,7 +490,7 @@ Builds a ClaimTypeDraft with explicit object, cardinality, role, evidence, admis
 | `admission_policy` | Required | Typed policy governing Claim admission. |
 | `resolution_policy` | Required | Typed policy governing Claim resolution; separate from acceptance. |
 | `pins` | Required | Declared ArtifactPin dependencies. Exact pins belong to their artifact contract. |
-| `evidence_freshness` | Required | Optional freshness duration; only a field that sets one ages. None leaves it unspecified. See [freshness in 0.5.0](../../docs/evidence-and-admission.md#what-freshness-does-and-does-not-do-in-050). |
+| `evidence_freshness` | Required | Optional freshness duration; only a field that sets one ages. None leaves it unspecified. See [freshness in 0.5.0](evidence-and-admission.md#what-freshness-does-and-does-not-do-in-060). |
 | `attestation_consequence_policy` | `None` | Optional policy for consequences of accepted signed attestations. |
 | `canonical_form` | `None` | Ordered transforms literal values are stored in; left out, a successor keeps its predecessor's. |
 | `evidence` | `()` | Shaped CaptureContract names that back the field (the short form's `evidence`). Own words and workspace file and section citations need no entry. |
@@ -500,7 +500,7 @@ Builds a ClaimTypeDraft with explicit object, cardinality, role, evidence, admis
 
 ### `Cruxible.claim`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 claim(
@@ -547,7 +547,7 @@ Builds a ClaimDraft; may read accepted metadata to interpret objects and evidenc
 
 ### `Cruxible.set`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 set(
@@ -597,7 +597,7 @@ verdict other than `supported` comes with a warning in `outcome.warnings`.
 
 ### `Cruxible.retire`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 retire(
@@ -627,7 +627,7 @@ or retired.
 
 ### `Cruxible.add`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 add(
@@ -655,7 +655,7 @@ instead. `value=NoneValue(none=KEY)` adds a none: the field does not hold KEY.
 
 ### `Cruxible.rebind`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 rebind(
@@ -686,7 +686,7 @@ re-binds every live Claim citing that Capture onto `capture=` (at most 500).
 
 ### `Cruxible.repin`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 repin(
@@ -728,7 +728,7 @@ refusal raises `WriteRefusalError` with the `RepinOutcome` attached.
 
 ### `Cruxible.new_subject`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 new_subject(
@@ -756,7 +756,7 @@ words.
 
 ### `Cruxible.builtin_claim_type`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 builtin_claim_type(name: str) -> ClaimTypeDraft
@@ -770,7 +770,7 @@ start with every builtin; an instance created before one shipped adopts it with
 
 ### `Cruxible.section`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 section(
@@ -800,7 +800,7 @@ or a World write.
 
 ### `Cruxible.note`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 note(
@@ -827,7 +827,7 @@ list the note and say when the section changes after it.
 
 ### `Cruxible.link`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 link(
@@ -875,7 +875,7 @@ which link is which.
 
 ### `Cruxible.query_definition`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 query_definition(
@@ -904,7 +904,7 @@ draft = cx.query_definition(definition=QueryDefinitionInput(
 ```
 
 Authored queries resolve names against the candidate vocabulary; omit the
-optional `vocabulary` assertions for that form. See [saved questions](../../docs/asking-questions.md#saved-questions-named-queries)
+optional `vocabulary` assertions for that form. See [saved questions](asking-questions.md#saved-questions-named-queries)
 for filters, hops, includes and budgets.
 
 **Conditions and effects:** A vocabulary ref not used by the query refuses. Ordinary Claim and artifact-definition queries share this API.
@@ -918,7 +918,7 @@ for filters, hops, includes and budgets.
 
 ### `Cruxible.resume_intent`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 resume_intent(intent_id: str) -> Intent
@@ -936,7 +936,7 @@ Reads the latest durable intent, preflight, and observed proposal into a handle.
 
 ### `Cruxible.proposal`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 proposal(proposal_id: str) -> Proposal
@@ -954,7 +954,7 @@ Creates a local handle for an existing proposal ID.
 
 ### `Cruxible.activate`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 activate(proposal_id: str) -> api.ProposalActivationResult
@@ -972,7 +972,7 @@ Activates one proposal and returns its `ActivationReceipt` (`api.ProposalActivat
 
 ### `Cruxible.proposals`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 proposals(*, status: Literal['open', 'awaiting_readmit', 'settled', 'incomplete'] | None=None, limit: int | None=None, cursor: str | None=None) -> api.ProposalList
@@ -984,7 +984,7 @@ One page of proposals; follow `next_cursor` while `truncated`. Read one with `cx
 
 ### `Cruxible.refresh_workspace`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 refresh_workspace(
@@ -1005,7 +1005,7 @@ Pulls the configured floor, at the accepted head unless `at` pins a coordinate, 
 
 ### `Cruxible.file`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 file(path: str | Path) -> FileSelector
@@ -1023,7 +1023,7 @@ Reads a cataloged workspace file into a FileSelector using .cruxible/files.yaml 
 
 ### `Cruxible.files`
 
-[Source](src/cruxible_client/authoring/files.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/files.py)
 
 ```text
 files.add(name: str | Path | None = None, path: str | Path | None = None, *, document_id=None, document_kind=None, title=None,
@@ -1040,7 +1040,7 @@ Catalogues a workspace file under a source name in `.cruxible/files.yaml`, or re
 
 ### `Cruxible.sources`
 
-[Source](src/cruxible_client/authoring/source_file.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/source_file.py)
 
 ```text
 sources.ingest(path: str | Path, *, source_id=None, label=None, media_type=None,
@@ -1065,7 +1065,7 @@ Manages governed `SourceRegistration` artifacts (`workspace`, `remote`, and `sna
 
 ### `Cruxible.snapshot`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 snapshot(spec_or_path: str | Path, *, source_id: str | None = None,
@@ -1095,7 +1095,7 @@ Builds a `SnapshotEvidence` value for one-step inline external-file evidence (`c
 
 ### `Cruxible.capture`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 capture(capture: str | CaptureRef, *, max_bytes: int=4 * 1024 * 1024) -> CaptureView
@@ -1114,7 +1114,7 @@ Reads retained capture metadata and available bytes at cx.coordinate. Does not r
 
 ### `Cruxible.get`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 get(ref: str | TypedRef, *, detail: GetDetail = "summary", range: tuple[int, int] | str | None = None, field: str | ClaimTypeRef | None = None) -> KnowledgeCard
@@ -1139,7 +1139,7 @@ A Subject card read at the head lists `pending`: the open proposals that would w
 
 ### `Cruxible.read_whole`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 read_whole(preview: TruncatedText) -> object
@@ -1151,7 +1151,7 @@ The whole value a `TruncatedText` previews, read exactly where it was previewed:
 
 ### `Cruxible.read_whole_many`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 read_whole_many(previews: Iterable[TruncatedText]) -> dict[str, object]
@@ -1163,7 +1163,7 @@ Many previews' whole values in few reads, keyed by each preview's `read_whole.re
 
 ### `Cruxible.orient`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 orient(
@@ -1194,7 +1194,7 @@ There is no cross-kind name search: grep the exported floor under `.cruxible/flo
 
 ### `Cruxible.query`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 query(
@@ -1263,7 +1263,7 @@ adds `receipt.replay`: `definition_path`, `result` (`ClaimQueryResult`) and
 
 ### `Cruxible.since`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 since(
@@ -1290,7 +1290,7 @@ Reads accepted history changes with row/byte bounds and snapshot-bearing continu
 
 ### `Cruxible.backlinks`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 backlinks(
@@ -1318,7 +1318,7 @@ backlinks`; a Subject's `get` card names it when any exist.
 
 ### `Cruxible.erase_capture`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 erase_capture(
@@ -1343,7 +1343,7 @@ Claim in `result.left_without_evidence`.
 
 ### `Cruxible.predictions`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 predictions(claim: str | ClaimVersionReference) -> api.ResolutionContractsResult
@@ -1355,7 +1355,7 @@ Lists the accepted predictions (stored as resolution contracts) that test one Cl
 
 ### `Cruxible.predict`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 predict(contract: ResolutionContract | ResolutionContractInput) -> Prediction
@@ -1365,7 +1365,7 @@ Creates a governed proposal for an independent resolution contract over an alrea
 
 **Conditions and effects:** Does not approve or accept the proposal.
 
-Settlement has known limits in 0.5.0; see [freshness in 0.5.0](../../docs/evidence-and-admission.md#what-freshness-does-and-does-not-do-in-050).
+Settlement has known limits in 0.5.0; see [freshness in 0.5.0](evidence-and-admission.md#what-freshness-does-and-does-not-do-in-060).
 
 | Parameter | Default | Meaning |
 |---|---|---|
@@ -1375,7 +1375,7 @@ Settlement has known limits in 0.5.0; see [freshness in 0.5.0](../../docs/eviden
 
 ### `Cruxible.settle`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 settle(
@@ -1392,7 +1392,7 @@ Evaluates and records settlement for a prediction named by contract name or boun
 
 **Conditions and effects:** terminal_run_id and terminal_record_digest must be supplied together. Missing/non-Boolean outcome refuses; procedure success alone is not settlement.
 
-An observation counts at the time its Claim version was accepted, or at that version's own per-Claim re-check observed by the window's close; the identical bytes and row sets that keep a Claim fresh do not settle a prediction. See [freshness in 0.5.0](../../docs/evidence-and-admission.md#what-freshness-does-and-does-not-do-in-050).
+An observation counts at the time its Claim version was accepted, or at that version's own per-Claim re-check observed by the window's close; the identical bytes and row sets that keep a Claim fresh do not settle a prediction. See [freshness in 0.5.0](evidence-and-admission.md#what-freshness-does-and-does-not-do-in-060).
 
 | Parameter | Default | Meaning |
 |---|---|---|
@@ -1406,7 +1406,7 @@ An observation counts at the time its Claim version was accepted, or at that ver
 
 ### `Cruxible.attest`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 attest(
@@ -1437,7 +1437,7 @@ Signs that the caller examined the exact Claim and appends it once. With neither
 
 ### `Cruxible.next`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 next(*, expiring_within: Duration | None = None) -> NextPage
@@ -1449,13 +1449,13 @@ Scans the attached workspace and reads actionable work with explicit access prof
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `expiring_within` | `None` (seven days) | A `cruxible_client.Duration`: how far ahead expiring evidence counts. Only fields that set `stale_after` expire; see [freshness in 0.5.0](../../docs/evidence-and-admission.md#what-freshness-does-and-does-not-do-in-050). |
+| `expiring_within` | `None` (seven days) | A `cruxible_client.Duration`: how far ahead expiring evidence counts. Only fields that set `stale_after` expire; see [freshness in 0.5.0](evidence-and-admission.md#what-freshness-does-and-does-not-do-in-060). |
 
 <a id="api-cruxible-duplicates"></a>
 
 ### `Cruxible.duplicates`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 duplicates(kind: str, *, limit: int | None = None, cursor: str | None = None) -> DuplicatesAuditResult
@@ -1473,7 +1473,7 @@ that hold one key. Resolve with a `semantic.alias` and a retirement, or assert
 
 ### `Cruxible.audit`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 audit(
@@ -1504,7 +1504,7 @@ Reads a bounded ranking of visible Claim-verification work.
 
 ### `Cruxible.procedure`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 procedure(
@@ -1530,7 +1530,7 @@ is the `runnable` field of `cx.get(f"Procedure:{name}")`.
 
 ### `Cruxible.accepted_procedure`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 accepted_procedure(procedure: str | ProcedureRef) -> Procedure
@@ -1548,7 +1548,7 @@ Returns an accepted Procedure handle; a typed ProcedureRef retains its coordinat
 
 ### `Cruxible.line`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 line(name: str) -> Line
@@ -1572,7 +1572,7 @@ Returns a handle on one accepted Line by name. Each handle call reaches the daem
 
 ### `Cruxible.runbook`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 runbook(name: str) -> Runbook
@@ -1593,7 +1593,7 @@ Returns a handle on one accepted Runbook by name. Each handle call reaches the d
 
 ### `Cruxible.pipeline`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 pipeline(
@@ -1618,7 +1618,7 @@ Builds a declarative single-target or multi-target pipeline anchored on typed ta
 
 ### `Cruxible.file_input`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 file_input(
@@ -1639,7 +1639,7 @@ Declares one workspace file input acquired via the builtin workspace file operat
 
 ### `Cruxible.source_input`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 source_input(
@@ -1665,7 +1665,7 @@ Declares one governed Capture input for `Cruxible.pipeline`: either a live `Sour
 
 ### `Cruxible.state_input`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 state_input(
@@ -1690,7 +1690,7 @@ Declares one accepted-state input for `Cruxible.pipeline`, reading an accepted `
 
 ### `Cruxible.admit_source_capture`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 admit_source_capture(
@@ -1712,7 +1712,7 @@ Admits one verified external observation under a live governed `SourceRegistrati
 
 ### `Cruxible.automation`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 automation(name: str) -> Automation
@@ -1724,7 +1724,7 @@ Returns a handle on one accepted automation Procedure by name for governed succe
 
 ### `Cruxible.whoami`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 whoami() -> api.WhoAmI
@@ -1736,7 +1736,7 @@ Who this connection acts as and where that came from, its permission mode and pr
 
 ### `Cruxible.signer`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 signer(principal_id: str | None = None, *, key: str | Path | None = None) -> LocalEd25519ApprovalSigner
@@ -1748,7 +1748,7 @@ The local approval signer of one principal (default: who this connection acts as
 
 ### `Cruxible.kits`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 kits() -> KitStatus
@@ -1760,7 +1760,7 @@ The kits installed here: versions, provider packages and their install state, re
 
 ### `Cruxible.inbox`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 inbox() -> Inbox
@@ -1804,7 +1804,7 @@ cx.inbox().ack(page.rows[0].item_id)
 
 ## `WriteBatch`
 
-Import: `cruxible_client.authoring.sdk.WriteBatch`. [Source](src/cruxible_client/authoring/sdk.py)
+Import: `cruxible_client.authoring.sdk.WriteBatch`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 Obtained from `cx.changes(because=..., subject=...)`: value changes written
 together as one change set, accepted or refused whole. Change and document
@@ -1866,7 +1866,7 @@ are `cruxible write` on the CLI and `cruxible_write` on MCP.
 
 ## `ChangeSetDraft`
 
-Import: `cruxible_client.authoring.sdk.ChangeSetDraft`. [Source](src/cruxible_client/authoring/sdk.py)
+Import: `cruxible_client.authoring.sdk.ChangeSetDraft`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 Obtained from `cx.changes(rationale=...)`. Methods stage members; `prepare()`
 preflights the whole set and `submit()` compiles and submits it in one request. `claim`, `procedure`, `query_definition`, `line`, `trigger`, policy,
@@ -1909,7 +1909,7 @@ artifacts; staging a definition does not mutate accepted state.
 
 ### `ChangeSetDraft.claim`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 claim(
@@ -1954,7 +1954,7 @@ Add one Claim to this changeset; the signature is `Cruxible.claim`'s.
 
 ### `ChangeSetDraft.signed_attestation`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 signed_attestation(attestation: ClaimAttestation) -> ChangeSetDraft
@@ -1973,7 +1973,7 @@ and activation. The authenticated submitter need not be its signer.
 
 ### `ChangeSetDraft.attestation`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 attestation(
@@ -1998,7 +1998,7 @@ Sign an exact Claim and stage it in this governed batch.
 
 ### `ChangeSetDraft.subject`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 subject(definition: SubjectDraft | SubjectShell | SubjectCreationDraft) -> PendingSubjectRef
@@ -2021,7 +2021,7 @@ about it without the caller retyping the address as a string.
 
 ### `ChangeSetDraft.contract`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 contract(definition: ContractInput, /) -> ChangeSetDraft
@@ -2041,7 +2041,7 @@ Define one Contract version inside this changeset, backed by `ContractInput` and
 
 ### `ChangeSetDraft.capability`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 capability(definition: CapabilityInput, /) -> ChangeSetDraft
@@ -2063,7 +2063,7 @@ Define one Capability version inside this changeset, backed by `CapabilityInput`
 
 ### `ChangeSetDraft.capture_contract`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 capture_contract(contract: CaptureContract | CaptureContractInputRecord) -> ChangeSetDraft
@@ -2079,7 +2079,7 @@ Define one CaptureContract inside this changeset.
 
 ### `ChangeSetDraft.resolution_contract`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 resolution_contract(contract: ResolutionContract) -> ChangeSetDraft
@@ -2095,7 +2095,7 @@ Define one ResolutionContract inside this changeset.
 
 ### `ChangeSetDraft.procedure`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 procedure(*, definition: ProcedureInput | ProcedureSequence) -> ChangeSetDraft
@@ -2111,7 +2111,7 @@ Compose a Procedure with its Line and mandate in one existing changeset.
 
 ### `ChangeSetDraft.procedure_mandate`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 procedure_mandate(definition: ProcedureMandateInput) -> ChangeSetDraft
@@ -2127,7 +2127,7 @@ Stage a typed mandate through the shared authoring-input lowering.
 
 ### `ChangeSetDraft.line`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 line(
@@ -2193,7 +2193,7 @@ mandate).
 
 ### `ChangeSetDraft.trigger`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 trigger(
@@ -2259,7 +2259,7 @@ draft.submit()
 
 ### `ChangeSetDraft.query_definition`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 query_definition(
@@ -2280,7 +2280,7 @@ Add a named query after its vocabulary definitions in this changeset.
 
 ### `ChangeSetDraft.claim_type`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 claim_type(definition: ClaimTypeDraft | ClaimType) -> PendingClaimTypeRef
@@ -2294,7 +2294,7 @@ claim_type(definition: ClaimTypeDraft | ClaimType) -> PendingClaimTypeRef
 
 ### `ChangeSetDraft.retire`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 retire(
@@ -2325,7 +2325,7 @@ the typed write verb for the common case: it computes the closure.
 
 ### `ChangeSetDraft.field`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 field(
@@ -2370,7 +2370,7 @@ intent.submit()
 
 ### `ChangeSetDraft.retire_claim_type`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 retire_claim_type(
@@ -2387,7 +2387,7 @@ Claims and Documents in its closure are carried.
 
 ### `ChangeSetDraft.succeed_claim_type`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 succeed_claim_type(
@@ -2415,7 +2415,7 @@ still missing.
 
 ### `ChangeSetDraft.subject_kind`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 subject_kind(
@@ -2453,7 +2453,7 @@ vocabulary](#defining-a-vocabulary).
 
 ### `ChangeSetDraft.submit`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 submit(*, accept: Literal['if_allowed', 'never'] = 'if_allowed') -> Intent
@@ -2468,7 +2468,7 @@ the approval policy and the caller allow; `accept="never"` keeps the proposal.
 
 ### `ChangeSetDraft.prepare`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 prepare() -> Intent
@@ -2480,7 +2480,7 @@ Compile and preflight the whole changeset as one intent.
 
 ### `ChangeSetDraft.merge`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 merge(*others: ChangeSetDraft, rationale: str | None = None) -> ChangeSetDraft
@@ -2492,7 +2492,7 @@ Pure, non-mutating merge combining this draft's members with one or more `Change
 
 ### `ChangeSetDraft.preview`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 preview() -> DraftPreview
@@ -2568,7 +2568,7 @@ observed status at timeout; they do not throw a synthetic failure or retry write
 
 ## `ClaimDraft`
 
-Import: `cruxible_client.authoring.sdk.ClaimDraft`. [Source](src/cruxible_client/authoring/sdk.py)
+Import: `cruxible_client.authoring.sdk.ClaimDraft`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -2581,7 +2581,7 @@ Import: `cruxible_client.authoring.sdk.ClaimDraft`. [Source](src/cruxible_client
 
 ### `ClaimDraft.derived_by`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 derived_by(derivation: object) -> ClaimDraft
@@ -2591,7 +2591,7 @@ derived_by(derivation: object) -> ClaimDraft
 
 ## `ProcedureDraft`
 
-Import: `cruxible_client.authoring.sdk.ProcedureDraft`. [Source](src/cruxible_client/authoring/sdk.py)
+Import: `cruxible_client.authoring.sdk.ProcedureDraft`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -2604,7 +2604,7 @@ Import: `cruxible_client.authoring.sdk.ProcedureDraft`. [Source](src/cruxible_cl
 
 ## `QueryDraft`
 
-Import: `cruxible_client.authoring.sdk.QueryDraft`. [Source](src/cruxible_client/authoring/sdk.py)
+Import: `cruxible_client.authoring.sdk.QueryDraft`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -2617,7 +2617,7 @@ Import: `cruxible_client.authoring.sdk.QueryDraft`. [Source](src/cruxible_client
 
 ## `SubjectDraft`
 
-Import: `cruxible_client.authoring.sdk.SubjectDraft`. [Source](src/cruxible_client/authoring/sdk.py)
+Import: `cruxible_client.authoring.sdk.SubjectDraft`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -2631,7 +2631,7 @@ Import: `cruxible_client.authoring.sdk.SubjectDraft`. [Source](src/cruxible_clie
 
 ### `SubjectDraft.address`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 address: str
@@ -2641,7 +2641,7 @@ address: str
 
 ## `ClaimTypeDraft`
 
-Import: `cruxible_client.authoring.sdk.ClaimTypeDraft`. [Source](src/cruxible_client/authoring/sdk.py)
+Import: `cruxible_client.authoring.sdk.ClaimTypeDraft`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -2651,7 +2651,7 @@ Import: `cruxible_client.authoring.sdk.ClaimTypeDraft`. [Source](src/cruxible_cl
 
 ### `ClaimTypeDraft.predicate`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 predicate: str
@@ -2661,7 +2661,7 @@ predicate: str
 
 ### `ClaimTypeDraft.propose`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 propose(*, proposal_name: str) -> ClaimTypeProposal
@@ -2674,7 +2674,7 @@ Returns the proposal handle (`.proposal`) and its typed lint (`.lint`, an
 
 ## `Intent`
 
-Import: `cruxible_client.authoring.sdk.Intent`. [Source](src/cruxible_client/authoring/sdk.py)
+Import: `cruxible_client.authoring.sdk.Intent`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 `print(intent)` shows its state, proposal and outcome and, when refused, each
 diagnostic with its repair; `repr()` stays one line. A `WriteOutcome` and an
@@ -2690,7 +2690,7 @@ has a `repr()` of that text's first line (a proposal page's counts it);
 
 ### `Intent.from_preflight`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 from_preflight(
@@ -2704,7 +2704,7 @@ from_preflight(
 
 ### `Intent.intent_id`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 intent_id: str
@@ -2714,7 +2714,7 @@ intent_id: str
 
 ### `Intent.revision`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 revision: int
@@ -2724,7 +2724,7 @@ revision: int
 
 ### `Intent.refused`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 refused: bool
@@ -2734,7 +2734,7 @@ refused: bool
 
 ### `Intent.lint`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 lint: api.ClaimTypeProposalLint | None
@@ -2744,7 +2744,7 @@ lint: api.ClaimTypeProposalLint | None
 
 ### `Intent.warnings`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 warnings: tuple[api.ClaimTypeLintWarning, ...]
@@ -2766,7 +2766,7 @@ Capture-based Trigger. Next: inspect each `event`, then `intent.submit()`.
 
 ### `Intent.diagnostics`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 diagnostics: tuple[Diagnostic, ...]
@@ -2776,7 +2776,7 @@ diagnostics: tuple[Diagnostic, ...]
 
 ### `Intent.path_to_acceptance`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 path_to_acceptance: tuple[dict[str, object], ...]
@@ -2786,7 +2786,7 @@ path_to_acceptance: tuple[dict[str, object], ...]
 
 ### `Intent.proposal`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 proposal: Proposal | None
@@ -2802,7 +2802,7 @@ This handle is not review, approval, or proof of activation eligibility.
 
 ### `Intent.prepare`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 prepare() -> Intent
@@ -2812,7 +2812,7 @@ prepare() -> Intent
 
 ### `Intent.reprepare`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 reprepare(*, draft: ClaimDraft | ProcedureDraft | SubjectDraft) -> Intent
@@ -2822,7 +2822,7 @@ reprepare(*, draft: ClaimDraft | ProcedureDraft | SubjectDraft) -> Intent
 
 ### `Intent.submit`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 submit(*, accept: WriteAccept = "if_allowed") -> Intent
@@ -2832,7 +2832,7 @@ submit(*, accept: WriteAccept = "if_allowed") -> Intent
 
 ### `Intent.status`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 status() -> api.CandidateStatusRecord
@@ -2842,7 +2842,7 @@ status() -> api.CandidateStatusRecord
 
 ### `Intent.wait_for_acceptance`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 wait_for_acceptance(*, timeout: Duration, poll_interval: Duration) -> api.CandidateStatusRecord
@@ -2859,7 +2859,7 @@ seconds). A `datetime.timedelta` or an ISO 8601 string is not accepted.
 
 ## `Proposal`
 
-Import: `cruxible_client.authoring.sdk.Proposal`. [Source](src/cruxible_client/authoring/sdk.py)
+Import: `cruxible_client.authoring.sdk.Proposal`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 `Proposal` reviews, approves, activates, readmits, rejects and withdraws. A
 reviewer rejects another actor's proposal with `proposal.reject(reason)`, and
@@ -2884,7 +2884,7 @@ match the principal.
 
 ### `Proposal.review`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 review() -> ReviewedProposal
@@ -2900,7 +2900,7 @@ candidate review.
 
 ### `Proposal.activate`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 activate() -> api.ProposalActivationResult
@@ -2912,7 +2912,7 @@ Activates this proposal once its approvals are in: `Cruxible.activate` by handle
 
 ### `Proposal.readmit`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 readmit(*, dry_run: bool | None=None, at: str | None=None) -> api.ProposalReadmitResult
@@ -2924,7 +2924,7 @@ Recompiles retained authoring/write or Procedure input at head (other origins re
 
 ### `Proposal.reject`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 reject(reason: str, *, dry_run: bool | None=None, at: str | None=None) -> api.ProposalRejectResult
@@ -2936,7 +2936,7 @@ A reviewer's terminal statement on another actor's open or stale proposal, with 
 
 ### `Proposal.withdraw`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 withdraw(reason: str, *, dry_run: bool | None=None, at: str | None=None) -> api.ProposalWithdrawResult
@@ -2948,7 +2948,7 @@ Withdraws your own open or stale proposal: it will never be activated. Only its 
 
 ### `Proposal.approve`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 approve(
@@ -2985,7 +2985,7 @@ print(receipt)
 
 ## `Prediction`
 
-Import: `cruxible_client.authoring.sdk.Prediction`. [Source](src/cruxible_client/authoring/sdk.py)
+Import: `cruxible_client.authoring.sdk.Prediction`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -2998,7 +2998,7 @@ Import: `cruxible_client.authoring.sdk.Prediction`. [Source](src/cruxible_client
 
 ### `Prediction.proposal`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 proposal: Proposal
@@ -3008,7 +3008,7 @@ proposal: Proposal
 
 ## `PredictionSettlement`
 
-Import: `cruxible_client.authoring.sdk.PredictionSettlement`. [Source](src/cruxible_client/authoring/sdk.py)
+Import: `cruxible_client.authoring.sdk.PredictionSettlement`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -3020,7 +3020,7 @@ Import: `cruxible_client.authoring.sdk.PredictionSettlement`. [Source](src/cruxi
 
 ## `ClaimView`
 
-Import: `cruxible_client.authoring.sdk.ClaimView`. [Source](src/cruxible_client/authoring/sdk.py)
+Import: `cruxible_client.authoring.sdk.ClaimView`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -3044,7 +3044,7 @@ Import: `cruxible_client.authoring.sdk.ClaimView`. [Source](src/cruxible_client/
 
 ## `KnowledgeCard`
 
-Import: `cruxible_client.authoring.sdk.KnowledgeCard`. [Source](src/cruxible_client/authoring/sdk.py)
+Import: `cruxible_client.authoring.sdk.KnowledgeCard`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -3057,7 +3057,7 @@ Import: `cruxible_client.authoring.sdk.KnowledgeCard`. [Source](src/cruxible_cli
 
 ### `KnowledgeCard.ref`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 ref: TypedRef
@@ -3067,7 +3067,7 @@ ref: TypedRef
 
 ## `NextPage`
 
-Import: `cruxible_client.authoring.sdk.NextPage`. [Source](src/cruxible_client/authoring/sdk.py)
+Import: `cruxible_client.authoring.sdk.NextPage`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -3087,7 +3087,7 @@ No row is left out for this caller: a row or nested finding whose repair this ca
 
 ### `NextPage.__iter__`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 __iter__()
@@ -3097,7 +3097,7 @@ __iter__()
 
 ## `MeasurementOutcome`
 
-Import: `cruxible_client.authoring.sdk.MeasurementOutcome`. [Source](src/cruxible_client/authoring/sdk.py)
+Import: `cruxible_client.authoring.sdk.MeasurementOutcome`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -3114,7 +3114,7 @@ Import: `cruxible_client.authoring.sdk.MeasurementOutcome`. [Source](src/cruxibl
 
 ## `MeasurementBatch`
 
-Import: `cruxible_client.authoring.sdk.MeasurementBatch`. [Source](src/cruxible_client/authoring/sdk.py)
+Import: `cruxible_client.authoring.sdk.MeasurementBatch`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -3129,7 +3129,7 @@ Import: `cruxible_client.authoring.sdk.MeasurementBatch`. [Source](src/cruxible_
 
 ### `MeasurementBatch.__getitem__`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 __getitem__(measurement_name: str) -> MeasurementOutcome
@@ -3139,7 +3139,7 @@ __getitem__(measurement_name: str) -> MeasurementOutcome
 
 ## `ReviewedProposal`
 
-Import: `cruxible_client.authoring.approval.ReviewedProposal`. [Source](src/cruxible_client/authoring/approval.py)
+Import: `cruxible_client.authoring.approval.ReviewedProposal`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/approval.py)
 
 Use `Proposal.review()`; `.details` is a defensive copy of the exact review,
 `.summary` the reviewer's view of the same candidate (its first page), and
@@ -3154,7 +3154,7 @@ Use `Proposal.review()`; `.details` is a defensive copy of the exact review,
 
 ### `ReviewedProposal.details`
 
-[Source](src/cruxible_client/authoring/approval.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/approval.py)
 
 ```text
 details: api.ProposalReview
@@ -3165,7 +3165,7 @@ summary: api.ProposalReviewSummary
 
 ### `authoring.sdk.carry`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 carry(claim: str | ClaimRef) -> ClaimTypeSuccessionDependent
@@ -3185,7 +3185,7 @@ object no longer says what the ClaimType now means.
 
 ### `authoring.sdk.rescind`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 rescind(claim: str | ClaimRef) -> ClaimTypeSuccessionDependent
@@ -3205,7 +3205,7 @@ after the vocabulary moves, rather than silently rewritten.
 
 ### `authoring.sdk.retire`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 retire(
@@ -3228,7 +3228,7 @@ Retire one dependent with an attributed reason as the succession lands.
 
 ### `authoring.sdk.re_author`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 re_author(claim: str | ClaimRef, *, with_: str | ClaimRef | None=None) -> ClaimTypeSuccessionDependent
@@ -3427,13 +3427,13 @@ unique classes. Enum values below are the actual accepted SDK spellings.
 
 ## `TypedRef`
 
-Import: `cruxible_client.authoring.sdk_types.TypedRef`. [Source](src/cruxible_client/authoring/sdk_types.py)
+Import: `cruxible_client.authoring.sdk_types.TypedRef`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 <a id="api-typedref-kind"></a>
 
 ### `TypedRef.kind`
 
-[Source](src/cruxible_client/authoring/sdk_types.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 ```text
 kind: RefKind
@@ -3443,7 +3443,7 @@ kind: RefKind
 
 ### `TypedRef.address`
 
-[Source](src/cruxible_client/authoring/sdk_types.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 ```text
 address: str
@@ -3453,7 +3453,7 @@ address: str
 
 ### `TypedRef.coordinate`
 
-[Source](src/cruxible_client/authoring/sdk_types.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 ```text
 coordinate: AcceptedCoordinate
@@ -3463,7 +3463,7 @@ coordinate: AcceptedCoordinate
 
 ## `SubjectRef`
 
-Import: `cruxible_client.authoring.sdk_types.SubjectRef`. [Source](src/cruxible_client/authoring/sdk_types.py)
+Import: `cruxible_client.authoring.sdk_types.SubjectRef`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -3475,7 +3475,7 @@ Import: `cruxible_client.authoring.sdk_types.SubjectRef`. [Source](src/cruxible_
 
 ## `ClaimTypeRef`
 
-Import: `cruxible_client.authoring.sdk_types.ClaimTypeRef`. [Source](src/cruxible_client/authoring/sdk_types.py)
+Import: `cruxible_client.authoring.sdk_types.ClaimTypeRef`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -3487,7 +3487,7 @@ Import: `cruxible_client.authoring.sdk_types.ClaimTypeRef`. [Source](src/cruxibl
 
 ## `ClaimRef`
 
-Import: `cruxible_client.authoring.sdk_types.ClaimRef`. [Source](src/cruxible_client/authoring/sdk_types.py)
+Import: `cruxible_client.authoring.sdk_types.ClaimRef`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -3499,7 +3499,7 @@ Import: `cruxible_client.authoring.sdk_types.ClaimRef`. [Source](src/cruxible_cl
 
 ## `ProcedureRef`
 
-Import: `cruxible_client.authoring.sdk_types.ProcedureRef`. [Source](src/cruxible_client/authoring/sdk_types.py)
+Import: `cruxible_client.authoring.sdk_types.ProcedureRef`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -3511,7 +3511,7 @@ Import: `cruxible_client.authoring.sdk_types.ProcedureRef`. [Source](src/cruxibl
 
 ## `QueryRef`
 
-Import: `cruxible_client.authoring.sdk_types.QueryRef`. [Source](src/cruxible_client/authoring/sdk_types.py)
+Import: `cruxible_client.authoring.sdk_types.QueryRef`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -3523,7 +3523,7 @@ Import: `cruxible_client.authoring.sdk_types.QueryRef`. [Source](src/cruxible_cl
 
 ## `SourceRef`
 
-Import: `cruxible_client.authoring.sdk_types.SourceRef`. [Source](src/cruxible_client/authoring/sdk_types.py)
+Import: `cruxible_client.authoring.sdk_types.SourceRef`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -3538,7 +3538,7 @@ Import: `cruxible_client.authoring.sdk_types.SourceRef`. [Source](src/cruxible_c
 One field of one Subject: the slot a single-value Claim fills, which
 `Cruxible.retire` and `WriteBatch.retire` take to end the Claim in it.
 
-Import: `cruxible_client.SlotRef` (defined in `cruxible_client.contracts.write`). [Source](src/cruxible_client/contracts/write.py)
+Import: `cruxible_client.SlotRef` (defined in `cruxible_client.contracts.write`). [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -3550,7 +3550,7 @@ Import: `cruxible_client.SlotRef` (defined in `cruxible_client.contracts.write`)
 
 ## `PendingSubjectRef`
 
-Import: `cruxible_client.authoring.sdk_types.PendingSubjectRef`. [Source](src/cruxible_client/authoring/sdk_types.py)
+Import: `cruxible_client.authoring.sdk_types.PendingSubjectRef`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -3563,7 +3563,7 @@ Import: `cruxible_client.authoring.sdk_types.PendingSubjectRef`. [Source](src/cr
 
 ## `SubjectKeyReference`
 
-Import: `cruxible_client.contracts.subject_kinds.SubjectKeyReference`. [Source](src/cruxible_client/contracts/subject_kinds.py)
+Import: `cruxible_client.contracts.subject_kinds.SubjectKeyReference`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/subject_kinds.py)
 
 A Subject named by its kind's key, as a Claim's `subject=` or a Subject-valued
 `value=`: core resolves it when the set is lowered, to the Subject a
@@ -3587,7 +3587,7 @@ same declared canonical forms as mapping references.
 
 ## `PendingClaimTypeRef`
 
-Import: `cruxible_client.authoring.sdk_types.PendingClaimTypeRef`. [Source](src/cruxible_client/authoring/sdk_types.py)
+Import: `cruxible_client.authoring.sdk_types.PendingClaimTypeRef`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -3600,7 +3600,7 @@ Import: `cruxible_client.authoring.sdk_types.PendingClaimTypeRef`. [Source](src/
 
 ## `CaptureRef`
 
-Import: `cruxible_client.authoring.sdk_types.CaptureRef`. [Source](src/cruxible_client/authoring/sdk_types.py)
+Import: `cruxible_client.authoring.sdk_types.CaptureRef`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -3613,7 +3613,7 @@ Import: `cruxible_client.authoring.sdk_types.CaptureRef`. [Source](src/cruxible_
 
 ## `CaptureView`
 
-Import: `cruxible_client.authoring.sdk_types.CaptureView`. [Source](src/cruxible_client/authoring/sdk_types.py)
+Import: `cruxible_client.authoring.sdk_types.CaptureView`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -3623,7 +3623,7 @@ Import: `cruxible_client.authoring.sdk_types.CaptureView`. [Source](src/cruxible
 
 ### `CaptureView.ref`
 
-[Source](src/cruxible_client/authoring/sdk_types.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 ```text
 ref: CaptureRef
@@ -3633,7 +3633,7 @@ ref: CaptureRef
 
 ### `CaptureView.content`
 
-[Source](src/cruxible_client/authoring/sdk_types.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 ```text
 content: bytes
@@ -3643,7 +3643,7 @@ content: bytes
 
 ### `CaptureView.text`
 
-[Source](src/cruxible_client/authoring/sdk_types.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 ```text
 text(encoding: str='utf-8') -> str
@@ -3653,7 +3653,7 @@ text(encoding: str='utf-8') -> str
 
 ### `CaptureView.json`
 
-[Source](src/cruxible_client/authoring/sdk_types.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 ```text
 json() -> object
@@ -3663,7 +3663,7 @@ json() -> object
 
 ## `LiteralValue`
 
-Import: `cruxible_client.authoring.sdk_types.LiteralValue`. [Source](src/cruxible_client/authoring/sdk_types.py)
+Import: `cruxible_client.authoring.sdk_types.LiteralValue`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -3677,7 +3677,7 @@ Import: `cruxible_client.authoring.sdk_types.LiteralValue`. [Source](src/cruxibl
 
 Retired. Prose lives in Documents; cite a Document section.
 
-Import: `cruxible_client.authoring.sdk_types.ExactContent`. [Source](src/cruxible_client/authoring/sdk_types.py)
+Import: `cruxible_client.authoring.sdk_types.ExactContent`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -3687,7 +3687,7 @@ Import: `cruxible_client.authoring.sdk_types.ExactContent`. [Source](src/cruxibl
 
 ## `Duration`
 
-Import: `cruxible_client.authoring.sdk_types.Duration`. [Source](src/cruxible_client/authoring/sdk_types.py)
+Import: `cruxible_client.authoring.sdk_types.Duration`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -3697,7 +3697,7 @@ Import: `cruxible_client.authoring.sdk_types.Duration`. [Source](src/cruxible_cl
 
 ### `Duration.days`
 
-[Source](src/cruxible_client/authoring/sdk_types.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 ```text
 days(*, count: int) -> Duration
@@ -3707,7 +3707,7 @@ days(*, count: int) -> Duration
 
 ### `Duration.hours`
 
-[Source](src/cruxible_client/authoring/sdk_types.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 ```text
 hours(*, count: int) -> Duration
@@ -3717,7 +3717,7 @@ hours(*, count: int) -> Duration
 
 ### `Duration.microseconds`
 
-[Source](src/cruxible_client/authoring/sdk_types.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 ```text
 microseconds(*, count: int) -> Duration
@@ -3727,7 +3727,7 @@ microseconds(*, count: int) -> Duration
 
 ### `Duration.model_dump`
 
-[Source](src/cruxible_client/authoring/sdk_types.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 ```text
 model_dump() -> dict[str, object]
@@ -3737,7 +3737,7 @@ model_dump() -> dict[str, object]
 
 ## `EffectivePeriod`
 
-Import: `cruxible_client.authoring.sdk_types.EffectivePeriod`. [Source](src/cruxible_client/authoring/sdk_types.py)
+Import: `cruxible_client.authoring.sdk_types.EffectivePeriod`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -3748,7 +3748,7 @@ Import: `cruxible_client.authoring.sdk_types.EffectivePeriod`. [Source](src/crux
 
 ## `AccessProfile`
 
-Import: `cruxible_client.authoring.sdk_types.AccessProfile`. [Source](src/cruxible_client/authoring/sdk_types.py)
+Import: `cruxible_client.authoring.sdk_types.AccessProfile`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -3760,7 +3760,7 @@ Import: `cruxible_client.authoring.sdk_types.AccessProfile`. [Source](src/cruxib
 
 ### `AccessProfile.model_dump`
 
-[Source](src/cruxible_client/authoring/sdk_types.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 ```text
 model_dump() -> dict[str, object]
@@ -3770,7 +3770,7 @@ model_dump() -> dict[str, object]
 
 ## `RefKind`
 
-Import: `cruxible_client.authoring.sdk_types.RefKind`. [Source](src/cruxible_client/authoring/sdk_types.py)
+Import: `cruxible_client.authoring.sdk_types.RefKind`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 | Member | Value |
 |---|---|
@@ -3801,7 +3801,7 @@ Import: `cruxible_client.authoring.sdk_types.RefKind`. [Source](src/cruxible_cli
 
 ## `ClaimRole`
 
-Import: `cruxible_client.authoring.sdk_types.ClaimRole`. [Source](src/cruxible_client/authoring/sdk_types.py)
+Import: `cruxible_client.authoring.sdk_types.ClaimRole`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 | Member | Value |
 |---|---|
@@ -3814,7 +3814,7 @@ Import: `cruxible_client.authoring.sdk_types.ClaimRole`. [Source](src/cruxible_c
 
 ## `Disposition`
 
-Import: `cruxible_client.authoring.sdk_types.Disposition`. [Source](src/cruxible_client/authoring/sdk_types.py)
+Import: `cruxible_client.authoring.sdk_types.Disposition`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 | Member | Value |
 |---|---|
@@ -3827,7 +3827,7 @@ Import: `cruxible_client.authoring.sdk_types.Disposition`. [Source](src/cruxible
 
 ## `ActivationPolicy`
 
-Import: `cruxible_client.authoring.sdk_types.ActivationPolicy`. [Source](src/cruxible_client/authoring/sdk_types.py)
+Import: `cruxible_client.authoring.sdk_types.ActivationPolicy`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 | Member | Value |
 |---|---|
@@ -3840,7 +3840,7 @@ Import: `cruxible_client.authoring.sdk_types.ActivationPolicy`. [Source](src/cru
 
 ## `Cardinality`
 
-Import: `cruxible_client.authoring.sdk_types.Cardinality`. [Source](src/cruxible_client/authoring/sdk_types.py)
+Import: `cruxible_client.authoring.sdk_types.Cardinality`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 | Member | Value |
 |---|---|
@@ -3851,7 +3851,7 @@ Import: `cruxible_client.authoring.sdk_types.Cardinality`. [Source](src/cruxible
 
 ## `ReferentSensitivity`
 
-Import: `cruxible_client.authoring.sdk_types.ReferentSensitivity`. [Source](src/cruxible_client/authoring/sdk_types.py)
+Import: `cruxible_client.authoring.sdk_types.ReferentSensitivity`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 | Member | Value |
 |---|---|
@@ -3862,7 +3862,7 @@ Import: `cruxible_client.authoring.sdk_types.ReferentSensitivity`. [Source](src/
 
 ## `Diagnostic`
 
-Import: `cruxible_client.authoring.sdk_types.Diagnostic`. [Source](src/cruxible_client/authoring/sdk_types.py)
+Import: `cruxible_client.authoring.sdk_types.Diagnostic`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -3879,7 +3879,7 @@ Import: `cruxible_client.authoring.sdk_types.Diagnostic`. [Source](src/cruxible_
 
 ## `CallSite`
 
-Import: `cruxible_client.authoring.sdk_types.CallSite`. [Source](src/cruxible_client/authoring/sdk_types.py)
+Import: `cruxible_client.authoring.sdk_types.CallSite`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -3892,7 +3892,7 @@ Import: `cruxible_client.authoring.sdk_types.CallSite`. [Source](src/cruxible_cl
 
 ## `SourceMapEntry`
 
-Import: `cruxible_client.authoring.sdk_types.SourceMapEntry`. [Source](src/cruxible_client/authoring/sdk_types.py)
+Import: `cruxible_client.authoring.sdk_types.SourceMapEntry`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -3914,7 +3914,7 @@ authoring; it is not itself acceptance or evidence registration.
 
 ## `FileSelector`
 
-Import: `cruxible_client.authoring.selectors.FileSelector`. [Source](src/cruxible_client/authoring/selectors.py)
+Import: `cruxible_client.authoring.selectors.FileSelector`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/selectors.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -3926,7 +3926,7 @@ Import: `cruxible_client.authoring.selectors.FileSelector`. [Source](src/cruxibl
 
 ### `FileSelector.anchor`
 
-[Source](src/cruxible_client/authoring/selectors.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/selectors.py)
 
 ```text
 anchor(text: str) -> EvidenceSelection
@@ -3936,7 +3936,7 @@ anchor(text: str) -> EvidenceSelection
 
 ## `EvidenceSelection`
 
-Import: `cruxible_client.authoring.selectors.EvidenceSelection`. [Source](src/cruxible_client/authoring/selectors.py)
+Import: `cruxible_client.authoring.selectors.EvidenceSelection`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/selectors.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -3952,7 +3952,7 @@ Import: `cruxible_client.authoring.selectors.EvidenceSelection`. [Source](src/cr
 
 ### `EvidenceSelection.observation`
 
-[Source](src/cruxible_client/authoring/selectors.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/selectors.py)
 
 ```text
 observation() -> WorkingSelectionObservation
@@ -3962,13 +3962,13 @@ observation() -> WorkingSelectionObservation
 
 ## `WorkspaceFiles`
 
-Import: `cruxible_client.authoring.selectors.WorkspaceFiles`. [Source](src/cruxible_client/authoring/selectors.py)
+Import: `cruxible_client.authoring.selectors.WorkspaceFiles`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/selectors.py)
 
 <a id="api-workspacefiles-file-entries"></a>
 
 ### `WorkspaceFiles.file_entries`
 
-[Source](src/cruxible_client/authoring/selectors.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/selectors.py)
 
 ```text
 file_entries: tuple[FileCatalogEntry, ...]
@@ -3978,7 +3978,7 @@ file_entries: tuple[FileCatalogEntry, ...]
 
 ### `WorkspaceFiles.procedure_projection_entries`
 
-[Source](src/cruxible_client/authoring/selectors.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/selectors.py)
 
 ```text
 procedure_projection_entries: tuple[ProcedureProjectionCatalogEntry, ...]
@@ -3988,7 +3988,7 @@ procedure_projection_entries: tuple[ProcedureProjectionCatalogEntry, ...]
 
 ### `WorkspaceFiles.select`
 
-[Source](src/cruxible_client/authoring/selectors.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/selectors.py)
 
 ```text
 select(requested: str | Path) -> FileSelector
@@ -3998,7 +3998,7 @@ select(requested: str | Path) -> FileSelector
 
 ### `WorkspaceFiles.path_for_file`
 
-[Source](src/cruxible_client/authoring/selectors.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/selectors.py)
 
 ```text
 path_for_file(file: str) -> Path
@@ -4008,7 +4008,7 @@ path_for_file(file: str) -> Path
 
 ### `WorkspaceFiles.path_for_procedure`
 
-[Source](src/cruxible_client/authoring/selectors.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/selectors.py)
 
 ```text
 path_for_procedure(procedure_identity: str) -> Path
@@ -4084,7 +4084,7 @@ does not invent one. `readings` is read-only and carries its snapshot in cursors
 
 ## `Sequence`
 
-Import: `cruxible_client.authoring.procedures.Sequence`. [Source](src/cruxible_client/authoring/procedures.py)
+Import: `cruxible_client.authoring.procedures.Sequence`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/procedures.py)
 
 ```text
 Sequence(
@@ -4126,7 +4126,7 @@ Each value step returns a `Handle`; `handle["field"]` is its typed `Ref`.
 
 ## `ProcedurePreview`
 
-Import: `cruxible_client.authoring.procedures.ProcedurePreview`. [Source](src/cruxible_client/authoring/procedures.py)
+Import: `cruxible_client.authoring.procedures.ProcedurePreview`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/procedures.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -4145,7 +4145,7 @@ Import: `cruxible_client.authoring.procedures.ProcedurePreview`. [Source](src/cr
 
 ## `CompositionDiagnostic`
 
-Import: `cruxible_client.authoring.procedures.CompositionDiagnostic`. [Source](src/cruxible_client/authoring/procedures.py)
+Import: `cruxible_client.authoring.procedures.CompositionDiagnostic`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/procedures.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -4157,13 +4157,13 @@ Import: `cruxible_client.authoring.procedures.CompositionDiagnostic`. [Source](s
 
 ## `Procedure`
 
-Import: `cruxible_client.authoring.sdk.Procedure`. [Source](src/cruxible_client/authoring/sdk.py)
+Import: `cruxible_client.authoring.sdk.Procedure`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 <a id="api-procedure-ref"></a>
 
 ### `Procedure.ref`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 ref: ProcedureRef
@@ -4173,7 +4173,7 @@ ref: ProcedureRef
 
 ### `Procedure.definition`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 definition: ProcedureArtifact
@@ -4196,7 +4196,7 @@ replay receipt.
 
 ### `Procedure.run`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 run(
@@ -4218,7 +4218,7 @@ serves it for this run (`{"slot": "provider"}`), fitted at admission.
 
 ### `Procedure.measure`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 measure(
@@ -4260,7 +4260,7 @@ request=ProcedureResolutionDispositionRequest(...))`, over
 
 ### `Procedure.readings`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 readings(
@@ -4289,13 +4289,13 @@ pages the same selection even though this call stamps a fresh clock.
 
 ## `ProcedureRun`
 
-Import: `cruxible_client.authoring.sdk.ProcedureRun`. [Source](src/cruxible_client/authoring/sdk.py)
+Import: `cruxible_client.authoring.sdk.ProcedureRun`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 <a id="api-procedurerun-run-id"></a>
 
 ### `ProcedureRun.run_id`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 run_id: str | None
@@ -4305,7 +4305,7 @@ run_id: str | None
 
 ### `ProcedureRun.status`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 status: str
@@ -4315,7 +4315,7 @@ status: str
 
 ### `ProcedureRun.result`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 result: Record
@@ -4325,7 +4325,7 @@ result: Record
 
 ### `ProcedureRun.receipt`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 receipt: str | None
@@ -4335,7 +4335,7 @@ receipt: str | None
 
 ### `ProcedureRun.coordinate`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 coordinate: AcceptedCoordinate
@@ -4345,7 +4345,7 @@ coordinate: AcceptedCoordinate
 
 ### `ProcedureRun.track_record`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 track_record: tuple[GetProcedureTrackRecord, ...]
@@ -4355,7 +4355,7 @@ track_record: tuple[GetProcedureTrackRecord, ...]
 
 ### `ProcedureRun.refresh`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 refresh() -> ProcedureRun
@@ -4365,7 +4365,7 @@ refresh() -> ProcedureRun
 
 ### `ProcedureRun.measure`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 measure(*, measurements: Sequence[str]=()) -> MeasurementBatch
@@ -4399,13 +4399,13 @@ run this same adapter.
 
 ## `ProjectionBlocks`
 
-Import: `cruxible_client.authoring.sdk.ProjectionBlocks`. [Source](src/cruxible_client/authoring/sdk.py)
+Import: `cruxible_client.authoring.sdk.ProjectionBlocks`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 <a id="api-projectionblocks-repin"></a>
 
 ### `ProjectionBlocks.repin`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 repin(
@@ -4437,7 +4437,7 @@ nothing.
 
 ### `ProjectionBlocks.sync`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 sync(*paths: str | Path, all: bool = False) -> api.BlockSyncResult
@@ -4449,7 +4449,7 @@ Check each block against its backings; a pure check that writes nothing.
 
 ### `ProjectionBlocks.detach`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 detach(*paths: str | Path, dry_run: bool = False) -> api.BlockSyncResult
@@ -4461,7 +4461,7 @@ Strip retired blocks' markers from these pages, keeping each body as prose; live
 
 ### `ProjectionBlocks.depublish`
 
-[Source](src/cruxible_client/authoring/sdk.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py)
 
 ```text
 depublish(file_id: str | SourceRef, block_id: str, *, dry_run: bool | None = None, at: str | None = None) -> api.BlockDepublishResult
@@ -4489,13 +4489,13 @@ this is not a search through arbitrary private-key locations.
 
 ## `ApprovalSigner`
 
-Import: `cruxible_client.authoring.signing.ApprovalSigner`. [Source](src/cruxible_client/authoring/signing.py)
+Import: `cruxible_client.authoring.signing.ApprovalSigner`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/signing.py)
 
 <a id="api-approvalsigner-signer-id"></a>
 
 ### `ApprovalSigner.signer_id`
 
-[Source](src/cruxible_client/authoring/signing.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/signing.py)
 
 ```text
 signer_id: str
@@ -4505,7 +4505,7 @@ signer_id: str
 
 ### `ApprovalSigner.public_key`
 
-[Source](src/cruxible_client/authoring/signing.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/signing.py)
 
 ```text
 public_key: str
@@ -4515,7 +4515,7 @@ public_key: str
 
 ### `ApprovalSigner.sign`
 
-[Source](src/cruxible_client/authoring/signing.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/signing.py)
 
 ```text
 sign(statement: ApprovalStatement) -> ApprovalAttestation
@@ -4525,7 +4525,7 @@ sign(statement: ApprovalStatement) -> ApprovalAttestation
 
 ## `LocalEd25519ApprovalSigner`
 
-Import: `cruxible_client.authoring.signing.LocalEd25519ApprovalSigner`. [Source](src/cruxible_client/authoring/signing.py)
+Import: `cruxible_client.authoring.signing.LocalEd25519ApprovalSigner`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/signing.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -4537,7 +4537,7 @@ Import: `cruxible_client.authoring.signing.LocalEd25519ApprovalSigner`. [Source]
 
 ### `LocalEd25519ApprovalSigner.open`
 
-[Source](src/cruxible_client/authoring/signing.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/signing.py)
 
 ```text
 open(
@@ -4555,7 +4555,7 @@ Validate custody and key identity without retaining private bytes.
 
 ### `LocalEd25519ApprovalSigner.sign`
 
-[Source](src/cruxible_client/authoring/signing.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/signing.py)
 
 ```text
 sign(statement: ApprovalStatement) -> ApprovalAttestation
@@ -4565,13 +4565,13 @@ sign(statement: ApprovalStatement) -> ApprovalAttestation
 
 ## `ClaimAttestationSigner`
 
-Import: `cruxible_client.authoring.attestations.ClaimAttestationSigner`. [Source](src/cruxible_client/authoring/attestations.py)
+Import: `cruxible_client.authoring.attestations.ClaimAttestationSigner`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/attestations.py)
 
 <a id="api-claimattestationv2signer-signer"></a>
 
 ### `ClaimAttestationSigner.signer`
 
-[Source](src/cruxible_client/authoring/attestations.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/attestations.py)
 
 ```text
 signer: str
@@ -4581,7 +4581,7 @@ signer: str
 
 ### `ClaimAttestationSigner.signing_key_id`
 
-[Source](src/cruxible_client/authoring/attestations.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/attestations.py)
 
 ```text
 signing_key_id: str
@@ -4591,7 +4591,7 @@ signing_key_id: str
 
 ### `ClaimAttestationSigner.sign_claim_attestation_v2`
 
-[Source](src/cruxible_client/authoring/attestations.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/attestations.py)
 
 ```text
 sign_claim_attestation_v2(statement: ClaimAttestationStatement) -> ClaimAttestation
@@ -4601,7 +4601,7 @@ sign_claim_attestation_v2(statement: ClaimAttestationStatement) -> ClaimAttestat
 
 ## `LocalEd25519ClaimAttestationSigner`
 
-Import: `cruxible_client.authoring.attestations.LocalEd25519ClaimAttestationSigner`. [Source](src/cruxible_client/authoring/attestations.py)
+Import: `cruxible_client.authoring.attestations.LocalEd25519ClaimAttestationSigner`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/attestations.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -4614,7 +4614,7 @@ Import: `cruxible_client.authoring.attestations.LocalEd25519ClaimAttestationSign
 
 ### `LocalEd25519ClaimAttestationSigner.open`
 
-[Source](src/cruxible_client/authoring/attestations.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/attestations.py)
 
 ```text
 open(
@@ -4631,7 +4631,7 @@ open(
 
 ### `LocalEd25519ClaimAttestationSigner.sign_claim_attestation_v2`
 
-[Source](src/cruxible_client/authoring/attestations.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/attestations.py)
 
 ```text
 sign_claim_attestation_v2(statement: ClaimAttestationStatement) -> ClaimAttestation
@@ -4654,7 +4654,7 @@ A `Field(...)` without a default is required even when it also declares bounds.
 
 ### `ArtifactIdentity`
 
-Import: `cruxible_client.ArtifactIdentity`. [Source](src/cruxible_client/contracts/artifacts.py)
+Import: `cruxible_client.ArtifactIdentity`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/artifacts.py)
 
 Kind and name must already be NFC-normalized and canonical. `qualified` returns `kind:name`; it performs no lookup.
 
@@ -4667,7 +4667,7 @@ Kind and name must already be NFC-normalized and canonical. `qualified` returns 
 
 ### `ArtifactLifecycle`
 
-Import: `cruxible_client.ArtifactLifecycle`. [Source](src/cruxible_client/contracts/artifacts.py)
+Import: `cruxible_client.ArtifactLifecycle`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/artifacts.py)
 
 An optional predecessor is a tagged artifact digest. Lifecycle metadata does not itself retire an artifact; it is admitted with the governed definition.
 
@@ -4680,7 +4680,7 @@ An optional predecessor is a tagged artifact digest. Lifecycle metadata does not
 
 ### `ArtifactPin`
 
-Import: `cruxible_client.ArtifactPin`. [Source](src/cruxible_client/contracts/artifacts.py)
+Import: `cruxible_client.ArtifactPin`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/artifacts.py)
 
 `role` must be canonical. `artifact_digest` is a tagged artifact digest; the identity alone does not pin a version.
 
@@ -4694,7 +4694,7 @@ Import: `cruxible_client.ArtifactPin`. [Source](src/cruxible_client/contracts/ar
 
 ### `ClaimAdmissionPolicy`
 
-Import: `cruxible_client.ClaimAdmissionPolicy`. [Source](src/cruxible_client/contracts/policies.py)
+Import: `cruxible_client.ClaimAdmissionPolicy`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/policies.py)
 
 Requirement groups must be sorted and unique by requirement ID, with IDs unique across kinds. Unknown freeze transition exceptions are refused.
 
@@ -4708,7 +4708,7 @@ Requirement groups must be sorted and unique by requirement ID, with IDs unique 
 
 ### `ClaimResolutionPolicy`
 
-Import: `cruxible_client.ClaimResolutionPolicy`. [Source](src/cruxible_client/contracts/policies.py)
+Import: `cruxible_client.ClaimResolutionPolicy`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/policies.py)
 
 Eligible verdicts are nonempty, sorted, and unique; basis kinds are sorted and unique. Many-cardinality requires `selector="all"`; one-cardinality cannot select all contenders.
 
@@ -4726,7 +4726,7 @@ Eligible verdicts are nonempty, sorted, and unique; basis kinds are sorted and u
 
 ### `CanonicalDuration`
 
-Import: `cruxible_client.CanonicalDuration`. [Source](src/cruxible_client/contracts/captures.py)
+Import: `cruxible_client.CanonicalDuration`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py)
 
 Duration is represented in integer microseconds, not floating-point seconds. Procedure budgets/caps additionally require their wall-clock duration to be nonzero.
 
@@ -4739,7 +4739,7 @@ Duration is represented in integer microseconds, not floating-point seconds. Pro
 
 ### `ProcedureBudget`
 
-Import: `cruxible_client.ProcedureBudget`. [Source](src/cruxible_client/contracts/procedures/models.py)
+Import: `cruxible_client.ProcedureBudget`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/models.py)
 
 Wall-clock budget must be nonzero. Omitted optional result/item limits do not disable effective daemon policy. Bounds in the field declarations remain enforced.
 
@@ -4757,7 +4757,7 @@ Wall-clock budget must be nonzero. Omitted optional result/item limits do not di
 
 ### `ProcedureDefinition`
 
-Import: `cruxible_client.ProcedureDefinition`. [Source](src/cruxible_client/contracts/procedures/models.py)
+Import: `cruxible_client.ProcedureDefinition`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/models.py)
 
 The one Procedure graph format (8), the stored form a `ProcedureSpec` lowers to. Every dependency field names a governed identity; an execution plan resolves each to its exact pin at the run's accepted coordinate. `slots` names, per slot, the capability its provider calls go through (pinned by digest at acceptance) and optionally `may_truncate`; the Procedure never names a provider, and a Line binds every slot to one exact build and operation when it is accepted.
 
@@ -4782,7 +4782,7 @@ The one Procedure graph format (8), the stored form a `ProcedureSpec` lowers to.
 
 ### `ProcedureHardCaps`
 
-Import: `cruxible_client.ProcedureHardCaps`. [Source](src/cruxible_client/contracts/procedures/models.py)
+Import: `cruxible_client.ProcedureHardCaps`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/models.py)
 
 Maximum wall-clock duration must be nonzero. Caps constrain declared/effective execution; their values do not grant execution authority.
 
@@ -4807,7 +4807,7 @@ Maximum wall-clock duration must be nonzero. Caps constrain declared/effective e
 
 ### `ProjectNode`
 
-Import: `cruxible_client.ProjectNode`. [Source](src/cruxible_client/contracts/procedures/models.py)
+Import: `cruxible_client.ProjectNode`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/models.py)
 
 Pure projection under the declared output contract. It does not invoke a provider or mutate accepted state.
 
@@ -4827,7 +4827,7 @@ Pure projection under the declared output contract. It does not invoke a provide
 
 ### `TransformNode`
 
-Import: `cruxible_client.TransformNode`. [Source](src/cruxible_client/contracts/procedures/models.py)
+Import: `cruxible_client.TransformNode`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/models.py)
 
 A contracted built-in transformation, restricted to the transform kind/specification in the versioned graph contract.
 
@@ -4859,7 +4859,7 @@ Use model validation rather than constructing an unvalidated dictionary.
 
 ## `LiteralObjectInput`
 
-Import: `cruxible_client.contracts.authoring.inputs.LiteralObjectInput`. [Source](src/cruxible_client/contracts/authoring/inputs.py)
+Import: `cruxible_client.contracts.authoring.inputs.LiteralObjectInput`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -4870,7 +4870,7 @@ Import: `cruxible_client.contracts.authoring.inputs.LiteralObjectInput`. [Source
 
 ## `SubjectObjectInput`
 
-Import: `cruxible_client.contracts.authoring.inputs.SubjectObjectInput`. [Source](src/cruxible_client/contracts/authoring/inputs.py)
+Import: `cruxible_client.contracts.authoring.inputs.SubjectObjectInput`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -4881,7 +4881,7 @@ Import: `cruxible_client.contracts.authoring.inputs.SubjectObjectInput`. [Source
 
 ## `ExactContentObjectInput`
 
-Import: `cruxible_client.contracts.authoring.inputs.ExactContentObjectInput`. [Source](src/cruxible_client/contracts/authoring/inputs.py)
+Import: `cruxible_client.contracts.authoring.inputs.ExactContentObjectInput`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -4893,7 +4893,7 @@ Import: `cruxible_client.contracts.authoring.inputs.ExactContentObjectInput`. [S
 
 ## `SelfSourceInput`
 
-Import: `cruxible_client.contracts.authoring.inputs.SelfSourceInput`. [Source](src/cruxible_client/contracts/authoring/inputs.py)
+Import: `cruxible_client.contracts.authoring.inputs.SelfSourceInput`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -4904,7 +4904,7 @@ Import: `cruxible_client.contracts.authoring.inputs.SelfSourceInput`. [Source](s
 
 ## `WorkingSelectionInput`
 
-Import: `cruxible_client.contracts.authoring.inputs.WorkingSelectionInput`. [Source](src/cruxible_client/contracts/authoring/inputs.py)
+Import: `cruxible_client.contracts.authoring.inputs.WorkingSelectionInput`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -4915,7 +4915,7 @@ Import: `cruxible_client.contracts.authoring.inputs.WorkingSelectionInput`. [Sou
 
 ## `ExistingCaptureInput`
 
-Import: `cruxible_client.contracts.authoring.inputs.ExistingCaptureInput`. [Source](src/cruxible_client/contracts/authoring/inputs.py)
+Import: `cruxible_client.contracts.authoring.inputs.ExistingCaptureInput`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -4934,7 +4934,7 @@ Import: `cruxible_client.contracts.authoring.inputs.ExistingCaptureInput`. [Sour
 
 ## `ClaimDispositionInput`
 
-Import: `cruxible_client.contracts.authoring.inputs.ClaimDispositionInput`. [Source](src/cruxible_client/contracts/authoring/inputs.py)
+Import: `cruxible_client.contracts.authoring.inputs.ClaimDispositionInput`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -4945,7 +4945,7 @@ Import: `cruxible_client.contracts.authoring.inputs.ClaimDispositionInput`. [Sou
 
 ## `ClaimInput`
 
-Import: `cruxible_client.contracts.authoring.inputs.ClaimInput`. [Source](src/cruxible_client/contracts/authoring/inputs.py)
+Import: `cruxible_client.contracts.authoring.inputs.ClaimInput`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -4967,7 +4967,7 @@ Import: `cruxible_client.contracts.authoring.inputs.ClaimInput`. [Source](src/cr
 
 ## `ProcedureInput`
 
-Import: `cruxible_client.contracts.authoring.inputs.ProcedureInput`. [Source](src/cruxible_client/contracts/authoring/inputs.py)
+Import: `cruxible_client.contracts.authoring.inputs.ProcedureInput`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -4979,7 +4979,7 @@ Import: `cruxible_client.contracts.authoring.inputs.ProcedureInput`. [Source](sr
 
 ## `SubjectInput`
 
-Import: `cruxible_client.contracts.authoring.inputs.SubjectInput`. [Source](src/cruxible_client/contracts/authoring/inputs.py)
+Import: `cruxible_client.contracts.authoring.inputs.SubjectInput`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -4993,7 +4993,7 @@ Import: `cruxible_client.contracts.authoring.inputs.SubjectInput`. [Source](src/
 
 ## `QueryDefinitionInput`
 
-Import: `cruxible_client.contracts.authoring.inputs.QueryDefinitionInput`. [Source](src/cruxible_client/contracts/authoring/inputs.py)
+Import: `cruxible_client.contracts.authoring.inputs.QueryDefinitionInput`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -5004,7 +5004,7 @@ Import: `cruxible_client.contracts.authoring.inputs.QueryDefinitionInput`. [Sour
 
 ## `ApprovalPolicyInput`
 
-Import: `cruxible_client.contracts.authoring.inputs.ApprovalPolicyInput`. [Source](src/cruxible_client/contracts/authoring/inputs.py)
+Import: `cruxible_client.contracts.authoring.inputs.ApprovalPolicyInput`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -5015,7 +5015,7 @@ Import: `cruxible_client.contracts.authoring.inputs.ApprovalPolicyInput`. [Sourc
 
 ## `ProcedureRuntimePolicyInput`
 
-Import: `cruxible_client.contracts.authoring.inputs.ProcedureRuntimePolicyInput`. [Source](src/cruxible_client/contracts/authoring/inputs.py)
+Import: `cruxible_client.contracts.authoring.inputs.ProcedureRuntimePolicyInput`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -5026,7 +5026,7 @@ Import: `cruxible_client.contracts.authoring.inputs.ProcedureRuntimePolicyInput`
 
 ## `ClaimTypeInput`
 
-Import: `cruxible_client.contracts.authoring.inputs.ClaimTypeInput`. [Source](src/cruxible_client/contracts/authoring/inputs.py)
+Import: `cruxible_client.contracts.authoring.inputs.ClaimTypeInput`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -5037,7 +5037,7 @@ Import: `cruxible_client.contracts.authoring.inputs.ClaimTypeInput`. [Source](sr
 
 ## `ClaimTypeSuccessionInput`
 
-Import: `cruxible_client.contracts.authoring.inputs.ClaimTypeSuccessionInput`. [Source](src/cruxible_client/contracts/authoring/inputs.py)
+Import: `cruxible_client.contracts.authoring.inputs.ClaimTypeSuccessionInput`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -5051,7 +5051,7 @@ Import: `cruxible_client.contracts.authoring.inputs.ClaimTypeSuccessionInput`. [
 
 ## `ClaimRetirementInput`
 
-Import: `cruxible_client.contracts.authoring.inputs.ClaimRetirementInput`. [Source](src/cruxible_client/contracts/authoring/inputs.py)
+Import: `cruxible_client.contracts.authoring.inputs.ClaimRetirementInput`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -5065,7 +5065,7 @@ Import: `cruxible_client.contracts.authoring.inputs.ClaimRetirementInput`. [Sour
 
 ## `ProcedureMandateInput`
 
-Import: `cruxible_client.contracts.authoring.inputs.ProcedureMandateInput`. [Source](src/cruxible_client/contracts/authoring/inputs.py)
+Import: `cruxible_client.contracts.authoring.inputs.ProcedureMandateInput`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -5092,7 +5092,7 @@ Import: `cruxible_client.contracts.authoring.inputs.ProcedureMandateInput`. [Sou
 
 ## `LineInput`
 
-Import: `cruxible_client.contracts.authoring.inputs.LineInput`. [Source](src/cruxible_client/contracts/authoring/inputs.py)
+Import: `cruxible_client.contracts.authoring.inputs.LineInput`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py)
 
 One Line: a stable instantiation of an accepted or same-set Procedure. It runs
 when run explicitly, or, once enabled, when a Trigger aimed at it fires; author
@@ -5118,7 +5118,7 @@ ProcedureMandate covering its Procedure; an observe-only Line needs none.
 
 ## `TriggerInput`
 
-Import: `cruxible_client.contracts.authoring.inputs.TriggerInput`. [Source](src/cruxible_client/contracts/authoring/inputs.py)
+Import: `cruxible_client.contracts.authoring.inputs.TriggerInput`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py)
 
 One Trigger: a schedule aimed at exactly one Line or internal action. A Line
 target names an accepted or same-set Line and takes any schedule that supplies
@@ -5191,7 +5191,7 @@ row Contract and field rules.
 
 ## `ChangeSetInput`
 
-Import: `cruxible_client.contracts.authoring.inputs.ChangeSetInput`. [Source](src/cruxible_client/contracts/authoring/inputs.py)
+Import: `cruxible_client.contracts.authoring.inputs.ChangeSetInput`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -5203,7 +5203,7 @@ Import: `cruxible_client.contracts.authoring.inputs.ChangeSetInput`. [Source](sr
 
 ## `AuthoringInputError`
 
-Import: `cruxible_client.contracts.authoring.inputs.AuthoringInputError`. [Source](src/cruxible_client/contracts/authoring/inputs.py)
+Import: `cruxible_client.contracts.authoring.inputs.AuthoringInputError`. [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py)
 
 | Field | Type | Default / construction |
 |---|---|---|
@@ -5244,7 +5244,7 @@ only lower what it may do.
 
 ### `CruxibleClient.close`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 close() -> None
@@ -5254,7 +5254,7 @@ close() -> None
 
 ### `CruxibleClient.__enter__`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 __enter__() -> CruxibleClient
@@ -5264,7 +5264,7 @@ __enter__() -> CruxibleClient
 
 ### `CruxibleClient.__exit__`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 __exit__(*_args: object) -> None
@@ -5274,7 +5274,7 @@ __exit__(*_args: object) -> None
 
 ### `CruxibleClient.version`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 version() -> str
@@ -5284,7 +5284,7 @@ version() -> str
 
 ### `CruxibleClient.daemon_identity`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 daemon_identity(*, timeout: float | None = None) -> tuple[str, str | None]
@@ -5297,7 +5297,7 @@ restarted daemon answers with a new boot id.
 
 ### `CruxibleClient.check_projection_blocks`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 check_projection_blocks(
@@ -5313,7 +5313,7 @@ HTTP: `POST f'/api/v1/{instance_id}/projections/check'`.
 
 ### `CruxibleClient.read_block_sync_backing`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 read_block_sync_backing(
@@ -5329,7 +5329,7 @@ HTTP: `POST f'/api/v1/{instance_id}/projections/sync-backing'`.
 
 ### `CruxibleClient.server_info`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 server_info() -> contracts.ServerInfoResult
@@ -5341,7 +5341,7 @@ HTTP: `GET '/api/v1/server/info'`.
 
 ### `CruxibleClient.server_restart`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 server_restart() -> contracts.ServerRestartResult
@@ -5353,7 +5353,7 @@ HTTP: `POST '/api/v1/server/restart'`.
 
 ### `CruxibleClient.server_stop`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 server_stop() -> contracts.ServerStopResult
@@ -5365,7 +5365,7 @@ HTTP: `POST '/api/v1/server/stop'`.
 
 ### `CruxibleClient.create_host`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 create_host(
@@ -5383,7 +5383,7 @@ HTTP: `POST '/api/v1/runtime/instances'`.
 
 ### `CruxibleClient.declare_block`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 declare_block(
@@ -5398,7 +5398,7 @@ HTTP: `POST f'/api/v1/{instance_id}/blocks/declare'`.
 
 ### `CruxibleClient.observe_blocks`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 observe_blocks(
@@ -5418,7 +5418,7 @@ detection; the block adapter calls it.
 
 ### `CruxibleClient.depublish_block`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 depublish_block(
@@ -5437,7 +5437,7 @@ HTTP: `POST f'/api/v1/{instance_id}/blocks/depublish'`.
 
 ### `CruxibleClient.host_workspace_detach`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 host_workspace_detach(
@@ -5454,7 +5454,7 @@ HTTP: `POST f'/api/v1/{instance_id}/workspace-detach'`.
 
 ### `CruxibleClient.host_workspace_registration`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 host_workspace_registration(
@@ -5470,7 +5470,7 @@ HTTP: `GET f'/api/v1/{instance_id}/workspace-registration'`.
 
 ### `CruxibleClient.show_host`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 show_host(instance_id: str) -> contracts.HostInspection
@@ -5482,7 +5482,7 @@ HTTP: `GET f'/api/v1/{instance_id}/host'`.
 
 ### `CruxibleClient.claim_runtime_bootstrap`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 claim_runtime_bootstrap(
@@ -5500,7 +5500,7 @@ HTTP: `POST f'/api/v1/{instance_id}/runtime/bootstrap/claim'`.
 
 ### `CruxibleClient.create_runtime_credential`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 create_runtime_credential(
@@ -5528,7 +5528,7 @@ credential alone is never enough. `label` is a description only.
 
 ### `CruxibleClient.list_runtime_credentials`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 list_runtime_credentials(instance_id: str) -> contracts.RuntimeCredentialListResult
@@ -5540,7 +5540,7 @@ HTTP: `GET f'/api/v1/{instance_id}/runtime/credentials'`.
 
 ### `CruxibleClient.revoke_runtime_credential`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 revoke_runtime_credential(
@@ -5558,7 +5558,7 @@ HTTP: `POST f'/api/v1/{instance_id}/runtime/credentials/{credential_id}/revoke'`
 
 ### `CruxibleClient.rotate_runtime_credential`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 rotate_runtime_credential(
@@ -5582,7 +5582,7 @@ label. An unbound operator credential rotates on the admin tier alone.
 
 ### `CruxibleClient.init`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 init(
@@ -5609,7 +5609,7 @@ that `Cruxible.connect()` then resolves.
 
 ### `CruxibleClient.store_body`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 store_body(instance_id: str, content: bytes) -> contracts.CasObjectResult
@@ -5621,7 +5621,7 @@ HTTP: `POST f'/api/v1/{instance_id}/bodies'`.
 
 ### `CruxibleClient.decommission_instance`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 decommission_instance(
@@ -5639,7 +5639,7 @@ HTTP: `POST f'/api/v1/{instance_id}/instance/decommission'`.
 
 ### `CruxibleClient.rebuild_next`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 rebuild_next(instance_id: str) -> contracts.NextRebuildResult
@@ -5655,7 +5655,7 @@ state and no evidence; `ADMIN` only.
 
 ### `CruxibleClient.set_ledger_mirror`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 set_ledger_mirror(
@@ -5673,7 +5673,7 @@ HTTP: `POST f'/api/v1/{instance_id}/ledger/mirror'`.
 
 ### `CruxibleClient.publish_ledger`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 publish_ledger(
@@ -5691,7 +5691,7 @@ HTTP: `POST f'/api/v1/{instance_id}/ledger/publish'`.
 
 ### `CruxibleClient.clear_ledger_mirror`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 clear_ledger_mirror(
@@ -5708,7 +5708,7 @@ HTTP: `POST f'/api/v1/{instance_id}/ledger/mirror/clear'`.
 
 ### `CruxibleClient.list_provider_packages`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 list_provider_packages(instance_id: str) -> ProviderCatalog
@@ -5720,7 +5720,7 @@ HTTP: `GET f'/api/v1/{instance_id}/providers'`.
 
 ### `CruxibleClient.install_provider`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 install_provider(
@@ -5735,7 +5735,7 @@ HTTP: `POST f'/api/v1/{instance_id}/providers/install'`.
 
 ### `CruxibleClient.propose_document`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 propose_document(
@@ -5757,7 +5757,7 @@ HTTP: `POST f'/api/v1/{instance_id}/documents/proposals'`.
 
 ### `CruxibleClient.propose_compiler_upgrade`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 propose_compiler_upgrade(
@@ -5777,7 +5777,7 @@ HTTP: `POST f'/api/v1/{instance_id}/compiler/proposals'`.
 
 ### `CruxibleClient.propose_principal_change`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 propose_principal_change(
@@ -5797,7 +5797,7 @@ HTTP: `POST f'/api/v1/{instance_id}/principals/proposals'`.
 
 ### `CruxibleClient.whoami`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 whoami(instance_id: str) -> contracts.WhoAmI
@@ -5809,7 +5809,7 @@ HTTP: `GET f'/api/v1/{instance_id}/whoami'`.
 
 ### `CruxibleClient.head`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 head(
@@ -5825,7 +5825,7 @@ HTTP: `GET f'/api/v1/{instance_id}/head'`. The accepted head (or the coordinate 
 
 ### `CruxibleClient.orient`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 orient(
@@ -5849,7 +5849,7 @@ HTTP: `GET f'/api/v1/{instance_id}/orient'`. `at` is an accepted coordinate or o
 
 ### `CruxibleClient.list_proposals`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 list_proposals(
@@ -5867,7 +5867,7 @@ HTTP: `GET f'/api/v1/{instance_id}/proposals'`.
 
 ### `CruxibleClient.resolve_proposal_selector`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 resolve_proposal_selector(
@@ -5882,7 +5882,7 @@ HTTP: `GET f'/api/v1/{instance_id}/proposal-selector'`.
 
 ### `CruxibleClient.readmit_proposal`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 readmit_proposal(
@@ -5900,7 +5900,7 @@ HTTP: `POST f'/api/v1/{instance_id}/proposals/{proposal_id}/readmit'`.
 
 ### `CruxibleClient.withdraw_proposal`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 withdraw_proposal(
@@ -5919,7 +5919,7 @@ HTTP: `POST f'/api/v1/{instance_id}/proposals/{proposal_id}/withdraw'`.
 
 ### `CruxibleClient.reject_proposal`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 reject_proposal(
@@ -5941,7 +5941,7 @@ reviewer (`graph_write`) rejects another actor's open or stale proposal, as
 
 ### `CruxibleClient.review_proposal`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 review_proposal(
@@ -5979,7 +5979,7 @@ HTTP: `POST f'/api/v1/{instance_id}/proposals/{proposal_id}/review'`.
 
 ### `CruxibleClient.prepare_approval`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 prepare_approval(
@@ -6000,7 +6000,7 @@ any other candidate is refused.
 
 ### `CruxibleClient.submit_approval`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 submit_approval(
@@ -6026,7 +6026,7 @@ HTTP: `POST f'/api/v1/{instance_id}/proposals/{proposal_id}/approvals'`.
 
 ### `CruxibleClient.approve_proposal`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 approve_proposal(
@@ -6044,7 +6044,7 @@ approve_proposal(
 
 ### `CruxibleClient.activate_proposal`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 activate_proposal(
@@ -6059,7 +6059,7 @@ HTTP: `POST f'/api/v1/{instance_id}/proposals/{proposal_id}/activate'`.
 
 ### `CruxibleClient.read_capture`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 read_capture(instance_id: str, request: CaptureReadRequest) -> CaptureRead
@@ -6071,7 +6071,7 @@ HTTP: `POST f'/api/v1/{instance_id}/captures/read'`.
 
 ### `CruxibleClient.file_context`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 file_context(
@@ -6087,7 +6087,7 @@ HTTP: `GET f'/api/v1/{instance_id}/files/context'`.
 
 ### `CruxibleClient.check_file_bundle`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 check_file_bundle(
@@ -6103,7 +6103,7 @@ HTTP: `POST f'/api/v1/{instance_id}/files/check'`.
 
 ### `CruxibleClient.propose_file_bundle`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 propose_file_bundle(
@@ -6124,7 +6124,7 @@ HTTP: `POST f'/api/v1/{instance_id}/files/proposals'`.
 
 ### `CruxibleClient.propose_builtin_claim_type`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 propose_builtin_claim_type(
@@ -6148,7 +6148,7 @@ base coordinate. Raw ClaimType envelopes are refused.
 
 ### `CruxibleClient.propose_claim_type_input`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 propose_claim_type_input(
@@ -6169,7 +6169,7 @@ HTTP: `POST f'/api/v1/{instance_id}/claim-types/proposals'`.
 
 ### `CruxibleClient.migrate_claim_type`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 migrate_claim_type(
@@ -6185,7 +6185,7 @@ HTTP: `POST f'/api/v1/{instance_id}/claim-types/migrations'`.
 
 ### `CruxibleClient.set`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 set(instance_id: str, *, request: SetRequest) -> WriteOutcome
@@ -6198,7 +6198,7 @@ outcome (`status: refused`), not an HTTP error.
 
 ### `CruxibleClient.retire`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 retire(instance_id: str, *, request: RetireRequest) -> WriteOutcome
@@ -6210,7 +6210,7 @@ HTTP: `POST f'/api/v1/{instance_id}/retire'`.
 
 ### `CruxibleClient.write`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 write(instance_id: str, *, request: WriteRequest) -> WriteOutcome
@@ -6222,7 +6222,7 @@ HTTP: `POST f'/api/v1/{instance_id}/write'`.
 
 ### `CruxibleClient.append_claim_attestation`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 append_claim_attestation(
@@ -6238,7 +6238,7 @@ HTTP: `POST f'/api/v1/{instance_id}/claim-attestations'`.
 
 ### `CruxibleClient.list_predictions`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 list_predictions(
@@ -6254,7 +6254,7 @@ HTTP: `POST f'/api/v1/{instance_id}/predictions/query'`.
 
 ### `CruxibleClient.predict`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 predict(
@@ -6270,7 +6270,7 @@ HTTP: `POST f'/api/v1/{instance_id}/predictions'`.
 
 ### `CruxibleClient.settle_prediction`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 settle_prediction(
@@ -6287,7 +6287,7 @@ HTTP: `POST f'/api/v1/{instance_id}/predictions/{prediction_id}/settlements'`.
 
 ### `CruxibleClient.run_internal_action`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 run_internal_action(
@@ -6315,7 +6315,7 @@ HTTP: `POST f'/api/v1/{instance_id}/actions/run'`.
 
 ### `CruxibleClient.get_authoring_intent`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 get_authoring_intent(
@@ -6330,7 +6330,7 @@ HTTP: `GET f'/api/v1/{instance_id}/authoring/intents/{intent_id}'`.
 
 ### `CruxibleClient.list_pending_authoring_intents`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 list_pending_authoring_intents(instance_id: str) -> contracts.AuthoringIntentListRecord
@@ -6342,7 +6342,7 @@ HTTP: `GET f'/api/v1/{instance_id}/authoring/intents'`.
 
 ### `CruxibleClient.compile_authoring`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 compile_authoring(
@@ -6370,7 +6370,7 @@ binding callers depend on the unstamped path.
 
 ### `CruxibleClient.compile_authoring_input`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 compile_authoring_input(
@@ -6387,7 +6387,7 @@ HTTP: `POST f'/api/v1/{instance_id}/authoring/compile'`.
 
 ### `CruxibleClient.submit_authoring_input`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 submit_authoring_input(
@@ -6406,7 +6406,7 @@ that staged intent first. HTTP: `POST f'/api/v1/{instance_id}/authoring/submit'`
 
 ### `CruxibleClient.preview_authoring_input`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 preview_authoring_input(
@@ -6426,7 +6426,7 @@ from the intent a later `submit_authoring_input` creates. HTTP: `POST f'/api/v1/
 
 ### `CruxibleClient.preflight_authoring_intent`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 preflight_authoring_intent(
@@ -6441,7 +6441,7 @@ HTTP: `POST f'/api/v1/{instance_id}/authoring/intents/{intent_id}/preflight'`.
 
 ### `CruxibleClient.submit_authoring_intent`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 submit_authoring_intent(
@@ -6458,7 +6458,7 @@ HTTP: `POST f'/api/v1/{instance_id}/authoring/intents/{intent_id}/submit'`.
 
 ### `CruxibleClient.authoring_intent_status`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 authoring_intent_status(
@@ -6473,7 +6473,7 @@ HTTP: `GET f'/api/v1/{instance_id}/authoring/intents/{intent_id}/status'`.
 
 ### `CruxibleClient.read_claim_batch`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 read_claim_batch(
@@ -6489,7 +6489,7 @@ HTTP: `POST f'/api/v1/{instance_id}/claims/read-batch'`. SDK-internal: World rea
 
 ### `CruxibleClient.get_batch`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 get_batch(instance_id: str, *, request: GetBatchRequest) -> GetBatchResult
@@ -6501,7 +6501,7 @@ HTTP: `POST f'/api/v1/{instance_id}/get-batch'`. SDK-internal: several reference
 
 ### `CruxibleClient.get_claim_backings`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 get_claim_backings(
@@ -6518,7 +6518,7 @@ HTTP: `POST f'/api/v1/{instance_id}/claims/backings'`. SDK-internal, kept beside
 
 ### `CruxibleClient.procedure_readiness`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 procedure_readiness(
@@ -6537,7 +6537,7 @@ read how a Procedure runs with `get` (`runnable`).
 
 ### `CruxibleClient.run_procedure`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 run_procedure(
@@ -6560,7 +6560,7 @@ HTTP: `POST f'/api/v1/{instance_id}/procedures/{name}/runs'`.
 
 ### `CruxibleClient.get_procedure_run`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 get_procedure_run(instance_id: str, run_id: str) -> contracts.ProcedureRunState
@@ -6572,7 +6572,7 @@ HTTP: `GET f'/api/v1/{instance_id}/procedure-runs/{run_id}'`.
 
 ### `CruxibleClient.measure_procedure`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 measure_procedure(
@@ -6589,7 +6589,7 @@ HTTP: `POST f'/api/v1/{instance_id}/procedures/{name}/measurements'`.
 
 ### `CruxibleClient.list_procedure_readings`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 list_procedure_readings(
@@ -6606,7 +6606,7 @@ HTTP: `POST f'/api/v1/{instance_id}/procedures/{name}/readings'`.
 
 ### `CruxibleClient.run_line`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 run_line(
@@ -6628,7 +6628,7 @@ HTTP: `POST f'/api/v1/{instance_id}/lines/{line}/runs'`. One manual occurrence; 
 
 ### `CruxibleClient.preview_runbook`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 preview_runbook(instance_id: str, runbook: str) -> RunbookPreview
@@ -6645,7 +6645,7 @@ is a typed model that prints as the CLI prints it: `print(preview)`, or walk
 
 ### `CruxibleClient.run_runbook`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 run_runbook(instance_id: str, runbook: str) -> RunbookRunResult
@@ -6660,7 +6660,7 @@ writes to review. HTTP: `POST f'/api/v1/{instance_id}/runbooks/{runbook}/runs'`.
 
 ### `CruxibleClient.next`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 next(
@@ -6686,7 +6686,7 @@ HTTP: `POST f'/api/v1/{instance_id}/next'`.
 
 ### `CruxibleClient.since`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 since(
@@ -6707,7 +6707,7 @@ HTTP: `POST f'/api/v1/{instance_id}/since'`.
 
 ### `CruxibleClient.duplicates`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 duplicates(instance_id: str, *, kind: str, limit: int | None = None, cursor: str | None = None) -> DuplicatesAuditResult
@@ -6719,7 +6719,7 @@ HTTP: `POST f'/api/v1/{instance_id}/duplicates'`. One page of the duplicates aud
 
 ### `CruxibleClient.audit`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 audit(
@@ -6742,7 +6742,7 @@ HTTP: `POST f'/api/v1/{instance_id}/audit'`.
 
 ### `CruxibleClient.resolve_coverage`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 resolve_coverage(
@@ -6768,7 +6768,7 @@ HTTP: `POST f'/api/v1/{instance_id}/coverage/resolve'`.
 
 ### `CruxibleClient.export_floor`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 export_floor(
@@ -6785,7 +6785,7 @@ HTTP: `POST f'/api/v1/{instance_id}/floor/export'`.
 
 ### `CruxibleClient.add_kit`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 add_kit(instance_id: str, request: KitAddRequest) -> KitChangeResult
@@ -6806,7 +6806,7 @@ pass through `stage_kit_providers(client, instance_id, bundle)` (both in
 
 ### `CruxibleClient.build_kit`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 build_kit(instance_id: str, request: KitBuildRequest) -> KitBuildResult
@@ -6818,7 +6818,7 @@ HTTP: `POST f'/api/v1/{instance_id}/kits/build'`.
 
 ### `CruxibleClient.deliver_floor_now`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 deliver_floor_now(
@@ -6835,7 +6835,7 @@ HTTP: `POST f'/api/v1/{instance_id}/floor/deliver-now'`.
 
 ### `CruxibleClient.disable_line`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 disable_line(
@@ -6853,7 +6853,7 @@ HTTP: `POST f'/api/v1/{instance_id}/lines/{line}/disable'`.
 
 ### `CruxibleClient.dispatch_line`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 dispatch_line(
@@ -6870,7 +6870,7 @@ HTTP: `POST f'/api/v1/{instance_id}/lines/{line}/dispatch'`.
 
 ### `CruxibleClient.enable_line`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 enable_line(
@@ -6888,7 +6888,7 @@ HTTP: `POST f'/api/v1/{instance_id}/lines/{line}/enable'`.
 
 ### `CruxibleClient.evaluate_line`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 evaluate_line(
@@ -6905,7 +6905,7 @@ HTTP: `POST f'/api/v1/{instance_id}/lines/{line}/evaluate'`.
 
 ### `CruxibleClient.floor_delta`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 floor_delta(
@@ -6925,7 +6925,7 @@ HTTP: `POST f'/api/v1/{instance_id}/floor/delta'`.
 
 ### `CruxibleClient.get`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 get(instance_id: str, *, request: GetRequest) -> GetResult
@@ -6939,7 +6939,7 @@ HTTP: `POST f'/api/v1/{instance_id}/get'`.
 
 ### `CruxibleClient.host_workspace_attach`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 host_workspace_attach(
@@ -6959,7 +6959,7 @@ HTTP: `POST f'/api/v1/{instance_id}/workspace-attach'`.
 
 ### `CruxibleClient.kit_status`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 kit_status(instance_id: str) -> KitStatus
@@ -6971,7 +6971,7 @@ HTTP: `GET f'/api/v1/{instance_id}/kits'`.
 
 ### `CruxibleClient.query`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 query(
@@ -6989,7 +6989,7 @@ HTTP: `POST f'/api/v1/{instance_id}/query'`.
 
 ### `CruxibleClient.remove_kit`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 remove_kit(instance_id: str, request: KitRemoveRequest) -> KitChangeResult
@@ -7001,7 +7001,7 @@ HTTP: `POST f'/api/v1/{instance_id}/kits/remove'`.
 
 ### `CruxibleClient.set_floor_delivery`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 set_floor_delivery(
@@ -7017,7 +7017,7 @@ HTTP: `POST f'/api/v1/{instance_id}/workspace/floor-delivery'`.
 
 ### `CruxibleClient.submit_authoring`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 submit_authoring(
@@ -7039,7 +7039,7 @@ HTTP: `POST f'/api/v1/{instance_id}/authoring/submit'`.
 
 ### `CruxibleClient.list_inbox`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 list_inbox(
@@ -7058,7 +7058,7 @@ One page of Line inbox items, most recent first; follow `next_cursor`. As `cx.in
 
 ### `CruxibleClient.get_inbox_item`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 get_inbox_item(
@@ -7073,7 +7073,7 @@ One inbox item whole: envelope, payload as posted, and its latest dispositions, 
 
 ### `CruxibleClient.ack_inbox_item`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 ack_inbox_item(
@@ -7088,7 +7088,7 @@ Acknowledges one Line inbox item, as `cx.inbox().ack(item_id)`. HTTP: `POST f'/a
 
 ### `CruxibleClient.dismiss_inbox_item`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 dismiss_inbox_item(
@@ -7105,7 +7105,7 @@ Dismisses one Line inbox item with a recorded reason, as `cx.inbox().dismiss(ite
 
 ### `CruxibleClient.link_inbox_item`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 link_inbox_item(
@@ -7122,7 +7122,7 @@ Links one Line inbox item to a proposal or an accepted Subject, as `cx.inbox().l
 
 ### `CruxibleClient.backlinks`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 backlinks(
@@ -7138,7 +7138,7 @@ Every pointer into one Subject, ClaimType, Procedure or workspace section, as `C
 
 ### `CruxibleClient.erase_capture`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 erase_capture(
@@ -7153,7 +7153,7 @@ Erases one Capture's retained body, as `Cruxible.erase_capture`. It cannot be un
 
 ### `CruxibleClient.dispose_procedure_resolution`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 dispose_procedure_resolution(
@@ -7170,7 +7170,7 @@ Records an attributed reviewer judgment on a measurement resolution, as `Procedu
 
 ### `CruxibleClient.prepare_claim_attestation_evidence`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 prepare_claim_attestation_evidence(
@@ -7186,7 +7186,7 @@ The Captures an attestation will cite, made from write's evidence options; `Crux
 
 ### `CruxibleClient.propose_capture_contract_input`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 propose_capture_contract_input(
@@ -7207,7 +7207,7 @@ Proposes a CaptureContract input or merge patch; lands when allowed. HTTP: `POST
 
 ### `CruxibleClient.open_capture_upload`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 open_capture_upload(
@@ -7225,7 +7225,7 @@ Opens an upload session for one file of exactly these bytes. HTTP: `POST f'/api/
 
 ### `CruxibleClient.put_capture_upload_part`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 put_capture_upload_part(
@@ -7242,7 +7242,7 @@ Sends one part as raw octets (at most `UPLOAD_PART_SIZE` bytes). HTTP: `POST f'/
 
 ### `CruxibleClient.capture_upload_status`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 capture_upload_status(
@@ -7257,7 +7257,7 @@ Reads one upload session's state. HTTP: `GET f'/api/v1/{instance_id}/uploads/{up
 
 ### `CruxibleClient.complete_capture_upload`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 complete_capture_upload(
@@ -7273,7 +7273,7 @@ Completes an upload session; the daemon runs the acquire Procedure on the staged
 
 ### `CruxibleClient.upload_capture`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 upload_capture(
@@ -7294,7 +7294,7 @@ Uploads a scan or log and reads it as a Capture through `procedure`: opens a ses
 
 ### `CruxibleClient.move_provider`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 move_provider(
@@ -7309,7 +7309,7 @@ Moves Lines from one provider build to another, as `cruxible provider move`. HTT
 
 ### `CruxibleClient.retire_provider`
 
-[Source](src/cruxible_client/transport/http.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py)
 
 ```text
 retire_provider(
@@ -7357,70 +7357,70 @@ include constructor/validator definitions for request and response contracts.
 
 | Root import | Definition / availability |
 |---|---|
-| `ApprovalReviewMismatch` | `cruxible_client.authoring.approval` · [Source](src/cruxible_client/authoring/approval.py) |
-| `ReviewedProposal` | `cruxible_client.authoring.approval` · [Source](src/cruxible_client/authoring/approval.py) |
-| `ApprovalSigner` | `cruxible_client.authoring.signing` · [Source](src/cruxible_client/authoring/signing.py) |
-| `LocalEd25519ApprovalSigner` | `cruxible_client.authoring.signing` · [Source](src/cruxible_client/authoring/signing.py) |
-| `AbsentSubject` | `cruxible_client.authoring.sdk_types` · [Source](src/cruxible_client/authoring/sdk_types.py) |
-| `AccessProfile` | `cruxible_client.authoring.sdk_types` · [Source](src/cruxible_client/authoring/sdk_types.py) |
-| `ActivationPolicy` | `cruxible_client.authoring.sdk_types` · [Source](src/cruxible_client/authoring/sdk_types.py) |
-| `ArtifactIdentity` | `cruxible_client.contracts.artifacts` · [Source](src/cruxible_client/contracts/artifacts.py) |
-| `ArtifactLifecycle` | `cruxible_client.contracts.artifacts` · [Source](src/cruxible_client/contracts/artifacts.py) |
-| `ArtifactPin` | `cruxible_client.contracts.artifacts` · [Source](src/cruxible_client/contracts/artifacts.py) |
-| `CapabilityNotServed` | `cruxible_client.authoring.sdk_types` · [Source](src/cruxible_client/authoring/sdk_types.py) |
-| `Cardinality` | `cruxible_client.authoring.sdk_types` · [Source](src/cruxible_client/authoring/sdk_types.py) |
-| `CompactQuery` | `cruxible_client.authoring.compact_query` · [Source](src/cruxible_client/authoring/compact_query.py) |
-| `CaptureRef` | `cruxible_client.authoring.sdk_types` · [Source](src/cruxible_client/authoring/sdk_types.py) |
-| `CaptureView` | `cruxible_client.authoring.sdk_types` · [Source](src/cruxible_client/authoring/sdk_types.py) |
-| `ClaimAdmissionPolicy` | `cruxible_client.contracts.policies` · [Source](src/cruxible_client/contracts/policies.py) |
-| `ClaimAttestationSigner` | `cruxible_client.authoring.attestations` · [Source](src/cruxible_client/authoring/attestations.py) |
-| `ClaimRef` | `cruxible_client.authoring.sdk_types` · [Source](src/cruxible_client/authoring/sdk_types.py) |
-| `ClaimRole` | `cruxible_client.authoring.sdk_types` · [Source](src/cruxible_client/authoring/sdk_types.py) |
-| `ClaimTypeRef` | `cruxible_client.authoring.sdk_types` · [Source](src/cruxible_client/authoring/sdk_types.py) |
-| `ClaimResolutionPolicy` | `cruxible_client.contracts.policies` · [Source](src/cruxible_client/contracts/policies.py) |
-| `CruxibleClient` | `cruxible_client.transport.http` · [Source](src/cruxible_client/transport/http.py) |
-| `Disposition` | `cruxible_client.authoring.sdk_types` · [Source](src/cruxible_client/authoring/sdk_types.py) |
-| `Duration` | `cruxible_client.authoring.sdk_types` · [Source](src/cruxible_client/authoring/sdk_types.py) |
-| `CanonicalDuration` | `cruxible_client.contracts.captures` · [Source](src/cruxible_client/contracts/captures.py) |
-| `EffectivePeriod` | `cruxible_client.authoring.sdk_types` · [Source](src/cruxible_client/authoring/sdk_types.py) |
-| `ExactContent` | `cruxible_client.authoring.sdk_types` · [Source](src/cruxible_client/authoring/sdk_types.py) |
-| `ClaimRoleNotPermittedError` | `cruxible_client.authoring.sdk_types` · [Source](src/cruxible_client/authoring/sdk_types.py) |
-| `ExactContentTypeError` | `cruxible_client.authoring.sdk_types` · [Source](src/cruxible_client/authoring/sdk_types.py) |
-| `ClaimValueError` | `cruxible_client.authoring.sdk_types` · [Source](src/cruxible_client/authoring/sdk_types.py) |
-| `LiteralValue` | `cruxible_client.authoring.sdk_types` · [Source](src/cruxible_client/authoring/sdk_types.py) |
-| `LiteralValueTypeError` | `cruxible_client.authoring.sdk_types` · [Source](src/cruxible_client/authoring/sdk_types.py) |
-| `LocalEd25519ClaimAttestationSigner` | `cruxible_client.authoring.attestations` · [Source](src/cruxible_client/authoring/attestations.py) |
-| `PendingClaimTypeRef` | `cruxible_client.authoring.sdk_types` · [Source](src/cruxible_client/authoring/sdk_types.py) |
-| `PendingSubjectRef` | `cruxible_client.authoring.sdk_types` · [Source](src/cruxible_client/authoring/sdk_types.py) |
-| `Cruxible` | `cruxible_client.authoring.sdk` · [Source](src/cruxible_client/authoring/sdk.py) |
-| `Prediction` | `cruxible_client.authoring.sdk` · [Source](src/cruxible_client/authoring/sdk.py) |
-| `PredictionSettlement` | `cruxible_client.authoring.sdk` · [Source](src/cruxible_client/authoring/sdk.py) |
-| `WorkspaceError` | `cruxible_client.contracts.workspace_layout` · [Source](src/cruxible_client/contracts/workspace_layout.py) |
-| `observe_next_workspace` | `cruxible_client.authoring.workspace` · [Source](src/cruxible_client/authoring/workspace.py) |
-| `ProcedureRef` | `cruxible_client.authoring.sdk_types` · [Source](src/cruxible_client/authoring/sdk_types.py) |
-| `ProcedureBudget` | `cruxible_client.contracts.procedures.models` · [Source](src/cruxible_client/contracts/procedures/models.py) |
-| `ProcedureDefinition` | `cruxible_client.contracts.procedures.models` · [Source](src/cruxible_client/contracts/procedures/models.py) |
-| `ProcedureHardCaps` | `cruxible_client.contracts.procedures.models` · [Source](src/cruxible_client/contracts/procedures/models.py) |
-| `ProjectNode` | `cruxible_client.contracts.procedures.nodes` · [Source](src/cruxible_client/contracts/procedures/nodes.py) |
-| `QueryNameError` | `cruxible_client.authoring.compact_query` · [Source](src/cruxible_client/authoring/compact_query.py) |
-| `QueryRef` | `cruxible_client.authoring.sdk_types` · [Source](src/cruxible_client/authoring/sdk_types.py) |
-| `QueryResult` | `cruxible_client.authoring.compact_query` · [Source](src/cruxible_client/authoring/compact_query.py) |
-| `ReferentSensitivity` | `cruxible_client.authoring.sdk_types` · [Source](src/cruxible_client/authoring/sdk_types.py) |
-| `SlotRef` | `cruxible_client.contracts.write` · [Source](src/cruxible_client/contracts/write.py) |
-| `SourceRef` | `cruxible_client.authoring.sdk_types` · [Source](src/cruxible_client/authoring/sdk_types.py) |
-| `SubjectRef` | `cruxible_client.authoring.sdk_types` · [Source](src/cruxible_client/authoring/sdk_types.py) |
-| `TypedRef` | `cruxible_client.authoring.sdk_types` · [Source](src/cruxible_client/authoring/sdk_types.py) |
-| `TransformNode` | `cruxible_client.contracts.procedures.nodes` · [Source](src/cruxible_client/contracts/procedures/nodes.py) |
-| `NoneValue` | `cruxible_client.contracts.write` · [Source](src/cruxible_client/contracts/write.py) |
-| `ProcedureSlot` | `cruxible_client.contracts.capabilities` · [Source](src/cruxible_client/contracts/capabilities.py) |
-| `ReadNode` | `cruxible_client.contracts.procedures.nodes` · [Source](src/cruxible_client/contracts/procedures/nodes.py) |
-| `ShownObject` | `cruxible_client.contracts.read_values` · [Source](src/cruxible_client/contracts/read_values.py) |
-| `TruncatedText` | `cruxible_client.contracts.read_values` · [Source](src/cruxible_client/contracts/read_values.py) |
-| `WholeValueUnavailable` | `cruxible_client.authoring.sdk_types` · [Source](src/cruxible_client/authoring/sdk_types.py) |
+| `ApprovalReviewMismatch` | `cruxible_client.authoring.approval` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/approval.py) |
+| `ReviewedProposal` | `cruxible_client.authoring.approval` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/approval.py) |
+| `ApprovalSigner` | `cruxible_client.authoring.signing` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/signing.py) |
+| `LocalEd25519ApprovalSigner` | `cruxible_client.authoring.signing` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/signing.py) |
+| `AbsentSubject` | `cruxible_client.authoring.sdk_types` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py) |
+| `AccessProfile` | `cruxible_client.authoring.sdk_types` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py) |
+| `ActivationPolicy` | `cruxible_client.authoring.sdk_types` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py) |
+| `ArtifactIdentity` | `cruxible_client.contracts.artifacts` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/artifacts.py) |
+| `ArtifactLifecycle` | `cruxible_client.contracts.artifacts` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/artifacts.py) |
+| `ArtifactPin` | `cruxible_client.contracts.artifacts` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/artifacts.py) |
+| `CapabilityNotServed` | `cruxible_client.authoring.sdk_types` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py) |
+| `Cardinality` | `cruxible_client.authoring.sdk_types` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py) |
+| `CompactQuery` | `cruxible_client.authoring.compact_query` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/compact_query.py) |
+| `CaptureRef` | `cruxible_client.authoring.sdk_types` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py) |
+| `CaptureView` | `cruxible_client.authoring.sdk_types` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py) |
+| `ClaimAdmissionPolicy` | `cruxible_client.contracts.policies` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/policies.py) |
+| `ClaimAttestationSigner` | `cruxible_client.authoring.attestations` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/attestations.py) |
+| `ClaimRef` | `cruxible_client.authoring.sdk_types` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py) |
+| `ClaimRole` | `cruxible_client.authoring.sdk_types` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py) |
+| `ClaimTypeRef` | `cruxible_client.authoring.sdk_types` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py) |
+| `ClaimResolutionPolicy` | `cruxible_client.contracts.policies` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/policies.py) |
+| `CruxibleClient` | `cruxible_client.transport.http` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/transport/http.py) |
+| `Disposition` | `cruxible_client.authoring.sdk_types` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py) |
+| `Duration` | `cruxible_client.authoring.sdk_types` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py) |
+| `CanonicalDuration` | `cruxible_client.contracts.captures` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py) |
+| `EffectivePeriod` | `cruxible_client.authoring.sdk_types` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py) |
+| `ExactContent` | `cruxible_client.authoring.sdk_types` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py) |
+| `ClaimRoleNotPermittedError` | `cruxible_client.authoring.sdk_types` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py) |
+| `ExactContentTypeError` | `cruxible_client.authoring.sdk_types` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py) |
+| `ClaimValueError` | `cruxible_client.authoring.sdk_types` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py) |
+| `LiteralValue` | `cruxible_client.authoring.sdk_types` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py) |
+| `LiteralValueTypeError` | `cruxible_client.authoring.sdk_types` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py) |
+| `LocalEd25519ClaimAttestationSigner` | `cruxible_client.authoring.attestations` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/attestations.py) |
+| `PendingClaimTypeRef` | `cruxible_client.authoring.sdk_types` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py) |
+| `PendingSubjectRef` | `cruxible_client.authoring.sdk_types` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py) |
+| `Cruxible` | `cruxible_client.authoring.sdk` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py) |
+| `Prediction` | `cruxible_client.authoring.sdk` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py) |
+| `PredictionSettlement` | `cruxible_client.authoring.sdk` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk.py) |
+| `WorkspaceError` | `cruxible_client.contracts.workspace_layout` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/workspace_layout.py) |
+| `observe_next_workspace` | `cruxible_client.authoring.workspace` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/workspace.py) |
+| `ProcedureRef` | `cruxible_client.authoring.sdk_types` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py) |
+| `ProcedureBudget` | `cruxible_client.contracts.procedures.models` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/models.py) |
+| `ProcedureDefinition` | `cruxible_client.contracts.procedures.models` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/models.py) |
+| `ProcedureHardCaps` | `cruxible_client.contracts.procedures.models` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/models.py) |
+| `ProjectNode` | `cruxible_client.contracts.procedures.nodes` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/nodes.py) |
+| `QueryNameError` | `cruxible_client.authoring.compact_query` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/compact_query.py) |
+| `QueryRef` | `cruxible_client.authoring.sdk_types` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py) |
+| `QueryResult` | `cruxible_client.authoring.compact_query` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/compact_query.py) |
+| `ReferentSensitivity` | `cruxible_client.authoring.sdk_types` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py) |
+| `SlotRef` | `cruxible_client.contracts.write` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py) |
+| `SourceRef` | `cruxible_client.authoring.sdk_types` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py) |
+| `SubjectRef` | `cruxible_client.authoring.sdk_types` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py) |
+| `TypedRef` | `cruxible_client.authoring.sdk_types` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py) |
+| `TransformNode` | `cruxible_client.contracts.procedures.nodes` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/nodes.py) |
+| `NoneValue` | `cruxible_client.contracts.write` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py) |
+| `ProcedureSlot` | `cruxible_client.contracts.capabilities` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/capabilities.py) |
+| `ReadNode` | `cruxible_client.contracts.procedures.nodes` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/nodes.py) |
+| `ShownObject` | `cruxible_client.contracts.read_values` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/read_values.py) |
+| `TruncatedText` | `cruxible_client.contracts.read_values` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/read_values.py) |
+| `WholeValueUnavailable` | `cruxible_client.authoring.sdk_types` · [Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/sdk_types.py) |
 
 ### Module `cruxible_client.authoring.attestations`
 
-[Source](src/cruxible_client/authoring/attestations.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/attestations.py)
 
 #### `LocalClaimAttestationKeyUnavailable`
 
@@ -7454,7 +7454,7 @@ Resolve the authenticated actor and its local key without wire disclosure.
 
 ### Module `cruxible_client.authoring.bind`
 
-[Source](src/cruxible_client/authoring/bind.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/bind.py)
 
 #### `AuthoringBindAnchorNotFoundError`
 
@@ -7478,7 +7478,7 @@ Observe local bytes for a decision-only working_selection Claim input.
 
 ### Module `cruxible_client.authoring.blocks`
 
-[Source](src/cruxible_client/authoring/blocks.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/blocks.py)
 
 #### `ParsedProjectionBlock`
 
@@ -7563,7 +7563,7 @@ Check all dependencies without authoring prose. Only explicit detach edits files
 
 ### Module `cruxible_client.authoring.context`
 
-[Source](src/cruxible_client/authoring/context.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/context.py)
 
 #### `ContextResolutionError`
 
@@ -7625,7 +7625,7 @@ commands.
 
 ### Module `cruxible_client.authoring.examples`
 
-[Source](src/cruxible_client/authoring/examples.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/examples.py)
 
 #### `AUTHORING_EXAMPLE_FACTORIES`
 
@@ -7777,7 +7777,7 @@ subject_example() -> 'SubjectInput'
 
 ### Module `cruxible_client.authoring.page_writes`
 
-[Source](src/cruxible_client/authoring/page_writes.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/page_writes.py)
 
 #### `PageWriteError`
 
@@ -7793,7 +7793,7 @@ Durably replace one exact preimage without overwriting a concurrent edit.
 
 ### Module `cruxible_client.authoring.projection_manifests`
 
-[Source](src/cruxible_client/authoring/projection_manifests.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/projection_manifests.py)
 
 #### `load_projection_manifests`
 
@@ -7809,7 +7809,7 @@ retain_local_manifests(workspace: 'Path', manifests: 'Mapping[str, bytes]') -> '
 
 ### Module `cruxible_client.authoring.seed`
 
-[Source](src/cruxible_client/authoring/seed.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/seed.py)
 
 #### `SEED_BODY_DIRECTORY`
 
@@ -7994,7 +7994,7 @@ Digest the plan, so a run manifest can pin the world it seeds.
 
 ### Module `cruxible_client.authoring.source_map`
 
-[Source](src/cruxible_client/authoring/source_map.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/source_map.py)
 
 #### `DiagnosticSourceMap`
 
@@ -8024,7 +8024,7 @@ entries_for_keywords(*, builder: 'str', emitted: 'dict[str, tuple[str, ...]]', s
 
 ### Module `cruxible_client.authoring.files`
 
-[Source](src/cruxible_client/authoring/files.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/files.py)
 
 #### `WorkspaceFileError`
 
@@ -8058,7 +8058,7 @@ root_aliases(values: 'Iterable[str]') -> 'dict[str, Path]'
 
 ### Module `cruxible_client.authoring.workspace`
 
-[Source](src/cruxible_client/authoring/workspace.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/workspace.py)
 
 #### `WorkspaceAttachmentError`
 
@@ -8160,7 +8160,7 @@ Attach one workspace target without ever accepting or persisting a secret.
 
 ### Module `cruxible_client.authoring.world_stub`
 
-[Source](src/cruxible_client/authoring/world_stub.py)
+[Source](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/world_stub.py)
 
 #### `STUB_HEADER_TAG`
 
@@ -8196,275 +8196,275 @@ fields, validation rules, enum values, and format. The high-level SDK's own
 return and value fields are documented above; these links keep wire schema
 definitions singular.
 
-**`contracts.__init__`** - [GitWorkspaceNote](src/cruxible_client/contracts/__init__.py), [HostResult](src/cruxible_client/contracts/__init__.py), [HostWorkspaceRegistration](src/cruxible_client/contracts/__init__.py), [HostCompatibilityReason](src/cruxible_client/contracts/__init__.py), [HostInspection](src/cruxible_client/contracts/__init__.py), [RuntimeCredentialBootstrapResult](src/cruxible_client/contracts/__init__.py), [RuntimeCredentialMetadata](src/cruxible_client/contracts/__init__.py), [RuntimeCredentialResult](src/cruxible_client/contracts/__init__.py), [RuntimeCredentialListResult](src/cruxible_client/contracts/__init__.py), [ProviderLaneStatus](src/cruxible_client/contracts/__init__.py), [ConsumerStatus](src/cruxible_client/contracts/__init__.py), [ServerInfoResult](src/cruxible_client/contracts/__init__.py), [ServerRestartResult](src/cruxible_client/contracts/__init__.py), [ServerStopResult](src/cruxible_client/contracts/__init__.py), [IsolatedExecutorRegistration](src/cruxible_client/contracts/__init__.py), [InitResult](src/cruxible_client/contracts/__init__.py), [CasObjectResult](src/cruxible_client/contracts/__init__.py), [ProposalInspection](src/cruxible_client/contracts/__init__.py), [ProposalListEntry](src/cruxible_client/contracts/__init__.py), [ProposalList](src/cruxible_client/contracts/__init__.py), [ProposalSelectorResult](src/cruxible_client/contracts/__init__.py), [ProposalReadmitResult](src/cruxible_client/contracts/__init__.py), [ProposalWithdrawResult](src/cruxible_client/contracts/__init__.py), [ProposalRejectResult](src/cruxible_client/contracts/__init__.py), [WhoAmI](src/cruxible_client/contracts/__init__.py), [SemanticFieldValue](src/cruxible_client/contracts/__init__.py), [SemanticFieldDelta](src/cruxible_client/contracts/__init__.py), [ReviewedMember](src/cruxible_client/contracts/__init__.py), [ProjectionAdvisory](src/cruxible_client/contracts/__init__.py), [ProjectionEvidence](src/cruxible_client/contracts/__init__.py), [ProposalReview](src/cruxible_client/contracts/__init__.py), [ApprovalChallenge](src/cruxible_client/contracts/__init__.py), [ApprovalReceipt](src/cruxible_client/contracts/__init__.py), [ActivationReceipt](src/cruxible_client/contracts/__init__.py), [FloorRefreshResult](src/cruxible_client/contracts/__init__.py), [FileContext](src/cruxible_client/contracts/__init__.py), [FileCheckResult](src/cruxible_client/contracts/__init__.py), [InstanceDecommissionResult](src/cruxible_client/contracts/__init__.py), [LedgerMirror](src/cruxible_client/contracts/__init__.py), [LedgerMirrorCleared](src/cruxible_client/contracts/__init__.py), [ClaimTypeLintWarning](src/cruxible_client/contracts/__init__.py), [ClaimTypeProposalLint](src/cruxible_client/contracts/__init__.py), [ClaimTypeInputProposalResult](src/cruxible_client/contracts/__init__.py), [ClaimTypeMigrationPreflight](src/cruxible_client/contracts/__init__.py), [ClaimTypeMigrationResult](src/cruxible_client/contracts/__init__.py), [CaptureAdmissionAccount](src/cruxible_client/contracts/__init__.py), [ClaimViewRecord](src/cruxible_client/contracts/__init__.py), [CandidateStatusRecord](src/cruxible_client/contracts/__init__.py), [AuthoringIntentViewRecord](src/cruxible_client/contracts/__init__.py), [AuthoringExampleResult](src/cruxible_client/contracts/__init__.py), [AuthoringIntentListRecord](src/cruxible_client/contracts/__init__.py), [AuthoringPreflightResult](src/cruxible_client/contracts/__init__.py), [AuthoringSubmitResultRecord](src/cruxible_client/contracts/__init__.py), [BlockDeclareResult](src/cruxible_client/contracts/__init__.py), [BlockDepublishResult](src/cruxible_client/contracts/__init__.py), [ProcedureReadiness](src/cruxible_client/contracts/__init__.py), [PolicyInForceList](src/cruxible_client/contracts/__init__.py), [ProcedureRunState](src/cruxible_client/contracts/__init__.py), [NextRepair](src/cruxible_client/contracts/__init__.py), [NextRepairRequirement](src/cruxible_client/contracts/__init__.py), [NextFinding](src/cruxible_client/contracts/__init__.py), [NextItem](src/cruxible_client/contracts/__init__.py), [NextHealth](src/cruxible_client/contracts/__init__.py), [NextStatus](src/cruxible_client/contracts/__init__.py), [NextResult](src/cruxible_client/contracts/__init__.py), [BlockObserveResult](src/cruxible_client/contracts/__init__.py), [AuditFactors](src/cruxible_client/contracts/__init__.py), [AuditEvidenceRef](src/cruxible_client/contracts/__init__.py), [AuditRow](src/cruxible_client/contracts/__init__.py), [AuditScope](src/cruxible_client/contracts/__init__.py), [AuditCoveredClaim](src/cruxible_client/contracts/__init__.py), [AuditCoverage](src/cruxible_client/contracts/__init__.py), [AuditCursor](src/cruxible_client/contracts/__init__.py), [AuditResult](src/cruxible_client/contracts/__init__.py), [SinceCursor](src/cruxible_client/contracts/__init__.py), [SinceRequest](src/cruxible_client/contracts/__init__.py), [SinceRow](src/cruxible_client/contracts/__init__.py), [SinceResult](src/cruxible_client/contracts/__init__.py), [CoverageResult](src/cruxible_client/contracts/__init__.py), [FloorFile](src/cruxible_client/contracts/__init__.py), [FloorExport](src/cruxible_client/contracts/__init__.py), [WorkspaceFloorWriteResult](src/cruxible_client/contracts/__init__.py), [FloorDeliveryResult](src/cruxible_client/contracts/__init__.py), [FloorConsumerOutcome](src/cruxible_client/contracts/__init__.py), [FloorDeliverNowRequest](src/cruxible_client/contracts/__init__.py), [FloorDeliveryRequest](src/cruxible_client/contracts/__init__.py), [WorkspaceAttachResult](src/cruxible_client/contracts/__init__.py), [WorkspaceDetachResult](src/cruxible_client/contracts/__init__.py), [HostWorkspaceAttachResult](src/cruxible_client/contracts/__init__.py), [WorkspaceFloorStatus](src/cruxible_client/contracts/__init__.py).
+**`contracts.__init__`** - [GitWorkspaceNote](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [HostResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [HostWorkspaceRegistration](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [HostCompatibilityReason](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [HostInspection](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [RuntimeCredentialBootstrapResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [RuntimeCredentialMetadata](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [RuntimeCredentialResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [RuntimeCredentialListResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [ProviderLaneStatus](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [ConsumerStatus](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [ServerInfoResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [ServerRestartResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [ServerStopResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [IsolatedExecutorRegistration](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [InitResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [CasObjectResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [ProposalInspection](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [ProposalListEntry](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [ProposalList](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [ProposalSelectorResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [ProposalReadmitResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [ProposalWithdrawResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [ProposalRejectResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [WhoAmI](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [SemanticFieldValue](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [SemanticFieldDelta](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [ReviewedMember](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [ProjectionAdvisory](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [ProjectionEvidence](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [ProposalReview](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [ApprovalChallenge](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [ApprovalReceipt](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [ActivationReceipt](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [FloorRefreshResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [FileContext](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [FileCheckResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [InstanceDecommissionResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [LedgerMirror](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [LedgerMirrorCleared](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [ClaimTypeLintWarning](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [ClaimTypeProposalLint](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [ClaimTypeInputProposalResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [ClaimTypeMigrationPreflight](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [ClaimTypeMigrationResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [CaptureAdmissionAccount](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [ClaimViewRecord](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [CandidateStatusRecord](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [AuthoringIntentViewRecord](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [AuthoringExampleResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [AuthoringIntentListRecord](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [AuthoringPreflightResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [AuthoringSubmitResultRecord](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [BlockDeclareResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [BlockDepublishResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [ProcedureReadiness](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [PolicyInForceList](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [ProcedureRunState](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [NextRepair](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [NextRepairRequirement](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [NextFinding](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [NextItem](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [NextHealth](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [NextStatus](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [NextResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [BlockObserveResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [AuditFactors](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [AuditEvidenceRef](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [AuditRow](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [AuditScope](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [AuditCoveredClaim](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [AuditCoverage](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [AuditCursor](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [AuditResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [SinceCursor](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [SinceRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [SinceRow](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [SinceResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [CoverageResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [FloorFile](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [FloorExport](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [WorkspaceFloorWriteResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [FloorDeliveryResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [FloorConsumerOutcome](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [FloorDeliverNowRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [FloorDeliveryRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [WorkspaceAttachResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [WorkspaceDetachResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [HostWorkspaceAttachResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py), [WorkspaceFloorStatus](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/__init__.py).
 
-**`contracts.accepted_attestations`** - [AcceptedAttestationVerdictStatement](src/cruxible_client/contracts/accepted_attestations.py), [AcceptedClaimAttestationEvidence](src/cruxible_client/contracts/accepted_attestations.py).
+**`contracts.accepted_attestations`** - [AcceptedAttestationVerdictStatement](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/accepted_attestations.py), [AcceptedClaimAttestationEvidence](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/accepted_attestations.py).
 
-**`contracts.approval_policy`** - [ApprovalPolicyFormatError](src/cruxible_client/contracts/approval_policy.py), [ApprovalPolicy](src/cruxible_client/contracts/approval_policy.py).
+**`contracts.approval_policy`** - [ApprovalPolicyFormatError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/approval_policy.py), [ApprovalPolicy](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/approval_policy.py).
 
-**`contracts.artifacts`** - [ArtifactIdentity](src/cruxible_client/contracts/artifacts.py), [ArtifactPin](src/cruxible_client/contracts/artifacts.py), [ArtifactRef](src/cruxible_client/contracts/artifacts.py), [ArtifactLifecycle](src/cruxible_client/contracts/artifacts.py), [GovernedArtifactProtocol](src/cruxible_client/contracts/artifacts.py), [ArtifactPathKind](src/cruxible_client/contracts/artifacts.py), [ArtifactKindRegistry](src/cruxible_client/contracts/artifacts.py).
+**`contracts.artifacts`** - [ArtifactIdentity](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/artifacts.py), [ArtifactPin](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/artifacts.py), [ArtifactRef](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/artifacts.py), [ArtifactLifecycle](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/artifacts.py), [GovernedArtifactProtocol](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/artifacts.py), [ArtifactPathKind](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/artifacts.py), [ArtifactKindRegistry](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/artifacts.py).
 
-**`contracts.attestations`** - [ApprovalStatement](src/cruxible_client/contracts/attestations.py), [ApprovalAttestation](src/cruxible_client/contracts/attestations.py), [ApprovalSubmission](src/cruxible_client/contracts/attestations.py), [VerifiedApproval](src/cruxible_client/contracts/attestations.py).
+**`contracts.attestations`** - [ApprovalStatement](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/attestations.py), [ApprovalAttestation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/attestations.py), [ApprovalSubmission](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/attestations.py), [VerifiedApproval](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/attestations.py).
 
-**`contracts.authoring.inputs`** - [LiteralObjectInput](src/cruxible_client/contracts/authoring/inputs.py), [SubjectObjectInput](src/cruxible_client/contracts/authoring/inputs.py), [ExactContentObjectInput](src/cruxible_client/contracts/authoring/inputs.py), [SelfSourceInput](src/cruxible_client/contracts/authoring/inputs.py), [WorkingSelectionInput](src/cruxible_client/contracts/authoring/inputs.py), [ExistingCaptureInput](src/cruxible_client/contracts/authoring/inputs.py), [ClaimDispositionInput](src/cruxible_client/contracts/authoring/inputs.py), [ClaimInput](src/cruxible_client/contracts/authoring/inputs.py), [ProcedureInput](src/cruxible_client/contracts/authoring/inputs.py), [SubjectInput](src/cruxible_client/contracts/authoring/inputs.py), [QueryDefinitionInput](src/cruxible_client/contracts/authoring/inputs.py), [ApprovalPolicyInput](src/cruxible_client/contracts/authoring/inputs.py), [ProcedureRuntimePolicyInput](src/cruxible_client/contracts/authoring/inputs.py), [ClaimTypeInput](src/cruxible_client/contracts/authoring/inputs.py), [ClaimTypeSuccessionInput](src/cruxible_client/contracts/authoring/inputs.py), [ClaimRetirementInput](src/cruxible_client/contracts/authoring/inputs.py), [ProcedureMandateInput](src/cruxible_client/contracts/authoring/inputs.py), [LineInput](src/cruxible_client/contracts/authoring/inputs.py), [TriggerInput](src/cruxible_client/contracts/authoring/inputs.py), [ChangeSetInput](src/cruxible_client/contracts/authoring/inputs.py), [AuthoringInputError](src/cruxible_client/contracts/authoring/inputs.py), [CapabilityInput](src/cruxible_client/contracts/authoring/inputs.py), [ContractFieldInput](src/cruxible_client/contracts/authoring/inputs.py), [ContractInput](src/cruxible_client/contracts/authoring/inputs.py), [RunbookInput](src/cruxible_client/contracts/authoring/inputs.py), [SubjectKindInput](src/cruxible_client/contracts/authoring/inputs.py), [SubjectSuccessionInput](src/cruxible_client/contracts/authoring/inputs.py).
+**`contracts.authoring.inputs`** - [LiteralObjectInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py), [SubjectObjectInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py), [ExactContentObjectInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py), [SelfSourceInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py), [WorkingSelectionInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py), [ExistingCaptureInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py), [ClaimDispositionInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py), [ClaimInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py), [ProcedureInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py), [SubjectInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py), [QueryDefinitionInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py), [ApprovalPolicyInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py), [ProcedureRuntimePolicyInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py), [ClaimTypeInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py), [ClaimTypeSuccessionInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py), [ClaimRetirementInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py), [ProcedureMandateInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py), [LineInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py), [TriggerInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py), [ChangeSetInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py), [AuthoringInputError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py), [CapabilityInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py), [ContractFieldInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py), [ContractInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py), [RunbookInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py), [SubjectKindInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py), [SubjectSuccessionInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/inputs.py).
 
-**`contracts.authoring.models`** - [AuthoringReferenceExpectation](src/cruxible_client/contracts/authoring/models.py), [AuthoringSlotExpectation](src/cruxible_client/contracts/authoring/models.py), [AuthoringReferenceSuccessor](src/cruxible_client/contracts/authoring/models.py), [AuthoringProgramOperation](src/cruxible_client/contracts/authoring/models.py), [AuthoringProgramStamp](src/cruxible_client/contracts/authoring/models.py), [AuthoringExactContentObject](src/cruxible_client/contracts/authoring/models.py), [AuthoringClaimStatement](src/cruxible_client/contracts/authoring/models.py), [AuthoringExistingClaimDisposition](src/cruxible_client/contracts/authoring/models.py), [WorkingGitBlobCoordinate](src/cruxible_client/contracts/authoring/models.py), [WorkingDigestCoordinate](src/cruxible_client/contracts/authoring/models.py), [WorkingAnchorWindow](src/cruxible_client/contracts/authoring/models.py), [WorkingSelectionObservation](src/cruxible_client/contracts/authoring/models.py), [SelfSourceBody](src/cruxible_client/contracts/authoring/models.py), [ExistingCaptureCitationSource](src/cruxible_client/contracts/authoring/models.py), [ClaimDependencyDrafts](src/cruxible_client/contracts/authoring/models.py), [ClaimDerivationBinding](src/cruxible_client/contracts/authoring/models.py), [ClaimAuthoringPayload](src/cruxible_client/contracts/authoring/models.py), [AuthoringArtifactReference](src/cruxible_client/contracts/authoring/models.py), [AuthoringCandidateReference](src/cruxible_client/contracts/authoring/models.py), [ResolutionContractAuthoringPayload](src/cruxible_client/contracts/authoring/models.py), [AttestationAuthoringPayload](src/cruxible_client/contracts/authoring/models.py), [SubjectAuthoringPayload](src/cruxible_client/contracts/authoring/models.py), [QueryDefinitionAuthoringPayload](src/cruxible_client/contracts/authoring/models.py), [ApprovalPolicyAuthoringPayload](src/cruxible_client/contracts/authoring/models.py), [ProcedureRuntimePolicyAuthoringPayload](src/cruxible_client/contracts/authoring/models.py), [MandateScopeAuthoring](src/cruxible_client/contracts/authoring/models.py), [MandateConditionAuthoring](src/cruxible_client/contracts/authoring/models.py), [ProcedureMandateAuthoringPayload](src/cruxible_client/contracts/authoring/models.py), [CaptureContractAuthoringPayload](src/cruxible_client/contracts/authoring/models.py), [LineAuthoringPayload](src/cruxible_client/contracts/authoring/models.py), [TriggerAuthoringPayload](src/cruxible_client/contracts/authoring/models.py), [ProcedureAuthoringPayload](src/cruxible_client/contracts/authoring/models.py), [ClaimTypeAuthoringPayload](src/cruxible_client/contracts/authoring/models.py), [ClaimTypeSuccessionDependent](src/cruxible_client/contracts/authoring/models.py), [ClaimTypeSuccessionMember](src/cruxible_client/contracts/authoring/models.py), [ClaimRetirementMember](src/cruxible_client/contracts/authoring/models.py), [ChangeSetAuthoringPayload](src/cruxible_client/contracts/authoring/models.py), [RepairAlternative](src/cruxible_client/contracts/authoring/models.py), [AuthoringDiagnostic](src/cruxible_client/contracts/authoring/models.py), [BlockedCheck](src/cruxible_client/contracts/authoring/models.py), [DiagnosticFrontierLimits](src/cruxible_client/contracts/authoring/models.py), [DiagnosticFrontier](src/cruxible_client/contracts/authoring/models.py), [AcceptanceCondition](src/cruxible_client/contracts/authoring/models.py), [CandidateStatus](src/cruxible_client/contracts/authoring/models.py), [PreflightCertificate](src/cruxible_client/contracts/authoring/models.py), [PreflightResult](src/cruxible_client/contracts/authoring/models.py), [ChangeSetClaimIdentity](src/cruxible_client/contracts/authoring/models.py), [AuthoringIntent](src/cruxible_client/contracts/authoring/models.py), [AuthoringIntentView](src/cruxible_client/contracts/authoring/models.py), [AuthoringIntentList](src/cruxible_client/contracts/authoring/models.py), [AuthoringIntentCompileRequest](src/cruxible_client/contracts/authoring/models.py), [AuthoringIntentPreflightRequest](src/cruxible_client/contracts/authoring/models.py), [AuthoringIntentSubmitRequest](src/cruxible_client/contracts/authoring/models.py), [AuthoringSubmitMember](src/cruxible_client/contracts/authoring/models.py), [AuthoringSubmitResult](src/cruxible_client/contracts/authoring/models.py), [BlockSyncSuccessorCandidate](src/cruxible_client/contracts/authoring/models.py), [BlockSyncReadRequest](src/cruxible_client/contracts/authoring/models.py), [ProjectionDependencyIssue](src/cruxible_client/contracts/authoring/models.py), [BlockSyncReadResult](src/cruxible_client/contracts/authoring/models.py), [ProjectionCheckRequest](src/cruxible_client/contracts/authoring/models.py), [ProjectionCheckResult](src/cruxible_client/contracts/authoring/models.py), [BlockSyncItem](src/cruxible_client/contracts/authoring/models.py), [BlockSyncResult](src/cruxible_client/contracts/authoring/models.py), [BlockDetachResult](src/cruxible_client/contracts/authoring/models.py), [AuthoringNoneClaimObject](src/cruxible_client/contracts/authoring/models.py), [AuthoringCompileSubmitRequest](src/cruxible_client/contracts/authoring/models.py), [ResolvedTriggerCaptureContract](src/cruxible_client/contracts/authoring/models.py), [RunbookAuthoringPayload](src/cruxible_client/contracts/authoring/models.py), [RunbookStepAuthoring](src/cruxible_client/contracts/authoring/models.py), [CaptureLandingByNameSchedule](src/cruxible_client/contracts/authoring/models.py), [CaptureEventByNameWindow](src/cruxible_client/contracts/authoring/models.py), [WindowCloseAuthoringSchedule](src/cruxible_client/contracts/authoring/models.py), [SubjectKindAuthoringPayload](src/cruxible_client/contracts/authoring/models.py), [CapabilityAuthoringPayload](src/cruxible_client/contracts/authoring/models.py), [ContractAuthoringPayload](src/cruxible_client/contracts/authoring/models.py), [SubjectCreationAuthoringPayload](src/cruxible_client/contracts/authoring/models.py), [NoteAuthoringPayload](src/cruxible_client/contracts/authoring/models.py), [SectionSelector](src/cruxible_client/contracts/authoring/models.py).
+**`contracts.authoring.models`** - [AuthoringReferenceExpectation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [AuthoringSlotExpectation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [AuthoringReferenceSuccessor](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [AuthoringProgramOperation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [AuthoringProgramStamp](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [AuthoringExactContentObject](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [AuthoringClaimStatement](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [AuthoringExistingClaimDisposition](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [WorkingGitBlobCoordinate](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [WorkingDigestCoordinate](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [WorkingAnchorWindow](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [WorkingSelectionObservation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [SelfSourceBody](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [ExistingCaptureCitationSource](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [ClaimDependencyDrafts](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [ClaimDerivationBinding](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [ClaimAuthoringPayload](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [AuthoringArtifactReference](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [AuthoringCandidateReference](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [ResolutionContractAuthoringPayload](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [AttestationAuthoringPayload](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [SubjectAuthoringPayload](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [QueryDefinitionAuthoringPayload](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [ApprovalPolicyAuthoringPayload](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [ProcedureRuntimePolicyAuthoringPayload](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [MandateScopeAuthoring](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [MandateConditionAuthoring](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [ProcedureMandateAuthoringPayload](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [CaptureContractAuthoringPayload](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [LineAuthoringPayload](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [TriggerAuthoringPayload](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [ProcedureAuthoringPayload](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [ClaimTypeAuthoringPayload](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [ClaimTypeSuccessionDependent](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [ClaimTypeSuccessionMember](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [ClaimRetirementMember](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [ChangeSetAuthoringPayload](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [RepairAlternative](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [AuthoringDiagnostic](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [BlockedCheck](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [DiagnosticFrontierLimits](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [DiagnosticFrontier](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [AcceptanceCondition](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [CandidateStatus](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [PreflightCertificate](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [PreflightResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [ChangeSetClaimIdentity](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [AuthoringIntent](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [AuthoringIntentView](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [AuthoringIntentList](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [AuthoringIntentCompileRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [AuthoringIntentPreflightRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [AuthoringIntentSubmitRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [AuthoringSubmitMember](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [AuthoringSubmitResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [BlockSyncSuccessorCandidate](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [BlockSyncReadRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [ProjectionDependencyIssue](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [BlockSyncReadResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [ProjectionCheckRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [ProjectionCheckResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [BlockSyncItem](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [BlockSyncResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [BlockDetachResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [AuthoringNoneClaimObject](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [AuthoringCompileSubmitRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [ResolvedTriggerCaptureContract](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [RunbookAuthoringPayload](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [RunbookStepAuthoring](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [CaptureLandingByNameSchedule](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [CaptureEventByNameWindow](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [WindowCloseAuthoringSchedule](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [SubjectKindAuthoringPayload](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [CapabilityAuthoringPayload](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [ContractAuthoringPayload](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [SubjectCreationAuthoringPayload](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [NoteAuthoringPayload](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py), [SectionSelector](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py).
 
-**`contracts.authoring_profiles`** - [AuthoringProfileError](src/cruxible_client/contracts/authoring_profiles.py), [ClaimTypeProfileDefinition](src/cruxible_client/contracts/authoring_profiles.py), [ClaimTypeProfileInput](src/cruxible_client/contracts/authoring_profiles.py), [ClaimTypeExpansionEvidence](src/cruxible_client/contracts/authoring_profiles.py), [ClaimTypeExpansionResult](src/cruxible_client/contracts/authoring_profiles.py).
+**`contracts.authoring_profiles`** - [AuthoringProfileError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring_profiles.py), [ClaimTypeProfileDefinition](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring_profiles.py), [ClaimTypeProfileInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring_profiles.py), [ClaimTypeExpansionEvidence](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring_profiles.py), [ClaimTypeExpansionResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring_profiles.py).
 
-**`contracts.candidates`** - [SemanticCandidate](src/cruxible_client/contracts/candidates.py), [DependencyProofReference](src/cruxible_client/contracts/candidates.py), [LawEvaluationCoordinate](src/cruxible_client/contracts/candidates.py), [MemberLawEvaluation](src/cruxible_client/contracts/candidates.py), [CandidateMemberLawEvidence](src/cruxible_client/contracts/candidates.py), [ClosureProof](src/cruxible_client/contracts/candidates.py), [CandidateRecord](src/cruxible_client/contracts/candidates.py).
+**`contracts.candidates`** - [SemanticCandidate](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/candidates.py), [DependencyProofReference](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/candidates.py), [LawEvaluationCoordinate](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/candidates.py), [MemberLawEvaluation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/candidates.py), [CandidateMemberLawEvidence](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/candidates.py), [ClosureProof](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/candidates.py), [CandidateRecord](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/candidates.py).
 
-**`contracts.canonical`** - [Sha256Value](src/cruxible_client/contracts/canonical.py), [BootstrapRoot](src/cruxible_client/contracts/canonical.py), [ArtifactDigest](src/cruxible_client/contracts/canonical.py), [CandidateDigest](src/cruxible_client/contracts/canonical.py), [AcceptanceLawDigest](src/cruxible_client/contracts/canonical.py), [ApprovalDigest](src/cruxible_client/contracts/canonical.py), [ProposalDigest](src/cruxible_client/contracts/canonical.py), [SemanticDiffDigest](src/cruxible_client/contracts/canonical.py), [ChangeSetDigest](src/cruxible_client/contracts/canonical.py), [MerkleNodeDigest](src/cruxible_client/contracts/canonical.py), [SemanticMerkleRoot](src/cruxible_client/contracts/canonical.py), [DependencyEdgeRoot](src/cruxible_client/contracts/canonical.py), [SemanticRoot](src/cruxible_client/contracts/canonical.py), [GenerationRoot](src/cruxible_client/contracts/canonical.py), [LogicalDigest](src/cruxible_client/contracts/canonical.py), [CasDigest](src/cruxible_client/contracts/canonical.py).
+**`contracts.canonical`** - [Sha256Value](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/canonical.py), [BootstrapRoot](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/canonical.py), [ArtifactDigest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/canonical.py), [CandidateDigest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/canonical.py), [AcceptanceLawDigest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/canonical.py), [ApprovalDigest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/canonical.py), [ProposalDigest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/canonical.py), [SemanticDiffDigest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/canonical.py), [ChangeSetDigest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/canonical.py), [MerkleNodeDigest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/canonical.py), [SemanticMerkleRoot](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/canonical.py), [DependencyEdgeRoot](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/canonical.py), [SemanticRoot](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/canonical.py), [GenerationRoot](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/canonical.py), [LogicalDigest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/canonical.py), [CasDigest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/canonical.py).
 
-**`contracts.capture_journal`** - [CaptureJournalError](src/cruxible_client/contracts/capture_journal.py), [CaptureLandingEventV1](src/cruxible_client/contracts/capture_journal.py), [CaptureLandingEvent](src/cruxible_client/contracts/capture_journal.py), [CaptureCursor](src/cruxible_client/contracts/capture_journal.py), [InMemoryCaptureLandingJournal](src/cruxible_client/contracts/capture_journal.py).
+**`contracts.capture_journal`** - [CaptureJournalError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/capture_journal.py), [CaptureLandingEventV1](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/capture_journal.py), [CaptureLandingEvent](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/capture_journal.py), [CaptureCursor](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/capture_journal.py), [InMemoryCaptureLandingJournal](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/capture_journal.py).
 
-**`contracts.capture_erasure`** - [CaptureErasureRecord](src/cruxible_client/contracts/capture_erasure.py), [CaptureEraseRequest](src/cruxible_client/contracts/capture_erasure.py), [CaptureEraseResult](src/cruxible_client/contracts/capture_erasure.py), [CaptureEraseRefusedError](src/cruxible_client/contracts/capture_erasure.py), [RecordedCaptureErasure](src/cruxible_client/contracts/capture_erasure.py).
+**`contracts.capture_erasure`** - [CaptureErasureRecord](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/capture_erasure.py), [CaptureEraseRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/capture_erasure.py), [CaptureEraseResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/capture_erasure.py), [CaptureEraseRefusedError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/capture_erasure.py), [RecordedCaptureErasure](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/capture_erasure.py).
 
-**`contracts.capture_reads`** - [CaptureReadRequest](src/cruxible_client/contracts/capture_reads.py), [CaptureRead](src/cruxible_client/contracts/capture_reads.py).
+**`contracts.capture_reads`** - [CaptureReadRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/capture_reads.py), [CaptureRead](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/capture_reads.py).
 
-**`contracts.captures`** - [CaptureFormatError](src/cruxible_client/contracts/captures.py), [CanonicalDuration](src/cruxible_client/contracts/captures.py), [CaptureSelectionBudget](src/cruxible_client/contracts/captures.py), [CaptureRetentionErasurePolicy](src/cruxible_client/contracts/captures.py), [CaptureContract](src/cruxible_client/contracts/captures.py), [CaptureComponentRegistry](src/cruxible_client/contracts/captures.py), [AcceptedCaptureContract](src/cruxible_client/contracts/captures.py), [CaptureContractLawResult](src/cruxible_client/contracts/captures.py), [CaptureRunCoordinateV1](src/cruxible_client/contracts/captures.py), [CaptureRunCoordinate](src/cruxible_client/contracts/captures.py), [SourceEffectiveTime](src/cruxible_client/contracts/captures.py), [CaptureEnvelopeV1](src/cruxible_client/contracts/captures.py), [ProviderInvocationCaptureEvidence](src/cruxible_client/contracts/captures.py), [ProcedureEgressCaptureEvidence](src/cruxible_client/contracts/captures.py), [ProcedureProducerReceiptProtocol](src/cruxible_client/contracts/captures.py), [CaptureProductionRecord](src/cruxible_client/contracts/captures.py), [VerifiedCaptureMemo](src/cruxible_client/contracts/captures.py), [ProducerReceiptResolverProtocol](src/cruxible_client/contracts/captures.py), [CaptureProductionUnproven](src/cruxible_client/contracts/captures.py), [ProviderProducerReceiptResolution](src/cruxible_client/contracts/captures.py), [ProviderResultToExternalCapture](src/cruxible_client/contracts/captures.py), [CaptureEnvelope](src/cruxible_client/contracts/captures.py), [InputReceiptSetManifest](src/cruxible_client/contracts/captures.py), [DirectClaimSource](src/cruxible_client/contracts/captures.py), [DirectByteSpanSelection](src/cruxible_client/contracts/captures.py), [DirectExternalSelection](src/cruxible_client/contracts/captures.py), [DirectForeignSourceSelection](src/cruxible_client/contracts/captures.py), [CaptureObjectStoreProtocol](src/cruxible_client/contracts/captures.py), [LedgerMaterialResolverProtocol](src/cruxible_client/contracts/captures.py), [DirectCaptureBuildResult](src/cruxible_client/contracts/captures.py), [CaptureBuildResult](src/cruxible_client/contracts/captures.py), [CaptureCsvDecoding](src/cruxible_client/contracts/captures.py), [CaptureDecoding](src/cruxible_client/contracts/captures.py), [CaptureDecodingLimits](src/cruxible_client/contracts/captures.py), [LazyKeyedOverlay](src/cruxible_client/contracts/captures.py), [ProducerVersions](src/cruxible_client/contracts/captures.py), [ObservedContent](src/cruxible_client/contracts/captures.py), [CaptureContractV1](src/cruxible_client/contracts/captures.py), [CaptureContractComponents](src/cruxible_client/contracts/captures.py), [CaptureErasureLookupProtocol](src/cruxible_client/contracts/captures.py), [CaptureDerivation](src/cruxible_client/contracts/captures.py), [DeriveReducer](src/cruxible_client/contracts/captures.py).
+**`contracts.captures`** - [CaptureFormatError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [CanonicalDuration](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [CaptureSelectionBudget](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [CaptureRetentionErasurePolicy](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [CaptureContract](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [CaptureComponentRegistry](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [AcceptedCaptureContract](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [CaptureContractLawResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [CaptureRunCoordinateV1](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [CaptureRunCoordinate](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [SourceEffectiveTime](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [CaptureEnvelopeV1](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [ProviderInvocationCaptureEvidence](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [ProcedureEgressCaptureEvidence](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [ProcedureProducerReceiptProtocol](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [CaptureProductionRecord](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [VerifiedCaptureMemo](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [ProducerReceiptResolverProtocol](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [CaptureProductionUnproven](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [ProviderProducerReceiptResolution](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [ProviderResultToExternalCapture](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [CaptureEnvelope](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [InputReceiptSetManifest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [DirectClaimSource](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [DirectByteSpanSelection](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [DirectExternalSelection](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [DirectForeignSourceSelection](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [CaptureObjectStoreProtocol](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [LedgerMaterialResolverProtocol](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [DirectCaptureBuildResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [CaptureBuildResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [CaptureCsvDecoding](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [CaptureDecoding](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [CaptureDecodingLimits](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [LazyKeyedOverlay](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [ProducerVersions](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [ObservedContent](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [CaptureContractV1](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [CaptureContractComponents](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [CaptureErasureLookupProtocol](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [CaptureDerivation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py), [DeriveReducer](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/captures.py).
 
-**`contracts.cas_contracts`** - [BodyAccessContext](src/cruxible_client/contracts/cas_contracts.py), [CasObjectMetadata](src/cruxible_client/contracts/cas_contracts.py), [BodyProjectionProtocol](src/cruxible_client/contracts/cas_contracts.py).
+**`contracts.cas_contracts`** - [BodyAccessContext](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/cas_contracts.py), [CasObjectMetadata](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/cas_contracts.py), [BodyProjectionProtocol](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/cas_contracts.py).
 
-**`contracts.change_control`** - [StateCoordinate](src/cruxible_client/contracts/change_control.py), [ChangeControlRequest](src/cruxible_client/contracts/change_control.py).
+**`contracts.change_control`** - [StateCoordinate](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/change_control.py), [ChangeControlRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/change_control.py).
 
-**`contracts.claim_attestation_store`** - [ClaimAttestationStoreManifest](src/cruxible_client/contracts/claim_attestation_store.py), [ClaimAttestationEventPayload](src/cruxible_client/contracts/claim_attestation_store.py), [ClaimAttestationEvent](src/cruxible_client/contracts/claim_attestation_store.py), [ClaimAttestationPartitionGenesis](src/cruxible_client/contracts/claim_attestation_store.py), [ClaimAttestationPartitionHead](src/cruxible_client/contracts/claim_attestation_store.py), [ClaimAttestationHeadMapEntry](src/cruxible_client/contracts/claim_attestation_store.py), [ClaimAttestationHeadMapNode](src/cruxible_client/contracts/claim_attestation_store.py), [ClaimAttestationHeadMapDelta](src/cruxible_client/contracts/claim_attestation_store.py), [ClaimAttestationPublishedRoot](src/cruxible_client/contracts/claim_attestation_store.py), [ClaimAttestationPublishedPointer](src/cruxible_client/contracts/claim_attestation_store.py).
+**`contracts.claim_attestation_store`** - [ClaimAttestationStoreManifest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_attestation_store.py), [ClaimAttestationEventPayload](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_attestation_store.py), [ClaimAttestationEvent](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_attestation_store.py), [ClaimAttestationPartitionGenesis](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_attestation_store.py), [ClaimAttestationPartitionHead](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_attestation_store.py), [ClaimAttestationHeadMapEntry](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_attestation_store.py), [ClaimAttestationHeadMapNode](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_attestation_store.py), [ClaimAttestationHeadMapDelta](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_attestation_store.py), [ClaimAttestationPublishedRoot](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_attestation_store.py), [ClaimAttestationPublishedPointer](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_attestation_store.py).
 
-**`contracts.claim_attestations`** - [ClaimAttestationError](src/cruxible_client/contracts/claim_attestations.py), [ClaimAttestationStatementV1](src/cruxible_client/contracts/claim_attestations.py), [ClaimAttestationV1](src/cruxible_client/contracts/claim_attestations.py), [VerifiedClaimAttestationV1](src/cruxible_client/contracts/claim_attestations.py), [ClaimAttestationStatement](src/cruxible_client/contracts/claim_attestations.py), [ClaimAttestation](src/cruxible_client/contracts/claim_attestations.py), [ClaimAttestationCaptureReference](src/cruxible_client/contracts/claim_attestations.py), [PreparedClaimAttestationRequest](src/cruxible_client/contracts/claim_attestations.py), [ClaimAttestationResolvedArtifact](src/cruxible_client/contracts/claim_attestations.py), [VerifiedClaimAttestation](src/cruxible_client/contracts/claim_attestations.py), [ClaimAttestationAppendRequest](src/cruxible_client/contracts/claim_attestations.py), [ClaimAttestationAppendResult](src/cruxible_client/contracts/claim_attestations.py).
+**`contracts.claim_attestations`** - [ClaimAttestationError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_attestations.py), [ClaimAttestationStatementV1](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_attestations.py), [ClaimAttestationV1](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_attestations.py), [VerifiedClaimAttestationV1](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_attestations.py), [ClaimAttestationStatement](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_attestations.py), [ClaimAttestation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_attestations.py), [ClaimAttestationCaptureReference](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_attestations.py), [PreparedClaimAttestationRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_attestations.py), [ClaimAttestationResolvedArtifact](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_attestations.py), [VerifiedClaimAttestation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_attestations.py), [ClaimAttestationAppendRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_attestations.py), [ClaimAttestationAppendResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_attestations.py).
 
-**`contracts.claim_reads`** - [ClaimReadBatchRequest](src/cruxible_client/contracts/claim_reads.py), [ClaimReadBatchResult](src/cruxible_client/contracts/claim_reads.py), [ClaimBackingsRequest](src/cruxible_client/contracts/claim_reads.py), [ClaimBackingsResult](src/cruxible_client/contracts/claim_reads.py), [ClaimValuesRequest](src/cruxible_client/contracts/claim_reads.py), [ClaimValueRecord](src/cruxible_client/contracts/claim_reads.py), [ClaimValuesResult](src/cruxible_client/contracts/claim_reads.py).
+**`contracts.claim_reads`** - [ClaimReadBatchRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_reads.py), [ClaimReadBatchResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_reads.py), [ClaimBackingsRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_reads.py), [ClaimBackingsResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_reads.py), [ClaimValuesRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_reads.py), [ClaimValueRecord](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_reads.py), [ClaimValuesResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_reads.py).
 
-**`contracts.claim_type_structure`** - [ClaimTypeStructure](src/cruxible_client/contracts/claim_type_structure.py), [ClaimTypeStructuralCheck](src/cruxible_client/contracts/claim_type_structure.py).
+**`contracts.claim_type_structure`** - [ClaimTypeStructure](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_type_structure.py), [ClaimTypeStructuralCheck](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_type_structure.py).
 
-**`contracts.claim_types`** - [ClaimTypeFormatError](src/cruxible_client/contracts/claim_types.py), [ClaimTypeFreshnessHorizonInvalid](src/cruxible_client/contracts/claim_types.py), [ClaimFreshnessDuration](src/cruxible_client/contracts/claim_types.py), [ClaimEvidenceFreshness](src/cruxible_client/contracts/claim_types.py), [ClaimAttestationConsequenceRule](src/cruxible_client/contracts/claim_types.py), [ClaimAttestationConsequencePolicy](src/cruxible_client/contracts/claim_types.py), [ClaimTypeMemberDescription](src/cruxible_client/contracts/claim_types.py), [ClaimType](src/cruxible_client/contracts/claim_types.py), [AcceptedClaimType](src/cruxible_client/contracts/claim_types.py), [ClaimTypeLawResult](src/cruxible_client/contracts/claim_types.py), [ClaimInverse](src/cruxible_client/contracts/claim_types.py), [ClaimInverseObjectKey](src/cruxible_client/contracts/claim_types.py), [ClaimInverseObjectKeyPart](src/cruxible_client/contracts/claim_types.py), [ClaimInverseSlotKey](src/cruxible_client/contracts/claim_types.py), [ClaimTypeContention](src/cruxible_client/contracts/claim_types.py).
+**`contracts.claim_types`** - [ClaimTypeFormatError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_types.py), [ClaimTypeFreshnessHorizonInvalid](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_types.py), [ClaimFreshnessDuration](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_types.py), [ClaimEvidenceFreshness](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_types.py), [ClaimAttestationConsequenceRule](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_types.py), [ClaimAttestationConsequencePolicy](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_types.py), [ClaimTypeMemberDescription](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_types.py), [ClaimType](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_types.py), [AcceptedClaimType](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_types.py), [ClaimTypeLawResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_types.py), [ClaimInverse](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_types.py), [ClaimInverseObjectKey](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_types.py), [ClaimInverseObjectKeyPart](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_types.py), [ClaimInverseSlotKey](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_types.py), [ClaimTypeContention](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_types.py).
 
-**`contracts.claim_verdicts`** - [ClaimAdjudicationRule](src/cruxible_client/contracts/claim_verdicts.py), [CaptureVerdictEvidence](src/cruxible_client/contracts/claim_verdicts.py), [EvidenceControlComponent](src/cruxible_client/contracts/claim_verdicts.py), [EvidenceFreshnessExpiration](src/cruxible_client/contracts/claim_verdicts.py), [ClaimVerdictResult](src/cruxible_client/contracts/claim_verdicts.py), [CaptureReobservationEvidence](src/cruxible_client/contracts/claim_verdicts.py).
+**`contracts.claim_verdicts`** - [ClaimAdjudicationRule](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_verdicts.py), [CaptureVerdictEvidence](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_verdicts.py), [EvidenceControlComponent](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_verdicts.py), [EvidenceFreshnessExpiration](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_verdicts.py), [ClaimVerdictResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_verdicts.py), [CaptureReobservationEvidence](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_verdicts.py).
 
-**`contracts.claims`** - [ClaimFormatError](src/cruxible_client/contracts/claims.py), [ClaimUnsupportedFormatError](src/cruxible_client/contracts/claims.py), [LiteralClaimObject](src/cruxible_client/contracts/claims.py), [SubjectClaimObject](src/cruxible_client/contracts/claims.py), [ClaimStatement](src/cruxible_client/contracts/claims.py), [ClaimStatementCard](src/cruxible_client/contracts/claims.py), [ClaimReferentContext](src/cruxible_client/contracts/claims.py), [ClaimCitation](src/cruxible_client/contracts/claims.py), [ClaimBacking](src/cruxible_client/contracts/claims.py), [ClaimRetirementAttribution](src/cruxible_client/contracts/claims.py), [ClaimRetireDependent](src/cruxible_client/contracts/claims.py), [ClaimArtifact](src/cruxible_client/contracts/claims.py), [AcceptedClaim](src/cruxible_client/contracts/claims.py), [ClaimLawEvidence](src/cruxible_client/contracts/claims.py), [ClaimLawResult](src/cruxible_client/contracts/claims.py), [CitedSourceWindow](src/cruxible_client/contracts/claims.py), [CaptureEvidenceKindEvaluation](src/cruxible_client/contracts/claims.py), [ClaimUnitKey](src/cruxible_client/contracts/claims.py), [NoneClaimObject](src/cruxible_client/contracts/claims.py).
+**`contracts.claims`** - [ClaimFormatError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claims.py), [ClaimUnsupportedFormatError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claims.py), [LiteralClaimObject](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claims.py), [SubjectClaimObject](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claims.py), [ClaimStatement](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claims.py), [ClaimStatementCard](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claims.py), [ClaimReferentContext](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claims.py), [ClaimCitation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claims.py), [ClaimBacking](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claims.py), [ClaimRetirementAttribution](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claims.py), [ClaimRetireDependent](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claims.py), [ClaimArtifact](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claims.py), [AcceptedClaim](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claims.py), [ClaimLawEvidence](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claims.py), [ClaimLawResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claims.py), [CitedSourceWindow](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claims.py), [CaptureEvidenceKindEvaluation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claims.py), [ClaimUnitKey](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claims.py), [NoneClaimObject](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claims.py).
 
-**`contracts.compact_query`** - [QueryFilterEq](src/cruxible_client/contracts/compact_query.py), [QueryFilterNe](src/cruxible_client/contracts/compact_query.py), [QueryFilterLt](src/cruxible_client/contracts/compact_query.py), [QueryFilterLte](src/cruxible_client/contracts/compact_query.py), [QueryFilterGt](src/cruxible_client/contracts/compact_query.py), [QueryFilterGte](src/cruxible_client/contracts/compact_query.py), [QueryFilterIn](src/cruxible_client/contracts/compact_query.py), [QueryFilterExists](src/cruxible_client/contracts/compact_query.py), [QueryFilterContains](src/cruxible_client/contracts/compact_query.py), [QueryFollow](src/cruxible_client/contracts/compact_query.py), [QueryRequest](src/cruxible_client/contracts/compact_query.py), [QueryClaim](src/cruxible_client/contracts/compact_query.py), [QueryClaimValue](src/cruxible_client/contracts/compact_query.py), [QueryColumn](src/cruxible_client/contracts/compact_query.py), [QueryReplay](src/cruxible_client/contracts/compact_query.py), [QueryReceipt](src/cruxible_client/contracts/compact_query.py), [QueryResultRecord](src/cruxible_client/contracts/compact_query.py), [QueryNone](src/cruxible_client/contracts/compact_query.py).
+**`contracts.compact_query`** - [QueryFilterEq](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/compact_query.py), [QueryFilterNe](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/compact_query.py), [QueryFilterLt](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/compact_query.py), [QueryFilterLte](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/compact_query.py), [QueryFilterGt](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/compact_query.py), [QueryFilterGte](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/compact_query.py), [QueryFilterIn](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/compact_query.py), [QueryFilterExists](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/compact_query.py), [QueryFilterContains](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/compact_query.py), [QueryFollow](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/compact_query.py), [QueryRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/compact_query.py), [QueryClaim](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/compact_query.py), [QueryClaimValue](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/compact_query.py), [QueryColumn](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/compact_query.py), [QueryReplay](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/compact_query.py), [QueryReceipt](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/compact_query.py), [QueryResultRecord](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/compact_query.py), [QueryNone](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/compact_query.py).
 
-**`contracts.compiler_upgrade`** - [CompilerUpgrade](src/cruxible_client/contracts/compiler_upgrade.py).
+**`contracts.compiler_upgrade`** - [CompilerUpgrade](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/compiler_upgrade.py).
 
-**`contracts.cron`** - [CronExpressionError](src/cruxible_client/contracts/cron.py), [CronSpec](src/cruxible_client/contracts/cron.py).
+**`contracts.cron`** - [CronExpressionError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/cron.py), [CronSpec](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/cron.py).
 
-**`contracts.declared_blocks`** - [PresentationPolicyV1](src/cruxible_client/contracts/declared_blocks.py), [ProjectionAdvisoryPolicy](src/cruxible_client/contracts/declared_blocks.py), [PresentationPolicy](src/cruxible_client/contracts/declared_blocks.py), [ProjectionCoverageBinding](src/cruxible_client/contracts/declared_blocks.py), [ProjectionCoverageObservation](src/cruxible_client/contracts/declared_blocks.py), [ReviewWorkspaceObservation](src/cruxible_client/contracts/declared_blocks.py), [ProjectionClaimBacking](src/cruxible_client/contracts/declared_blocks.py), [ProjectionArtifactBacking](src/cruxible_client/contracts/declared_blocks.py), [ProjectionResolvedParameterBinding](src/cruxible_client/contracts/declared_blocks.py), [ProjectionQueryBacking](src/cruxible_client/contracts/declared_blocks.py), [ProjectionBlockStampV1](src/cruxible_client/contracts/declared_blocks.py), [ProjectionBlockStamp](src/cruxible_client/contracts/declared_blocks.py), [ProjectionMarkerSummary](src/cruxible_client/contracts/declared_blocks.py), [ProjectionMarkerError](src/cruxible_client/contracts/declared_blocks.py), [ProjectionProcessingPolicy](src/cruxible_client/contracts/declared_blocks.py), [ProjectionProcessingLimitExceeded](src/cruxible_client/contracts/declared_blocks.py), [ProjectionBootstrapUnstampedError](src/cruxible_client/contracts/declared_blocks.py), [ParsedProjectionBlock](src/cruxible_client/contracts/declared_blocks.py), [ProjectionWindow](src/cruxible_client/contracts/declared_blocks.py), [BlockRepinResult](src/cruxible_client/contracts/declared_blocks.py), [DeclaredBlockPageObservation](src/cruxible_client/contracts/declared_blocks.py).
+**`contracts.declared_blocks`** - [PresentationPolicyV1](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/declared_blocks.py), [ProjectionAdvisoryPolicy](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/declared_blocks.py), [PresentationPolicy](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/declared_blocks.py), [ProjectionCoverageBinding](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/declared_blocks.py), [ProjectionCoverageObservation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/declared_blocks.py), [ReviewWorkspaceObservation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/declared_blocks.py), [ProjectionClaimBacking](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/declared_blocks.py), [ProjectionArtifactBacking](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/declared_blocks.py), [ProjectionResolvedParameterBinding](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/declared_blocks.py), [ProjectionQueryBacking](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/declared_blocks.py), [ProjectionBlockStampV1](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/declared_blocks.py), [ProjectionBlockStamp](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/declared_blocks.py), [ProjectionMarkerSummary](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/declared_blocks.py), [ProjectionMarkerError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/declared_blocks.py), [ProjectionProcessingPolicy](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/declared_blocks.py), [ProjectionProcessingLimitExceeded](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/declared_blocks.py), [ProjectionBootstrapUnstampedError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/declared_blocks.py), [ParsedProjectionBlock](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/declared_blocks.py), [ProjectionWindow](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/declared_blocks.py), [BlockRepinResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/declared_blocks.py), [DeclaredBlockPageObservation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/declared_blocks.py).
 
-**`contracts.diagnostics`** - [LocalDraftEdit](src/cruxible_client/contracts/diagnostics.py), [GovernedOperationReference](src/cruxible_client/contracts/diagnostics.py), [CompilerDiagnostic](src/cruxible_client/contracts/diagnostics.py).
+**`contracts.diagnostics`** - [LocalDraftEdit](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/diagnostics.py), [GovernedOperationReference](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/diagnostics.py), [CompilerDiagnostic](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/diagnostics.py).
 
-**`contracts.discovery`** - [DiscoveryBudget](src/cruxible_client/contracts/discovery.py), [DiscoveryMatchBasis](src/cruxible_client/contracts/discovery.py), [DiscoveryHit](src/cruxible_client/contracts/discovery.py), [DiscoveryRequest](src/cruxible_client/contracts/discovery.py), [DiscoveryPage](src/cruxible_client/contracts/discovery.py).
+**`contracts.discovery`** - [DiscoveryBudget](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/discovery.py), [DiscoveryMatchBasis](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/discovery.py), [DiscoveryHit](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/discovery.py), [DiscoveryRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/discovery.py), [DiscoveryPage](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/discovery.py).
 
-**`contracts.documents`** - [DocumentLink](src/cruxible_client/contracts/documents.py), [DocumentPin](src/cruxible_client/contracts/documents.py), [DocumentAuthority](src/cruxible_client/contracts/documents.py), [DocumentLifecycle](src/cruxible_client/contracts/documents.py), [DocumentShell](src/cruxible_client/contracts/documents.py), [DocumentArtifactAdapter](src/cruxible_client/contracts/documents.py), [BodyVerifierProtocol](src/cruxible_client/contracts/documents.py), [AcceptedDocument](src/cruxible_client/contracts/documents.py), [DocumentLawResult](src/cruxible_client/contracts/documents.py).
+**`contracts.documents`** - [DocumentLink](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/documents.py), [DocumentPin](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/documents.py), [DocumentAuthority](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/documents.py), [DocumentLifecycle](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/documents.py), [DocumentShell](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/documents.py), [DocumentArtifactAdapter](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/documents.py), [BodyVerifierProtocol](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/documents.py), [AcceptedDocument](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/documents.py), [DocumentLawResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/documents.py).
 
-**`contracts.errors`** - [CruxibleError](src/cruxible_client/contracts/errors.py), [CanonicalEncodingError](src/cruxible_client/contracts/errors.py), [MerkleIntegrityError](src/cruxible_client/contracts/errors.py), [FormatError](src/cruxible_client/contracts/errors.py), [SinceRequestInvalid](src/cruxible_client/contracts/errors.py), [ClaimAttestationRequestInvalid](src/cruxible_client/contracts/errors.py), [InstanceIncompatiblePrereleaseContent](src/cruxible_client/contracts/errors.py), [ReseedRequired](src/cruxible_client/contracts/errors.py), [InstanceDecommissioned](src/cruxible_client/contracts/errors.py), [SemanticDeltaLimitError](src/cruxible_client/contracts/errors.py), [BootstrapError](src/cruxible_client/contracts/errors.py), [ObjectFormatConflict](src/cruxible_client/contracts/errors.py), [GitError](src/cruxible_client/contracts/errors.py), [SigningKeyError](src/cruxible_client/contracts/errors.py), [CasError](src/cruxible_client/contracts/errors.py), [JournalError](src/cruxible_client/contracts/errors.py), [JournalConflictError](src/cruxible_client/contracts/errors.py), [JournalIntegrityError](src/cruxible_client/contracts/errors.py), [ExecutionError](src/cruxible_client/contracts/errors.py), [DocumentFormatError](src/cruxible_client/contracts/errors.py), [DocumentNotFoundError](src/cruxible_client/contracts/errors.py), [SubjectFormatError](src/cruxible_client/contracts/errors.py), [SubjectNotFoundError](src/cruxible_client/contracts/errors.py), [ClaimNotFoundError](src/cruxible_client/contracts/errors.py), [ProposalAdmissionError](src/cruxible_client/contracts/errors.py), [ProposalWithdrawnError](src/cruxible_client/contracts/errors.py), [ProposalRejectedError](src/cruxible_client/contracts/errors.py), [ProposalNotFoundError](src/cruxible_client/contracts/errors.py), [ProposalSelectorAmbiguousError](src/cruxible_client/contracts/errors.py), [ProposalContentUnavailable](src/cruxible_client/contracts/errors.py), [ProposalReadmitAlreadyAccepted](src/cruxible_client/contracts/errors.py), [ProposalReadmitNotStale](src/cruxible_client/contracts/errors.py), [ProposalStale](src/cruxible_client/contracts/errors.py), [ProposalReadmitRequiresResubmission](src/cruxible_client/contracts/errors.py), [ProposalActivationRequestInvalid](src/cruxible_client/contracts/errors.py), [ProposalIntegrityError](src/cruxible_client/contracts/errors.py), [ProposalEvaluationIntegrityError](src/cruxible_client/contracts/errors.py), [ApprovalIntegrityError](src/cruxible_client/contracts/errors.py), [PrincipalIntegrityError](src/cruxible_client/contracts/errors.py), [SettlementIntegrityError](src/cruxible_client/contracts/errors.py), [SettlementEvidenceUnproven](src/cruxible_client/contracts/errors.py), [ReplayCheckpointError](src/cruxible_client/contracts/errors.py), [ReadRefusalError](src/cruxible_client/contracts/errors.py), [WriteRefusalError](src/cruxible_client/contracts/errors.py), [ProjectionError](src/cruxible_client/contracts/errors.py), [ProjectionCoordinateError](src/cruxible_client/contracts/errors.py), [ProjectionFormatError](src/cruxible_client/contracts/errors.py), [ProjectionPublicationError](src/cruxible_client/contracts/errors.py), [ProjectionIntegrityError](src/cruxible_client/contracts/errors.py), [ApprovalRequirementUnmet](src/cruxible_client/contracts/errors.py), [ApprovalSignerAfterBase](src/cruxible_client/contracts/errors.py), [ProposalAlreadyAccepted](src/cruxible_client/contracts/errors.py), [ProposalReadmitNotAuthor](src/cruxible_client/contracts/errors.py), [ProposalWithdrawNotAuthor](src/cruxible_client/contracts/errors.py).
+**`contracts.errors`** - [CruxibleError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [CanonicalEncodingError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [MerkleIntegrityError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [FormatError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [SinceRequestInvalid](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [ClaimAttestationRequestInvalid](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [InstanceIncompatiblePrereleaseContent](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [ReseedRequired](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [InstanceDecommissioned](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [SemanticDeltaLimitError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [BootstrapError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [ObjectFormatConflict](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [GitError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [SigningKeyError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [CasError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [JournalError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [JournalConflictError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [JournalIntegrityError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [ExecutionError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [DocumentFormatError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [DocumentNotFoundError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [SubjectFormatError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [SubjectNotFoundError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [ClaimNotFoundError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [ProposalAdmissionError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [ProposalWithdrawnError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [ProposalRejectedError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [ProposalNotFoundError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [ProposalSelectorAmbiguousError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [ProposalContentUnavailable](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [ProposalReadmitAlreadyAccepted](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [ProposalReadmitNotStale](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [ProposalStale](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [ProposalReadmitRequiresResubmission](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [ProposalActivationRequestInvalid](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [ProposalIntegrityError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [ProposalEvaluationIntegrityError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [ApprovalIntegrityError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [PrincipalIntegrityError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [SettlementIntegrityError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [SettlementEvidenceUnproven](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [ReplayCheckpointError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [ReadRefusalError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [WriteRefusalError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [ProjectionError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [ProjectionCoordinateError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [ProjectionFormatError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [ProjectionPublicationError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [ProjectionIntegrityError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [ApprovalRequirementUnmet](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [ApprovalSignerAfterBase](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [ProposalAlreadyAccepted](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [ProposalReadmitNotAuthor](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py), [ProposalWithdrawNotAuthor](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/errors.py).
 
-**`contracts.floor`** - [FloorEntry](src/cruxible_client/contracts/floor.py), [FloorManifest](src/cruxible_client/contracts/floor.py), [FloorHead](src/cruxible_client/contracts/floor.py), [FloorDeltaFile](src/cruxible_client/contracts/floor.py), [FloorDelta](src/cruxible_client/contracts/floor.py), [FloorApplyResult](src/cruxible_client/contracts/floor.py).
+**`contracts.floor`** - [FloorEntry](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/floor.py), [FloorManifest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/floor.py), [FloorHead](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/floor.py), [FloorDeltaFile](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/floor.py), [FloorDelta](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/floor.py), [FloorApplyResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/floor.py).
 
-**`contracts.text_display`** - the text `str()` and the CLI print for orient results, coordinates, write outcomes, landings, intents and vocabulary-file results: [render_orient](src/cruxible_client/contracts/text_display.py), [write_outcome_lines](src/cruxible_client/contracts/text_display.py), [landing_lines](src/cruxible_client/contracts/text_display.py), [render_intent](src/cruxible_client/contracts/text_display.py), [vocabulary_plan_lines](src/cruxible_client/contracts/text_display.py), [render_vocabulary_export](src/cruxible_client/contracts/text_display.py), [render_vocabulary_apply](src/cruxible_client/contracts/text_display.py). A query page prints the table `cruxible query` prints ([render_query_table](src/cruxible_client/authoring/compact_query.py)). A `next` page prints through [next_lines](src/cruxible_client/contracts/text_display.py) and a `get` card through [render_get](src/cruxible_client/contracts/get_text.py), the renderers `cruxible next` and `cruxible get` print with.
+**`contracts.text_display`** - the text `str()` and the CLI print for orient results, coordinates, write outcomes, landings, intents and vocabulary-file results: [render_orient](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/text_display.py), [write_outcome_lines](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/text_display.py), [landing_lines](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/text_display.py), [render_intent](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/text_display.py), [vocabulary_plan_lines](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/text_display.py), [render_vocabulary_export](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/text_display.py), [render_vocabulary_apply](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/text_display.py). A query page prints the table `cruxible query` prints ([render_query_table](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/authoring/compact_query.py)). A `next` page prints through [next_lines](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/text_display.py) and a `get` card through [render_get](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_text.py), the renderers `cruxible next` and `cruxible get` print with.
 
-**`contracts.get_display`** - [GetValueDisplay](src/cruxible_client/contracts/get_display.py).
+**`contracts.get_display`** - [GetValueDisplay](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_display.py).
 
-**`contracts.get_reads`** - [ByteRange](src/cruxible_client/contracts/get_reads.py), [GetRequest](src/cruxible_client/contracts/get_reads.py), [GetCoordinate](src/cruxible_client/contracts/get_reads.py), [GetContender](src/cruxible_client/contracts/get_reads.py), [GetClaimCard](src/cruxible_client/contracts/get_reads.py), [GetSubjectClaim](src/cruxible_client/contracts/get_reads.py), [GetSubjectCard](src/cruxible_client/contracts/get_reads.py), [GetEvidenceRule](src/cruxible_client/contracts/get_reads.py), [GetClaimTypeCard](src/cruxible_client/contracts/get_reads.py), [GetDocumentCard](src/cruxible_client/contracts/get_reads.py), [GetProcedureTrackRecord](src/cruxible_client/contracts/get_reads.py), [GetProcedureNode](src/cruxible_client/contracts/get_reads.py), [GetProcedureCard](src/cruxible_client/contracts/get_reads.py), [GetQueryParameter](src/cruxible_client/contracts/get_reads.py), [GetQueryCard](src/cruxible_client/contracts/get_reads.py), [GetCaptureContractCard](src/cruxible_client/contracts/get_reads.py), [GetTriggerCard](src/cruxible_client/contracts/get_reads.py), [GetProposalChange](src/cruxible_client/contracts/get_reads.py), [GetProposalRefusal](src/cruxible_client/contracts/get_reads.py), [GetProposalCard](src/cruxible_client/contracts/get_reads.py), [GetPrincipalCard](src/cruxible_client/contracts/get_reads.py), [GetApprovalPolicyCard](src/cruxible_client/contracts/get_reads.py), [GetProcedureRuntimePolicyCard](src/cruxible_client/contracts/get_reads.py), [GetProviderCard](src/cruxible_client/contracts/get_reads.py), [GetCaptureEvidence](src/cruxible_client/contracts/get_reads.py), [GetAttestationEvidence](src/cruxible_client/contracts/get_reads.py), [GetEvidence](src/cruxible_client/contracts/get_reads.py), [GetRevision](src/cruxible_client/contracts/get_reads.py), [GetHistory](src/cruxible_client/contracts/get_reads.py), [GetBody](src/cruxible_client/contracts/get_reads.py), [GetResult](src/cruxible_client/contracts/get_reads.py), [GetBatchRequest](src/cruxible_client/contracts/get_reads.py), [GetBatchResult](src/cruxible_client/contracts/get_reads.py), [Backlink](src/cruxible_client/contracts/get_reads.py), [GetBacklinks](src/cruxible_client/contracts/get_reads.py), [GetCapabilityCard](src/cruxible_client/contracts/get_reads.py), [GetContractCard](src/cruxible_client/contracts/get_reads.py), [GetNoteCard](src/cruxible_client/contracts/get_reads.py), [GetContractField](src/cruxible_client/contracts/get_reads.py), [GetSubjectKindCard](src/cruxible_client/contracts/get_reads.py), [GetChangeSetReason](src/cruxible_client/contracts/get_reads.py), [GetProposedReason](src/cruxible_client/contracts/get_reads.py), [GetDocumentLink](src/cruxible_client/contracts/get_reads.py), [GetFieldChanged](src/cruxible_client/contracts/get_reads.py), [GetFieldRebound](src/cruxible_client/contracts/get_reads.py), [GetFieldReobserved](src/cruxible_client/contracts/get_reads.py), [GetFieldRetired](src/cruxible_client/contracts/get_reads.py), [GetFieldStated](src/cruxible_client/contracts/get_reads.py), [GetGuidance](src/cruxible_client/contracts/get_reads.py), [GetIncoming](src/cruxible_client/contracts/get_reads.py), [GetEndPairs](src/cruxible_client/contracts/get_reads.py), [GetKindEnd](src/cruxible_client/contracts/get_reads.py), [GetPairEnd](src/cruxible_client/contracts/get_reads.py), [GetPairs](src/cruxible_client/contracts/get_reads.py), [GetIncomingClaim](src/cruxible_client/contracts/get_reads.py), [GetLineRuns](src/cruxible_client/contracts/get_reads.py), [GetPendingProposal](src/cruxible_client/contracts/get_reads.py), [GetNone](src/cruxible_client/contracts/get_reads.py), [GetSubjectHistory](src/cruxible_client/contracts/get_reads.py).
+**`contracts.get_reads`** - [ByteRange](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetCoordinate](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetContender](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetClaimCard](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetSubjectClaim](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetSubjectCard](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetEvidenceRule](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetClaimTypeCard](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetDocumentCard](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetProcedureTrackRecord](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetProcedureNode](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetProcedureCard](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetQueryParameter](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetQueryCard](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetCaptureContractCard](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetTriggerCard](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetProposalChange](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetProposalRefusal](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetProposalCard](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetPrincipalCard](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetApprovalPolicyCard](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetProcedureRuntimePolicyCard](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetProviderCard](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetCaptureEvidence](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetAttestationEvidence](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetEvidence](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetRevision](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetHistory](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetBody](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetBatchRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetBatchResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [Backlink](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetBacklinks](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetCapabilityCard](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetContractCard](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetNoteCard](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetContractField](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetSubjectKindCard](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetChangeSetReason](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetProposedReason](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetDocumentLink](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetFieldChanged](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetFieldRebound](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetFieldReobserved](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetFieldRetired](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetFieldStated](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetGuidance](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetIncoming](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetEndPairs](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetKindEnd](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetPairEnd](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetPairs](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetIncomingClaim](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetLineRuns](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetPendingProposal](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetNone](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py), [GetSubjectHistory](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/get_reads.py).
 
-**`contracts.governance`** - [ApprovalRequirement](src/cruxible_client/contracts/governance.py), [AcceptanceLawCoordinate](src/cruxible_client/contracts/governance.py).
+**`contracts.governance`** - [ApprovalRequirement](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/governance.py), [AcceptanceLawCoordinate](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/governance.py).
 
-**`contracts.kits`** - [KitArtifact](src/cruxible_client/contracts/kits.py), [KitProviderFile](src/cruxible_client/contracts/kits.py), [KitProvider](src/cruxible_client/contracts/kits.py), [KitProviderFileBytes](src/cruxible_client/contracts/kits.py), [KitProvenance](src/cruxible_client/contracts/kits.py), [KitManifest](src/cruxible_client/contracts/kits.py), [KitArtifactBytes](src/cruxible_client/contracts/kits.py), [KitBundle](src/cruxible_client/contracts/kits.py), [KitInstalledArtifact](src/cruxible_client/contracts/kits.py), [KitKeptDivergence](src/cruxible_client/contracts/kits.py), [KitReceipt](src/cruxible_client/contracts/kits.py), [KitBuildProvider](src/cruxible_client/contracts/kits.py), [KitBuildRequest](src/cruxible_client/contracts/kits.py), [KitBuildResult](src/cruxible_client/contracts/kits.py), [KitAddRequest](src/cruxible_client/contracts/kits.py), [KitRemoveRequest](src/cruxible_client/contracts/kits.py), [KitPathPlan](src/cruxible_client/contracts/kits.py), [KitProviderStep](src/cruxible_client/contracts/kits.py), [KitChangeResult](src/cruxible_client/contracts/kits.py), [KitProviderStatus](src/cruxible_client/contracts/kits.py), [InstalledKit](src/cruxible_client/contracts/kits.py), [KitStatus](src/cruxible_client/contracts/kits.py).
+**`contracts.kits`** - [KitArtifact](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/kits.py), [KitProviderFile](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/kits.py), [KitProvider](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/kits.py), [KitProviderFileBytes](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/kits.py), [KitProvenance](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/kits.py), [KitManifest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/kits.py), [KitArtifactBytes](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/kits.py), [KitBundle](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/kits.py), [KitInstalledArtifact](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/kits.py), [KitKeptDivergence](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/kits.py), [KitReceipt](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/kits.py), [KitBuildProvider](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/kits.py), [KitBuildRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/kits.py), [KitBuildResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/kits.py), [KitAddRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/kits.py), [KitRemoveRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/kits.py), [KitPathPlan](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/kits.py), [KitProviderStep](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/kits.py), [KitChangeResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/kits.py), [KitProviderStatus](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/kits.py), [InstalledKit](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/kits.py), [KitStatus](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/kits.py).
 
-**`contracts.laws`** - [InstalledAcceptanceLaw](src/cruxible_client/contracts/laws.py), [AcceptanceLawRegistry](src/cruxible_client/contracts/laws.py).
+**`contracts.laws`** - [InstalledAcceptanceLaw](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/laws.py), [AcceptanceLawRegistry](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/laws.py).
 
-**`contracts.ledger_mirror`** - [LedgerMirrorUrlInvalid](src/cruxible_client/contracts/ledger_mirror.py), [LedgerMirrorUnset](src/cruxible_client/contracts/ledger_mirror.py).
+**`contracts.ledger_mirror`** - [LedgerMirrorUrlInvalid](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/ledger_mirror.py), [LedgerMirrorUnset](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/ledger_mirror.py).
 
-**`contracts.line_dispatch`** - [LineEvaluateRequest](src/cruxible_client/contracts/line_dispatch.py), [LineTriggerVersion](src/cruxible_client/contracts/line_dispatch.py), [LineTriggerOccurrence](src/cruxible_client/contracts/line_dispatch.py), [LineEvaluateResult](src/cruxible_client/contracts/line_dispatch.py), [LineDispatchRequest](src/cruxible_client/contracts/line_dispatch.py), [LineEnablementPrincipal](src/cruxible_client/contracts/line_dispatch.py), [LineEnablement](src/cruxible_client/contracts/line_dispatch.py), [LineDispatchItem](src/cruxible_client/contracts/line_dispatch.py), [LineDispatchResult](src/cruxible_client/contracts/line_dispatch.py).
+**`contracts.line_dispatch`** - [LineEvaluateRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/line_dispatch.py), [LineTriggerVersion](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/line_dispatch.py), [LineTriggerOccurrence](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/line_dispatch.py), [LineEvaluateResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/line_dispatch.py), [LineDispatchRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/line_dispatch.py), [LineEnablementPrincipal](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/line_dispatch.py), [LineEnablement](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/line_dispatch.py), [LineDispatchItem](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/line_dispatch.py), [LineDispatchResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/line_dispatch.py).
 
-**`contracts.line_inbox`** - [InboxLinkProposal](src/cruxible_client/contracts/line_inbox.py), [InboxLinkSubject](src/cruxible_client/contracts/line_inbox.py), [InboxAcknowledged](src/cruxible_client/contracts/line_inbox.py), [InboxDismissed](src/cruxible_client/contracts/line_inbox.py), [InboxLinked](src/cruxible_client/contracts/line_inbox.py), [InboxSighting](src/cruxible_client/contracts/line_inbox.py), [InboxItemEnvelope](src/cruxible_client/contracts/line_inbox.py), [InboxListEntry](src/cruxible_client/contracts/line_inbox.py), [InboxList](src/cruxible_client/contracts/line_inbox.py), [InboxItem](src/cruxible_client/contracts/line_inbox.py), [InboxDismissRequest](src/cruxible_client/contracts/line_inbox.py), [InboxLinkRequest](src/cruxible_client/contracts/line_inbox.py), [InboxDispositionResult](src/cruxible_client/contracts/line_inbox.py), [InboxRow](src/cruxible_client/contracts/line_inbox.py), [InboxRows](src/cruxible_client/contracts/line_inbox.py).
+**`contracts.line_inbox`** - [InboxLinkProposal](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/line_inbox.py), [InboxLinkSubject](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/line_inbox.py), [InboxAcknowledged](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/line_inbox.py), [InboxDismissed](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/line_inbox.py), [InboxLinked](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/line_inbox.py), [InboxSighting](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/line_inbox.py), [InboxItemEnvelope](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/line_inbox.py), [InboxListEntry](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/line_inbox.py), [InboxList](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/line_inbox.py), [InboxItem](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/line_inbox.py), [InboxDismissRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/line_inbox.py), [InboxLinkRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/line_inbox.py), [InboxDispositionResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/line_inbox.py), [InboxRow](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/line_inbox.py), [InboxRows](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/line_inbox.py).
 
-**`contracts.merkle`** - [MerkleDomainFamily](src/cruxible_client/contracts/merkle.py), [MerkleNode](src/cruxible_client/contracts/merkle.py), [MerkleTree](src/cruxible_client/contracts/merkle.py).
+**`contracts.merkle`** - [MerkleDomainFamily](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/merkle.py), [MerkleNode](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/merkle.py), [MerkleTree](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/merkle.py).
 
-**`contracts.operational_reads`** - [LiveHead](src/cruxible_client/contracts/operational_reads.py), [LiveView](src/cruxible_client/contracts/operational_reads.py), [RunRow](src/cruxible_client/contracts/operational_reads.py), [GetLineEnablement](src/cruxible_client/contracts/operational_reads.py), [GetLineOccurrence](src/cruxible_client/contracts/operational_reads.py), [GetLineTrigger](src/cruxible_client/contracts/operational_reads.py), [GetLineCard](src/cruxible_client/contracts/operational_reads.py), [GetCaptureErasure](src/cruxible_client/contracts/operational_reads.py), [GetCaptureCard](src/cruxible_client/contracts/operational_reads.py), [GetPredictionWindow](src/cruxible_client/contracts/operational_reads.py), [GetResolutionContractCard](src/cruxible_client/contracts/operational_reads.py), [GetMandateCard](src/cruxible_client/contracts/operational_reads.py), [GetRunNode](src/cruxible_client/contracts/operational_reads.py), [GetRunCurrentNode](src/cruxible_client/contracts/operational_reads.py), [GetRunTrigger](src/cruxible_client/contracts/operational_reads.py), [GetPendingInput](src/cruxible_client/contracts/operational_reads.py), [GetRunOutcome](src/cruxible_client/contracts/operational_reads.py), [GetProcedureRunCard](src/cruxible_client/contracts/operational_reads.py), [OrientLine](src/cruxible_client/contracts/operational_reads.py), [OrientCapture](src/cruxible_client/contracts/operational_reads.py), [OrientCaptureContract](src/cruxible_client/contracts/operational_reads.py), [OrientPrediction](src/cruxible_client/contracts/operational_reads.py), [OrientMandate](src/cruxible_client/contracts/operational_reads.py), [GetCaptureDerivation](src/cruxible_client/contracts/operational_reads.py), [GetCaptureReducer](src/cruxible_client/contracts/operational_reads.py), [GetRunListMember](src/cruxible_client/contracts/operational_reads.py), [GetRunbookCard](src/cruxible_client/contracts/operational_reads.py), [GetRunbookStep](src/cruxible_client/contracts/operational_reads.py), [MandateConditionView](src/cruxible_client/contracts/operational_reads.py), [MandateScope](src/cruxible_client/contracts/operational_reads.py), [OrientRunbook](src/cruxible_client/contracts/operational_reads.py), [OrientSource](src/cruxible_client/contracts/operational_reads.py), [OrientSourceContract](src/cruxible_client/contracts/operational_reads.py), [OrientSourceLanding](src/cruxible_client/contracts/operational_reads.py).
+**`contracts.operational_reads`** - [LiveHead](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py), [LiveView](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py), [RunRow](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py), [GetLineEnablement](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py), [GetLineOccurrence](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py), [GetLineTrigger](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py), [GetLineCard](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py), [GetCaptureErasure](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py), [GetCaptureCard](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py), [GetPredictionWindow](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py), [GetResolutionContractCard](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py), [GetMandateCard](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py), [GetRunNode](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py), [GetRunCurrentNode](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py), [GetRunTrigger](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py), [GetPendingInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py), [GetRunOutcome](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py), [GetProcedureRunCard](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py), [OrientLine](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py), [OrientCapture](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py), [OrientCaptureContract](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py), [OrientPrediction](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py), [OrientMandate](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py), [GetCaptureDerivation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py), [GetCaptureReducer](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py), [GetRunListMember](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py), [GetRunbookCard](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py), [GetRunbookStep](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py), [MandateConditionView](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py), [MandateScope](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py), [OrientRunbook](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py), [OrientSource](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py), [OrientSourceContract](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py), [OrientSourceLanding](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/operational_reads.py).
 
-**`contracts.orient`** - [OrientYou](src/cruxible_client/contracts/orient.py), [OrientPredicate](src/cruxible_client/contracts/orient.py), [OrientKind](src/cruxible_client/contracts/orient.py), [OrientKindDetail](src/cruxible_client/contracts/orient.py), [OrientClaimCounts](src/cruxible_client/contracts/orient.py), [OrientArtifactCounts](src/cruxible_client/contracts/orient.py), [OrientQuery](src/cruxible_client/contracts/orient.py), [OrientDocument](src/cruxible_client/contracts/orient.py), [OrientProcedure](src/cruxible_client/contracts/orient.py), [OrientEnablements](src/cruxible_client/contracts/orient.py), [OrientAttention](src/cruxible_client/contracts/orient.py), [OrientFloor](src/cruxible_client/contracts/orient.py), [Head](src/cruxible_client/contracts/orient.py), [OrientResult](src/cruxible_client/contracts/orient.py), [OrientActivityCaptureErased](src/cruxible_client/contracts/orient.py), [OrientActivityCaptureLanded](src/cruxible_client/contracts/orient.py), [OrientActivityGenerationAccepted](src/cruxible_client/contracts/orient.py), [OrientActivityInboxDisposed](src/cruxible_client/contracts/orient.py), [OrientActivityInboxPosted](src/cruxible_client/contracts/orient.py), [OrientActivityLineStateChanged](src/cruxible_client/contracts/orient.py), [OrientActivityOccurrenceDue](src/cruxible_client/contracts/orient.py), [OrientActivityOccurrenceLapsed](src/cruxible_client/contracts/orient.py), [OrientActivityRecordUnavailable](src/cruxible_client/contracts/orient.py), [OrientActivityRunFinished](src/cruxible_client/contracts/orient.py), [OrientActivityRunStarted](src/cruxible_client/contracts/orient.py), [OrientGeneration](src/cruxible_client/contracts/orient.py), [OrientGraph](src/cruxible_client/contracts/orient.py), [OrientGraphEdge](src/cruxible_client/contracts/orient.py), [OrientGraphNode](src/cruxible_client/contracts/orient.py), [OrientGraphTotals](src/cruxible_client/contracts/orient.py), [OrientPin](src/cruxible_client/contracts/orient.py), [OrientOperation](src/cruxible_client/contracts/orient.py), [OrientKindSummary](src/cruxible_client/contracts/orient.py), [OrientCapability](src/cruxible_client/contracts/orient.py), [OrientContract](src/cruxible_client/contracts/orient.py), [OrientKindEnd](src/cruxible_client/contracts/orient.py), [OrientSubjectKind](src/cruxible_client/contracts/orient.py), [OrientVocabularyFile](src/cruxible_client/contracts/orient.py).
+**`contracts.orient`** - [OrientYou](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientPredicate](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientKind](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientKindDetail](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientClaimCounts](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientArtifactCounts](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientQuery](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientDocument](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientProcedure](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientEnablements](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientAttention](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientFloor](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [Head](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientActivityCaptureErased](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientActivityCaptureLanded](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientActivityGenerationAccepted](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientActivityInboxDisposed](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientActivityInboxPosted](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientActivityLineStateChanged](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientActivityOccurrenceDue](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientActivityOccurrenceLapsed](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientActivityRecordUnavailable](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientActivityRunFinished](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientActivityRunStarted](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientGeneration](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientGraph](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientGraphEdge](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientGraphNode](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientGraphTotals](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientPin](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientOperation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientKindSummary](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientCapability](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientContract](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientKindEnd](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientSubjectKind](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py), [OrientVocabularyFile](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/orient.py).
 
-**`contracts.persistent`** - [PersistentMap](src/cruxible_client/contracts/persistent.py), [MapMutation](src/cruxible_client/contracts/persistent.py).
+**`contracts.persistent`** - [PersistentMap](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/persistent.py), [MapMutation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/persistent.py).
 
-**`contracts.policies`** - [CorroborationRequirement](src/cruxible_client/contracts/policies.py), [FreezeRequirement](src/cruxible_client/contracts/policies.py), [ClaimAdmissionPolicy](src/cruxible_client/contracts/policies.py), [ClaimResolutionPolicy](src/cruxible_client/contracts/policies.py), [ClaimEvidenceAdmissionRule](src/cruxible_client/contracts/policies.py), [ClaimEvidenceAdmissionPolicy](src/cruxible_client/contracts/policies.py), [ClaimCorroborationResult](src/cruxible_client/contracts/policies.py), [ClaimAdmissionEvaluationAccount](src/cruxible_client/contracts/policies.py), [ClaimAdmissionCandidateContext](src/cruxible_client/contracts/policies.py), [ClaimAdmissionCandidateResult](src/cruxible_client/contracts/policies.py), [EvidenceAdmissionInput](src/cruxible_client/contracts/policies.py), [ClaimEvidenceAdmissionResult](src/cruxible_client/contracts/policies.py), [ClaimEvidenceAdmissionTrace](src/cruxible_client/contracts/policies.py), [ResolutionContender](src/cruxible_client/contracts/policies.py), [ClaimResolutionResult](src/cruxible_client/contracts/policies.py), [CaptureContractAdmission](src/cruxible_client/contracts/policies.py).
+**`contracts.policies`** - [CorroborationRequirement](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/policies.py), [FreezeRequirement](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/policies.py), [ClaimAdmissionPolicy](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/policies.py), [ClaimResolutionPolicy](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/policies.py), [ClaimEvidenceAdmissionRule](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/policies.py), [ClaimEvidenceAdmissionPolicy](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/policies.py), [ClaimCorroborationResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/policies.py), [ClaimAdmissionEvaluationAccount](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/policies.py), [ClaimAdmissionCandidateContext](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/policies.py), [ClaimAdmissionCandidateResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/policies.py), [EvidenceAdmissionInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/policies.py), [ClaimEvidenceAdmissionResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/policies.py), [ClaimEvidenceAdmissionTrace](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/policies.py), [ResolutionContender](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/policies.py), [ClaimResolutionResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/policies.py), [CaptureContractAdmission](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/policies.py).
 
-**`contracts.policy_rows`** - [PolicyInForce](src/cruxible_client/contracts/policy_rows.py).
+**`contracts.policy_rows`** - [PolicyInForce](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/policy_rows.py).
 
-**`contracts.predictions`** - [ResolutionContractInput](src/cruxible_client/contracts/predictions.py), [PredictRequest](src/cruxible_client/contracts/predictions.py), [PredictResult](src/cruxible_client/contracts/predictions.py), [ObservationSettlementEvidence](src/cruxible_client/contracts/predictions.py), [TerminalSettlementEvidence](src/cruxible_client/contracts/predictions.py), [SettleRequest](src/cruxible_client/contracts/predictions.py), [SettleResult](src/cruxible_client/contracts/predictions.py).
+**`contracts.predictions`** - [ResolutionContractInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/predictions.py), [PredictRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/predictions.py), [PredictResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/predictions.py), [ObservationSettlementEvidence](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/predictions.py), [TerminalSettlementEvidence](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/predictions.py), [SettleRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/predictions.py), [SettleResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/predictions.py).
 
-**`contracts.principals`** - [AuthoringRefusal](src/cruxible_client/contracts/principals.py), [PrincipalRegistrySnapshot](src/cruxible_client/contracts/principals.py).
+**`contracts.principals`** - [AuthoringRefusal](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/principals.py), [PrincipalRegistrySnapshot](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/principals.py).
 
-**`contracts.procedure_mandates`** - [ProcedureMandateError](src/cruxible_client/contracts/procedure_mandates.py), [AcceptedProcedureMandate](src/cruxible_client/contracts/procedure_mandates.py), [ProcedureMandateLawResult](src/cruxible_client/contracts/procedure_mandates.py), [ScopedClaimType](src/cruxible_client/contracts/procedure_mandates.py), [ProcedureMandateInvocation](src/cruxible_client/contracts/procedure_mandates.py), [ProcedureMandateEvaluation](src/cruxible_client/contracts/procedure_mandates.py), [MandateClaimScope](src/cruxible_client/contracts/procedure_mandates.py), [MandateCondition](src/cruxible_client/contracts/procedure_mandates.py), [ProcedureMandate](src/cruxible_client/contracts/procedure_mandates.py), [ProcedureMandateAny](src/cruxible_client/contracts/procedure_mandates.py).
+**`contracts.procedure_mandates`** - [ProcedureMandateError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedure_mandates.py), [AcceptedProcedureMandate](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedure_mandates.py), [ProcedureMandateLawResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedure_mandates.py), [ScopedClaimType](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedure_mandates.py), [ProcedureMandateInvocation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedure_mandates.py), [ProcedureMandateEvaluation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedure_mandates.py), [MandateClaimScope](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedure_mandates.py), [MandateCondition](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedure_mandates.py), [ProcedureMandate](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedure_mandates.py), [ProcedureMandateAny](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedure_mandates.py).
 
-**`contracts.procedure_runtime_policy`** - [ProcedureRuntimePolicyFormatError](src/cruxible_client/contracts/procedure_runtime_policy.py), [ProcedureRuntimePolicy](src/cruxible_client/contracts/procedure_runtime_policy.py).
+**`contracts.procedure_runtime_policy`** - [ProcedureRuntimePolicyFormatError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedure_runtime_policy.py), [ProcedureRuntimePolicy](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedure_runtime_policy.py).
 
-**`contracts.procedures.artifacts`** - [ProcedureFormatError](src/cruxible_client/contracts/procedures/artifacts.py), [ProcedureArtifact](src/cruxible_client/contracts/procedures/artifacts.py), [ProcedureNodeSupport](src/cruxible_client/contracts/procedures/artifacts.py), [AcceptedProcedure](src/cruxible_client/contracts/procedures/artifacts.py), [ProcedureLawResult](src/cruxible_client/contracts/procedures/artifacts.py).
+**`contracts.procedures.artifacts`** - [ProcedureFormatError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/artifacts.py), [ProcedureArtifact](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/artifacts.py), [ProcedureNodeSupport](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/artifacts.py), [AcceptedProcedure](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/artifacts.py), [ProcedureLawResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/artifacts.py).
 
-**`contracts.procedures.contracts`** - [ProcedureContractValidationError](src/cruxible_client/contracts/procedures/contracts.py), [ProcedureContractItemBudgetExceeded](src/cruxible_client/contracts/procedures/contracts.py), [ProcedureContractListObservation](src/cruxible_client/contracts/procedures/contracts.py), [ValidatedProcedureContract](src/cruxible_client/contracts/procedures/contracts.py), [AcceptedProcedureContractValidator](src/cruxible_client/contracts/procedures/contracts.py).
+**`contracts.procedures.contracts`** - [ProcedureContractValidationError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/contracts.py), [ProcedureContractItemBudgetExceeded](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/contracts.py), [ProcedureContractListObservation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/contracts.py), [ValidatedProcedureContract](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/contracts.py), [AcceptedProcedureContractValidator](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/contracts.py).
 
-**`contracts.procedures.graph`** - [ProcedureGraphFormatError](src/cruxible_client/contracts/procedures/graph.py), [ProcedureGraph](src/cruxible_client/contracts/procedures/graph.py), [ProcedureNodeDigests](src/cruxible_client/contracts/procedures/graph.py).
+**`contracts.procedures.graph`** - [ProcedureGraphFormatError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/graph.py), [ProcedureGraph](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/graph.py), [ProcedureNodeDigests](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/graph.py).
 
-**`contracts.procedures.line_specs`** - [LineSpecFormatError](src/cruxible_client/contracts/procedures/line_specs.py), [LineSpec](src/cruxible_client/contracts/procedures/line_specs.py), [AcceptedLineSpec](src/cruxible_client/contracts/procedures/line_specs.py), [LineSpecLawResult](src/cruxible_client/contracts/procedures/line_specs.py), [EphemeralLineSpec](src/cruxible_client/contracts/procedures/line_specs.py), [LineBudgets](src/cruxible_client/contracts/procedures/line_specs.py), [LineBudgetsInput](src/cruxible_client/contracts/procedures/line_specs.py), [BindingSide](src/cruxible_client/contracts/procedures/line_specs.py), [SlotBindingVerdict](src/cruxible_client/contracts/procedures/line_specs.py), [SlotNeed](src/cruxible_client/contracts/procedures/line_specs.py), [SlotCapabilityUnresolved](src/cruxible_client/contracts/procedures/line_specs.py).
+**`contracts.procedures.line_specs`** - [LineSpecFormatError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/line_specs.py), [LineSpec](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/line_specs.py), [AcceptedLineSpec](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/line_specs.py), [LineSpecLawResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/line_specs.py), [EphemeralLineSpec](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/line_specs.py), [LineBudgets](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/line_specs.py), [LineBudgetsInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/line_specs.py), [BindingSide](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/line_specs.py), [SlotBindingVerdict](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/line_specs.py), [SlotNeed](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/line_specs.py), [SlotCapabilityUnresolved](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/line_specs.py).
 
-**`contracts.procedures.measurements`** - [ProcedureMeasurementExpectation](src/cruxible_client/contracts/procedures/measurements.py), [AcceptedQueryProcedureMeasurement](src/cruxible_client/contracts/procedures/measurements.py), [ClaimAttestationProcedureMeasurement](src/cruxible_client/contracts/procedures/measurements.py), [ClaimStatementProcedureMeasurement](src/cruxible_client/contracts/procedures/measurements.py), [ProcedureMeasurementSituationShape](src/cruxible_client/contracts/procedures/measurements.py), [ProcedureMeasurementReviewTrigger](src/cruxible_client/contracts/procedures/measurements.py), [ProcedureMeasurementDeclaration](src/cruxible_client/contracts/procedures/measurements.py).
+**`contracts.procedures.measurements`** - [ProcedureMeasurementExpectation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/measurements.py), [AcceptedQueryProcedureMeasurement](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/measurements.py), [ClaimAttestationProcedureMeasurement](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/measurements.py), [ClaimStatementProcedureMeasurement](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/measurements.py), [ProcedureMeasurementSituationShape](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/measurements.py), [ProcedureMeasurementReviewTrigger](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/measurements.py), [ProcedureMeasurementDeclaration](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/measurements.py).
 
-**`contracts.procedures.pin_expectations`** - [PinExpectation](src/cruxible_client/contracts/procedures/pin_expectations.py).
+**`contracts.procedures.pin_expectations`** - [PinExpectation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/pin_expectations.py).
 
-**`contracts.procedures.readings`** - [ProcedureMeasurementEligibility](src/cruxible_client/contracts/procedures/readings.py), [ProcedureMeasurementResolutionSummary](src/cruxible_client/contracts/procedures/readings.py), [ProcedureReadingSummary](src/cruxible_client/contracts/procedures/readings.py), [ProcedureMeasurementRow](src/cruxible_client/contracts/procedures/readings.py), [ProcedureMeasureRequest](src/cruxible_client/contracts/procedures/readings.py), [ProcedureMeasureResult](src/cruxible_client/contracts/procedures/readings.py), [ProcedureMeasurementContractStatus](src/cruxible_client/contracts/procedures/readings.py), [ProcedureReadingsRequest](src/cruxible_client/contracts/procedures/readings.py), [ProcedureReadingsResult](src/cruxible_client/contracts/procedures/readings.py).
+**`contracts.procedures.readings`** - [ProcedureMeasurementEligibility](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/readings.py), [ProcedureMeasurementResolutionSummary](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/readings.py), [ProcedureReadingSummary](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/readings.py), [ProcedureMeasurementRow](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/readings.py), [ProcedureMeasureRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/readings.py), [ProcedureMeasureResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/readings.py), [ProcedureMeasurementContractStatus](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/readings.py), [ProcedureReadingsRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/readings.py), [ProcedureReadingsResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/readings.py).
 
-**`contracts.procedures.results`** - [ProcedureJournalCoordinate](src/cruxible_client/contracts/procedures/results.py), [ProcedureBudgetRefusalDetail](src/cruxible_client/contracts/procedures/results.py), [ProcedureAdmissionRefusal](src/cruxible_client/contracts/procedures/results.py), [ProcedureNodeRefusal](src/cruxible_client/contracts/procedures/results.py), [ProcedureOperationalFailure](src/cruxible_client/contracts/procedures/results.py), [ProcedureInternalFailure](src/cruxible_client/contracts/procedures/results.py), [ProcedureRunAttribution](src/cruxible_client/contracts/procedures/results.py), [ProcedureRunAttributionWithheld](src/cruxible_client/contracts/procedures/results.py), [ProcedureRunReceiptWithheld](src/cruxible_client/contracts/procedures/results.py), [ProcedureChildInvocation](src/cruxible_client/contracts/procedures/results.py), [ProcedureBudgetExceededDetail](src/cruxible_client/contracts/procedures/results.py), [ProcedureBudgetExhausted](src/cruxible_client/contracts/procedures/results.py), [ProcedureHaltTerminal](src/cruxible_client/contracts/procedures/results.py), [ProcedureBudgetBoundaryObservation](src/cruxible_client/contracts/procedures/results.py), [ProcedureRunBudgetObserved](src/cruxible_client/contracts/procedures/results.py), [ProcedureRunNodePinSet](src/cruxible_client/contracts/procedures/results.py), [ProcedureReplayInputProjection](src/cruxible_client/contracts/procedures/results.py), [ProcedureProviderBinding](src/cruxible_client/contracts/procedures/results.py), [ProcedureSelectionDecision](src/cruxible_client/contracts/procedures/results.py), [ProcedureAdmissionMaterialMember](src/cruxible_client/contracts/procedures/results.py), [ProcedureAdmissionMaterialManifest](src/cruxible_client/contracts/procedures/results.py), [ProcedureAcquisitionPlan](src/cruxible_client/contracts/procedures/results.py), [ProcedureSourceObservation](src/cruxible_client/contracts/procedures/results.py), [ProcedureSourceCaptureAssociation](src/cruxible_client/contracts/procedures/results.py), [ProcedureTerminalEgressChild](src/cruxible_client/contracts/procedures/results.py), [InboxPostTruncation](src/cruxible_client/contracts/procedures/results.py), [ProcedureTerminalEgress](src/cruxible_client/contracts/procedures/results.py), [ProcedureRunBudgetDeclared](src/cruxible_client/contracts/procedures/results.py), [ProcedureRunBudget](src/cruxible_client/contracts/procedures/results.py), [ProcedureRunReceipt](src/cruxible_client/contracts/procedures/results.py), [ProcedureFailureCause](src/cruxible_client/contracts/procedures/results.py), [LineOpenProposalOutcome](src/cruxible_client/contracts/procedures/results.py).
+**`contracts.procedures.results`** - [ProcedureJournalCoordinate](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/results.py), [ProcedureBudgetRefusalDetail](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/results.py), [ProcedureAdmissionRefusal](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/results.py), [ProcedureNodeRefusal](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/results.py), [ProcedureOperationalFailure](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/results.py), [ProcedureInternalFailure](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/results.py), [ProcedureRunAttribution](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/results.py), [ProcedureRunAttributionWithheld](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/results.py), [ProcedureRunReceiptWithheld](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/results.py), [ProcedureChildInvocation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/results.py), [ProcedureBudgetExceededDetail](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/results.py), [ProcedureBudgetExhausted](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/results.py), [ProcedureHaltTerminal](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/results.py), [ProcedureBudgetBoundaryObservation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/results.py), [ProcedureRunBudgetObserved](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/results.py), [ProcedureRunNodePinSet](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/results.py), [ProcedureReplayInputProjection](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/results.py), [ProcedureProviderBinding](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/results.py), [ProcedureSelectionDecision](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/results.py), [ProcedureAdmissionMaterialMember](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/results.py), [ProcedureAdmissionMaterialManifest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/results.py), [ProcedureAcquisitionPlan](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/results.py), [ProcedureSourceObservation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/results.py), [ProcedureSourceCaptureAssociation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/results.py), [ProcedureTerminalEgressChild](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/results.py), [InboxPostTruncation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/results.py), [ProcedureTerminalEgress](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/results.py), [ProcedureRunBudgetDeclared](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/results.py), [ProcedureRunBudget](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/results.py), [ProcedureRunReceipt](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/results.py), [ProcedureFailureCause](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/results.py), [LineOpenProposalOutcome](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/results.py).
 
-**`contracts.procedures.windows`** - [CaptureEventSelector](src/cruxible_client/contracts/procedures/windows.py), [TriggerEventReference](src/cruxible_client/contracts/procedures/windows.py), [FixedWindow](src/cruxible_client/contracts/procedures/windows.py), [CaptureEventWindow](src/cruxible_client/contracts/procedures/windows.py), [BoundObservationWindow](src/cruxible_client/contracts/procedures/windows.py), [LineTriggerBinding](src/cruxible_client/contracts/procedures/windows.py).
+**`contracts.procedures.windows`** - [CaptureEventSelector](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/windows.py), [TriggerEventReference](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/windows.py), [FixedWindow](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/windows.py), [CaptureEventWindow](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/windows.py), [BoundObservationWindow](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/windows.py), [LineTriggerBinding](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/windows.py).
 
-**`contracts.projection`** - [AcceptedProjectionCoordinate](src/cruxible_client/contracts/projection.py), [AcceptedCoordinate](src/cruxible_client/contracts/projection.py), [CandidateGenerationProjectionCoordinate](src/cruxible_client/contracts/projection.py).
+**`contracts.projection`** - [AcceptedProjectionCoordinate](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/projection.py), [AcceptedCoordinate](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/projection.py), [CandidateGenerationProjectionCoordinate](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/projection.py).
 
-**`contracts.projection_extensions`** - [ProjectionFactDeclaration](src/cruxible_client/contracts/projection_extensions.py), [ProjectionFact](src/cruxible_client/contracts/projection_extensions.py), [ProjectionExtensionRegistry](src/cruxible_client/contracts/projection_extensions.py).
+**`contracts.projection_extensions`** - [ProjectionFactDeclaration](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/projection_extensions.py), [ProjectionFact](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/projection_extensions.py), [ProjectionExtensionRegistry](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/projection_extensions.py).
 
-**`contracts.proposal_models`** - [AuthenticatedActor](src/cruxible_client/contracts/proposal_models.py), [ProposalReceiveLimits](src/cruxible_client/contracts/proposal_models.py), [ProposalAdmissionRequest](src/cruxible_client/contracts/proposal_models.py), [ProposalWithdrawalRecord](src/cruxible_client/contracts/proposal_models.py), [ProposalSettleSubmission](src/cruxible_client/contracts/proposal_models.py), [ProposalReadmissionLink](src/cruxible_client/contracts/proposal_models.py), [ProposalAdmissionRecord](src/cruxible_client/contracts/proposal_models.py), [ProposalEvaluationRecord](src/cruxible_client/contracts/proposal_models.py), [ProposalResult](src/cruxible_client/contracts/proposal_models.py), [ProposalPreviewEvaluation](src/cruxible_client/contracts/proposal_models.py), [ProposalPreview](src/cruxible_client/contracts/proposal_models.py), [ProposalTransportProtocol](src/cruxible_client/contracts/proposal_models.py), [ProposalItemReason](src/cruxible_client/contracts/proposal_models.py), [ProposalItemReasonLink](src/cruxible_client/contracts/proposal_models.py).
+**`contracts.proposal_models`** - [AuthenticatedActor](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/proposal_models.py), [ProposalReceiveLimits](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/proposal_models.py), [ProposalAdmissionRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/proposal_models.py), [ProposalWithdrawalRecord](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/proposal_models.py), [ProposalSettleSubmission](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/proposal_models.py), [ProposalReadmissionLink](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/proposal_models.py), [ProposalAdmissionRecord](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/proposal_models.py), [ProposalEvaluationRecord](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/proposal_models.py), [ProposalResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/proposal_models.py), [ProposalPreviewEvaluation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/proposal_models.py), [ProposalPreview](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/proposal_models.py), [ProposalTransportProtocol](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/proposal_models.py), [ProposalItemReason](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/proposal_models.py), [ProposalItemReasonLink](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/proposal_models.py).
 
-**`contracts.provider_execution`** - [ProviderSecretReference](src/cruxible_client/contracts/provider_execution.py), [ProviderSecretBindingIdentity](src/cruxible_client/contracts/provider_execution.py), [ProviderSecretReceiptReference](src/cruxible_client/contracts/provider_execution.py), [ProviderSecretResolutionPlan](src/cruxible_client/contracts/provider_execution.py), [ProviderBudgetTranslation](src/cruxible_client/contracts/provider_execution.py), [ProviderEgressObservation](src/cruxible_client/contracts/provider_execution.py), [VerifiedProviderBinding](src/cruxible_client/contracts/provider_execution.py), [ProviderExternalOccurrencePlan](src/cruxible_client/contracts/provider_execution.py), [ProviderInvocationOutcome](src/cruxible_client/contracts/provider_execution.py), [ProviderInvocationReceipt](src/cruxible_client/contracts/provider_execution.py), [ProviderInvocationOutputDigest](src/cruxible_client/contracts/provider_execution.py), [ProcedureDerivedSourceRequest](src/cruxible_client/contracts/provider_execution.py), [ProviderInvocationStarted](src/cruxible_client/contracts/provider_execution.py), [ProviderInvocationCompleted](src/cruxible_client/contracts/provider_execution.py).
+**`contracts.provider_execution`** - [ProviderSecretReference](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_execution.py), [ProviderSecretBindingIdentity](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_execution.py), [ProviderSecretReceiptReference](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_execution.py), [ProviderSecretResolutionPlan](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_execution.py), [ProviderBudgetTranslation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_execution.py), [ProviderEgressObservation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_execution.py), [VerifiedProviderBinding](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_execution.py), [ProviderExternalOccurrencePlan](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_execution.py), [ProviderInvocationOutcome](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_execution.py), [ProviderInvocationReceipt](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_execution.py), [ProviderInvocationOutputDigest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_execution.py), [ProcedureDerivedSourceRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_execution.py), [ProviderInvocationStarted](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_execution.py), [ProviderInvocationCompleted](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_execution.py).
 
-**`contracts.provider_installation`** - [ProviderWheelObject](src/cruxible_client/contracts/provider_installation.py), [ProviderInstallRequest](src/cruxible_client/contracts/provider_installation.py), [ProviderOperationReadiness](src/cruxible_client/contracts/provider_installation.py), [ProviderInstallResult](src/cruxible_client/contracts/provider_installation.py), [ProviderPackageSummary](src/cruxible_client/contracts/provider_installation.py), [InstalledProvider](src/cruxible_client/contracts/provider_installation.py), [ProviderCatalog](src/cruxible_client/contracts/provider_installation.py).
+**`contracts.provider_installation`** - [ProviderWheelObject](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_installation.py), [ProviderInstallRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_installation.py), [ProviderOperationReadiness](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_installation.py), [ProviderInstallResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_installation.py), [ProviderPackageSummary](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_installation.py), [InstalledProvider](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_installation.py), [ProviderCatalog](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_installation.py).
 
-**`contracts.providers`** - [ProviderFormatError](src/cruxible_client/contracts/providers.py), [ProviderSigningKey](src/cruxible_client/contracts/providers.py), [ProviderV1](src/cruxible_client/contracts/providers.py), [ProviderDistributionRef](src/cruxible_client/contracts/providers.py), [ProviderImplementationManifest](src/cruxible_client/contracts/providers.py), [ProviderRuntimeManifest](src/cruxible_client/contracts/providers.py), [ProviderDistributionPin](src/cruxible_client/contracts/providers.py), [ProviderLocalDistributionPin](src/cruxible_client/contracts/providers.py), [ProviderImageProvenance](src/cruxible_client/contracts/providers.py), [ProviderContainerBackendPin](src/cruxible_client/contracts/providers.py), [ProviderLocalEnvBackendPin](src/cruxible_client/contracts/providers.py), [ProviderRuntimeArtifactPayloadV1](src/cruxible_client/contracts/providers.py), [ProviderRuntimeArtifactPayload](src/cruxible_client/contracts/providers.py), [ProviderLocalMaterializationReference](src/cruxible_client/contracts/providers.py), [ProviderContainerMaterializationReference](src/cruxible_client/contracts/providers.py), [ProviderImplementationRecord](src/cruxible_client/contracts/providers.py), [ProviderV2](src/cruxible_client/contracts/providers.py), [Provider](src/cruxible_client/contracts/providers.py), [AcceptedProvider](src/cruxible_client/contracts/providers.py), [ProviderLawResult](src/cruxible_client/contracts/providers.py), [ProviderBuild](src/cruxible_client/contracts/providers.py), [ProviderBuildName](src/cruxible_client/contracts/providers.py).
+**`contracts.providers`** - [ProviderFormatError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/providers.py), [ProviderSigningKey](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/providers.py), [ProviderV1](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/providers.py), [ProviderDistributionRef](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/providers.py), [ProviderImplementationManifest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/providers.py), [ProviderRuntimeManifest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/providers.py), [ProviderDistributionPin](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/providers.py), [ProviderLocalDistributionPin](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/providers.py), [ProviderImageProvenance](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/providers.py), [ProviderContainerBackendPin](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/providers.py), [ProviderLocalEnvBackendPin](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/providers.py), [ProviderRuntimeArtifactPayloadV1](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/providers.py), [ProviderRuntimeArtifactPayload](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/providers.py), [ProviderLocalMaterializationReference](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/providers.py), [ProviderContainerMaterializationReference](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/providers.py), [ProviderImplementationRecord](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/providers.py), [ProviderV2](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/providers.py), [Provider](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/providers.py), [AcceptedProvider](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/providers.py), [ProviderLawResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/providers.py), [ProviderBuild](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/providers.py), [ProviderBuildName](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/providers.py).
 
-**`contracts.query.definitions`** - [QueryDefinitionFormatError](src/cruxible_client/contracts/query/definitions.py), [QueryEvaluationPolicy](src/cruxible_client/contracts/query/definitions.py), [QueryDefinition](src/cruxible_client/contracts/query/definitions.py), [QueryDefinitionSpec](src/cruxible_client/contracts/query/definitions.py), [AcceptedQueryDefinition](src/cruxible_client/contracts/query/definitions.py), [QueryDefinitionLawResult](src/cruxible_client/contracts/query/definitions.py).
+**`contracts.query.definitions`** - [QueryDefinitionFormatError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/definitions.py), [QueryEvaluationPolicy](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/definitions.py), [QueryDefinition](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/definitions.py), [QueryDefinitionSpec](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/definitions.py), [AcceptedQueryDefinition](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/definitions.py), [QueryDefinitionLawResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/definitions.py).
 
-**`contracts.query.grammar`** - [QueryReferenceInventory](src/cruxible_client/contracts/query/grammar.py), [QueryLiteralRef](src/cruxible_client/contracts/query/grammar.py), [QueryParameterRef](src/cruxible_client/contracts/query/grammar.py), [QueryClaimValueRef](src/cruxible_client/contracts/query/grammar.py), [QuerySubjectFieldRef](src/cruxible_client/contracts/query/grammar.py), [QueryEvaluationTimeRef](src/cruxible_client/contracts/query/grammar.py), [QueryComparisonFilter](src/cruxible_client/contracts/query/grammar.py), [QueryMembershipFilter](src/cruxible_client/contracts/query/grammar.py), [QueryClaimPresenceFilter](src/cruxible_client/contracts/query/grammar.py), [QueryConjunctionFilter](src/cruxible_client/contracts/query/grammar.py), [QueryDisjunctionFilter](src/cruxible_client/contracts/query/grammar.py), [QueryNegationFilter](src/cruxible_client/contracts/query/grammar.py), [QueryParameterDeclaration](src/cruxible_client/contracts/query/grammar.py), [QueryEntry](src/cruxible_client/contracts/query/grammar.py), [QueryArtifactsEntry](src/cruxible_client/contracts/query/grammar.py), [QueryTraversalStep](src/cruxible_client/contracts/query/grammar.py), [QueryOrdering](src/cruxible_client/contracts/query/grammar.py), [QueryProjectionField](src/cruxible_client/contracts/query/grammar.py), [QueryProjection](src/cruxible_client/contracts/query/grammar.py), [QueryInclude](src/cruxible_client/contracts/query/grammar.py), [QueryBudgets](src/cruxible_client/contracts/query/grammar.py), [QueryClaimFieldRef](src/cruxible_client/contracts/query/grammar.py), [QueryDiscriminatorMissingError](src/cruxible_client/contracts/query/grammar.py), [QueryPairPart](src/cruxible_client/contracts/query/grammar.py), [QueryPairStep](src/cruxible_client/contracts/query/grammar.py).
+**`contracts.query.grammar`** - [QueryReferenceInventory](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/grammar.py), [QueryLiteralRef](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/grammar.py), [QueryParameterRef](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/grammar.py), [QueryClaimValueRef](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/grammar.py), [QuerySubjectFieldRef](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/grammar.py), [QueryEvaluationTimeRef](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/grammar.py), [QueryComparisonFilter](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/grammar.py), [QueryMembershipFilter](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/grammar.py), [QueryClaimPresenceFilter](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/grammar.py), [QueryConjunctionFilter](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/grammar.py), [QueryDisjunctionFilter](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/grammar.py), [QueryNegationFilter](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/grammar.py), [QueryParameterDeclaration](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/grammar.py), [QueryEntry](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/grammar.py), [QueryArtifactsEntry](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/grammar.py), [QueryTraversalStep](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/grammar.py), [QueryOrdering](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/grammar.py), [QueryProjectionField](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/grammar.py), [QueryProjection](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/grammar.py), [QueryInclude](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/grammar.py), [QueryBudgets](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/grammar.py), [QueryClaimFieldRef](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/grammar.py), [QueryDiscriminatorMissingError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/grammar.py), [QueryPairPart](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/grammar.py), [QueryPairStep](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/grammar.py).
 
-**`contracts.query.parameters`** - [QueryParameters](src/cruxible_client/contracts/query/parameters.py).
+**`contracts.query.parameters`** - [QueryParameters](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/parameters.py).
 
-**`contracts.query.results`** - [QueryArtifactDefinition](src/cruxible_client/contracts/query/results.py), [QueryClaimVisibility](src/cruxible_client/contracts/query/results.py), [QueryConflict](src/cruxible_client/contracts/query/results.py), [QueryRefusal](src/cruxible_client/contracts/query/results.py), [QueryRowBinding](src/cruxible_client/contracts/query/results.py), [QueryProjectedField](src/cruxible_client/contracts/query/results.py), [QueryProjectedFields](src/cruxible_client/contracts/query/results.py), [QueryIncludeItem](src/cruxible_client/contracts/query/results.py), [QueryIncludeResult](src/cruxible_client/contracts/query/results.py), [QueryResultRow](src/cruxible_client/contracts/query/results.py), [QueryTruncation](src/cruxible_client/contracts/query/results.py), [QueryVerdictExclusion](src/cruxible_client/contracts/query/results.py), [QueryVerdictVisibility](src/cruxible_client/contracts/query/results.py), [QueryParameterBinding](src/cruxible_client/contracts/query/results.py), [ClaimQueryResult](src/cruxible_client/contracts/query/results.py), [QueryExecutionReceipt](src/cruxible_client/contracts/query/results.py).
+**`contracts.query.results`** - [QueryArtifactDefinition](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/results.py), [QueryClaimVisibility](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/results.py), [QueryConflict](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/results.py), [QueryRefusal](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/results.py), [QueryRowBinding](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/results.py), [QueryProjectedField](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/results.py), [QueryProjectedFields](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/results.py), [QueryIncludeItem](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/results.py), [QueryIncludeResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/results.py), [QueryResultRow](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/results.py), [QueryTruncation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/results.py), [QueryVerdictExclusion](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/results.py), [QueryVerdictVisibility](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/results.py), [QueryParameterBinding](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/results.py), [ClaimQueryResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/results.py), [QueryExecutionReceipt](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/results.py).
 
-**`contracts.query.values`** - [QueryTypedValue](src/cruxible_client/contracts/query/values.py).
+**`contracts.query.values`** - [QueryTypedValue](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/values.py).
 
-**`contracts.read_values`** - [WholeValueRead](src/cruxible_client/contracts/read_values.py), [TruncatedText](src/cruxible_client/contracts/read_values.py), [ShownObject](src/cruxible_client/contracts/read_values.py), [ClaimLine](src/cruxible_client/contracts/read_values.py).
+**`contracts.read_values`** - [WholeValueRead](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/read_values.py), [TruncatedText](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/read_values.py), [ShownObject](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/read_values.py), [ClaimLine](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/read_values.py).
 
-**`contracts.records`** - [Record](src/cruxible_client/contracts/records.py), [RecordConstructor](src/cruxible_client/contracts/records.py).
+**`contracts.records`** - [Record](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/records.py), [RecordConstructor](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/records.py).
 
-**`contracts.repairs`** - [RepairOperation](src/cruxible_client/contracts/repairs.py), [HandEditInstruction](src/cruxible_client/contracts/repairs.py), [HandEditRepair](src/cruxible_client/contracts/repairs.py), [ServedRepairEnvelope](src/cruxible_client/contracts/repairs.py).
+**`contracts.repairs`** - [RepairOperation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/repairs.py), [HandEditInstruction](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/repairs.py), [HandEditRepair](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/repairs.py), [ServedRepairEnvelope](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/repairs.py).
 
-**`contracts.resolution_contracts`** - [ClaimVersionReference](src/cruxible_client/contracts/resolution_contracts.py), [ResolutionContract](src/cruxible_client/contracts/resolution_contracts.py), [ResolutionContractReference](src/cruxible_client/contracts/resolution_contracts.py), [InvestigationBinding](src/cruxible_client/contracts/resolution_contracts.py), [ResolutionContractsRequest](src/cruxible_client/contracts/resolution_contracts.py), [ResolutionContractView](src/cruxible_client/contracts/resolution_contracts.py), [ResolutionContractsResult](src/cruxible_client/contracts/resolution_contracts.py).
+**`contracts.resolution_contracts`** - [ClaimVersionReference](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/resolution_contracts.py), [ResolutionContract](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/resolution_contracts.py), [ResolutionContractReference](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/resolution_contracts.py), [InvestigationBinding](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/resolution_contracts.py), [ResolutionContractsRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/resolution_contracts.py), [ResolutionContractView](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/resolution_contracts.py), [ResolutionContractsResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/resolution_contracts.py).
 
-**`contracts.resolution_rules`** - [PredictionEqualityRule](src/cruxible_client/contracts/resolution_rules.py), [PredictionThresholdRule](src/cruxible_client/contracts/resolution_rules.py), [PredictionPresenceRule](src/cruxible_client/contracts/resolution_rules.py), [PredictionObservationSelector](src/cruxible_client/contracts/resolution_rules.py).
+**`contracts.resolution_rules`** - [PredictionEqualityRule](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/resolution_rules.py), [PredictionThresholdRule](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/resolution_rules.py), [PredictionPresenceRule](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/resolution_rules.py), [PredictionObservationSelector](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/resolution_rules.py).
 
-**`contracts.runtime_credentials`** - [RuntimeCredentialMintStatement](src/cruxible_client/contracts/runtime_credentials.py), [RuntimeCredentialPrincipalProof](src/cruxible_client/contracts/runtime_credentials.py).
+**`contracts.runtime_credentials`** - [RuntimeCredentialMintStatement](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/runtime_credentials.py), [RuntimeCredentialPrincipalProof](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/runtime_credentials.py).
 
-**`contracts.semantic`** - [SemanticSelector](src/cruxible_client/contracts/semantic.py), [SemanticAddress](src/cruxible_client/contracts/semantic.py), [ContentSpan](src/cruxible_client/contracts/semantic.py), [SourceMapping](src/cruxible_client/contracts/semantic.py).
+**`contracts.semantic`** - [SemanticSelector](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/semantic.py), [SemanticAddress](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/semantic.py), [ContentSpan](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/semantic.py), [SourceMapping](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/semantic.py).
 
-**`contracts.file_catalog`** - [FileCatalogEntry](src/cruxible_client/contracts/file_catalog.py), [ProcedureProjectionCatalogEntry](src/cruxible_client/contracts/file_catalog.py), [FileCatalog](src/cruxible_client/contracts/file_catalog.py), [ResolvedFileInput](src/cruxible_client/contracts/file_catalog.py), [CompiledFileDocument](src/cruxible_client/contracts/file_catalog.py), [FileCompilationManifest](src/cruxible_client/contracts/file_catalog.py), [FileCompilationBundle](src/cruxible_client/contracts/file_catalog.py), [FileAlignment](src/cruxible_client/contracts/file_catalog.py), [FileCatalogRenameRequired](src/cruxible_client/contracts/file_catalog.py).
+**`contracts.file_catalog`** - [FileCatalogEntry](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/file_catalog.py), [ProcedureProjectionCatalogEntry](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/file_catalog.py), [FileCatalog](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/file_catalog.py), [ResolvedFileInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/file_catalog.py), [CompiledFileDocument](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/file_catalog.py), [FileCompilationManifest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/file_catalog.py), [FileCompilationBundle](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/file_catalog.py), [FileAlignment](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/file_catalog.py), [FileCatalogRenameRequired](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/file_catalog.py).
 
-**`contracts.source_references`** - [ProvisionalSemanticReadCoordinate](src/cruxible_client/contracts/source_references.py), [CandidateGenerationReadCoordinate](src/cruxible_client/contracts/source_references.py), [LedgerSourceReference](src/cruxible_client/contracts/source_references.py), [CasSourceReference](src/cruxible_client/contracts/source_references.py), [ExternalSourceReference](src/cruxible_client/contracts/source_references.py), [SourceSchemaRegistry](src/cruxible_client/contracts/source_references.py), [EvidenceCommitment](src/cruxible_client/contracts/source_references.py), [CoverageDescriptor](src/cruxible_client/contracts/source_references.py), [SourceHandle](src/cruxible_client/contracts/source_references.py), [BodyAccessResult](src/cruxible_client/contracts/source_references.py), [SourceDereferenceResult](src/cruxible_client/contracts/source_references.py), [OpenSourceRequest](src/cruxible_client/contracts/source_references.py).
+**`contracts.source_references`** - [ProvisionalSemanticReadCoordinate](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/source_references.py), [CandidateGenerationReadCoordinate](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/source_references.py), [LedgerSourceReference](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/source_references.py), [CasSourceReference](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/source_references.py), [ExternalSourceReference](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/source_references.py), [SourceSchemaRegistry](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/source_references.py), [EvidenceCommitment](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/source_references.py), [CoverageDescriptor](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/source_references.py), [SourceHandle](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/source_references.py), [BodyAccessResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/source_references.py), [SourceDereferenceResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/source_references.py), [OpenSourceRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/source_references.py).
 
-**`contracts.subjects`** - [SubjectShell](src/cruxible_client/contracts/subjects.py), [AcceptedSubject](src/cruxible_client/contracts/subjects.py), [SubjectLawResult](src/cruxible_client/contracts/subjects.py), [SubjectAssignment](src/cruxible_client/contracts/subjects.py).
+**`contracts.subjects`** - [SubjectShell](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/subjects.py), [AcceptedSubject](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/subjects.py), [SubjectLawResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/subjects.py), [SubjectAssignment](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/subjects.py).
 
-**`contracts.triggers`** - [TriggerFormatError](src/cruxible_client/contracts/triggers.py), [CadenceSchedule](src/cruxible_client/contracts/triggers.py), [CronSchedule](src/cruxible_client/contracts/triggers.py), [CaptureLandingSchedule](src/cruxible_client/contracts/triggers.py), [WindowCloseSchedule](src/cruxible_client/contracts/triggers.py), [GenerationAcceptedSchedule](src/cruxible_client/contracts/triggers.py), [NoTriggerInput](src/cruxible_client/contracts/triggers.py), [CaptureEventInput](src/cruxible_client/contracts/triggers.py), [InternalActionSpec](src/cruxible_client/contracts/triggers.py), [LineTarget](src/cruxible_client/contracts/triggers.py), [ActionTarget](src/cruxible_client/contracts/triggers.py), [Trigger](src/cruxible_client/contracts/triggers.py), [AcceptedTrigger](src/cruxible_client/contracts/triggers.py), [TriggerLawResult](src/cruxible_client/contracts/triggers.py), [RunbookTarget](src/cruxible_client/contracts/triggers.py).
+**`contracts.triggers`** - [TriggerFormatError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/triggers.py), [CadenceSchedule](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/triggers.py), [CronSchedule](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/triggers.py), [CaptureLandingSchedule](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/triggers.py), [WindowCloseSchedule](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/triggers.py), [GenerationAcceptedSchedule](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/triggers.py), [NoTriggerInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/triggers.py), [CaptureEventInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/triggers.py), [InternalActionSpec](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/triggers.py), [LineTarget](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/triggers.py), [ActionTarget](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/triggers.py), [Trigger](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/triggers.py), [AcceptedTrigger](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/triggers.py), [TriggerLawResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/triggers.py), [RunbookTarget](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/triggers.py).
 
-**`contracts.types`** - [StrictModel](src/cruxible_client/contracts/types.py), [PrincipalRecord](src/cruxible_client/contracts/types.py), [TrustRoot](src/cruxible_client/contracts/types.py), [StorageLayout](src/cruxible_client/contracts/types.py), [CompilerCoordinate](src/cruxible_client/contracts/types.py), [GenesisCoordinate](src/cruxible_client/contracts/types.py), [GenerationDescriptor](src/cruxible_client/contracts/types.py), [AuthorityMatrix](src/cruxible_client/contracts/types.py), [Decommission](src/cruxible_client/contracts/types.py), [Descriptor](src/cruxible_client/contracts/types.py), [PrincipalInspection](src/cruxible_client/contracts/types.py), [Inspection](src/cruxible_client/contracts/types.py).
+**`contracts.types`** - [StrictModel](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/types.py), [PrincipalRecord](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/types.py), [TrustRoot](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/types.py), [StorageLayout](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/types.py), [CompilerCoordinate](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/types.py), [GenesisCoordinate](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/types.py), [GenerationDescriptor](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/types.py), [AuthorityMatrix](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/types.py), [Decommission](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/types.py), [Descriptor](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/types.py), [PrincipalInspection](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/types.py), [Inspection](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/types.py).
 
-**`contracts.workspace_advertisement`** - [WorkspaceAdvertisement](src/cruxible_client/contracts/workspace_advertisement.py).
+**`contracts.workspace_advertisement`** - [WorkspaceAdvertisement](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/workspace_advertisement.py).
 
-**`contracts.workspace_file`** - [WorkspaceFileSourceRequest](src/cruxible_client/contracts/workspace_file.py), [SourceReadReceipt](src/cruxible_client/contracts/workspace_file.py), [ExecutedWorkspaceFileSourceRequestV2](src/cruxible_client/contracts/workspace_file.py), [WorkspaceReadProblem](src/cruxible_client/contracts/workspace_file.py), [WorkspaceBindingDigestAuthored](src/cruxible_client/contracts/workspace_file.py), [WorkspaceFileGlobRequestV1](src/cruxible_client/contracts/workspace_file.py), [WorkspaceFileRequest](src/cruxible_client/contracts/workspace_file.py), [WorkspaceFileSourceRequestV2](src/cruxible_client/contracts/workspace_file.py), [WorkspaceFilesRequest](src/cruxible_client/contracts/workspace_file.py), [WorkspaceReadShape](src/cruxible_client/contracts/workspace_file.py), [WorkspaceReadShapeRefused](src/cruxible_client/contracts/workspace_file.py).
+**`contracts.workspace_file`** - [WorkspaceFileSourceRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/workspace_file.py), [SourceReadReceipt](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/workspace_file.py), [ExecutedWorkspaceFileSourceRequestV2](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/workspace_file.py), [WorkspaceReadProblem](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/workspace_file.py), [WorkspaceBindingDigestAuthored](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/workspace_file.py), [WorkspaceFileGlobRequestV1](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/workspace_file.py), [WorkspaceFileRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/workspace_file.py), [WorkspaceFileSourceRequestV2](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/workspace_file.py), [WorkspaceFilesRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/workspace_file.py), [WorkspaceReadShape](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/workspace_file.py), [WorkspaceReadShapeRefused](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/workspace_file.py).
 
-**`contracts.workspace_layout`** - [WorkspaceError](src/cruxible_client/contracts/workspace_layout.py), [WorkspaceDirectoryConflict](src/cruxible_client/contracts/workspace_layout.py).
+**`contracts.workspace_layout`** - [WorkspaceError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/workspace_layout.py), [WorkspaceDirectoryConflict](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/workspace_layout.py).
 
-**`contracts.write`** - [SelfEvidence](src/cruxible_client/contracts/write.py), [CaptureEvidence](src/cruxible_client/contracts/write.py), [ContractEvidence](src/cruxible_client/contracts/write.py), [FileEvidence](src/cruxible_client/contracts/write.py), [SlotRef](src/cruxible_client/contracts/write.py), [SetChange](src/cruxible_client/contracts/write.py), [AddChange](src/cruxible_client/contracts/write.py), [RetireChange](src/cruxible_client/contracts/write.py), [SetRequest](src/cruxible_client/contracts/write.py), [RetireRequest](src/cruxible_client/contracts/write.py), [WriteRequest](src/cruxible_client/contracts/write.py), [ChangeOutcome](src/cruxible_client/contracts/write.py), [WriteProposalRef](src/cruxible_client/contracts/write.py), [ApprovalNeeded](src/cruxible_client/contracts/write.py), [VerdictNotSupportedWarning](src/cruxible_client/contracts/write.py), [NewerCaptureNotCitableWarning](src/cruxible_client/contracts/write.py), [CitationsRetainedWarning](src/cruxible_client/contracts/write.py), [WriteRefusal](src/cruxible_client/contracts/write.py), [WriteOutcome](src/cruxible_client/contracts/write.py), [DocConfirmationOutcome](src/cruxible_client/contracts/write.py), [AboutChange](src/cruxible_client/contracts/write.py), [AppendSection](src/cruxible_client/contracts/write.py), [DocEditObservation](src/cruxible_client/contracts/write.py), [DocOutcome](src/cruxible_client/contracts/write.py), [ReplaceSection](src/cruxible_client/contracts/write.py), [SectionEvidence](src/cruxible_client/contracts/write.py), [CataloguedFile](src/cruxible_client/contracts/write.py), [CreateChange](src/cruxible_client/contracts/write.py), [CreateKeyPart](src/cruxible_client/contracts/write.py), [CreatedSubject](src/cruxible_client/contracts/write.py), [NoneValue](src/cruxible_client/contracts/write.py), [RebindChange](src/cruxible_client/contracts/write.py).
+**`contracts.write`** - [SelfEvidence](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py), [CaptureEvidence](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py), [ContractEvidence](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py), [FileEvidence](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py), [SlotRef](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py), [SetChange](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py), [AddChange](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py), [RetireChange](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py), [SetRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py), [RetireRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py), [WriteRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py), [ChangeOutcome](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py), [WriteProposalRef](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py), [ApprovalNeeded](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py), [VerdictNotSupportedWarning](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py), [NewerCaptureNotCitableWarning](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py), [CitationsRetainedWarning](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py), [WriteRefusal](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py), [WriteOutcome](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py), [DocConfirmationOutcome](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py), [AboutChange](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py), [AppendSection](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py), [DocEditObservation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py), [DocOutcome](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py), [ReplaceSection](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py), [SectionEvidence](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py), [CataloguedFile](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py), [CreateChange](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py), [CreateKeyPart](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py), [CreatedSubject](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py), [NoneValue](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py), [RebindChange](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/write.py).
 
-**`contracts.actions`** - [ActionRunRequest](src/cruxible_client/contracts/actions.py), [ActionRunOutcome](src/cruxible_client/contracts/actions.py), [ActionRunResult](src/cruxible_client/contracts/actions.py).
+**`contracts.actions`** - [ActionRunRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/actions.py), [ActionRunOutcome](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/actions.py), [ActionRunResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/actions.py).
 
-**`contracts.attestation_evidence`** - [ClaimAttestationEvidenceRequest](src/cruxible_client/contracts/attestation_evidence.py), [ClaimAttestationEvidenceResult](src/cruxible_client/contracts/attestation_evidence.py).
+**`contracts.attestation_evidence`** - [ClaimAttestationEvidenceRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/attestation_evidence.py), [ClaimAttestationEvidenceResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/attestation_evidence.py).
 
-**`contracts.authoring_landing`** - [AuthoringLanded](src/cruxible_client/contracts/authoring_landing.py), [AuthoringProposed](src/cruxible_client/contracts/authoring_landing.py), [AuthoringRefused](src/cruxible_client/contracts/authoring_landing.py).
+**`contracts.authoring_landing`** - [AuthoringLanded](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring_landing.py), [AuthoringProposed](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring_landing.py), [AuthoringRefused](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/authoring_landing.py).
 
-**`contracts.backlinks`** - [BacklinksRequest](src/cruxible_client/contracts/backlinks.py), [BacklinksResult](src/cruxible_client/contracts/backlinks.py).
+**`contracts.backlinks`** - [BacklinksRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/backlinks.py), [BacklinksResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/backlinks.py).
 
-**`contracts.canonical_forms`** - [CanonicalFormDidNotConverge](src/cruxible_client/contracts/canonical_forms.py).
+**`contracts.canonical_forms`** - [CanonicalFormDidNotConverge](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/canonical_forms.py).
 
-**`contracts.capabilities`** - [CapabilityFormatError](src/cruxible_client/contracts/capabilities.py), [CapabilityRef](src/cruxible_client/contracts/capabilities.py), [Capability](src/cruxible_client/contracts/capabilities.py), [CapabilitySlot](src/cruxible_client/contracts/capabilities.py).
+**`contracts.capabilities`** - [CapabilityFormatError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/capabilities.py), [CapabilityRef](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/capabilities.py), [Capability](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/capabilities.py), [CapabilitySlot](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/capabilities.py).
 
-**`contracts.capability_fit`** - [Fits](src/cruxible_client/contracts/capability_fit.py), [Unfit](src/cruxible_client/contracts/capability_fit.py), [EffectUnequal](src/cruxible_client/contracts/capability_fit.py), [TruncationUnfit](src/cruxible_client/contracts/capability_fit.py), [FitUnresolved](src/cruxible_client/contracts/capability_fit.py).
+**`contracts.capability_fit`** - [Fits](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/capability_fit.py), [Unfit](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/capability_fit.py), [EffectUnequal](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/capability_fit.py), [TruncationUnfit](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/capability_fit.py), [FitUnresolved](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/capability_fit.py).
 
-**`contracts.capture_contract_inputs`** - [CaptureContractInputRecord](src/cruxible_client/contracts/capture_contract_inputs.py).
+**`contracts.capture_contract_inputs`** - [CaptureContractInputRecord](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/capture_contract_inputs.py).
 
-**`contracts.capture_layouts`** - [LayoutRecordSet](src/cruxible_client/contracts/capture_layouts.py), [CaptureLayout](src/cruxible_client/contracts/capture_layouts.py), [DeclaredCaptureKind](src/cruxible_client/contracts/capture_layouts.py), [LayoutGap](src/cruxible_client/contracts/capture_layouts.py).
+**`contracts.capture_layouts`** - [LayoutRecordSet](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/capture_layouts.py), [CaptureLayout](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/capture_layouts.py), [DeclaredCaptureKind](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/capture_layouts.py), [LayoutGap](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/capture_layouts.py).
 
-**`contracts.claim_evidence`** - [ExtractedBasis](src/cruxible_client/contracts/claim_evidence.py), [CaptureBasis](src/cruxible_client/contracts/claim_evidence.py), [DerivedBasis](src/cruxible_client/contracts/claim_evidence.py), [MeasuredBasis](src/cruxible_client/contracts/claim_evidence.py), [CompleteWhenResult](src/cruxible_client/contracts/claim_evidence.py), [AbsenceWitness](src/cruxible_client/contracts/claim_evidence.py), [ClaimEvidenceReceipt](src/cruxible_client/contracts/claim_evidence.py), [ClaimsDiagnostic](src/cruxible_client/contracts/claim_evidence.py), [CompletenessReason](src/cruxible_client/contracts/claim_evidence.py), [RunCompleteness](src/cruxible_client/contracts/claim_evidence.py).
+**`contracts.claim_evidence`** - [ExtractedBasis](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_evidence.py), [CaptureBasis](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_evidence.py), [DerivedBasis](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_evidence.py), [MeasuredBasis](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_evidence.py), [CompleteWhenResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_evidence.py), [AbsenceWitness](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_evidence.py), [ClaimEvidenceReceipt](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_evidence.py), [ClaimsDiagnostic](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_evidence.py), [CompletenessReason](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_evidence.py), [RunCompleteness](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_evidence.py).
 
-**`contracts.claim_type_inputs`** - [ClaimTypeInputValidationError](src/cruxible_client/contracts/claim_type_inputs.py), [ClaimEvidenceFreshnessInput](src/cruxible_client/contracts/claim_type_inputs.py), [ClaimTypeMemberDescriptionInput](src/cruxible_client/contracts/claim_type_inputs.py), [ClaimInverseInput](src/cruxible_client/contracts/claim_type_inputs.py), [ClaimTypeInputRecord](src/cruxible_client/contracts/claim_type_inputs.py), [ClaimTypeInputIncomplete](src/cruxible_client/contracts/claim_type_inputs.py), [ClaimTypeEvidenceRulesRequired](src/cruxible_client/contracts/claim_type_inputs.py), [ClaimTypeInputReferenceError](src/cruxible_client/contracts/claim_type_inputs.py), [ClaimTypeMemberDescriptionsStale](src/cruxible_client/contracts/claim_type_inputs.py), [ClaimTypeDefaultRoleNotPermitted](src/cruxible_client/contracts/claim_type_inputs.py), [ClaimTypeSourcesRetired](src/cruxible_client/contracts/claim_type_inputs.py), [ClaimTypeFamilyRuleNotAuthored](src/cruxible_client/contracts/claim_type_inputs.py), [ClaimTypePerFileEvidenceRule](src/cruxible_client/contracts/claim_type_inputs.py).
+**`contracts.claim_type_inputs`** - [ClaimTypeInputValidationError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_type_inputs.py), [ClaimEvidenceFreshnessInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_type_inputs.py), [ClaimTypeMemberDescriptionInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_type_inputs.py), [ClaimInverseInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_type_inputs.py), [ClaimTypeInputRecord](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_type_inputs.py), [ClaimTypeInputIncomplete](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_type_inputs.py), [ClaimTypeEvidenceRulesRequired](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_type_inputs.py), [ClaimTypeInputReferenceError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_type_inputs.py), [ClaimTypeMemberDescriptionsStale](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_type_inputs.py), [ClaimTypeDefaultRoleNotPermitted](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_type_inputs.py), [ClaimTypeSourcesRetired](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_type_inputs.py), [ClaimTypeFamilyRuleNotAuthored](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_type_inputs.py), [ClaimTypePerFileEvidenceRule](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/claim_type_inputs.py).
 
-**`contracts.compiler_upgrade_landing`** - [CompilerUpgradeLanded](src/cruxible_client/contracts/compiler_upgrade_landing.py), [CompilerUpgradeProposed](src/cruxible_client/contracts/compiler_upgrade_landing.py), [CompilerUpgradeSigningKey](src/cruxible_client/contracts/compiler_upgrade_landing.py), [CompilerUpgradeResult](src/cruxible_client/contracts/compiler_upgrade_landing.py).
+**`contracts.compiler_upgrade_landing`** - [CompilerUpgradeLanded](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/compiler_upgrade_landing.py), [CompilerUpgradeProposed](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/compiler_upgrade_landing.py), [CompilerUpgradeSigningKey](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/compiler_upgrade_landing.py), [CompilerUpgradeResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/compiler_upgrade_landing.py).
 
-**`contracts.content_memo`** - [FrozenDict](src/cruxible_client/contracts/content_memo.py), [FrozenList](src/cruxible_client/contracts/content_memo.py), [ParseMemo](src/cruxible_client/contracts/content_memo.py), [ValueMemo](src/cruxible_client/contracts/content_memo.py).
+**`contracts.content_memo`** - [FrozenDict](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/content_memo.py), [FrozenList](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/content_memo.py), [ParseMemo](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/content_memo.py), [ValueMemo](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/content_memo.py).
 
-**`contracts.doc_sections`** - [DocSectionError](src/cruxible_client/contracts/doc_sections.py), [DocSection](src/cruxible_client/contracts/doc_sections.py), [SectionDocument](src/cruxible_client/contracts/doc_sections.py), [SectionEdit](src/cruxible_client/contracts/doc_sections.py).
+**`contracts.doc_sections`** - [DocSectionError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/doc_sections.py), [DocSection](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/doc_sections.py), [SectionDocument](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/doc_sections.py), [SectionEdit](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/doc_sections.py).
 
-**`contracts.duplicates`** - [DuplicatesAuditRequest](src/cruxible_client/contracts/duplicates.py), [DuplicateSubject](src/cruxible_client/contracts/duplicates.py), [DuplicateSubjectGroup](src/cruxible_client/contracts/duplicates.py), [DuplicateKeyGroup](src/cruxible_client/contracts/duplicates.py), [DuplicateValue](src/cruxible_client/contracts/duplicates.py), [DuplicateValueGroup](src/cruxible_client/contracts/duplicates.py), [DuplicatesAuditScanned](src/cruxible_client/contracts/duplicates.py), [DuplicatesAuditResult](src/cruxible_client/contracts/duplicates.py).
+**`contracts.duplicates`** - [DuplicatesAuditRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/duplicates.py), [DuplicateSubject](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/duplicates.py), [DuplicateSubjectGroup](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/duplicates.py), [DuplicateKeyGroup](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/duplicates.py), [DuplicateValue](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/duplicates.py), [DuplicateValueGroup](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/duplicates.py), [DuplicatesAuditScanned](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/duplicates.py), [DuplicatesAuditResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/duplicates.py).
 
-**`contracts.floor_inventory`** - [FloorInventory](src/cruxible_client/contracts/floor_inventory.py), [FloorManifestState](src/cruxible_client/contracts/floor_inventory.py).
+**`contracts.floor_inventory`** - [FloorInventory](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/floor_inventory.py), [FloorManifestState](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/floor_inventory.py).
 
-**`contracts.identity_normalizers`** - [KeyNormalizationRefused](src/cruxible_client/contracts/identity_normalizers.py), [NoneNormalizer](src/cruxible_client/contracts/identity_normalizers.py), [LowercaseNormalizer](src/cruxible_client/contracts/identity_normalizers.py), [Pep503Normalizer](src/cruxible_client/contracts/identity_normalizers.py), [PurlTypeNormalizer](src/cruxible_client/contracts/identity_normalizers.py), [PurlTypeRule](src/cruxible_client/contracts/identity_normalizers.py), [PurlIdentity](src/cruxible_client/contracts/identity_normalizers.py).
+**`contracts.identity_normalizers`** - [KeyNormalizationRefused](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/identity_normalizers.py), [NoneNormalizer](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/identity_normalizers.py), [LowercaseNormalizer](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/identity_normalizers.py), [Pep503Normalizer](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/identity_normalizers.py), [PurlTypeNormalizer](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/identity_normalizers.py), [PurlTypeRule](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/identity_normalizers.py), [PurlIdentity](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/identity_normalizers.py).
 
-**`contracts.kit_requires`** - [KitRequirement](src/cruxible_client/contracts/kit_requires.py).
+**`contracts.kit_requires`** - [KitRequirement](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/kit_requires.py).
 
-**`contracts.law_problems`** - [LawProblem](src/cruxible_client/contracts/law_problems.py).
+**`contracts.law_problems`** - [LawProblem](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/law_problems.py).
 
-**`contracts.mandate_scope`** - [MandateChangeScope](src/cruxible_client/contracts/mandate_scope.py), [MandateChanges](src/cruxible_client/contracts/mandate_scope.py), [MandateValueCondition](src/cruxible_client/contracts/mandate_scope.py), [SettleScopeGap](src/cruxible_client/contracts/mandate_scope.py).
+**`contracts.mandate_scope`** - [MandateChangeScope](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/mandate_scope.py), [MandateChanges](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/mandate_scope.py), [MandateValueCondition](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/mandate_scope.py), [SettleScopeGap](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/mandate_scope.py).
 
-**`contracts.notes`** - [NoteFormatError](src/cruxible_client/contracts/notes.py), [Note](src/cruxible_client/contracts/notes.py), [AcceptedNote](src/cruxible_client/contracts/notes.py), [NoteLawResult](src/cruxible_client/contracts/notes.py).
+**`contracts.notes`** - [NoteFormatError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/notes.py), [Note](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/notes.py), [AcceptedNote](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/notes.py), [NoteLawResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/notes.py).
 
-**`contracts.procedures.acquisition_rules`** - [LineAcquisitionRule](src/cruxible_client/contracts/procedures/acquisition_rules.py), [AcquisitionRule](src/cruxible_client/contracts/procedures/acquisition_rules.py), [AcquisitionInputDecision](src/cruxible_client/contracts/procedures/acquisition_rules.py).
+**`contracts.procedures.acquisition_rules`** - [LineAcquisitionRule](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/acquisition_rules.py), [AcquisitionRule](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/acquisition_rules.py), [AcquisitionInputDecision](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/acquisition_rules.py).
 
-**`contracts.procedures.authored`** - [ReadStep](src/cruxible_client/contracts/procedures/authored.py), [CallStep](src/cruxible_client/contracts/procedures/authored.py), [ProjectStep](src/cruxible_client/contracts/procedures/authored.py), [ShapeFieldSpec](src/cruxible_client/contracts/procedures/authored.py), [ShapeSpec](src/cruxible_client/contracts/procedures/authored.py), [FilterSpec](src/cruxible_client/contracts/procedures/authored.py), [JoinSpec](src/cruxible_client/contracts/procedures/authored.py), [AggregateSpec](src/cruxible_client/contracts/procedures/authored.py), [DedupeSpec](src/cruxible_client/contracts/procedures/authored.py), [UnionSpec](src/cruxible_client/contracts/procedures/authored.py), [DeriveCaseSpec](src/cruxible_client/contracts/procedures/authored.py), [DeriveSpec](src/cruxible_client/contracts/procedures/authored.py), [TransformStep](src/cruxible_client/contracts/procedures/authored.py), [AbortDetail](src/cruxible_client/contracts/procedures/authored.py), [AbortAction](src/cruxible_client/contracts/procedures/authored.py), [HaltAction](src/cruxible_client/contracts/procedures/authored.py), [GotoAction](src/cruxible_client/contracts/procedures/authored.py), [GuardStep](src/cruxible_client/contracts/procedures/authored.py), [InboxStep](src/cruxible_client/contracts/procedures/authored.py), [ClaimsSubjectSpec](src/cruxible_client/contracts/procedures/authored.py), [ClaimTemplateSpec](src/cruxible_client/contracts/procedures/authored.py), [ClaimsExpectBySpec](src/cruxible_client/contracts/procedures/authored.py), [ClaimsStep](src/cruxible_client/contracts/procedures/authored.py), [EmitStep](src/cruxible_client/contracts/procedures/authored.py), [InvokeStep](src/cruxible_client/contracts/procedures/authored.py), [SelectStep](src/cruxible_client/contracts/procedures/authored.py), [RepeatCall](src/cruxible_client/contracts/procedures/authored.py), [RepeatTransform](src/cruxible_client/contracts/procedures/authored.py), [RepeatStep](src/cruxible_client/contracts/procedures/authored.py), [HaltStep](src/cruxible_client/contracts/procedures/authored.py), [ProcedureLimits](src/cruxible_client/contracts/procedures/authored.py), [ReturnFrom](src/cruxible_client/contracts/procedures/authored.py), [ReturnFields](src/cruxible_client/contracts/procedures/authored.py), [ProcedureSpec](src/cruxible_client/contracts/procedures/authored.py), [ProcedureSpecError](src/cruxible_client/contracts/procedures/authored.py).
+**`contracts.procedures.authored`** - [ReadStep](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [CallStep](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [ProjectStep](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [ShapeFieldSpec](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [ShapeSpec](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [FilterSpec](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [JoinSpec](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [AggregateSpec](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [DedupeSpec](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [UnionSpec](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [DeriveCaseSpec](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [DeriveSpec](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [TransformStep](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [AbortDetail](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [AbortAction](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [HaltAction](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [GotoAction](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [GuardStep](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [InboxStep](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [ClaimsSubjectSpec](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [ClaimTemplateSpec](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [ClaimsExpectBySpec](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [ClaimsStep](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [EmitStep](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [InvokeStep](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [SelectStep](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [RepeatCall](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [RepeatTransform](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [RepeatStep](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [HaltStep](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [ProcedureLimits](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [ReturnFrom](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [ReturnFields](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [ProcedureSpec](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py), [ProcedureSpecError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored.py).
 
-**`contracts.procedures.authored_base`** - [StepOptions](src/cruxible_client/contracts/procedures/authored_base.py).
+**`contracts.procedures.authored_base`** - [StepOptions](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/authored_base.py).
 
-**`contracts.procedures.capture_outputs`** - [CaptureOutputDescriptor](src/cruxible_client/contracts/procedures/capture_outputs.py), [TriggerTargetRefused](src/cruxible_client/contracts/procedures/capture_outputs.py).
+**`contracts.procedures.capture_outputs`** - [CaptureOutputDescriptor](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/capture_outputs.py), [TriggerTargetRefused](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/capture_outputs.py).
 
-**`contracts.procedures.claims`** - [ClaimsSubject](src/cruxible_client/contracts/procedures/claims.py), [ClaimsExpectByEnd](src/cruxible_client/contracts/procedures/claims.py), [ClaimTemplate](src/cruxible_client/contracts/procedures/claims.py), [ClaimsNode](src/cruxible_client/contracts/procedures/claims.py).
+**`contracts.procedures.claims`** - [ClaimsSubject](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/claims.py), [ClaimsExpectByEnd](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/claims.py), [ClaimTemplate](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/claims.py), [ClaimsNode](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/claims.py).
 
-**`contracts.procedures.decompile`** - [ProcedureNotDecompilable](src/cruxible_client/contracts/procedures/decompile.py).
+**`contracts.procedures.decompile`** - [ProcedureNotDecompilable](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/decompile.py).
 
-**`contracts.procedures.dispositions`** - [ProcedureResolutionDispositionRequest](src/cruxible_client/contracts/procedures/dispositions.py), [ResolutionDispositionSummary](src/cruxible_client/contracts/procedures/dispositions.py), [ProcedureResolutionDispositionResult](src/cruxible_client/contracts/procedures/dispositions.py), [ProcedureMeasurementReview](src/cruxible_client/contracts/procedures/dispositions.py).
+**`contracts.procedures.dispositions`** - [ProcedureResolutionDispositionRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/dispositions.py), [ResolutionDispositionSummary](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/dispositions.py), [ProcedureResolutionDispositionResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/dispositions.py), [ProcedureMeasurementReview](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/dispositions.py).
 
-**`contracts.procedures.extract`** - [ExtractField](src/cruxible_client/contracts/procedures/extract.py), [CompleteWhen](src/cruxible_client/contracts/procedures/extract.py), [ExtractNode](src/cruxible_client/contracts/procedures/extract.py).
+**`contracts.procedures.extract`** - [ExtractField](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/extract.py), [CompleteWhen](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/extract.py), [ExtractNode](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/extract.py).
 
-**`contracts.procedures.layout_extract`** - [LayoutExtractRefused](src/cruxible_client/contracts/procedures/layout_extract.py), [KeyTypeOverride](src/cruxible_client/contracts/procedures/layout_extract.py), [LayoutExtractNode](src/cruxible_client/contracts/procedures/layout_extract.py), [LayoutExtractStep](src/cruxible_client/contracts/procedures/layout_extract.py).
+**`contracts.procedures.layout_extract`** - [LayoutExtractRefused](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/layout_extract.py), [KeyTypeOverride](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/layout_extract.py), [LayoutExtractNode](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/layout_extract.py), [LayoutExtractStep](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/layout_extract.py).
 
-**`contracts.procedures.models`** - [ProcedureBudget](src/cruxible_client/contracts/procedures/models.py), [ProcedureHardCaps](src/cruxible_client/contracts/procedures/models.py), [ProcedureDefinition](src/cruxible_client/contracts/procedures/models.py).
+**`contracts.procedures.models`** - [ProcedureBudget](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/models.py), [ProcedureHardCaps](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/models.py), [ProcedureDefinition](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/models.py).
 
-**`contracts.procedures.node_summary`** - [ExtractCompleteWhen](src/cruxible_client/contracts/procedures/node_summary.py), [ExtractRunSummary](src/cruxible_client/contracts/procedures/node_summary.py), [TransformRunSummary](src/cruxible_client/contracts/procedures/node_summary.py), [ReadRunSummary](src/cruxible_client/contracts/procedures/node_summary.py), [CallRunSummary](src/cruxible_client/contracts/procedures/node_summary.py), [GuardOperand](src/cruxible_client/contracts/procedures/node_summary.py), [GuardRunSummary](src/cruxible_client/contracts/procedures/node_summary.py), [ClaimsRunSummary](src/cruxible_client/contracts/procedures/node_summary.py), [EgressRunSummary](src/cruxible_client/contracts/procedures/node_summary.py), [HaltRunSummary](src/cruxible_client/contracts/procedures/node_summary.py), [RepeatRunSummary](src/cruxible_client/contracts/procedures/node_summary.py), [RunRefusalCount](src/cruxible_client/contracts/procedures/node_summary.py), [RunCounts](src/cruxible_client/contracts/procedures/node_summary.py).
+**`contracts.procedures.node_summary`** - [ExtractCompleteWhen](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/node_summary.py), [ExtractRunSummary](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/node_summary.py), [TransformRunSummary](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/node_summary.py), [ReadRunSummary](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/node_summary.py), [CallRunSummary](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/node_summary.py), [GuardOperand](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/node_summary.py), [GuardRunSummary](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/node_summary.py), [ClaimsRunSummary](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/node_summary.py), [EgressRunSummary](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/node_summary.py), [HaltRunSummary](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/node_summary.py), [RepeatRunSummary](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/node_summary.py), [RunRefusalCount](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/node_summary.py), [RunCounts](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/node_summary.py).
 
-**`contracts.procedures.nodes`** - [ReadNode](src/cruxible_client/contracts/procedures/nodes.py), [CallNode](src/cruxible_client/contracts/procedures/nodes.py), [ShapeField](src/cruxible_client/contracts/procedures/nodes.py), [TransformShapeSpec](src/cruxible_client/contracts/procedures/nodes.py), [TransformFilterSpec](src/cruxible_client/contracts/procedures/nodes.py), [TransformJoinSpec](src/cruxible_client/contracts/procedures/nodes.py), [TransformAggregateSpec](src/cruxible_client/contracts/procedures/nodes.py), [TransformDedupeSpec](src/cruxible_client/contracts/procedures/nodes.py), [TransformUnionSpec](src/cruxible_client/contracts/procedures/nodes.py), [DeriveCase](src/cruxible_client/contracts/procedures/nodes.py), [TransformDeriveSpec](src/cruxible_client/contracts/procedures/nodes.py), [TransformNode](src/cruxible_client/contracts/procedures/nodes.py), [GuardNode](src/cruxible_client/contracts/procedures/nodes.py), [ProjectNode](src/cruxible_client/contracts/procedures/nodes.py), [RepeatBodyNode](src/cruxible_client/contracts/procedures/nodes.py), [RepeatNode](src/cruxible_client/contracts/procedures/nodes.py), [CaptureEgressNode](src/cruxible_client/contracts/procedures/nodes.py), [InboxEgressNode](src/cruxible_client/contracts/procedures/nodes.py), [HaltNode](src/cruxible_client/contracts/procedures/nodes.py), [RetiredNodeKind](src/cruxible_client/contracts/procedures/nodes.py), [SelectNode](src/cruxible_client/contracts/procedures/nodes.py), [InvokeNode](src/cruxible_client/contracts/procedures/nodes.py).
+**`contracts.procedures.nodes`** - [ReadNode](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/nodes.py), [CallNode](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/nodes.py), [ShapeField](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/nodes.py), [TransformShapeSpec](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/nodes.py), [TransformFilterSpec](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/nodes.py), [TransformJoinSpec](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/nodes.py), [TransformAggregateSpec](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/nodes.py), [TransformDedupeSpec](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/nodes.py), [TransformUnionSpec](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/nodes.py), [DeriveCase](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/nodes.py), [TransformDeriveSpec](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/nodes.py), [TransformNode](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/nodes.py), [GuardNode](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/nodes.py), [ProjectNode](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/nodes.py), [RepeatBodyNode](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/nodes.py), [RepeatNode](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/nodes.py), [CaptureEgressNode](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/nodes.py), [InboxEgressNode](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/nodes.py), [HaltNode](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/nodes.py), [RetiredNodeKind](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/nodes.py), [SelectNode](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/nodes.py), [InvokeNode](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/nodes.py).
 
-**`contracts.procedures.reads`** - [ProcedureReadCeiling](src/cruxible_client/contracts/procedures/reads.py).
+**`contracts.procedures.reads`** - [ProcedureReadCeiling](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/procedures/reads.py).
 
-**`contracts.proposal_summary`** - [ReviewSummaryValue](src/cruxible_client/contracts/proposal_summary.py), [ReviewSummaryCounts](src/cruxible_client/contracts/proposal_summary.py), [ReviewSummaryRow](src/cruxible_client/contracts/proposal_summary.py), [ReviewSummaryGroup](src/cruxible_client/contracts/proposal_summary.py), [ReviewGuidance](src/cruxible_client/contracts/proposal_summary.py), [ProposalReviewSummary](src/cruxible_client/contracts/proposal_summary.py).
+**`contracts.proposal_summary`** - [ReviewSummaryValue](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/proposal_summary.py), [ReviewSummaryCounts](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/proposal_summary.py), [ReviewSummaryRow](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/proposal_summary.py), [ReviewSummaryGroup](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/proposal_summary.py), [ReviewGuidance](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/proposal_summary.py), [ProposalReviewSummary](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/proposal_summary.py).
 
-**`contracts.provider_operations`** - [OperationRefusal](src/cruxible_client/contracts/provider_operations.py), [OperationSignature](src/cruxible_client/contracts/provider_operations.py), [LineBinding](src/cruxible_client/contracts/provider_operations.py), [OperationValueRefused](src/cruxible_client/contracts/provider_operations.py), [OperationItemBudgetExceeded](src/cruxible_client/contracts/provider_operations.py).
+**`contracts.provider_operations`** - [OperationRefusal](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_operations.py), [OperationSignature](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_operations.py), [LineBinding](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_operations.py), [OperationValueRefused](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_operations.py), [OperationItemBudgetExceeded](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_operations.py).
 
-**`contracts.provider_registration`** - [RegistrationResource](src/cruxible_client/contracts/provider_registration.py), [RegistrationRuntimeRequirement](src/cruxible_client/contracts/provider_registration.py), [OperationSource](src/cruxible_client/contracts/provider_registration.py), [DeclaredOperation](src/cruxible_client/contracts/provider_registration.py), [BuiltAgainstCapability](src/cruxible_client/contracts/provider_registration.py), [BuiltAgainstCaptureKind](src/cruxible_client/contracts/provider_registration.py), [ProviderDeclares](src/cruxible_client/contracts/provider_registration.py), [PackageRegistration](src/cruxible_client/contracts/provider_registration.py).
+**`contracts.provider_registration`** - [RegistrationResource](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_registration.py), [RegistrationRuntimeRequirement](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_registration.py), [OperationSource](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_registration.py), [DeclaredOperation](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_registration.py), [BuiltAgainstCapability](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_registration.py), [BuiltAgainstCaptureKind](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_registration.py), [ProviderDeclares](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_registration.py), [PackageRegistration](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/provider_registration.py).
 
-**`contracts.public_names`** - [NamePair](src/cruxible_client/contracts/public_names.py), [PublicNameMap](src/cruxible_client/contracts/public_names.py).
+**`contracts.public_names`** - [NamePair](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/public_names.py), [PublicNameMap](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/public_names.py).
 
-**`contracts.query.authored`** - [QueryMaximumInput](src/cruxible_client/contracts/query/authored.py), [QueryOrderInput](src/cruxible_client/contracts/query/authored.py), [QuerySpecInput](src/cruxible_client/contracts/query/authored.py), [QuerySpecError](src/cruxible_client/contracts/query/authored.py), [FilterOperand](src/cruxible_client/contracts/query/authored.py), [FilterExpression](src/cruxible_client/contracts/query/authored.py), [QuerySpecResolver](src/cruxible_client/contracts/query/authored.py).
+**`contracts.query.authored`** - [QueryMaximumInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/authored.py), [QueryOrderInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/authored.py), [QuerySpecInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/authored.py), [QuerySpecError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/authored.py), [FilterOperand](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/authored.py), [FilterExpression](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/authored.py), [QuerySpecResolver](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/query/authored.py).
 
-**`contracts.recompilation`** - [RecompiledMemberChange](src/cruxible_client/contracts/recompilation.py), [ProposalRecompiled](src/cruxible_client/contracts/recompilation.py).
+**`contracts.recompilation`** - [RecompiledMemberChange](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/recompilation.py), [ProposalRecompiled](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/recompilation.py).
 
-**`contracts.refs`** - [Ref](src/cruxible_client/contracts/refs.py).
+**`contracts.refs`** - [Ref](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/refs.py).
 
-**`contracts.refusal_receipts`** - [RefusedClaim](src/cruxible_client/contracts/refusal_receipts.py), [PriorRefusalReceipt](src/cruxible_client/contracts/refusal_receipts.py), [PriorRefusalCoverage](src/cruxible_client/contracts/refusal_receipts.py).
+**`contracts.refusal_receipts`** - [RefusedClaim](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/refusal_receipts.py), [PriorRefusalReceipt](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/refusal_receipts.py), [PriorRefusalCoverage](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/refusal_receipts.py).
 
-**`contracts.runbooks`** - [RunbookFormatError](src/cruxible_client/contracts/runbooks.py), [Runbook](src/cruxible_client/contracts/runbooks.py), [AcceptedRunbook](src/cruxible_client/contracts/runbooks.py), [RunbookLineState](src/cruxible_client/contracts/runbooks.py), [RunbookLawResult](src/cruxible_client/contracts/runbooks.py), [RunbookStepOutcome](src/cruxible_client/contracts/runbooks.py), [RunbookRunResult](src/cruxible_client/contracts/runbooks.py), [RunbookRunRequest](src/cruxible_client/contracts/runbooks.py), [RunbookPreviewRead](src/cruxible_client/contracts/runbooks.py), [RunbookPreviewWrite](src/cruxible_client/contracts/runbooks.py), [RunbookPreviewCall](src/cruxible_client/contracts/runbooks.py), [RunbookPreviewInputLimits](src/cruxible_client/contracts/runbooks.py), [RunbookPreviewInput](src/cruxible_client/contracts/runbooks.py), [RunbookSettleChange](src/cruxible_client/contracts/runbooks.py), [RunbookSettleScope](src/cruxible_client/contracts/runbooks.py), [RunbookPreviewAuthority](src/cruxible_client/contracts/runbooks.py), [RunbookPreviewCascade](src/cruxible_client/contracts/runbooks.py), [RunbookPreviewStep](src/cruxible_client/contracts/runbooks.py), [RunbookOrderProblem](src/cruxible_client/contracts/runbooks.py), [RunbookPreview](src/cruxible_client/contracts/runbooks.py).
+**`contracts.runbooks`** - [RunbookFormatError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/runbooks.py), [Runbook](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/runbooks.py), [AcceptedRunbook](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/runbooks.py), [RunbookLineState](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/runbooks.py), [RunbookLawResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/runbooks.py), [RunbookStepOutcome](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/runbooks.py), [RunbookRunResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/runbooks.py), [RunbookRunRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/runbooks.py), [RunbookPreviewRead](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/runbooks.py), [RunbookPreviewWrite](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/runbooks.py), [RunbookPreviewCall](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/runbooks.py), [RunbookPreviewInputLimits](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/runbooks.py), [RunbookPreviewInput](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/runbooks.py), [RunbookSettleChange](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/runbooks.py), [RunbookSettleScope](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/runbooks.py), [RunbookPreviewAuthority](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/runbooks.py), [RunbookPreviewCascade](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/runbooks.py), [RunbookPreviewStep](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/runbooks.py), [RunbookOrderProblem](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/runbooks.py), [RunbookPreview](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/runbooks.py).
 
-**`contracts.shapes`** - [ContractFormatError](src/cruxible_client/contracts/shapes.py), [ContractTypeRefused](src/cruxible_client/contracts/shapes.py), [ContractRef](src/cruxible_client/contracts/shapes.py), [StringType](src/cruxible_client/contracts/shapes.py), [IntType](src/cruxible_client/contracts/shapes.py), [DecimalType](src/cruxible_client/contracts/shapes.py), [NumberType](src/cruxible_client/contracts/shapes.py), [BoolType](src/cruxible_client/contracts/shapes.py), [DateType](src/cruxible_client/contracts/shapes.py), [DateTimeType](src/cruxible_client/contracts/shapes.py), [DurationType](src/cruxible_client/contracts/shapes.py), [EnumType](src/cruxible_client/contracts/shapes.py), [EnumOfType](src/cruxible_client/contracts/shapes.py), [ListType](src/cruxible_client/contracts/shapes.py), [NestedType](src/cruxible_client/contracts/shapes.py), [VariantType](src/cruxible_client/contracts/shapes.py), [KeyType](src/cruxible_client/contracts/shapes.py), [KeyPartType](src/cruxible_client/contracts/shapes.py), [SubjectType](src/cruxible_client/contracts/shapes.py), [CaptureType](src/cruxible_client/contracts/shapes.py), [FieldResultType](src/cruxible_client/contracts/shapes.py), [RecordType](src/cruxible_client/contracts/shapes.py), [ResultType](src/cruxible_client/contracts/shapes.py), [RefusalType](src/cruxible_client/contracts/shapes.py), [ContractField](src/cruxible_client/contracts/shapes.py), [Contract](src/cruxible_client/contracts/shapes.py), [ContractLawProblem](src/cruxible_client/contracts/shapes.py), [Problem](src/cruxible_client/contracts/shapes.py), [FieldPresent](src/cruxible_client/contracts/shapes.py), [FieldAbsent](src/cruxible_client/contracts/shapes.py), [FieldInvalid](src/cruxible_client/contracts/shapes.py), [RecordValue](src/cruxible_client/contracts/shapes.py), [RecordArm](src/cruxible_client/contracts/shapes.py), [InvalidRecordArm](src/cruxible_client/contracts/shapes.py), [DuplicateArm](src/cruxible_client/contracts/shapes.py), [KeyValueRefused](src/cruxible_client/contracts/shapes.py), [KeyPartOutOfBounds](src/cruxible_client/contracts/shapes.py), [KeyCanonicalizer](src/cruxible_client/contracts/shapes.py), [LiteralOperand](src/cruxible_client/contracts/shapes.py), [CountOperand](src/cruxible_client/contracts/shapes.py), [Comparison](src/cruxible_client/contracts/shapes.py), [Membership](src/cruxible_client/contracts/shapes.py), [Presence](src/cruxible_client/contracts/shapes.py), [AllOf](src/cruxible_client/contracts/shapes.py), [AnyOf](src/cruxible_client/contracts/shapes.py), [Not](src/cruxible_client/contracts/shapes.py).
+**`contracts.shapes`** - [ContractFormatError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [ContractTypeRefused](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [ContractRef](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [StringType](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [IntType](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [DecimalType](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [NumberType](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [BoolType](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [DateType](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [DateTimeType](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [DurationType](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [EnumType](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [EnumOfType](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [ListType](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [NestedType](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [VariantType](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [KeyType](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [KeyPartType](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [SubjectType](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [CaptureType](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [FieldResultType](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [RecordType](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [ResultType](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [RefusalType](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [ContractField](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [Contract](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [ContractLawProblem](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [Problem](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [FieldPresent](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [FieldAbsent](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [FieldInvalid](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [RecordValue](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [RecordArm](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [InvalidRecordArm](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [DuplicateArm](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [KeyValueRefused](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [KeyPartOutOfBounds](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [KeyCanonicalizer](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [LiteralOperand](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [CountOperand](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [Comparison](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [Membership](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [Presence](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [AllOf](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [AnyOf](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py), [Not](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/shapes.py).
 
-**`contracts.subject_kinds`** - [SubjectKindFormatError](src/cruxible_client/contracts/subject_kinds.py), [SubjectEnd](src/cruxible_client/contracts/subject_kinds.py), [SubjectKeyRule](src/cruxible_client/contracts/subject_kinds.py), [SubjectKindKeys](src/cruxible_client/contracts/subject_kinds.py), [SubjectKindMinted](src/cruxible_client/contracts/subject_kinds.py), [SubjectKind](src/cruxible_client/contracts/subject_kinds.py), [AcceptedSubjectKind](src/cruxible_client/contracts/subject_kinds.py), [SubjectKindLawResult](src/cruxible_client/contracts/subject_kinds.py), [KeyClaimTypeShape](src/cruxible_client/contracts/subject_kinds.py), [SubjectIdUnassignable](src/cruxible_client/contracts/subject_kinds.py), [SubjectKeyPart](src/cruxible_client/contracts/subject_kinds.py), [SubjectKeyReference](src/cruxible_client/contracts/subject_kinds.py).
+**`contracts.subject_kinds`** - [SubjectKindFormatError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/subject_kinds.py), [SubjectEnd](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/subject_kinds.py), [SubjectKeyRule](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/subject_kinds.py), [SubjectKindKeys](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/subject_kinds.py), [SubjectKindMinted](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/subject_kinds.py), [SubjectKind](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/subject_kinds.py), [AcceptedSubjectKind](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/subject_kinds.py), [SubjectKindLawResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/subject_kinds.py), [KeyClaimTypeShape](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/subject_kinds.py), [SubjectIdUnassignable](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/subject_kinds.py), [SubjectKeyPart](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/subject_kinds.py), [SubjectKeyReference](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/subject_kinds.py).
 
-**`contracts.uploads`** - [CaptureUploadOpenRequest](src/cruxible_client/contracts/uploads.py), [CaptureUploadSession](src/cruxible_client/contracts/uploads.py), [CaptureUploadCompleteRequest](src/cruxible_client/contracts/uploads.py), [CaptureUploadCompleteResult](src/cruxible_client/contracts/uploads.py).
+**`contracts.uploads`** - [CaptureUploadOpenRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/uploads.py), [CaptureUploadSession](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/uploads.py), [CaptureUploadCompleteRequest](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/uploads.py), [CaptureUploadCompleteResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/uploads.py).
 
-**`contracts.vocabulary_file`** - [VocabularyFileError](src/cruxible_client/contracts/vocabulary_file.py), [VocabularyBaselineError](src/cruxible_client/contracts/vocabulary_file.py), [VocabularyExportRefused](src/cruxible_client/contracts/vocabulary_file.py), [VocabularyBaseline](src/cruxible_client/contracts/vocabulary_file.py), [VocabularyMemberMapping](src/cruxible_client/contracts/vocabulary_file.py), [VocabularyField](src/cruxible_client/contracts/vocabulary_file.py), [VocabularyKind](src/cruxible_client/contracts/vocabulary_file.py), [VocabularyFile](src/cruxible_client/contracts/vocabulary_file.py), [VocabularyExportResult](src/cruxible_client/contracts/vocabulary_file.py), [VocabularyPlanEntry](src/cruxible_client/contracts/vocabulary_file.py), [VocabularyClaimChange](src/cruxible_client/contracts/vocabulary_file.py), [VocabularyPreflight](src/cruxible_client/contracts/vocabulary_file.py), [VocabularyPlan](src/cruxible_client/contracts/vocabulary_file.py), [VocabularyApplyResult](src/cruxible_client/contracts/vocabulary_file.py).
+**`contracts.vocabulary_file`** - [VocabularyFileError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/vocabulary_file.py), [VocabularyBaselineError](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/vocabulary_file.py), [VocabularyExportRefused](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/vocabulary_file.py), [VocabularyBaseline](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/vocabulary_file.py), [VocabularyMemberMapping](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/vocabulary_file.py), [VocabularyField](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/vocabulary_file.py), [VocabularyKind](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/vocabulary_file.py), [VocabularyFile](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/vocabulary_file.py), [VocabularyExportResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/vocabulary_file.py), [VocabularyPlanEntry](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/vocabulary_file.py), [VocabularyClaimChange](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/vocabulary_file.py), [VocabularyPreflight](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/vocabulary_file.py), [VocabularyPlan](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/vocabulary_file.py), [VocabularyApplyResult](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/vocabulary_file.py).
 
-**`contracts.workspace_root`** - [WorkspaceRoot](src/cruxible_client/contracts/workspace_root.py), [WorkspaceBoundaryRefused](src/cruxible_client/contracts/workspace_root.py).
+**`contracts.workspace_root`** - [WorkspaceRoot](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/workspace_root.py), [WorkspaceBoundaryRefused](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/src/cruxible_client/contracts/workspace_root.py).
 
 ## Examples
 
@@ -8627,7 +8627,7 @@ It preserves existing file permissions, nonsymlink/no-follow reads, and key chec
 on every signature. The `ApprovalSigner` protocol is also the seam for a separately
 provided signer backend; hardware and broker implementations are not included.
 
-The [complete disposable example](examples/claim_review_repair.py) authors a
+The [complete disposable example](https://github.com/cruxible-ai/cruxible/blob/main/packages/cruxible-client/examples/claim_review_repair.py) authors a
 source-backed Claim, prompts for review and acceptance, reads its World state,
 detects changed source evidence with free audit/`next`, and repairs the same Claim.
 It needs an initialized disposable instance and operator-provisioned signer;
