@@ -190,7 +190,7 @@ class LogicalSourceIdentity(_StrictCoverageModel):
         return cached
 
     def __eq__(self, other: object) -> bool:
-        if type(other) is not type(self):
+        if type(other) is not type(self) or not isinstance(other, LogicalSourceIdentity):
             return NotImplemented
         return self.plane == other.plane and self.identity == other.identity
 
