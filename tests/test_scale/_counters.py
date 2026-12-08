@@ -44,6 +44,22 @@ asserting them (``COUNTERS`` is what every guard asserts):
   (``EvaluationRows.overlay``, the length of its edit map): building one per
   item of a change makes the change O(items x its edits).
 
+``SURFACE_COUNTERS`` are opt-in deterministic surface counters for pure-Python
+and wire-payload scaling laws (kept separate from ``COUNTERS`` and ``AUXILIARY``
+so existing guards with fixed ``SLACK`` tables stay unchanged and pay zero
+profiling overhead unless they opt in):
+
+- ``python_calls``: deterministic call count on the measuring thread (enabled
+  via ``counting(root, count_python_calls=True)`` or standalone
+  ``measure_python_calls()``). Uses CPython 3.12+ ``sys.monitoring``
+  (``PY_START | CALL``, filtered strictly to the measuring thread and excluding
+  ``_counters.py`` frames so SQLite progress callbacks and wrapper overhead
+  never leak into the count), with a per-thread ``cProfile.Profile`` fallback
+  on Python 3.11.
+- ``payload_bytes``: exact UTF-8 serialized JSON/raw byte size of request and
+  response payloads recorded via ``record_payload_bytes`` (or measured on ASGI
+  wire traffic via ``HttpPayloadCounter``).
+
 Only the measuring thread's work counts (the thread that opened the window):
 another thread's opens, spawns, calls and SQL never do.
 
@@ -112,8 +128,10 @@ first) and how often each ran them. Nothing in that attribution decides a count.
 
 from __future__ import annotations
 
+import cProfile
 import functools
 import importlib
+import json
 import os
 import re
 import sqlite3
@@ -129,6 +147,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
+from pydantic import BaseModel
+
 COUNTERS = (
     "claim_parses",
     "canonical_encodes",
@@ -143,6 +163,9 @@ COUNTERS = (
     "git_blob_reads",
 )
 AUXILIARY = ("claim_parses_uncached", "members_enumerated", "overlay_edits_loaded")
+SURFACE_COUNTERS = ("python_calls", "payload_bytes")
+_COUNTERS_FILE = __file__
+_MONITORING_TOOL_NAME = "cruxible-scale-guard"
 
 _FUNCTIONS = (
     ("cruxible_client.contracts.claims", "parse_claim", "claim_parses"),
@@ -914,9 +937,216 @@ def _attribute(window: Window) -> list[dict[str, Any]]:
     return found
 
 
+# -- deterministic python_calls and payload_bytes surface counters ----------------------
+
+
+@dataclass
+class PythonCallSample:
+    """Deterministic call count recorded on the measuring thread."""
+
+    calls: int = 0
+    backend: str = ""
+
+
+def _acquire_monitoring_tool_id(mon: Any) -> int:
+    for candidate in (mon.PROFILER_ID, 4, 5, 3, 1, 0):
+        if mon.get_tool(candidate) is None:
+            try:
+                mon.use_tool_id(candidate, _MONITORING_TOOL_NAME)
+                return int(candidate)
+            except ValueError:
+                continue
+    raise RuntimeError("no free sys.monitoring tool id available for python_calls counter")
+
+
 @contextmanager
-def counting(root: Path) -> Iterator[Window]:
-    """Count the work the calling thread does against the instance under ``root``."""
+def measure_python_calls() -> Iterator[PythonCallSample]:
+    """Count Python/builtin calls on the calling thread deterministically.
+
+    Uses ``sys.monitoring`` (``PY_START | CALL``) on CPython 3.12+ so other
+    threads' calls are strictly excluded (unlike CPython 3.12+'s ``cProfile``,
+    which installs a process-wide monitoring hook). Falls back to per-thread
+    ``cProfile.Profile`` on Python 3.11. Frames inside ``_counters.py`` itself
+    are excluded so SQLite progress callbacks and wrapper bookkeeping do not
+    perturb the count.
+    """
+
+    sample = PythonCallSample()
+    if sys.version_info >= (3, 12):
+        mon = sys.monitoring
+        events = mon.events
+        tool_id = _acquire_monitoring_tool_id(mon)
+        measuring = threading.get_ident()
+        get_ident = threading.get_ident
+        counters_file = _COUNTERS_FILE
+        calls = 0
+
+        def _on_py_start(code: types.CodeType, _offset: int) -> None:
+            nonlocal calls
+            if get_ident() == measuring and code.co_filename != counters_file:
+                calls += 1
+
+        def _on_call(
+            code: types.CodeType,
+            _offset: int,
+            _callable_obj: object,
+            _arg0: object,
+        ) -> None:
+            nonlocal calls
+            if get_ident() == measuring and code.co_filename != counters_file:
+                calls += 1
+
+        sample.backend = "sys.monitoring"
+        mon.register_callback(tool_id, events.PY_START, _on_py_start)
+        mon.register_callback(tool_id, events.CALL, _on_call)
+        mon.set_events(tool_id, events.PY_START | events.CALL)
+        try:
+            yield sample
+        finally:
+            try:
+                mon.set_events(tool_id, 0)
+                mon.register_callback(tool_id, events.PY_START, None)
+                mon.register_callback(tool_id, events.CALL, None)
+            finally:
+                mon.free_tool_id(tool_id)
+            sample.calls = calls
+        return
+
+    sample.backend = "cProfile"
+    profiler = cProfile.Profile(subcalls=False, builtins=True)
+    profiler.enable()
+    try:
+        yield sample
+    finally:
+        profiler.disable()
+        sample.calls = sum(
+            entry.callcount
+            for entry in profiler.getstats()
+            if getattr(entry.code, "co_filename", None) != _COUNTERS_FILE
+        )
+
+
+def _json_default(value: Any) -> Any:
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json")
+    raise TypeError(f"unsupported payload type for byte counting: {type(value).__name__}")
+
+
+def serialized_payload_bytes(value: Any) -> int:
+    """Return the deterministic UTF-8 serialized byte length of a payload.
+
+    Raw byte buffers report ``len(value)``; strings report UTF-8 encoded length;
+    Pydantic models and JSON-compatible structures (including containers holding
+    Pydantic models) are dumped as compact, key-sorted UTF-8 JSON so counts are
+    reproducible regardless of dict insertion order.
+    """
+
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return len(value)
+    if isinstance(value, str):
+        return len(value.encode("utf-8"))
+    if isinstance(value, BaseModel):
+        normalized: Any = value.model_dump(mode="json")
+    else:
+        normalized = value
+    encoded = json.dumps(
+        normalized,
+        separators=(",", ":"),
+        sort_keys=True,
+        ensure_ascii=False,
+        default=_json_default,
+    ).encode("utf-8")
+    return len(encoded)
+
+
+def record_payload_bytes(
+    window: Window,
+    *values: Any,
+    counter: str = "payload_bytes",
+) -> int:
+    """Add ``serialized_payload_bytes`` for each value onto ``window.counts[counter]``."""
+
+    total = sum(serialized_payload_bytes(value) for value in values)
+    window.counts[counter] += total
+    return total
+
+
+class HttpPayloadCounter:
+    """ASGI wrapper recording exact HTTP request and response body byte counts."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+        self._lock = threading.Lock()
+        self.request_bytes = 0
+        self.response_bytes = 0
+        self.requests_by_path: Counter[str] = Counter()
+        self.responses_by_path: Counter[str] = Counter()
+
+    @property
+    def total_bytes(self) -> int:
+        with self._lock:
+            return self.request_bytes + self.response_bytes
+
+    def reset(self) -> None:
+        with self._lock:
+            self.request_bytes = 0
+            self.response_bytes = 0
+            self.requests_by_path.clear()
+            self.responses_by_path.clear()
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "request_bytes": self.request_bytes,
+                "response_bytes": self.response_bytes,
+                "total_bytes": self.request_bytes + self.response_bytes,
+                "requests_by_path": dict(self.requests_by_path),
+                "responses_by_path": dict(self.responses_by_path),
+            }
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        path = str(scope.get("path", "/")).split("?", 1)[0] or "/"
+        req_total = 0
+        resp_total = 0
+
+        async def _receive() -> Any:
+            nonlocal req_total
+            message = await receive()
+            if message.get("type") == "http.request":
+                body = message.get("body")
+                if body:
+                    req_total += len(body)
+            return message
+
+        async def _send(message: Any) -> None:
+            nonlocal resp_total
+            if message.get("type") == "http.response.body":
+                body = message.get("body")
+                if body:
+                    resp_total += len(body)
+            await send(message)
+
+        try:
+            await self.app(scope, _receive, _send)
+        finally:
+            with self._lock:
+                self.request_bytes += req_total
+                self.response_bytes += resp_total
+                self.requests_by_path[path] += req_total
+                self.responses_by_path[path] += resp_total
+
+
+@contextmanager
+def counting(root: Path, *, count_python_calls: bool = False) -> Iterator[Window]:
+    """Count the work the calling thread does against the instance under ``root``.
+
+    Pass ``count_python_calls=True`` to also populate ``window.counts["python_calls"]``
+    via ``measure_python_calls()``. Callers that measure wire/serialized payloads can
+    record them onto the same window with ``record_payload_bytes(window, ...)``.
+    """
 
     global _WINDOW, _REBINDER, _ATTRIBUTING
     assert _WINDOW is None, "measured windows do not nest"
@@ -932,16 +1162,26 @@ def counting(root: Path) -> Iterator[Window]:
     for connection in list(_CONNECTIONS):
         _count_steps(connection, window)
     _WINDOW = window
+    call_sample: PythonCallSample | None = None
     try:
-        yield window
+        if count_python_calls:
+            with measure_python_calls() as call_sample:
+                yield window
+        else:
+            yield window
     finally:
         _WINDOW = None
+        if call_sample is not None:
+            window.counts["python_calls"] = call_sample.calls
         _REBINDER.remove()
         for state in window.states:
             _flush(state, window)
             state.current = None
         for name in (*COUNTERS, *AUXILIARY):
             window.counts.setdefault(name, 0)
+        window.counts.setdefault("payload_bytes", 0)
+        if count_python_calls:
+            window.counts.setdefault("python_calls", 0)
         # Attribution's own statements run while the guard's handler is still set and
         # never reach a connection's own progress handler or trace callback.
         _ATTRIBUTING = True

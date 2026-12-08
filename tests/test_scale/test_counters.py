@@ -620,3 +620,185 @@ def test_opens_under_the_root_and_spawns_are_counted(root: Path, tmp_path_factor
         subprocess.run([sys.executable, "-c", "pass"], check=True)
     assert window.counts["file_opens"] == 1
     assert (window.counts["git_spawns"], window.counts["other_spawns"]) == (1, 1)
+
+
+# -- deterministic python_calls and payload_bytes counters -----------------------------
+
+
+def test_python_calls_is_deterministic_and_distinguishes_constant_linear_and_quadratic() -> None:
+    from pydantic import BaseModel, ConfigDict
+
+    from tests.test_scale._counters import measure_python_calls
+
+    class _Item(BaseModel):
+        model_config = ConfigDict(frozen=True)
+        name: str
+
+        @property
+        def sort_key(self) -> bytes:
+            return self.name.encode("ascii")
+
+    def _constant(lookup: dict[str, int], target: str) -> int:
+        return lookup.get(target, -1)
+
+    def _linear(items: list[_Item]) -> int:
+        return sum(len(item.sort_key) for item in items)
+
+    def _quadratic_property(items: list[_Item]) -> int:
+        hits = 0
+        for probe in items:
+            key = probe.sort_key
+            if any(candidate.sort_key == key for candidate in items):
+                hits += 1
+        return hits
+
+    def _quadratic_pydantic_eq(items: list[_Item]) -> int:
+        hits = 0
+        for probe in items:
+            if any(candidate == probe for candidate in items):
+                hits += 1
+        return hits
+
+    small_items = [_Item(name=f"src-{i:03d}") for i in range(12)]
+    large_items = [_Item(name=f"src-{i:03d}") for i in range(120)]
+    small_map = {item.name: i for i, item in enumerate(small_items)}
+    large_map = {item.name: i for i, item in enumerate(large_items)}
+
+    def _sample(fn: Any, *args: Any) -> int:
+        with measure_python_calls() as first:
+            fn(*args)
+        with measure_python_calls() as second:
+            fn(*args)
+        assert first.calls == second.calls, (first, second)
+        return first.calls
+
+    c_small = _sample(_constant, small_map, "src-005")
+    c_large = _sample(_constant, large_map, "src-050")
+    assert c_small == c_large
+
+    l_small = _sample(_linear, small_items)
+    l_large = _sample(_linear, large_items)
+    assert 8.0 <= l_large / l_small <= 12.0, (l_small, l_large)
+
+    q_prop_small = _sample(_quadratic_property, small_items)
+    q_prop_large = _sample(_quadratic_property, large_items)
+    assert q_prop_large / q_prop_small > 50.0, (q_prop_small, q_prop_large)
+
+    q_eq_small = _sample(_quadratic_pydantic_eq, small_items)
+    q_eq_large = _sample(_quadratic_pydantic_eq, large_items)
+    assert q_eq_large / q_eq_small > 50.0, (q_eq_small, q_eq_large)
+
+
+def test_python_calls_isolates_other_threads_and_cleans_up_on_error() -> None:
+    from tests.test_scale._counters import measure_python_calls
+
+    def _busy(n: int) -> int:
+        return sum(len(str(i * j).encode("ascii")) for i in range(n) for j in range(n))
+
+    start = threading.Event()
+    done = threading.Event()
+
+    def _worker() -> None:
+        start.wait()
+        _busy(120)
+        done.set()
+
+    before_tools = (
+        {tid: sys.monitoring.get_tool(tid) for tid in range(6)}
+        if sys.version_info >= (3, 12)
+        else None
+    )
+    before_profile = sys.getprofile()
+
+    worker = threading.Thread(target=_worker)
+    worker.start()
+    with measure_python_calls() as sample:
+        start.set()
+        done.wait()
+    worker.join()
+    # A 120x120 busy loop runs >28,000 calls on the worker; the measuring thread
+    # only sets/waits on two Events.
+    assert sample.calls < 200, sample
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with measure_python_calls() as failed:
+            _busy(10)
+            raise RuntimeError("boom")
+    assert failed.calls > 100
+
+    if before_tools is not None:
+        after_tools = {tid: sys.monitoring.get_tool(tid) for tid in range(6)}
+        assert after_tools == before_tools
+    assert sys.getprofile() == before_profile
+
+
+def test_counting_window_python_calls_excludes_sqlite_progress_callbacks(root: Path) -> None:
+    small, large = _sizes(root)
+
+    with counting(root, count_python_calls=True) as w_small:
+        small.execute(SCAN).fetchall()
+    with counting(root, count_python_calls=True) as w_large:
+        large.execute(SCAN).fetchall()
+
+    # SQLite VM steps scale ~10x across the full table scan, while Python call
+    # count stays flat because _counters.py's progress handler is excluded.
+    assert w_large.counts["sql_vm_steps"] > w_small.counts["sql_vm_steps"] * 5
+    assert w_small.counts["python_calls"] == w_large.counts["python_calls"]
+
+
+def test_payload_bytes_catches_growing_serialized_and_http_payloads(root: Path) -> None:
+    from pydantic import BaseModel
+
+    from tests.test_scale._counters import (
+        HttpPayloadCounter,
+        record_payload_bytes,
+        serialized_payload_bytes,
+    )
+
+    class _Proof(BaseModel):
+        source: str
+        digest: str
+
+    # Raw bytes, UTF-8 text, and key-order-independent dicts/models.
+    assert serialized_payload_bytes(b"abc") == 3
+    assert serialized_payload_bytes("café") == len("café".encode("utf-8"))
+    assert serialized_payload_bytes({"b": 1, "a": 2}) == serialized_payload_bytes({"a": 2, "b": 1})
+
+    def _cartesian(n: int) -> tuple[_Proof, ...]:
+        return tuple(
+            _Proof(source=f"s{i:02d}", digest=f"d{j:02d}") for i in range(n) for j in range(n)
+        )
+
+    with counting(root) as w_small:
+        b_small = record_payload_bytes(w_small, _cartesian(4))
+    with counting(root) as w_large:
+        b_large = record_payload_bytes(w_large, _cartesian(40))
+
+    assert w_small.counts["payload_bytes"] == b_small
+    assert w_large.counts["payload_bytes"] == b_large
+    assert b_large / b_small > 80.0, (b_small, b_large)
+
+    # Exact ASGI wire bytes across request + response.
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    app = FastAPI()
+
+    @app.post("/echo")
+    async def echo(payload: dict[str, Any]) -> dict[str, Any]:
+        return {"echo": payload}
+
+    counter = HttpPayloadCounter(app)
+    client = TestClient(counter)
+    small_resp = client.post("/echo", json={"items": list(range(5))})
+    assert small_resp.status_code == 200
+    snap_small = counter.snapshot()
+    assert snap_small["request_bytes"] > 0
+    assert snap_small["response_bytes"] == len(small_resp.content)
+    assert snap_small["total_bytes"] == snap_small["request_bytes"] + snap_small["response_bytes"]
+
+    counter.reset()
+    large_resp = client.post("/echo", json={"items": list(range(500))})
+    assert large_resp.status_code == 200
+    snap_large = counter.snapshot()
+    assert snap_large["total_bytes"] > snap_small["total_bytes"] * 20
