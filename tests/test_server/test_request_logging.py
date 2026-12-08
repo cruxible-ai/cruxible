@@ -612,3 +612,55 @@ def test_access_log_handler_drops_records_when_stream_closed(
     assert "Traceback" not in captured.err
     assert "Logging error" not in captured.err
     assert captured.out == ""
+
+
+def test_timed_access_log_middleware_warns_on_slow_or_large_response(
+    request_log_buffer: io.StringIO,
+) -> None:
+    from fastapi import FastAPI
+    from fastapi.responses import PlainTextResponse
+
+    from cruxible_core.server.request_logging import TimedAccessLogMiddleware
+
+    inner = FastAPI()
+
+    @inner.get("/large")
+    def large_endpoint() -> PlainTextResponse:
+        return PlainTextResponse("x" * 128)
+
+    wrapped = TimedAccessLogMiddleware(inner, slow_request_ms=60_000.0, large_response_bytes=64)
+    _clear_buffer(request_log_buffer)
+    client = TestClient(wrapped)
+    resp = client.get("/large?token=super-secret")
+    assert resp.status_code == 200
+
+    warnings = [
+        json.loads(line)
+        for line in request_log_buffer.getvalue().splitlines()
+        if line.startswith("{") and json.loads(line).get("event") == "runtime_request_slow"
+    ]
+    assert len(warnings) == 1
+    warning = warnings[0]
+    assert warning["level"] == "warning"
+    assert warning["method"] == "GET"
+    assert warning["path"] == "/large"
+    assert "super-secret" not in request_log_buffer.getvalue()
+    assert warning["status"] == 200
+    assert warning["response_bytes"] == 128
+    assert warning["large_response"] is True
+    assert warning["slow"] is False
+
+    # Slow threshold triggers warning without query-string leakage.
+    slow_wrapped = TimedAccessLogMiddleware(inner, slow_request_ms=-1.0, large_response_bytes=1024)
+    _clear_buffer(request_log_buffer)
+    slow_resp = TestClient(slow_wrapped).get("/large?api_key=hidden")
+    assert slow_resp.status_code == 200
+    slow_warnings = [
+        json.loads(line)
+        for line in request_log_buffer.getvalue().splitlines()
+        if line.startswith("{") and json.loads(line).get("event") == "runtime_request_slow"
+    ]
+    assert len(slow_warnings) == 1
+    assert slow_warnings[0]["slow"] is True
+    assert slow_warnings[0]["large_response"] is False
+    assert "hidden" not in request_log_buffer.getvalue()

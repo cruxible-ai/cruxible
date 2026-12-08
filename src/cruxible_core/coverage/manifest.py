@@ -52,7 +52,15 @@ import secrets
 from pathlib import Path
 from typing import Final, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from cruxible_client.contracts.canonical import Sha256Value, canonical_bytes, typed_digest
 from cruxible_client.contracts.query.grammar import byte_sorted
@@ -112,6 +120,7 @@ class CoverageWorkingSetScopeV1(_StrictManifestModel):
     sources: tuple[LogicalSourceIdentity, ...] = ()
     complete: bool = True
     truncation_reason_codes: tuple[str, ...] = ()
+    _source_keys_cache: frozenset[bytes] | None = PrivateAttr(default=None)
 
     @field_validator("sources")
     @classmethod
@@ -136,8 +145,19 @@ class CoverageWorkingSetScopeV1(_StrictManifestModel):
         return self
 
     def covers(self, source: LogicalSourceIdentity) -> bool:
-        key = source.sort_key
-        return any(item.sort_key == key for item in self.sources)
+        cache = self._source_keys_cache
+        if cache is None:
+            cache = frozenset(item.sort_key for item in self.sources)
+            self._source_keys_cache = cache
+        return source.sort_key in cache
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not type(self):
+            return NotImplemented
+        return self.__dict__ == other.__dict__
+
+    def __hash__(self) -> int:
+        return hash((type(self), *self.__dict__.values()))
 
 
 class CoverageManifestBodyV1(_StrictManifestModel):
@@ -163,6 +183,9 @@ class CoverageManifestBodyV1(_StrictManifestModel):
     watcher_health: CoverageWatcherHealthV1 = "absent"
     completeness: Literal["complete", "partial"] = "complete"
     truncation_reason_codes: tuple[str, ...] = ()
+    _commitments_by_source_cache: dict[bytes, WorkingSourceCommitmentV1] | None = PrivateAttr(
+        default=None
+    )
 
     @field_validator("instance_id")
     @classmethod
@@ -206,11 +229,19 @@ class CoverageManifestBodyV1(_StrictManifestModel):
         return self
 
     def commitment_for(self, source: LogicalSourceIdentity) -> WorkingSourceCommitmentV1 | None:
-        key = source.sort_key
-        for item in self.sources:
-            if item.source.sort_key == key:
-                return item
-        return None
+        cache = self._commitments_by_source_cache
+        if cache is None:
+            cache = {item.source.sort_key: item for item in self.sources}
+            self._commitments_by_source_cache = cache
+        return cache.get(source.sort_key)
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not type(self):
+            return NotImplemented
+        return self.__dict__ == other.__dict__
+
+    def __hash__(self) -> int:
+        return hash((type(self), *self.__dict__.values()))
 
 
 class CoverageManifestFileV1(_StrictManifestModel):
@@ -272,13 +303,17 @@ def coverage_manifest_body(
     epoch: int = 0,
     watcher_health: CoverageWatcherHealthV1 = "absent",
     scope: CoverageWorkingSetScopeV1 | None = None,
+    index_digest: str | None = None,
+    overlay_digest: str | None = None,
 ) -> CoverageManifestBodyV1:
     """Summarize one already-built index and overlay as a publishable manifest.
 
     The scope defaults to exactly the sources the overlay observed, and its
     completeness inherits every truncation the index or the overlay recorded, so
     a manifest can never declare a boundary broader than the work that was
-    actually done inside it.
+    actually done inside it. Optional ``index_digest`` and ``overlay_digest``
+    let a caller pass precomputed digests of ``index`` and ``overlay`` so they
+    are not serialized and hashed twice in the same resolve call.
     """
 
     reasons = set(overlay.truncation_reason_codes)
@@ -294,8 +329,12 @@ def coverage_manifest_body(
     return CoverageManifestBodyV1(
         instance_id=instance_id,
         at=index.at,
-        index_digest=evidence_citation_index_digest(index),
-        overlay_digest=working_occurrence_overlay_digest(overlay),
+        index_digest=(
+            evidence_citation_index_digest(index) if index_digest is None else index_digest
+        ),
+        overlay_digest=(
+            working_occurrence_overlay_digest(overlay) if overlay_digest is None else overlay_digest
+        ),
         scope=declared,
         sources=overlay.sources,
         access_profile=access_profile,
@@ -332,6 +371,8 @@ def coverage_manifest_body_v2(
     epoch: int = 0,
     watcher_health: CoverageWatcherHealthV1 = "absent",
     scope: CoverageWorkingSetScopeV1 | None = None,
+    index_digest: str | None = None,
+    overlay_digest: str | None = None,
 ) -> CoverageManifestBodyV2:
     reasons = set(overlay.truncation_reason_codes)
     if index.truncated:
@@ -346,8 +387,12 @@ def coverage_manifest_body_v2(
     return CoverageManifestBodyV2(
         instance_id=instance_id,
         at=index.at,
-        index_digest=evidence_citation_index_digest(index),
-        overlay_digest=working_occurrence_overlay_digest(overlay),
+        index_digest=(
+            evidence_citation_index_digest(index) if index_digest is None else index_digest
+        ),
+        overlay_digest=(
+            working_occurrence_overlay_digest(overlay) if overlay_digest is None else overlay_digest
+        ),
         scope=declared,
         sources=overlay.sources,
         access_profile=access_profile,

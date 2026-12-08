@@ -23,6 +23,8 @@ _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 _log = structlog.get_logger("cruxible.server.requests")
 _DEFAULT_LOG_MAX_BYTES = 10 * 1024 * 1024
 _DEFAULT_LOG_BACKUP_COUNT = 5
+SLOW_REQUEST_WARNING_MS = 500.0
+LARGE_RESPONSE_WARNING_BYTES = 2 * 1024 * 1024
 _request_log_failure_warned = False
 
 
@@ -333,8 +335,16 @@ class TimedAccessLogMiddleware:
     bearer tokens, or bodies), status code, and wall-clock latency in ms.
     """
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        slow_request_ms: float = SLOW_REQUEST_WARNING_MS,
+        large_response_bytes: int = LARGE_RESPONSE_WARNING_BYTES,
+    ) -> None:
         self.app = app
+        self._slow_request_ms = slow_request_ms
+        self._large_response_bytes = large_response_bytes
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -342,32 +352,54 @@ class TimedAccessLogMiddleware:
             return
         started = time.perf_counter()
         status_code = 500
+        response_bytes = 0
 
         async def _send_wrapper(message: Message) -> None:
-            nonlocal status_code
-            if message["type"] == "http.response.start":
+            nonlocal status_code, response_bytes
+            msg_type = message["type"]
+            if msg_type == "http.response.start":
                 status_code = int(message["status"])
+            elif msg_type == "http.response.body":
+                body = message.get("body")
+                if body:
+                    response_bytes += len(body)
             await send(message)
 
         try:
             await self.app(scope, receive, _send_wrapper)
         finally:
             try:
+                duration_ms = round((time.perf_counter() - started) * 1000.0, 1)
+                method = _sanitize_access_token(str(scope.get("method", "UNKNOWN"))) or "UNKNOWN"
+                raw_path = str(scope.get("path", "/"))
+                safe_path = _sanitize_access_token(raw_path.split("?", 1)[0]) or "/"
                 logger = logging.getLogger(ACCESS_LOGGER_NAME)
                 if logger.isEnabledFor(logging.INFO):
-                    duration_ms = round((time.perf_counter() - started) * 1000.0, 1)
                     timestamp = (
                         datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
                     )
                     line = format_access_log_line(
                         timestamp=timestamp,
                         client=_scope_client_label(scope),
-                        method=str(scope.get("method", "UNKNOWN")),
-                        path=str(scope.get("path", "/")),
+                        method=method,
+                        path=safe_path,
                         http_version=str(scope.get("http_version", "1.1")),
                         status=status_code,
                         duration_ms=duration_ms,
                     )
                     logger.info(line)
+                slow = duration_ms > self._slow_request_ms
+                large = response_bytes > self._large_response_bytes
+                if slow or large:
+                    _log.warning(
+                        "runtime_request_slow",
+                        method=method,
+                        path=safe_path,
+                        status=status_code,
+                        duration_ms=duration_ms,
+                        response_bytes=response_bytes,
+                        slow=slow,
+                        large_response=large,
+                    )
             except Exception:
                 pass

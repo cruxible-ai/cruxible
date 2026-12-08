@@ -39,3 +39,24 @@ def test_next_observes_the_mcp_workspace_and_stamps_the_default_request(
 def test_next_is_a_read() -> None:
     assert TOOL_PERMISSIONS["cruxible_next"] == PermissionMode.READ_ONLY
     assert "cruxible_authoring_rebase" not in TOOL_PERMISSIONS
+
+
+def test_next_skips_uncited_v1_sources(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("CRUXIBLE_MCP_WORKSPACE_ROOT", str(tmp_path))
+    observed_calls: list[tuple[Path, dict[str, Any]]] = []
+    original = handlers.observe_next_workspace
+
+    def spy(workspace: str | Path, **kwargs: Any) -> dict[str, object]:
+        observed_calls.append((Path(workspace), dict(kwargs)))
+        return original(workspace, **kwargs)
+
+    class StubClient:
+        def next(self, instance_id: str, **kwargs: Any) -> str:
+            return instance_id
+
+    monkeypatch.setattr(handlers, "observe_next_workspace", spy)
+    monkeypatch.setattr(handlers, "_get_client", lambda: StubClient())
+
+    assert handlers.handle_playbill_next("inst_test") == "inst_test"
+    assert len(observed_calls) == 1
+    assert observed_calls[0][1] == {"skip_uncited_v1_sources": True}

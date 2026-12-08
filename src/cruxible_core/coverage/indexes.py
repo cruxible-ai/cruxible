@@ -70,7 +70,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from cruxible_client.contracts.canonical import Sha256Value, typed_digest
 from cruxible_client.contracts.query.grammar import byte_sorted
@@ -109,6 +109,7 @@ _NEEDLE_ANCHOR_BYTES = 32
 # limit; a result it declines to keep is only searched again.
 _SCAN_MEMO_MAX_ENTRIES = 32768
 _SCAN_MEMO_MAX_OFFSETS = 4096
+_EMPTY_SCANNED_PAIRS: frozenset[tuple[str, int]] = frozenset()
 
 
 class _StrictCoverageIndexModel(BaseModel):
@@ -220,6 +221,12 @@ class EvidenceCitationIndexV1(_StrictCoverageIndexModel):
     at: AcceptedCoordinate
     citations: tuple[EvidenceCitationV1, ...] = ()
     truncated: bool = False
+    _by_commitment_cache: dict[str, tuple[EvidenceCitationV1, ...]] | None = PrivateAttr(
+        default=None
+    )
+    _by_logical_source_cache: dict[bytes, tuple[EvidenceCitationV1, ...]] | None = PrivateAttr(
+        default=None
+    )
 
     @field_validator("citations")
     @classmethod
@@ -232,15 +239,33 @@ class EvidenceCitationIndexV1(_StrictCoverageIndexModel):
         return value
 
     def by_commitment(self, commitment_digest: str) -> tuple[EvidenceCitationV1, ...]:
-        return tuple(item for item in self.citations if item.commitment_digest == commitment_digest)
+        cache = self._by_commitment_cache
+        if cache is None:
+            grouped: dict[str, list[EvidenceCitationV1]] = {}
+            for item in self.citations:
+                grouped.setdefault(item.commitment_digest, []).append(item)
+            cache = {digest: tuple(items) for digest, items in grouped.items()}
+            self._by_commitment_cache = cache
+        return cache.get(commitment_digest, ())
 
     def by_logical_source(self, source: LogicalSourceIdentity) -> tuple[EvidenceCitationV1, ...]:
-        key = source.sort_key
-        return tuple(
-            item
-            for item in self.citations
-            if item.accepted_source is not None and item.accepted_source.sort_key == key
-        )
+        cache = self._by_logical_source_cache
+        if cache is None:
+            grouped: dict[bytes, list[EvidenceCitationV1]] = {}
+            for item in self.citations:
+                if item.accepted_source is not None:
+                    grouped.setdefault(item.accepted_source.sort_key, []).append(item)
+            cache = {source_key: tuple(items) for source_key, items in grouped.items()}
+            self._by_logical_source_cache = cache
+        return cache.get(source.sort_key, ())
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not type(self):
+            return NotImplemented
+        return self.__dict__ == other.__dict__
+
+    def __hash__(self) -> int:
+        return hash((type(self), *self.__dict__.values()))
 
     def wanted_selections(self) -> tuple[tuple[str, int], ...]:
         """Return the `(digest, byte_length)` pairs a working scan must look for."""
@@ -427,6 +452,18 @@ class WorkingOccurrenceOverlayV2(_StrictCoverageIndexModel):
     source_scan_proofs: tuple[CoverageCommitmentScanProof, ...] = ()
     truncated: bool = False
     truncation_reason_codes: tuple[str, ...] = ()
+    _commitments_by_source_cache: dict[bytes, WorkingSourceCommitmentV1] | None = PrivateAttr(
+        default=None
+    )
+    _occurrences_by_source_cache: dict[bytes, tuple[WorkingOccurrence, ...]] | None = PrivateAttr(
+        default=None
+    )
+    _proofs_by_source_cache: dict[bytes, tuple[CoverageCommitmentScanProof, ...]] | None = (
+        PrivateAttr(default=None)
+    )
+    _scanned_by_source_cache: dict[bytes, frozenset[tuple[str, int]]] | None = PrivateAttr(
+        default=None
+    )
 
     @field_validator("sources")
     @classmethod
@@ -469,16 +506,53 @@ class WorkingOccurrenceOverlayV2(_StrictCoverageIndexModel):
             raise ValueError("overlay truncation must be stated with its reason codes")
         return self
 
+    def _ensure_proof_indexes(
+        self,
+    ) -> tuple[
+        dict[bytes, tuple[CoverageCommitmentScanProof, ...]],
+        dict[bytes, frozenset[tuple[str, int]]],
+    ]:
+        proofs_cache = self._proofs_by_source_cache
+        scanned_cache = self._scanned_by_source_cache
+        if proofs_cache is None or scanned_cache is None:
+            grouped: dict[bytes, list[CoverageCommitmentScanProof]] = {}
+            scanned_grouped: dict[bytes, set[tuple[str, int]]] = {}
+            for item in self.source_scan_proofs:
+                source_key = item.source.sort_key
+                grouped.setdefault(source_key, []).append(item)
+                scanned_grouped.setdefault(source_key, set()).add(
+                    (item.commitment_digest, item.byte_length)
+                )
+            proofs_cache = {key: tuple(items) for key, items in grouped.items()}
+            scanned_cache = {key: frozenset(pairs) for key, pairs in scanned_grouped.items()}
+            self._proofs_by_source_cache = proofs_cache
+            self._scanned_by_source_cache = scanned_cache
+        return proofs_cache, scanned_cache
+
     def commitment_for(self, source: LogicalSourceIdentity) -> WorkingSourceCommitmentV1 | None:
-        key = source.sort_key
-        for item in self.sources:
-            if item.source.sort_key == key:
-                return item
-        return None
+        cache = self._commitments_by_source_cache
+        if cache is None:
+            cache = {item.source.sort_key: item for item in self.sources}
+            self._commitments_by_source_cache = cache
+        return cache.get(source.sort_key)
 
     def occurrences_for(self, source: LogicalSourceIdentity) -> tuple[WorkingOccurrence, ...]:
-        key = source.sort_key
-        return tuple(item for item in self.occurrences if item.source.sort_key == key)
+        cache = self._occurrences_by_source_cache
+        if cache is None:
+            grouped: dict[bytes, list[WorkingOccurrence]] = {}
+            for item in self.occurrences:
+                grouped.setdefault(item.source.sort_key, []).append(item)
+            cache = {key: tuple(items) for key, items in grouped.items()}
+            self._occurrences_by_source_cache = cache
+        return cache.get(source.sort_key, ())
+
+    def proofs_for(self, source: LogicalSourceIdentity) -> tuple[CoverageCommitmentScanProof, ...]:
+        proofs_cache, _ = self._ensure_proof_indexes()
+        return proofs_cache.get(source.sort_key, ())
+
+    def scanned_for(self, source: LogicalSourceIdentity) -> frozenset[tuple[str, int]]:
+        _, scanned_cache = self._ensure_proof_indexes()
+        return scanned_cache.get(source.sort_key, _EMPTY_SCANNED_PAIRS)
 
     def scanned(
         self,
@@ -486,12 +560,22 @@ class WorkingOccurrenceOverlayV2(_StrictCoverageIndexModel):
         commitment_digest: str,
         byte_length: int,
     ) -> bool:
-        key = (source.sort_key, commitment_digest.encode("ascii"), byte_length)
-        return any(item.sort_key == key for item in self.source_scan_proofs)
+        _, scanned_cache = self._ensure_proof_indexes()
+        return (commitment_digest, byte_length) in scanned_cache.get(
+            source.sort_key, _EMPTY_SCANNED_PAIRS
+        )
 
     @property
     def scope(self) -> tuple[LogicalSourceIdentity, ...]:
         return logical_sources_sorted(tuple(item.source for item in self.sources))
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not type(self):
+            return NotImplemented
+        return self.__dict__ == other.__dict__
+
+    def __hash__(self) -> int:
+        return hash((type(self), *self.__dict__.values()))
 
 
 def _line_starts(content: bytes) -> Sequence[int]:
