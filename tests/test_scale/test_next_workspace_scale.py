@@ -902,15 +902,6 @@ def test_tier1_hot_loop_routes_have_flat_python_calls_and_payload_bytes(
         )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "pre-existing unfiltered kind query growth (tracked under "
-        "dev.roadmap_item/core-072-surface-performance-laws-and-counters follow-up): "
-        "QueryRequest(kind=..., limit=5) without a where clause materializes QueryRowBinding "
-        "across all Subjects of the kind before paginating (contracts/query/results.py:148)"
-    ),
-)
 def test_tier1_query_unfiltered_page_is_flat(mf_session: MultiFileSession) -> None:
     measured: dict[str, int] = {}
     for world in (mf_session.small, mf_session.large):

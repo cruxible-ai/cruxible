@@ -186,6 +186,7 @@ _ALL_VERDICTS: tuple[EvidenceRelativeClaimVerdictV1, ...] = (
 )
 _ALL_CURRENCY: tuple[EvidenceCurrency, ...] = ("current", "not_applicable", "stale")
 _CONTAINS_DIGEST_DOMAIN = "playbill-compact-contains-v1"
+_KIND_SNAPSHOT_DIGEST_DOMAIN = "playbill-query-kind-snapshot-v1"
 _ENGINE_TYPES: dict[str, QueryValueType] = {
     "string": "string",
     "enum": "string",
@@ -278,6 +279,10 @@ class _Answer:
     replay: QueryReplay | None = None
     # The Claim paths the rendered rows served; ``render`` fills it.
     served: set[str] = field(default_factory=set)
+    # Set when the producer already sliced the requested page from an indexed
+    # total without materializing every candidate row.
+    total_candidates: int | None = None
+    snapshot: str | None = None
 
 
 @dataclass(frozen=True)
@@ -902,23 +907,29 @@ def _server_budgets(budgets: QueryBudgets, ceiling: int) -> QueryBudgets:
     )
 
 
-def _capped(result: ClaimQueryResult) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    clipped = tuple(
-        item for item in result.truncation.clipped_budgets if item != "include_max_items"
-    )
+def _format_capped(
+    clipped: tuple[str, ...], limits: Mapping[str, int | None]
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
     if not clipped:
         return (), ()
-    limits = {
-        "max_results": result.budgets.max_results,
-        "max_paths": result.budgets.max_paths,
-        "max_paths_per_result": result.budgets.max_paths_per_result,
-    }
     capped = tuple(f"{name}={limits.get(name)}" for name in clipped)
     note = (
         f"the answer hit the server cap {', '.join(capped)}; rows past it are not listed; "
         "narrow the query with where"
     )
     return capped, (note,)
+
+
+def _capped(result: ClaimQueryResult) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    clipped = tuple(
+        item for item in result.truncation.clipped_budgets if item != "include_max_items"
+    )
+    limits = {
+        "max_results": result.budgets.max_results,
+        "max_paths": result.budgets.max_paths,
+        "max_paths_per_result": result.budgets.max_paths_per_result,
+    }
+    return _format_capped(clipped, limits)
 
 
 def _default_columns(
@@ -1221,12 +1232,117 @@ def _compact_columns(
     return columns, output, notes
 
 
+def _validate_continuation(
+    continuation: _QueryCursor | None,
+    *,
+    snapshot: str,
+    total: int,
+) -> int:
+    if continuation is None:
+        return 0
+    if continuation.snapshot != _digest_part(snapshot):
+        raise ListCursorStale(
+            f"{ListCursorStale.error_code}: the query answer changed since the "
+            "cursor's first page; query again without a cursor"
+        )
+    if continuation.offset > total:
+        raise _cursor_mismatch("the cursor's place is past the end of the answer")
+    return continuation.offset
+
+
+def _plain_kind_page(
+    instance: PlaybillInstance,
+    coordinate: AcceptedProjectionCoordinate,
+    *,
+    kind: str,
+    with_retired: bool,
+    max_results: int,
+    limit: int,
+    continuation: _QueryCursor | None,
+) -> tuple[list[dict[str, str | None]], int, str, tuple[str, ...], tuple[str, ...]]:
+    """Slice one byte-ordered page of Subjects of ``kind`` directly from indexes.
+
+    Every accepted Subject path is ASCII ``subjects/<kind>/<id>.json`` using
+    only ``[a-z0-9_./-]`` (every byte ``> ord('"')`` with no JSON escaping), so
+    SQLite's BINARY ``ORDER BY path`` matches ``_Row.identity()`` byte order.
+    The exact total comes from the trigger-maintained ``query_subject_counts``
+    table, avoiding parsing Subject blobs or constructing ``QueryRowBinding``
+    for unreturned rows.
+    """
+
+    from cruxible_client.contracts.errors import ProjectionIntegrityError
+
+    with instance.bind_accepted_projection(coordinate) as projection:
+        connection = projection.typed.connection
+        if with_retired:
+            row = connection.execute(
+                "SELECT coalesce(sum(amount), 0) FROM query_subject_counts WHERE subject_kind=?",
+                (kind,),
+            ).fetchone()
+        else:
+            row = connection.execute(
+                "SELECT coalesce(sum(amount), 0) FROM query_subject_counts "
+                "WHERE subject_kind=? AND lifecycle='live'",
+                (kind,),
+            ).fetchone()
+        total_count = 0 if row is None else int(row[0])
+        total_candidates = min(total_count, max_results)
+        capped, cap_notes = _format_capped(
+            ("max_results",) if total_count > max_results else (),
+            {"max_results": max_results},
+        )
+        snapshot = typed_digest(
+            Sha256Value,
+            _KIND_SNAPSHOT_DIGEST_DOMAIN,
+            {
+                "coordinate": AcceptedCoordinate.from_internal(coordinate).model_dump(mode="json"),
+                "kind": kind,
+                "with_retired": with_retired,
+                "max_results": max_results,
+                "total_candidates": total_candidates,
+            },
+        ).tagged
+        start = _validate_continuation(continuation, snapshot=snapshot, total=total_candidates)
+        fetch_limit = min(limit, max(0, total_candidates - start))
+        if fetch_limit <= 0:
+            paths: tuple[str, ...] = ()
+        elif with_retired:
+            prefix = f"subjects/{kind}/"
+            upper = prefix[:-1] + chr(ord("/") + 1)
+            paths = tuple(
+                str(item[0])
+                for item in connection.execute(
+                    "SELECT path FROM subjects WHERE path>=? AND path<? "
+                    "ORDER BY path LIMIT ? OFFSET ?",
+                    (prefix, upper, fetch_limit, start),
+                )
+            )
+        else:
+            paths = tuple(
+                str(item[0])
+                for item in connection.execute(
+                    "SELECT path FROM subjects INDEXED BY subjects_by_kind_lifecycle_path "
+                    "WHERE subject_kind=? AND lifecycle='live' "
+                    "ORDER BY path LIMIT ? OFFSET ?",
+                    (kind, fetch_limit, start),
+                )
+            )
+    if len(paths) != fetch_limit:
+        raise ProjectionIntegrityError(
+            f"query_subject_counts disagrees with subjects for kind {kind!r}: "
+            f"expected {fetch_limit} page row(s) at offset {start}, found {len(paths)}"
+        )
+    return [{ROOT: path} for path in paths], total_candidates, snapshot, capped, cap_notes
+
+
 def _compact_subject_query(
     instance: PlaybillInstance,
     coordinate: AcceptedProjectionCoordinate,
     vocabulary: QueryVocabulary,
     request: QueryRequest,
     evaluation_time: datetime,
+    *,
+    continuation: _QueryCursor | None = None,
 ) -> _Answer:
     plan = _CompactPlan(vocabulary, request)
     checked = _require_refs(instance, coordinate, plan, _checked_filters(plan, request.where))
@@ -1344,6 +1460,61 @@ def _compact_subject_query(
     spec = QueryDefinitionSpec(**draft)
     definition = _accepted(spec)
     with_retired = "retired" in request.status
+    renderer = _RowRenderer(
+        instance=instance,
+        coordinate=coordinate,
+        vocabulary=vocabulary,
+        evaluation_time=evaluation_time,
+        columns=columns,
+        status=request.status,
+        claims=request.claims,
+        lifecycle=with_retired,
+    )
+    changed: dict[str, int] = {}
+
+    def render(page: Sequence[Any]) -> list[dict[str, Any]]:
+        rendered = renderer.render(cast(Sequence[dict[str, str | None]], page))
+        if not recency_column:
+            return rendered
+        roots = [row.get(ROOT) for row in page]
+        missing = {root for root in roots if root is not None and root not in changed}
+        if missing:
+            changed.update(subject_last_changed(instance, coordinate, missing))
+        for row, root in zip(rendered, roots, strict=True):
+            row[LAST_CHANGED_FIELD] = None if root is None else changed.get(root, 0)
+        return rendered
+
+    if (
+        not request.where
+        and request.contains is None
+        and not follows
+        and not orderings
+        and recency_order is None
+    ):
+        page_candidates, total_candidates, snapshot, capped, cap_notes = _plain_kind_page(
+            instance,
+            coordinate,
+            kind=plan.kind,
+            with_retired=with_retired,
+            max_results=COMPACT_QUERY_MAX_RESULTS,
+            limit=request.limit,
+            continuation=continuation,
+        )
+        return _Answer(
+            mode="inline",
+            kind=plan.kind,
+            spec_digest=definition.artifact_digest,
+            columns=tuple(output),
+            candidates=page_candidates,
+            keys=(),
+            render=render,
+            capped=capped,
+            notes=(*notes, *cap_notes),
+            served=renderer.served,
+            total_candidates=total_candidates,
+            snapshot=snapshot,
+        )
+
     result = evaluate_accepted_query(
         instance,
         definition,
@@ -1364,16 +1535,6 @@ def _compact_subject_query(
                 {bound for row in candidates if (bound := row.get(ROOT)) is not None},
             )
         candidates = [row for row in candidates if lifecycles.get(row.get(ROOT) or "") != "retired"]
-    renderer = _RowRenderer(
-        instance=instance,
-        coordinate=coordinate,
-        vocabulary=vocabulary,
-        evaluation_time=evaluation_time,
-        columns=columns,
-        status=request.status,
-        claims=request.claims,
-        lifecycle=with_retired,
-    )
     if inline or request.contains is not None:
         candidates = _apply_inline(
             instance,
@@ -1389,7 +1550,6 @@ def _compact_subject_query(
         )
     # last_changed is read for every candidate only when the answer is filtered
     # or ordered by it; a column alone reads it for the rendered page.
-    changed: dict[str, int] = {}
     if recent or recency_order is not None:
         changed = subject_last_changed(
             instance,
@@ -1430,18 +1590,6 @@ def _compact_subject_query(
                 f"{LAST_CHANGED_FIELD} orders only the rows under the server cap; narrow the "
                 "query with where (e.g. last_changed>=N) to see the most recent",
             )
-
-    def render(page: Sequence[Any]) -> list[dict[str, Any]]:
-        rendered = renderer.render(cast(Sequence[dict[str, str | None]], page))
-        if not recency_column:
-            return rendered
-        roots = [row.get(ROOT) for row in page]
-        missing = {root for root in roots if root is not None and root not in changed}
-        if missing:
-            changed.update(subject_last_changed(instance, coordinate, missing))
-        for row, root in zip(rendered, roots, strict=True):
-            row[LAST_CHANGED_FIELD] = None if root is None else changed.get(root, 0)
-        return rendered
 
     return _Answer(
         mode="inline",
@@ -2675,22 +2823,32 @@ def service_playbill_query(
             )
         answer = _contains_everywhere(instance, coordinate, vocabulary, request, evaluation_time)
     else:
-        answer = _compact_subject_query(instance, coordinate, vocabulary, request, evaluation_time)
+        answer = _compact_subject_query(
+            instance,
+            coordinate,
+            vocabulary,
+            request,
+            evaluation_time,
+            continuation=continuation,
+        )
 
     served = AcceptedCoordinate.from_internal(coordinate)
-    snapshot = list_snapshot([list(key) for key in answer.keys])
-    start = 0
-    if continuation is not None:
-        if continuation.snapshot != _digest_part(snapshot):
-            raise ListCursorStale(
-                f"{ListCursorStale.error_code}: the query answer changed since the "
-                "cursor's first page; query again without a cursor"
-            )
-        if continuation.offset > len(answer.candidates):
-            raise _cursor_mismatch("the cursor's place is past the end of the answer")
-        start = continuation.offset
-    page = tuple(answer.candidates[start : start + request.limit])
-    truncated = start + len(page) < len(answer.candidates)
+    snapshot = (
+        answer.snapshot
+        if answer.snapshot is not None
+        else list_snapshot([list(key) for key in answer.keys])
+    )
+    pre_sliced = answer.total_candidates is not None
+    total_candidates = (
+        len(answer.candidates) if answer.total_candidates is None else answer.total_candidates
+    )
+    start = _validate_continuation(continuation, snapshot=snapshot, total=total_candidates)
+    page = (
+        tuple(answer.candidates)
+        if pre_sliced
+        else tuple(answer.candidates[start : start + request.limit])
+    )
+    truncated = start + len(page) < total_candidates
     # Every row is bounded by get's card rule: a string over 500 characters is
     # a TruncatedText preview and an object value a ShownObject. A row cell
     # names no whole read (no one Claim backs it); claims=True gives each
@@ -2719,7 +2877,7 @@ def service_playbill_query(
         rows=tuple(rows),
         truncated=truncated or bool(answer.capped),
         next_cursor=next_cursor,
-        remaining=len(answer.candidates) - start - len(page),
+        remaining=total_candidates - start - len(page),
         capped=answer.capped,
         notes=answer.notes,
         receipt=QueryReceipt(
