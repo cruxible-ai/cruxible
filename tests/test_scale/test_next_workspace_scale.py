@@ -946,11 +946,16 @@ def test_tier1_scoped_single_file_next_coverage_payload_is_flat(
 @pytest.mark.xfail(
     strict=True,
     reason=(
-        "pre-existing partial-observation next growth (tracked under "
-        "dev.roadmap_item/core-072-surface-performance-laws-and-counters follow-up): "
-        "when workspace_observation observes 1 of F cited workspace sources, playbill_next "
-        "materializes citation_source_unobserved items for all F - 1 unobserved sources "
-        "before slicing to limit=5 (service/discovery/next.py:7671 _collect_claim_ids_from_value)"
+        "owner dev.roadmap_item/core-072-next-unobserved-sources-paginate-before-materialize "
+        "(blocked on frozen digest ruling): when workspace_observation observes 1 of F cited "
+        "workspace sources (observed_roots=None), playbill_next emits citation_source_unobserved "
+        "rows for all F - 1 unobserved sources (facts.py:3000, next.py:4658-4753, 7671-7880). "
+        "Frozen playbill-next-result-v2 requires every page's result_digest to equal the flat "
+        "SHA-256 over the full humanized items array after evaluation_time "
+        "(next.py:827,881,2082-2090; contracts/_root.py:1937; test_next_pages.py:99), and "
+        "_QUEUE_MEMO keeps all F - 1 items for since_result_digest diffing (next.py:8097,8162). "
+        "Requires maintainer ruling (scoped observation contract, Merkle/v3 digest, or "
+        "page-scoped digest on truncated pages)."
     ),
 )
 def test_tier1_scoped_single_file_next_python_calls_is_flat(
