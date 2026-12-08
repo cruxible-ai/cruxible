@@ -1,0 +1,39 @@
+{
+  "entries": [
+    {
+      "revision": 73,
+      "name": "retiring-query-traversal",
+      "digest": "sha256:5b1e93a005c680b1709f9c58c6fba03ef8ff87f9ec4b38b1b7fab6fb04891be8",
+      "introduced_in": "0.5.0",
+      "status": "active"
+    },
+    {
+      "revision": 74,
+      "name": "based-on-observation-carry",
+      "digest": "sha256:5925eaa1f538489f6de2befc2bc44718d8d317eefa12a192d16af1f94c884dac",
+      "introduced_in": "0.6.0",
+      "status": "active"
+    },
+    {
+      "revision": 75,
+      "name": "provider-credentials",
+      "digest": "sha256:3f1f8582a81c3f5f4d89090a6f26086d2bdf2db7c1fd5bd0d6a96bc6c5b7d464",
+      "introduced_in": "0.7.0",
+      "status": "active"
+    },
+    {
+      "revision": 76,
+      "name": "source-registry",
+      "digest": "sha256:1cd91e24eb7a5822da7bde9f3425e67ac03972722c2cf3c9543594eef2b9fcce",
+      "introduced_in": "0.7.0",
+      "status": "active"
+    },
+    {
+      "revision": 77,
+      "name": "grouped-claims-terminal",
+      "digest": "sha256:3da9edb39c9f5c1b18ed9230dac27ace21396932ece9b3eade955a59113cd9cc",
+      "introduced_in": "0.7.0",
+      "status": "active"
+    }
+  ]
+}

@@ -92,9 +92,16 @@ def no_daemon_message(command_name: str) -> str:
     from cruxible_core.server.config import get_server_state_root
 
     try:
-        socket = str(default_socket_path(get_server_state_root()))
+        state_root = get_server_state_root()
     except CoreError:
         socket = "<CRUXIBLE_STATE_ROOT>/run/daemon.sock"
+    else:
+        from cruxible_core.cli.commands.server import _starting_daemon_note
+
+        starting = _starting_daemon_note(state_root)
+        if starting is not None:
+            return starting
+        socket = str(default_socket_path(state_root))
     return (
         f"{command_name} needs server mode: the CLI sends the command to a running "
         "Cruxible daemon, which holds the state; nothing runs in this process. No daemon "

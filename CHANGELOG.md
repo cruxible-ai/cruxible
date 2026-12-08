@@ -7,6 +7,50 @@ that lands it; entries move under a version heading when the release is
 tagged. Work items for these changes live on the active release line in
 the project's own state instance.
 
+## [0.7.1] - 2026-12-07
+
+### Fixed
+
+- **Pre-revision-76 auto-source lowering:** `doc_writes.write_workspace` no
+  longer emits automatic `WriteSourceRegistration` payloads on instances whose
+  accepted head uses a shipped compiler prior to revision 76 (`73`, `74`, or
+  `75`). Workspace-file citations and `tx.note()` writes keep working without
+  forcing `cruxible compiler upgrade`, preserving local portable
+  `.cruxible/files.yaml` cataloging for newly cited or edited files while
+  keeping explicit revision-76+ requests (`cruxible source add`,
+  `snapshot=True`, caller-supplied `WriteRequest.sources`) rejected with
+  `cruxible.authoring.source_requires_compiler_upgrade`. Admission state is
+  cached per client and instance keyed by accepted head `git_oid`, so live
+  clients refresh immediately after a governed compiler upgrade.
+- **`TxRefusalError` local refusal wrapping:** pass `WriteRefusalError.detail`
+  (and return `self.detail` from `TxRefusalError.message`) when wrapping local
+  refusals (`outcome=None`) so error codes and repair lines are not duplicated.
+- **Strict MkDocs documentation build and upgrading guide:** rewrote 1808
+  legacy relative links in `docs/advanced-sdk.md` (and updated four stale 0.5.0
+  freshness anchors to 0.6.0) so `mkdocs build --strict` exits 0 with zero
+  warnings; updated `docs/upgrading.md` to cover compiler revisions 75
+  (`provider-credentials`), 76 (`source-registry`), and 77
+  (`grouped-claims-terminal`, genesis default) plus the two-minor deprecation
+  notice policy.
+
+### Added
+
+- **Compiler revision lifecycle ledger and CI guardrails:** added append-only
+  `tests/test_guardrails/compiler_revision_lifecycle.json` (pinning revisions
+  73 through 77) and `tests/test_guardrails/test_compiler_deprecation_rules.py`
+  enforcing digest/doc lockstep, the minimum two-minor deprecation notice
+  window (`dd-compiler-deprecation-window-2-minors-2026-12-07`) with two-way
+  removal lockstep and anti-backdating against `origin/main`, direct upgrade
+  edges and executed upgrades to `CURRENT_COMPILER`, the cross-revision
+  non-forcing behavioral matrix (`73` through `77`), and opt-in gating symmetry.
+- **CLI startup and `server stop --socket` polish:** local Unix-socket CLI
+  commands (`orient`, `next`, `get`, and related verbs) reuse
+  `startup_progress` inspection on `FileNotFoundError` / `ConnectionRefusedError`
+  (and in `no_daemon_message`) to report `Daemon is starting (pid ...), not hung`
+  instead of suggesting `cruxible server start`; passing `--socket` to
+  `cruxible server stop` emits a clear usage hint pointing to
+  `cruxible --server-socket PATH server stop` (or `CRUXIBLE_SERVER_SOCKET`).
+
 ## [0.7.0] - 2026-12-07
 
 ### Added

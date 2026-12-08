@@ -91,7 +91,7 @@ class TxRefusalError(WriteRefusalError):
         """Human-readable refusal detail."""
         if self.outcome is not None and self.outcome.refusal is not None:
             return str(self.outcome.refusal.message)
-        return str(self)
+        return self.detail
 
     @property
     def repair(self) -> str | None:
@@ -1823,7 +1823,7 @@ class Tx:
             detail = (
                 err.outcome.refusal.message
                 if err.outcome is not None and err.outcome.refusal is not None
-                else str(err)
+                else err.detail
             )
             raise TxRefusalError(
                 err.error_code,

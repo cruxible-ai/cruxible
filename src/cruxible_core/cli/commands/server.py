@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -471,7 +472,48 @@ def server_start_cmd(
     )
 
 
-@server_group.command("stop")
+class _ServerStopCommand(click.Command):
+    """Give a clear root-option hint when `--socket` is passed to `server stop`."""
+
+    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        raw_args = list(args)
+        try:
+            return super().parse_args(ctx, args)
+        except click.NoSuchOption as exc:
+            if exc.option_name == "--socket":
+                sock_arg = "PATH"
+                remaining: list[str] = []
+                idx = 0
+                while idx < len(raw_args):
+                    token = raw_args[idx]
+                    if token == "--socket":
+                        if idx + 1 < len(raw_args) and not raw_args[idx + 1].startswith("-"):
+                            sock_arg = raw_args[idx + 1]
+                            idx += 2
+                            continue
+                        idx += 1
+                        continue
+                    if token.startswith("--socket="):
+                        value = token.removeprefix("--socket=")
+                        if value:
+                            sock_arg = value
+                        idx += 1
+                        continue
+                    remaining.append(token)
+                    idx += 1
+                suffix = (
+                    (" " + " ".join(shlex.quote(arg) for arg in remaining)) if remaining else ""
+                )
+                ctx.fail(
+                    "No such option: --socket (`--socket` belongs to `cruxible server start` "
+                    "only). "
+                    f"Use `cruxible --server-socket {shlex.quote(sock_arg)} server stop{suffix}` "
+                    "(or set `CRUXIBLE_SERVER_SOCKET`)."
+                )
+            raise
+
+
+@server_group.command("stop", cls=_ServerStopCommand)
 @click.option("--json", "output_json", is_flag=True, default=False, help="Output as JSON.")
 @click.option(
     "--timeout",
