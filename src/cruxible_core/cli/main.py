@@ -316,6 +316,97 @@ def _active_transport_label(exc: httpx.TransportError) -> str:
     return "configured Cruxible server"
 
 
+def _is_local_socket_connect_error(exc: BaseException) -> bool:
+    """True when the exception chain stems from a missing or refused Unix socket."""
+
+    import errno
+
+    seen: set[int] = set()
+    queue: list[BaseException] = [exc]
+    while queue:
+        current = queue.pop()
+        obj_id = id(current)
+        if obj_id in seen:
+            continue
+        seen.add(obj_id)
+        if isinstance(current, FileNotFoundError | ConnectionRefusedError):
+            return True
+        if isinstance(current, OSError) and current.errno in (errno.ENOENT, errno.ECONNREFUSED):
+            return True
+        if current.__cause__ is not None:
+            queue.append(current.__cause__)
+        if current.__context__ is not None:
+            queue.append(current.__context__)
+    return False
+
+
+def _starting_daemon_note_for_local_socket(exc: BaseException) -> str | None:
+    """Return the startup progress note when a local Unix-socket connect fails during start."""
+
+    if not _is_local_socket_connect_error(exc):
+        return None
+    ctx = click.get_current_context(silent=True)
+    root_obj: dict[str, Any] = {}
+    if ctx is not None:
+        root = ctx.find_root()
+        if isinstance(root.obj, dict):
+            root_obj = root.obj
+    if root_obj.get("server_url") and not root_obj.get("server_socket"):
+        return None
+    raw_socket = root_obj.get("server_socket")
+    if not raw_socket:
+        target = getattr(exc, "target", None)
+        if isinstance(target, str):
+            if target.startswith("unix socket "):
+                raw_socket = target.removeprefix("unix socket ").strip()
+            elif target.startswith("unix:"):
+                raw_socket = target.removeprefix("unix:").strip()
+    if not raw_socket:
+        return None
+    try:
+        sock_path = Path(str(raw_socket)).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError):
+        return None
+
+    from cruxible_core.cli.commands.server import _starting_daemon_note
+    from cruxible_core.errors import CoreError
+    from cruxible_core.mcp.daemon import default_socket_path
+    from cruxible_core.server.config import get_server_state_root
+    from cruxible_core.server.state_lock import read_state_lock
+
+    candidates: list[Path] = []
+    if sock_path.parent.name == "run":
+        candidates.append(sock_path.parent.parent)
+    try:
+        default_root = get_server_state_root()
+    except CoreError:
+        default_root = None
+    if default_root is not None and default_root not in candidates:
+        matches_default = False
+        try:
+            matches_default = (
+                default_socket_path(default_root).expanduser().resolve(strict=False) == sock_path
+            )
+        except (OSError, RuntimeError):
+            matches_default = False
+        if not matches_default:
+            holder = read_state_lock(default_root)
+            if holder is not None and holder.transport.startswith("unix socket "):
+                held_raw = holder.transport.removeprefix("unix socket ").strip()
+                try:
+                    matches_default = Path(held_raw).expanduser().resolve(strict=False) == sock_path
+                except (OSError, RuntimeError):
+                    matches_default = False
+        if matches_default:
+            candidates.append(default_root)
+
+    for candidate in candidates:
+        note = _starting_daemon_note(candidate)
+        if note is not None:
+            return note
+    return None
+
+
 def _active_target_source() -> str:
     ctx = click.get_current_context(silent=True)
     if ctx is None or not isinstance(ctx.find_root().obj, dict):
@@ -387,6 +478,10 @@ def handle_errors(f: Any) -> Any:
             from cruxible_client.errors import CoreError as ClientCoreError
 
             if isinstance(exc, ServerUnreachableError):
+                starting = _starting_daemon_note_for_local_socket(exc)
+                if starting is not None:
+                    click.secho(f"Error: {starting}", fg="red", err=True)
+                    sys.exit(1)
                 # Transport failures already render as a friendly single line;
                 # the class-name prefix would only add noise.
                 click.secho(
@@ -472,6 +567,10 @@ def handle_errors(f: Any) -> Any:
             import httpx
 
             if isinstance(exc, httpx.TransportError):
+                starting = _starting_daemon_note_for_local_socket(exc)
+                if starting is not None:
+                    click.secho(f"Error: {starting}", fg="red", err=True)
+                    sys.exit(1)
                 click.secho(
                     "Error: could not reach Cruxible server at "
                     f"{_active_transport_label(exc)}: {exc} "

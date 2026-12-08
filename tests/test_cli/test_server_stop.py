@@ -212,3 +212,29 @@ def test_server_stop_help_names_the_transport_form_that_parses(
     result = runner.invoke(cli, ["--server-socket", str(tmp_path / "d.sock"), "server", "stop"])
     assert result.exit_code == 0, result.output
     assert client.stop_calls == 1
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["separate", "equals_with_json", "missing_value"],
+)
+def test_server_stop_socket_option_emits_clear_root_flag_hint(
+    runner: CliRunner, tmp_path: Path, mode: str
+) -> None:
+    """`cruxible server stop --socket PATH` hints at `--server-socket` and env var."""
+
+    sock = str(tmp_path / "my.sock")
+    if mode == "separate":
+        argv = ["server", "stop", "--socket", sock]
+        expected_cmd = f"cruxible --server-socket {sock} server stop"
+    elif mode == "equals_with_json":
+        argv = ["server", "stop", f"--socket={sock}", "--json"]
+        expected_cmd = f"cruxible --server-socket {sock} server stop --json"
+    else:
+        argv = ["server", "stop", "--socket"]
+        expected_cmd = "cruxible --server-socket PATH server stop"
+
+    result = runner.invoke(cli, argv)
+    assert result.exit_code == 2, result.output
+    assert expected_cmd in result.output
+    assert "CRUXIBLE_SERVER_SOCKET" in result.output
