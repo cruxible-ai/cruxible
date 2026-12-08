@@ -708,10 +708,17 @@ def prepare_provider_package(
         index_url=custody.as_uri(),
         url=pin.url,
     )
-    shared_runtime_dir = cache_root / "runtimes"
+    # Seal v4 symlinks .venv/bin/python to a shared read-only runtime holding
+    # only bin/python* and lib/libpython*. On Linux python-build-standalone
+    # builds (3.11.18 / 3.12.16 / 3.13.18), following that external symlink
+    # breaks PEP 405 pyvenv.cfg lookup (sys.base_prefix falls back to '/install'
+    # and fails importing 'encodings'). Keep seal v4 for macOS and materialize
+    # seal v3 (per-env copied interpreter + libpython) off macOS; verification
+    # accepts both v3 and v4 on all platforms.
+    shared_runtime_dir = cache_root / "runtimes" if sys.platform == "darwin" else None
     builder_kwargs: dict[str, Any] = {"python_executable": sys.executable}
     builder_params = inspect.signature(backend.UvSyncBuilder.__init__).parameters
-    if "shared_runtime_dir" in builder_params:
+    if shared_runtime_dir is not None and "shared_runtime_dir" in builder_params:
         builder_kwargs["shared_runtime_dir"] = shared_runtime_dir
     if "link_mode" in builder_params and sys.platform != "darwin":
         # On Linux filesystems without reflink support (e.g. ext4), uv 0.13+
@@ -724,7 +731,10 @@ def prepare_provider_package(
     # distinct locks need distinct environments even for equivalent resolution.
     cache_cls = toolchain("cache").MaterializationCache
     cache_kwargs: dict[str, Any] = {}
-    if "shared_runtime_dir" in inspect.signature(cache_cls.__init__).parameters:
+    if (
+        shared_runtime_dir is not None
+        and "shared_runtime_dir" in inspect.signature(cache_cls.__init__).parameters
+    ):
         cache_kwargs["shared_runtime_dir"] = shared_runtime_dir
     cache = cache_cls(
         cache_root / "raw-locks" / lock.lock_sha256.removeprefix("sha256:"),

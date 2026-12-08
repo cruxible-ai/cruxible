@@ -134,10 +134,13 @@ the project's own state instance.
   MVCC SQLite database with `WITHOUT ROWID` tables, partial literal storage, and
   alias-only vocabulary interning.
 - **v4 shared Python runtime seal and provider environment GC:** adopted the v4
-  shared Python runtime seal in core with operator-reload venv symlink
-  preservation, loader closure checks, and V2/V3 verification, plus safe
-  mark-sweep GC for provider environments and custody with in-flight environment
-  pinning and bounded settlement cleanup.
+  shared Python runtime seal in core (used for new materializations on macOS;
+  off macOS core continues materializing seal v3 with copy link mode to avoid
+  Linux standalone-Python symlink prefix fallback and ext4 hardlinks, while
+  verifying V2/V3/V4 seals everywhere) with operator-reload venv symlink
+  preservation and loader closure checks, plus safe mark-sweep GC for provider
+  environments and custody with in-flight environment pinning and bounded
+  settlement cleanup.
 - **CLI discovery, flags, and batch read additions:** added `cruxible line
   list`, grouped root `cruxible --help` sections, CLI command aliases and inline
   JSON input support, `provider publish --yes --json`,
