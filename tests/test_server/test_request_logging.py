@@ -572,3 +572,43 @@ def test_timed_access_logs_include_utc_timestamp_latency_and_strip_secrets(
     )
     assert "\n" not in sanitized and "\r" not in sanitized and "secret=123" not in sanitized
     assert sanitized.endswith('"GET /api/v1/get HTTP/1.1" 200 3.5ms')
+
+
+def test_access_log_handler_drops_records_when_stream_closed(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Closing the stream bound to configure_access_logging must not emit logging tracebacks."""
+    import logging
+
+    from cruxible_core.server.request_logging import (
+        ACCESS_LOGGER_NAME,
+        configure_access_logging,
+    )
+
+    class _CloseOnWrite(io.StringIO):
+        def write(self, s: str) -> int:
+            self.close()
+            return super().write(s)
+
+    logger = logging.getLogger(ACCESS_LOGGER_NAME)
+    prior_level = logger.level
+    prior_propagate = logger.propagate
+    prior_handlers = list(logger.handlers)
+    line = '2026-12-08T00:00:00.000000Z INFO testclient:50000 "GET /version HTTP/1.1" 200 1.0ms'
+    try:
+        closed_buf = io.StringIO()
+        configure_access_logging(stream=closed_buf)
+        closed_buf.close()
+        logger.info(line)
+
+        configure_access_logging(stream=_CloseOnWrite())
+        logger.info(line)
+    finally:
+        logger.handlers[:] = prior_handlers
+        logger.setLevel(prior_level)
+        logger.propagate = prior_propagate
+
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.err
+    assert "Logging error" not in captured.err
+    assert captured.out == ""

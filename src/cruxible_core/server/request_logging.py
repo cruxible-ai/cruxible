@@ -281,6 +281,22 @@ def format_access_log_line(
     )
 
 
+class _AccessLogStreamHandler(logging.StreamHandler):  # type: ignore[type-arg]
+    """StreamHandler that drops access log records once its target stream closes."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        stream = self.stream
+        if stream is None or getattr(stream, "closed", False):
+            return
+        super().emit(record)
+
+    def handleError(self, record: logging.LogRecord) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, ValueError) and getattr(self.stream, "closed", False):
+            return
+        super().handleError(record)
+
+
 def configure_access_logging(stream: TextIO | None = None) -> logging.Logger:
     """Configure daemon HTTP access logs with ISO/UTC timestamps and per-request latency."""
 
@@ -290,7 +306,7 @@ def configure_access_logging(stream: TextIO | None = None) -> logging.Logger:
     for existing in list(logger.handlers):
         if getattr(existing, "_cruxible_access_handler", False):
             logger.removeHandler(existing)
-    handler = logging.StreamHandler(sys.stderr if stream is None else stream)
+    handler = _AccessLogStreamHandler(sys.stderr if stream is None else stream)
     handler.setFormatter(logging.Formatter("%(message)s"))
     handler._cruxible_access_handler = True  # type: ignore[attr-defined]
     logger.addHandler(handler)
