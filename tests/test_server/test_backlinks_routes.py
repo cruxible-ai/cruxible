@@ -86,9 +86,168 @@ def test_sdk_guides_link_holds_the_context_coordinate(playbill_http, tmp_path):
     # The head moves past the pinned context.
     moved = cx.note("other.md", text="# Other\nMore.\n", about=(f"{KIND}/wi-2",), because="y")
     assert moved.status == "accepted", moved
-    before = (workspace / ".cruxible" / "files.yaml").read_text()
+    files_yaml = workspace / ".cruxible" / "files.yaml"
+    assert not files_yaml.exists()
     with pytest.raises(Exception, match="state_moved"):
         pinned.link("notes.md", guides=(target,))
-    assert (workspace / ".cruxible" / "files.yaml").read_text() == before
+    assert not files_yaml.exists()
     # at=None deliberately opts out of the pin; the current context holds the head.
     assert pinned.link("notes.md", guides=(target,), at=None).catalog_written
+    assert files_yaml.exists()
+
+
+def test_same_write_subject_and_note_via_world_sdk_and_cli_json(
+    playbill_http, tmp_path, monkeypatch
+):
+    """D3 end-to-end: minted, keyed, existing, note-only draft, dry_run/submit, SDK & CLI."""
+    import json
+
+    from click.testing import CliRunner
+
+    from cruxible_client.transport.http import CruxibleClient
+    from cruxible_core.cli.main import cli
+
+    cx, _instance, workspace = _context(playbill_http, tmp_path)
+    http, instance_id, _ = playbill_http
+
+    # Register one minted kind alongside the seeded keyed project.work_item kind.
+    minted_kind = "project.finding"
+    kind_changes = cx.changes(rationale="Register minted finding kind.")
+    kind_changes.field(
+        minted_kind,
+        "summary",
+        "string{min_len: 1, max_len: 200}",
+        description="Finding summary.",
+    )
+    kind_changes.subject_kind(name=minted_kind, minted=True)
+    seeded_kind = kind_changes.submit()
+    assert seeded_kind.outcome is not None and seeded_kind.outcome.status == "landed"
+    cx.refresh()
+    # 1. SDK cx.tx(): minted Subject + Note with dry_run / submit parity.
+    with cx.tx(because="Preview minted + note.", dry_run=True) as dry_tx:
+        dry_ref = dry_tx.put_raw(minted_kind, summary="Heap spike in worker")
+        dry_tx.note(
+            "triage.md",
+            heading="Minted Finding",
+            text="Observed in prod.",
+            about=[dry_ref, f"{KIND}/wi-1"],
+        )
+    assert dry_tx.receipt is not None and dry_tx.receipt.status == "would_accept"
+    assert not (workspace / "triage.md").exists()
+
+    with cx.tx(because="Create minted + note.") as live_tx:
+        finding = live_tx.put_raw(minted_kind, summary="Heap spike in worker")
+        live_tx.note(
+            "triage.md",
+            heading="Minted Finding",
+            text="Observed in prod.",
+            about=[finding, f"{KIND}/wi-1"],
+        )
+    assert live_tx.receipt is not None and live_tx.receipt.status == "accepted"
+    assert live_tx.receipt.outcome is not None and live_tx.receipt.outcome.docs[0].written
+    finding_addr = str(finding)
+    assert finding_addr.startswith(f"{minted_kind}/")
+    assert live_tx.receipt.outcome.changes[-1].about == tuple(
+        sorted([finding_addr, f"{KIND}/wi-1"])
+    )
+    assert "# Minted Finding" in (workspace / "triage.md").read_text()
+    cx.refresh()
+    assert any(link.relation == "about" for link in cx.backlinks(finding_addr).links)
+
+    # 2. SDK cx.tx(): keyed Subject + Note, then keyed create resolving to existing Subject.
+    with cx.tx(because="Preview keyed + note.", dry_run=True) as dry_ktx:
+        wi_dry = dry_ktx.put_raw(KIND, "wi-alpha", status="ready")
+        dry_ktx.note("triage.md", heading="Keyed Item", text="Alpha rationale.", about=[wi_dry])
+    assert dry_ktx.receipt is not None and dry_ktx.receipt.status == "would_accept"
+    assert dry_ktx.receipt.outcome is not None
+    assert dry_ktx.receipt.outcome.changes[-1].about == (f"{KIND}/wi-alpha",)
+
+    with cx.tx(because="Create keyed + note.") as live_ktx:
+        wi_new = live_ktx.put_raw(KIND, "wi-alpha", status="ready")
+        live_ktx.note("triage.md", heading="Keyed Item", text="Alpha rationale.", about=[wi_new])
+    assert live_ktx.receipt is not None and live_ktx.receipt.status == "accepted"
+    assert str(wi_new) == f"{KIND}/wi-alpha"
+    assert live_ktx.receipt.outcome is not None
+    assert live_ktx.receipt.outcome.changes[-1].about == (f"{KIND}/wi-alpha",)
+
+    with cx.tx(because="Reuse existing + note.") as reuse_tx:
+        reuse_tx.put_raw(KIND, "wi-alpha")
+        reuse_tx.note(
+            "triage.md", heading="Existing Reuse", text="Second note.", about=[f"{KIND}/wi-alpha"]
+        )
+    assert reuse_tx.receipt is not None and reuse_tx.receipt.status == "accepted"
+    assert reuse_tx.receipt.outcome is not None
+    assert reuse_tx.receipt.outcome.subjects_added == ()
+    assert reuse_tx.receipt.outcome.changes[-1].about == (f"{KIND}/wi-alpha",)
+
+    # 3. SDK cx.tx(): keyed Subject + Note in one transaction.
+    with cx.tx(because="Create draft with note.") as orphan_tx:
+        orphan = orphan_tx.put_raw(KIND, "wi-orphan", status="blocked")
+        orphan_tx.note("triage.md", heading="Orphan Note", text="Creates orphan.", about=[orphan])
+    assert orphan_tx.receipt is not None and orphan_tx.receipt.status == "accepted"
+    assert str(orphan) == f"{KIND}/wi-orphan"
+    assert orphan_tx.receipt.outcome is not None
+    assert orphan_tx.receipt.outcome.changes[-1].about == (f"{KIND}/wi-orphan",)
+    cx.refresh()
+    assert any(link.relation == "about" for link in cx.backlinks(f"{KIND}/wi-orphan").links)
+
+    # 4. CLI `cruxible write` JSON: minted + keyed new + keyed existing (dry-run & submit).
+    transport = CruxibleClient(base_url="http://cruxible")
+    transport._client = http  # type: ignore[assignment]
+    monkeypatch.setattr("cruxible_core.cli.commands._common._get_client", lambda: transport)
+    monkeypatch.chdir(workspace)
+
+    def run_cli_write(payload: dict[str, object], *, dry_run: bool = False) -> dict[str, object]:
+        path = workspace / "write_req.json"
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        args = [
+            "--server-url",
+            "http://cruxible",
+            "--instance-id",
+            instance_id,
+            "write",
+            str(path),
+            "--json",
+        ]
+        if dry_run:
+            args.append("--dry-run")
+        result = CliRunner().invoke(cli, args)
+        assert result.exit_code == 0, result.output
+        return json.loads(result.stdout)
+
+    cli_payload = {
+        "because": "CLI same-write minted + keyed + existing + note",
+        "docs": [
+            {
+                "op": "append",
+                "id": "cli-note",
+                "file": "cli_notes.md",
+                "heading": "CLI Context",
+                "text": "Created via CLI JSON.",
+            }
+        ],
+        "changes": [
+            {"op": "create", "label": "m", "subject_kind": minted_kind},
+            {"op": "create", "label": "k", "subject_kind": KIND, "key": "wi-cli"},
+            {"op": "create", "label": "e", "subject_kind": KIND, "key": "wi-1"},
+            {
+                "op": "about",
+                "ref": "cli-note",
+                "subjects": [{"created": "m"}, {"created": "k"}, {"created": "e"}],
+            },
+        ],
+    }
+    cli_dry = run_cli_write(cli_payload, dry_run=True)
+    assert cli_dry["status"] == "would_accept"
+    assert not (workspace / "cli_notes.md").exists()
+    assert cli_dry["changes"][3].get("about") is None
+
+    cli_live = run_cli_write(cli_payload, dry_run=False)
+    assert cli_live["status"] == "accepted"
+    assert (workspace / "cli_notes.md").exists()
+    created_minted = cli_live["changes"][0]["subject"]
+    assert created_minted.startswith(f"{minted_kind}/")
+    assert cli_live["changes"][2]["resolved"] == "existing"
+    assert cli_live["changes"][3]["about"] == sorted(
+        [created_minted, f"{KIND}/wi-1", f"{KIND}/wi-cli"]
+    )

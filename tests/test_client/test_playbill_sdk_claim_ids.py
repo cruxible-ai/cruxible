@@ -4,7 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from cruxible_client import ClaimRef, ClaimRole, Cruxible, Disposition
+from cruxible_client import Cruxible
+from cruxible_client.advanced import ClaimRef, ClaimRole, Disposition
 from tests.test_client.test_playbill_sdk import _Client, _workspace
 
 

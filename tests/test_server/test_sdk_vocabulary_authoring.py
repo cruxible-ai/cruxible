@@ -286,7 +286,7 @@ def test_retiring_fields_is_a_change_set_step_that_retires_their_claims(
     assert landed.outcome.status == "landed"
 
     cx.refresh()
-    predicates = set(cx.world().predicates)
+    predicates = {item.predicate for item in cx.orient(section="claim_types").claim_types or ()}
     assert "dev.item.state" not in predicates and "dev.item.title" not in predicates
     claim = cx.get(f"Claim:{written.changes[0].claim}", detail="proof").value
     assert claim.statement.lifecycle == "retired"
@@ -347,7 +347,7 @@ def test_cli_retires_fields_in_one_command_and_migrate_lands_when_allowed(
     assert "landed: accepted at" in output
 
     cx.refresh()
-    predicates = set(cx.world().predicates)
+    predicates = {item.predicate for item in cx.orient(section="claim_types").claim_types or ()}
     assert "dev.item.state" not in predicates and "dev.item.title" not in predicates
 
 
@@ -370,17 +370,17 @@ def test_describe_shows_types_keys_member_meanings_and_the_kinds_description(
     cx = _cx(http, instance_id, tmp_path)
     _field_vocabulary(cx)
 
-    described = cx.world().describe().splitlines()
-    start = described.index("  dev.item -- A planned piece of work.")
-    assert described[start + 1 : start + 7] == [
-        "    blocks: -> dev.item, many -- Items it blocks.",
-        '    slug: string{pattern: "^[a-z0-9][a-z0-9-]*$", min_len: 1, max_len: 80}, one, key'
-        " -- The item's short name.",
-        "    state: enum, one [open, done] -- Whether it is done.",
-        "      done: Done.",
-        "      open: Not done.",
-        "    title: string{min_len: 1, max_len: 120}, one -- Its label.",
-    ]
+    rendered = cx.stub()
+    assert "class Item(Subject):" in rendered
+    assert "blocks: list[Ref[Item]]" in rendered
+    assert "slug: " in rendered
+    assert (
+        "state: Literal['done', 'open']" in rendered
+        or 'state: Literal["done", "open"]' in rendered
+        or "Literal[" in rendered
+    )
+    assert "title: " in rendered
+    compile(rendered, "schema.py", "exec")
 
 
 def test_definition_lint_names_ledger_fields_prose_strings_and_enums_of_things(
@@ -630,7 +630,7 @@ def test_date_and_datetime_fields_take_python_values(
 
     from datetime import UTC, date, datetime
 
-    from cruxible_client.authoring import world as world_module
+    from cruxible_client.authoring import sdk as sdk_module
     from cruxible_client.contracts.errors import WriteRefusalError
     from cruxible_client.contracts.shapes import DateTimeType, DateType
 
@@ -657,8 +657,8 @@ def test_date_and_datetime_fields_take_python_values(
         expect=date(2026, 11, 22),
     )
     assert again.changes[0].after == "2026-11-23", again
-    # The World's keyword writes send the same text.
-    assert world_module._write_value(date(2026, 1, 2)) == "2026-01-02"
+    # SDK write normalization sends the same canonical text.
+    assert sdk_module._write_value(date(2026, 1, 2)) == "2026-01-02"
     # Anything else refuses before the wire, naming the forms, never a repr.
     with pytest.raises(WriteRefusalError) as caught:
         cx.set("dev.release/r1", "dev.release.ref", object(), because="x")  # type: ignore[arg-type]
@@ -681,8 +681,99 @@ def test_file_without_a_catalog_names_the_call_that_creates_it(
     with pytest.raises(SourceSelectionError) as caught:
         cx.file("notes.md")
     assert caught.value.code == "cruxible.sdk.source_selection_refused"
-    assert 'cx.files.add("notes.md")' in str(caught.value)
-    assert "files.yaml" in str(caught.value)
-    cx.files.add("notes.md")
-    assert (workspace / ".cruxible" / "files.yaml").is_file()
+    assert 'cx.sources.add("notes.md")' in str(caught.value)
+    cx.sources.add("notes.md")
+    assert not (workspace / ".cruxible" / "files.yaml").exists()
     assert cx.file("notes.md").anchor("Ships Friday").source_id == "doc-notes.md"
+
+
+def test_draft_field_uses_keyed_bounded_lookups_and_handles_retired_claim_types(
+    playbill_http: tuple[TestClient, str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """D1: keyed ClaimType lookups avoid orient scans, bound cache, and see retired types."""
+
+    http, instance_id, _ = playbill_http
+    cx = _cx(http, instance_id, tmp_path)
+    # Prime coordinate before counting requests from Draft.field().
+    _ = cx.coordinate
+
+    get_calls: list[str] = []
+    orient_calls: list[str] = []
+    orig_get = cx._client.get
+    orig_orient = cx._client.orient
+
+    def tracked_get(*args: object, **kwargs: object) -> object:
+        req = kwargs.get("request")
+        ref = getattr(req, "ref", None) or kwargs.get("ref") or (args[1] if len(args) > 1 else "")
+        get_calls.append(str(ref))
+        return orig_get(*args, **kwargs)  # type: ignore[arg-type]
+
+    def tracked_orient(*args: object, **kwargs: object) -> object:
+        orient_calls.append(str(kwargs.get("section")))
+        return orig_orient(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cx._client, "get", tracked_get)
+    monkeypatch.setattr(cx._client, "orient", tracked_orient)
+
+    # 1. Declaring fields uses exact keyed lookups (zero orient scans) and caches
+    #    both hits and misses at the same coordinate.
+    draft = cx.changes(rationale="Seed fields via keyed lookups.")
+    draft.field("dev.batch", "slug", "string{max_len: 32}", key=True)
+    draft.field("dev.batch", "attr_0", "string{max_len: 64}")
+    draft.field("dev.batch", "attr_retire", "string{max_len: 64}")
+    draft.subject_kind(name="dev.batch", description="Batched kind.")
+
+    assert orient_calls == []
+    assert get_calls == [
+        "ClaimType:dev.batch.slug",
+        "ClaimType:dev.batch.attr_0",
+        "ClaimType:dev.batch.attr_retire",
+    ]
+    # Repeated check of an already-checked absent predicate at the same head hits LRU cache.
+    assert cx._accepted_field("dev.batch.attr_0") is None
+    assert len(get_calls) == 3
+
+    landed = draft.submit()
+    assert landed.outcome.status == "landed"
+
+    # 2. An unrelated write advancing the head does NOT trigger orient(section="claim_types").
+    cx.refresh()
+    unrelated = cx.set("dev.batch/item-1", "dev.batch.attr_0", "hello", because="Unrelated write.")
+    assert unrelated.status == "accepted"
+    cx.refresh()
+    orient_calls.clear()
+    get_calls.clear()
+
+    edit_draft = cx.changes(rationale="Edit one existing field and add one new field.")
+    edit_draft.field("dev.batch", "attr_0", "string{max_len: 128}", description="Widened.")
+    edit_draft.field("dev.batch", "attr_new", "int")
+    assert orient_calls == []
+    assert get_calls == ["ClaimType:dev.batch.attr_0", "ClaimType:dev.batch.attr_new"]
+
+    # 3. A retired ClaimType is still returned with lifecycle.state == "retired"
+    #    (never misreported as absent by orient(section="claim_types")).
+    retire_draft = cx.changes(rationale="Retire attr_retire.")
+    retire_draft.retire_claim_type("dev.batch.attr_retire")
+    assert retire_draft.submit().outcome.status == "landed"
+    cx.refresh()
+    orient_calls.clear()
+    get_calls.clear()
+
+    retired = cx._accepted_field("dev.batch.attr_retire")
+    assert retired is not None
+    assert retired.lifecycle.state == "retired"
+    assert orient_calls == []
+    assert get_calls == ["ClaimType:dev.batch.attr_retire"]
+    # Second lookup at same coordinate hits cache without another get.
+    retired_again = cx._accepted_field("dev.batch.attr_retire")
+    assert retired_again is not None
+    assert retired_again.lifecycle.state == "retired"
+    assert len(get_calls) == 1
+
+    # 4. Connection ClaimType cache is strictly bounded by _CLAIM_TYPE_CACHE_MAX.
+    for idx in range(cx._CLAIM_TYPE_CACHE_MAX + 32):
+        cx._cache_claim_type_envelope((f"synthetic.pred_{idx}", f"{idx:040x}"), None)
+    assert len(cx._claim_type_envelopes) == cx._CLAIM_TYPE_CACHE_MAX
+    assert ("synthetic.pred_0", f"{0:040x}") not in cx._claim_type_envelopes

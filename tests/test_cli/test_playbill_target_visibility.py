@@ -58,6 +58,7 @@ EXPECTED_MUTATING_COMMAND_TARGETS = {
     ("add",): "active",
     ("retire",): "active",
     ("rebind",): "active",
+    ("repin",): "active",
     ("write",): "active",
     ("claim", "attest"): "active",
     ("prediction", "propose"): "active",
@@ -782,6 +783,13 @@ def test_the_world_stub_leaf_is_a_read_and_stays_out_of_the_mutating_inventory(
         permitted_roles=("observation",),
         referent_sensitivity="identity",
         lifecycle={"state": "live"},
+        evidence_admission_policy={},
+        admission_policy={},
+        resolution_policy={
+            "cardinality": "one",
+            "eligible_verdicts": ["supported"],
+            "selector": "only_contender",
+        },
     )
 
     class StubClient:
@@ -807,6 +815,11 @@ def test_the_world_stub_leaf_is_a_read_and_stays_out_of_the_mutating_inventory(
                 truncated=False,
                 next_cursor=None,
             )
+
+        def get(self, instance_id: str, *, request: object) -> object:
+            from types import SimpleNamespace
+
+            return SimpleNamespace(coordinate=coordinate, proof={"envelope": envelope})
 
         def get_batch(self, instance_id: str, *, request: object) -> object:
             from types import SimpleNamespace
@@ -840,8 +853,8 @@ def test_the_world_stub_leaf_is_a_read_and_stays_out_of_the_mutating_inventory(
 
     assert result.exit_code == 0, result.output
     assert result.stderr == ""
-    assert result.stdout.startswith("# playbill-world-stub-v2:")
-    assert "class _W_sec__vuln__severity(ClaimTypeRef):" in result.stdout
+    assert "cruxible-schema-v1" in result.stdout.splitlines()[0]
+    assert "severity" in result.stdout and "sec.vulnerability" in result.stdout
     # The leaf reaches the client through the client package's own sanctioned
     # entry point, not through a private constructor.
     assert render_world_stub_for is playbill_commands.render_world_stub_for

@@ -30,7 +30,11 @@ def test_create_is_written_after_acceptance_and_catalog_retry_is_unique(tmp_path
     def submit(observed):
         assert not (tmp_path / "chosen/notes.md").exists()
         assert observed.docs[0].source_id == "doc-chosen-notes.md"
-        assert "chosen/notes.md" not in observed.model_dump_json()
+        assert str(tmp_path) not in observed.model_dump_json()
+        assert "chosen/notes.md" not in observed.docs[0].model_dump_json()
+        assert len(observed.sources) == 1
+        assert observed.sources[0].source_id == "doc-chosen-notes.md"
+        assert observed.sources[0].spec.path == "chosen/notes.md"
         return _answer()
 
     result = write_workspace(request, workspace=tmp_path, submit=submit)
@@ -38,8 +42,7 @@ def test_create_is_written_after_acceptance_and_catalog_retry_is_unique(tmp_path
     assert (tmp_path / "chosen/notes.md").read_bytes() == b"# A\nwords\n\n"
     retried = write_workspace(request, workspace=tmp_path, submit=lambda _: _answer())
     assert retried.docs[0].written
-    catalog = yaml.safe_load((tmp_path / ".cruxible/files.yaml").read_text())
-    assert len(catalog["entries"]) == 1
+    assert not (tmp_path / ".cruxible/files.yaml").exists()
 
 
 @pytest.mark.parametrize(
@@ -298,6 +301,12 @@ def test_cli_prints_a_local_doc_refusal_as_not_submitted(
 def test_about_link_is_observed_like_section_evidence_and_unlink_needs_no_section(
     tmp_path: Path,
 ) -> None:
+    from cruxible_client.contracts.artifacts import ArtifactIdentity
+    from cruxible_client.contracts.sources import (
+        SourceListItem,
+        SourceListResponse,
+        SourceRegistration,
+    )
     from cruxible_client.contracts.write import AboutChange
 
     request = WriteRequest(
@@ -306,12 +315,36 @@ def test_about_link_is_observed_like_section_evidence_and_unlink_needs_no_sectio
         changes=(AboutChange(ref="n", subjects=("project.work_item/wi-1",)),),
     )
     seen = []
+    registered: dict[str, SourceRegistration] = {}
+
+    class _FakeSourceClient:
+        def list_sources(self, _instance_id: str, **_kwargs) -> SourceListResponse:  # type: ignore[no-untyped-def]
+            return SourceListResponse(
+                git_oid="a" * 40,
+                items=tuple(
+                    SourceListItem(source=reg, artifact_digest="sha256:" + "0" * 64)
+                    for reg in registered.values()
+                ),
+                next_cursor=None,
+            )
+
+    fake_client = _FakeSourceClient()
 
     def submit(observed):
         seen.append(observed)
+        for src in observed.sources:
+            registered[src.source_id] = SourceRegistration(
+                identity=ArtifactIdentity(kind="Source", name=src.source_id),
+                spec=src.spec,
+                observation="live",
+                media_type=src.media_type,
+                document_id=src.document_id,
+            )
         return _answer()
 
-    write_workspace(request, workspace=tmp_path, submit=submit)
+    write_workspace(
+        request, workspace=tmp_path, submit=submit, client=fake_client, instance_id="inst_test"
+    )
     (change,) = seen[0].changes
     assert isinstance(change, AboutChange) and change.ref is None
     assert change.file == "doc-notes.md" and change.section == ("Triage",)
@@ -326,12 +359,16 @@ def test_about_link_is_observed_like_section_evidence_and_unlink_needs_no_sectio
             AboutChange(file="notes.md", section=("Triage",), unlink=("project.work_item/wi-1",)),
         ),
     )
-    write_workspace(unlink, workspace=tmp_path, submit=submit)
+    write_workspace(
+        unlink, workspace=tmp_path, submit=submit, client=fake_client, instance_id="inst_test"
+    )
     (gone,) = seen[1].changes
     assert gone.observation is None and gone.file == "doc-notes.md"
-    # The file itself is gone (still catalogued): the unlink still names the note.
+    # The file itself is gone (still registered in the ledger): the unlink still names the note.
     (tmp_path / "notes.md").unlink()
-    write_workspace(unlink, workspace=tmp_path, submit=submit)
+    write_workspace(
+        unlink, workspace=tmp_path, submit=submit, client=fake_client, instance_id="inst_test"
+    )
     (missing,) = seen[2].changes
     assert missing.observation is None and missing.file == "doc-notes.md"
     with pytest.raises(WriteRefusalError):
@@ -346,6 +383,8 @@ def test_about_link_is_observed_like_section_evidence_and_unlink_needs_no_sectio
             ),
             workspace=tmp_path,
             submit=submit,
+            client=fake_client,
+            instance_id="inst_test",
         )
 
 
@@ -526,31 +565,31 @@ def test_concurrent_catalog_edits_take_turns_and_never_overwrite(
 
 
 def test_a_name_taken_after_admission_is_refused_not_overwritten(tmp_path: Path) -> None:
+    """When another file owns the derived source_id, citing refuses rather than clobbering."""
     from cruxible_client.authoring.files import catalog_file
 
     (tmp_path / "a").mkdir()
     (tmp_path / "a" / "b.py").write_text("def f():\n    pass\n")
     (tmp_path / "other.py").write_text("y = 2\n")
+    catalog_file(tmp_path, name="doc-a-b.py", path=tmp_path / "other.py")
 
-    def taken_meanwhile(observed: WriteRequest) -> WriteOutcome:
-        # Another writer catalogues a different file under the same name.
-        catalog_file(tmp_path, name="doc-a-b.py", path=tmp_path / "other.py")
-        return _answer()
-
-    outcome = write_workspace(_cite("a/b.py", "def f"), workspace=tmp_path, submit=taken_meanwhile)
-
-    (item,) = outcome.catalogued
-    assert (item.name, item.written) == ("doc-a-b.py", False)
-    assert outcome.next is not None and "catalogued for another file" in outcome.next
+    with pytest.raises(WriteRefusalError) as refused:
+        write_workspace(_cite("a/b.py", "def f"), workspace=tmp_path, submit=lambda _: _answer())
+    assert refused.value.error_code == "cruxible.doc.catalog_name_exists"
     entries = yaml.safe_load((tmp_path / ".cruxible" / "files.yaml").read_text())["entries"]
     assert entries == [{"name": "doc-a-b.py", "locator": "other.py"}]
 
-    # The same file catalogued under the name by a concurrent write counts as done.
+    # Citing an unregistered file submits an atomic SourceRegistration without mutating files.yaml.
     (tmp_path / "c.py").write_text("z = 3\n")
+    submitted: list[WriteRequest] = []
 
-    def same_meanwhile(observed: WriteRequest) -> WriteOutcome:
-        catalog_file(tmp_path, name="doc-c.py", path=tmp_path / "c.py")
+    def capture_submit(observed: WriteRequest) -> WriteOutcome:
+        submitted.append(observed)
         return _answer()
 
-    again = write_workspace(_cite("c.py", "z = 3"), workspace=tmp_path, submit=same_meanwhile)
+    again = write_workspace(_cite("c.py", "z = 3"), workspace=tmp_path, submit=capture_submit)
     assert [(item.name, item.written) for item in again.catalogued] == [("doc-c.py", True)]
+    assert [item.source_id for item in submitted[0].sources] == ["doc-c.py"]
+    assert yaml.safe_load((tmp_path / ".cruxible" / "files.yaml").read_text())["entries"] == [
+        {"name": "doc-a-b.py", "locator": "other.py"}
+    ]

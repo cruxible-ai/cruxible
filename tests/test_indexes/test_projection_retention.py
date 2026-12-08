@@ -47,7 +47,11 @@ def _manifest_oids(instance: PlaybillInstance) -> set[str]:
 
 
 def _pieces(instance: PlaybillInstance) -> set[str]:
-    return {path.name for path in _projections(instance).glob("piece-*.sqlite")}
+    directory = _projections(instance)
+    found = {path.name for path in directory.glob("piece-*.sqlite")}
+    if (directory / "projection.sqlite3").is_file():
+        found.add("projection.sqlite3")
+    return found
 
 
 def _coordinate(instance: PlaybillInstance, generation: int) -> AcceptedProjectionCoordinate:
@@ -99,11 +103,15 @@ def test_an_evicted_coordinate_rebuilds_when_bound_and_is_evicted_again(tmp_path
     assert _history_oids(instance)[head - 1] in _manifest_oids(instance)
     with instance.bind_accepted_projection(behind) as projection:
         assert projection.accepted.git_oid == behind.git_oid
-        assert behind.git_oid in _manifest_oids(instance)
+        ephemeral_dir = projection.manifest_path.parent
+        assert ephemeral_dir.name.startswith(".stage-ephemeral-")
+        assert behind.git_oid not in _manifest_oids(instance)
+    assert not ephemeral_dir.exists()
     _write(instance, _set(WI1, "status", "done"))
     instance.evict_projection_pieces()
     assert behind.git_oid not in _manifest_oids(instance)
-    assert _pieces(instance) == _referenced_pieces(instance)
+    assert _pieces(instance) == _referenced_pieces(instance) == {"projection.sqlite3"}
+    assert list(_projections(instance).glob("piece-*.sqlite")) == []
 
 
 def test_a_held_coordinate_survives_eviction_until_its_handle_closes(tmp_path: Path) -> None:
@@ -160,10 +168,10 @@ def test_an_activation_during_a_pass_never_loses_the_new_head(
     for value in ("ready", "blocked", "done"):
         _write(instance, _set(WI1, "status", value))
     before = instance.accepted_coordinate()
-    evict = projection_retention.evict_projection
+    evict = projection_retention.evict_mvcc_generation
     writers: list[threading.Thread] = []
 
-    def interleaved(directory: Path, name: str, **keywords: Any) -> bool | None:
+    def interleaved(directory: Path, name: str, sequence: int, **keywords: Any) -> Any:
         if not writers:
             # Another request accepts a generation while this pass runs.
             writer = threading.Thread(target=_write, args=(instance, _set(WI1, "title", "New")))
@@ -173,9 +181,9 @@ def test_an_activation_during_a_pass_never_loses_the_new_head(
             while instance.accepted_coordinate() == before and time.monotonic() < deadline:
                 time.sleep(0.01)
             assert instance.accepted_coordinate() != before
-        return evict(directory, name, **keywords)
+        return evict(directory, name, sequence, **keywords)
 
-    monkeypatch.setattr(projection_retention, "evict_projection", interleaved)
+    monkeypatch.setattr(projection_retention, "evict_mvcc_generation", interleaved)
     instance.retention = RetentionSettings(generations=1)
     instance.evict_projection_pieces()
     writers[0].join(60)
@@ -188,7 +196,6 @@ def test_an_activation_during_a_pass_never_loses_the_new_head(
 def test_a_bind_holds_its_piece_and_one_evicted_before_its_hold_rebuilds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from cruxible_core.indexes import sqlite
 
     instance, _owner = seed_write_surface(tmp_path)
     for value in ("ready", "blocked"):
@@ -204,21 +211,25 @@ def test_a_bind_holds_its_piece_and_one_evicted_before_its_hold_rebuilds(
         assert behind.git_oid in _manifest_oids(instance)
     finally:
         handle.close()
-    # Evicted between the manifest check and the hold: the bind binds again.
-    hold = sqlite.lock_piece_shared
+    # Evicted between the manifest check and the MVCC generation pin: rebinds via ephemeral rebuild.
+    from cruxible_core.indexes import mvcc as mvcc_module
+
+    bind_mvcc = mvcc_module.bind_mvcc_generation
     evicted: list[bool] = []
 
-    def evict_first(piece: Path, manifest: Path) -> int:
+    def evict_first(*args: Any, **kwargs: Any) -> Any:
         if not evicted:
             with projection_retention.retention_lock(directory):
                 evicted.append(bool(projection_retention.evict_projection(directory, name)))
-        return hold(piece, manifest)
+        return bind_mvcc(*args, **kwargs)
 
-    monkeypatch.setattr(sqlite, "lock_piece_shared", evict_first)
+    monkeypatch.setattr(mvcc_module, "bind_mvcc_generation", evict_first)
     with instance.bind_accepted_projection(behind) as projection:
         assert evicted == [True]
         assert projection.accepted.git_oid == behind.git_oid
-    assert behind.git_oid in _manifest_oids(instance)
+        ephemeral_dir = projection.manifest_path.parent
+    assert not ephemeral_dir.exists()
+    assert behind.git_oid not in _manifest_oids(instance)
 
 
 def test_each_pass_handles_only_the_generations_that_crossed_the_cutoff(
@@ -307,9 +318,10 @@ def test_a_piece_another_process_holds_waits_for_the_next_open(
     behind = instance.accepted_coordinate()
     with instance.bind_accepted_projection(behind) as handle:
         manifest_path = handle.manifest_path
-        piece = manifest_path.parent / handle.manifest.pieces[0].name
-    # A shared flock no handle in this process counts: another process's hold.
-    descriptor = os.open(piece, os.O_RDONLY)
+        mvcc_gen = handle.manifest.pieces[0].mvcc_gen
+    # A shared flock no handle in this process counts: another process's MVCC pin.
+    pin_path = manifest_path.parent / f".mvcc-pin-{mvcc_gen}.lock"
+    descriptor = os.open(pin_path, os.O_RDWR | os.O_CREAT, 0o600)
     fcntl.flock(descriptor, fcntl.LOCK_SH)
     try:
         instance.retention = RetentionSettings(generations=1)
@@ -319,13 +331,13 @@ def test_a_piece_another_process_holds_waits_for_the_next_open(
         _write(instance, _set(WI1, "status", "done"))
         assert behind.git_oid in _manifest_oids(instance)
         tried: list[str] = []
-        evict = projection_retention.evict_projection
+        evict = projection_retention.evict_mvcc_generation
 
-        def counted(directory: Path, name: str, **keywords: Any) -> bool | None:
+        def counted(directory: Path, name: str, sequence: int, **keywords: Any) -> Any:
             tried.append(name)
-            return evict(directory, name, **keywords)
+            return evict(directory, name, sequence, **keywords)
 
-        monkeypatch.setattr(projection_retention, "evict_projection", counted)
+        monkeypatch.setattr(projection_retention, "evict_mvcc_generation", counted)
         # Not retried pass after pass while it stays held.
         assert instance.evict_projection_pieces() == ()
         assert tried == []
@@ -385,34 +397,42 @@ def test_a_manifest_evicted_before_its_hold_rebinds_by_rebuilding(
     with instance.bind_accepted_projection(behind) as projection:
         assert evicted == [True]
         assert projection.accepted.git_oid == behind.git_oid
-    assert behind.git_oid in _manifest_oids(instance)
+        ephemeral_dir = projection.manifest_path.parent
+    assert not ephemeral_dir.exists()
+    assert behind.git_oid not in _manifest_oids(instance)
 
 
 def test_eviction_deletes_the_manifest_before_its_piece(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from cruxible_core.indexes import mvcc as mvcc_module
+
     instance, _owner = seed_write_surface(tmp_path)
     _write(instance, _set(WI1, "status", "ready"))
     _write(instance, _set(WI1, "status", "blocked"))
     directory = _projections(instance)
-    seen: list[tuple[int, int]] = []
-    fsync = projection_retention._fsync_directory
+    seen: list[tuple[int, bool]] = []
+    fsync = mvcc_module._fsync_directory
 
     def observed(path: Path) -> None:
+        info = mvcc_module.mvcc_retained_info(directory)
         seen.append(
-            (len(list(directory.glob("projection-*.json"))), len(list(directory.glob("piece-*"))))
+            (
+                len(list(directory.glob("projection-*.json"))),
+                (directory / "projection.sqlite3").is_file() and info is not None,
+            )
         )
         fsync(path)
 
-    monkeypatch.setattr(projection_retention, "_fsync_directory", observed)
+    monkeypatch.setattr(mvcc_module, "_fsync_directory", observed)
     instance.retention = RetentionSettings(generations=1)
-    before = (len(list(directory.glob("projection-*.json"))), len(_pieces(instance)))
-    # The head and its parent stay.
-    assert len(instance.evict_projection_pieces()) == before[0] - 2
-    # After each manifest unlink, its piece is still there; then it goes.
-    first = seen[0]
-    assert first == (before[0] - 1, before[1])
-    assert seen[1] == (before[0] - 1, before[1] - 1)
+    before_manifests = len(list(directory.glob("projection-*.json")))
+    # The head and its parent stay; projection.sqlite3 is never unlinked.
+    assert len(instance.evict_projection_pieces()) == before_manifests - 2
+    assert seen
+    assert seen[0] == (before_manifests - 1, True)
+    assert (directory / "projection.sqlite3").is_file()
+    assert list(directory.glob("piece-*.sqlite")) == []
 
 
 def test_an_activation_hashes_its_new_piece_once(
@@ -432,7 +452,9 @@ def test_an_activation_hashes_its_new_piece_once(
     monkeypatch.setattr(assembler, "physical_file_digest", counted)
     monkeypatch.setattr(sqlite, "physical_file_digest", counted)
     _write(instance, _set(WI1, "status", "ready"))
-    assert len(hashed) == 1
+    # Under MVCC, incremental activation commits a WAL delta with incremental
+    # logical accumulators and performs zero full-file physical SHA-256 hashes.
+    assert len(hashed) == 0
 
 
 def test_a_manifest_read_that_found_it_evicted_rebinds_even_once_rebuilt(
@@ -455,11 +477,10 @@ def test_a_manifest_read_that_found_it_evicted_rebinds_even_once_rebuilt(
             try:
                 read_bytes(path)
             except FileNotFoundError as gone:
-                # Another reader rebuilds the coordinate before this read's
-                # failure is classified: the path is back, the read still failed.
+                # Another reader binds the evicted coordinate (ephemeral rebuild)
+                # before this read's failure is classified; the read still retries.
                 with instance.bind_accepted_projection(behind) as rebuilt:
                     assert rebuilt.accepted.git_oid == behind.git_oid
-                assert path.exists()
                 raise gone
         return read_bytes(path)
 
@@ -484,3 +505,105 @@ def test_a_present_malformed_manifest_is_refused_not_rebuilt(tmp_path: Path) -> 
         instance.bind_accepted_projection(behind)
     assert not isinstance(refused.value, sqlite.ProjectionEvicted)
     assert sqlite._hold_key(manifest) not in sqlite._HOLDS.counts
+
+
+def test_rapid_writes_stay_within_default_retention_budget_and_evicted_at_reads_rebuild(
+    tmp_path: Path,
+) -> None:
+    """25 rapid writes under default retention (8) bound piece count and disk, and --at rebuilds."""
+
+    from cruxible_client.contracts.cas_contracts import BodyAccessContext
+    from cruxible_client.contracts.get_reads import GetRequest, GetSubjectCard
+    from cruxible_core.runtime.retention import DEFAULT_RETENTION
+    from cruxible_core.service.discovery.get import service_playbill_get
+
+    instance, _owner = seed_write_surface(tmp_path)
+    assert instance.retention == DEFAULT_RETENTION
+    assert instance.retention.generations == 8
+
+    _write(instance, _set(WI1, "title", "early-title-0"))
+    early = instance.accepted_coordinate()
+    for index in range(1, 25):
+        _write(instance, _set(WI1, "title", f"title-{index}"))
+
+    directory = _projections(instance)
+    pieces = list(directory.glob("piece-*.sqlite"))
+    assert pieces == []
+    assert _pieces(instance) == _referenced_pieces(instance) == {"projection.sqlite3"}
+    total_bytes = sum(path.stat().st_size for path in directory.iterdir() if path.is_file())
+    assert total_bytes <= 25 * 1024 * 1024, f"projections/ too large: {total_bytes} bytes"
+    assert early.git_oid not in _manifest_oids(instance)
+
+    # Historical --at read against an evicted generation rebuilds into an ephemeral DB.
+    access = BodyAccessContext(principal_id="reader", can_read_body=True)
+    historical = service_playbill_get(
+        instance,
+        request=GetRequest(ref=WI1, at=early.git_oid),
+        access=access,
+    )
+    assert isinstance(historical.card, GetSubjectCard)
+    titles = [claim.value for claim in historical.card.claims if claim.predicate == "title"]
+    assert titles == ["early-title-0"]
+    assert early.git_oid not in _manifest_oids(instance)
+    assert list(directory.glob(".stage-ephemeral-*")) == []
+
+    head = service_playbill_get(instance, request=GetRequest(ref=WI1), access=access)
+    assert isinstance(head.card, GetSubjectCard)
+    head_titles = [claim.value for claim in head.card.claims if claim.predicate == "title"]
+    assert head_titles == ["title-24"]
+
+
+def test_transient_external_hold_is_retried_once_on_next_acceptance(tmp_path: Path) -> None:
+    """A piece transiently held outside this process clears on the next write without polling."""
+
+    import fcntl
+    import os
+
+    instance, _owner = seed_write_surface(tmp_path)
+    _write(instance, _set(WI1, "status", "ready"))
+    behind = instance.accepted_coordinate()
+    with instance.bind_accepted_projection(behind) as handle:
+        manifest_path = handle.manifest_path
+        mvcc_gen = handle.manifest.pieces[0].mvcc_gen
+
+    pin_path = manifest_path.parent / f".mvcc-pin-{mvcc_gen}.lock"
+    descriptor = os.open(pin_path, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(descriptor, fcntl.LOCK_SH)
+    try:
+        instance.retention = RetentionSettings(generations=1)
+        _write(instance, _set(WI1, "status", "blocked"))
+        _write(instance, _set(WI1, "status", "done"))
+        assert behind.git_oid in _manifest_oids(instance)
+    finally:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)
+
+    # No new acceptance yet: not polled while head is unchanged.
+    assert instance.evict_projection_pieces() == ()
+    assert behind.git_oid in _manifest_oids(instance)
+
+    # Next acceptance triggers the single deferred retry and evicts the released piece.
+    _write(instance, _set(WI1, "status", "ready"))
+    assert behind.git_oid not in _manifest_oids(instance)
+    assert _pieces(instance) == _referenced_pieces(instance)
+
+
+def test_released_pieces_with_cutoff_preserves_newer_entries(tmp_path: Path) -> None:
+    """Draining released holds through an older cutoff must never discard newer releases."""
+
+    from cruxible_core.indexes import sqlite
+
+    directory = tmp_path / "projections"
+    directory.mkdir()
+    older = directory / "projection-older.json"
+    newer = directory / "projection-newer.json"
+    for manifest, sequence in ((older, 3), (newer, 5)):
+        sqlite._HOLDS.taken(sqlite._hold_key(manifest))
+        with sqlite.held_here(manifest, sequence) as here:
+            assert here
+        sqlite._HOLDS.dropped(sqlite._hold_key(manifest))
+
+    assert sqlite.released_pieces(directory, through=3) == {older.name: 3}
+    assert sqlite.released_pieces(directory, through=4) == {}
+    assert sqlite.released_pieces(directory, through=5) == {newer.name: 5}
+    assert sqlite.released_pieces(directory) == {}

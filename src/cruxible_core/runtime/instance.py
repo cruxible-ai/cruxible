@@ -12,8 +12,9 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import Context, ContextVar
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -76,16 +77,26 @@ from cruxible_client.contracts.workspace_advertisement import (
     WorkspaceAdvertisement,
 )
 from cruxible_core.authoring.assignment_records import SubjectAssignmentRecords
-from cruxible_core.compiler.assembler import ProjectionAssembler
+from cruxible_core.compiler.assembler import (
+    ProjectionAssembler,
+    ProjectionCrashHook,
+    _sorted_projection_tree,
+)
 from cruxible_core.compiler.compiler import (
     current_compiler_coordinate,
     require_installed_compiler,
 )
 from cruxible_core.compiler.projection_artifacts import (
     ArtifactEnvelopeRow,
+    parse_projection_tree,
     registered_path_kind,
 )
-from cruxible_core.compiler.projection_tree import TreeReadLimits, read_registered_tree
+from cruxible_core.compiler.projection_delta import _LOCAL_KINDS
+from cruxible_core.compiler.projection_tree import (
+    TreeReadLimits,
+    read_registered_delta,
+    read_registered_tree,
+)
 from cruxible_core.curation.review_operational import ReviewOperationalStore
 from cruxible_core.derived.derived_runtime import BoundedCache
 from cruxible_core.derived.derived_state import (
@@ -120,29 +131,51 @@ from cruxible_core.indexes.history.history_index import (
     RetainedRecordReader,
     VerifiedRecord,
 )
+from cruxible_core.indexes.mvcc import (
+    build_mvcc_from_piece,
+    has_mvcc_database,
+    remove_legacy_v1_pieces,
+    stage_mvcc_cold_successor,
+    stage_mvcc_successor,
+)
 from cruxible_core.indexes.projection import (
     AcceptedCoordinate,
     AcceptedProjectionCoordinate,
     AssemblerRequest,
+    AssemblerResult,
+    BuildInstrumentation,
+    MVCCProjectionPiece,
+    ProjectionPiece,
     projection_manifest_name,
 )
 from cruxible_core.indexes.projection_retention import (
+    compact_mvcc_retired_rows,
     evict_or_wait,
     held_here,
+    released_mvcc_manifests,
     released_pieces,
     retention_lock,
 )
 from cruxible_core.indexes.proposals.proposal_note_projection import ProposalNoteIndex
 from cruxible_core.indexes.proposals.proposal_note_reader import proposal_note_snapshot
-from cruxible_core.indexes.serving import ServingPointerMoved, bind_current_projection
+from cruxible_core.indexes.serving import (
+    ServingManifestV2,
+    ServingPointerMoved,
+    bind_current_projection,
+    load_serving_manifest,
+    publish_serving_manifest,
+)
 from cruxible_core.indexes.sqlite import (
     ProjectionEvicted,
     ProjectionHandle,
     ProjectionPool,
+    ProjectionTrustEpochAdvanced,
     bind_projection,
     load_projection_manifest,
+    projection_tree_inventory,
+    record_source_built_mvcc,
 )
-from cruxible_core.indexes.typed_sqlite import parse_static_owners
+from cruxible_core.indexes.typed_sqlite import cold_claim_digest_resolver, parse_static_owners
 from cruxible_core.ledger.activation import ActivationPublisher, ActivationResult
 from cruxible_core.ledger.bootstrap import (
     VerifiedGenesis,
@@ -178,6 +211,8 @@ from cruxible_core.proposals.prepared_evaluation import (
     PreparedEvaluationAdapter,
 )
 from cruxible_core.proposals.proposal_evidence import (
+    ClosedCandidateLocator,
+    ClosedCandidateOutcome,
     ProposalEvidenceStore,
     SettledCandidate,
     SettledCandidateLocator,
@@ -203,6 +238,7 @@ from cruxible_core.storage.cas import (
     ContentAddressedBodyStore,
     DryRunBodyStore,
     dry_run_held_bodies,
+    dry_run_virtual_sizes,
 )
 from cruxible_core.storage.preview_fence import is_previewing, refuse_write_while_previewing
 from cruxible_core.storage.read_positions import unpositioned_operation
@@ -224,6 +260,282 @@ DEFAULT_GIT_OBJECT_FORMAT: GitObjectFormat = "sha1"
 
 def _resolved(path: Path) -> Path:
     return path.expanduser().resolve(strict=False)
+
+
+def _ensure_mvcc_projection(
+    directory: Path,
+    recovered: RecoveredInstanceState,
+) -> RecoveredInstanceState:
+    """Ensure ``directory`` serves from the single WAL temporal MVCC database."""
+    if is_previewing() or recovered.projection is None:
+        return recovered
+    pub_dir = directory.resolve(strict=True)
+    head_manifest = recovered.projection.manifest
+    head_piece = head_manifest.pieces[0] if head_manifest.pieces else None
+    if (
+        isinstance(head_piece, MVCCProjectionPiece)
+        and head_piece.stage_digest is None
+        and has_mvcc_database(pub_dir)
+    ):
+        try:
+            serving = load_serving_manifest(pub_dir)
+        except ProjectionIntegrityError:
+            serving = None
+        if isinstance(serving, ServingManifestV2) and serving.mvcc_gen == head_piece.mvcc_gen:
+            return recovered
+    if not isinstance(head_piece, ProjectionPiece):
+        return recovered
+    piece_path = pub_dir / head_piece.name
+    if not piece_path.is_file():
+        return recovered
+    with retention_lock(pub_dir):
+        mvcc_manifest, mvcc_manifest_path = build_mvcc_from_piece(
+            pub_dir,
+            piece_path=piece_path,
+            manifest=head_manifest,
+            sequence=recovered.head.sequence,
+        )
+        for entry in pub_dir.iterdir():
+            if (
+                entry.name.startswith("projection-")
+                and entry.name.endswith(".json")
+                and entry.name != mvcc_manifest_path.name
+                and entry.is_file()
+                and not entry.is_symlink()
+            ):
+                entry.unlink(missing_ok=True)
+        remove_legacy_v1_pieces(pub_dir)
+        stamp = record_source_built_mvcc(
+            pub_dir, accepted=recovered.coordinate, manifest=mvcc_manifest
+        )
+        mvcc_result = recovered.projection.model_copy(
+            update={
+                "manifest_path": str(mvcc_manifest_path),
+                "manifest": mvcc_manifest,
+                "logical_digest": mvcc_manifest.logical_digest,
+                "row_counts": mvcc_manifest.row_counts,
+                "source_authentication_stamp": stamp,
+            }
+        )
+        publish_serving_manifest(pub_dir, mvcc_result)
+    return RecoveredInstanceState(
+        genesis=recovered.genesis,
+        head=recovered.head,
+        history=recovered.history,
+        coordinate=recovered.coordinate,
+        projection=mvcc_result,
+    )
+
+
+class _MVCCActivationPublisher(ActivationPublisher):
+    """ActivationPublisher staging O(delta) successors against ``projection.sqlite3``."""
+
+    def prebuild(
+        self,
+        bundle: VerifiedGenerationBundle,
+        *,
+        base: AcceptedProjectionCoordinate,
+        crash_hook: ProjectionCrashHook | None = None,
+    ) -> AssemblerResult:
+        if not has_mvcc_database(self.publication_directory):
+            return super().prebuild(bundle, base=base, crash_hook=crash_hook)
+        coordinate = bundle.projection_coordinate(base=base)
+        accepted_coordinates = dict(self.accepted_coordinates_by_sequence)
+        accepted_coordinates.setdefault(
+            bundle.record.sequence - 1,
+            AcceptedCoordinate(
+                git_oid=base.git_oid,
+                semantic_root=base.semantic_root,
+                generation_root=base.generation_root,
+                compiler_digest=base.compiler.rule_digest,
+            ),
+        )
+        accepted_coordinates[bundle.record.sequence] = AcceptedCoordinate(
+            git_oid=coordinate.git_oid,
+            semantic_root=coordinate.semantic_root,
+            generation_root=coordinate.generation_root,
+            compiler_digest=coordinate.compiler.rule_digest,
+        )
+        assembler = ProjectionAssembler(
+            self.ledger,
+            accepted=coordinate,
+            publication_directory=self.publication_directory,
+            bodies=self.bodies,
+            accepted_coordinates_by_sequence=accepted_coordinates,
+            resolve_claim_digest=self.resolve_claim_digest,
+        )
+        request = assembler.request(
+            output_staging_directory=self.publication_directory
+            / f".stage-mvcc-req-{secrets.token_hex(8)}"
+        )
+        assembler._verify_request(request)
+        timings: dict[str, int] = {
+            "git_traversal": 0,
+            "parse_normalize": 0,
+            "sort": 0,
+            "sqlite_load": 0,
+            "logical_export_digest": 0,
+            "fsync": 0,
+            "publication": 0,
+        }
+
+        if (
+            self.member_history is not None
+            and coordinate.compiler == base.compiler
+            and isinstance(bundle.record, ChangeSetRecord)
+            and all(member.artifact_kind in _LOCAL_KINDS for member in bundle.record.members)
+            and isinstance(self.ledger, GitLedger)
+        ):
+            parent_request = AssemblerRequest(
+                instance_id=base.instance_id,
+                repository_path=base.repository_path,
+                git_object_format=base.git_object_format,
+                git_oid=base.git_oid,
+                semantic_root=base.semantic_root,
+                generation_root=base.generation_root,
+                compiler_digest=base.compiler.rule_digest,
+                schema_version=base.compiler.schema_version,
+                output_staging_directory=str(self.publication_directory / ".parent"),
+                limits=request.limits,
+            )
+            parent_manifest = self.publication_directory / projection_manifest_name(parent_request)
+            if parent_manifest.is_file():
+                members = frozenset(member.path for member in bundle.record.members)
+                with bind_projection(parent_manifest, expected=base) as parent:
+                    parent.require_source_authentication(repository=self.ledger)
+                    t0 = time.perf_counter_ns()
+                    changes = self.ledger.changed_entries(base.git_oid, request.git_oid)
+                    changed = {change.path for change in changes}
+                    extra = {p for p in changed - members if not is_candidate_card_path(p)}
+                    if extra != {bundle.record_path}:
+                        raise ProjectionIntegrityError(
+                            "Git successor differs outside its changeset"
+                        )
+                    blobs, inventory = read_registered_delta(
+                        self.ledger,
+                        changes,
+                        base_oid=base.git_oid,
+                        head_oid=request.git_oid,
+                        parent_inventory=projection_tree_inventory(parent),
+                        limits=request.limits,
+                        include_paths=members | {bundle.record_path},
+                    )
+                    inputs = {blob.path: blob.content for blob in blobs}
+                    if bundle.record_path not in inputs:
+                        raise ProjectionIntegrityError("verified successor changeset is absent")
+                    timings["git_traversal"] += time.perf_counter_ns() - t0
+                prior = self.member_history(tuple(sorted(members)))
+                if any(record.sequence >= bundle.record.sequence for _path, record in prior):
+                    raise ProjectionIntegrityError(
+                        "derived-index member history is not before the delta"
+                    )
+                records = (*prior, (bundle.record_path, bundle.record))
+                t1 = time.perf_counter_ns()
+                parsed = parse_projection_tree(
+                    {p: body for p, body in inputs.items() if p in members},
+                    bodies=self.bodies,
+                    coordinate=request,
+                    accepted_coordinates_by_sequence=accepted_coordinates,
+                    selected_member_history=records,
+                    carry_members=True,
+                )
+                timings["parse_normalize"] += time.perf_counter_ns() - t1
+                envelope_by_path = {row.path: row for row in parsed.envelopes}
+                for member in bundle.record.members:
+                    row = envelope_by_path.get(member.path)
+                    if row is not None and row.artifact_digest != getattr(
+                        member, "candidate_artifact_digest", None
+                    ):
+                        raise ProjectionIntegrityError(
+                            "compiled delta member differs from its changeset"
+                        )
+                t2 = time.perf_counter_ns()
+                staged_out = stage_mvcc_successor(
+                    self.publication_directory,
+                    base=base,
+                    request=request,
+                    parsed=parsed,
+                    changed_paths=members,
+                    sources=inputs,
+                    inventory=inventory,
+                    sequence=bundle.record.sequence,
+                    bodies=self.bodies,
+                    resolve_digest=self.resolve_claim_digest,
+                    crash_hook=crash_hook,
+                )
+                timings["sqlite_load"] += time.perf_counter_ns() - t2
+                if staged_out is not None:
+                    manifest, manifest_path, staged = staged_out
+                    return AssemblerResult(
+                        manifest_path=str(manifest_path),
+                        manifest=manifest,
+                        git_oid=manifest.git_oid,
+                        semantic_root=manifest.semantic_root,
+                        generation_root=manifest.generation_root,
+                        logical_digest=manifest.logical_digest,
+                        row_counts=manifest.row_counts,
+                        instrumentation=BuildInstrumentation(
+                            phase_nanoseconds=timings,
+                            high_water_memory_bytes=None,
+                        ),
+                    ).with_mvcc_staged_delta(staged)
+
+        t0 = time.perf_counter_ns()
+        tree_blobs = read_registered_tree(
+            self.ledger,
+            request.git_oid,
+            limits=request.limits,
+        )
+        blob_map = {blob.path: blob.content for blob in tree_blobs}
+        timings["git_traversal"] += time.perf_counter_ns() - t0
+        t1 = time.perf_counter_ns()
+        parsed_full = parse_projection_tree(
+            blob_map,
+            bodies=self.bodies,
+            coordinate=request,
+            accepted_coordinates_by_sequence=accepted_coordinates,
+        )
+        timings["parse_normalize"] += time.perf_counter_ns() - t1
+        t_sort = time.perf_counter_ns()
+        parsed_full = _sorted_projection_tree(parsed_full)
+        timings["sort"] += time.perf_counter_ns() - t_sort
+        resolver = self.resolve_claim_digest
+        if resolver is None:
+            resolver = cold_claim_digest_resolver(
+                blob_map,
+                repository=self.ledger,
+                head_oid=request.git_oid,
+                coordinates=accepted_coordinates,
+            )
+        t2 = time.perf_counter_ns()
+        cold_out = stage_mvcc_cold_successor(
+            self.publication_directory,
+            request=request,
+            parsed=parsed_full,
+            sources=blob_map,
+            repository=self.ledger,
+            sequence=bundle.record.sequence,
+            bodies=self.bodies,
+            resolve_digest=resolver,
+            crash_hook=crash_hook,
+        )
+        timings["sqlite_load"] += time.perf_counter_ns() - t2
+        if cold_out is not None:
+            manifest, manifest_path, staged = cold_out
+            return AssemblerResult(
+                manifest_path=str(manifest_path),
+                manifest=manifest,
+                git_oid=manifest.git_oid,
+                semantic_root=manifest.semantic_root,
+                generation_root=manifest.generation_root,
+                logical_digest=manifest.logical_digest,
+                row_counts=manifest.row_counts,
+                instrumentation=BuildInstrumentation(
+                    phase_nanoseconds=timings,
+                    high_water_memory_bytes=None,
+                ),
+            ).with_mvcc_staged_delta(staged)
+        return super().prebuild(bundle, base=base, crash_hook=crash_hook)
 
 
 def _is_within(candidate: Path, root: Path) -> bool:
@@ -328,7 +640,7 @@ def _path_binding(root: Path, entries: tuple[tuple[str, Any], ...]) -> _PathBind
 # Live ledger compaction (repack, pack-refs, commit-graph) runs once per this
 # many accepted generations, on the advisory thread after a write; the daemon
 # also compacts and prunes each instance at start, before serving.
-LEDGER_COMPACTION_STRIDE = 64
+LEDGER_COMPACTION_STRIDE = 16
 # At start, a ledger with fewer loose objects than this is left as it is.
 LEDGER_START_COMPACTION_LOOSE_OBJECTS = 256
 
@@ -356,6 +668,19 @@ def _record_source_binding(
     if getattr(source, "__self__", None) is owner:
         return "instance-method", getattr(source, "__func__")
     return "adapter", source
+
+
+@dataclass
+class _CoverageObservationReceipt:
+    """Single-use server record proving a coverage scan verified source commitments."""
+
+    coordinate_oid: str
+    epoch: int
+    verified_sources: dict[str, tuple[str, frozenset[tuple[str, int]]]]
+    source_bytes: dict[str, bytes] | None = None
+    source_bytes_total: int = 0
+    consumed: bool = False
+    reserved_by: str | None = None
 
 
 class PlaybillInstance:
@@ -401,6 +726,10 @@ class PlaybillInstance:
         self.claim_law_memo: BoundedCache[bytes] = self.derived.memo(
             "claim-law-evidence", max_entries=65536, max_bytes=64 * 1024 * 1024
         )
+        # Accepted QueryVocabulary per immutable accepted coordinate.
+        self.query_vocabulary_memo: BoundedCache[object] = self.derived.memo(
+            "query-vocabulary", max_entries=16, max_bytes=16 * 1024 * 1024
+        )
         self.prepared_evaluations = PreparedEvaluationAdapter(
             self.derived, fact_inputs=self.query_fact_inputs
         )
@@ -439,9 +768,12 @@ class PlaybillInstance:
         self._consumption_folded_on: date | None = None
         # Projection eviction: the cutoff sequence already applied (None until
         # the first pass in this process). A piece at or before it that a
-        # handle here held is tried again when the hold is released.
+        # handle here held is tried again when the hold is released; one found
+        # held outside this process (such as a transient fork->exec window)
+        # gets one deferred retry on the next acceptance before waiting for open.
         self._eviction_lock = threading.Lock()
         self._evicted_through: int | None = None
+        self._held_elsewhere: dict[str, tuple[int, int]] = {}
         # Retired accepted candidates rebuilt from their records, by digest.
         self._settled_candidates: dict[str, SettledCandidate] = {}
         self._quiet_checkpoints: QuietCheckpointWriter | None = None
@@ -467,6 +799,302 @@ class PlaybillInstance:
             AcceptedGenerationLocation, GenerationRecordFacts
         ] = OrderedDict()
         self._verified_record_source = _record_source_binding(self.blob_at, self)
+        # Single-use coverage observation receipts for workspace-backed repin
+        # planning and settlement, keyed by opaque server-minted token.
+        # _coverage_observation_lock is a strict leaf lock (never acquires any
+        # other instance/ledger lock) so approval publication can serialize
+        # epoch bumps and approval writes against concurrent receipt issuance
+        # without introducing lock-order cycles.
+        self._coverage_observation_lock = threading.RLock()
+        self._coverage_observation_epoch: int = 0
+        self._evicted_min_observation_epoch: int = 0
+        self._coverage_observations: OrderedDict[str, _CoverageObservationReceipt] = OrderedDict()
+        self._coverage_observation_bytes_total = 0
+        self._proposal_min_observation_epochs: OrderedDict[str, int] = OrderedDict()
+
+    @contextmanager
+    def coverage_observation_barrier(self) -> Iterator[None]:
+        """Serialize coverage receipt issuance with proposal epoch bump and approval write."""
+
+        with self._coverage_observation_lock:
+            yield
+
+    _MAX_UNRESERVED_COVERAGE_OBSERVATIONS = 512
+    _MAX_COVERAGE_OBSERVATION_BYTES = 32 * 1024 * 1024
+
+    def _clear_receipt_bytes_locked(self, entry: _CoverageObservationReceipt) -> None:
+        if entry.source_bytes is not None:
+            self._coverage_observation_bytes_total = max(
+                0, self._coverage_observation_bytes_total - entry.source_bytes_total
+            )
+            entry.source_bytes = None
+            entry.source_bytes_total = 0
+
+    def _trim_coverage_observation_bytes_locked(self) -> None:
+        """Drop retained raw source bytes once total exceeds the in-memory cap."""
+
+        if self._coverage_observation_bytes_total <= self._MAX_COVERAGE_OBSERVATION_BYTES:
+            return
+        for pass_consumed in (True, False):
+            for entry in self._coverage_observations.values():
+                if self._coverage_observation_bytes_total <= self._MAX_COVERAGE_OBSERVATION_BYTES:
+                    return
+                if entry.source_bytes is None:
+                    continue
+                if pass_consumed and not entry.consumed:
+                    continue
+                if not pass_consumed and entry.reserved_by is not None:
+                    continue
+                self._clear_receipt_bytes_locked(entry)
+
+    def _trim_coverage_observations_locked(self) -> None:
+        """Bound unreserved and consumed receipts to 512 without evicting active reservations.
+
+        Active in-flight reservations (``reserved_by is not None and not consumed``)
+        are pinned for their request's lifetime and do not shrink the 512-slot
+        unreserved receipt window, so high reservation concurrency cannot cause
+        newly minted receipts (513, 514, ...) to evict one another before callers
+        reserve them. Consumed entries are reclaimed before live unreserved entries.
+        """
+
+        if len(self._coverage_observations) <= self._MAX_UNRESERVED_COVERAGE_OBSERVATIONS:
+            return
+        non_reserved = sum(
+            1
+            for entry in self._coverage_observations.values()
+            if entry.consumed or entry.reserved_by is None
+        )
+        while non_reserved > self._MAX_UNRESERVED_COVERAGE_OBSERVATIONS:
+            evict_key = next(
+                (key for key, entry in self._coverage_observations.items() if entry.consumed),
+                None,
+            )
+            if evict_key is None:
+                evict_key = next(
+                    (
+                        key
+                        for key, entry in self._coverage_observations.items()
+                        if entry.reserved_by is None
+                    ),
+                    None,
+                )
+            if evict_key is None:
+                break
+            evicted = self._coverage_observations.pop(evict_key)
+            self._clear_receipt_bytes_locked(evicted)
+            non_reserved -= 1
+
+    def record_coverage_observation(
+        self,
+        *,
+        coordinate_oid: str,
+        verified_sources: Mapping[str, tuple[str, frozenset[tuple[str, int]]]],
+        source_bytes: Mapping[str, bytes] | None = None,
+    ) -> str:
+        """Mint one single-use receipt binding a coverage scan to its coordinate and digests."""
+
+        retained_bytes: dict[str, bytes] | None = None
+        retained_total = 0
+        if source_bytes:
+            filtered = {sid: raw for sid, raw in source_bytes.items() if sid in verified_sources}
+            candidate_total = sum(len(raw) for raw in filtered.values())
+            if filtered and candidate_total <= self._MAX_COVERAGE_OBSERVATION_BYTES:
+                retained_bytes = filtered
+                retained_total = candidate_total
+        with self._coverage_observation_lock:
+            self._coverage_observation_epoch += 1
+            epoch = self._coverage_observation_epoch
+            token = secrets.token_hex(16)
+            self._coverage_observations[token] = _CoverageObservationReceipt(
+                coordinate_oid=coordinate_oid,
+                epoch=epoch,
+                verified_sources=dict(verified_sources),
+                source_bytes=retained_bytes,
+                source_bytes_total=retained_total,
+            )
+            self._coverage_observation_bytes_total += retained_total
+            self._trim_coverage_observations_locked()
+            if retained_total:
+                self._trim_coverage_observation_bytes_locked()
+            return token
+
+    def mark_repin_proposal_epoch(self, proposal_id: str) -> int:
+        """Advance the minimum observation epoch required to settle or land ``proposal_id``."""
+
+        with self._coverage_observation_lock:
+            self._coverage_observation_epoch += 1
+            epoch = self._coverage_observation_epoch
+            self._proposal_min_observation_epochs[proposal_id] = epoch
+            self._proposal_min_observation_epochs.move_to_end(proposal_id)
+            while len(self._proposal_min_observation_epochs) > 1024:
+                _old_pid, old_epoch = self._proposal_min_observation_epochs.popitem(last=False)
+                if old_epoch > self._evicted_min_observation_epoch:
+                    self._evicted_min_observation_epoch = old_epoch
+            return epoch
+
+    def verify_coverage_observation_receipt(
+        self,
+        token: str | None,
+        *,
+        coordinate_oid: str,
+        required_commitments: Mapping[str, tuple[str, set[tuple[str, int]]]],
+        required_staged_spans: Mapping[str, tuple[str, set[tuple[str, bytes]]]] | None = None,
+        proposal_id: str | None = None,
+        allow_same_request_token: str | None = None,
+        request_id: str | None = None,
+    ) -> tuple[bool, str | None]:
+        """Verify and atomically reserve ``token`` for one request covering all sources."""
+
+        with self._coverage_observation_lock:
+            if not token:
+                return (
+                    False,
+                    "workspace_observation is missing a server-issued coverage "
+                    "observation_receipt.",
+                )
+            entry = self._coverage_observations.get(token)
+            if entry is None:
+                return (
+                    False,
+                    "workspace_observation carries an unknown or expired observation_receipt; "
+                    "run a fresh coverage observation.",
+                )
+            if entry.consumed:
+                return (
+                    False,
+                    "workspace_observation observation_receipt has already been consumed; "
+                    "run a fresh coverage observation.",
+                )
+            if entry.reserved_by is not None and (
+                request_id is None or entry.reserved_by != request_id
+            ):
+                return (
+                    False,
+                    "workspace_observation observation_receipt is already in use by another "
+                    "request; run a fresh coverage observation.",
+                )
+            if entry.coordinate_oid != coordinate_oid:
+                return (
+                    False,
+                    "workspace_observation observation_receipt was issued for a different "
+                    "accepted head; run a fresh coverage observation.",
+                )
+            same_request_override = (
+                allow_same_request_token is not None
+                and token == allow_same_request_token
+                and (request_id is None or entry.reserved_by in (None, request_id))
+            )
+            if proposal_id is not None and not same_request_override:
+                min_epoch = self._proposal_min_observation_epochs.get(
+                    proposal_id, self._evicted_min_observation_epoch
+                )
+                if entry.epoch < min_epoch:
+                    return (
+                        False,
+                        "workspace_observation observation_receipt predates the current "
+                        "repin proposal state; run a fresh coverage observation.",
+                    )
+            for source_id, (expected_source_digest, needed_pairs) in required_commitments.items():
+                recorded = entry.verified_sources.get(source_id)
+                if recorded is None:
+                    return (
+                        False,
+                        f"workspace_observation observation_receipt did not verify workspace "
+                        f"source {source_id!r}.",
+                    )
+                recorded_digest, recorded_commitments = recorded
+                if recorded_digest != expected_source_digest:
+                    return (
+                        False,
+                        f"workspace_observation source digest for {source_id!r} disagrees "
+                        "with the server coverage receipt.",
+                    )
+                if not needed_pairs.issubset(recorded_commitments):
+                    return (
+                        False,
+                        f"workspace_observation commitment proofs for {source_id!r} disagree "
+                        "with the server coverage receipt.",
+                    )
+            if required_staged_spans:
+                for source_id, (expected_source_digest, spans) in required_staged_spans.items():
+                    recorded = entry.verified_sources.get(source_id)
+                    if recorded is None:
+                        return (
+                            False,
+                            f"workspace_observation observation_receipt did not verify workspace "
+                            f"source {source_id!r}.",
+                        )
+                    recorded_digest, recorded_commitments = recorded
+                    if recorded_digest != expected_source_digest:
+                        return (
+                            False,
+                            f"workspace_observation source digest for {source_id!r} disagrees "
+                            "with the server coverage receipt.",
+                        )
+                    haystack = (
+                        None if entry.source_bytes is None else entry.source_bytes.get(source_id)
+                    )
+                    for commitment_digest, needle in spans:
+                        if (commitment_digest, len(needle)) in recorded_commitments:
+                            continue
+                        if not needle:
+                            return (
+                                False,
+                                f"staged_span_drifted: replacement span {commitment_digest[:19]} "
+                                f"in {source_id!r} is empty and cannot match uniquely.",
+                            )
+                        if haystack is None:
+                            return (
+                                False,
+                                f"staged_span_unobserved: coverage receipt for {source_id!r} did "
+                                "not retain bytes to verify staged span uniqueness; run a fresh "
+                                "coverage observation.",
+                            )
+                        first = haystack.find(needle)
+                        if first < 0:
+                            return (
+                                False,
+                                f"staged_span_drifted: replacement span {commitment_digest[:19]} "
+                                f"does not occur in observed workspace source {source_id!r}.",
+                            )
+                        if haystack.find(needle, first + 1) >= 0:
+                            return (
+                                False,
+                                f"staged_span_drifted: replacement span {commitment_digest[:19]} "
+                                f"occurs multiple times (ambiguous) in observed workspace source "
+                                f"{source_id!r}.",
+                            )
+            if request_id is not None:
+                entry.reserved_by = request_id
+            else:
+                entry.consumed = True
+                self._clear_receipt_bytes_locked(entry)
+            return True, None
+
+    def consume_coverage_observation_receipt(
+        self,
+        token: str | None,
+        *,
+        request_id: str | None = None,
+    ) -> None:
+        """Mark one coverage observation receipt consumed so it cannot be replayed."""
+
+        if not token:
+            return
+        with self._coverage_observation_lock:
+            entry = self._coverage_observations.get(token)
+            if entry is None:
+                return
+            if (
+                request_id is not None
+                and entry.reserved_by is not None
+                and entry.reserved_by != request_id
+            ):
+                return
+            entry.consumed = True
+            entry.reserved_by = None
+            self._clear_receipt_bytes_locked(entry)
+            self._trim_coverage_observations_locked()
 
     @staticmethod
     def _accepted_query_facts(
@@ -831,6 +1459,7 @@ class PlaybillInstance:
             query_facts_builder=cls._accepted_query_facts,
             checkpoint_directory=cls._checkpoint_directory(managed_root),
         )
+        recovered = _ensure_mvcc_projection(paths["projections"], recovered)
         instance = cls(
             managed_root,
             descriptor,
@@ -1015,7 +1644,10 @@ class PlaybillInstance:
         held = dry_run_held_bodies()
         if held is None:
             return store
-        return cast(ContentAddressedBodyStore, DryRunBodyStore(store, held))
+        return cast(
+            ContentAddressedBodyStore,
+            DryRunBodyStore(store, held, virtual_sizes=dry_run_virtual_sizes()),
+        )
 
     def _disk_body_store(self) -> ContentAddressedBodyStore:
         paths = self._validated_paths(self.root, self.descriptor.storage)
@@ -2081,15 +2713,17 @@ class PlaybillInstance:
         return settled
 
     def retire_settled_candidates(self, sequences: Iterable[int] | None = None) -> int:
-        """Delete accepted candidates' files (and the approvals their records hold).
+        """Delete settled candidates' files (and approvals held by accepted records).
 
         ``sequences`` names the accepted generations to retire (default: the
-        backlog sweep at daemon start, every accepted candidate whose file is
-        still there, found from the candidate files and the history index).
-        Each accepted proposal's change-set record carries its candidate and
-        the approvals settlement verified, so every reader then answers from
-        the record. Withdrawn, rejected and refused proposals' evidence is
-        never touched. Returns how many candidate files were removed.
+        backlog sweep at daemon start, covering every accepted candidate and
+        every fully withdrawn, rejected, or superseded candidate whose file is
+        still there). Each accepted proposal's change-set record carries its
+        candidate and the approvals settlement verified, so every reader then
+        answers from the record. Closed (withdrawn/rejected/superseded)
+        candidates with no open or accepted proposal sharing the digest compact
+        to a small ``ClosedCandidateLocator`` keeping ``parent_semantic_root``
+        and terminal outcome. Returns how many candidate files were removed.
         """
 
         if is_previewing():
@@ -2097,16 +2731,20 @@ class PlaybillInstance:
         with self._state_lock:
             history = self._recovered.history
         evidence = self.proposal_evidence()
+        present_files: list[str] = []
         if sequences is None:
             from cruxible_core.indexes.proposal_review import cached_review_candidates
 
-            present = [
+            present_files = [
                 "sha256:" + path.name.removesuffix(".json")
                 for path in evidence.candidates.glob("*.json")
             ]
             # Startup retention also retires summaries read after the candidate
             # file was removed. This cold inventory scan never runs per write.
-            present.extend(cached_review_candidates(self.proposal_review_projection_path()))
+            present = [
+                *present_files,
+                *cached_review_candidates(self.proposal_review_projection_path()),
+            ]
             with self.accepted_history_reader() as reader:
                 located = (reader.generation_for_candidate(digest) for digest in present)
                 selected: Iterable[int] = sorted(
@@ -2144,7 +2782,100 @@ class PlaybillInstance:
                     locator, settled
                 )
             removed += int(candidate_removed)
+        if sequences is None and present_files and evidence.index is not None:
+            for digest in present_files:
+                name = digest.removeprefix("sha256:")
+                if not (evidence.candidates / f"{name}.json").exists():
+                    continue
+                with evidence.index.read(evidence) as connection:
+                    rows = connection.execute(
+                        "SELECT proposal_id, withdrawal_path, accepted_sequence "
+                        "FROM proposals WHERE candidate_digest=?",
+                        (digest,),
+                    ).fetchall()
+                if not rows:
+                    continue
+                if any(row[2] is not None or row[1] is None for row in rows):
+                    continue
+                proposal_id = str(rows[0][0])
+                closed = evidence.read_withdrawal(proposal_id)
+                if closed is None:
+                    continue
+                outcome: ClosedCandidateOutcome = (
+                    "rejected"
+                    if closed.kind == "rejected"
+                    else "superseded"
+                    if closed.is_superseded
+                    else "withdrawn"
+                )
+                removed += int(
+                    self.retire_closed_candidate(
+                        proposal_id=proposal_id,
+                        candidate_digest=digest,
+                        outcome=outcome,
+                    )
+                )
         return removed
+
+    def retire_closed_candidate(
+        self,
+        *,
+        proposal_id: str,
+        candidate_digest: str,
+        outcome: ClosedCandidateOutcome,
+    ) -> bool:
+        """Compact one withdrawn, rejected, or superseded candidate to its locator.
+
+        Leaves the candidate JSON untouched if any open or accepted proposal
+        also references ``candidate_digest``. Cost: one lookup on
+        ``proposals_by_candidate`` plus one atomic locator write and unlink.
+        """
+
+        if is_previewing():
+            return False
+        evidence = self.proposal_evidence()
+        name = candidate_digest.removeprefix("sha256:")
+        candidate_path = evidence.candidates / f"{name}.json"
+        if not candidate_path.exists():
+            return False
+        if evidence.index is None:
+            return False
+        # Acquire the admission publication lock before checking whether any
+        # other open or accepted proposal references this digest, and hold it
+        # through retirement so a concurrent admission sharing the digest cannot
+        # publish between the reference check and deletion.
+        with self.review_projection_lock(), self.approval_note_lock(candidate_digest):
+            if not candidate_path.exists():
+                return False
+            with evidence.index.read(evidence) as connection:
+                rows = connection.execute(
+                    "SELECT withdrawal_path, accepted_sequence, admission_path "
+                    "FROM proposals WHERE candidate_digest=?",
+                    (candidate_digest,),
+                ).fetchall()
+            if not rows or any(row[1] is not None or row[0] is None for row in rows):
+                return False
+            for row in rows:
+                admission_rel = row[2]
+                if admission_rel is None:
+                    continue
+                try:
+                    raw_admission = (evidence.root / str(admission_rel)).read_bytes()
+                    if json.loads(raw_admission).get("procedure_operation") is not None:
+                        return False
+                except (OSError, ValueError, TypeError):
+                    return False
+            summary = evidence.read_candidate_review_summary_if_present(candidate_digest)
+            if summary is None:
+                return False
+            locator = ClosedCandidateLocator(
+                candidate_digest=candidate_digest,
+                proposal_id=proposal_id,
+                outcome=outcome,
+                parent_semantic_root=summary.parent_semantic_root,
+            )
+            candidate_removed, _approvals_removed = evidence.retire_settled_candidate(locator)
+        return candidate_removed
 
     def refusal_index(self) -> RefusalIndex:
         """The derived index of earlier refusals (retired Claims, rejected proposals).
@@ -2217,13 +2948,14 @@ class PlaybillInstance:
             ClaimAttestationEvidenceStore,
         )
 
-        if self._claim_attestation_store is None:
-            paths = self._validated_paths(self.root, self.descriptor.storage)
-            self._claim_attestation_store = ClaimAttestationEvidenceStore(
-                paths["exhaust"],
-                instance_id=self.descriptor.instance_id,
-            )
-        return self._claim_attestation_store
+        with self._state_lock:
+            if self._claim_attestation_store is None:
+                paths = self._validated_paths(self.root, self.descriptor.storage)
+                self._claim_attestation_store = ClaimAttestationEvidenceStore(
+                    paths["exhaust"],
+                    instance_id=self.descriptor.instance_id,
+                )
+            return self._claim_attestation_store
 
     def accepted_history(self) -> tuple[RecoveredGeneration, ...]:
         """Return genesis-rooted history verified by acceptance or replay.
@@ -2687,6 +3419,14 @@ class PlaybillInstance:
         )
         reused = pool.take(key)
         if reused is not None:
+            from cruxible_core.indexes.mvcc import MVCCReadConnection
+
+            if isinstance(reused.typed.connection, MVCCReadConnection) and (
+                not reused.typed.connection.is_trust_epoch_current()
+            ):
+                reused.close()
+                reused = None
+        if reused is not None:
             # Still one accepted generation: refused exactly as a fresh bind is.
             # Within one recovered epoch the answer cannot change, so a request
             # re-verifies a reused coordinate once per epoch, not once per lookup.
@@ -2765,22 +3505,27 @@ class PlaybillInstance:
         directory = paths["projections"]
         if verified == self.accepted_coordinate():
             # The serving head is never evicted; its handle holds its piece too.
-            try:
-                return self._projection_sources(
-                    bind_current_projection(directory, expected=verified)
-                )
-            except ServingPointerMoved:
-                # A settle publishes the next serving pointer before this
-                # process advances its head. A read is a snapshot at its own
-                # coordinate: bind that coordinate's own manifest, built when it
-                # was accepted. Retention keeps the head's parent, so it is
-                # there; this never builds, and a missing one stays refused.
-                return self._projection_sources(
-                    bind_projection(
-                        directory / self._manifest_name_for_coordinate(verified, directory),
-                        expected=verified,
-                    )
-                )
+            for attempt in range(2):
+                try:
+                    try:
+                        return self._projection_sources(
+                            bind_current_projection(directory, expected=verified)
+                        )
+                    except ServingPointerMoved:
+                        # A settle publishes the next serving pointer before this
+                        # process advances its head. A read is a snapshot at its own
+                        # coordinate: bind that coordinate's own manifest, built when it
+                        # was accepted. Retention keeps the head's parent, so it is
+                        # there; this never builds, and a missing one stays refused.
+                        return self._projection_sources(
+                            bind_projection(
+                                directory / self._manifest_name_for_coordinate(verified, directory),
+                                expected=verified,
+                            )
+                        )
+                except ProjectionTrustEpochAdvanced:
+                    if attempt == 1:
+                        raise
         # Naming the manifest needs only this coordinate. The replay-proven
         # coordinates of every generation are built only for a rebuild, so a
         # bind at a base behind the head costs the same at any history length.
@@ -2794,6 +3539,7 @@ class PlaybillInstance:
             output_staging_directory=directory / f".stage-historical-bind-{secrets.token_hex(12)}"
         )
         manifest_path = directory / projection_manifest_name(request)
+        retried_trust = False
         for _attempt in range(3):
             if manifest_path.exists():
                 try:
@@ -2804,11 +3550,39 @@ class PlaybillInstance:
                     )
                 except ProjectionEvicted:
                     continue
+                except ProjectionTrustEpochAdvanced:
+                    if retried_trust:
+                        raise
+                    retried_trust = True
+                    continue
             # Only replay-proven coordinates reach this point. Rebuild a missing
             # historical projection (never built, or evicted past retention)
             # under its own compiler, without changing serving or rewriting the
-            # accepted record/receipt. Eviction waits on the same lock, and the
-            # handle's hold is taken before it is released.
+            # accepted record/receipt. Under MVCC, rebuild into a private
+            # ephemeral read-only DB on miss without mutating projection.sqlite3.
+            if has_mvcc_database(directory):
+                ephemeral_dir = directory / f".stage-ephemeral-{secrets.token_hex(12)}"
+                ephemeral_dir.mkdir(mode=0o700)
+                try:
+                    ephemeral_assembler = ProjectionAssembler(
+                        self._ledger,
+                        accepted=verified,
+                        publication_directory=ephemeral_dir,
+                        bodies=ContentAddressedBodyStore(paths["cas"]),
+                        accepted_coordinates_by_sequence=(self._accepted_coordinates_by_sequence()),
+                    )
+                    ephemeral_request = ephemeral_assembler.request(
+                        output_staging_directory=ephemeral_dir / ".stage-build"
+                    )
+                    ephemeral_result = ephemeral_assembler.assemble(ephemeral_request)
+                    handle = bind_projection(
+                        Path(ephemeral_result.manifest_path), expected=verified
+                    )
+                    handle._ephemeral_dir = ephemeral_dir
+                    return self._projection_sources(handle)
+                except BaseException:
+                    shutil.rmtree(ephemeral_dir, ignore_errors=True)
+                    raise
             rebuilt = False
             with retention_lock(directory):
                 if not manifest_path.exists():
@@ -2891,16 +3665,22 @@ class PlaybillInstance:
         activation and at open.
         """
 
-        with self._state_lock:
-            recovered = self._recovered
-        cutoff = recovered.head.sequence - max(self.retention.generations, 2)
         directory = self._validated_paths(self.root, self.descriptor.storage)["projections"]
         evicted: list[str] = []
         freed: list[int] = []
         with self._eviction_lock, retention_lock(directory):
+            # Snapshot head inside _eviction_lock so concurrent eviction passes
+            # never observe a stale cutoff after a newer pass already advanced it.
+            with self._state_lock:
+                recovered = self._recovered
+            head_sequence = recovered.head.sequence
+            cutoff = head_sequence - max(self.retention.generations, 2)
             first_pass = self._evicted_through is None
+            orphan_mvcc_gens: dict[str, int] = {}
             if self._evicted_through is None:
-                candidates = self._listed_beyond(directory, recovered, cutoff)
+                candidates = self._listed_beyond(
+                    directory, recovered, cutoff, orphan_mvcc_gens=orphan_mvcc_gens
+                )
             else:
                 candidates = {
                     self._manifest_name_for(_generation_at(recovered, sequence), directory): (
@@ -2908,8 +3688,16 @@ class PlaybillInstance:
                     )
                     for sequence in range(max(self._evicted_through + 1, 0), cutoff + 1)
                 }
-            for name, sequence in released_pieces(directory).items():
+            for name, sequence in released_pieces(directory, through=cutoff).items():
                 candidates.setdefault(name, sequence)
+            for name, sequence in released_mvcc_manifests(directory, through=cutoff).items():
+                candidates.setdefault(name, sequence)
+            retried_elsewhere: set[str] = set()
+            for name, (sequence, retry_at) in list(self._held_elsewhere.items()):
+                if retry_at <= head_sequence and sequence <= cutoff:
+                    del self._held_elsewhere[name]
+                    retried_elsewhere.add(name)
+                    candidates.setdefault(name, sequence)
             due = [(name, sequence) for name, sequence in candidates.items() if sequence <= cutoff]
             # The open's directory pass is the one that can find a backlog (an
             # instance that last ran an earlier release, say): it says so.
@@ -2925,11 +3713,24 @@ class PlaybillInstance:
             with progress as step:
                 for name, sequence in due:
                     # "waiting": its release here makes it a candidate again;
-                    # "held_elsewhere": the next open's directory pass retries it.
-                    if evict_or_wait(directory, name, sequence, freed=freed) == "evicted":
+                    # "held_elsewhere": gets one deferred retry on a later
+                    # acceptance (clearing transient fork->exec holds), and if
+                    # still held outside this process waits for the next open.
+                    outcome = evict_or_wait(
+                        directory,
+                        name,
+                        sequence,
+                        freed=freed,
+                        mvcc_gen=orphan_mvcc_gens.get(name),
+                    )
+                    if outcome == "evicted":
                         evicted.append(name)
+                    elif outcome == "held_elsewhere" and name not in retried_elsewhere:
+                        self._held_elsewhere[name] = (sequence, head_sequence + 1)
                 if step is not None:
                     step.set(evicted=len(evicted), freed_bytes=sum(freed))
+            if has_mvcc_database(directory) and (evicted or first_pass):
+                compact_mvcc_retired_rows(directory)
             if self._evicted_through is None or cutoff > self._evicted_through:
                 self._evicted_through = cutoff
         return tuple(evicted)
@@ -2953,7 +3754,12 @@ class PlaybillInstance:
             run()
 
     def _listed_beyond(
-        self, directory: Path, recovered: RecoveredInstanceState, cutoff: int
+        self,
+        directory: Path,
+        recovered: RecoveredInstanceState,
+        cutoff: int,
+        *,
+        orphan_mvcc_gens: dict[str, int] | None = None,
     ) -> dict[str, int]:
         """The first pass in a process: every accepted manifest at or before the cutoff."""
 
@@ -2969,6 +3775,15 @@ class PlaybillInstance:
             sequence = by_oid.get(manifest.git_oid)
             if sequence is not None and sequence <= cutoff:
                 found[name] = sequence
+        if has_mvcc_database(directory):
+            from cruxible_core.indexes.mvcc import mvcc_generations_beyond_with_gens
+
+            for name, (sequence, mvcc_gen) in mvcc_generations_beyond_with_gens(
+                directory, cutoff_sequence=cutoff, by_oid=by_oid
+            ).items():
+                found.setdefault(name, sequence)
+                if orphan_mvcc_gens is not None:
+                    orphan_mvcc_gens[name] = mvcc_gen
         return found
 
     def _housekeeping(self, step: str, run: Callable[[], object]) -> None:
@@ -3055,6 +3870,7 @@ class PlaybillInstance:
             query_facts_builder=self._accepted_query_facts,
             checkpoint_directory=self._checkpoint_directory(self.root),
         )
+        self._recovered = _ensure_mvcc_projection(paths["projections"], self._recovered)
         return self.accepted_coordinate()
 
     def activation_publisher(
@@ -3065,7 +3881,7 @@ class PlaybillInstance:
         """Bind PB-D activation to this instance's projection and body stores."""
 
         paths = self._validated_paths(self.root, self.descriptor.storage)
-        return ActivationPublisher(
+        return _MVCCActivationPublisher(
             self._ledger,
             publication_directory=paths["projections"],
             bodies=self.body_store(),
@@ -3178,6 +3994,8 @@ class PlaybillInstance:
         mandate_digest: str | None = None,
         admitted: AdmittedEvaluation | None = None,
         accepting_admission: AcceptingAdmission | None = None,
+        commit_guard: Callable[[AcceptedProjectionCoordinate], AbstractContextManager[None]]
+        | None = None,
     ) -> ActivationResult:
         """Publish one owned preparation and install its verified successor state.
 
@@ -3187,6 +4005,9 @@ class PlaybillInstance:
         """
         with self._state_lock, self._ledger.generation_attempt():
             previous = self._recovered
+            if commit_guard is not None and previous.coordinate == base:
+                with commit_guard(base):
+                    pass
             bundle = self.prepare_generation(
                 base=base,
                 candidate_tree=candidate_tree,
@@ -3249,6 +4070,22 @@ class PlaybillInstance:
                 except (OSError, ProjectionIntegrityError):
                     self._refresh_locked()
                     return
+                installed_projection = copy.deepcopy(result.projection)
+                installed_piece = installed_projection.manifest.pieces[0]
+                if (
+                    isinstance(installed_piece, MVCCProjectionPiece)
+                    and installed_piece.stage_digest is not None
+                ):
+                    sealed_path = publisher.publication_directory / projection_manifest_name(
+                        installed_projection.manifest
+                    )
+                    sealed_manifest = load_projection_manifest(sealed_path)
+                    installed_projection = installed_projection.model_copy(
+                        update={
+                            "manifest_path": str(sealed_path),
+                            "manifest": sealed_manifest,
+                        }
+                    )
                 advanced = RecoveredInstanceState(
                     genesis=previous.genesis,
                     head=successor,
@@ -3259,7 +4096,7 @@ class PlaybillInstance:
                         successor,
                     ),
                     coordinate=copy.deepcopy(result.accepted),
-                    projection=copy.deepcopy(result.projection),
+                    projection=installed_projection,
                 )
                 self._recovered = advanced
                 # Only the winning, verified publication owns these roots.
@@ -3277,7 +4114,13 @@ class PlaybillInstance:
 
             try:
                 projection = publisher.prebuild(bundle, base=base)
-                activated = publisher.activate(bundle, projection, base=base, on_completed=install)
+                activated = publisher.activate(
+                    bundle,
+                    projection,
+                    base=base,
+                    commit_guard=(None if commit_guard is None else lambda: commit_guard(base)),
+                    on_completed=install,
+                )
             except Exception:
                 # Main may have moved before a post-CAS publication failure.
                 # Repair from authority, never install a partially published

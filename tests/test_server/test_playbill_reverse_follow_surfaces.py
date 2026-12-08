@@ -116,7 +116,7 @@ def test_every_surface_follows_a_relation_backwards(
             ],
         )
         assert invoked.exit_code == 0, invoked.output
-        result = contracts.QueryResultRecord.model_validate(json.loads(invoked.output))
+        result = contracts.QueryResultRecord.model_validate(json.loads(invoked.stdout))
     elif surface == "sdk":
         result = (
             _playbill(client, instance_id, tmp_path)
@@ -177,7 +177,7 @@ def test_every_surface_pages_reverse_rows_and_refuses_a_wrong_predicate(
             ]
             invoked = CliRunner().invoke(cli, [*args, *(["--cursor", cursor] if cursor else [])])
             assert invoked.exit_code == 0, invoked.output
-            return contracts.QueryResultRecord.model_validate(json.loads(invoked.output))
+            return contracts.QueryResultRecord.model_validate(json.loads(invoked.stdout))
         if surface == "sdk":
             return (
                 _playbill(client, instance_id, tmp_path)
@@ -258,7 +258,7 @@ def test_every_surface_orients_with_the_incoming_predicates(
         monkeypatch.setattr(commands, "_server_call", lambda op, **_: op(client, instance_id))
         invoked = CliRunner().invoke(cli, ["orient", "--kind", SUBJECT_KIND, "--json"])
         assert invoked.exit_code == 0, invoked.output
-        result = contracts.OrientResult.model_validate(json.loads(invoked.output))
+        result = contracts.OrientResult.model_validate(json.loads(invoked.stdout))
         marker = f"--follow-in {DELIVERS}:batch"
         text = CliRunner().invoke(cli, ["orient", "--kind", SUBJECT_KIND]).output
         assert f"Incoming (--follow-in): {DELIVERS}, {GOVERNS}, {PARENT}" in text
@@ -278,7 +278,7 @@ def test_every_surface_orients_with_the_incoming_predicates(
         argv = shlex.split(suggestion)[1:] + ["--evaluation-time", EVALUATION_TIME, "--json"]
         ran = CliRunner().invoke(cli, argv)
         assert ran.exit_code == 0, ran.output
-        rows = json.loads(ran.output)["rows"]
+        rows = json.loads(ran.stdout)["rows"]
         assert sorted((row["subject_id"], row["batch"]) for row in rows) == [
             (item[0], item[1]) for item in EXPECTED
         ]

@@ -43,12 +43,14 @@ from cruxible_client.contracts.authoring.models import (
     CaptureLandingByNameSchedule,
     ChangeSetAuthoringPayload,
     ClaimAuthoringPayload,
+    ClaimAuthoringSource,
     ClaimRetirementMember,
     ClaimTypeAuthoringPayload,
     ClaimTypeSuccessionDependent,
     ClaimTypeSuccessionMember,
     ContractAuthoringPayload,
     ExistingCaptureCitationSource,
+    InheritedBackingSource,
     LineAuthoringPayload,
     NoteAuthoringPayload,
     ProcedureAuthoringPayload,
@@ -59,6 +61,8 @@ from cruxible_client.contracts.authoring.models import (
     ResolutionContractAuthoringPayload,
     RunbookAuthoringPayload,
     SelfSourceBody,
+    SnapshotSelectionObservation,
+    SourceAuthoringPayload,
     SubjectAuthoringPayload,
     SubjectCreationAuthoringPayload,
     SubjectKindAuthoringPayload,
@@ -90,6 +94,7 @@ from cruxible_client.contracts.capture_contract_inputs import (
 from cruxible_client.contracts.captures import (
     COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT,
     FOREIGN_SOURCE_COORDINATE_TYPE,
+    SNAPSHOT_SOURCE_COORDINATE_TYPE,
     AcceptedCaptureContract,
     CaptureBuildResult,
     CaptureContractAny,
@@ -101,16 +106,19 @@ from cruxible_client.contracts.captures import (
     ProducerReceiptResolverProtocol,
     VerifiedCaptureMemo,
     build_coordinator_self_source_capture,
+    build_snapshot_selection_capture,
     build_working_selection_capture,
     builtin_contract_for_write,
     capture_contract_digest,
     capture_contract_path,
     classify_capture_reuse,
+    coordinator_location_valid,
     foreign_source_capture_contract,
     observed_content,
     parse_capture_contract,
     parse_capture_envelope,
     render_capture_contract,
+    snapshot_source_capture_contract,
     verify_capture,
 )
 from cruxible_client.contracts.cas_contracts import BodyAccessContext
@@ -138,6 +146,8 @@ from cruxible_client.contracts.claims import (
     LiteralClaimObject,
     NoneClaimObject,
     SubjectClaimObject,
+    _describe_rebind_mismatch,
+    _rebind_replaces,
     _statement_with_claim_type_digest,
     build_claim_citation,
     claim_artifact_digest,
@@ -233,6 +243,7 @@ from cruxible_client.contracts.query.definitions import (
     query_enum_comparison_problem,
     render_query_definition,
 )
+from cruxible_client.contracts.repairs import HandEditInstruction, HandEditRepair
 from cruxible_client.contracts.runbooks import runbook_path
 from cruxible_client.contracts.semantic import ContentSpan, SemanticAddress, SourceMapping
 from cruxible_client.contracts.shapes import (
@@ -311,13 +322,21 @@ from cruxible_core.claims.claim_retirement import (
 from cruxible_core.claims.claim_type_migrations import (
     ClaimTypeDependentDisposition,
     ClaimTypeMigrationError,
-    build_claim_type_migration_candidate,
+    ClaimTypeMigrationInventoryItemV1,
+    build_dependent_closure_candidate,
     claim_type_migration_inventory,
     resolve_claim_type_succession,
 )
+from cruxible_core.claims.closure import selected_reverse_neighbors
 from cruxible_core.claims.enum_resolution import tree_enum_resolver
-from cruxible_core.compiler.compiler import admits_revision_74
+from cruxible_core.compiler.compiler import (
+    admits_revision_74,
+    admits_revision_75,
+    admits_revision_76,
+    admits_revision_77,
+)
 from cruxible_core.derived.derived_state import CandidateTree, SnapshotTree, fork_tree
+from cruxible_core.errors import ChangeRefusedError, RequestRefusedError
 from cruxible_core.indexes.projection import AcceptedCoordinate, AcceptedProjectionCoordinate
 from cruxible_core.indexes.subject_aliases import (
     candidate_creation_collisions,
@@ -364,6 +383,36 @@ class AuthoringLoweringError(ValueError):
 
     def __str__(self) -> str:
         return self.message
+
+
+def _request_refused_message(error: RequestRefusedError) -> str:
+    prefix = f"{error.error_code}: "
+    text = str(error)
+    return text.removeprefix(prefix) if text.startswith(prefix) else text
+
+
+def _request_refused_target(error: RequestRefusedError) -> str:
+    if isinstance(error.repair, HandEditRepair):
+        return error.repair.hand_edit.target
+    return "payload"
+
+
+class LoweringRequestRefusedError(RequestRefusedError):
+    """A typed RequestRefusedError raised while lowering a member, preserving its path."""
+
+    def __init__(
+        self,
+        source: RequestRefusedError,
+        *,
+        offending_element: str,
+    ) -> None:
+        self.source = source
+        self.offending_element = offending_element
+        super().__init__(
+            source.error_code,
+            _request_refused_message(source),
+            repair=source.repair,
+        )
 
 
 @dataclass(frozen=True)
@@ -1224,12 +1273,88 @@ class _Rebound:
     """What a re-bind keeps of its predecessor, and what leaves with the replaced citations."""
 
     kept: tuple[ClaimCitation, ...]
+    #: Citations named in ``replaces_citations`` and removed from ``kept``.
+    dropped: tuple[ClaimCitation, ...]
     #: Captures only the replaced citations named.
     captures: frozenset[str]
     #: Their commitments no kept Capture shares: the content mappings that leave.
     commitments: frozenset[str]
     #: Their contract versions no kept Capture used: the provenance pins that leave.
     contract_versions: frozenset[str]
+
+
+def _matching_kept_citation(
+    instance: PlaybillInstance,
+    *,
+    payload: ClaimAuthoringPayload,
+    citation: ClaimCitation,
+    capture_envelope_value: CaptureEnvelopeAny,
+    kept: Sequence[ClaimCitation],
+) -> ClaimCitation | None:
+    """An already-held surviving citation matching this re-bind's replacement, or None.
+
+    Exact citation identity matches first (e.g. ``--capture`` naming a Capture
+    the Claim already holds). For a fresh file, section, snapshot or located
+    own-words observation built during lowering, reuses an equivalent surviving
+    citation of the same contract, observed content, role, origin, source,
+    coordinate and selector so ``rebind A -> B`` on ``A + B`` lands cleanly as
+    ``B`` without duplicating ``B`` or silently pointing at a different
+    occurrence of identical text.
+    """
+
+    if citation in kept:
+        return citation
+    if isinstance(payload.source, ExistingCaptureCitationSource):
+        return None
+    access = BodyAccessContext(principal_id="playbill-authoring", can_read_body=True)
+    target_content = observed_content(capture_envelope_value).digest
+    target_contract = capture_envelope_value.capture_contract_digest
+    for item in kept:
+        if (item.role, item.origin) != (citation.role, citation.origin):
+            continue
+        try:
+            kept_env = capture_envelope(instance.body_store(), item.capture_digest, access=access)
+        except (CruxibleError, OSError, ValueError):
+            continue
+        if (
+            kept_env.capture_contract_digest != target_contract
+            or observed_content(kept_env).digest != target_content
+        ):
+            continue
+        if payload.located_at is not None:
+            if (
+                coordinator_location_valid(kept_env)
+                and isinstance(kept_env.source, ExternalSourceReference)
+                and isinstance(capture_envelope_value.source, ExternalSourceReference)
+                and kept_env.source.source_identity == payload.located_at.source_id
+                and kept_env.source.coordinate == capture_envelope_value.source.coordinate
+                and kept_env.source.selector == capture_envelope_value.source.selector
+            ):
+                return item
+            continue
+        if isinstance(payload.source, WorkingSelectionObservation):
+            if (
+                isinstance(kept_env.source, ExternalSourceReference)
+                and isinstance(capture_envelope_value.source, ExternalSourceReference)
+                and kept_env.source.coordinate_type == FOREIGN_SOURCE_COORDINATE_TYPE
+                and kept_env.source.source_identity == payload.source.source_id
+                and kept_env.source.coordinate == capture_envelope_value.source.coordinate
+                and kept_env.source.selector == capture_envelope_value.source.selector
+            ):
+                return item
+            continue
+        if isinstance(payload.source, SnapshotSelectionObservation):
+            if (
+                isinstance(kept_env.source, ExternalSourceReference)
+                and isinstance(capture_envelope_value.source, ExternalSourceReference)
+                and kept_env.source.coordinate_type == SNAPSHOT_SOURCE_COORDINATE_TYPE
+                and kept_env.source.source_identity == payload.source.source_id
+                and kept_env.source.coordinate == capture_envelope_value.source.coordinate
+                and kept_env.source.selector == capture_envelope_value.source.selector
+            ):
+                return item
+            continue
+    return None
 
 
 def _rebound_backing(
@@ -1273,16 +1398,16 @@ def _rebound_backing(
             repair_description="Read the Claim's citations again and name one it holds.",
         )
     kept = tuple(item for item in citations if item.citation_id not in replaced)
+    dropped_citations = tuple(item for item in citations if item.citation_id in replaced)
     kept_captures = {item.capture_digest for item in kept} | (
         set(predecessor.backing.capture_digests) - {item.capture_digest for item in citations}
     )
-    dropped = {
-        item.capture_digest for item in citations if item.citation_id in replaced
-    } - kept_captures
+    dropped = {item.capture_digest for item in dropped_citations} - kept_captures
     kept_envelopes = [_read_existing_capture(store, digest) for digest in sorted(kept_captures)]
     dropped_envelopes = [_read_existing_capture(store, digest) for digest in sorted(dropped)]
     return _Rebound(
         kept=kept,
+        dropped=dropped_citations,
         captures=frozenset(dropped),
         commitments=frozenset(item.commitment.digest for item in dropped_envelopes)
         - {item.commitment.digest for item in kept_envelopes},
@@ -1680,6 +1805,230 @@ def _based_on_pins(
     return tuple(pins)
 
 
+def build_inherited_backing_successor(
+    predecessor: ClaimArtifact,
+    based_on: tuple[ArtifactPin, ...],
+) -> ClaimArtifact:
+    """Construct the exact backing-preserving successor ClaimArtifact for a repin."""
+
+    predecessor_digest = claim_artifact_digest(predecessor).tagged
+    non_based_on_pins = tuple(
+        pin for pin in predecessor.pins if pin.role != BASED_ON_CLAIM_PIN_ROLE
+    )
+    return ClaimArtifact(
+        identity=predecessor.identity,
+        statement=predecessor.statement,
+        backing=predecessor.backing,
+        pins=_merge_pins(non_based_on_pins, based_on),
+        lifecycle=ArtifactLifecycle(
+            predecessor_digest=predecessor_digest,
+        ),
+    )
+
+
+def _lower_inherited_backing_claim(
+    instance: PlaybillInstance,
+    *,
+    payload: ClaimAuthoringPayload,
+    base: AcceptedProjectionCoordinate,
+    base_tree: Mapping[str, bytes],
+    candidate_base_tree: Mapping[str, bytes],
+    path: str,
+    predecessor: ClaimArtifact | None,
+    statement: ClaimStatement,
+    subject_digest_value: str,
+    object_referent: tuple[ArtifactIdentity, str] | None,
+    existing: Sequence[ClaimArtifact],
+    dependency_paths: set[str],
+) -> LoweredAuthoring:
+    """Lower a backing-preserving based-on repin revision of an existing live Claim.
+
+    Preserves the predecessor's complete statement, backing, citations,
+    source_mappings, referent_context, and every non-based-on pin verbatim,
+    updating only based-on pins and lifecycle.predecessor_digest. Never
+    manufactures a Capture, re-observation, or citation re-bind.
+    """
+
+    if predecessor is None or predecessor.lifecycle.state != "live":
+        _refuse(
+            "cruxible.authoring.claim_predecessor_not_found",
+            "revises",
+            "Inherited-backing repin requires an existing live Claim predecessor.",
+            repair_kind="replace_revises",
+            repair_description="Name a live Claim at the current accepted head.",
+        )
+    if payload.additional_sources:
+        _refuse(
+            "cruxible.authoring.repin_additional_sources_forbidden",
+            "additional_sources",
+            "A backing-preserving repin cannot carry additional_sources.",
+            repair_kind="omit_additional_sources",
+            repair_description="Remove additional_sources from the repin member.",
+        )
+    if dependency_paths:
+        _refuse(
+            "cruxible.authoring.repin_dependency_drafts_forbidden",
+            "dependency_drafts",
+            "A backing-preserving repin cannot bundle dependency drafts.",
+            repair_kind="omit_dependency_drafts",
+            repair_description="Remove dependency_drafts from the repin member.",
+        )
+    if predecessor.statement.role == "derivation" or predecessor.backing.procedure_evidence:
+        _refuse(
+            "cruxible.authoring.derivation_requires_execution",
+            "revises",
+            "Derived Claims must be produced by their Procedure; repin revises only based-on pins.",
+            repair_kind="run_procedure",
+            repair_description="Run the authorized Procedure to refresh this derivation.",
+        )
+    prev_stmt = predecessor.statement
+    if (
+        statement.subject != prev_stmt.subject
+        or statement.predicate != prev_stmt.predicate
+        or statement.qualifier != prev_stmt.qualifier
+        or statement.object != prev_stmt.object
+        or statement.role != prev_stmt.role
+        or statement.effective_from != prev_stmt.effective_from
+        or statement.effective_until != prev_stmt.effective_until
+        or statement.claim_type != prev_stmt.claim_type
+        or statement.claim_type_digest != prev_stmt.claim_type_digest
+    ):
+        _refuse(
+            "cruxible.authoring.repin_statement_changed",
+            "statement",
+            "A backing-preserving repin must preserve the Claim statement unchanged.",
+            repair_kind="replace_statement",
+            repair_description="Use set to change a Claim statement instead of repin.",
+        )
+    object_digest_value = None if object_referent is None else object_referent[1]
+    if (
+        predecessor.backing.referent_context.subject_content_digest != subject_digest_value
+        or predecessor.backing.referent_context.object_content_digest != object_digest_value
+    ):
+        _refuse(
+            "cruxible.authoring.repin_referent_drifted",
+            "statement.subject",
+            "The Claim referent shell changed since this Claim was backed; "
+            "repin refuses drifted referents.",
+            repair_kind="restate_claim",
+            repair_description="Review and restate the Claim with set against the current Subject.",
+        )
+    assert isinstance(payload.source, InheritedBackingSource)
+    predecessor_digest = claim_artifact_digest(predecessor).tagged
+    if payload.source.expected_predecessor_digest != predecessor_digest:
+        _refuse(
+            "cruxible.authoring.repin_inputs_moved",
+            "source.expected_predecessor_digest",
+            "The Claim being repinned moved since this repin was planned.",
+            repair_kind="replan_repin",
+            repair_description="Re-run repin against the current accepted head.",
+        )
+    prev_based_on_ids = {pin.target.name for pin in _based_on_of(predecessor)}
+    if not prev_based_on_ids or not payload.based_on or set(payload.based_on) != prev_based_on_ids:
+        _refuse(
+            "cruxible.authoring.repin_targets_changed",
+            "based_on",
+            "A backing-preserving repin must preserve the predecessor's exact based-on "
+            "target Claim identities (non-empty, with no added, dropped, or swapped targets).",
+            repair_kind="replace_based_on",
+            repair_description="Bind every based-on Claim currently pinned by the predecessor.",
+        )
+    based_on = _based_on_pins(
+        payload,
+        base=base,
+        tree=candidate_base_tree,
+        claim_id=predecessor.identity.name,
+        predecessor=predecessor,
+    )
+    lowered_by_id = {pin.target.name: pin.artifact_digest for pin in based_on}
+    expected_ids = {item.claim_id for item in payload.source.expected_upstream_pins}
+    if not payload.source.expected_upstream_pins or expected_ids != set(lowered_by_id):
+        _refuse(
+            "cruxible.authoring.repin_targets_changed",
+            "source.expected_upstream_pins",
+            "expected_upstream_pins must bind every based-on target Claim exactly.",
+            repair_kind="replan_repin",
+            repair_description="Re-run repin against the current accepted head.",
+        )
+    for expected_pin in payload.source.expected_upstream_pins:
+        if lowered_by_id.get(expected_pin.claim_id) != expected_pin.artifact_digest:
+            _refuse(
+                "cruxible.authoring.repin_inputs_moved",
+                "source.expected_upstream_pins",
+                f"Upstream Claim {expected_pin.claim_id} moved since this repin was planned.",
+                repair_kind="replan_repin",
+                repair_description="Re-run repin against the current accepted head.",
+            )
+    claim = build_inherited_backing_successor(predecessor, based_on)
+    claim_bytes = render_claim(claim)
+    final: ClaimArtifact = claim
+    try:
+        from cruxible_core.compiler.sealed_members import sealed_claim_member
+
+        final = sealed_claim_member(claim_bytes, path=path).claim
+    except ClaimFormatError:
+        pass
+    from cruxible_core.service.authoring.repin import validate_inherited_backing_lowering
+
+    safety_refusal = validate_inherited_backing_lowering(
+        instance,
+        base=base,
+        candidate_base_tree=candidate_base_tree,
+        predecessor=predecessor,
+        successor=final,
+        expected_upstream_pins=payload.source.expected_upstream_pins,
+    )
+    if safety_refusal is not None:
+        code, element, message, repair_kind, repair_description = safety_refusal
+        _refuse(
+            code,
+            element,
+            message,
+            repair_kind=repair_kind,
+            repair_description=repair_description,
+        )
+    idempotent = _based_on_of(final) == _based_on_of(predecessor) and all(
+        item.disposition == "not_tested" for item in payload.existing_claim_dispositions
+    )
+    candidate_tree = fork_tree(candidate_base_tree)
+    if idempotent:
+        changed: tuple[tuple[str, bytes], ...] = ()
+    else:
+        candidate_tree[path] = claim_bytes
+        changed = ((path, claim_bytes),) if base_tree.get(path) != claim_bytes else ()
+    resolved_artifact_digest = (
+        claim_artifact_digest(predecessor).tagged
+        if idempotent
+        else claim_artifact_digest(final).tagged
+    )
+    first_citation = predecessor.backing.citations[0] if predecessor.backing.citations else None
+    resolved_authoring: dict[str, object] = {
+        "artifact_digest": resolved_artifact_digest,
+        "changed_members": _encoded_members(changed),
+        "existing_claim_dispositions": [
+            {
+                **item.model_dump(mode="json"),
+                "statement_digest": claim_statement_digest(
+                    next(c.statement for c in existing if c.identity.name == item.claim_id)
+                ).tagged,
+            }
+            for item in payload.existing_claim_dispositions
+        ],
+        "identity": predecessor.identity.model_dump(mode="json"),
+        "predecessor_digest": final.lifecycle.predecessor_digest,
+        "statement": predecessor.statement.model_dump(mode="json"),
+    }
+    if first_citation is not None:
+        resolved_authoring["capture_digest"] = first_citation.capture_digest
+        resolved_authoring["citation_id"] = first_citation.citation_id
+    return LoweredAuthoring(
+        proposed_tree=candidate_tree,
+        resolved_authoring=resolved_authoring,
+        changed_members=changed,
+        idempotent=idempotent,
+    )
+
+
 def _lower_claim(
     instance: PlaybillInstance,
     *,
@@ -1970,15 +2319,23 @@ def _lower_claim(
             replacement=None,
         )
 
+    if isinstance(payload.source, InheritedBackingSource):
+        return _lower_inherited_backing_claim(
+            instance,
+            payload=payload,
+            base=base,
+            base_tree=base_tree,
+            candidate_base_tree=candidate_base_tree,
+            path=path,
+            predecessor=predecessor,
+            statement=statement,
+            subject_digest_value=subject_digest_value,
+            object_referent=object_referent,
+            existing=existing,
+            dependency_paths=dependency_paths,
+        )
+
     public_base = AcceptedCoordinate.from_internal(base)
-    built_capture: CaptureBuildResult | DirectCaptureBuildResult | None = None
-    accepted_contract: AcceptedCaptureContract | None = None
-    accepted_producer_digests: dict[str, str] = {}
-    install_contract = True
-    located_path = ""
-    located_contract: CaptureContractAny | None = None
-    located_install = False
-    contract: CaptureContractAny
     if payload.located_at is not None and not isinstance(payload.source, SelfSourceBody):
         _refuse(
             "cruxible.authoring.location_mismatch",
@@ -1987,216 +2344,433 @@ def _lower_claim(
             repair_kind="observe_section",
             repair_description="Observe the authored section again.",
         )
-    if isinstance(payload.source, SelfSourceBody):
-        profile_path = capture_contract_path(COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT.identity.name)
-        previous_profile_bytes = candidate_base_tree.get(profile_path)
-        previous_profile = (
-            None
-            if previous_profile_bytes is None
-            else parse_capture_contract(previous_profile_bytes, path=profile_path)
-        )
-        contract = builtin_contract_for_write(
-            COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT, previous_profile
-        )
-        install_contract = previous_profile != contract
-        location = payload.located_at
-        if location is not None:
-            if location.selected_content != payload.source.content:
-                _refuse(
-                    "cruxible.authoring.location_mismatch",
-                    "located_at",
-                    "A location must cite the same bytes as the Claim's own words.",
-                    repair_kind="observe_section",
-                    repair_description="Observe the authored section again.",
-                )
-            # The file's contract is installed with its first own words (no pin:
-            # no Capture is taken under it), as the located copy did, so a later
-            # attestation citing the file finds its contract accepted.
-            located_path = capture_contract_path(
-                foreign_source_capture_contract(location.source_id).identity.name
-            )
-            previous_located = candidate_base_tree.get(located_path)
-            located_head = (
-                None
-                if previous_located is None
-                else parse_capture_contract(previous_located, path=located_path)
-            )
-            _refuse_retired_source(
-                located_head, source_id=location.source_id, offending_element="located_at"
-            )
-            located_contract = builtin_contract_for_write(
-                foreign_source_capture_contract(location.source_id), located_head
-            )
-            located_install = located_contract != located_head
-        try:
-            built_capture = build_coordinator_self_source_capture(
-                store=instance.body_store(),
-                actor_id=actor_id,
-                claim_id=claim_id,
-                body=payload.source.content,
-                accepted_contract=contract,
-                observed_at=observed_at,
-                accepted_coordinate=public_base,
-                location=location,
-            )
-        except _WORKING_SELECTION_REFUSALS as exc:
-            _refuse(
-                "cruxible.authoring.working_selection_refused",
-                "located_at",
-                f"The located selection cannot be captured: {exc}",
-                repair_kind="revise_selection",
-                repair_description="Select admitted prose outside projection blocks.",
-            )
-        citation_role: CitationRole = "copy"
-        citation_origin: CitationOrigin = "self_source"
-    elif isinstance(payload.source, ExistingCaptureCitationSource):
-        install_contract = False
-        store = instance.body_store()
-        # The request may already have verified this Capture for a sibling Claim.
-        verified = captures.recall_verified(payload.source.capture_digest)
-        envelope = (
-            verified.envelope
-            if verified is not None
-            else _read_existing_capture(store, payload.source.capture_digest)
-        )
-        accepted_contract = _capture_contract_at_base(
-            instance,
-            base=base,
-            base_tree=candidate_base_tree,
-            contract_digest=envelope.capture_contract_digest,
-            staged_paths=dependency_paths,
-        )
-        try:
-            accepted_producer_digests = _producer_digests_for_capture(
-                candidate_base_tree,
-                producer=envelope.producer,
-                executable=envelope.run_coordinate.executable_identity,
-            )
-            envelope = verify_capture(
-                payload.source.capture_digest,
-                store=store,
-                contract=accepted_contract.contract,
-                ledger_resolver=_TreeLedgerResolver(
-                    candidate_base_tree,
-                    AcceptedCoordinate.from_internal(base),
-                ),
-                producer_artifact_digests=accepted_producer_digests,
-                producer_receipt_resolver=captures,
-                # A Capture the accepted predecessor already cites is not new
-                # evidence; the Claim law judges whether the revision cites it
-                # a new way.
-                require_production_proof=not (
-                    predecessor is not None
-                    and payload.source.capture_digest in predecessor.backing.capture_digests
-                ),
-            )
-        except CaptureProductionUnproven as exc:
-            _refuse_unproduced_capture(exc)
-        except (CruxibleError, ValueError):
-            _refuse(
-                "cruxible.authoring.existing_capture_invalid",
-                "source.capture_digest",
-                "The existing Capture does not verify against its exact accepted contract.",
-                repair_kind="replace_capture",
-                repair_description="Use a verified Capture returned at this accepted coordinate.",
-            )
-        classification = classify_capture_reuse(
-            envelope,
-            contract=accepted_contract.contract,
-            store=store,
-            claim_id=claim_id,
-        )
-        if classification == "claim_bound_mismatch":
-            _refuse(
-                "cruxible.claim.self_source_capture_unbound",
-                "source.capture_digest",
-                "The Claim-bound Capture belongs to another Claim or has mismatched "
-                "family signals.",
-                repair_kind="replace_capture",
-                repair_description="Use a shareable observed Capture or one bound to this Claim.",
-            )
-        if classification == "not_shareable":
-            _refuse(
-                "cruxible.authoring.capture_not_shareable",
-                "source.capture_digest",
-                "Only verified observed Captures are shareable across Claims.",
-                repair_kind="replace_capture",
-                repair_description="Use an observed Capture or author new source evidence.",
-            )
-        assert payload.citation_role is not None
-        if classification == "claim_bound" and payload.citation_role != "copy":
-            _refuse(
-                "cruxible.authoring.existing_capture_not_admitted",
-                "citation_role",
-                "Claim-bound self-source Captures remain non-evidentiary copies.",
-                repair_kind="replace_citation_role",
-                repair_description="Use citation_role=copy for this Claim-bound Capture.",
-                replacement="copy",
-            )
-        contract = accepted_contract.contract
-        citation_role = payload.citation_role
-        citation_origin = "self_source" if classification == "claim_bound" else "independent"
-    else:
-        source = payload.source
-        assert isinstance(source, WorkingSelectionObservation)
-        # A source contract improved through a successor is captured under its
-        # accepted head, which is then already installed; the first capture of a
-        # source installs its deterministic contract.
-        head_path = capture_contract_path(
-            foreign_source_capture_contract(source.source_id).identity.name
-        )
-        head_bytes = candidate_base_tree.get(head_path)
-        head = None if head_bytes is None else parse_capture_contract(head_bytes, path=head_path)
-        _refuse_retired_source(head, source_id=source.source_id, offending_element="source")
-        if head is not None and head.lifecycle.state == "live":
-            successor = builtin_contract_for_write(
-                foreign_source_capture_contract(source.source_id), head
-            )
-            install_contract = successor != head
-            head = successor
-        try:
-            built_selection = build_working_selection_capture(
-                accepted_contract=None if head is None or head.lifecycle.state != "live" else head,
-                store=instance.body_store(),
-                actor_id=actor_id,
-                claim_id=claim_id,
-                rationale=payload.rationale,
-                observed_at=observed_at,
-                accepted_coordinate=public_base,
-                source_id=source.source_id,
-                coordinate=source.coordinate.model_dump(mode="json"),
-                selector=source.selector.model_dump(mode="json"),
-                selected_content=source.selected_content,
-            )
-        except _WORKING_SELECTION_REFUSALS as exc:
-            # The capture contracts refusing the observation -- a selector that
-            # carries a locator, a selection over its byte budget -- is a
-            # refusal of THIS request, and it used to leave as an unhandled
-            # server fault the author could only read in the daemon log.
-            _refuse(
-                "cruxible.authoring.working_selection_refused",
-                "source.selector",
-                f"The working selection cannot be captured: {exc}",
-                repair_kind="revise_selection",
-                repair_description=(
-                    "Anchor on prose the source rules admit and grow the window with "
-                    "surrounding lines; a URL may appear in an anchor but never in "
-                    "another selector field."
-                ),
-            )
-        built_capture = built_selection
-        contract = built_selection.contract
-        assert payload.citation_role is not None
-        citation_role = payload.citation_role
-        citation_origin = "independent"
 
-    if isinstance(payload.source, ExistingCaptureCitationSource):
-        capture_digest_value = payload.source.capture_digest
-        capture_envelope = envelope
-    else:
-        assert built_capture is not None
-        capture_digest_value = built_capture.capture_digest
-        capture_envelope = built_capture.envelope
+    @dataclass(frozen=True)
+    class _LoweredClaimSource:
+        source: ClaimAuthoringSource
+        capture_digest: str
+        envelope: CaptureEnvelopeAny
+        contract: CaptureContractAny
+        install_contract: bool
+        accepted_contract: AcceptedCaptureContract | None
+        accepted_producer_digests: dict[str, str]
+        citation_role: CitationRole
+        citation_origin: CitationOrigin
+        offending_prefix: str
+        located_path: str = ""
+        located_contract: CaptureContractAny | None = None
+        located_install: bool = False
+
+    staged_contracts: dict[str, CaptureContractAny] = {}
+
+    def _lower_one_source(
+        source_item: ClaimAuthoringSource,
+        *,
+        source_role: CitationRole | None,
+        offending_prefix: str,
+        located_at: WorkingSelectionObservation | None,
+    ) -> _LoweredClaimSource:
+        built_capture: CaptureBuildResult | DirectCaptureBuildResult | None = None
+        accepted_contract: AcceptedCaptureContract | None = None
+        accepted_producer_digests: dict[str, str] = {}
+        install_contract = True
+        located_path = ""
+        located_contract: CaptureContractAny | None = None
+        located_install = False
+        contract: CaptureContractAny
+        existing_envelope: CaptureEnvelopeAny | None = None
+        if isinstance(source_item, SelfSourceBody):
+            profile_path = capture_contract_path(
+                COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT.identity.name
+            )
+            staged_profile = staged_contracts.get(profile_path)
+            if staged_profile is not None:
+                contract = staged_profile
+                install_contract = False
+            else:
+                previous_profile_bytes = candidate_base_tree.get(profile_path)
+                previous_profile = (
+                    None
+                    if previous_profile_bytes is None
+                    else parse_capture_contract(previous_profile_bytes, path=profile_path)
+                )
+                contract = builtin_contract_for_write(
+                    COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT, previous_profile
+                )
+                install_contract = previous_profile != contract
+                staged_contracts[profile_path] = contract
+            location = located_at
+            if location is not None:
+                if location.selected_content != source_item.content:
+                    _refuse(
+                        "cruxible.authoring.location_mismatch",
+                        "located_at",
+                        "A location must cite the same bytes as the Claim's own words.",
+                        repair_kind="observe_section",
+                        repair_description="Observe the authored section again.",
+                    )
+                # The file's contract is installed with its first own words (no pin:
+                # no Capture is taken under it), as the located copy did, so a later
+                # attestation citing the file finds its contract accepted.
+                located_path = capture_contract_path(
+                    foreign_source_capture_contract(location.source_id).identity.name
+                )
+                staged_located = staged_contracts.get(located_path)
+                if staged_located is not None:
+                    located_contract = staged_located
+                    located_install = False
+                else:
+                    previous_located = candidate_base_tree.get(located_path)
+                    located_head = (
+                        None
+                        if previous_located is None
+                        else parse_capture_contract(previous_located, path=located_path)
+                    )
+                    _refuse_retired_source(
+                        located_head, source_id=location.source_id, offending_element="located_at"
+                    )
+                    located_contract = builtin_contract_for_write(
+                        foreign_source_capture_contract(location.source_id), located_head
+                    )
+                    located_install = located_contract != located_head
+                    staged_contracts[located_path] = located_contract
+            try:
+                built_capture = build_coordinator_self_source_capture(
+                    store=instance.body_store(),
+                    actor_id=actor_id,
+                    claim_id=claim_id,
+                    body=source_item.content,
+                    accepted_contract=contract,
+                    observed_at=observed_at,
+                    accepted_coordinate=public_base,
+                    location=location,
+                )
+            except _WORKING_SELECTION_REFUSALS as exc:
+                _refuse(
+                    "cruxible.authoring.working_selection_refused",
+                    "located_at",
+                    f"The located selection cannot be captured: {exc}",
+                    repair_kind="revise_selection",
+                    repair_description="Select admitted prose outside projection blocks.",
+                )
+            item_citation_role: CitationRole = "copy"
+            item_citation_origin: CitationOrigin = "self_source"
+        elif isinstance(source_item, ExistingCaptureCitationSource):
+            install_contract = False
+            store = instance.body_store()
+            # The request may already have verified this Capture for a sibling Claim.
+            verified = captures.recall_verified(source_item.capture_digest)
+            existing_envelope = (
+                verified.envelope
+                if verified is not None
+                else _read_existing_capture(store, source_item.capture_digest)
+            )
+            accepted_contract = _capture_contract_at_base(
+                instance,
+                base=base,
+                base_tree=candidate_base_tree,
+                contract_digest=existing_envelope.capture_contract_digest,
+                staged_paths=dependency_paths,
+            )
+            try:
+                accepted_producer_digests = _producer_digests_for_capture(
+                    candidate_base_tree,
+                    producer=existing_envelope.producer,
+                    executable=existing_envelope.run_coordinate.executable_identity,
+                )
+                existing_envelope = verify_capture(
+                    source_item.capture_digest,
+                    store=store,
+                    contract=accepted_contract.contract,
+                    ledger_resolver=_TreeLedgerResolver(
+                        candidate_base_tree,
+                        AcceptedCoordinate.from_internal(base),
+                    ),
+                    producer_artifact_digests=accepted_producer_digests,
+                    producer_receipt_resolver=captures,
+                    # A Capture the accepted predecessor already cites is not new
+                    # evidence; the Claim law judges whether the revision cites it
+                    # a new way.
+                    require_production_proof=not (
+                        predecessor is not None
+                        and source_item.capture_digest in predecessor.backing.capture_digests
+                    ),
+                )
+            except CaptureProductionUnproven as exc:
+                _refuse_unproduced_capture(exc)
+            except (CruxibleError, ValueError):
+                _refuse(
+                    "cruxible.authoring.existing_capture_invalid",
+                    f"{offending_prefix}.capture_digest",
+                    "The existing Capture does not verify against its exact accepted contract.",
+                    repair_kind="replace_capture",
+                    repair_description=(
+                        "Use a verified Capture returned at this accepted coordinate."
+                    ),
+                )
+            classification = classify_capture_reuse(
+                existing_envelope,
+                contract=accepted_contract.contract,
+                store=store,
+                claim_id=claim_id,
+            )
+            if classification == "claim_bound_mismatch":
+                _refuse(
+                    "cruxible.claim.self_source_capture_unbound",
+                    f"{offending_prefix}.capture_digest",
+                    "The Claim-bound Capture belongs to another Claim or has mismatched "
+                    "family signals.",
+                    repair_kind="replace_capture",
+                    repair_description=(
+                        "Use a shareable observed Capture or one bound to this Claim."
+                    ),
+                )
+            if classification == "not_shareable":
+                _refuse(
+                    "cruxible.authoring.capture_not_shareable",
+                    f"{offending_prefix}.capture_digest",
+                    "Only verified observed Captures are shareable across Claims.",
+                    repair_kind="replace_capture",
+                    repair_description="Use an observed Capture or author new source evidence.",
+                )
+            assert source_role is not None
+            if classification == "claim_bound" and source_role != "copy":
+                _refuse(
+                    "cruxible.authoring.existing_capture_not_admitted",
+                    "citation_role" if offending_prefix == "source" else offending_prefix,
+                    "Claim-bound self-source Captures remain non-evidentiary copies.",
+                    repair_kind="replace_citation_role",
+                    repair_description="Use citation_role=copy for this Claim-bound Capture.",
+                    replacement="copy",
+                )
+            contract = accepted_contract.contract
+            item_citation_role = source_role
+            item_citation_origin = (
+                "self_source" if classification == "claim_bound" else "independent"
+            )
+        elif isinstance(source_item, SnapshotSelectionObservation):
+            from cruxible_client.contracts.sources import (
+                SnapshotSourceSpec,
+                SourceFormatError,
+                parse_source,
+                source_path,
+            )
+
+            snap_source = source_item
+            if not admits_revision_76(base.compiler):
+                _refuse(
+                    "cruxible.authoring.source_requires_compiler_upgrade",
+                    f"{offending_prefix}.source_id",
+                    "Snapshot citations require compiler revision 76; this instance is on an "
+                    "earlier revision.",
+                    repair_kind="upgrade_compiler",
+                    repair_description=(
+                        "Back up the instance, then run `cruxible compiler upgrade`."
+                    ),
+                )
+            reg_path = source_path(snap_source.source_id)
+            reg_bytes = candidate_base_tree.get(reg_path)
+            reg = None
+            if reg_bytes is not None:
+                try:
+                    reg = parse_source(reg_bytes, path=reg_path)
+                except SourceFormatError:
+                    reg = None
+            if (
+                reg is None
+                or reg.lifecycle.state != "live"
+                or not isinstance(reg.spec, SnapshotSourceSpec)
+            ):
+                _refuse(
+                    "cruxible.authoring.snapshot_source_missing",
+                    f"{offending_prefix}.source_id",
+                    f"Snapshot source {snap_source.source_id!r} is not registered as a live "
+                    "snapshot.",
+                    repair_kind="replace_input",
+                    repair_description=(
+                        f"Register Source {snap_source.source_id!r} with `cruxible source ingest` "
+                        "or include it in the same write."
+                    ),
+                )
+            if (
+                reg.spec.body_digest != snap_source.source_content_digest
+                or reg.spec.byte_length != snap_source.source_byte_length
+            ):
+                _refuse(
+                    "cruxible.authoring.snapshot_source_mismatch",
+                    f"{offending_prefix}.source_content_digest",
+                    f"Snapshot observation digest/length differs from registered Source "
+                    f"{snap_source.source_id!r}.",
+                    repair_kind="refresh_head",
+                    repair_description=(
+                        f"Re-read Source {snap_source.source_id!r} and retry against its "
+                        "current digest."
+                    ),
+                )
+            head_path = capture_contract_path(
+                snapshot_source_capture_contract(snap_source.source_id).identity.name
+            )
+            staged_head = staged_contracts.get(head_path)
+            if staged_head is not None:
+                head: CaptureContractAny | None = staged_head
+                install_contract = False
+            else:
+                head_bytes = candidate_base_tree.get(head_path)
+                head = (
+                    None
+                    if head_bytes is None
+                    else parse_capture_contract(head_bytes, path=head_path)
+                )
+                _refuse_retired_source(
+                    head, source_id=snap_source.source_id, offending_element=offending_prefix
+                )
+                if head is not None and head.lifecycle.state == "live":
+                    successor = builtin_contract_for_write(
+                        snapshot_source_capture_contract(snap_source.source_id), head
+                    )
+                    install_contract = successor != head
+                    head = successor
+            try:
+                built_selection = build_snapshot_selection_capture(
+                    accepted_contract=(
+                        None if head is None or head.lifecycle.state != "live" else head
+                    ),
+                    store=instance.body_store(),
+                    actor_id=actor_id,
+                    claim_id=claim_id,
+                    rationale=payload.rationale,
+                    observed_at=observed_at,
+                    accepted_coordinate=public_base,
+                    source_id=snap_source.source_id,
+                    source_content_digest=snap_source.source_content_digest,
+                    source_byte_length=snap_source.source_byte_length,
+                    selector=snap_source.selector.model_dump(mode="json"),
+                    selected_bytes_digest=snap_source.selected_bytes_digest,
+                )
+            except _WORKING_SELECTION_REFUSALS as exc:
+                _refuse(
+                    "cruxible.authoring.working_selection_refused",
+                    f"{offending_prefix}.selector",
+                    f"The snapshot selection cannot be captured: {exc}",
+                    repair_kind="revise_selection",
+                    repair_description=(
+                        "Ensure the snapshot body is present in CAS and the selector fits within "
+                        "it."
+                    ),
+                )
+            built_capture = built_selection
+            contract = built_selection.contract
+            staged_contracts[head_path] = contract
+            assert source_role is not None
+            item_citation_role = source_role
+            item_citation_origin = "independent"
+        else:
+            source = source_item
+            assert isinstance(source, WorkingSelectionObservation)
+            # A source contract improved through a successor is captured under its
+            # accepted head, which is then already installed; the first capture of a
+            # source installs its deterministic contract.
+            head_path = capture_contract_path(
+                foreign_source_capture_contract(source.source_id).identity.name
+            )
+            staged_head = staged_contracts.get(head_path)
+            if staged_head is not None:
+                head = staged_head
+                install_contract = False
+            else:
+                head_bytes = candidate_base_tree.get(head_path)
+                head = (
+                    None
+                    if head_bytes is None
+                    else parse_capture_contract(head_bytes, path=head_path)
+                )
+                _refuse_retired_source(
+                    head, source_id=source.source_id, offending_element=offending_prefix
+                )
+                if head is not None and head.lifecycle.state == "live":
+                    successor = builtin_contract_for_write(
+                        foreign_source_capture_contract(source.source_id), head
+                    )
+                    install_contract = successor != head
+                    head = successor
+            try:
+                built_selection = build_working_selection_capture(
+                    accepted_contract=(
+                        None if head is None or head.lifecycle.state != "live" else head
+                    ),
+                    store=instance.body_store(),
+                    actor_id=actor_id,
+                    claim_id=claim_id,
+                    rationale=payload.rationale,
+                    observed_at=observed_at,
+                    accepted_coordinate=public_base,
+                    source_id=source.source_id,
+                    coordinate=source.coordinate.model_dump(mode="json"),
+                    selector=source.selector.model_dump(mode="json"),
+                    selected_content=source.selected_content,
+                )
+            except _WORKING_SELECTION_REFUSALS as exc:
+                # The capture contracts refusing the observation -- a selector that
+                # carries a locator, a selection over its byte budget -- is a
+                # refusal of THIS request, and it used to leave as an unhandled
+                # server fault the author could only read in the daemon log.
+                _refuse(
+                    "cruxible.authoring.working_selection_refused",
+                    f"{offending_prefix}.selector",
+                    f"The working selection cannot be captured: {exc}",
+                    repair_kind="revise_selection",
+                    repair_description=(
+                        "Anchor on prose the source rules admit and grow the window with "
+                        "surrounding lines; a URL may appear in an anchor but never in "
+                        "another selector field."
+                    ),
+                )
+            built_capture = built_selection
+            contract = built_selection.contract
+            staged_contracts[head_path] = contract
+            assert source_role is not None
+            item_citation_role = source_role
+            item_citation_origin = "independent"
+
+        if isinstance(source_item, ExistingCaptureCitationSource):
+            assert existing_envelope is not None
+            cap_digest = source_item.capture_digest
+            cap_env = existing_envelope
+        else:
+            assert built_capture is not None
+            cap_digest = built_capture.capture_digest
+            cap_env = built_capture.envelope
+        return _LoweredClaimSource(
+            source=source_item,
+            capture_digest=cap_digest,
+            envelope=cap_env,
+            contract=contract,
+            install_contract=install_contract,
+            accepted_contract=accepted_contract,
+            accepted_producer_digests=accepted_producer_digests,
+            citation_role=item_citation_role,
+            citation_origin=item_citation_origin,
+            offending_prefix=offending_prefix,
+            located_path=located_path,
+            located_contract=located_contract,
+            located_install=located_install,
+        )
+
+    primary = _lower_one_source(
+        payload.source,
+        source_role=payload.citation_role,
+        offending_prefix="source",
+        located_at=payload.located_at,
+    )
+    extra_lowered = [
+        _lower_one_source(
+            extra_source,
+            source_role="evidence",
+            offending_prefix=f"additional_sources[{extra_index}]",
+            located_at=None,
+        )
+        for extra_index, extra_source in enumerate(payload.additional_sources)
+    ]
 
     # Located own words are judged where they stand: the observation's page
     # (handed over when it declares a block) and the one Capture's location.
@@ -2207,13 +2781,24 @@ def _lower_claim(
             if payload.located_at is None
             else payload.model_copy(update={"source": payload.located_at})
         ),
-        envelope=capture_envelope,
+        envelope=primary.envelope,
         memo=(
             captures.recall_verified(payload.source.capture_digest)
             if isinstance(payload.source, ExistingCaptureCitationSource)
             else None
         ),
     )
+    for extra_item in extra_lowered:
+        _refuse_citation_into_projection_window(
+            instance,
+            payload=payload.model_copy(update={"source": extra_item.source, "located_at": None}),
+            envelope=extra_item.envelope,
+            memo=(
+                captures.recall_verified(extra_item.source.capture_digest)
+                if isinstance(extra_item.source, ExistingCaptureCitationSource)
+                else None
+            ),
+        )
 
     identity = (
         predecessor.identity
@@ -2222,10 +2807,14 @@ def _lower_claim(
     )
     citation = build_claim_citation(
         identity,
-        capture_digest=capture_digest_value,
-        role=citation_role,
-        origin=citation_origin,
+        capture_digest=primary.capture_digest,
+        role=primary.citation_role,
+        origin=primary.citation_origin,
     )
+    capture_digest_value = primary.capture_digest
+    capture_envelope = primary.envelope
+    install_contract = primary.install_contract
+    located_install = primary.located_install
     # Under `replace` a revision that changes what it states carries exactly
     # the evidence it cites now; one that states the same thing again, and every
     # revision under `accumulate`, keeps everything its predecessors cited.
@@ -2237,7 +2826,8 @@ def _lower_claim(
         != _statement_with_claim_type_digest(predecessor.statement, statement.claim_type_digest)
     ):
         inherited = None
-    predecessor_citations = () if inherited is None else inherited.backing.citations
+    original_predecessor_citations = () if inherited is None else inherited.backing.citations
+    predecessor_citations = original_predecessor_citations
     # A re-bind (Claim law v2 revision 10): the same statement, with the named
     # citations replaced by this payload's. What only they backed -- their
     # Captures, those Captures' content mappings and contract versions -- leaves
@@ -2249,8 +2839,142 @@ def _lower_claim(
         predecessor=predecessor if inherited is not None else None,
         citations=predecessor_citations,
     )
+    matched_kept: ClaimCitation | None = None
     if rebound is not None:
         predecessor_citations = rebound.kept
+        matched_kept = _matching_kept_citation(
+            instance,
+            payload=payload,
+            citation=citation,
+            capture_envelope_value=capture_envelope,
+            kept=rebound.kept,
+        )
+        if matched_kept is not None:
+            if not admits_revision_76(base.compiler):
+                _refuse(
+                    "cruxible.authoring.rebind_requires_compiler_upgrade",
+                    "replaces_citations",
+                    "Re-binding onto an already-held citation requires compiler revision 76; "
+                    "this instance is on an earlier revision.",
+                    repair_kind="upgrade_compiler",
+                    repair_description=(
+                        "Back up the instance, then run `cruxible compiler upgrade`."
+                    ),
+                )
+
+            def _resolve_rebind_contract(digest: str) -> AcceptedCaptureContract | None:
+                try:
+                    return _capture_contract_at_base(
+                        instance,
+                        base=base,
+                        base_tree=candidate_base_tree,
+                        contract_digest=digest,
+                        staged_paths=dependency_paths,
+                    )
+                except AuthoringLoweringError:
+                    return None
+
+            assert predecessor is not None
+            if not _rebind_replaces(
+                rebound.dropped,
+                (matched_kept,),
+                predecessor.backing.citations,
+                store=instance.body_store(),
+                capture_contracts={},
+                historical_capture_contract=_resolve_rebind_contract,
+                claim_id=identity.name,
+                allow_held=True,
+            ):
+                _refuse(
+                    "cruxible.claim.rebind_unmatched",
+                    "replaces_citations",
+                    _describe_rebind_mismatch(
+                        rebound.dropped,
+                        (matched_kept,),
+                        predecessor.backing.citations,
+                        store=instance.body_store(),
+                        capture_contracts={},
+                        historical_capture_contract=_resolve_rebind_contract,
+                        claim_id=identity.name,
+                        allow_held=True,
+                    ),
+                    repair_kind="replace_evidence",
+                    repair_description=(
+                        "Re-bind onto evidence with the same role, origin, and CaptureContract "
+                        "(the same file, snapshot source, or Capture contract). To switch between "
+                        "a workspace file and a snapshot (or another source), use "
+                        "tx.update(..., cite=...) or set/add on the new evidence, or retire the "
+                        "Claim."
+                    ),
+                )
+            citation = matched_kept
+            capture_digest_value = matched_kept.capture_digest
+            capture_envelope = _read_existing_capture(
+                instance.body_store(), matched_kept.capture_digest
+            )
+            install_contract = False
+            located_install = False
+
+    primary_final = _LoweredClaimSource(
+        source=primary.source,
+        capture_digest=capture_digest_value,
+        envelope=capture_envelope,
+        contract=primary.contract,
+        install_contract=install_contract,
+        accepted_contract=primary.accepted_contract,
+        accepted_producer_digests=primary.accepted_producer_digests,
+        citation_role=primary.citation_role,
+        citation_origin=primary.citation_origin,
+        offending_prefix=primary.offending_prefix,
+        located_path=primary.located_path,
+        located_contract=primary.located_contract,
+        located_install=located_install,
+    )
+    all_entries: list[tuple[_LoweredClaimSource, ClaimCitation]] = [(primary_final, citation)]
+    for extra_item in extra_lowered:
+        extra_citation = build_claim_citation(
+            identity,
+            capture_digest=extra_item.capture_digest,
+            role=extra_item.citation_role,
+            origin=extra_item.citation_origin,
+        )
+        all_entries.append((extra_item, extra_citation))
+
+    # Deduplicate identical associations within one multi-citation write, and on a
+    # same-statement restatement omit entries already held on the predecessor when
+    # at least one new citation is being added.
+    effective_entries = all_entries
+    if len(all_entries) > 1:
+        seen_assocs: set[tuple[str, str, str, str]] = set()
+        deduped: list[tuple[_LoweredClaimSource, ClaimCitation]] = []
+        for entry, cit in all_entries:
+            assoc = (
+                entry.envelope.capture_contract_digest,
+                observed_content(entry.envelope).digest,
+                cit.role,
+                cit.origin,
+            )
+            if assoc not in seen_assocs:
+                seen_assocs.add(assoc)
+                deduped.append((entry, cit))
+        effective_entries = deduped
+        if inherited is not None and rebound is None:
+            held_assocs = _cited_associations(instance, original_predecessor_citations)
+            fresh_entries = [
+                (entry, cit)
+                for entry, cit in effective_entries
+                if cit not in original_predecessor_citations
+                and (
+                    entry.envelope.capture_contract_digest,
+                    observed_content(entry.envelope).digest,
+                    cit.role,
+                    cit.origin,
+                )
+                not in held_assocs
+            ]
+            if fresh_entries:
+                effective_entries = fresh_entries
+
     capture_digests = tuple(
         sorted(
             {
@@ -2263,28 +2987,25 @@ def _lower_claim(
                         if rebound is None or item not in rebound.captures
                     )
                 ),
-                capture_digest_value,
+                *(entry.capture_digest for entry, _cit in effective_entries),
             },
             key=lambda item: item.encode("ascii"),
         )
     )
-    source_mapping = SourceMapping(
-        subject=claim_statement_address(path),
-        spans=(
-            ContentSpan(
-                content_digest=capture_envelope.commitment.digest,
-                start_byte=0,
-                end_byte=capture_envelope.commitment.byte_length or 0,
+    source_mappings = tuple(
+        SourceMapping(
+            subject=claim_statement_address(path),
+            spans=(
+                ContentSpan(
+                    content_digest=entry.envelope.commitment.digest,
+                    start_byte=0,
+                    end_byte=entry.envelope.commitment.byte_length or 0,
+                ),
             ),
-        ),
+        )
+        for entry, _cit in effective_entries
     )
     pins = [
-        _claim_pin(
-            role="capture-contract",
-            target=contract.identity,
-            artifact_digest=capture_contract_digest(contract).tagged,
-            previous=() if predecessor is None else predecessor.pins,
-        ),
         _claim_pin(
             role="claim-type",
             target=claim_type.identity,
@@ -2298,22 +3019,31 @@ def _lower_claim(
             previous=() if predecessor is None else predecessor.pins,
         ),
     ]
-    for producer_identity in {
-        capture_envelope.producer,
-        capture_envelope.run_coordinate.executable_identity,
-    }:
-        producer_digest_value = accepted_producer_digests.get(producer_identity.qualified)
-        if producer_digest_value is not None and producer_identity.kind in {
-            "Provider",
-            "Procedure",
-        }:
-            pins.append(
-                _claim_pin(
-                    role=producer_identity.kind.casefold(),
-                    target=producer_identity,
-                    artifact_digest=producer_digest_value,
-                )
+    for entry, _cit in effective_entries:
+        pins.append(
+            _claim_pin(
+                role="capture-contract",
+                target=entry.contract.identity,
+                artifact_digest=capture_contract_digest(entry.contract).tagged,
+                previous=() if predecessor is None else predecessor.pins,
             )
+        )
+        for producer_identity in {
+            entry.envelope.producer,
+            entry.envelope.run_coordinate.executable_identity,
+        }:
+            producer_digest_value = entry.accepted_producer_digests.get(producer_identity.qualified)
+            if producer_digest_value is not None and producer_identity.kind in {
+                "Provider",
+                "Procedure",
+            }:
+                pins.append(
+                    _claim_pin(
+                        role=producer_identity.kind.casefold(),
+                        target=producer_identity,
+                        artifact_digest=producer_digest_value,
+                    )
+                )
     if object_referent is not None:
         pins.append(
             _claim_pin(
@@ -2375,7 +3105,7 @@ def _lower_claim(
             capture_digests=capture_digests,
             citations=merge_claim_citations(
                 predecessor_citations,
-                (citation,),
+                tuple(cit for _entry, cit in effective_entries),
             ),
             input_claim_digests=(
                 tuple(sorted(pin.artifact_digest for pin in derivation.inputs))
@@ -2394,7 +3124,7 @@ def _lower_claim(
                     if rebound is None
                     or not any(span.content_digest in rebound.commitments for span in item.spans)
                 ),
-                (source_mapping,),
+                source_mappings,
             ),
         ),
         pins=_merge_pins(
@@ -2419,55 +3149,61 @@ def _lower_claim(
             )
         ),
     )
-    if (
-        isinstance(payload.source, ExistingCaptureCitationSource)
-        and citation_role == "evidence"
-        and not subject_creation_key
-    ):
-        assert accepted_contract is not None
-        admissions = evaluate_capture_evidence_admissions(
-            claim,
-            claim_type=claim_type,
-            capture_digest=capture_digest_value,
-            capture_contract=accepted_contract,
-            envelope=capture_envelope,
-            verified_attestations=(),
-            historical_capture_contract=lambda digest: (
-                _staged_capture_contract_by_digest(candidate_base_tree, dependency_paths, digest)
-                or instance.accepted_capture_contract_version(public_base, digest)
-            ),
-        )
-        if not any(decision.trace.result.verdict == "eligible" for decision in admissions):
-            _refuse(
-                "cruxible.authoring.existing_capture_not_admitted",
-                "source.capture_digest",
-                "The existing Capture satisfies no evidence admission rule for this Claim.",
-                repair_kind="replace_capture_or_role",
-                repair_description=(
-                    "Use a Capture admitted by the ClaimType or cite it as a non-evidentiary copy."
+    # When re-binding onto a citation the Claim already holds (``matched_kept``),
+    # no new Capture is being admitted onto the Claim; the Claim acceptance law
+    # still evaluates the surviving backing against the ClaimType.
+    for entry, _cit in all_entries:
+        if (
+            isinstance(entry.source, ExistingCaptureCitationSource)
+            and entry.citation_role == "evidence"
+            and not subject_creation_key
+            and matched_kept is None
+        ):
+            assert entry.accepted_contract is not None
+            admissions = evaluate_capture_evidence_admissions(
+                claim,
+                claim_type=claim_type,
+                capture_digest=entry.capture_digest,
+                capture_contract=entry.accepted_contract,
+                envelope=entry.envelope,
+                verified_attestations=(),
+                historical_capture_contract=lambda digest: (
+                    _staged_capture_contract_by_digest(
+                        candidate_base_tree, dependency_paths, digest
+                    )
+                    or instance.accepted_capture_contract_version(public_base, digest)
                 ),
-                replacement={
-                    "closest_rule_ids": sorted(
-                        {
-                            decision.trace.closest_rule_id
-                            for decision in admissions
-                            if decision.trace.closest_rule_id is not None
-                        },
-                        key=lambda item: item.encode("utf-8"),
-                    ),
-                    "underlying_refusal_codes": sorted(
-                        {
-                            decision.trace.result.refusal_code
-                            for decision in admissions
-                            if decision.trace.result.refusal_code is not None
-                        },
-                        key=lambda item: item.encode("utf-8"),
-                    ),
-                },
             )
+            if not any(decision.trace.result.verdict == "eligible" for decision in admissions):
+                _refuse(
+                    "cruxible.authoring.existing_capture_not_admitted",
+                    f"{entry.offending_prefix}.capture_digest",
+                    "The existing Capture satisfies no evidence admission rule for this Claim.",
+                    repair_kind="replace_capture_or_role",
+                    repair_description=(
+                        "Use a Capture admitted by the ClaimType or cite it as a non-evidentiary "
+                        "copy."
+                    ),
+                    replacement={
+                        "closest_rule_ids": sorted(
+                            {
+                                decision.trace.closest_rule_id
+                                for decision in admissions
+                                if decision.trace.closest_rule_id is not None
+                            },
+                            key=lambda item: item.encode("utf-8"),
+                        ),
+                        "underlying_refusal_codes": sorted(
+                            {
+                                decision.trace.result.refusal_code
+                                for decision in admissions
+                                if decision.trace.result.refusal_code is not None
+                            },
+                            key=lambda item: item.encode("utf-8"),
+                        ),
+                    },
+                )
     candidate_tree = fork_tree(candidate_base_tree)
-    contract_member_path = capture_contract_path(contract.identity.name)
-    contract_bytes = render_capture_contract(contract)
     claim_bytes = render_claim(claim)
     # The Claim is final: take the one sealed parse of its bytes that evaluation
     # and projection share, so its statement and artifact digests are taken once
@@ -2480,16 +3216,16 @@ def _lower_claim(
         final = sealed_claim_member(claim_bytes, path=path).claim
     except ClaimFormatError:
         pass
-    if install_contract:
-        candidate_tree[contract_member_path] = contract_bytes
-    if located_install and located_contract is not None:
-        candidate_tree[located_path] = render_capture_contract(located_contract)
-    candidate_tree[path] = claim_bytes
     member_paths = {path}
-    if install_contract:
-        member_paths.add(contract_member_path)
-    if located_install and located_contract is not None:
-        member_paths.add(located_path)
+    for entry, _cit in all_entries:
+        if entry.install_contract:
+            contract_member_path = capture_contract_path(entry.contract.identity.name)
+            candidate_tree[contract_member_path] = render_capture_contract(entry.contract)
+            member_paths.add(contract_member_path)
+        if entry.located_install and entry.located_contract is not None:
+            candidate_tree[entry.located_path] = render_capture_contract(entry.located_contract)
+            member_paths.add(entry.located_path)
+    candidate_tree[path] = claim_bytes
     member_paths.update(dependency_paths)
     changed = tuple(
         (member_path, candidate_tree[member_path])
@@ -2511,37 +3247,73 @@ def _lower_claim(
     # revising the Claim, never by writing a second one.
     # A disposition that takes no stance (not_tested: the other slot Claims a
     # many-valued restatement keeps) changes nothing about the Claim restated.
+    rebind_drops_citation = rebound is not None and any(
+        item.citation_id != citation.citation_id for item in rebound.dropped
+    )
     same_statement = (
         predecessor is not None
+        # Dropping a replaced citation is always a revision, even when the
+        # replacement citation is already held on the Claim (A + B -> B).
+        and not rebind_drops_citation
         and final.statement == predecessor.statement
         # Re-pinning what the Claim rests on is a revision, never a no-op.
         and _based_on_of(final) == _based_on_of(predecessor)
         and all(item.disposition == "not_tested" for item in payload.existing_claim_dispositions)
         and not dependency_paths
     )
-    recited = same_statement and citation in predecessor_citations
-    reobserved = (
-        same_statement
-        and not recited
-        and (
-            capture_envelope.capture_contract_digest,
-            observed_content(capture_envelope).digest,
-            citation.role,
-            citation.origin,
+    reobserved = False
+    idempotent = False
+    reobserved_capture_digests: list[str] = []
+    if same_statement:
+        held_assocs = _cited_associations(instance, original_predecessor_citations)
+        predecessor_capture_digests = frozenset(
+            item.capture_digest for item in original_predecessor_citations
+        ) | (
+            frozenset(predecessor.backing.capture_digests)
+            if predecessor is not None
+            else frozenset()
         )
-        in _cited_associations(instance, predecessor_citations)
-    )
-    idempotent = (
-        isinstance(payload.source, ExistingCaptureCitationSource) and bool(recited)
-    ) or bool(reobserved)
+        all_idempotent = True
+        reobserved_digests: set[str] = set()
+        for entry, cit in all_entries:
+            entry_recited = cit in original_predecessor_citations
+            entry_reobserved = (
+                not entry_recited
+                and entry.capture_digest not in predecessor_capture_digests
+                and (
+                    entry.envelope.capture_contract_digest,
+                    observed_content(entry.envelope).digest,
+                    cit.role,
+                    cit.origin,
+                )
+                in held_assocs
+            )
+            entry_idempotent = (
+                isinstance(entry.source, ExistingCaptureCitationSource) and entry_recited
+            ) or entry_reobserved
+            if not entry_idempotent:
+                all_idempotent = False
+                break
+            if entry_reobserved:
+                reobserved_digests.add(entry.capture_digest)
+        idempotent = all_idempotent
+        if idempotent and reobserved_digests:
+            reobserved = True
+            reobserved_capture_digests = sorted(
+                reobserved_digests,
+                key=lambda item: item.encode("ascii"),
+            )
     if idempotent and payload.located_at is not None:
         # Own words written again where they stand already are the same; the
         # same words located for the first time (or in another file) are not.
         idempotent = payload.located_at.source_id in _held_locations(
             instance,
-            predecessor_citations,
+            original_predecessor_citations,
             content=observed_content(capture_envelope).digest,
         )
+    if not idempotent:
+        reobserved = False
+        reobserved_capture_digests = []
     if idempotent:
         candidate_tree = fork_tree(candidate_base_tree)
         changed = ()
@@ -2562,6 +3334,11 @@ def _lower_claim(
                         "cruxible.authoring.content_already_cited"
                         if reobserved
                         else "cruxible.authoring.existing_capture_already_associated"
+                    ),
+                    **(
+                        {"reobserved_capture_digests": reobserved_capture_digests}
+                        if reobserved
+                        else {}
                     ),
                 }
                 if idempotent
@@ -2744,6 +3521,18 @@ def _lower_named_procedure(
             "The lowered Procedure definition is invalid: " + message,
             repair_kind="replace_definition",
             repair_description="Repair the indicated definition field.",
+        )
+    if definition.graph_format >= 9 and not admits_revision_77(base.compiler):
+        _refuse(
+            "cruxible.procedure.requires_compiler_upgrade",
+            "definition.graph_format",
+            "Grouped-target Claims terminals (graph_format 9) require compiler revision 77; "
+            "this instance is on an earlier revision.",
+            repair_kind="upgrade_compiler",
+            repair_description=(
+                "Upgrade this instance to compiler revision 77 before authoring a grouped-target "
+                "Claims Procedure."
+            ),
         )
     path = procedure_path(definition.name)
     predecessor = parse_procedure(base_tree[path], path=path) if path in base_tree else None
@@ -3232,10 +4021,10 @@ def _render_non_procedure_member(
 
 def _line_provider_resolver(
     instance: PlaybillInstance, base: AcceptedProjectionCoordinate, tree: Mapping[str, bytes]
-) -> Callable[[Mapping[str, Any], Mapping[str, str]], dict[str, Any]]:
+) -> Callable[[Mapping[str, Any], Mapping[str, str], Mapping[str, Any]], dict[str, Any]]:
     """Resolve a Line's slot bindings through the base's capability index.
 
-    ``(slots, requested) -> {slot: LineBinding}``: each requested
+    ``(slots, requested, requested_secrets) -> {slot: LineBinding}``: each requested
     ``provider[/build][#operation]`` names its build and operation; a slot left
     out is fitted (exactly one live operation must serve its capability and fit).
     Builds come from the base; the capability side from the staged tree.
@@ -3250,7 +4039,11 @@ def _line_provider_resolver(
 
     fitter = memoized_slot_fitter(tree_capability_side(tree))
 
-    def resolve(slots: Mapping[str, Any], requested: Mapping[str, str]) -> dict[str, Any]:
+    def resolve(
+        slots: Mapping[str, Any],
+        requested: Mapping[str, str],
+        requested_secrets: Mapping[str, Any] = {},
+    ) -> dict[str, Any]:
         with instance.bind_accepted_projection(base) as projection:
             return resolve_slot_bindings(
                 projection.typed.connection,
@@ -3258,6 +4051,7 @@ def _line_provider_resolver(
                 requested,
                 fitter=fitter,
                 builds=projection_build_reader(projection.typed),
+                requested_secrets=requested_secrets,
             )
 
     return resolve
@@ -3269,12 +4063,15 @@ def _carried_line_mandates(
     tree: Mapping[str, bytes],
     line_path: str,
     content: bytes,
+    *,
+    skip_paths: frozenset[str] = frozenset(),
 ) -> dict[str, bytes]:
     """Propose-only successors of the live Mandates granting the Line this replaces.
 
     A grant never follows a changed Line (ruling C3): each Mandate pinning the
     accepted Line version takes a successor pinning the new one, propose-only,
-    in the same change. A Mandate the change already authors is left to it.
+    in the same change. A Mandate the change already authors (whether staged
+    earlier or listed in ``skip_paths`` for a later stage) is left to it.
     Found by Line digest in the base's Mandate index: O(Mandates of the Line).
     """
 
@@ -3296,7 +4093,7 @@ def _carried_line_mandates(
         accepted = {str(row[0]): projection.typed.member_bytes(str(row[0])) for row in rows}
     carried: dict[str, bytes] = {}
     for path, accepted_bytes in accepted.items():
-        if tree.get(path) != accepted_bytes:
+        if path in skip_paths or tree.get(path) != accepted_bytes:
             continue  # authored in this change; its own law judges it
         successor, _row = carry_mandate(path, accepted_bytes, {old_digest: new_digest})
         if successor is not None:
@@ -3308,8 +4105,11 @@ def _render_line_member(
     payload: LineAuthoringPayload,
     *,
     tree: Mapping[str, bytes],
-    resolve_provider: Callable[[Mapping[str, Any], Mapping[str, str]], dict[str, Any]]
+    resolve_provider: Callable[
+        [Mapping[str, Any], Mapping[str, str], Mapping[str, Any]], dict[str, Any]
+    ]
     | None = None,
+    admits_v9: bool = True,
 ) -> tuple[str, bytes, str]:
     """Lower one Line decision into the exact Line its accepted closure pins.
 
@@ -3394,6 +4194,14 @@ def _render_line_member(
             repair_kind="replace_procedure_name",
             repair_description="Name a Procedure whose invoked children are accepted.",
         )
+    if not slots and payload.secrets:
+        _refuse(
+            "cruxible.procedure.slot_undeclared",
+            "secrets",
+            f"Unknown secret binding slots: {sorted(payload.secrets)}; declared slots: [].",
+            repair_kind="replace_secrets",
+            repair_description="Remove secret bindings; this Procedure declares no provider slots.",
+        )
     if slots and resolve_provider is None:
         _refuse(
             "cruxible.line.compiler_unsupported",
@@ -3402,7 +4210,140 @@ def _render_line_member(
             repair_kind="upgrade_compiler",
             repair_description="Author the Line through an instance.",
         )
-    bindings = {} if not slots else cast(Any, resolve_provider)(slots, dict(payload.bindings))
+    if not payload.retire:
+        from cruxible_client.contracts.capabilities import tree_capability_resolver
+        from cruxible_client.contracts.procedures.line_specs import (
+            claims_evidence_admission_problems,
+            procedure_derive_output_grade_problem,
+            with_repair,
+        )
+        from cruxible_client.contracts.shapes import contract_path_for_identity, parse_contract
+
+        parsed_cc_pre: dict[str, Any] = {}
+        parsed_ct_pre: dict[str, Any] = {}
+        parsed_contract_pre: dict[str, Any] = {}
+
+        def _pre_capture_contract(name: str) -> Any:
+            if name not in parsed_cc_pre:
+                cc_path = capture_contract_path(name)
+                cc_content = tree.get(cc_path)
+                parsed_cc_pre[name] = (
+                    None if cc_content is None else parse_capture_contract(cc_content, path=cc_path)
+                )
+            return parsed_cc_pre[name]
+
+        def _pre_claim_type(name: str) -> Any:
+            if name not in parsed_ct_pre:
+                ct_path = claim_type_path(name)
+                ct_content = tree.get(ct_path)
+                parsed_ct_pre[name] = (
+                    None if ct_content is None else parse_claim_type(ct_content, path=ct_path)
+                )
+            return parsed_ct_pre[name]
+
+        def _pre_contract(ref: Any) -> Any:
+            key = ref.spelling
+            if key not in parsed_contract_pre:
+                c_path = contract_path_for_identity(f"{ref.name}/v{ref.version}")
+                c_content = tree.get(c_path)
+                parsed_contract_pre[key] = (
+                    None if c_content is None else parse_contract(c_content, path=c_path)
+                )
+            return parsed_contract_pre[key]
+
+        cap_resolver = tree_capability_resolver(tree)
+        static_grade_problem = procedure_derive_output_grade_problem(
+            procedure.definition,
+            capabilities=lambda ref: cap_resolver(ref.model_copy(update={"digest": None})),
+            contracts=_pre_contract,
+            capture_contracts=_pre_capture_contract,
+        )
+        if static_grade_problem is not None:
+            code, _node_id, message, required_change = static_grade_problem
+            raise RequestRefusedError(
+                code,
+                with_repair(message, required_change),
+                repair=HandEditRepair(
+                    hand_edit=HandEditInstruction(
+                        target="bindings", required_change=required_change
+                    )
+                ),
+            )
+        admission_problems = claims_evidence_admission_problems(
+            procedure.definition,
+            claim_types=_pre_claim_type,
+            capture_contracts=_pre_capture_contract,
+            contracts=_pre_contract,
+        )
+        if admission_problems:
+            code, _node_id, _element, message = admission_problems[0]
+            required_change = (
+                "Add the produced CaptureContract to the target ClaimType's evidence "
+                "admission rules, or update the Procedure to extract from an admitted "
+                "CaptureContract."
+            )
+            raise RequestRefusedError(
+                code,
+                message,
+                repair=HandEditRepair(
+                    hand_edit=HandEditInstruction(
+                        target="procedure", required_change=required_change
+                    )
+                ),
+            )
+    bindings = (
+        {}
+        if not slots
+        else cast(Any, resolve_provider)(slots, dict(payload.bindings), dict(payload.secrets))
+    )
+    if bindings and not payload.retire:
+        from cruxible_client.contracts.procedures.line_specs import (
+            line_derive_output_grade_problem,
+            with_repair,
+        )
+        from cruxible_core.providers.operation_index import (
+            line_child_definitions,
+            tree_build_reader,
+        )
+
+        parsed_capture_contracts: dict[str, Any] = {}
+
+        def _capture_contract(name: str) -> Any:
+            if name not in parsed_capture_contracts:
+                cc_path = capture_contract_path(name)
+                cc_content = tree.get(cc_path)
+                parsed_capture_contracts[name] = (
+                    None if cc_content is None else parse_capture_contract(cc_content, path=cc_path)
+                )
+            return parsed_capture_contracts[name]
+
+        grade_problem = line_derive_output_grade_problem(
+            procedure.definition,
+            bindings,
+            builds=tree_build_reader(tree),
+            capture_contracts=_capture_contract,
+            child=line_child_definitions(procedure.definition, child),
+        )
+        if grade_problem is not None:
+            code, message, required_change = grade_problem
+            raise RequestRefusedError(
+                code,
+                with_repair(message, required_change),
+                repair=HandEditRepair(
+                    hand_edit=HandEditInstruction(
+                        target="bindings", required_change=required_change
+                    )
+                ),
+            )
+    if any(getattr(item, "secrets", None) for item in bindings.values()) and not admits_v9:
+        _refuse(
+            "cruxible.authoring.line_secrets_requires_compiler_upgrade",
+            "secrets",
+            "Line secret bindings need compiler revision 75 (provider-credentials); "
+            "this instance is on an earlier revision.",
+            repair_kind="upgrade_compiler",
+            repair_description="Back up the instance, then run `cruxible compiler upgrade`.",
+        )
     caps = procedure.definition.hard_caps
     budgets = (
         caps_line_budgets(caps)
@@ -5436,6 +6377,45 @@ def _naming_creations(
     )
 
 
+def _naming_note_creations(
+    payload: NoteAuthoringPayload,
+    creations: Mapping[str, _Creation],
+    *,
+    element: str,
+) -> NoteAuthoringPayload:
+    """The Note with each Subject it names by creation member resolved to its assigned identity.
+
+    Uses the exact same creation-member assignment as Claims (``_naming_creations``),
+    unioned with ``payload.about`` and sorted canonically.
+    """
+
+    if not payload.about_creations:
+        return payload
+    resolved: dict[str, ArtifactIdentity] = {item.qualified: item for item in payload.about}
+    for index, address in enumerate(payload.about_creations):
+        kind = address.artifact_path.removeprefix(SUBJECT_KIND_PREFIX).removesuffix(".json")
+        creation = creations.get(f"SubjectCreation:{kind}@{address.selector.value}")
+        if creation is None or address.artifact_path != subject_kind_path(creation.kind):
+            _refuse(
+                SUBJECT_CREATION_REFERENCE_UNRESOLVED,
+                f"{element}.about_creations[{index}]",
+                "The Note names a Subject by a creation member this change does not hold "
+                f"({address.artifact_path}, {address.selector.value}).",
+                repair_kind="replace_subject",
+                repair_description=(
+                    "Name the Subject by the reference its creation member returned in this "
+                    "change set, or by an existing kind/id."
+                ),
+            )
+        identity = ArtifactIdentity(
+            kind="Subject",
+            name=f"{creation.kind}/{creation.subject_id}",
+        )
+        resolved[identity.qualified] = identity
+    about = tuple(sorted(resolved.values(), key=lambda item: item.qualified.encode("utf-8")))
+    return payload.model_copy(update={"about": about, "about_creations": ()})
+
+
 def _key_claim_role(claim_type: ClaimType) -> ClaimRole | None:
     """The role a key Claim takes: the ClaimType's default role, or its only authorable one."""
 
@@ -5550,12 +6530,18 @@ def _stage_subject_creation(
         located: dict[str, Any] = (
             {} if member.located_at is None else {"located_at": member.located_at}
         )
+        additional: dict[str, Any] = (
+            {}
+            if not member.additional_sources
+            else {"additional_sources": member.additional_sources}
+        )
         payload = (
             ClaimAuthoringPayload(
                 statement=statement,
                 rationale=rationale,
                 source=member.source,
                 citation_role=member.citation_role,
+                **additional,
             )
             if member.source is not None and not isinstance(member.source, SelfSourceBody)
             else ClaimAuthoringPayload(
@@ -5566,6 +6552,7 @@ def _stage_subject_creation(
                     content_base64=base64.b64encode(rationale.encode("utf-8")).decode("ascii")
                 ),
                 **located,
+                **additional,
             )
         )
         lowered = _lower_claim(
@@ -5735,15 +6722,6 @@ def claim_staging_order(
             replacement={"members": cyclic},
         )
     return staged
-
-
-class _PreStagedMemberError(Exception):
-    """An ordinary sibling Claim refused while pre-staged for a succession."""
-
-    def __init__(self, index: int, error: AuthoringLoweringError) -> None:
-        super().__init__(error.message)
-        self.index = index
-        self.error = error
 
 
 def _succession_staging_order(
@@ -5940,6 +6918,10 @@ def _member_primary_path(
         return trigger_path(member.name)
     if isinstance(member, RunbookAuthoringPayload):
         return runbook_path(member.name)
+    if isinstance(member, SourceAuthoringPayload):
+        from cruxible_client.contracts.sources import source_path
+
+        return source_path(member.source_id)
     if isinstance(member, SubjectKindAuthoringPayload):
         return subject_kind_path(member.name)
     if isinstance(member, ContractAuthoringPayload):
@@ -5950,6 +6932,13 @@ def _member_primary_path(
         return query_definition_path(member.query_definition.identity.name)
     if isinstance(member, NoteAuthoringPayload):
         return note_path(member.note_name)
+    if isinstance(member, CaptureContractAuthoringPayload):
+        name = (
+            member.capture_contract.name
+            if isinstance(member.capture_contract, CaptureContractInputRecord)
+            else member.capture_contract.identity.name
+        )
+        return capture_contract_path(name)
     path, _content, _digest = _render_non_procedure_member(member)
     return path
 
@@ -6167,13 +7156,53 @@ def _lower_change_set(
                         ].layer
                     )
                 )
+            if stage == "claim_type_succession":
+                if not stage_indices:
+                    continue
+                staging = _succession_staging_order(
+                    stage_indices, payload.members, claim_identities, re_author_siblings
+                )
+                (
+                    staged_tree,
+                    succession_resolved,
+                    extra_owners,
+                    staged_siblings,
+                ) = _stage_claim_type_successions(
+                    instance,
+                    staging=staging,
+                    intent=intent,
+                    actor_id=actor_id,
+                    base=base,
+                    staged_tree=staged_tree,
+                    members=payload.members,
+                    owner_by_path=owner_by_path,
+                    claim_identities=claim_identities,
+                    sibling_member_by_claim_id=sibling_member_by_claim_id,
+                    re_author_siblings=re_author_siblings,
+                    all_re_authored=frozenset(consumed),
+                    already_staged_claims=frozenset(sibling_resolved),
+                    derivation_procedure=derivation_procedure,
+                    creations=creations,
+                    captures=captures,
+                    key_paths=key_paths,
+                )
+                sibling_resolved.update(staged_siblings)
+                root_paths = {primary_paths[index] for index in staging}
+                claim_index.advance(staged_tree, root_paths | set(extra_owners))
+                member_paths.update(root_paths)
+                member_paths.update(extra_owners)
+                for extra_path, owners in extra_owners.items():
+                    installed_by.setdefault(extra_path, set()).update(owners)
+                for index in staging:
+                    member_resolved = succession_resolved[index]
+                    member_resolved["identity"] = authoring_member_identity(payload.members[index])
+                    member_resolved["member"] = index
+                    member_resolved["path"] = primary_paths[index]
+                    resolved.append(member_resolved)
+                continue
             staging = (
                 claim_staging_order(payload.members, stage_indices, claim_identities)
                 if stage == "claim"
-                else _succession_staging_order(
-                    stage_indices, payload.members, claim_identities, re_author_siblings
-                )
-                if stage == "claim_type_succession"
                 else _stage_member_order(stage_indices, payload.members)
             )
             for index in staging:
@@ -6203,39 +7232,37 @@ def _lower_change_set(
                             staged_tree=staged_tree,
                             claim_index=claim_index,
                             path=path,
-                            members=payload.members,
                             claim_identities=claim_identities,
                             candidate_identities=candidate_identities,
                             candidate_paths=candidate_paths,
-                            re_author_siblings=re_author_siblings.get(index, {}),
-                            all_re_authored=frozenset(consumed),
-                            already_staged_claims=frozenset(sibling_resolved),
                             derivation_procedure=derivation_procedure,
                             captures=captures,
                             creations=creations,
                             key_paths=key_paths,
                             retirement_closures=retirement_closures,
                         )
-                    except _PreStagedMemberError as pre_error:
-                        raise _rescope_member_error(
-                            pre_error.error,
-                            index=pre_error.index,
-                            sibling_member_by_claim_id=sibling_member_by_claim_id,
-                        ) from pre_error.error
                     except AuthoringLoweringError as error:
                         raise _rescope_member_error(
                             error,
                             index=index,
                             sibling_member_by_claim_id=sibling_member_by_claim_id,
                         ) from error
-                    if isinstance(member, ClaimTypeSuccessionMember):
-                        _refuse_contended_succession_paths(
-                            index=index,
-                            changed_paths=extra_paths,
-                            owner_by_path=owner_by_path,
-                            re_authored=frozenset(staged_siblings),
-                            members=payload.members,
+                    except RequestRefusedError as refused:
+                        if isinstance(refused, ChangeRefusedError):
+                            raise
+                        base_target = (
+                            refused.offending_element
+                            if isinstance(refused, LoweringRequestRefusedError)
+                            else _request_refused_target(refused)
                         )
+                        raise LoweringRequestRefusedError(
+                            (
+                                refused.source
+                                if isinstance(refused, LoweringRequestRefusedError)
+                                else refused
+                            ),
+                            offending_element=f"members[{index}].{base_target.removeprefix('$.')}",
+                        ) from refused
                     sibling_resolved.update(staged_siblings)
                     claim_index.advance(staged_tree, {path, *extra_paths})
                     member_paths.update(extra_paths)
@@ -6306,13 +7333,9 @@ def _stage_change_set_member(
     staged_tree: Mapping[str, bytes],
     claim_index: _ClaimPredicateIndex,
     path: str,
-    members: tuple[AuthoringChangeSetMember, ...],
     claim_identities: Mapping[str, str],
     candidate_identities: frozenset[str],
     candidate_paths: tuple[str, ...],
-    re_author_siblings: Mapping[str, int],
-    all_re_authored: frozenset[int] = frozenset(),
-    already_staged_claims: frozenset[int] = frozenset(),
     derivation_procedure: ArtifactPin | None = None,
     captures: ProducerReceiptResolverProtocol,
     creations: Mapping[str, _Creation] | None = None,
@@ -6365,7 +7388,7 @@ def _stage_change_set_member(
     if isinstance(member, NoteAuthoringPayload):
         return _stage_note(
             instance,
-            member=member,
+            member=_naming_note_creations(member, creations or {}, element=path),
             intent=intent,
             actor_id=actor_id,
             base=base,
@@ -6373,24 +7396,7 @@ def _stage_change_set_member(
             path=path,
         )
     if isinstance(member, ClaimTypeSuccessionMember):
-        return _stage_claim_type_succession(
-            instance,
-            member=member,
-            intent=intent,
-            actor_id=actor_id,
-            base=base,
-            staged_tree=staged_tree,
-            path=path,
-            members=members,
-            claim_identities=claim_identities,
-            re_author_siblings=re_author_siblings,
-            all_re_authored=all_re_authored,
-            already_staged_claims=already_staged_claims,
-            derivation_procedure=derivation_procedure,
-            creations=creations,
-            captures=captures,
-            key_paths=key_paths or {},
-        )
+        raise AssertionError("ClaimTypeSuccessionMember is staged as a coalesced batch")
     if isinstance(member, ClaimRetirementMember):
         tree, resolved, extra = _stage_claim_retirement(
             member=member,
@@ -6427,14 +7433,21 @@ def _stage_change_set_member(
             member,
             tree=staged_tree,
             resolve_provider=_line_provider_resolver(instance, base, staged_tree),
+            admits_v9=admits_revision_75(base.compiler),
         )
         candidate_tree = fork_tree(staged_tree)
         candidate_tree[line_path] = content
-        for mandate_path, mandate in _carried_line_mandates(
-            instance, base, staged_tree, line_path, content
-        ).items():
+        carried_mandates = _carried_line_mandates(
+            instance,
+            base,
+            staged_tree,
+            line_path,
+            content,
+            skip_paths=frozenset(candidate_paths),
+        )
+        for mandate_path, mandate in carried_mandates.items():
             candidate_tree[mandate_path] = mandate
-        return candidate_tree, {"artifact_digest": digest}, set(), {}
+        return candidate_tree, {"artifact_digest": digest}, set(carried_mandates), {}
     if isinstance(member, TriggerAuthoringPayload):
         trigger_member_path, content, digest = _render_trigger_member(
             member,
@@ -6459,6 +7472,24 @@ def _stage_change_set_member(
         runbook_member_path, content, digest = render_runbook_member(member, tree=staged_tree)
         candidate_tree = fork_tree(staged_tree)
         candidate_tree[runbook_member_path] = content
+        return candidate_tree, {"artifact_digest": digest}, set(), {}
+    if isinstance(member, SourceAuthoringPayload):
+        from cruxible_core.authoring.source_lowering import render_source_member
+
+        if not admits_revision_76(base.compiler):
+            _refuse(
+                "cruxible.authoring.source_requires_compiler_upgrade",
+                "source_id",
+                "Governed source registrations require compiler revision 76; this instance is "
+                "on an earlier revision.",
+                repair_kind="upgrade_compiler",
+                repair_description="Back up the instance, then run `cruxible compiler upgrade`.",
+            )
+        source_member_path, content, digest = render_source_member(
+            member, tree=staged_tree, bodies=instance.body_store()
+        )
+        candidate_tree = fork_tree(staged_tree)
+        candidate_tree[source_member_path] = content
         return candidate_tree, {"artifact_digest": digest}, set(), {}
     if isinstance(member, SubjectKindAuthoringPayload):
         kind_path, content, digest = _render_subject_kind_member(member, tree=staged_tree)
@@ -6756,239 +7787,414 @@ def _resolve_re_author_siblings(
 
 def _refuse_contended_succession_paths(
     *,
-    index: int,
+    owners_by_path: Mapping[str, Sequence[int]],
+    default_index: int,
     changed_paths: set[str],
     owner_by_path: Mapping[str, int],
     re_authored: frozenset[int],
+    succession_indices: frozenset[int],
     members: tuple[AuthoringChangeSetMember, ...],
 ) -> None:
     """Refuse a set that settles one artifact twice: in a succession and as a member.
 
     A succession rewrites every dependent of the ClaimType it succeeds. Another
     member that authors one of those same paths -- a `ClaimRetirementMember`
-    withdrawing a carried Claim, say -- chains off a version this generation
-    never accepts, and the compiler answers with a raw `stale_predecessor`
-    diagnostic rather than a refusal an author can act on. Both members are
-    named here instead, before the tree is compiled.
+    withdrawing a carried Claim, or an explicit `ProcedureMandate` member
+    simultaneously edited -- would chain off a version this generation never
+    accepts, and the compiler would answer with a raw `stale_predecessor` or
+    `predecessor_mismatch` diagnostic rather than a refusal an author can act
+    on. Both members are named here instead, before the tree is compiled.
 
-    Two overlaps are legitimate and exempt: the re-authoring siblings this
-    succession lowered itself, and the definition-stage members it re-pins --
-    re-pinning what the same set just defined is what the staged tree is for.
+    Two overlaps are legitimate and exempt: the re-authoring siblings these
+    successions lowered themselves, and the definition-stage members they
+    re-pin -- re-pinning what the same set just defined is what the staged tree
+    is for.
     """
 
     for path in sorted(changed_paths, key=lambda item: item.encode("utf-8")):
         other = owner_by_path.get(path)
-        if other is None or other == index or other in re_authored:
+        if other is None or other in succession_indices or other in re_authored:
             continue
         if _member_stage(members[other]) == "definition":
             continue
-        _refuse(
-            "cruxible.authoring.change_set_member_path_collision",
-            f"members[{index}].dependents",
-            f"Members {index} and {other} both change {path!r}: this succession already "
-            "dispositions it.",
-            repair_kind="drop_or_merge_member",
-            repair_description=(
+        owners = tuple(sorted(set(owners_by_path.get(path) or (default_index,))))
+        primary = owners[0]
+        colliding = sorted((*owners, other))
+        if len(owners) == 1:
+            message = (
+                f"Members {primary} and {other} both change {path!r}: this succession already "
+                "dispositions it."
+            )
+        else:
+            joined = ", ".join(str(idx) for idx in owners)
+            message = (
+                f"Members {joined} and {other} all change {path!r}: these successions already "
+                "disposition it."
+            )
+        if path.startswith("claims/"):
+            repair_kind = "drop_or_merge_member"
+            repair_description = (
                 "Drop the sibling member and say what it says through this dependent's "
                 "disposition instead."
-            ),
-            replacement={"members": sorted((index, other)), "path": path},
+            )
+        elif path.startswith("procedure-mandates/"):
+            repair_kind = "drop_member"
+            repair_description = (
+                "Drop the explicit ProcedureMandate member from this change set so the "
+                "ClaimType succession carries its pins automatically, then revise Mandate "
+                "terms in a follow-up change set (or update the Mandate first in its own "
+                "change set if the new ClaimType breaks its terms)."
+            )
+        else:
+            repair_kind = "drop_member"
+            repair_description = (
+                "Drop the explicit sibling member from this change set so the ClaimType "
+                "succession carries its pins automatically, then apply separate edits to it "
+                "in a follow-up change set."
+            )
+        _refuse(
+            "cruxible.authoring.change_set_member_path_collision",
+            f"members[{primary}].dependents",
+            message,
+            repair_kind=repair_kind,
+            repair_description=repair_description,
+            replacement={"members": colliding, "path": path},
         )
 
 
-def _stage_claim_type_succession(
+def _stage_claim_type_successions(
     instance: PlaybillInstance,
     *,
-    member: ClaimTypeSuccessionMember,
+    staging: list[int],
     intent: AuthoringIntent,
     actor_id: str,
     base: AcceptedProjectionCoordinate,
     staged_tree: Mapping[str, bytes],
-    path: str,
     members: tuple[AuthoringChangeSetMember, ...],
+    owner_by_path: Mapping[str, int],
     claim_identities: Mapping[str, str],
-    re_author_siblings: Mapping[str, int],
+    sibling_member_by_claim_id: Mapping[str, int],
+    re_author_siblings: Mapping[int, Mapping[str, int]],
     all_re_authored: frozenset[int] = frozenset(),
     already_staged_claims: frozenset[int] = frozenset(),
     derivation_procedure: ArtifactPin | None = None,
     creations: Mapping[str, _Creation] | None = None,
     captures: ProducerReceiptResolverProtocol,
     key_paths: Mapping[tuple[str, str], str] | None = None,
-) -> StagedMember:
-    """Succeed one ClaimType and settle its whole closure inside this change set.
+) -> tuple[
+    MutableMapping[str, bytes],
+    dict[int, dict[str, object]],
+    dict[str, set[int]],
+    dict[int, dict[str, object]],
+]:
+    """Succeed all ClaimTypes in this change set and settle their unioned closure once.
 
-    The closure is computed over the STAGED tree -- the accepted tree as this
-    set's definition members left it -- so a definition this set writes is read
-    at its staged bytes. A sibling Claim member is never in it: successions
-    stage before Claims, so a Claim of the succeeded predicate authored in this
-    same set lowers under the SUCCESSOR and lands as an ordinary member. The
-    candidate itself is built by the same function the standalone
-    `/claim-types/proposals` migration builds it with: what a succession does to
-    its dependents is one law, and this road only supplies one more way to
-    answer it -- `re_author`, where a sibling Claim member of this intent is the
-    dependent's successor.
+    Coalescing the `claim_type_succession` stage through the multi-root closure
+    builder ensures a dependent shared by several changed ClaimTypes (such as a
+    `ProcedureMandate` scoping several fields) is read once at its accepted
+    bytes, updated with every new ClaimType digest in one pass, and emitted
+    once with `predecessor_digest` anchored to the accepted parent.
     """
 
-    try:
-        type_path, predecessor, successor = resolve_claim_type_succession(
-            staged_tree,
-            member.successor,
+    def _rescope(error: AuthoringLoweringError, index: int) -> AuthoringLoweringError:
+        return _rescope_member_error(
+            error,
+            index=index,
+            sibling_member_by_claim_id=sibling_member_by_claim_id,
         )
-    except ClaimTypeMigrationError as error:
-        _refuse(
-            "cruxible.authoring.claim_type_succession_invalid",
-            "successor",
-            str(error),
-            repair_kind="replace_successor",
-            repair_description=(
-                "Name the ClaimType this set succeeds and pin its exact current digest."
-            ),
+
+    def _rescope_refused(refused: RequestRefusedError, index: int) -> RequestRefusedError:
+        if isinstance(refused, ChangeRefusedError):
+            return refused
+        base_target = (
+            refused.offending_element
+            if isinstance(refused, LoweringRequestRefusedError)
+            else _request_refused_target(refused)
         )
-    _refuse_ordered_enum_before_revision_74(
-        (successor.value,), base=base, element="successor.value"
-    )
-    try:
-        inventory = claim_type_migration_inventory(
-            staged_tree, root=successor.identity, by_name=True
+        return LoweringRequestRefusedError(
+            refused.source if isinstance(refused, LoweringRequestRefusedError) else refused,
+            offending_element=f"members[{index}].{base_target.removeprefix('$.')}",
         )
-    except ClaimTypeMigrationError as error:
-        _refuse(
-            "cruxible.authoring.claim_type_succession_closure_unsupported",
-            "dependents",
-            str(error),
-            repair_kind="split_change_set",
-            repair_description=(
-                "Settle the dependents this succession cannot reach through their own "
-                "governed change first."
-            ),
-        )
-    required = {item.identity.qualified: item for item in inventory}
-    if member.carry_all:
-        # The server fills the closure: every member the author did not name is
-        # carried to the successor as it stands, retired Claims included, so a
-        # closure too large to list in a repair is still one member to write.
-        named = {item.identity.qualified for item in member.dependents}
-        member = member.model_copy(
-            update={
-                "dependents": tuple(
-                    sorted(
-                        (
-                            *member.dependents,
-                            *(
-                                ClaimTypeSuccessionDependent(
-                                    identity=item.identity, disposition="successor"
-                                )
-                                for item in inventory
-                                if item.identity.qualified not in named
-                            ),
-                        ),
-                        key=lambda item: item.identity.qualified.encode("utf-8"),
-                    )
+
+    type_paths: dict[int, str] = {}
+    predecessors: dict[int, ClaimType] = {}
+    successors: dict[int, ClaimType] = {}
+    changed: dict[str, bytes] = {}
+    for index in staging:
+        member = members[index]
+        assert isinstance(member, ClaimTypeSuccessionMember)
+        try:
+            try:
+                type_path, predecessor, successor = resolve_claim_type_succession(
+                    staged_tree,
+                    member.successor,
                 )
-            }
-        )
-    elif member.retire_dependents is not None:
-        # Retiring the ClaimType: every live Claim the author did not name
-        # retires with the given reason, and what can only be carried (retired
-        # Claims, Documents) is carried -- the dispositions `claim-type migrate`
-        # takes, filled from the same closure. Work grows with this closure only.
-        named = {item.identity.qualified for item in member.dependents}
-        reason = member.retire_dependents
-        member = member.model_copy(
-            update={
-                "dependents": tuple(
-                    sorted(
-                        (
-                            *member.dependents,
-                            *(
-                                ClaimTypeSuccessionDependent(
-                                    identity=item.identity,
-                                    disposition="retire",
-                                    claim_retirement_reason=reason,
-                                )
-                                if "retire" in item.permitted_dispositions
-                                else ClaimTypeSuccessionDependent(
-                                    identity=item.identity, disposition="successor"
-                                )
-                                for item in inventory
-                                if item.identity.qualified not in named
-                            ),
-                        ),
-                        key=lambda item: item.identity.qualified.encode("utf-8"),
-                    )
-                )
-            }
-        )
-    supplied = {item.identity.qualified: item for item in member.dependents}
-    if set(required) != set(supplied):
-        _refuse(
-            "cruxible.authoring.claim_type_succession_closure_incomplete",
-            "dependents",
-            "A ClaimType succession must disposition its exact reverse-pin closure.",
-            repair_kind="replace_dependents",
-            repair_description=(
-                # A succession dependent has no digest field: it is named by
-                # identity alone and the succession re-reads the bytes itself.
-                # `current_artifact_digest` rides in `required_dependents` as an
-                # informational read, never as something to copy back.
-                "Disposition exactly the listed dependents, each named by the exact identity "
-                "given; `missing` names the ones this member omits and `unexpected` the ones it "
-                "names outside the closure. Or set carry_all: true to carry every dependent "
-                "this member does not name to the successor. A truncated list is continued "
-                "by `cruxible claim-type migrate` in preflight mode."
-            ),
-            replacement={
-                **_closure_difference(required, supplied),
-                "required_dependents": [item.model_dump(mode="json") for item in inventory],
-                "supplied_dependents": sorted(supplied, key=lambda item: item.encode("utf-8")),
-            },
-        )
-    if claim_value_kind(successor.value) != claim_value_kind(predecessor.value):
-        for position, dependent in enumerate(member.dependents):
-            row = required[dependent.identity.qualified]
-            live_claim = row.artifact_kind == "claim" and "retire" in row.permitted_dispositions
-            if dependent.disposition == "successor" and live_claim:
+            except ClaimTypeMigrationError as error:
                 _refuse(
-                    "cruxible.authoring.claim_type_succession_object_kind_change",
-                    f"dependents[{position}].disposition",
-                    "A successor that changes object_kind cannot carry a live Claim "
-                    "dependent unchanged: its object no longer says what the ClaimType "
-                    "now means.",
-                    repair_kind="replace_disposition",
+                    "cruxible.authoring.claim_type_succession_invalid",
+                    "successor",
+                    str(error),
+                    repair_kind="replace_successor",
                     repair_description=(
-                        "Retire this dependent, or re-author it as a sibling Claim member "
-                        "under the successor."
+                        "Name the ClaimType this set succeeds and pin its exact current digest."
+                    ),
+                )
+            _refuse_ordered_enum_before_revision_74(
+                (successor.value,), base=base, element="successor.value"
+            )
+            successor = _pin_claim_type_value(successor, staged_tree)
+        except AuthoringLoweringError as error:
+            raise _rescope(error, index) from error
+        except RequestRefusedError as refused:
+            raise _rescope_refused(refused, index) from refused
+        type_paths[index] = type_path
+        predecessors[index] = predecessor
+        successors[index] = successor
+        changed[type_path] = render_claim_type(successor)
+
+    root_paths = frozenset(changed)
+    member_inventories: dict[int, tuple[ClaimTypeMigrationInventoryItemV1, ...]] = {}
+    union_by_path: dict[str, ClaimTypeMigrationInventoryItemV1] = {}
+    owners_by_path: dict[str, list[int]] = {}
+    owners_by_identity: dict[str, list[int]] = {}
+    selected = selected_reverse_neighbors(staged_tree)
+    try:
+        for index in staging:
+            try:
+                try:
+                    raw_inventory = claim_type_migration_inventory(
+                        staged_tree,
+                        root=successors[index].identity,
+                        by_name=True,
+                        selected=selected,
+                    )
+                except ClaimTypeMigrationError as error:
+                    _refuse(
+                        "cruxible.authoring.claim_type_succession_closure_unsupported",
+                        "dependents",
+                        str(error),
+                        repair_kind="split_change_set",
+                        repair_description=(
+                            "Settle the dependents this succession cannot reach through their own "
+                            "governed change first."
+                        ),
+                    )
+            except AuthoringLoweringError as error:
+                raise _rescope(error, index) from error
+            inventory = tuple(item for item in raw_inventory if item.path not in root_paths)
+            member_inventories[index] = inventory
+            for item in inventory:
+                union_by_path.setdefault(item.path, item)
+                owners_by_path.setdefault(item.path, []).append(index)
+                owners_by_identity.setdefault(item.identity.qualified, []).append(index)
+    finally:
+        if selected is not None:
+            selected.close()
+
+    union_inventory = tuple(union_by_path[item_path] for item_path in sorted(union_by_path))
+    union_by_identity = {item.identity.qualified: item for item in union_inventory}
+
+    expanded_members: dict[int, ClaimTypeSuccessionMember] = {}
+    original_positions: dict[tuple[int, str], int] = {}
+    for index in staging:
+        member = members[index]
+        assert isinstance(member, ClaimTypeSuccessionMember)
+        for pos, dep in enumerate(member.dependents):
+            original_positions[(index, dep.identity.qualified)] = pos
+        inventory = member_inventories[index]
+        required = {item.identity.qualified: item for item in inventory}
+        try:
+            if member.carry_all:
+                # The server fills the closure: every member the author did not name is
+                # carried to the successor as it stands, retired Claims included, so a
+                # closure too large to list in a repair is still one member to write.
+                named = {item.identity.qualified for item in member.dependents}
+                member = member.model_copy(
+                    update={
+                        "dependents": tuple(
+                            sorted(
+                                (
+                                    *member.dependents,
+                                    *(
+                                        ClaimTypeSuccessionDependent(
+                                            identity=item.identity, disposition="successor"
+                                        )
+                                        for item in inventory
+                                        if item.identity.qualified not in named
+                                    ),
+                                ),
+                                key=lambda item: item.identity.qualified.encode("utf-8"),
+                            )
+                        )
+                    }
+                )
+            elif member.retire_dependents is not None:
+                # Retiring the ClaimType: every live Claim the author did not name
+                # retires with the given reason, non-Claim live dependents retire
+                # without Claim-only attribution, and what can only be carried
+                # (retired Claims, Documents) is carried.
+                named = {item.identity.qualified for item in member.dependents}
+                reason = member.retire_dependents
+                member = member.model_copy(
+                    update={
+                        "dependents": tuple(
+                            sorted(
+                                (
+                                    *member.dependents,
+                                    *(
+                                        ClaimTypeSuccessionDependent(
+                                            identity=item.identity,
+                                            disposition="retire",
+                                            claim_retirement_reason=(
+                                                reason if item.artifact_kind == "claim" else None
+                                            ),
+                                        )
+                                        if "retire" in item.permitted_dispositions
+                                        else ClaimTypeSuccessionDependent(
+                                            identity=item.identity, disposition="successor"
+                                        )
+                                        for item in inventory
+                                        if item.identity.qualified not in named
+                                    ),
+                                ),
+                                key=lambda item: item.identity.qualified.encode("utf-8"),
+                            )
+                        )
+                    }
+                )
+            supplied = {item.identity.qualified: item for item in member.dependents}
+            if set(required) != set(supplied):
+                _refuse(
+                    "cruxible.authoring.claim_type_succession_closure_incomplete",
+                    "dependents",
+                    "A ClaimType succession must disposition its exact reverse-pin closure.",
+                    repair_kind="replace_dependents",
+                    repair_description=(
+                        # A succession dependent has no digest field: it is named by
+                        # identity alone and the succession re-reads the bytes itself.
+                        # `current_artifact_digest` rides in `required_dependents` as an
+                        # informational read, never as something to copy back.
+                        "Disposition exactly the listed dependents, each named by the exact "
+                        "identity given; `missing` names the ones this member omits and "
+                        "`unexpected` the ones it names outside the closure. Or set carry_all: "
+                        "true to carry every dependent this member does not name to the "
+                        "successor. A truncated list is continued by `cruxible claim-type "
+                        "migrate` in preflight mode."
                     ),
                     replacement={
-                        "identity": dependent.identity.qualified,
-                        "permitted_dispositions": ["retire", "re_author"],
-                        "predecessor_object_kind": claim_value_kind(predecessor.value),
-                        "successor_object_kind": claim_value_kind(successor.value),
+                        **_closure_difference(required, supplied),
+                        "required_dependents": [item.model_dump(mode="json") for item in inventory],
+                        "supplied_dependents": sorted(
+                            supplied, key=lambda item: item.encode("utf-8")
+                        ),
                     },
                 )
-    # Two trees, deliberately. A re-authoring sibling is lowered against the
-    # SUCCESSOR vocabulary, or its own object-kind and schema laws would be
-    # judged by the ClaimType this set is replacing. The builder, meanwhile,
-    # takes the tree with the PREDECESSOR still installed: what it migrates
-    # every dependent away from is exactly the digest it reads there.
+            if claim_value_kind(successors[index].value) != claim_value_kind(
+                predecessors[index].value
+            ):
+                for position, dependent in enumerate(member.dependents):
+                    row = required[dependent.identity.qualified]
+                    live_claim = (
+                        row.artifact_kind == "claim" and "retire" in row.permitted_dispositions
+                    )
+                    if dependent.disposition == "successor" and live_claim:
+                        _refuse(
+                            "cruxible.authoring.claim_type_succession_object_kind_change",
+                            f"dependents[{position}].disposition",
+                            "A successor that changes object_kind cannot carry a live Claim "
+                            "dependent unchanged: its object no longer says what the ClaimType "
+                            "now means.",
+                            repair_kind="replace_disposition",
+                            repair_description=(
+                                "Retire this dependent, or re-author it as a sibling Claim member "
+                                "under the successor."
+                            ),
+                            replacement={
+                                "identity": dependent.identity.qualified,
+                                "permitted_dispositions": ["retire", "re_author"],
+                                "predecessor_object_kind": claim_value_kind(
+                                    predecessors[index].value
+                                ),
+                                "successor_object_kind": claim_value_kind(successors[index].value),
+                            },
+                        )
+        except AuthoringLoweringError as error:
+            raise _rescope(error, index) from error
+        expanded_members[index] = member
+
+    def _disposition_summary(dep: ClaimTypeSuccessionDependent) -> str:
+        parts: list[str] = [dep.disposition]
+        if dep.successor_claim_id is not None:
+            parts.append(f"successor_claim_id={dep.successor_claim_id}")
+        if dep.claim_retirement_reason is not None:
+            parts.append(f"reason={dep.claim_retirement_reason}")
+        if dep.claim_effective_until is not None:
+            parts.append(f"effective_until={dep.claim_effective_until.isoformat()}")
+        return ", ".join(parts)
+
+    merged_entries: dict[str, tuple[int, ClaimTypeSuccessionDependent]] = {}
+    for index in staging:
+        for dependent in expanded_members[index].dependents:
+            dep_id = dependent.identity.qualified
+            existing = merged_entries.get(dep_id)
+            if existing is None:
+                merged_entries[dep_id] = (index, dependent)
+                continue
+            first_index, first_dep = existing
+            if (
+                first_dep.disposition,
+                first_dep.successor_claim_id,
+                first_dep.claim_retirement_reason,
+                first_dep.claim_effective_until,
+            ) != (
+                dependent.disposition,
+                dependent.successor_claim_id,
+                dependent.claim_retirement_reason,
+                dependent.claim_effective_until,
+            ):
+                row = union_by_identity[dep_id]
+                _refuse(
+                    "cruxible.authoring.claim_type_succession_dependent_invalid",
+                    f"members[{index}].dependents",
+                    f"Members {first_index} and {index} disagree on the disposition for shared "
+                    f"dependent {dep_id} ({_disposition_summary(first_dep)!r} vs "
+                    f"{_disposition_summary(dependent)!r}).",
+                    repair_kind="replace_dependents",
+                    repair_description=(
+                        "Give both successions the same disposition for this shared dependent, "
+                        "or split them into separate change sets."
+                    ),
+                    replacement={
+                        "identity": dep_id,
+                        "members": sorted((first_index, index)),
+                        "path": row.path,
+                    },
+                )
+
+    # Two trees, deliberately. Every re-authoring sibling (and any ordinary
+    # sibling Claim it pins via based_on) lowers against the SUCCESSOR
+    # vocabulary of all ClaimTypes this set succeeds, or its own object-kind
+    # and schema laws would be judged by the ClaimTypes being replaced. The
+    # closure builder, meanwhile, takes `working` with the PREDECESSOR
+    # ClaimTypes still installed: what it migrates every dependent away from is
+    # exactly the accepted digest it reads there.
     lowering_tree = fork_tree(staged_tree)
-    successor = _pin_claim_type_value(successor, lowering_tree)
-    lowering_tree[type_path] = render_claim_type(successor)
+    for root_path, root_bytes in changed.items():
+        lowering_tree[root_path] = root_bytes
     working = fork_tree(staged_tree)
     authored: dict[str, bytes] = {}
     sibling_resolved: dict[int, dict[str, object]] = {}
-    extra: set[str] = set()
-    # Re-authored siblings lower in the order Claims stage, together with any
-    # ordinary sibling Claims they transitively pin via based_on (not already
-    # staged and not in this succession's own closure). Each lowered Claim's
-    # bytes are laid on the lowering tree so every dependent pin reads the
-    # version this change set writes.
-    re_authored = {
-        re_author_siblings[dependent.identity.qualified]: position
-        for position, dependent in enumerate(member.dependents)
-        if dependent.disposition == "re_author"
-    }
-    inventory_paths = {row.path for row in inventory}
+    prereq_extra_owners: dict[str, set[int]] = {}
+    re_authored: dict[int, tuple[int, int, ClaimTypeSuccessionDependent]] = {}
+    for index in staging:
+        bound = re_author_siblings.get(index, {})
+        for dependent in expanded_members[index].dependents:
+            if dependent.disposition == "re_author":
+                dep_id = dependent.identity.qualified
+                sibling_idx = bound[dep_id]
+                orig_pos = original_positions[index, dep_id]
+                re_authored[sibling_idx] = (index, orig_pos, dependent)
+    inventory_paths = frozenset(union_by_path)
     ordinary_by_claim_id: dict[str, int] = {}
     for sibling_idx, candidate_member in enumerate(members):
         if (
@@ -7018,8 +8224,7 @@ def _stage_claim_type_succession(
         claim_id = claim_identities[authoring_member_identity(sibling)]
         sibling_path = claim_path(claim_id)
         if sibling_index in re_authored:
-            position = re_authored[sibling_index]
-            dependent = member.dependents[position]
+            owner_index, position, dependent = re_authored[sibling_index]
             try:
                 lowered = _lower_claim(
                     instance,
@@ -7033,23 +8238,28 @@ def _stage_claim_type_succession(
                     key_paths=key_paths or {},
                 )
             except AuthoringLoweringError as error:
-                _refuse(
-                    "cruxible.authoring.claim_type_succession_re_author_refused",
-                    f"dependents[{position}].successor_claim_id",
-                    error.message,
-                    repair_kind="edit_re_author_member",
-                    repair_description=(
-                        "Repair the sibling Claim member this dependent is re-authored as."
-                    ),
-                    replacement={
-                        "code": error.code,
-                        "offending_element": (
-                            f"members[{sibling_index}].{error.offending_element}"
+                try:
+                    _refuse(
+                        "cruxible.authoring.claim_type_succession_re_author_refused",
+                        f"dependents[{position}].successor_claim_id",
+                        error.message,
+                        repair_kind="edit_re_author_member",
+                        repair_description=(
+                            "Repair the sibling Claim member this dependent is re-authored as."
                         ),
-                        "sibling_member": sibling_index,
-                        "successor_claim_id": dependent.identity.name,
-                    },
-                )
+                        replacement={
+                            "code": error.code,
+                            "offending_element": (
+                                f"members[{sibling_index}].{error.offending_element}"
+                            ),
+                            "sibling_member": sibling_index,
+                            "successor_claim_id": dependent.identity.name,
+                        },
+                    )
+                except AuthoringLoweringError as rescoped:
+                    raise _rescope(rescoped, owner_index) from rescoped
+            except RequestRefusedError as refused:
+                raise _rescope_refused(refused, owner_index) from refused
             authored[dependent.identity.qualified] = lowered.proposed_tree[sibling_path]
             lowering_tree[sibling_path] = lowered.proposed_tree[sibling_path]
             for extra_path, content in lowered.changed_members:
@@ -7057,7 +8267,7 @@ def _stage_claim_type_succession(
                     continue
                 lowering_tree[extra_path] = content
                 working[extra_path] = content
-                extra.add(extra_path)
+                prereq_extra_owners.setdefault(extra_path, set()).add(owner_index)
             if prereq_claim_index is not None:
                 prereq_claim_index.advance(lowering_tree, {sibling_path})
         else:
@@ -7076,65 +8286,129 @@ def _stage_claim_type_succession(
                     key_paths=key_paths or {},
                 )
             except AuthoringLoweringError as error:
-                raise _PreStagedMemberError(sibling_index, error) from error
+                raise _rescope(error, sibling_index) from error
+            except RequestRefusedError as refused:
+                raise _rescope_refused(refused, sibling_index) from refused
             lowered_bytes = lowered.proposed_tree[sibling_path]
             lowering_tree[sibling_path] = lowered_bytes
             working[sibling_path] = lowered_bytes
-            extra.add(sibling_path)
+            prereq_extra_owners.setdefault(sibling_path, set()).add(sibling_index)
             for extra_path, content in lowered.changed_members:
                 if extra_path == sibling_path:
                     continue
                 lowering_tree[extra_path] = content
                 working[extra_path] = content
-                extra.add(extra_path)
+                prereq_extra_owners.setdefault(extra_path, set()).add(sibling_index)
             if prereq_claim_index is not None:
                 prereq_claim_index.advance(lowering_tree, {sibling_path})
         member_resolved = dict(lowered.resolved_authoring)
         member_resolved["claim_id"] = claim_id
         sibling_resolved[sibling_index] = member_resolved
+
+    succession_set = frozenset(staging)
+    re_authored_set = frozenset(sibling_resolved)
+    _refuse_contended_succession_paths(
+        owners_by_path=owners_by_path,
+        default_index=staging[0],
+        changed_paths=set(union_by_path),
+        owner_by_path=owner_by_path,
+        re_authored=re_authored_set,
+        succession_indices=succession_set,
+        members=members,
+    )
+
     dispositions = tuple(
         ClaimTypeDependentDisposition(
-            identity=item.identity,
-            disposition="successor" if item.disposition == "re_author" else item.disposition,
-            claim_retirement_reason=item.claim_retirement_reason,
-            claim_effective_until=item.claim_effective_until,
+            identity=entry.identity,
+            disposition="successor" if entry.disposition == "re_author" else entry.disposition,
+            claim_retirement_reason=entry.claim_retirement_reason,
+            claim_effective_until=entry.claim_effective_until,
         )
-        for item in member.dependents
+        for _owner, entry in (merged_entries[item.identity.qualified] for item in union_inventory)
     )
+    base_coordinate = AcceptedCoordinate.from_internal(base)
     try:
-        candidate_tree, normalized, _warnings = build_claim_type_migration_candidate(
+        writes, normalized = build_dependent_closure_candidate(
             tree=working,
-            type_path=type_path,
-            successor=successor,
-            inventory=inventory,
+            changed=changed,
+            inventory=union_inventory,
             dispositions=dispositions,
             authored_successors=authored,
+            historical_procedure_provider=lambda digest: instance.accepted_artifact_version(
+                base_coordinate, digest, family="procedures/"
+            ),
         )
     except ClaimTypeMigrationError as error:
+        dep_identity = getattr(error, "dependent_identity", None)
+        dep_path = getattr(error, "dependent_path", None)
+        law_code = getattr(error, "law_code", None)
+        owner_indices = (
+            owners_by_identity.get(dep_identity) if isinstance(dep_identity, str) else None
+        ) or [staging[0]]
+        owner_index = owner_indices[0]
+        if isinstance(law_code, str) and law_code.startswith("cruxible.procedure_mandate."):
+            replacement: dict[str, object] = {}
+            if isinstance(dep_identity, str):
+                replacement["identity"] = dep_identity
+            if isinstance(dep_path, str):
+                replacement["path"] = dep_path
+            _refuse(
+                law_code,
+                f"members[{owner_index}].dependents",
+                str(error).removeprefix(f"{law_code}: "),
+                repair_kind="split_change_set",
+                repair_description=(
+                    "Update or retire the affected ProcedureMandate before this ClaimType "
+                    "change, or adjust the ClaimType successor so the Mandate remains valid."
+                ),
+                replacement=replacement or None,
+            )
         _refuse(
             "cruxible.authoring.claim_type_succession_dependent_invalid",
-            "dependents",
+            f"members[{owner_index}].dependents",
             str(error),
             repair_kind="replace_dependents",
             repair_description=(
                 "Re-read the closure this succession owes and disposition it exactly."
             ),
         )
-    # The migration builder still materializes its closure result. Reattach
-    # only its changed members to the shared parent, preserving unaffected
-    # contender memberships for the following ordinary Claim members.
     shared_candidate = fork_tree(working)
-    for changed_path, content in candidate_tree.items():
-        if working.get(changed_path) != content:
-            shared_candidate[changed_path] = content
-            if changed_path != path:
-                extra.add(changed_path)
-    resolved: dict[str, object] = {
-        "artifact_digest": claim_type_digest(successor).tagged,
-        "predecessor_digest": claim_type_digest(predecessor).tagged,
-        "dependents": [item.model_dump(mode="json") for item in normalized],
+    for root_path, root_bytes in changed.items():
+        shared_candidate[root_path] = root_bytes
+    extra_owners: dict[str, set[int]] = {
+        extra_path: set(owners) for extra_path, owners in prereq_extra_owners.items()
     }
-    return shared_candidate, resolved, extra, sibling_resolved
+    for dep_path, content in writes.items():
+        if working.get(dep_path) != content:
+            shared_candidate[dep_path] = content
+            extra_owners.setdefault(dep_path, set()).update(
+                owners_by_path.get(dep_path, [staging[0]])
+            )
+    _refuse_contended_succession_paths(
+        owners_by_path={key: sorted(val) for key, val in extra_owners.items()},
+        default_index=staging[0],
+        changed_paths=set(extra_owners) - set(union_by_path),
+        owner_by_path=owner_by_path,
+        re_authored=re_authored_set,
+        succession_indices=succession_set,
+        members=members,
+    )
+    normalized_by_id = {item.identity.qualified: item for item in normalized}
+    per_member_resolved: dict[int, dict[str, object]] = {}
+    for index in staging:
+        member_norm = tuple(
+            normalized_by_id[item.identity.qualified]
+            for item in sorted(
+                member_inventories[index],
+                key=lambda item: item.identity.qualified.encode("utf-8"),
+            )
+        )
+        per_member_resolved[index] = {
+            "artifact_digest": claim_type_digest(successors[index]).tagged,
+            "predecessor_digest": claim_type_digest(predecessors[index]).tagged,
+            "dependents": [item.model_dump(mode="json") for item in member_norm],
+        }
+    return shared_candidate, per_member_resolved, extra_owners, sibling_resolved
 
 
 def _stage_claim_retirement(
@@ -7526,6 +8800,10 @@ def _lower_authoring(
         from cruxible_core.authoring.runbook_lowering import lower_runbook
 
         return lower_runbook(instance, payload=intent.payload, base=base, base_tree=base_tree)
+    if isinstance(intent.payload, SourceAuthoringPayload):
+        from cruxible_core.authoring.source_lowering import lower_source
+
+        return lower_source(instance, payload=intent.payload, base=base, base_tree=base_tree)
     if isinstance(intent.payload, ClaimAuthoringPayload):
         return _lower_claim(
             instance,
@@ -7602,6 +8880,7 @@ def _lower_authoring(
                 intent.payload,
                 tree=base_tree,
                 resolve_provider=_line_provider_resolver(instance, base, base_tree),
+                admits_v9=admits_revision_75(base.compiler),
             )
             if isinstance(intent.payload, LineAuthoringPayload)
             else _render_trigger_member(
@@ -7642,5 +8921,7 @@ def _lower_authoring(
 __all__ = [
     "AuthoringLoweringError",
     "LoweredAuthoring",
+    "LoweringRequestRefusedError",
+    "bounded_repair",
     "lower_authoring",
 ]

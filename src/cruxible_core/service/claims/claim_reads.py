@@ -124,20 +124,20 @@ def service_read_claim_batch(
     truncated = False
     with instance.bind_accepted_projection(coordinate) as projection:
         if request.claim_ids:
-            accepted_ids: tuple[str, ...] | None = None
 
             def resolve(identity: str) -> str:
-                nonlocal accepted_ids
                 bare = identity.removeprefix("Claim:")
                 try:
                     claim_path(bare)
                 except ClaimFormatError:
-                    if accepted_ids is None:
-                        accepted_ids = tuple(
-                            row.identity.removeprefix("Claim:")
-                            for row in projection.typed.envelopes(kind="claim")
-                        )
-                    bare = resolve_id_prefix(bare, accepted_ids, marker="CLM-", label="Claim")
+                    lower = f"Claim:{bare}"
+                    rows = projection.typed.connection.execute(
+                        "SELECT identity FROM claims WHERE identity >= ? AND identity < ? "
+                        "ORDER BY identity LIMIT 16",
+                        (lower, lower + "\ufffd"),
+                    ).fetchall()
+                    candidates = tuple(str(row[0]).removeprefix("Claim:") for row in rows)
+                    bare = resolve_id_prefix(bare, candidates, marker="CLM-", label="Claim")
                 return "Claim:" + bare
 
             identities = tuple(resolve(identity) for identity in request.claim_ids)
@@ -245,11 +245,23 @@ def service_read_claim_backings(
     coordinate = accepted_coordinate_at(
         instance, AcceptedCoordinate.model_validate(request.at.model_dump())
     )
-    names = tuple(name.removeprefix("Claim:") for name in request.claim_ids)
+    from cruxible_client.contracts.claim_handles import CLAIM_FULL_RE
+    from cruxible_core.service.claims.claim_refs import resolve_claim_ref
+
+    resolved_names: list[str] = []
+    for raw in request.claim_ids:
+        bare = raw.removeprefix("Claim:")
+        if CLAIM_FULL_RE.fullmatch(bare):
+            resolved_names.append(bare)
+        else:
+            resolved_names.append(
+                resolve_claim_ref(instance, coordinate, raw, require_live=False).claim_id
+            )
+    names = tuple(resolved_names)
     try:
         paths = tuple(claim_path(name) for name in names)
     except ValueError as exc:
-        raise FormatError("Claim backings require exact full Claim identities") from exc
+        raise FormatError("Claim backings require valid Claim references") from exc
     bodies = instance.blobs_at(coordinate.git_oid, paths)
     backings: list[ProjectionClaimBacking] = []
     for name, path in zip(names, paths, strict=True):

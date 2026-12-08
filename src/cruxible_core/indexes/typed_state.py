@@ -67,6 +67,12 @@ from cruxible_client.contracts.query.definitions import parse_query_definition
 from cruxible_client.contracts.resolution_contracts import parse_resolution_contract
 from cruxible_client.contracts.runbooks import parse_runbook
 from cruxible_client.contracts.shapes import claim_value_kind, parse_contract, subject_value_kinds
+from cruxible_client.contracts.sources import (
+    RemoteSourceSpec,
+    SnapshotSourceSpec,
+    WorkspaceSourceSpec,
+    parse_source,
+)
 from cruxible_client.contracts.subject_kinds import parse_subject_kind
 from cruxible_client.contracts.subjects import parse_subject
 from cruxible_client.contracts.triggers import parse_trigger
@@ -250,6 +256,28 @@ OWNER_CODECS = (
         (("step_count", "INTEGER NOT NULL CHECK(step_count>=1)"),),
     ),
     OwnerCodec(
+        "source",
+        "Source",
+        "sources",
+        parse_source,
+        (
+            (
+                "source_class",
+                "TEXT NOT NULL CHECK(source_class IN ('workspace','remote','snapshot'))",
+            ),
+            ("observation", "TEXT NOT NULL CHECK(observation IN ('live','static'))"),
+            ("workspace_root", "TEXT"),
+            ("workspace_path", "TEXT"),
+            ("remote_uri", "TEXT"),
+            ("remote_provider", "TEXT"),
+            ("snapshot_digest", "TEXT"),
+            ("snapshot_bytes", "INTEGER"),
+            ("snapshot_label", "TEXT"),
+            ("media_type", "TEXT"),
+            ("document_id", "TEXT"),
+        ),
+    ),
+    OwnerCodec(
         "subject",
         "Subject",
         "subjects",
@@ -413,6 +441,8 @@ COMMON_COLUMNS = "identity,kind,format_tag,path,artifact_digest,predecessor_dige
 
 #: orient's Runbook count (D-R48 F1): the maintained singleton, one primary-key seek.
 RUNBOOK_LIVE_COUNT_SQL = "SELECT amount FROM runbook_live_count WHERE singleton=1"
+#: orient's governed Source count: the maintained singleton, one primary-key seek.
+SOURCE_LIVE_COUNT_SQL = "SELECT amount FROM source_live_count WHERE singleton=1"
 #: orient's capability count: the maintained singleton, never a count of the rows.
 CAPABILITY_COUNT_SQL = "SELECT amount FROM capability_count WHERE singleton=1"
 
@@ -531,12 +561,19 @@ def schema_sql() -> str:
             CHECK((resolution_status='resolved' AND target_identity IS NOT NULL)
                OR (resolution_status IN ('unresolved','ambiguous') AND target_identity IS NULL)),
             CHECK(edge_kind!='required_pin' OR resolution_status='resolved')
-        ) STRICT""",
+        ) STRICT, WITHOUT ROWID""",
             # A Claim pins every contract version its evidence used, so a required
             # pin is unique by the exact version it names.
             "CREATE UNIQUE INDEX pins_required_target_unique ON pins(source_identity,target_identity,target_digest) WHERE edge_kind='required_pin'",
             "CREATE INDEX pins_by_target ON pins(target_identity,edge_kind,source_identity,ordinal) WHERE target_identity IS NOT NULL",
             "CREATE INDEX pins_by_target_digest ON pins(target_digest,edge_kind,source_identity,ordinal)",
+            # Stale based-on pins maintained incrementally at accept: bulk repin
+            # seeds directly from this table without scanning the full pins table.
+            """CREATE TABLE stale_based_on_pins (
+            source_identity TEXT NOT NULL, target_identity TEXT NOT NULL,
+            PRIMARY KEY(source_identity,target_identity)
+        ) STRICT, WITHOUT ROWID""",
+            "CREATE INDEX stale_based_on_pins_by_target ON stale_based_on_pins(target_identity,source_identity)",
             # The capability index: one row per live build operation and capability
             # name it serves, so binding a slot seeks only that name's rows
             # (providers.operation_index). Maintained at accept: a changed build's
@@ -583,6 +620,7 @@ def schema_sql() -> str:
             "CREATE INDEX claims_by_subject_predicate ON claims(subject_path,predicate,subject_selector_scheme,subject_selector_value,identity)",
             "CREATE INDEX resolution_contracts_by_hypothesis_version ON resolution_contracts(hypothesis_identity,hypothesis_artifact_digest,identity)",
             "CREATE INDEX attestations_by_claim_version ON attestations(claim_identity,claim_artifact_digest,attested_at_us,envelope_digest)",
+            "CREATE INDEX attestations_contradicting ON attestations(claim_identity) WHERE stance='contradict'",
             "CREATE INDEX claims_by_lifecycle ON claims(lifecycle,identity)",
             # Predicate-scoped reads (a served query's referenced predicates): every
             # keyed Subject holds a key Claim, so the claims table grows with every
@@ -643,6 +681,24 @@ END""",
 WHEN OLD.lifecycle='live' BEGIN
  DELETE FROM runbook_live_count WHERE singleton=1 AND amount=1;
  UPDATE runbook_live_count SET amount=amount-1 WHERE singleton=1 AND amount>1;
+END""",
+            "CREATE INDEX documents_by_body_digest ON documents(body_digest,identity)",
+            "CREATE INDEX notes_by_source_id ON notes(source_id,identity) WHERE lifecycle='live'",
+            "CREATE INDEX sources_by_class ON sources(source_class,lifecycle,identity)",
+            "CREATE INDEX sources_by_workspace_locator ON sources(workspace_root,workspace_path,identity) WHERE source_class='workspace' AND lifecycle='live'",
+            "CREATE INDEX sources_by_document ON sources(document_id,identity) WHERE document_id IS NOT NULL",
+            "CREATE INDEX sources_by_snapshot_digest ON sources(snapshot_digest,identity) WHERE source_class='snapshot'",
+            "CREATE TABLE source_live_count ("
+            "singleton INTEGER PRIMARY KEY CHECK(singleton=1), amount INTEGER NOT NULL CHECK(amount>0)"
+            ") STRICT",
+            """CREATE TRIGGER source_live_count_insert AFTER INSERT ON sources
+WHEN NEW.lifecycle='live' BEGIN
+ INSERT INTO source_live_count VALUES (1,1) ON CONFLICT(singleton) DO UPDATE SET amount=amount+1;
+END""",
+            """CREATE TRIGGER source_live_count_delete AFTER DELETE ON sources
+WHEN OLD.lifecycle='live' BEGIN
+ DELETE FROM source_live_count WHERE singleton=1 AND amount=1;
+ UPDATE source_live_count SET amount=amount-1 WHERE singleton=1 AND amount>1;
 END""",
             # A Line or Runbook card's aimed-Trigger total and schedule kinds
             # (D-R48 F2): per (target_kind,target,schedule_kind), how many live
@@ -846,6 +902,21 @@ def owner_values(owner: OwnerCodec, source: Any) -> dict[str, SQLValue]:
         }
     if owner.kind == "runbook":
         return {"step_count": len(source.steps)}
+    if owner.kind == "source":
+        spec = source.spec
+        return {
+            "source_class": spec.source_class,
+            "observation": source.observation,
+            "workspace_root": spec.root if isinstance(spec, WorkspaceSourceSpec) else None,
+            "workspace_path": spec.path if isinstance(spec, WorkspaceSourceSpec) else None,
+            "remote_uri": spec.uri if isinstance(spec, RemoteSourceSpec) else None,
+            "remote_provider": spec.provider if isinstance(spec, RemoteSourceSpec) else None,
+            "snapshot_digest": spec.body_digest if isinstance(spec, SnapshotSourceSpec) else None,
+            "snapshot_bytes": spec.byte_length if isinstance(spec, SnapshotSourceSpec) else None,
+            "snapshot_label": spec.label if isinstance(spec, SnapshotSourceSpec) else None,
+            "media_type": source.media_type,
+            "document_id": source.document_id,
+        }
     if owner.kind == "note":
         return {
             "source_id": source.source_id,
@@ -920,51 +991,27 @@ VOCABULARY_DESCRIPTOR_PREDICATES = frozenset(
 
 
 def vocabulary_terms(source: Any, *, path: str) -> tuple[tuple[str, str, str, str, str], ...]:
-    """Rows of the vocabulary index one live owner contributes.
+    """Alias rows of the vocabulary index one live owner contributes.
 
-    A live ClaimType or Subject contributes its identity, canonical tokens and
-    structural signature for its own whole-artifact interface; a live
-    descriptor Claim contributes the alias, tag or relation label it states
-    about a whole-artifact address. ``term`` is the match key under the
-    discovery normalizer (``normalize_discovery_term``); ``value`` is the raw
-    text an interface carries. It is maintained incrementally at accept: a
-    changed owner's rows are replaced (``replace_rows``), never the table.
-
-    One reader (maintainer ruling identity-design-1009, D3): the live alias
-    resolver (``indexes.subject_aliases``) reads the ``alias`` rows at every
-    Subject-reference entry point. The other rows had no reader once the
-    historical ClaimType law revisions were removed.
+    Only live ``semantic.alias`` Claims targeting a whole-artifact address
+    populate ``vocabulary_terms`` (basis ``alias``). ``term`` is the match key
+    under ``normalize_discovery_term``; ``value`` is the raw alias text.
+    Non-alias rows (ClaimType and Subject identity, structural signature,
+    canonical token, tag, and relation rows) had no live reader after
+    historical ClaimType law revisions were removed (Subject IDs are already
+    normalized lowercase ASCII under ``_SUBJECT_ID_RE``) and are omitted in
+    projection storage schema v44+.
     """
-    from cruxible_client.contracts.claim_type_structure import claim_type_structural_signature
-    from cruxible_client.contracts.claims import (
-        ClaimArtifact,
-    )
-    from cruxible_client.contracts.discovery import normalize_discovery_term as normal
-    from cruxible_client.contracts.subjects import SubjectShell, subject_reuse_signature
+    from cruxible_client.contracts.claims import ClaimArtifact
 
-    rows: set[tuple[str, str, str, str, str]] = set()
-    if isinstance(source, ClaimType):
-        if source.lifecycle.state != "live":
-            return ()
-        identity = source.identity.qualified
-        signature = claim_type_structural_signature(source.structure)
-        rows.add((identity, path, "identity", identity, identity))
-        rows.add((identity, path, "structural_signature", "claim-type:" + signature, signature))
-        for token in (source.predicate, source.predicate.rpartition(".")[2]):
-            rows.add((identity, path, "canonical_token", normal(token), token))
-    elif isinstance(source, SubjectShell):
-        if source.lifecycle.state != "live":
-            return ()
-        identity = source.identity.qualified
-        signature = subject_reuse_signature(source.identity)
-        rows.add((identity, path, "identity", identity, identity))
-        rows.add((identity, path, "structural_signature", "subject:" + signature, signature))
-        rows.add((identity, path, "canonical_token", normal(source.subject_id), source.subject_id))
-    elif isinstance(source, ClaimArtifact):
-        if source.lifecycle.state != "live":
-            return ()
-        rows.update(statement_vocabulary_terms(source.identity.qualified, source.statement))
-    return tuple(sorted(rows))
+    del path
+    if not isinstance(source, ClaimArtifact) or source.lifecycle.state != "live":
+        return ()
+    return tuple(
+        row
+        for row in statement_vocabulary_terms(source.identity.qualified, source.statement)
+        if row[2] == "alias"
+    )
 
 
 def statement_vocabulary_terms(
@@ -1619,21 +1666,23 @@ class TypedStateReader:
         if basis is not None:
             predicates.append("basis=?")
             parameters.append(basis)
-        if current_claims_only or claim_predicates is not None:
-            selected = ""
-            if claim_predicates is not None:
-                if not claim_predicates:
-                    return ()
-                selected = " WHERE predicate IN (" + ",".join("?" for _ in claim_predicates) + ")"
-                parameters.extend(claim_predicates)
+        if claim_predicates is not None:
+            if not claim_predicates:
+                return ()
+            selected = " WHERE predicate IN (" + ",".join("?" for _ in claim_predicates) + ")"
+            parameters.extend(claim_predicates)
             predicates.append(
                 "(claim_identity,claim_artifact_digest) IN "
                 "(SELECT identity,artifact_digest FROM claims"
                 # Literal indexes also start with predicate; keep this read on
                 # its dedicated predicate seek, independent of planner ties.
-                + (" INDEXED BY claims_by_predicate" if claim_predicates is not None else "")
-                + selected
-                + ")"
+                " INDEXED BY claims_by_predicate" + selected + ")"
+            )
+        elif current_claims_only:
+            predicates.append(
+                "EXISTS (SELECT 1 FROM claims "
+                "WHERE identity=attestations.claim_identity "
+                "AND artifact_digest=attestations.claim_artifact_digest)"
             )
         rows = self.connection.execute(
             "SELECT path,envelope_digest,artifact_digest FROM attestations "

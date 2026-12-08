@@ -34,6 +34,7 @@ from cruxible_client.contracts.authoring.models import (
     PreflightResult,
     RepairAlternative,
     ResolvedTriggerCaptureContract,
+    SnapshotSelectionObservation,
     TriggerAuthoringPayload,
     WorkingSelectionObservation,
     build_preflight_certificate,
@@ -70,6 +71,7 @@ from cruxible_client.contracts.query.definitions import (
     query_definition_digest,
     query_definition_path,
 )
+from cruxible_client.contracts.repairs import HandEditRepair, RepairOperation
 from cruxible_client.contracts.subjects import parse_subject, subject_digest, subject_path
 from cruxible_client.contracts.triggers import (
     parse_trigger,
@@ -79,10 +81,13 @@ from cruxible_client.contracts.triggers import (
 from cruxible_core.authoring.lowering import (
     AuthoringLoweringError,
     LoweredAuthoring,
+    LoweringRequestRefusedError,
+    bounded_repair,
     lower_authoring,
     lowered_authority,
 )
 from cruxible_core.authoring.prepared_lowering import reuse_lowering
+from cruxible_core.errors import ChangeRefusedError, RequestRefusedError
 from cruxible_core.indexes.projection import AcceptedCoordinate, AcceptedProjectionCoordinate
 from cruxible_core.indexes.subject_identity import RecordedCreation, SubjectAssignmentAuthority
 from cruxible_core.indexes.typed_state import LIVE_SLOT_CLAIMS_SQL
@@ -105,6 +110,46 @@ class ComputedPreflight:
     lowered: LoweredAuthoring | None
     evaluated_tree: Mapping[str, bytes]
     evaluation: CandidateEvaluation | None
+    lowering_request_refusal: RequestRefusedError | None = None
+
+
+def _lowering_refusal_from_request_error(raised: RequestRefusedError) -> AuthoringLoweringError:
+    """Turn a typed lowering RequestRefusedError (such as slot binding) into a preflight refusal."""
+
+    code = raised.error_code
+    if isinstance(raised, LoweringRequestRefusedError):
+        offending_element = raised.offending_element
+    elif isinstance(raised.repair, HandEditRepair):
+        offending_element = raised.repair.hand_edit.target
+    else:
+        offending_element = "payload"
+    prefix = f"{code}: "
+    raw = str(raised)
+    message = raw.removeprefix(prefix) if raw.startswith(prefix) else raw
+    if isinstance(raised.repair, HandEditRepair):
+        repairs = (bounded_repair("hand_edit", raised.repair.hand_edit.required_change, None),)
+    elif isinstance(raised.repair, RepairOperation):
+        repairs = (
+            bounded_repair(
+                raised.repair.operation,
+                f"Run `{raised.repair.operation}` and try again.",
+                dict(raised.repair.arguments) or None,
+            ),
+        )
+    else:
+        repairs = (
+            bounded_repair(
+                "revise_payload",
+                "Revise the element the message names and compile again.",
+                None,
+            ),
+        )
+    return AuthoringLoweringError(
+        code=code,
+        offending_element=offending_element,
+        message=message,
+        repairs=repairs,
+    )
 
 
 _log = structlog.get_logger("cruxible.authoring.preflight")
@@ -688,6 +733,23 @@ def _compiler_diagnostic(
     elif field is not None and artifact_path is not None and artifact_path == singular_claim_path:
         offending = f"statement.{field}"
         owner = {"artifact_path": artifact_path}
+    if item.code == "cruxible.claim.rebind_unmatched":
+        return _diagnostic(
+            code=item.code,
+            stage="proposal_evaluation",
+            offending_element=offending,
+            message=item.message,
+            repairs=(
+                _repair(
+                    "replace_evidence",
+                    "Re-bind onto evidence with the same role, origin, and CaptureContract "
+                    "(the same file, snapshot source, or Capture contract). To switch between "
+                    "a workspace file and a snapshot (or another source), use "
+                    "tx.update(..., cite=...) or set/add on the new evidence, or retire the Claim.",
+                    {"offending_element": offending, **owner},
+                ),
+            ),
+        )
     return _diagnostic(
         code=item.code,
         stage="proposal_evaluation",
@@ -786,27 +848,58 @@ def _claim_surface_diagnostics(
     """Refusals knowable from one authored Claim's own surface, before any tree."""
 
     diagnostics: list[AuthoringDiagnostic] = []
-    if isinstance(payload.source, WorkingSelectionObservation):
-        count = payload.source.selector.observed_occurrence_count
-        if count > 1 and payload.source.selector.selected_occurrence is None:
-            diagnostics.append(
-                _diagnostic(
-                    code="cruxible.authoring.working_selection_ambiguous",
-                    stage="source_binding",
-                    offending_element=f"{prefix}source.selector.selected_occurrence",
-                    message=(
-                        "The working-source anchor occurred more than once and the "
-                        f"client did not select one of the {count} occurrences."
-                    ),
-                    repairs=(
-                        _repair(
-                            "select_occurrence",
-                            "Select one 1-based occurrence of the working-source anchor.",
-                            {"minimum": 1, "maximum": count},
+    sources: list[tuple[str, object]] = [(f"{prefix}source", payload.source)]
+    sources.extend(
+        (f"{prefix}additional_sources[{index}]", extra)
+        for index, extra in enumerate(payload.additional_sources)
+    )
+    for source_path_label, source_item in sources:
+        if isinstance(source_item, WorkingSelectionObservation):
+            count = source_item.selector.observed_occurrence_count
+            if count > 1 and source_item.selector.selected_occurrence is None:
+                diagnostics.append(
+                    _diagnostic(
+                        code="cruxible.authoring.working_selection_ambiguous",
+                        stage="source_binding",
+                        offending_element=f"{source_path_label}.selector.selected_occurrence",
+                        message=(
+                            "The working-source anchor occurred more than once and the "
+                            f"client did not select one of the {count} occurrences."
                         ),
-                    ),
+                        repairs=(
+                            _repair(
+                                "select_occurrence",
+                                "Select one 1-based occurrence of the working-source anchor.",
+                                {"minimum": 1, "maximum": count},
+                            ),
+                        ),
+                    )
                 )
-            )
+        elif isinstance(source_item, SnapshotSelectionObservation):
+            snap_count = source_item.selector.observed_occurrence_count
+            if (
+                snap_count is not None
+                and snap_count > 1
+                and source_item.selector.selected_occurrence is None
+            ):
+                diagnostics.append(
+                    _diagnostic(
+                        code="cruxible.authoring.working_selection_ambiguous",
+                        stage="source_binding",
+                        offending_element=f"{source_path_label}.selector.selected_occurrence",
+                        message=(
+                            "The snapshot anchor occurred more than once and the "
+                            f"client did not select one of the {snap_count} occurrences."
+                        ),
+                        repairs=(
+                            _repair(
+                                "select_occurrence",
+                                "Select one 1-based occurrence of the snapshot anchor.",
+                                {"minimum": 1, "maximum": snap_count},
+                            ),
+                        ),
+                    )
+                )
     return tuple(diagnostics)
 
 
@@ -846,7 +939,15 @@ def _projected_record_entries(payload: AuthoringPayload) -> int:
     """Project the record entries this intent writes, before anything is lowered."""
 
     if isinstance(payload, ChangeSetAuthoringPayload):
-        return sum(_member_record_entries(member) for member in payload.members)
+        total = 0
+        succession_dependents: set[str] = set()
+        for member in payload.members:
+            if isinstance(member, ClaimTypeSuccessionMember):
+                total += 1
+                succession_dependents.update(dep.identity.qualified for dep in member.dependents)
+            else:
+                total += _member_record_entries(member)
+        return total + len(succession_dependents)
     return 1
 
 
@@ -979,6 +1080,7 @@ def compute_preflight(
     proposal_ref_oid = service.transport.read_proposal_ref(proposal_ref)
     lowered: LoweredAuthoring | None = None
     evaluation: CandidateEvaluation | None = None
+    lowering_request_refusal: RequestRefusedError | None = None
     evaluated_tree: Mapping[str, bytes] = current_tree
     resolved_payload: object
 
@@ -1202,6 +1304,34 @@ def compute_preflight(
                         for item in evaluation.diagnostics
                     )
                 resolved_payload = lowered.resolved_authoring
+        except RequestRefusedError as raised:
+            if isinstance(raised, ChangeRefusedError):
+                raise
+            lowering_request_refusal = raised
+            refusal = _lowering_refusal_from_request_error(raised)
+            diagnostics.append(
+                _diagnostic(
+                    code=refusal.code,
+                    stage="lowering",
+                    offending_element=refusal.offending_element,
+                    message=refusal.message,
+                    repairs=refusal.repairs,
+                )
+            )
+            blocked.append(
+                BlockedCheck(
+                    check="proposal_evaluation",
+                    blocked_by=(refusal.code,),
+                    reason="Artifact lowering must succeed before semantic laws can evaluate it.",
+                )
+            )
+            resolved_payload = {
+                "lowering_refusal": {
+                    "code": refusal.code,
+                    "offending_element": refusal.offending_element,
+                },
+                "semantic_identity": intent.semantic_identity,
+            }
         except ValueError as raised:
             if isinstance(raised, AuthoringLoweringError):
                 refusal = raised
@@ -1407,6 +1537,7 @@ def compute_preflight(
         lowered=lowered,
         evaluated_tree=evaluated_tree,
         evaluation=evaluation,
+        lowering_request_refusal=lowering_request_refusal,
     )
 
 

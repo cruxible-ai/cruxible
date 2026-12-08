@@ -31,11 +31,17 @@ from typing import Annotated, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from cruxible_client.contracts._read_limits import (
+    DUPLICATES_AUDIT_DEFAULT_LIMIT as _DUPLICATES_AUDIT_DEFAULT_LIMIT,
+)
+from cruxible_client.contracts._read_limits import (
+    DUPLICATES_AUDIT_MAX_LIMIT as _DUPLICATES_AUDIT_MAX_LIMIT,
+)
 from cruxible_client.contracts.canonical_forms import CanonicalTransform
 from cruxible_client.contracts.subject_kinds import SubjectKeyPart
 
-DUPLICATES_AUDIT_DEFAULT_LIMIT: Final = 25
-DUPLICATES_AUDIT_MAX_LIMIT: Final = 200
+DUPLICATES_AUDIT_DEFAULT_LIMIT: Final = _DUPLICATES_AUDIT_DEFAULT_LIMIT
+DUPLICATES_AUDIT_MAX_LIMIT: Final = _DUPLICATES_AUDIT_MAX_LIMIT
 #: Rows (Subjects, aliases, distinct_from relations, key Claims and values) one audit reads
 #: at most, applied in each SQL read with one overflow sentinel; past it the
 #: answer says it is partial (``budget_exhausted``) rather than silently narrowing.

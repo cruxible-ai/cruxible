@@ -16,10 +16,13 @@ from cruxible_client.contracts import floor as floor_contracts
 from cruxible_client.contracts import floor_inventory
 from cruxible_client.contracts.floor import (
     FloorEntry,
+    build_floor_checksums,
     build_floor_manifest,
     check_floor_paths,
     content_digest,
+    floor_checksums_digest,
     floor_manifest_digest,
+    render_floor_checksums,
     render_floor_manifest,
 )
 from cruxible_client.contracts.floor_inventory import (
@@ -41,14 +44,18 @@ Row = tuple[str, int, int]
 _DIRECTORIES = ("current/k", "current/kind", "current/kä", "changes", "ontology/kinds", "")
 
 
-def _reference(files: Mapping[str, Row], generation: int) -> floor_contracts.FloorManifest:
-    return build_floor_manifest(
+def _reference(
+    files: Mapping[str, Row], generation: int
+) -> tuple[floor_contracts.FloorManifest, floor_contracts.FloorChecksums]:
+    checksums = build_floor_checksums(dict(files), generation=generation)
+    manifest = build_floor_manifest(
         renderer=TEST_RENDERER,
         coordinate=COORDINATE,
         generation=generation,
         notes_digest=TEST_NOTES,
-        files=dict(files),
+        files=checksums,
     )
+    return manifest, checksums
 
 
 def _state(inventory: FloorInventory, generation: int) -> Any:
@@ -62,16 +69,20 @@ def _state(inventory: FloorInventory, generation: int) -> Any:
 
 
 def _assert_same(inventory: FloorInventory, files: Mapping[str, Row], generation: int) -> None:
-    """The carried manifest equals the reference build in model, bytes and both digests."""
+    """The carried manifest + checksums equal the reference build in models, bytes and digests."""
 
-    reference = _reference(files, generation)
+    reference, ref_checksums = _reference(files, generation)
     state = _state(inventory, generation)
-    assert inventory.entries() == reference.files
-    assert list(inventory) == [item.path for item in reference.files]
-    assert len(inventory) == len(reference.files)
-    assert inventory.floor_digest == reference.floor_digest
+    assert inventory.entries() == ref_checksums.files
+    assert list(inventory) == [item.path for item in ref_checksums.files]
+    assert len(inventory) == len(ref_checksums.files) == reference.file_count
+    assert inventory.floor_digest == reference.floor_digest == ref_checksums.floor_digest
+    assert state.checksums == ref_checksums
+    assert state.checksums_content == render_floor_checksums(ref_checksums)
+    assert state.checksums_digest == floor_checksums_digest(ref_checksums)
     assert state.manifest == reference
     assert state.content == render_floor_manifest(reference)
+    assert len(state.content) < 1024
     assert state.digest == floor_manifest_digest(reference)
     for path, (digest, size, changed) in files.items():
         assert inventory.get(path) == FloorEntry(
@@ -153,11 +164,13 @@ def test_any_sequence_of_patches_matches_the_reference_build(seed: int) -> None:
         # A file where a directory is, and a directory where a file is.
         (("current/k/a.yaml",), ("current/k",), ()),
         (("current/k",), ("current/K/a.yaml",), ()),
-        # The client's own files, their directories and anything under the manifest.
+        # The client's own files, their directories and anything under manifest/checksums.
         ((), ("sources",), ()),
         ((), ("Projections",), ()),
         ((), ("manifest.json/x",), ()),
         ((), ("MANIFEST.JSON",), ()),
+        ((), ("checksums.json/x",), ()),
+        ((), ("CHECKSUMS.JSON",), ()),
         ((), ("../escape",), ()),
         ((), ("current/k/.floor-0123456789abcdef.tmp",), ()),
         # Two new paths that clash with each other.
@@ -236,10 +249,10 @@ def _measured_delta(tmp_path: Path, size: int, monkeypatch: pytest.MonkeyPatch) 
     )
     delta = floor_v5_delta(head, coordinate=COORDINATE, generation=2, base=(1, base))
     assert len(delta.files) + len(delta.tombstones) == 10
-    counts = {"safe_floor_path": 0, "floor_entries": 0, "manifest_renders": 0}
+    counts = {"safe_floor_path": 0, "floor_entries": 0, "checksums_renders": 0}
     safe = floor_contracts.safe_floor_path
     init = FloorEntry.__init__
-    render = floor_contracts.render_floor_manifest
+    render_checksums = floor_contracts.render_floor_checksums
 
     def counted_safe(value: str) -> str:
         counts["safe_floor_path"] += 1
@@ -249,29 +262,32 @@ def _measured_delta(tmp_path: Path, size: int, monkeypatch: pytest.MonkeyPatch) 
         counts["floor_entries"] += 1
         init(self, **data)
 
-    def counted_render(manifest: Any) -> bytes:
-        counts["manifest_renders"] += len(manifest.files)
-        return render(manifest)
+    def counted_render(checksums: Any) -> bytes:
+        counts["checksums_renders"] += len(checksums.files)
+        return render_checksums(checksums)
 
     with monkeypatch.context() as patch:
         patch.setattr(floor_contracts, "safe_floor_path", counted_safe)
         patch.setattr(FloorEntry, "__init__", counted_init)
-        patch.setattr(floor_inventory, "render_floor_manifest", counted_render)
+        patch.setattr(floor_inventory, "render_floor_checksums", counted_render)
         # The floor the apply reads back is the one the last apply wrote: found, not parsed.
         manifest = read_floor_manifest(directory)
         assert manifest is not None and manifest.generation == 1
         result = apply_floor_delta(directory, delta)
     assert result.status == "applied", result
     assert result.file_count == size
-    on_disk = (directory / "manifest.json").read_bytes()
-    reference = _reference(
+    on_disk_manifest = (directory / "manifest.json").read_bytes()
+    on_disk_checksums = (directory / "checksums.json").read_bytes()
+    assert len(on_disk_manifest) < 1024
+    reference, ref_checksums = _reference(
         {
             path: (content_digest(content), len(content), changed)
             for path, (content, changed) in head.items()
         },
         2,
     )
-    assert on_disk == render_floor_manifest(reference)
+    assert on_disk_manifest == render_floor_manifest(reference)
+    assert on_disk_checksums == render_floor_checksums(ref_checksums)
     assert result.manifest_digest == floor_manifest_digest(reference)
     assert result.floor_digest == reference.floor_digest
     return counts
@@ -288,5 +304,5 @@ def test_a_delta_validates_and_builds_only_its_own_paths(
     # The delta's paths, validated by the delta (files and tombstones) and the patch.
     assert small["safe_floor_path"] <= 4 * 10, small
     assert small["floor_entries"] <= 10, small
-    # Only the empty header is rendered through the model.
-    assert small["manifest_renders"] == 0, small
+    # Only the empty checksums template is rendered through the model.
+    assert small["checksums_renders"] == 0, small

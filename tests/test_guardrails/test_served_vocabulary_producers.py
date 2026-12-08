@@ -116,7 +116,6 @@ INTERNAL_FAILURE_WITHOUT_PRODUCTION_PRODUCER = frozenset(
         # operation does not declare (provider_outcomes.map_operation_refusal).
         "undeclared_refusal",
         "unknown_run_context_field",
-        "lock_mismatch",
         "lock_missing_hash",
         "lock_ambiguous_fork",
         "index_not_pinned",
@@ -128,7 +127,6 @@ INTERNAL_FAILURE_WITHOUT_PRODUCTION_PRODUCER = frozenset(
 OPERATIONAL_FAILURE_WITHOUT_PRODUCTION_PRODUCER = frozenset(
     {
         "journal_read_failed",
-        "unresolvable_source",
         "air_gapped_cache_miss",
         "network_disabled",
         "cache_permissions",

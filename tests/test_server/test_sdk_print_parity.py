@@ -31,7 +31,7 @@ def _cli(http: TestClient, instance_id: str, monkeypatch: pytest.MonkeyPatch, *a
     monkeypatch.setattr("cruxible_core.cli.commands._common._get_client", lambda: transport)
     result = CliRunner().invoke(
         cli,
-        ["--server-url", "http://cruxible", "--instance-id", instance_id, *args, "--full-ids"],
+        ["--server-url", "http://cruxible", "--instance-id", instance_id, *args],
     )
     assert result.exit_code == 0, result.output
     return result.stdout
@@ -53,14 +53,23 @@ _SURFACE_PREFIXES = ("  repair: ", "  or: ", "next: ")
 _INSTANT = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)")
 
 
-def _same_text(cli_text: str, sdk_text: str, *, instants: bool = False) -> None:
+def _same_text(
+    cli_text: str,
+    sdk_text: str,
+    *,
+    instants: bool = False,
+    digests: tuple[str, ...] = (),
+) -> None:
     """Line for line the same, but for the calls each surface spells its own way.
 
     A repair or next-call line names the same step as a CLI command on the CLI
     and an SDK call on the SDK (the daemon renders it for its caller). With
     ``instants``, the read instant each request was evaluated at is masked: two
-    requests are two instants, so a why answer stamps different ones.
+    requests are two instants, so a why answer stamps different ones. Both
+    surfaces already emit 12-hex Claim handles; only non-Claim OIDs/proposals
+    are shortened on the CLI via ``short_handles``.
     """
+    from cruxible_core.cli.handles import short_handles
 
     cli_lines, sdk_lines = cli_text.rstrip("\n").splitlines(), sdk_text.splitlines()
     assert len(cli_lines) == len(sdk_lines), (cli_lines, sdk_lines)
@@ -73,7 +82,7 @@ def _same_text(cli_text: str, sdk_text: str, *, instants: bool = False) -> None:
             continue
         if instants:
             cli_line, sdk_line = _INSTANT.sub("<t>", cli_line), _INSTANT.sub("<t>", sdk_line)
-        assert sdk_line == cli_line
+        assert short_handles(sdk_line, digests) == cli_line
 
 
 def test_a_next_page_prints_what_cruxible_next_prints(
@@ -170,7 +179,7 @@ def test_a_reviewed_proposal_prints_what_cruxible_proposal_review_prints(
 
     cli_text = _cli(http, instance_id, monkeypatch, "proposal", "review", proposal_id)
 
-    _same_text(cli_text, str(reviewed))
+    _same_text(cli_text, str(reviewed), digests=(proposal_id,))
     assert "  set dev.item/a state: done -> open  [" in cli_text
     # A revision cites what it adds, not the earlier revisions' evidence.
     assert "It is done now." not in cli_text

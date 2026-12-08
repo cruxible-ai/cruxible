@@ -600,7 +600,7 @@ has tag `cruxible-provider-runtime-operational-config-v1` and these entries:
 | `provider_index_urls` | `[]` | Explicit allowed package indexes and download origins, in lookup order. Without these, an install by name and a transferred wheel resolve from PyPI, and a repository install must supply locked dependency wheels. |
 | `workspace_allowed_roots` | `[]` | Canonical absolute roots that widen `workspace.file` beyond an attached workspace; these are daemon-local authority and never come from an environment variable. The daemon state root, its trust, custody, Provider-secret, and instance substrate stay refused inside any allowed root. |
 | `upload_root` | `null` | A daemon-owned directory where evidence uploads are staged; it must not overlap the state, registry, instance or trust directories. Unset, uploads are refused as not configured. |
-| `upload_max_bytes` | `8388608` | The largest file one evidence upload may carry (at most 1 GiB). |
+| `upload_max_bytes` | `16777216` | The largest file one evidence upload may carry (at most 1 GiB). |
 | `upload_session_seconds` | `3600.0` | How long an upload session stays open before it expires. |
 | `upload_max_open_sessions` | `8` | Open upload sessions one instance may hold at once. |
 
@@ -770,9 +770,12 @@ with `--claude`, or to `DIR/<name>/` with `--dir`. A folder that already holds
 the same files is reported `unchanged`. A folder with other content is
 `skipped` and the command exits 1, unless `--force` replaces the folder whole,
 so no file of another release survives. `--dry-run` reports the outcomes and
-writes nothing. `--json` prints the package version, the target directory and
-each skill's path, outcome and digest (`sha256:` over every file's path and
-digest). Like `mcp`, it reads no root options or remembered context.
+writes nothing. `--json` prints the package version, the target directory, the
+bundled offline Markdown docs directory (`docs_dir`), the Python SDK reference
+path (`sdk_doc`), and each skill's path, outcome and digest (`sha256:` over
+every file's path and digest). Human output also prints `docs: <path>` and
+`sdk doc: <path>` for local `rg`/`grep`. Like `mcp`, it reads no root options
+or remembered context.
 
 ## hook
 
@@ -874,8 +877,8 @@ workspace gets an atomic `.cruxible/coverage.json` v2 write containing exactly
 one transport, the instance ID, and the fixed floor profile; bearer credentials
 and secrets are never inputs to that writer. A differing config is refused
 unless `--replace` is explicit. Because the binding may carry a local socket,
-the writer adds `.cruxible/coverage.json` and the derived world stub
-`.cruxible/world.pyi` to this repository's machine-local `.git/info/exclude`
+the writer adds `.cruxible/coverage.json` and the derived schema stub
+`.cruxible/schema.py` to this repository's machine-local `.git/info/exclude`
 rather than changing a shared ignore file.
 
 Daemon floor delivery is on by default when a local workspace is registered.
@@ -2980,6 +2983,8 @@ PRD-c1… rollout-healthy procedure_unit satisfied run=RUN-3f…
 ## line
 
 ~~~text
+cruxible line list [--limit N] [--cursor CURSOR] [--at OID] [--evaluation-time TS]
+  [--full-ids] [--json]
 cruxible line enable [LINE]... [--runbook RUNBOOK] [--dry-run|--commit] [--at OID] [--yes]
   [--json]
 cruxible line disable LINE [--dry-run|--commit] [--at OID] [--yes] [--json]
@@ -4273,7 +4278,7 @@ Audit reads do not create qualifying consumption touches or change governed
 state. Follow `next_cursor` only while its accepted coordinate, evaluation time,
 scope, and operational input head remain unchanged.
 
-## set, add, retire, rebind and write
+## set, add, retire, rebind, repin and write
 
 ~~~text
 cruxible set SUBJECT FIELD (VALUE | --none) --because TEXT
@@ -4292,11 +4297,27 @@ cruxible retire TARGET [FIELD [VALUE]] --because TEXT
   [--dry-run] [--no-accept] [--at GIT_OID] [--json]
 cruxible rebind CLAIM (--file FILE#ANCHOR | --section FILE#Heading/Path | --capture CAP) --because TEXT
   [--citation HEX] [--workspace-root DIR] [--dry-run] [--no-accept] [--at GIT_OID] [--json]
+cruxible repin [TARGET...] [--all-unchanged] [--from-upstream REF] [--allow-value-changed] --because TEXT
+  [--dry-run] [--no-accept] [--at GIT_OID] [--full-ids] [--json]
 cruxible write FILE [--because TEXT] [--based-on CLAIM_ID]... [--workspace-root DIR]
   [--dry-run] [--no-accept] [--at GIT_OID] [--json]
 cruxible write --example
 cruxible write --schema
 ~~~
+
+`repin` updates stale `based-on` pins onto current upstream versions in one
+atomic closure (up to 500 Claim revisions) without restating values,
+re-specifying evidence, manufacturing re-observations, or re-binding citations.
+`TARGET` accepts Claim IDs (`CLM-...`), `kind/id#field` slots, or whole Subject
+refs. `--all-unchanged` repins only proven meaning-preserving upstream changes
+(same canonical value and unchanged enum member description, ordered enum rank,
+role, qualifier, and effective interval); `--from-upstream REF` selects stale
+dependents of one upstream Claim. Any semantic or value change classifies as
+`value_changed` and requires `--allow-value-changed` with unambiguous Claim
+targets (never whole-Subject expansion, `--all-unchanged`, or
+`--from-upstream`). Retired, contested, non-supported, or historically
+unverified upstreams are always refused, and Claims with stale, drifted,
+contested, or version-bound-only evidence are left untouched.
 
 `set` and `add` take `--section FILE#Heading/Path` to cite a section (with
 `--own-words` when its text is yours), as `rebind` and `claim attest` do. With
@@ -4639,7 +4660,7 @@ top-level headings; an uncatalogued file `cruxible.doc.file_not_catalogued`.
 ## get
 
 ~~~text
-cruxible get REF [--detail summary|evidence|why|history|incoming|pairs|runs|backlinks|notes|proof|proof-full|body]
+cruxible get REF [--detail summary|evidence|why|history|incoming|dependents|pairs|runs|backlinks|notes|proof|proof-full|body]
   [--range START:END] [--output FILE] [--limit N] [--cursor C] [--field FIELD]
   [--at GIT_OID] [--evaluation-time TS] [--json]
 ~~~
@@ -5018,25 +5039,26 @@ baseline to the new head; `next` names a file behind accepted state as
 cruxible stub [--out PATH]
 ~~~
 
-Writes a `.pyi` typing this instance's accepted vocabulary -- its Subject
-kinds, every predicate, and each enum member a literal schema names -- so an
-editor and a model complete the real vocabulary instead of `Any`. Subjects are
-typed by kind (`world.<kind>["<id>"]`, iteration, `in`), never one attribute
-per Subject, so the stub depends on the vocabulary alone: it does not grow with
-the data and changes only when a ClaimType does. Without `--out` the stub goes
-to standard output.
+Writes a compact runnable `schema.py` Python module typing this instance's accepted
+vocabulary -- plain `Subject` subclasses, `*Patch` `TypedDict`s for partial `tx.update`
+calls, and `*Row` `TypedDict`s for pipeline reducers, covering each Subject kind,
+predicate, and enum literal (distinct from the low-level World `.pyi` stub used with
+`cx.world()`). Kinds are typed at the schema level, never one attribute per Subject,
+so the generated module depends on the vocabulary alone: it does not grow with the
+data and changes only when a SubjectKind or ClaimType does. Without `--out` the
+module source goes to standard output.
 
 The stub names in a header comment the digest of the vocabulary it types, and
 is byte-identical for that vocabulary, so a regenerated stub shows the
 vocabulary movement as an ordinary diff. It carries no authority: the SDK still
 refuses a world whose orientation has moved.
 
-The workspace keeps one at `.cruxible/world.pyi`, beside the floor. `cruxible
+The workspace keeps one at `.cruxible/schema.py`, beside the floor. `cruxible
 init` and `workspace attach` write it the first time; with floor delivery on,
 the daemon keeps it current as part of each floor refresh, re-rendering it only
 when an accepted generation changed the vocabulary (it reads only the change
 records since the generation it last checked, and writes the file only when its
-bytes differ). With delivery off, `cruxible stub --out .cruxible/world.pyi` is
+bytes differ). With delivery off, `cruxible stub --out .cruxible/schema.py` is
 the refresh. `cruxible python --check` keeps its own per-instance copy and needs
 neither.
 
@@ -5057,7 +5079,7 @@ or worktree and with nothing installed into that project's environment.
 script go after SCRIPT, and the exit status is the script's. It is how an agent
 in any repository (Go, Rust, TypeScript, or Python with an unrelated virtual
 environment) uses the typed SDK, the primary authoring surface whenever it can
-run code, with `.cruxible/world.pyi` typing the vocabulary.
+run code, with `.cruxible/schema.py` typing the vocabulary.
 
 The connection this command resolved reaches the script through its
 environment: the daemon (`--server-url` / `--server-socket`, as
@@ -5073,19 +5095,16 @@ cruxible --env-file ~/keys/reviewer/cruxible.env python triage.py --limit 20
 ~~~
 
 `--check` type-checks instead of running, with pyright, against this
-instance's world stub. No pyright configuration is needed: the stub is put on
-the checker's path as the module `world`, the way `cruxible stub` documents
+instance's schema stub. No pyright configuration is needed: the stub is put on
+the checker's path as the module `schema`, the way `cruxible stub` documents
 importing it.
 
 ~~~python
-from typing import TYPE_CHECKING, cast
 from cruxible_client import Cruxible
-
-if TYPE_CHECKING:
-    from world import World
+from schema import WorkItem
 
 with Cruxible.connect() as cx:
-    w = cast("World", cx.world())
+    item = cx.get(WorkItem, "wi-1")
 ~~~
 
 A misspelled kind, field or enum member prints one line per diagnostic
@@ -5096,7 +5115,7 @@ and whether it was `reused`, `revalidated` or `rendered`. pyright is found on
 `cruxible.python.pyright_unavailable` (repair: `uv tool install pyright`).
 
 The stub is cached per instance in the per-user Cruxible directory (beside the
-CLI context file: `~/.cruxible/stubs/<instance>/world.pyi`, or beside
+CLI context file: `~/.cruxible/stubs/<instance>/schema.py`, or beside
 `CRUXIBLE_CLI_CONTEXT_PATH`), so every checkout and worktree shares one. Each
 check reads the accepted head; an unchanged head reuses the stub with no other
 read, a moved head re-reads only the vocabulary listing, and the stub is
@@ -5132,7 +5151,7 @@ cruxible floor delivery STATE [--instance-id ID] [--json]
 
 The floor has one writer. A local daemon with a registered workspace and
 delivery on writes it after every accepted generation (the `floor-refresh`
-Trigger), together with the world stub `.cruxible/world.pyi` when that
+Trigger), together with the schema stub `.cruxible/schema.py` when that
 generation changed the vocabulary (see [stub](#stub)), and `floor export` over its socket only asks it to deliver now; over
 TCP the export refuses, naming `floor delivery off` as the way to write from the
 client. Everywhere else `floor export` is the pull. `floor delivery` (local
@@ -5180,11 +5199,13 @@ audit path.
 | `ontology/queries/INDEX` | One line per live QueryDefinition: name, parameters (`name:type`, `?` optional), result shape and cardinality, description, owner. |
 | `ontology/lines/INDEX` | One line per live Line: Procedure, `max_authority`, the trigger input and event it accepts, the live Triggers aimed at it, and the live Mandates on its Procedure (grant, validity window, `suspended`). Enablement is operational: `orient --section lines`. |
 | `ontology/kits/INDEX` | One line per installed kit, from its receipt: version, owned prefixes, the generation it was installed and last changed, live owned definitions, kept divergences, definitions edited locally (`(retired)`, `(missing)` marked), owned definitions retired, bundled providers. Whether a newer release exists is not accepted state: `cruxible kit status`. |
+| `changes/INDEX` | Newest-first bounded index of the last 25 accepted generations, one tab-separated line each: generation, timestamp, actor, human-readable touched refs (`kind/id#field` and definition refs, bounded to 5 plus `(+k more)`), and rationale. |
 | `changes/<seq>.json` | The accepted change that introduced a current Claim revision or a current live definition revision: time, actor, the rationale of the admission that accepted it (the one `get` shows), and the refs it changed. |
 | `sources/INDEX` | Written by the client from `sources/LEDGER` and its own file catalog, outside the daemon manifest: one tab-separated line per evidence source (self-source Captures excluded; a Document is a source, cited or not, on the line of its name): source, CaptureContract(s), where it lives (the workspace path the catalog binds it to, `(missing)` when that file is gone; otherwise the ledger locator), citing-Claim count, the generation it last changed. |
 | `sources/LEDGER` | The same lines from accepted state alone, which holds no workspace paths: the locator is the Document of the source's name (`Document:<id>`); otherwise every distinct `coordinate/selector` type pair its Captures were taken at, sorted and comma-separated (a foreign source has none); or `-`. |
 | `projections/INDEX` | Written by the client from its own workspace bindings, outside the daemon manifest: one line per workspace file bound to accepted state (Document body, evidence source, rendered block), its role, bound ref and the generation that ref last changed. A bound file that does not exist is a `workspace_binding_missing` row in `next`, not a line here. |
-| `manifest.json` | The coordinate, its generation, the renderer, and every file's digest and `changed_at`, bound into the floor digest. |
+| `manifest.json` | Compact root header (< 1 KB): the coordinate, its generation, the renderer, `file_count`, `notes_digest`, `checksums_digest`, and `floor_digest`. |
+| `checksums.json` | The byte-sorted per-file SHA-256 inventory and each file's `changed_at` generation, bound by `checksums_digest` and `floor_digest` in `manifest.json`. |
 | `subjects/`, `claim-types/`, `procedures/`, `coverage-manifest.json` | Only with `--with-discovery`: the discovery cards other tools read (they carry digests and addresses) and the export's coverage boundary. They need the whole accepted facts read, so they cost most of an export. |
 | `README.md` | This loop, for an agent that lands in the floor cold. |
 
@@ -5310,16 +5331,16 @@ observation no longer reports the floor as `missing` after a successful export:
   "tag": "playbill-coverage-workspace-config-v2",
   "floor_output": {
     "tag": "playbill-floor-output-v1",
-    "format": "playbill-floor-export-v6",
+    "format": "playbill-floor-export-v7",
     "include": ["discovery"]
   }
 }
 ~~~
 
 `include` is present only for a floor exported `--with-discovery`. A profile
-recorded at an older floor format (v2 or v5) is still read and refreshes to the
-current format; any other format or tag is refused until `floor export --force`
-rewrites it. `manifest.json` inventories and digests the
+recorded at an older floor format (v2, v5 or v6) is still read and refreshes to
+the current format; any other format or tag is refused until `floor export
+--force` rewrites it. `manifest.json` and `checksums.json` bind and digest the
 exact rendered bytes, so repeated exports at one accepted coordinate remain
 byte-identical.
 
@@ -5704,13 +5725,22 @@ without values, verdicts, cited text, reasons or definition fields. The text
 is the same from the SDK (`str()` of the summary) and in the `proposal
 approve` prompt.
 
-`--json` adds the stored fields grouped by kind: per exact claims-template
-group (Procedure digest, node and template index), shared fields once and the
-varying columns of the first five rows, revisions and retirements before
-creations, each row with its before/after values. Large field values are
-marked `truncated`; use `--detail --json` for the complete artifacts. MCP
-`cruxible_proposal_review` adds the groups with `groups=true`; HTTP includes
-them unless the request sets `groups: false`.
+`--json` emits a compact summary by default: counts, `candidate_digest`,
+governance requirements, definitions, `change_counts`, and `blast_radius`
+summary counts, leaving out the bulky `changes`, `groups`, and `blast_radius`
+root/dependent lists unless requested. Pass `--include-changes` (or
+`--changes-from N`), `--include-groups` (or `--summary-after` / `--summary-group`),
+`--include-blast-radius`, or `--expand changes|groups|blast-radius|all` to expand
+the sections you need. `--include-groups` adds the stored fields grouped by kind:
+per exact claims-template group (Procedure digest, node and template index),
+shared fields once and the varying columns of the first five rows, revisions and
+retirements before creations, each row with its before/after values. Large field
+values are marked `truncated`; use `--detail --json` for the complete artifacts.
+MCP `cruxible_proposal_review` adds the groups with `groups=true` and trims
+changes or blast-radius lists with `include_changes=false` /
+`include_blast_radius=false`; HTTP keeps full sections by default unless the
+request sets `groups: false`, `include_changes: false`, or
+`include_blast_radius: false`.
 
 `--summary-after` pages groups; `--summary-group` with `--rows-after` pages rows
 of one group. `--rows-limit` and `--groups-limit` default to five and allow at
@@ -5796,10 +5826,6 @@ trusted and could load another principal's settings. See the
 ## files
 
 ~~~text
-cruxible files add [NAME] PATH [--document-id ID --document-kind KIND --title TEXT
-  --scope SCOPE... [--media-type TYPE] [--required-tier TIER] [--public-uri URI]]
-  [--replace] [--root DIR] [--json]
-cruxible files remove NAME [--root DIR] [--json]
 cruxible files check [--catalog FILE] [--local-catalog FILE] [--root DIR]
   [--root-alias NAME=PATH]... [--json]
 cruxible files compile --output FILE [--catalog FILE] [--local-catalog FILE]
@@ -5809,36 +5835,10 @@ cruxible files propose --file NAME --name NAME [--bundle FILE]
   [--dry-run|--commit] [--at OID] [--json]
 ~~~
 
-The file catalog (`.cruxible/files.yaml` or `files.yaml`, plus an optional
-`.cruxible/files.local.yaml` overlay) names workspace files. A file can hold
-evidence, projection blocks or a whole Document. Every command discovers it the same way; `--catalog` names
-another. An entry needs only `name` and `locator` to be cited as evidence
-(`set --evidence-file`, `cx.file`), covered (`coverage resolve`) and watched by
-`next`. A write that cites a workspace file the catalog does not name
-catalogues it once the write is admitted (see [write](#set-add-retire-rebind-and-write)).
-Adding `document_id`, `document_kind`, `title`, `media_type` and
-`governance_scope` (all five together) makes it a Document that compiles and
-can be proposed. A Document entry's `links` (`{relation, target_identity}`,
-for example `guides` a ClaimType) are carried by every revision it compiles
-to; `cruxible link FILE --guides ClaimType:NAME` records them.
-
-`files add [NAME] PATH` writes that entry so nobody hand-writes the YAML: PATH
-(relative to the current directory) must be a file inside the workspace, and
-becomes the entry's workspace-relative `locator`. NAME is the stable handle
-the catalog maps to the file's current path; left out, it is derived from the
-path (`doc-` and the path), the handle a write citing the file would give it.
-A NAME that is not a valid catalog name refuses `name_invalid`, naming the
-allowed characters and the derived name as an example. `--document-id`,
-`--document-kind`, `--title` and `--scope` (repeatable) declare the Document;
-`--media-type` defaults from the file suffix (`.md` is `text/markdown`). The
-whole catalog is validated before the file is rewritten, so an existing NAME
-refuses `cruxible.files.catalog_edit_refused` (`entry_exists`) unless
-`--replace`, and a partial Document, a duplicate Document target or a
-malformed value refuses (`entry_invalid`) with the catalog model's reason;
-nothing is written on a refusal. The file is rewritten canonically (entries
-sorted, defaults omitted, comments not kept); it is created on the first
-`add`. `files remove NAME` drops one entry (the file goes with the last).
-Both edit only the catalog file: commit it with Git.
+`files` compiles, checks, and proposes governed `Document` files declared in
+`.cruxible/files.yaml` (or `files.yaml`, plus an optional `.cruxible/files.local.yaml`
+overlay). Source registration, snapshot ingestion, and `.cruxible/files.yaml`
+sync (`export`, `plan`, `apply`) live under [`source`](#source).
 
 Old `sources.yaml` and `sources.local.yaml` filenames refuse with
 `cruxible.files.catalog_rename_required`. Rename them to `files.yaml` and
@@ -5859,6 +5859,51 @@ envelope and facts.
 
 Use --json on operation commands for machine-readable output. Run any command
 with --help for its exact options.
+
+## source
+
+~~~text
+cruxible source ingest PATH [--id SOURCE_ID] [--label NAME] [--media-type TYPE]
+  [--replace] [--because TEXT] [--dry-run] [--no-accept] [--json]
+cruxible source add [--id SOURCE_ID] [PATH ...] [--root NAME] [--uri URL --provider NAME]
+  [--media-type TYPE] [--document-id ID] [--replace] [--because TEXT]
+  [--workspace-root DIR] [--dry-run] [--no-accept] [--json]
+cruxible source remove SOURCE_ID [--because TEXT] [--dry-run] [--no-accept] [--json]
+cruxible source list [--class workspace|remote|snapshot] [--root NAME] [--path PATH]
+  [--include-retired] [--limit N] [--cursor TOKEN] [--at OID] [--json]
+cruxible source show SOURCE_ID [--detail summary|history|proof] [--at OID] [--json]
+cruxible source export [FILE] [--workspace-root DIR] [--force] [--json]
+cruxible source plan [FILE] [--workspace-root DIR] [--json]
+cruxible source apply [FILE] [--workspace-root DIR] [--because TEXT]
+  [--dry-run] [--no-accept] [--json]
+~~~
+
+Manage governed `SourceRegistration` artifacts (`sources/<source_id>.json`) in
+the accepted ledger. Sources come in three classes: `workspace` (repo-relative
+paths under a logical `root`, default `"default"`), `remote` (external URIs
+backed by a Provider), and `snapshot` (immutable CAS-backed external files up
+to 16 MiB, UTF-8 or binary).
+
+`source ingest PATH` uploads a local file into the universal CAS and registers
+a `snapshot` source (deriving a content-addressed `source_id` unless `--id`
+names a reusable slot; `--replace` advances an existing slot and triggers
+incremental `citation_drifted` checks only on citing Claims). `source add`
+registers a `workspace` or `remote` source; `source remove` retires a source
+without removing historical proofs. `source list` and `source show` read the
+governed source registry from the daemon.
+
+`source export`, `source plan`, and `source apply` maintain `.cruxible/files.yaml`
+(`format: cruxible-sources-v1`) as an optional Git-tracked declarative view of
+governed sources, analogous to `vocabulary export|plan|apply`. `source apply`
+also imports legacy `catalog_kind: portable` `.cruxible/files.yaml` files in
+one governed change set. Machine-local root aliases live in gitignored
+`.cruxible/files.local.yaml` (`root_aliases: {name: /abs/path}`).
+
+Citing an external file in one step uses `--evidence-snapshot PATH[#ANCHOR|:LINES]`
+on `set`, `add`, or `rebind` (UTF-8 supports anchors, line ranges, `--snapshot-section`,
+and whole-file; binary snapshots support whole-file only). `--evidence-file`
+stays strictly workspace-scoped and never silently promotes external paths to
+snapshots.
 
 ## compiler
 
@@ -5917,3 +5962,35 @@ retains its genesis compiler; inspection reports the active compiler from
 accepted history. Unsupported transitions and downgrades are refused. Artifact
 format migrations are separate work. See [Upgrading](upgrading.md) for the
 whole flow, from installing a release to activating a compiler upgrade.
+
+## secret
+
+~~~text
+cruxible secret set REALM/NAME [--epoch EPOCH] [--from-stdin | --from-file PATH | --from-env VAR]
+  [--state-root DIR] [--json]
+cruxible secret list [--realm REALM] [--state-root DIR] [--json]
+cruxible secret remove REALM/NAME [--epoch EPOCH] [--state-root DIR] [--json]
+~~~
+
+Manage local operator-custody Provider secrets under
+`<state-root>/daemon/provider-secrets/` (defaults to `CRUXIBLE_STATE_ROOT` or
+`~/.cruxible`). These commands act strictly on local disk without talking to a
+daemon or requiring a workspace; no HTTP route, MCP tool, or SDK method exposes
+secret custody.
+
+`cruxible secret set REALM/NAME` stores a credential epoch (auto-incrementing
+`1`, `2`, ... when `--epoch` is omitted) and marks it active. Material is read
+from a hidden interactive prompt by default, or from `--from-stdin`,
+`--from-file`, or `--from-env`; values are never accepted as positional
+arguments or flags and never echoed back. Rotating a secret writes a new active
+epoch and takes effect on the next Provider run without changing governed Lines
+or demoting `settle` Mandates.
+
+`cruxible secret list` prints only non-secret metadata (`REALM/NAME`, epoch,
+active marker, and `binding_identity_digest`). `cruxible secret remove` removes
+one epoch (`--epoch`) or all epochs of `REALM/NAME`, updating the active pointer
+and pruning empty directories.
+
+Bind a Provider operation's declared secret slot to a logical `REALM/NAME`
+reference in a Line (`secrets` in `LineInput` / `ChangeSetDraft.line()`) or on a
+direct run (`cruxible procedure run --secret SLOT.SECRET_SLOT=REALM/NAME`).

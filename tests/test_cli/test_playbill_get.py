@@ -948,3 +948,87 @@ def test_a_stale_claim_card_says_when_its_evidence_was_erased(
     # The one evidence read is pinned to the generation and time the card answered at.
     follow = stub.requests[1]
     assert (follow.detail, follow.at, follow.evaluation_time) == ("evidence", "1" * 12, WHEN)
+
+
+def test_cli_get_subject_field_ref_across_details(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``cruxible get kind/id#field`` works for summary, why, history, and dependents."""
+
+    from cruxible_client.contracts.write import WriteRequest
+    from cruxible_core.service.authoring.write_verbs import service_playbill_write
+    from cruxible_core.service.discovery.get import service_playbill_get
+    from cruxible_core.storage.cas import BodyAccessContext
+    from tests.core_support._write_support import KIND, caller, seed_write_surface
+
+    (tmp_path / "state").mkdir()
+    instance, _ = seed_write_surface(tmp_path / "state")
+    access = BodyAccessContext(principal_id="cli-test", can_read_body=True)
+    p1 = f"{KIND}/p1"
+    dep = f"{KIND}/dep-1"
+
+    service_playbill_write(
+        instance,
+        request=WriteRequest.model_validate(
+            {
+                "because": "Seed premise and dependent.",
+                "changes": [
+                    {"op": "set", "subject": p1, "field": "status", "value": "ready"},
+                    {"op": "set", "subject": p1, "field": "title", "value": "Premise one"},
+                    {
+                        "op": "set",
+                        "subject": dep,
+                        "field": "status",
+                        "value": "ready",
+                        "based_on": [f"{p1}#status"],
+                    },
+                ],
+            }
+        ),
+        caller=caller(),
+    )
+
+    class _ServiceClient:
+        def get(self, instance_id: str, *, request: GetRequest) -> GetResult:
+            assert instance_id == "inst_get"
+            return service_playbill_get(instance, request=request, access=access)
+
+    monkeypatch.setattr("cruxible_core.cli.commands._common._get_client", lambda: _ServiceClient())
+    runner = CliRunner()
+
+    summary = runner.invoke(cli, [*PREFIX, "get", f"{p1}#status"])
+    assert summary.exit_code == 0, summary.output
+    assert f"{p1}#status  (live)" in summary.output
+    assert "status  ready" in summary.output
+    assert "Premise one" not in summary.output
+
+    empty_summary = runner.invoke(cli, [*PREFIX, "get", f"{dep}#title"])
+    assert empty_summary.exit_code == 0, empty_summary.output
+    assert f"{dep}#title  (live)" in empty_summary.output
+    assert "title  (no live value)" in empty_summary.output
+
+    deps = runner.invoke(cli, [*PREFIX, "get", f"{p1}#status", "--detail", "dependents"])
+    assert deps.exit_code == 0, deps.output
+    assert "blast radius: 1 downstream Claim" in deps.output
+    assert dep in deps.output
+
+    no_deps = runner.invoke(cli, [*PREFIX, "get", f"{p1}#title", "--detail", "dependents"])
+    assert no_deps.exit_code == 0, no_deps.output
+    assert "(no live Claims depend on this field)" in no_deps.output
+
+    hist = runner.invoke(cli, [*PREFIX, "get", f"{p1}#status", "--detail", "history"])
+    assert hist.exit_code == 0, hist.output
+    assert "status" in hist.output
+    assert "ready" in hist.output
+
+    why = runner.invoke(cli, [*PREFIX, "get", f"{p1}#status", "--detail", "why"])
+    assert why.exit_code == 0, why.output
+    assert "verdict" in why.output
+
+    unknown = runner.invoke(cli, [*PREFIX, "get", f"{p1}#statuz"])
+    assert unknown.exit_code != 0
+    assert "cruxible.get.unknown_field" in unknown.output
+
+    malformed = runner.invoke(cli, [*PREFIX, "get", f"{p1}#"])
+    assert malformed.exit_code != 0
+    assert "cruxible.get.ref_malformed" in malformed.output

@@ -1,12 +1,21 @@
-"""The first typed lookup pays for one Subject at either instance size."""
+"""Typed Subject lookup and carried-section writes do O(1) request work across sizes."""
+
+from __future__ import annotations
 
 from pathlib import Path
+from typing import ClassVar
+from unittest.mock import patch
 
-from cruxible_client import Cruxible
+from cruxible_client import Cruxible, Subject
+from cruxible_client.authoring import doc_writes
 from tests.test_client.test_playbill_sdk_world import _WorldClient
 
 
-def test_first_world_lookup_does_the_same_request_work_at_20_and_2000_subjects(
+class Package(Subject):
+    kind: ClassVar[str] = "sec.package"
+
+
+def test_first_typed_lookup_does_the_same_request_work_at_20_and_2000_subjects(
     tmp_path: Path,
 ) -> None:
     measured = []
@@ -18,45 +27,44 @@ def test_first_world_lookup_does_the_same_request_work_at_20_and_2000_subjects(
         }
         workspace = tmp_path / str(size)
         workspace.mkdir()
-        cx = Cruxible._from_client(client, instance_id="inst_world", workspace=workspace)
-        world = cx.world()
+        cx = Cruxible._from_client(  # noqa: SLF001
+            client,  # type: ignore[arg-type]
+            instance_id="inst_world",
+            workspace=workspace,
+        )
         assert client.subject_get_requests == [] and client.subject_queries == []
 
-        # The first lookup, membership and repeats must never enumerate even
-        # their own kind. Count requests and cache payload, not elapsed time.
-        subject = world.sec.package["item-0001"]
-        assert subject.address == "sec.package/item-0001"
-        assert "item-0001" in world.sec.package
-        assert world.sec.package["item-0001"] is subject
+        with patch.object(client, "get", wraps=client.get) as get_call:
+            card = cx.get("sec.package/item-0001")
+        assert card.identity == "sec.package/item-0001"
         measured.append(
             (
-                len(client.subject_get_requests),
+                get_call.call_count,
                 len(client.subject_queries),
                 client.subject_list_calls,
-                sum(len(items) for items in world._subject_cache.values()),
             )
         )
-        assert client.subject_get_requests[0].at == world.coordinate
         cx.close()
-    assert measured == [(1, 0, 0, 1), (1, 0, 0, 1)]
+    assert measured == [(1, 0, 0), (1, 0, 0)]
 
 
-def test_carried_section_write_does_constant_work_at_20_and_200_subjects(tmp_path):
-    from unittest.mock import patch
-
-    from cruxible_client.authoring import doc_writes
-
+def test_carried_section_write_does_constant_work_at_20_and_200_subjects(tmp_path: Path) -> None:
     measured = []
     for size in (20, 200):
         client = _WorldClient()
         client.subjects.update({f"sec.package/unrelated-{i}": "live" for i in range(size)})
         workspace = tmp_path / str(size)
         workspace.mkdir()
-        cx = Cruxible._from_client(client, instance_id="inst_world", workspace=workspace)
-        world = cx.world()
+        cx = Cruxible._from_client(  # noqa: SLF001
+            client,  # type: ignore[arg-type]
+            instance_id="inst_world",
+            workspace=workspace,
+        )
         with patch.object(doc_writes, "_apply", wraps=doc_writes._apply) as apply:
-            result = world.sec.vulnerability["cve-2026-69247"].set(
-                severity="high",
+            result = cx.set(
+                "sec.vulnerability/cve-2026-69247",
+                "sec.vuln.severity",
+                "high",
                 because="Record the basis",
                 evidence=cx.section("notes.md", ("Basis",), text="# Basis\nThe check passed."),
             )
@@ -77,4 +85,4 @@ def test_carried_section_write_does_constant_work_at_20_and_200_subjects(tmp_pat
             )
         )
         cx.close()
-    assert measured == [(1, 1, 1, 1, 0, 0)] * 2
+    assert measured == [(1, 1, 1, 0, 0, 0)] * 2

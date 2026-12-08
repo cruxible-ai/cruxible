@@ -466,8 +466,11 @@ class ClaimsExpectBySpec(_Model):
     ends: Template
 
 
-class ClaimsStep(StepOptions):
-    claims: tuple[ClaimTemplateSpec, ...] = Field(min_length=1)
+class ClaimsTargetGroupSpec(_Model):
+    """One named target group inside a grouped-target ``ClaimsStep`` (graph format 9)."""
+
+    name: str
+    claims: tuple[ClaimTemplateSpec, ...] = Field(min_length=1, max_length=256)
     for_each: Ref
     where: Predicate | None = None
     subject: ClaimsSubjectSpec
@@ -475,8 +478,66 @@ class ClaimsStep(StepOptions):
 
     _where = field_validator("where", mode="before")(_record_predicate)
 
+    @field_validator("name")
+    @classmethod
+    def _group_name(cls, value: str) -> str:
+        if not re.fullmatch(r"^[a-z][a-z0-9_]{0,63}$", value):
+            raise ValueError(
+                f"Claims target group name {value!r} must match ^[a-z][a-z0-9_]{{0,63}}$"
+            )
+        return value
+
     @model_validator(mode="after")
-    def _absence_rails(self) -> ClaimsStep:
+    def _absence_rails(self) -> ClaimsTargetGroupSpec:
+        if self.expect is None and any(
+            "when_absent" in item.model_fields_set for item in self.claims
+        ):
+            raise ValueError("claims_absence_invalid: when_absent requires expect")
+        return self
+
+
+class ClaimsStep(StepOptions):
+    claims: tuple[ClaimTemplateSpec, ...] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    for_each: Ref | None = Field(default=None, exclude_if=lambda value: value is None)
+    where: Predicate | None = Field(default=None, exclude_if=lambda value: value is None)
+    subject: ClaimsSubjectSpec | None = Field(default=None, exclude_if=lambda value: value is None)
+    expect: ClaimsExpectBySpec | Ref | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    groups: tuple[ClaimsTargetGroupSpec, ...] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    _where = field_validator("where", mode="before")(_record_predicate)
+
+    @model_validator(mode="after")
+    def _validate_shape(self) -> ClaimsStep:
+        if self.groups is not None:
+            if not self.groups or len(self.groups) > 64:
+                raise ValueError("grouped ClaimsStep requires between 1 and 64 target groups")
+            if (
+                self.claims is not None
+                or self.for_each is not None
+                or self.where is not None
+                or self.subject is not None
+                or self.expect is not None
+            ):
+                raise ValueError(
+                    "grouped ClaimsStep cannot also set top-level claims, for_each, where, "
+                    "subject, or expect"
+                )
+            names = [group.name for group in self.groups]
+            if len(set(names)) != len(names):
+                raise ValueError("ClaimsStep target group names must be unique")
+            if sum(len(group.claims) for group in self.groups) > 256:
+                raise ValueError("ClaimsStep may declare at most 256 Claim templates across groups")
+            return self
+        if not self.claims or self.for_each is None or self.subject is None:
+            raise ValueError(
+                "single-target ClaimsStep requires non-empty claims, for_each, and subject"
+            )
         if self.expect is None and any(
             "when_absent" in item.model_fields_set for item in self.claims
         ):
@@ -570,10 +631,14 @@ class HaltStep(StepOptions):
 
 
 def _verb(value: Any) -> str | None:
+    if isinstance(value, ClaimsStep):
+        return "claims"
     data = value.model_dump() if isinstance(value, BaseModel) else value
     if not isinstance(data, dict):
         return None
     verbs = [key for key in _VERBS if key in data]
+    if not verbs and "groups" in data:
+        return "claims"
     return verbs[0] if len(verbs) == 1 else None
 
 
@@ -1555,68 +1620,112 @@ def lower_procedure_spec(spec: ProcedureSpec, *, resolve: Resolver | None = None
             if step.max_items is not None:
                 node["max_items"] = step.max_items
         elif isinstance(step, ClaimsStep):
-            for position, claim in enumerate(step.claims):
-                if claim.on is not None:
-                    raise ProcedureSpecError(
-                        "claims_on_deferred",
-                        f"{path}.claims[{position}].on",
-                        CLAIMS_ON_DEFERRED.split(": ", 1)[1] + ".",
-                        repair="Drop on: and write the end's Claim from a claims step whose "
-                        "row is that end, or have an agent write it.",
-                    )
-            node.update(
-                kind="claims",
-                **(
-                    {}
-                    if step.expect is None
-                    else {
-                        "expect": {
-                            "by": step.expect.by,
-                            "ends": template(step.expect.ends, path + ".expect.ends"),
+
+            def _lower_claims_group(
+                *,
+                claims: tuple[ClaimTemplateSpec, ...],
+                for_each: Ref,
+                subject: ClaimsSubjectSpec,
+                where: Predicate | None,
+                expect: ClaimsExpectBySpec | Ref | None,
+                base_path: str,
+            ) -> dict[str, Any]:
+                for position, claim in enumerate(claims):
+                    if claim.on is not None:
+                        raise ProcedureSpecError(
+                            "claims_on_deferred",
+                            f"{base_path}.claims[{position}].on",
+                            CLAIMS_ON_DEFERRED.split(": ", 1)[1] + ".",
+                            repair="Drop on: and write the end's Claim from a claims step whose "
+                            "row is that end, or have an agent write it.",
+                        )
+                return {
+                    **(
+                        {}
+                        if expect is None
+                        else {
+                            "expect": {
+                                "by": expect.by,
+                                "ends": template(expect.ends, base_path + ".expect.ends"),
+                            }
                         }
-                    }
-                    if isinstance(step.expect, ClaimsExpectBySpec)
-                    else {"expect": template(step.expect, path + ".expect")}
-                ),
-                for_each=template(step.for_each, path + ".for_each"),
-                subject={
-                    "kind": step.subject.kind,
-                    "key": template(step.subject.key, path + ".subject.key"),
-                    "create": step.subject.create,
-                    "within": None
-                    if step.subject.within is None
-                    else template(step.subject.within, path + ".subject.within"),
-                },
-                where=None
-                if step.where is None
-                else step.where.model_dump(mode="json", by_alias=True),
-                claims=[
-                    {
-                        "type": _ref("ClaimType", claim.type),
-                        "value": template(claim.value, path + ".claims.value"),
-                        "qualifier": template(claim.qualifier, path + ".claims.qualifier"),
-                        "effective_from": template(
-                            claim.effective_from, path + ".claims.effective_from"
-                        ),
-                        "effective_until": template(
-                            claim.effective_until, path + ".claims.effective_until"
-                        ),
-                        "when": None
-                        if claim.when is None
-                        else claim.when.model_dump(mode="json", by_alias=True),
-                        "role": claim.role,
-                        "replaces": None if claim.replaces is None else list(claim.replaces),
-                        "inputs": [template(ref, path + ".claims.inputs") for ref in claim.inputs],
-                        "rationale": claim.rationale,
-                        **(
-                            {"when_absent": claim.when_absent}
-                            if "when_absent" in claim.model_fields_set
-                            else {}
-                        ),
-                    }
-                    for claim in step.claims
-                ],
-            )
+                        if isinstance(expect, ClaimsExpectBySpec)
+                        else {"expect": template(expect, base_path + ".expect")}
+                    ),
+                    "for_each": template(for_each, base_path + ".for_each"),
+                    "subject": {
+                        "kind": subject.kind,
+                        "key": template(subject.key, base_path + ".subject.key"),
+                        "create": subject.create,
+                        "within": None
+                        if subject.within is None
+                        else template(subject.within, base_path + ".subject.within"),
+                    },
+                    "where": None
+                    if where is None
+                    else where.model_dump(mode="json", by_alias=True),
+                    "claims": [
+                        {
+                            "type": _ref("ClaimType", claim.type),
+                            "value": template(claim.value, base_path + ".claims.value"),
+                            "qualifier": template(claim.qualifier, base_path + ".claims.qualifier"),
+                            "effective_from": template(
+                                claim.effective_from, base_path + ".claims.effective_from"
+                            ),
+                            "effective_until": template(
+                                claim.effective_until, base_path + ".claims.effective_until"
+                            ),
+                            "when": None
+                            if claim.when is None
+                            else claim.when.model_dump(mode="json", by_alias=True),
+                            "role": claim.role,
+                            "replaces": None if claim.replaces is None else list(claim.replaces),
+                            "inputs": [
+                                template(ref, base_path + ".claims.inputs") for ref in claim.inputs
+                            ],
+                            "rationale": claim.rationale,
+                            **(
+                                {"when_absent": claim.when_absent}
+                                if "when_absent" in claim.model_fields_set
+                                else {}
+                            ),
+                        }
+                        for claim in claims
+                    ],
+                }
+
+            if step.groups is not None:
+                node.update(
+                    kind="claims",
+                    groups=[
+                        {
+                            "name": group.name,
+                            **_lower_claims_group(
+                                claims=group.claims,
+                                for_each=group.for_each,
+                                subject=group.subject,
+                                where=group.where,
+                                expect=group.expect,
+                                base_path=f"{path}.groups[{group_index}]",
+                            ),
+                        }
+                        for group_index, group in enumerate(step.groups)
+                    ],
+                )
+            else:
+                assert step.claims is not None and step.for_each is not None
+                assert step.subject is not None
+                node.update(
+                    kind="claims",
+                    **_lower_claims_group(
+                        claims=step.claims,
+                        for_each=step.for_each,
+                        subject=step.subject,
+                        where=step.where,
+                        expect=step.expect,
+                        base_path=path,
+                    ),
+                )
         elif isinstance(step, EmitStep):
             node.update(
                 kind="emit_capture",
@@ -1795,8 +1904,11 @@ def lower_procedure_spec(spec: ProcedureSpec, *, resolve: Resolver | None = None
             root_shape = {}  # deferred at the daemon; never submitted as a resolved graph
     root_out, _ = boundary("output", root_shape, spec.output_contract)
     caps = spec.hard_caps
+    uses_grouped_claims = any(
+        isinstance(step, ClaimsStep) and step.groups is not None for step in spec.steps
+    )
     definition: dict[str, Any] = dict(
-        graph_format=8,
+        graph_format=9 if uses_grouped_claims else 8,
         name=spec.procedure,
         description=spec.description,
         contract_in=root_in,
@@ -2090,6 +2202,7 @@ __all__ = [
     "InboxStep",
     "ClaimsExpectBySpec",
     "ClaimsStep",
+    "ClaimsTargetGroupSpec",
     "InvokeStep",
     "JoinSpec",
     "CONTRACT_ROLES",

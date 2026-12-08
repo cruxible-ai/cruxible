@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Callable, Final
+from typing import Callable, Final, cast
 
 from cruxible_client.authoring.inputs import (
     ApprovalPolicyInput,
     AuthoringInput,
+    CapabilityInput,
+    CaptureContractInput,
     ChangeSetInput,
     ClaimInput,
     ClaimRetirementInput,
     ClaimTypeInput,
     ClaimTypeSuccessionInput,
+    ContractInput,
     ExistingCaptureInput,
     LineInput,
     LiteralObjectInput,
@@ -32,6 +35,7 @@ from cruxible_client.contracts.approval_policy import ApprovalPolicy
 from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.artifacts import ArtifactLifecycle as _ArtifactLifecycle
 from cruxible_client.contracts.authoring.models import ClaimTypeSuccessionDependent
+from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
 from cruxible_client.contracts.claim_types import ClaimType
 from cruxible_client.contracts.cron import CRON_UTC_HINT
 from cruxible_client.contracts.documents import DocumentLifecycle, DocumentShell
@@ -269,6 +273,48 @@ def procedure_mandate_example() -> ProcedureMandateInput:
         namespace=("claims",),
         valid_from=datetime(2026, 1, 1, tzinfo=timezone.utc),
         expires_at=datetime(2030, 1, 1, tzinfo=timezone.utc),
+    )
+
+
+def capture_contract_example() -> CaptureContractInput:
+    """One CaptureContract authored standalone or as a change-set member."""
+
+    return CaptureContractInput(
+        kind="capture_contract",
+        capture_contract=CaptureContractInputRecord(
+            name="project.work-items",
+            shape="http_response",
+            grade="observed",
+            retention="P30D",
+        ),
+    )
+
+
+def contract_example() -> ContractInput:
+    """One Contract version: a named data shape for capability edges or layout rows."""
+
+    return ContractInput(
+        kind="contract",
+        name="project.work_items.summary_in",
+        version=1,
+        description="Request payload for summarizing work items.",
+        fields={"limit": "int{min: 1, max: 1000}"},
+    )
+
+
+def capability_example() -> CapabilityInput:
+    """One Capability version: a named call shape a Procedure slot binds."""
+
+    return CapabilityInput.model_validate(
+        {
+            "kind": "capability",
+            "name": "project.work_items.summarize",
+            "version": 1,
+            "description": "Summarize work items into status counts.",
+            "effect": "pure",
+            "in": "project.work_items.summary_in@1",
+            "out": "project.work_items.summary_out@1",
+        }
     )
 
 
@@ -602,6 +648,9 @@ AUTHORING_EXAMPLE_FACTORIES: Final[dict[AuthoringExampleName, Callable[[], Autho
     "approval-policy": approval_policy_example,
     "procedure-runtime-policy": procedure_runtime_policy_example,
     "procedure-mandate": procedure_mandate_example,
+    "capture-contract": capture_contract_example,
+    "contract": contract_example,
+    "capability": capability_example,
     "line": line_example,
     "trigger": trigger_example,
     "change-set": change_set_example,
@@ -628,8 +677,20 @@ AUTHORING_EXAMPLE_NOTES: Final[dict[AuthoringExampleName, str]] = {
 }
 
 
+def normalize_authoring_example_name(name: str) -> str:
+    """Accept snake_case authoring kind names (such as procedure_mandate) beside kebab-case."""
+
+    if name in AUTHORING_EXAMPLE_NAMES:
+        return name
+    dashed = name.replace("_", "-")
+    if dashed in AUTHORING_EXAMPLE_NAMES:
+        return dashed
+    return name
+
+
 def authoring_example_note(name: AuthoringExampleName) -> str | None:
-    return AUTHORING_EXAMPLE_NOTES.get(name)
+    normalized = cast(AuthoringExampleName, normalize_authoring_example_name(name))
+    return AUTHORING_EXAMPLE_NOTES.get(normalized)
 
 
 _DOOR_EXAMPLES = {
@@ -656,6 +717,9 @@ AUTHORING_EXAMPLE_NAMES: Final[tuple[AuthoringExampleName, ...]] = (
     "approval-policy",
     "procedure-runtime-policy",
     "procedure-mandate",
+    "capture-contract",
+    "contract",
+    "capability",
     "line",
     "trigger",
     "change-set",
@@ -699,14 +763,17 @@ def authoring_example(
     claim_id: str | None = None,
     capture_digest: str | None = None,
 ) -> AuthoringExample:
-    door = name in _DOOR_EXAMPLES
+    normalized = cast(AuthoringExampleName, normalize_authoring_example_name(name))
+    door = normalized in _DOOR_EXAMPLES
     if door:
         if claim_id is None or capture_digest is None:
             raise ValueError("attestation-door examples require claim_id and capture_digest")
-        return _door_example(name, claim_id=claim_id, capture_digest=capture_digest)
+        return _door_example(normalized, claim_id=claim_id, capture_digest=capture_digest)
     if claim_id is not None or capture_digest is not None:
         raise ValueError("claim_id/capture_digest apply only to attestation-door examples")
-    return AUTHORING_EXAMPLE_FACTORIES[name]()
+    if normalized not in AUTHORING_EXAMPLE_FACTORIES:
+        raise ValueError(f"unknown authoring example: {name!r}")
+    return AUTHORING_EXAMPLE_FACTORIES[normalized]()
 
 
 #: What `cruxible write --example` prints: a worked FILE that validates as one.
@@ -740,6 +807,8 @@ __all__ = [
     "AuthoringExampleName",
     "authoring_example",
     "authoring_example_note",
+    "capability_example",
+    "capture_contract_example",
     "change_set_example",
     "claim_type_succession_example",
     "claim_existing_capture_example",
@@ -747,9 +816,11 @@ __all__ = [
     "claim_revision_example",
     "claim_self_source_example",
     "claim_subject_relation_example",
+    "contract_example",
     "document_example",
     "approval_policy_example",
     "line_example",
+    "normalize_authoring_example_name",
     "procedure_example",
     "procedure_mandate_example",
     "query_claims_by_type_example",

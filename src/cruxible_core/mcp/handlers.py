@@ -12,12 +12,9 @@ from typing import Any, Literal, TypeVar, cast
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
-from cruxible_client import (
-    CruxibleClient,
-    contracts,
-    observe_next_workspace,
-)
+from cruxible_client import CruxibleClient, contracts
 from cruxible_client._safe_files import ContainmentError, HeldRoot
+from cruxible_client.advanced import observe_next_workspace
 from cruxible_client.artifacts import unpack_artifact
 from cruxible_client.authoring.attestations import (
     local_attestation_signer_from_environment,
@@ -25,7 +22,11 @@ from cruxible_client.authoring.attestations import (
 from cruxible_client.authoring.bind import bind_catalogued_selection_input
 from cruxible_client.authoring.blocks import repin_projection_block, sync_projection_blocks
 from cruxible_client.authoring.doc_writes import write_workspace
-from cruxible_client.authoring.examples import authoring_example, authoring_example_note
+from cruxible_client.authoring.examples import (
+    authoring_example,
+    authoring_example_note,
+    normalize_authoring_example_name,
+)
 from cruxible_client.authoring.files import (
     compile_client_file_context,
     load_file_catalog,
@@ -138,6 +139,7 @@ from cruxible_client.contracts.write import (
     RetireRequest,
     SectionEvidence,
     SetRequest,
+    SnapshotEvidence,
     WriteAccept,
     WriteOutcome,
     WriteRequest,
@@ -568,11 +570,36 @@ def handle_playbill_review(
     groups_limit: int = 5,
     findings_after: str | None = None,
     changes_from: int = 0,
+    changes_limit: int | None = None,
     definitions_from: int = 0,
     groups: bool = False,
+    include_changes: bool = True,
+    include_blast_radius: bool = True,
 ) -> contracts.ProposalReviewResponse:
-    return _daemon_call(
-        lambda client: client.review_proposal(
+    def _review(client: CruxibleClient) -> contracts.ProposalReviewResponse:
+        extra_limit: dict[str, Any] = (
+            {} if changes_limit is None else {"changes_limit": changes_limit}
+        )
+        if include_changes and include_blast_radius:
+            return client.review_proposal(
+                instance_id,
+                proposal_id,
+                include_body=include_body,
+                detail=detail,
+                changes_from=changes_from,
+                definitions_from=definitions_from,
+                groups=groups,
+                summary_after=summary_after,
+                summary_group=summary_group,
+                rows_after=rows_after,
+                rows_limit=rows_limit,
+                groups_limit=groups_limit,
+                findings_after=findings_after,
+                item_reasons_after=item_reasons_after,
+                item_reasons_limit=item_reasons_limit,
+                **extra_limit,
+            )
+        return client.review_proposal(
             instance_id,
             proposal_id,
             include_body=include_body,
@@ -580,6 +607,8 @@ def handle_playbill_review(
             changes_from=changes_from,
             definitions_from=definitions_from,
             groups=groups,
+            include_changes=include_changes,
+            include_blast_radius=include_blast_radius,
             summary_after=summary_after,
             summary_group=summary_group,
             rows_after=rows_after,
@@ -588,7 +617,11 @@ def handle_playbill_review(
             findings_after=findings_after,
             item_reasons_after=item_reasons_after,
             item_reasons_limit=item_reasons_limit,
-        ),
+            **extra_limit,
+        )
+
+    return _daemon_call(
+        _review,
         operation_name="cruxible_proposal_review",
     )
 
@@ -601,14 +634,42 @@ def handle_playbill_prepare_approval(
     include_body: bool,
     reviewed_candidate_digest: str | None = None,
 ) -> contracts.ApprovalChallenge:
+    from cruxible_client.contracts.errors import ProposalStale
+
+    def _prepare(client: CruxibleClient) -> contracts.ApprovalChallenge:
+        try:
+            return client.prepare_approval(
+                instance_id,
+                proposal_id,
+                signer_id=signer_id,
+                include_body=include_body,
+                reviewed_candidate_digest=reviewed_candidate_digest,
+            )
+        except ProposalStale as exc:
+            workspace = optional_mcp_workspace_root()
+            if (
+                workspace is None
+                or exc.reason != "cruxible.repin.workspace_observation_required"
+                or not exc.required_workspace_sources
+            ):
+                raise
+            observed, _scanned = observe_next_workspace_with_coverage(
+                client,
+                instance_id,
+                workspace,
+                only_source_ids=frozenset(exc.required_workspace_sources),
+            )
+            return client.prepare_approval(
+                instance_id,
+                proposal_id,
+                signer_id=signer_id,
+                include_body=include_body,
+                reviewed_candidate_digest=reviewed_candidate_digest,
+                workspace_observation=observed,
+            )
+
     return _daemon_call(
-        lambda client: client.prepare_approval(
-            instance_id,
-            proposal_id,
-            signer_id=signer_id,
-            include_body=include_body,
-            reviewed_candidate_digest=reviewed_candidate_digest,
-        ),
+        _prepare,
         operation_name="cruxible_proposal_approve_prepare",
     )
 
@@ -620,16 +681,58 @@ def handle_playbill_submit_approval(
     *,
     hold: bool = False,
     reviewed_candidate_digest: str | None = None,
+    required_workspace_sources: tuple[str, ...] = (),
 ) -> contracts.ProposalApprovalResult:
+    from cruxible_client.contracts.errors import ProposalStale
+
     public_attestation = ApprovalAttestation.model_validate(attestation)
+    attestation_payload = public_attestation.model_dump(mode="json")
+
+    def _submit(client: CruxibleClient) -> contracts.ProposalApprovalResult:
+        submit_kwargs: dict[str, Any] = {}
+        workspace = optional_mcp_workspace_root() if required_workspace_sources else None
+        if workspace is not None and required_workspace_sources:
+            observed_upfront, _scanned = observe_next_workspace_with_coverage(
+                client,
+                instance_id,
+                workspace,
+                only_source_ids=frozenset(required_workspace_sources),
+            )
+            submit_kwargs["workspace_observation"] = observed_upfront
+        try:
+            return client.submit_approval(
+                instance_id,
+                proposal_id,
+                attestation=attestation_payload,
+                hold=hold,
+                reviewed_candidate_digest=reviewed_candidate_digest,
+                **submit_kwargs,
+            )
+        except ProposalStale as exc:
+            workspace = optional_mcp_workspace_root()
+            if (
+                workspace is None
+                or exc.reason != "cruxible.repin.workspace_observation_required"
+                or not exc.required_workspace_sources
+            ):
+                raise
+            observed, _scanned = observe_next_workspace_with_coverage(
+                client,
+                instance_id,
+                workspace,
+                only_source_ids=frozenset(exc.required_workspace_sources),
+            )
+            return client.submit_approval(
+                instance_id,
+                proposal_id,
+                attestation=attestation_payload,
+                hold=hold,
+                reviewed_candidate_digest=reviewed_candidate_digest,
+                workspace_observation=observed,
+            )
+
     return _daemon_call(
-        lambda client: client.submit_approval(
-            instance_id,
-            proposal_id,
-            attestation=public_attestation.model_dump(mode="json"),
-            hold=hold,
-            reviewed_candidate_digest=reviewed_candidate_digest,
-        ),
+        _submit,
         operation_name="cruxible_proposal_approve_submit",
     )
 
@@ -681,12 +784,17 @@ def handle_playbill_approve(
     attestation = key_signer.sign(statement)
     # A signer registered after the proposal's base: the challenge landed it at
     # the head, and the landed proposal is the one this signature is for.
+    req_sources = tuple(getattr(challenge, "required_workspace_sources", ()))
+    submit_extra: dict[str, Any] = (
+        {"required_workspace_sources": req_sources} if req_sources else {}
+    )
     result = handle_playbill_submit_approval(
         instance_id,
         challenge.proposal_id,
         attestation.model_dump(mode="json"),
         hold=hold,
         reviewed_candidate_digest=candidate_digest,
+        **submit_extra,
     )
     if (
         candidate_digest is None
@@ -700,6 +808,10 @@ def handle_playbill_approve(
         landed = handle_playbill_prepare_approval(
             instance_id, result.proposal_id, signer_id=signer, include_body=False
         )
+        landed_sources = tuple(getattr(landed, "required_workspace_sources", ()))
+        landed_extra: dict[str, Any] = (
+            {"required_workspace_sources": landed_sources} if landed_sources else {}
+        )
         result = handle_playbill_submit_approval(
             instance_id,
             result.proposal_id,
@@ -707,6 +819,7 @@ def handle_playbill_approve(
                 mode="json"
             ),
             hold=hold,
+            **landed_extra,
         )
     return result
 
@@ -798,8 +911,33 @@ def handle_playbill_activate(
 ) -> contracts.ProposalActivationResult:
     """Activation is a daemon act; the daemon's trigger delivers the floor."""
 
+    from cruxible_client.contracts.errors import ProposalStale
+
+    def _activate(client: CruxibleClient) -> contracts.ProposalActivationResult:
+        try:
+            return client.activate_proposal(instance_id, proposal_id)
+        except ProposalStale as exc:
+            workspace = optional_mcp_workspace_root()
+            if (
+                workspace is None
+                or exc.reason != "cruxible.repin.workspace_observation_required"
+                or not exc.required_workspace_sources
+            ):
+                raise
+            observed, _scanned = observe_next_workspace_with_coverage(
+                client,
+                instance_id,
+                workspace,
+                only_source_ids=frozenset(exc.required_workspace_sources),
+            )
+            return client.activate_proposal(
+                instance_id,
+                proposal_id,
+                workspace_observation=observed,
+            )
+
     return _daemon_call(
-        lambda client: client.activate_proposal(instance_id, proposal_id),
+        _activate,
         operation_name="cruxible_proposal_activate",
     )
 
@@ -1255,13 +1393,14 @@ def handle_playbill_authoring_example(
     claim_id: str | None = None,
     capture_digest: str | None = None,
 ) -> contracts.AuthoringExampleResult:
+    normalized = cast(contracts.AuthoringExampleName, normalize_authoring_example_name(name))
     payload = authoring_example(
-        name,
+        normalized,
         claim_id=claim_id,
         capture_digest=capture_digest,
     )
     return contracts.AuthoringExampleResult(
-        name=name, payload=payload, note=authoring_example_note(name)
+        name=normalized, payload=payload, note=authoring_example_note(normalized)
     )
 
 
@@ -1651,30 +1790,43 @@ def handle_playbill_backlinks(
     from cruxible_client.contracts.backlinks import BacklinksRequest
 
     workspace = optional_mcp_workspace_root()
-    try:
-        request = BacklinksRequest(
-            ref=ref,
-            file=None if file is None else section_source(workspace, file),
-            section=None if section is None else tuple(section),
-            limit=limit,
-            cursor=cursor,
-            at=at,
-            surface="mcp",
-        )
-    except ValidationError as exc:
-        raise DataValidationError(
-            'Invalid backlinks request; example: {"ref": "kind/id"} or '
-            '{"file": "notes.md", "section": ["Triage"]}',
-            errors=[
-                f"$.{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
-                for error in exc.errors(include_url=False)
-            ],
-        ) from exc
-    result = _daemon_call(
-        lambda client: client.backlinks(instance_id, request=request),
-        operation_name="cruxible_backlinks",
-    )
-    return observe_drift(result, workspace)
+
+    def _run(client: Any) -> BacklinksResult:
+        try:
+            request = BacklinksRequest(
+                ref=ref,
+                file=(
+                    None
+                    if file is None
+                    else section_source(
+                        workspace,
+                        file,
+                        client=client,
+                        instance_id=instance_id,
+                        at=at,
+                        cursor=cursor,
+                        allow_multiple=(section is None),
+                    )
+                ),
+                section=None if section is None else tuple(section),
+                limit=limit,
+                cursor=cursor,
+                at=at,
+                surface="mcp",
+            )
+        except ValidationError as exc:
+            raise DataValidationError(
+                'Invalid backlinks request; example: {"ref": "kind/id"}, '
+                '{"file": "notes.md"}, or {"file": "notes.md", "section": ["Triage"]}',
+                errors=[
+                    f"$.{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
+                    for error in exc.errors(include_url=False)
+                ],
+            ) from exc
+        raw = client.backlinks(instance_id, request=request)
+        return observe_drift(raw, workspace, client=client, instance_id=instance_id)
+
+    return _daemon_call(_run, operation_name="cruxible_backlinks")
 
 
 def handle_playbill_get(
@@ -1714,17 +1866,22 @@ def handle_playbill_get(
                 for error in exc.errors(include_url=False)
             ],
         ) from exc
-    result = _daemon_call(
-        lambda client: client.get(instance_id, request=request), operation_name="cruxible_get"
-    )
-    if isinstance(result, GetResult) and (
-        result.backlinks is not None or result.notes is not None or result.kind == "subject"
-    ):
-        from cruxible_client.authoring.backlink_sections import observe_get_drift
 
-        # Section rows and note pointers checked against the MCP workspace, as
-        # cruxible_backlinks does.
-        result = observe_get_drift(result, optional_mcp_workspace_root())
+    def _run_get(client: Any) -> GetResult:
+        res: GetResult = client.get(instance_id, request=request)
+        if isinstance(res, GetResult) and (
+            res.backlinks is not None or res.notes is not None or res.kind == "subject"
+        ):
+            from cruxible_client.authoring.backlink_sections import observe_get_drift
+
+            # Section rows and note pointers checked against the MCP workspace, as
+            # cruxible_backlinks does.
+            res = observe_get_drift(
+                res, optional_mcp_workspace_root(), client=client, instance_id=instance_id
+            )
+        return res
+
+    result = _daemon_call(_run_get, operation_name="cruxible_get")
     if (
         isinstance(result, GetResult)
         and result.kind == "claim"
@@ -1814,16 +1971,18 @@ def handle_playbill_set(instance_id: str, **fields: Any) -> WriteOutcome:
     """Put one value in one field of one Subject."""
 
     request = _write_request(SetRequest, "cruxible_set", fields)
-    if isinstance(request.evidence, FileEvidence | SectionEvidence):
-        # Through the workspace write, as cruxible_write: the cited file is read
-        # here and catalogued when the catalog did not name it.
-        return write_workspace(
-            as_write_request(request),
-            workspace=mcp_workspace_root(),
-            submit=lambda observed: _daemon_call(
-                lambda client: client.write(instance_id, request=observed),
-                operation_name="cruxible_set",
+    if isinstance(request.evidence, FileEvidence | SectionEvidence | SnapshotEvidence):
+        # Through the workspace write, as cruxible_write: cited files and snapshots
+        # are observed here and auto-registered into the governed ledger.
+        return _daemon_call(
+            lambda client: write_workspace(
+                as_write_request(request),
+                workspace=mcp_workspace_root(),
+                submit=lambda observed: client.write(instance_id, request=observed),
+                client=client,
+                instance_id=instance_id,
             ),
+            operation_name="cruxible_set",
         )
     return _daemon_call(
         lambda client: client.set(instance_id, request=request), operation_name="cruxible_set"
@@ -1845,20 +2004,24 @@ def handle_playbill_write(instance_id: str, **fields: Any) -> WriteOutcome:
     request = _write_request(WriteRequest, "cruxible_write", fields)
     if not request.docs and not any(
         isinstance(c, AboutChange)
-        or isinstance(getattr(c, "evidence", None), FileEvidence | SectionEvidence)
+        or isinstance(
+            getattr(c, "evidence", None), FileEvidence | SectionEvidence | SnapshotEvidence
+        )
         for c in request.changes
     ):
         return _daemon_call(
             lambda client: client.write(instance_id, request=request),
             operation_name="cruxible_write",
         )
-    return write_workspace(
-        request,
-        workspace=mcp_workspace_root(),
-        submit=lambda observed: _daemon_call(
-            lambda client: client.write(instance_id, request=observed),
-            operation_name="cruxible_write",
+    return _daemon_call(
+        lambda client: write_workspace(
+            request,
+            workspace=mcp_workspace_root(),
+            submit=lambda observed: client.write(instance_id, request=observed),
+            client=client,
+            instance_id=instance_id,
         ),
+        operation_name="cruxible_write",
     )
 
 
@@ -1902,13 +2065,15 @@ def handle_playbill_link(
             at=at,
             surface="mcp",
         )
-        return write_workspace(
-            request,
-            workspace=mcp_workspace_root(),
-            submit=lambda observed: _daemon_call(
-                lambda client: client.write(instance_id, request=observed),
-                operation_name="cruxible_link",
+        return _daemon_call(
+            lambda client: write_workspace(
+                request,
+                workspace=mcp_workspace_root(),
+                submit=lambda observed: client.write(instance_id, request=observed),
+                client=client,
+                instance_id=instance_id,
             ),
+            operation_name="cruxible_link",
         )
     if because is not None:
         raise DataValidationError(
@@ -1960,6 +2125,7 @@ def handle_playbill_procedure_run(
     input: Any,
     parameters: Any = None,
     bindings: dict[str, str] | None = None,
+    secrets: dict[str, dict[str, Any]] | None = None,
     resolution_contract: contracts.ResolutionContractReference | None = None,
     trigger_event: contracts.TriggerEventReference | None = None,
 ) -> contracts.ProcedureRunState:
@@ -1971,6 +2137,7 @@ def handle_playbill_procedure_run(
             "input": input,
             "parameters": {} if parameters is None else parameters,
             "bindings": bindings or {},
+            "secrets": secrets or {},
             "resolution_contract": resolution_contract,
             "trigger_event": trigger_event,
         }
@@ -1987,7 +2154,8 @@ def handle_playbill_procedure_run(
             at=None if request.at is None else request.at.model_dump(mode="json"),
             input=request.input,
             parameters=request.parameters,
-            **({"bindings": bindings} if bindings else {}),
+            bindings=bindings or None,
+            secrets=request.secrets or None,
         ),
         operation_name="cruxible_procedure_run",
     )

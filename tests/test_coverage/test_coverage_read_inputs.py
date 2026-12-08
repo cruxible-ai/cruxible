@@ -226,3 +226,204 @@ def test_many_citation_windows_decode_each_source_once(
     )
     assert len(windows) == 21
     assert calls == 1
+
+
+def test_scoped_coverage_rows_scales_linearly_across_many_digests_on_one_source(
+    tmp_path: Path,
+) -> None:
+    """Finding #6 P2: scoped coverage_rows fetches captures in one indexed pass (O(G))."""
+
+    import sqlite3
+
+    from cruxible_client.contracts.artifacts import ArtifactIdentity
+    from cruxible_client.contracts.claims import claim_citation_id, claim_path
+    from cruxible_core.indexes.evidence.citation_coverage import CitationAccess, coverage_rows
+    from cruxible_core.indexes.evidence.citation_sql import SCHEMA_SQL, CitationReader
+
+    def _measure_groups(group_count: int) -> tuple[int, int, int, int]:
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.executescript(SCHEMA_SQL)
+        conn.execute(
+            "CREATE TABLE claims (identity TEXT PRIMARY KEY, path TEXT NOT NULL, "
+            "lifecycle TEXT NOT NULL) STRICT"
+        )
+        contract_digest = "sha256:" + "c" * 64
+        for idx in range(group_count):
+            src_ref_key = f"sha256:{idx:064x}"
+            cap_digest = f"sha256:{idx + 1000:064x}"
+            content_digest = f"sha256:{idx + 2000:064x}"
+            bare_id = f"CLM-{idx + 1:032x}"
+            claim_id = f"Claim:{bare_id}"
+            c_path = claim_path(bare_id)
+            conn.execute(
+                "INSERT INTO source_references VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    src_ref_key,
+                    "external",
+                    "src.hot",
+                    None,
+                    "content",
+                    None,
+                    "lines",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "replayable",
+                    None,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO captures VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (
+                    cap_digest,
+                    contract_digest,
+                    content_digest,
+                    "16",
+                    "src.hot",
+                    src_ref_key,
+                    "Principal:owner",
+                    1_700_000_000_000_000 + idx,
+                    "exact_bytes",
+                    content_digest,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO claims VALUES (?,?,?)",
+                (claim_id, c_path, "live"),
+            )
+            use_key = claim_citation_id(
+                ArtifactIdentity(kind="Claim", name=bare_id),
+                capture_digest=cap_digest,
+                role="evidence",
+                origin="independent",
+            ).tagged
+            conn.execute(
+                "INSERT INTO citation_uses VALUES (?,?,?,?,?,?)",
+                ("Claim", claim_id, use_key, cap_digest, "independent", "evidence"),
+            )
+
+        # Also add unrelated sources to prove scoped query ignores them completely.
+        for u_idx in range(group_count * 2):
+            u_ref = f"sha256:{u_idx + 90000:064x}"
+            u_cap = f"sha256:{u_idx + 95000:064x}"
+            u_dig = f"sha256:{u_idx + 99000:064x}"
+            u_bare = f"CLM-{u_idx + 100000:032x}"
+            u_clm = f"Claim:{u_bare}"
+            conn.execute(
+                "INSERT INTO source_references VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    u_ref,
+                    "external",
+                    f"src.unrelated.{u_idx}",
+                    None,
+                    "content",
+                    None,
+                    "lines",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "replayable",
+                    None,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO captures VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (
+                    u_cap,
+                    contract_digest,
+                    u_dig,
+                    "16",
+                    f"src.unrelated.{u_idx}",
+                    u_ref,
+                    "Principal:owner",
+                    1_700_000_000_000_000 + u_idx,
+                    "exact_bytes",
+                    u_dig,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO claims VALUES (?,?,?)",
+                (u_clm, claim_path(u_bare), "live"),
+            )
+            u_use_key = claim_citation_id(
+                ArtifactIdentity(kind="Claim", name=u_bare),
+                capture_digest=u_cap,
+                role="evidence",
+                origin="independent",
+            ).tagged
+            conn.execute(
+                "INSERT INTO citation_uses VALUES (?,?,?,?,?,?)",
+                ("Claim", u_clm, u_use_key, u_cap, "independent", "evidence"),
+            )
+
+        captures_queries = 0
+        total_queries = 0
+        vm_steps = 0
+
+        class _CountingReader(CitationReader):
+            def _rows(
+                self, sql: str, params: tuple[object, ...] = ()
+            ) -> tuple[dict[str, object], ...]:
+                nonlocal captures_queries, total_queries
+                total_queries += 1
+                if "FROM captures " in sql:
+                    captures_queries += 1
+                return super()._rows(sql, params)
+
+        def _progress() -> int:
+            nonlocal vm_steps
+            vm_steps += 1
+            return 0
+
+        conn.set_progress_handler(_progress, 1)
+        reader = _CountingReader(conn, exact_source=lambda _path: b"")
+        at = AcceptedCoordinate(
+            git_oid="a" * 40,
+            semantic_root="sha256:" + "1" * 64,
+            generation_root="sha256:" + "2" * 64,
+            compiler_digest="sha256:" + "3" * 64,
+        )
+        # Withhold all captures so envelopes come straight from the index without CAS I/O.
+        access = CitationAccess(
+            restricted=lambda digests: set(digests),
+            self_asserted=lambda _cd: False,
+            withhold=True,
+        )
+        idx, _envs = coverage_rows(
+            reader,
+            bodies=None,  # type: ignore[arg-type]
+            at=at,
+            version=2,
+            access=access,
+            only_logical_sources=(LogicalSourceIdentity(plane="external", identity="src.hot"),),
+        )
+        conn.set_progress_handler(None, 0)
+        conn.close()
+        assert len(idx.citations) == group_count
+        return captures_queries, total_queries, vm_steps, len(idx.citations)
+
+    cap_q_10, tot_q_10, vm_10, count_10 = _measure_groups(10)
+    cap_q_100, tot_q_100, vm_100, count_100 = _measure_groups(100)
+    assert count_10 == 10 and count_100 == 100
+    # Captures table must be queried ONCE regardless of digest group count!
+    assert cap_q_10 == 1 and cap_q_100 == 1
+    assert tot_q_10 == 11 and tot_q_100 == 101
+    # 10x more digest groups must scale linearly in SQLite VM steps (ratio < 15x,
+    # never the ~59x quadratic blowup from per-group rescans).
+    assert vm_10 > 0
+    assert vm_100 / vm_10 < 15.0, f"quadratic VM blowup: vm_10={vm_10}, vm_100={vm_100}"

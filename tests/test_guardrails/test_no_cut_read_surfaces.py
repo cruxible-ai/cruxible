@@ -78,7 +78,7 @@ _CLI = re.compile(
     r"|subject (?:list|get|history)"
     r"|claim-type (?:list|get)"
     r"|document (?:list|get|body|history)"
-    r"|principal list|policy list"
+    r"|policy list"
     r"|query (?:list|get|run)"
     r"|discover|search|list|expand|explain"
     r")\b"

@@ -5,85 +5,51 @@ description: Define or extend Cruxible vocabulary and evidence-backed values for
 
 # Create state
 
-> Requires the `cruxible` CLI or MCP server (`uv tool install cruxible` or `pip install cruxible`).
+> Start with `cruxible orient`, `cruxible next`, and `.cruxible/floor/`. Write through `cruxible python` typed by `.cruxible/schema.py`. Open bundled `python-sdk.md` or `Docs:` only when you hit an unfamiliar parameter (filter with `rg ... | head -40`; skip `advanced-sdk.md` and `cli-reference.md` unless needed).
 
-Cruxible holds typed Claims about Subjects, with evidence and accepted history.
-Begin with `cruxible orient` for the small index (`cruxible get
-ClaimType:NAME` gives a field's description); existing named queries and governed Documents may already
-describe the needed state. An available kit can supply vocabulary;
-`adopt-kit` handles its installation. Before re-deriving a conclusion, check
-whether an accepted Claim already answers it; cite that Claim instead of
-recomputing, and check `next` for what changed since it was accepted.
+## 1. Read live state and keep sessions lean
 
-A ClaimType says what a Claim means: its applicable Subject kinds, value
-type, cardinality, role and evidence rules. Its description explains that
-meaning, not a recipe for an agent's work. Keys identify the same thing across
-observations. A relationship with its own facts can be a pair Subject keyed
-by Subject-valued ends; those ends are immutable. Prefer existing kinds and
-fields when they express the intended meaning.
+- Accepted state and `.cruxible/floor/` are the durable memory; do not maintain parallel session-note logs or re-read old one-off write scripts.
+- Run `cruxible orient` and `cruxible next`, and read `.cruxible/schema.py` before writing. Filter JSON inline (for example `cruxible next --json | jq ...`) instead of writing temp files and parsing in a second turn.
+- Never guess kinds, fields, or enum values from memory. Reuse accepted Claims instead of re-deriving settled facts.
 
-The instance's kinds and fields are stated in one file,
-`.cruxible/vocabulary.yaml`: `cruxible vocabulary export` writes it from
-accepted state, `plan` shows what an edit would change (including the Claims
-an enum mapping moves) and `apply` submits it as one change set. A kind or
-field the file leaves out is untouched. `next` says when the file is behind
-accepted state. Kit vocabulary is a starting point, not a fixed schema: revise
-it like any definition (allow more enum values, add a field, split a
-category); new vocabulary goes where it fits, in a local namespace or beside
-the kit's own types. A kit upgrade names your local edits and replaces them
-unless you keep them. The bundled
-[vocabulary reference](references/evolving-your-vocabulary.md) covers the
-file's format, its value types and what each kind of change costs.
+## 2. Point vs. copy and data readiness
 
-Apply the [copy-in rule](references/copy-in.md) before turning source
-material into Claims. A governed Document can point to a source instead.
-Documents have `about` and `guides` links and backlinks; prose and its citations
-can remain evidence without becoming a mirrored database; see the bundled
-[documents reference](references/documents-and-notes.md). When copying is
-justified, the [data-readiness reference](references/data-readiness.md)
-helps resolve grain, identifiers and joins without requiring a profiling
-project for every input.
+- Point to source material (governed files, remote sources, or snapshots) unless a judgment must notice changes, a consumer needs prior values, a cross-source join needs the value, or the source forgets.
+- Keep prose in workspace Markdown or linked notes; hold only coarse durable facts in typed Claims.
+- Before importing data, lock down row grain and stable keys (avoid mutable labels or row numbers), normalize identifiers, nulls, and duplicates, and never retire absent facts from a partial input. Missing is `unknown` unless the source is a complete enumeration.
 
-Kinds and fields use the vocabulary file; other definitions use authoring;
-values use the typed `World` SDK (`cruxible python`, with `w = cx.world()`,
-`w.<kind>.where(...).select(...).run().rows` to read many Subjects in one call
-instead of per-Subject loops, `w.<kind>.define(...)`, `subject.edit()`,
-`w.write(...)`, and `--check` against `.cruxible/world.pyi`), or `set`,
-`retire`, and `write` on CLI/MCP (`cx.changes(because=...)` for untyped
-batches). A write can create the Subjects it is about in the same
-change set: `w.<kind>.define(...)` returns a typed draft usable directly as a
-sibling edge value or in `based_on=[draft.pin("field")]` (on CLI/MCP, a `create`
-change whose `key` is the kind's one key value or `{field: value}`). File
-passages, sections, Captures, contracts and the writer's own words provide
-evidence through the supported write surface. A workspace file is cited by its
-path; a file the catalog does not name yet is catalogued by the write that
-cites it. A quoted code line (`--evidence-file PATH#TEXT`) or 1-indexed line range
-(`--evidence-file PATH:LINE` / `PATH:START-END`, SDK
-`FileEvidence(file=PATH, lines=(START, END))`, MCP `{"kind": "file", "file":
-PATH, "lines": [START, END]}`) anchors to those exact bytes (must be unique in
-the file; capped at 200 lines / 16 KiB) and detects edits inside that passage
-without drifting on line shifts above it, not semantic changes elsewhere; a
-judgment that depends on code cites a check result where one exists (a
-scanner's finding), and prose keeps quote and section citations. Evidence belongs to each
-Claim: a decision and the values that rest on its reasoning (its date included)
-cite the section written in the same change:
-`cx.section(FILE, heading=..., body=..., under=(...))` as `evidence=`, or CLI
-`--section FILE#Heading --section-body TEXT`. `cruxible section
-FILE#Heading/Path` reads one section a `get` card or note points to. Preserve
-verdict flags instead of treating every stored value as supported.
+## 3. Canonical atomic write (`cx.tx`)
 
-A normative belief or judgment (a hypothesis, baseline, or triage verdict) made
-from observed values pins them with `--based-on` (SDK and write files
-`based_on`): a `CLM-...` id, `kind/id#field`, or `draft.pin("field")` in the
-same write. Revising a pinned Claim leaves the judgment standing and `next`
-lists it as `claim_dependency_stale` until review and attestation harden a new
-verdict or retire the old one.
+```python
+from __future__ import annotations
 
-Use [guarded edits](references/concurrent-edits.md) and
-[governance](references/governance-flow.md) for shared or reviewed
-changes; `cruxible init --require-independent-approval` alone creates the
-`reviewer` principal and its key. Report the accepted references and
-coordinate, or the specific proposal still awaiting acceptance. When a field
-should stay aligned with live reality (external APIs, experiments, test runs,
-analyzers, or custom models), move to `automate-state` to wire a Procedure and
-Line.
+from cruxible_client import Cruxible, Ref, cite
+from schema import Decision, Mitigation  # generated in .cruxible/schema.py
+
+with Cruxible.connect() as cx:
+    with cx.tx(because="Record mitigation and decision", accept="never") as tx:
+        mit = tx.put(Mitigation(id="m1", owner="sec", active=True), cite=cite("docs/spec.md:10-18"))
+        tx.put(
+            Decision(id="d1", status="active", depends_on=[Ref("mitigation", "m1")]),
+            cite=[cite("docs/adr.md#mfa"), cite("/abs/external/packet.md")],
+            based_on=[(mit, "active")],
+        )
+        tx.update(Mitigation, "m2", active=False, cite=cite("docs/spec.md:20-25"))
+        tx.rebind("CLM-...", citation="a1b2c3d4e5f6", cite=cite("src/app.py:12-18"))
+        tx.repin(all_stale=True)  # allowed in the same tx over pure citation-only tx.rebind
+        tx.retire(Decision, "old-d0", reason="superseded")  # was-rescinded | was-wrong | superseded
+    receipt = tx.receipt  # trust tx.receipt; do not dump full proposal review before handing off
+    snap = cx.get(Decision, "d1").to_dict()  # plain dict snapshot of accepted reads
+```
+
+- Keep `because=` single-line and `<= 280` chars. For `tx.schema(...)`, `role="observation"` needs explicit unversioned `contracts=("domain.scan",)` (`CaptureShape="foreign_span"` is the default for file spans). Submit colliding enum successions in their own proposal first.
+- Dry-run (`dry_run=True`) when changing foundational Claims, inspect verdicts and blast radius, then commit and hand `tx.receipt.proposal_id` and `candidate_digest` to an independent reviewer. After committing a proposal, wait once on the reviewer instead of polling `cruxible proposal list`.
+
+## 4. Provenance, guards, and governance
+
+- **Primary sources, not summaries:** on both initial `tx.put` and `tx.update`, cite primary authoritative sources (code lines, raw feeds/packets, complete scan Captures), never only self-authored summaries. When a verbal or meeting ruling is also referenced by an incoming file or packet, cite both the referencing primary source and the recorded note.
+- **External vs. workspace `cite()`:** external paths (`cite("/abs/path")`) snapshot into CAS without copying into the workspace. Workspace paths (`"dir/f.py:10-20"`, bare `"dir/f.json"`, `whole=True`) stay live citations preserving repo-relative paths. Never place cited files under `.cruxible/`.
+- **Positive vs. negative Claims:** cite exact passages for positive facts; for negative Claims ("no matches in `src/`"), cite a complete scan Capture (an unrun or incomplete scan is `unknown`).
+- **Compare-and-set and stale coordinates:** pass the observed coordinate/expectation guard (`at=`). On a stale-coordinate refusal, re-read and reconcile instead of dropping guards or retrying blindly. Pair Subject ends are immutable.
+- **Governance ceremony:** cold changes (trust boundaries, provider publishes, vocabulary, settle grants beyond observations) always need review; warm changes (bounded observation settle grants, enabling runs) take one grant; hot writes follow ordinary `cx.tx` policy. Never self-approve, even with auth off; a proposal is not accepted state until an acceptance receipt coordinate lands. Attestations never rebind drifted citations or refresh stale pins. Hand repeatable automation to `automate-state`.

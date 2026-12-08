@@ -12,10 +12,10 @@ import argparse
 from collections.abc import Callable
 from pathlib import Path
 
-from cruxible_client import (
+from cruxible_client import Cruxible
+from cruxible_client.advanced import (
     Cardinality,
     ClaimRole,
-    Cruxible,
     Disposition,
     Duration,
     LocalEd25519ApprovalSigner,
@@ -106,12 +106,12 @@ def run(
         receipt = cx.activate(proposal_id)
         if receipt.status != "accepted":
             raise RuntimeError(f"Acceptance did not win: {receipt.status}")
-        world = cx.world()
         assert receipt.accepted_coordinate is not None
-        assert world.coordinate.model_dump(mode="json") == receipt.accepted_coordinate.model_dump(
+        card = cx.get(SUBJECT)
+        assert card.coordinate.model_dump(mode="json") == receipt.accepted_coordinate.model_dump(
             mode="json"
         )
-        rows = world.prefetch(subjects=(SUBJECT,), predicates=(PREDICATE,))
+        rows = card.claims(PREDICATE)
         if len(rows) != 1 or rows[0].verdict != "supported":
             raise ValueError("Expected one supported demo contender after acceptance")
         return rows[0]

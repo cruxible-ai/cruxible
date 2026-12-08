@@ -71,7 +71,12 @@ from cruxible_client.contracts.refusal_receipts import (
     claim_producer,
     claim_refusal_match_key,
 )
-from cruxible_core.indexes.history.history_index import history_reads_detached
+from cruxible_core.indexes.history.history_index import (
+    WORKING_WAL_CHECKPOINT_STRIDE,
+    WORKING_WAL_JOURNAL_SIZE_LIMIT,
+    configure_working_wal,
+    history_reads_detached,
+)
 from cruxible_core.indexes.proposals.proposal_index import _micros
 from cruxible_core.indexes.sql_batch import insert_rows, select_in
 from cruxible_core.storage.cas import BodyAccessContext, ContentAddressedBodyStore
@@ -206,6 +211,8 @@ def _candidate_claims(
     evaluation = evidence.read_evaluation(proposal_id)
     if evaluation.candidate_digest is None or evaluation.evaluated_tree_oid is None:
         return ()
+    if evidence.read_closed_locator(evaluation.candidate_digest) is not None:
+        return None
     candidate = evidence.read_candidate(evaluation.candidate_digest)
     paths = tuple(
         member.path
@@ -359,6 +366,7 @@ class RefusalIndex:
         self.checkpoints = 0
         # Whether a settle count committed since the log was last folded in.
         self._settled_unfolded = False
+        self._wal_commits = 0
 
     # -- connections ------------------------------------------------------
 
@@ -398,6 +406,7 @@ class RefusalIndex:
             self._open.append(connection)
             self._connection = connection
             connection.execute("PRAGMA journal_mode=WAL")
+            configure_working_wal(connection)
             schema = _schema(connection)
             if schema and schema != _expected_schema():
                 # Derived rows only: an earlier or unknown layout is dropped and
@@ -510,6 +519,7 @@ class RefusalIndex:
                 with suppress(sqlite3.Error):
                     connection.execute("ROLLBACK")
                 raise
+            self._maybe_checkpoint_wal(connection)
             yield connection
 
     # -- maintenance --------------------------------------------------------
@@ -758,6 +768,7 @@ class RefusalIndex:
                 with suppress(sqlite3.Error):
                     connection.execute("ROLLBACK")
                 raise
+            self._maybe_checkpoint_wal(connection)
 
     def record_rejection(
         self, instance: PlaybillInstance, record: ProposalWithdrawalRecord
@@ -972,6 +983,34 @@ class RefusalIndex:
         finally:
             self._lock.release()
 
+    def _maybe_checkpoint_wal(self, connection: sqlite3.Connection) -> None:
+        """Bounded periodic non-blocking WAL checkpoint for non-settle commits."""
+
+        if self._no_wait or is_previewing() or history_reads_detached():
+            return
+        self._wal_commits += 1
+        wal_path = self.path.with_name(self.path.name + "-wal")
+        try:
+            over_limit = wal_path.stat().st_size >= WORKING_WAL_JOURNAL_SIZE_LIMIT
+        except OSError:
+            over_limit = False
+        if not over_limit and self._wal_commits % WORKING_WAL_CHECKPOINT_STRIDE != 0:
+            return
+        if over_limit:
+            try:
+                connection.execute("PRAGMA busy_timeout=0")
+                row = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                if row is not None and row[0] != 0:
+                    connection.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            except sqlite3.Error:
+                pass
+            finally:
+                with suppress(sqlite3.Error):
+                    connection.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+            return
+        with suppress(sqlite3.Error):
+            connection.execute("PRAGMA wal_checkpoint(PASSIVE)")
+
     def _step(
         self,
         instance: PlaybillInstance,
@@ -1136,6 +1175,8 @@ class RefusalIndex:
                 with suppress(sqlite3.Error):
                     connection.execute("ROLLBACK")
             raise
+        if writable:
+            self._maybe_checkpoint_wal(connection)
         return tuple((row[1], row[3]) for row in rows)
 
     def prior_refusals(

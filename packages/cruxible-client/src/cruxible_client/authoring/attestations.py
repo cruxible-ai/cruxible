@@ -446,6 +446,7 @@ def attest_claim(
                 claim_id=claim, because=because, evidence=evidence
             ),
         )
+        claim = made.claim_id.removeprefix("Claim:")
         captures = tuple(
             ClaimAttestationCaptureReference(capture_digest=digest)
             for digest in made.capture_digests

@@ -38,6 +38,7 @@ from cruxible_core.indexes.acquisition import (
 )
 from cruxible_core.indexes.history.history_index import (
     commit_working_write,
+    configure_working_wal,
     history_reads_detached,
 )
 from cruxible_core.proposals.proposal_notes import admission_bytes
@@ -284,6 +285,7 @@ class ProposalIndex:
             self._connections.append(self._connection)
             self._connection.execute("PRAGMA foreign_keys=ON")
             self._connection.execute("PRAGMA journal_mode=WAL")
+            configure_working_wal(self._connection)
             schema = _schema_rows(self._connection)
             if _needs_recreate(schema):
                 self._connection.execute("BEGIN IMMEDIATE")
@@ -505,6 +507,13 @@ class ProposalIndex:
             raise ProposalIntegrityError("proposal located evidence names another admission")
         proposal_id = ids.pop()
         candidate_digest = evaluation.candidate_digest if evaluation else None
+        candidate_is_closed = bool(
+            candidate_digest is not None
+            and not (
+                evidence.candidates / f"{candidate_digest.removeprefix('sha256:')}.json"
+            ).exists()
+            and evidence.read_closed_locator(candidate_digest) is not None
+        )
         summary = (
             evidence.read_candidate_review_summary_if_present(candidate_digest)
             if candidate_digest
@@ -557,6 +566,7 @@ class ProposalIndex:
             _readmits=admission.readmits.source_proposal_id
             if admission is not None and admission.readmits is not None
             else None,
+            _candidate_is_closed=candidate_is_closed,
         )
 
     def _put(
@@ -564,6 +574,16 @@ class ProposalIndex:
     ) -> None:
         row = dict(row, accepted_sequence=_accepted_sequence(connection, row["candidate_digest"]))
         readmits = row.pop("_readmits", None)
+        candidate_is_closed = row.pop("_candidate_is_closed", False)
+        if candidate_is_closed:
+            prior = connection.execute(
+                "SELECT review_commit_oid, review_context_digest "
+                "FROM proposals WHERE proposal_id=?",
+                (row["proposal_id"],),
+            ).fetchone()
+            if prior is not None and prior[0] is not None:
+                row["review_commit_oid"] = prior[0]
+                row["review_context_digest"] = prior[1]
         names = ",".join(row)
         connection.execute(
             f"INSERT OR REPLACE INTO proposals ({names}) VALUES ({','.join('?' for _ in row)})",
@@ -801,9 +821,16 @@ class ProposalIndex:
                     marker = self._sync(evidence, writer, check_review_context=review_context)
                     # A clean checkpoint needs no durable marker rewrite on a read.
                     if marker.get("clean") is True:
-                        commit_working_write(
+                        after = commit_working_write(
                             writer, self._file_stamp, before, snapshots=self._snapshots
                         )
+                        if after != before:
+                            self._on_commit(before, after)
+                        if after != before or self._stamp != after:
+                            marker.update(database_stamp=after)
+                            self._write_marker(evidence.root, marker)
+                            self._stamp = after
+                            self._remember(evidence.root, marker)
                     else:
                         self._finish(evidence, writer, marker, before)
                 except BaseException:

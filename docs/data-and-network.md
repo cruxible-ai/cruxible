@@ -31,7 +31,7 @@ against the 0.6.0 source. They can drift in later releases.
 | Provider secrets (if an operator stores any) | `<state root>/daemon/provider-secrets/` | directories 0700, files 0600, **plaintext at rest** | core:runtime/provider_runtime.py:411-418; core:providers/provider_local_runtime.py:455-478 |
 | Request log | `<state root>/daemon/logs/server.log` (and `fatal.log`), rotated at 10 MiB, 5 files kept | each request logs method, route template, status, credential ID, label and type, principal ID, role, instance scope and ID, operation ID; no token and no body | core:server/config.py:208-228; core:server/request_logging.py:18-19, 174-188, 236-241 |
 | Principal (agent or person) key and settings | `~/.config/cruxible/keys/<instance>/<principal>/` (`$XDG_CONFIG_HOME` honoured); the reviewer `cruxible init --require-independent-approval` creates goes in `<instance>/reviewer/` unless `--reviewer-key-dir` names another directory | key unencrypted, 0600; `cruxible.env` holds the **bearer token in plaintext**, 0600 | core:cli/principal_settings.py:39-53, 83-87, 107-117; core:governance/keys.py:134; client:authoring/principal_settings.py:163-177 |
-| Workspace directory | `<your repo>/.cruxible/` (floor export, `world.pyi` stub) | refuses `$HOME` and any path inside the state root | client:contracts/workspace_layout.py:23-26, 109-125 |
+| Workspace directory | `<your repo>/.cruxible/` (floor export, `schema.py` stub) | refuses `$HOME` and any path inside the state root | client:contracts/workspace_layout.py:23-26, 109-125 |
 | Login service (only after `cruxible server install-service`) | `~/Library/LaunchAgents/*.plist` or `~/.config/systemd/user/cruxible.service` | holds no secrets, only `CRUXIBLE_SERVER_AUTH=true/false` | core:server/service_install.py:68-74, 94-124 |
 | `provider publish` build directory | a temporary directory (`cruxible-publish-*`) on the client, removed when the command ends; it holds the generated project, its `uv.lock` and the wheel, which are sent to the daemon as bytes | | core:cli/provider_publish.py:471, 509-537 |
 | Update-check cache (interactive CLI only) | `$XDG_CACHE_HOME/cruxible/update-check.json`, else `~/.cache/cruxible/update-check.json`: `{last_checked_at, latest_version}` and nothing else | written atomically; a write that fails is ignored | core:cli/update_check.py:51-91 |
@@ -124,10 +124,16 @@ Once the kit's automation is accepted, a daily trigger at 14:00 UTC runs these
   only a hash. Client copies sit in plaintext in `cruxible.env` or in
   `CRUXIBLE_SERVER_BEARER_TOKEN` (core:server/credentials.py:118-127;
   client:authoring/principal_settings.py:20).
-- **Provider secrets**: read from `CRUXIBLE_PROVIDER_SECRET_*` environment
-  variables or the plaintext file store. They reach the provider process
-  through an inherited pipe, not its environment or command line
-  (core:providers/provider_local_runtime.py:429-452, 1270-1282).
+- **Provider secrets**: managed locally by the operator with
+  `cruxible secret set|list|remove` under `<state-root>/daemon/provider-secrets/`
+  (mode `0700` directories, `0600` files) or via `CRUXIBLE_PROVIDER_SECRET_*`
+  environment variables (`file` checked before `environment` unless a Line
+  pins `resolver_kind`). No served HTTP route, MCP tool, or SDK method reads or
+  mutates secret custody. Governed Lines name only logical `realm/name`
+  references; active epochs resolve at run admission and reach the provider
+  subprocess keyed by declared secret slot name over an inherited pipe, never
+  argv, inherited env, ledger artifacts, receipts, or logs
+  (core:cli/commands/secret.py; core:providers/provider_local_runtime.py).
 - **Registry and mirror tokens**: environment only
   (`CRUXIBLE_REGISTRY_PASSWORD`, `CRUXIBLE_MIRROR_TOKEN`)
   (client:artifacts/registry.py:140-150; client:contracts/ledger_mirror.py:18).

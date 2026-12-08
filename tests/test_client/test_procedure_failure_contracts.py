@@ -163,6 +163,7 @@ def test_node_refusal_vocabulary_covers_every_executor_code() -> None:
         "budget_output_size",
         "budget_cost",
         "secret_bundle_too_large",
+        "secret_reference_invalid",
         "operation_refused",
         "provider_protocol_violation",
     }

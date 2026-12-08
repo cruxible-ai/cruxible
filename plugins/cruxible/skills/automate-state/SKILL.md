@@ -1,88 +1,69 @@
 ---
 name: automate-state
-description: Author or adapt requested Cruxible Procedures, Lines, Triggers, Mandates and Runbooks for repeatable work.
+description: Author or adapt Cruxible pipelines, Procedures, Lines, Triggers, Mandates and Runbooks.
 ---
 
 # Automate state
 
-> Requires the `cruxible` CLI or MCP server (`uv tool install cruxible` or `pip install cruxible`).
+> Start with `cruxible orient`, `cruxible next`, and `.cruxible/floor/`. Author through `cruxible python` typed by `.cruxible/schema.py`. Check `python-sdk.md` (`SDK doc:` from `cruxible orient`) first, then `lines-and-automation.md` in `Docs:` if needed (`rg ... | head -40`; skip `advanced-sdk.md` and `cli-reference.md` unless needed).
 
-Procedures and Lines keep accepted state aligned with reality. Normative Claims
-hold hypotheses, baselines, criteria, and verdicts; Procedures gather
-observations (fetching APIs, running scanners, executing experiments or
-benchmarks, or scoring with custom Python or ML models) at zero LLM tokens so
-new Captures and observation Claims either confirm standing beliefs or wake
-`cruxible next` for review and signed attestation.
+Procedures and Lines keep accepted state aligned with reality at zero LLM tokens, waking `cruxible next` only for review.
 
-Procedures describe deterministic work over accepted state and contracted
-provider results, and can be as simple or as sophisticated as the domain needs.
-A Procedure names no provider: each slot names a capability, a versioned kind
-of call with a request Contract, a result Contract and an effect (`cruxible
-orient --section capabilities`; the base kit holds the shared `workspace.` and
-`web.` ones). A Line binds each slot to a provider operation that serves its
-capability and fits it, and binds its `parameters` to the Procedure's params,
-under an authority ceiling. Mandates state the grant, scope and validity
-interval. A Runbook orders Line runs and actions; it does not widen their
-authority.
+## 1. Inspect live state and keep sessions lean
 
-Read `cruxible orient` and the relevant definitions before adding automation.
-A kit's Procedures and its automation template's Lines are a
-starting point to adapt, replace or extend.
+- Accepted state and `.cruxible/floor/` are the durable memory; avoid parallel session logs or re-reading old one-off scripts.
+- Run `cruxible orient` and `cruxible next`, and inspect `.cruxible/schema.py` (`*Row` `TypedDict`s for pipeline reducers). Filter JSON inline instead of writing temp files.
+- Point to source material rather than copying raw fast-moving payloads into Claims; hold only coarse durable facts and preserve exact provenance.
 
-What can start work: Triggers react to time (cron, cadence), to a Capture
-landing under a CaptureContract (capture_landing, the event path, so imports
-cascade), to accepted changes (generation_accepted) or to a window closing. A
-Trigger targets a Line, a Runbook or an internal action; a Runbook takes only
-time or generation_accepted schedules. `runbook preview` shows the cascades a
-Runbook's writes set off, before anything runs.
+## 2. Canonical pipeline (`cx.pipeline`, `pipe.test`, `tx.stage`)
 
-What a Procedure can read: state taps read accepted state (a Query or a
-ClaimType read) at the run's pinned coordinate, in dataflow order, recorded in
-the run's receipt. Use them to compute over what is known instead of
-re-fetching or re-deriving it. What a Capture holds is declared once, as its
-CaptureKind's layout (header fields and named record sets); an extract names
-a record set. Computation beyond read, call, extract, claims, filter, dedupe
-and inbox posts lives in a provider's derive operation behind a capability.
+```python
+from __future__ import annotations
 
-Keep heavy computation, parsing, filtering, experiments, and ML scoring in
-Python providers rather than cramming logic into a long Procedure graph. A
-pure provider is one file of `@derive` functions (`cruxible-provider-runtime`
-0.6.0): a `CaptureView` parameter reads a Capture input, and `derived_capture`
-(or `view.derive(...)`) returns a computed document, such as a
-`procedure_output` Capture, so a rich report stays one Capture and Claims hold
-its coarse facts. `cruxible provider publish FILE` builds and installs it;
-after an edit, `provider publish FILE --move` (or `provider install PACKAGE
---move`) registers the build and moves its Lines in one proposal. When no
-operation widens (capability, effect, endpoints, `may_truncate`), an
-observation settle grant keeps settle and an enabled Line stays enabled.
+from typing import TYPE_CHECKING
 
-A kit's manifest-named automation template is inert. Tailor sources, local
-names, timing and grants and submit it as authoring; it lands like any
-proposal. Never approve it yourself: a second agent (normally a subagent)
-acting as its own principal (`reviewer`, from `init
---require-independent-approval` or `principal add`) reviews the exact
-candidate and approves, using the CLI with the reviewer's settings (`cruxible
-context use --principal reviewer` or `CRUXIBLE_PRINCIPAL_ID=reviewer`) since
-subagents share the parent's MCP servers. With no second principal, set one up
-rather than self-approve; the person approves only if they asked to. Once accepted,
-`cruxible runbook preview <start>` shows reads, writes, ordering problems and
-what would settle or go to review; `cruxible runbook run <start>` executes
-when authorized. A review stop leaves a proposal to resolve before an
-explicit rerun; do not loop or self-approve.
+from cruxible_client import Cruxible
+from cruxible_provider_runtime import decline  # plain sync reducer; no @derive decorator
 
-A manual Line run and enabling scheduled execution are distinct decisions.
-Enabling consents to the current definition and Triggers; `cruxible line
-enable LINE... --runbook RUNBOOK` enables several, one receipt line each. A manual run may
-override a Line parameter; that run is then capped at propose. Facts copied
-from sources settle under a Line's Mandate; judgments always need review.
-For a Line that only observes, one grant covers every ClaimType it writes:
-`cruxible line grant LINE --settle-observations`, or `scope: "observations"`
-on a `procedure_mandate`. A mandate takes a span `expires` (`"90d"`) instead of
-`expires_at`, and `valid_from` defaults to submission. Inspect the accepted
-Mandate, not assumptions.
+if TYPE_CHECKING:
+    from schema import DecisionRow  # guard schema imports so provider publish stays standalone
 
-Served examples, contracts and refusals define legal syntax; the bundled
-[automation reference](references/lines-and-automation.md) explains each
-construct. See also the [copy-in rule](references/copy-in.md),
-[guarded edits](references/concurrent-edits.md) and
-[governance](references/governance-flow.md).
+def check_scan(feed, policy) -> list[DecisionRow]:  # multi-target: TypedDict of list[*Row]
+    data = feed.json() if hasattr(feed, "json") else feed
+    if policy.get("value"):  # state_input(model=..., field=...) supplies {subject, value, ...}
+        raise decline("scan_frozen", "Manual review required")
+    return [{"id": r["id"], "status": "active", "depends_on": []} for r in data["items"]]
+
+from schema import ScanPolicy  # authoring script import (not inside published reducer module)
+
+with Cruxible.connect() as cx:
+    pipe = cx.pipeline(
+        "sec.check_scan",
+        inputs={
+            "feed": cx.file_input("feed", capture_contract="sec.raw_scan", logical_source="scan-feed"),
+            "policy": cx.state_input("policy", model=ScanPolicy, field="freeze", subject="default"),
+        },
+        fn=check_scan,
+        refusals={"scan_frozen": "Manual review required"},
+    )
+    rows, verdict = pipe.test(
+        feed={"items": [{"id": "d1"}]},
+        policy={"subject": "sec.scan_policy/default", "value": False},
+    )
+    with cx.tx(because="Register sec.check_scan pipeline", accept="never") as tx:
+        tx.stage(pipe)  # later pass provider="pkg/0.1.0", mandate="settle", expires="P30D" to bind Line
+```
+
+- `cx.state_input(name, model=M, field="...")` yields one Claim view record (`{"subject": ..., "value": ...}`) and requires `subject="id"` (or adds a `<name>_subject` Line parameter); use `query="domain.query_name"` for a multi-Subject row list. In standalone reducer modules passed to `cruxible provider publish`, keep `schema` `*Row` imports under `if TYPE_CHECKING:`.
+
+- Missing `cx.file_input(...)` `CaptureContract`s are auto-synthesized (`shape="foreign_span"`, `grade="observed"`) and included in the same proposal; compatible existing contracts are reused intact. Multiple `tx.stage(...)` calls in one `cx.tx` automatically deduplicate shared pipeline definitions across parameterized Lines.
+- Reducers emit plain wire dicts (never `Subject` instances), with `list[T]` directly for `cardinality="many"` fields (including `[]`). Declared `decline(code, message)` produces `GateOutcome` `status="review_required"`.
+- Publish plain reducers with `cruxible provider publish FILE --pipeline NAME --yes --json [--offline ...]` (or `pipe.publish_provider(FILE)`).
+- On succession, `tx.stage(pipe, carry_lines=True, renew_mandate=True)` carries Lines and renews `settle` Mandates (`mandate="none"` retires active Mandates; `line_name=` scopes overrides to one Line). Inspect bound Lines via `cruxible line list`.
+- Legacy/low-level options (`pipe.preview()`, `pipe.submit()`, `pipe.bind_line(...)`, `ChangeSetDraft.merge(...)`, `ProcedureSequence`, and `@derive` for non-`--pipeline` modules) remain available under `cruxible_client.advanced` only for kits, shared capabilities, or custom DAGs.
+
+## 3. Govern, enable, dispatch, and evolve
+
+- Never self-approve proposals (even with auth off). Commit with `accept="never"`, trust `tx.receipt` instead of dumping full `proposal review` in the writer session, and wait once on an independent `reviewer` rather than polling `cruxible proposal list`. Reconcile stale-coordinate refusals against the new head instead of blindly retrying.
+- Enable a Line (`cruxible line enable NAME`) before dispatching; manual `cruxible line dispatch NAME` refuses with `line_not_enabled` while disabled. Admit observations with `cx.admit_source_capture(...)`, backfill pre-Line arrivals with `cruxible line evaluate NAME --backfill`, and drain obligations with `cruxible line dispatch NAME` (or `--resolve OCC_ID --because TEXT`).
+- Evolve via `tx.stage(...)` succession, `cx.automation(name).succeed(procedure=..., carry_lines=True).preview()`, or `cx.line(name).renew_mandate(...).preview()`.

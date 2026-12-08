@@ -368,23 +368,10 @@ ROUTES: dict[str, Callable[[World], object]] = {
     "tick.facts": lambda world: _worlds.tick(world, "facts"),
 }
 
-_PIECE_DIGEST = (
-    "every generation hashes its whole projection piece for the manifest's physical "
-    "digest (compiler/assembler.py:306 -> indexes/sqlite.py physical_file_digest); taking "
-    "it off the build path changes when manifests are published and is held for a ruling "
-    "(coordinator-scratch/dispatch/report-perf-per-change.md, fix 4)"
-)
-
 #: route -> counter -> why it still grows (file:line): each is a strict xfail.
-GROWS: dict[str, dict[str, str]] = {
-    route: {"piece_bytes_hashed": _PIECE_DIGEST}
-    for route in (
-        "write.trivial",
-        "write.create_100",
-        "proposal.activate_100",
-        "proposal.activate_create_100",
-    )
-}
+# All four piece_bytes_hashed xfails passed once MVCC replaced per-generation
+# whole-piece hashing with incremental WAL commits and logical accumulators.
+GROWS: dict[str, dict[str, str]] = {}
 
 
 @dataclass

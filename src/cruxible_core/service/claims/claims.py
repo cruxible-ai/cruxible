@@ -341,27 +341,25 @@ def _resolved_claim_id(
         pass
     else:
         return bare
-    return resolve_id_prefix(
-        bare,
-        _accepted_claim_ids(instance, coordinate=coordinate),
-        marker="CLM-",
-        label="Claim",
-    )
-
-
-def _accepted_claim_ids(
-    instance: PlaybillInstance,
-    *,
-    coordinate: AcceptedProjectionCoordinate,
-) -> tuple[str, ...]:
     with instance.accepted_history_reader(
         at=AcceptedCoordinate.from_internal(coordinate)
     ) as history:
         if history.sequence == 0:
-            return ()
+            return bare
+    lower = f"Claim:{bare}"
     with instance.bind_accepted_projection(coordinate) as projection:
-        rows = projection.typed.envelopes(kind="claim")
-        return tuple(row.identity.removeprefix("Claim:") for row in rows)
+        rows = projection.typed.connection.execute(
+            "SELECT identity FROM claims WHERE identity >= ? AND identity < ? "
+            "ORDER BY identity LIMIT 16",
+            (lower, lower + "\ufffd"),
+        ).fetchall()
+    candidates = tuple(str(row[0]).removeprefix("Claim:") for row in rows)
+    return resolve_id_prefix(
+        bare,
+        candidates,
+        marker="CLM-",
+        label="Claim",
+    )
 
 
 @positioned_read

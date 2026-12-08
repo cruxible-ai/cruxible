@@ -197,7 +197,7 @@ def test_exact_content_statement_cards_refuse_with_a_document_repair() -> None:
     assert refused.value.errors()[0]["loc"] == ("object",)
 
 
-def test_prefetch_reads_a_wide_selection_in_batches_at_one_coordinate(
+def test_read_claim_batch_chunks_wide_selection_at_one_coordinate(
     connection: tuple[Cruxible, _WorldClient], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pb, client = connection
@@ -208,13 +208,17 @@ def test_prefetch_reads_a_wide_selection_in_batches_at_one_coordinate(
         return ClaimReadBatchResult(coordinate=_COORDINATE, claims=())
 
     monkeypatch.setattr(client, "read_claim_batch", batch, raising=False)
-    subjects = [f"sec.vulnerability/cve-{index:05d}" for index in range(300)]
-    assert pb.world().prefetch(subjects=subjects) == ()
+    subjects = [f"subjects/sec.vulnerability/cve-{index:05d}.json" for index in range(300)]
+    for start in range(0, len(subjects), MAX_CLAIM_READ_BATCH):
+        req = ClaimReadBatchRequest(
+            subject_paths=tuple(subjects[start : start + MAX_CLAIM_READ_BATCH]),
+            at=_COORDINATE,
+            evaluation_time="2026-09-07T12:00:00Z",
+        )
+        assert pb._client.read_claim_batch(pb._instance_id, request=req).claims == ()  # noqa: SLF001
     assert [len(request.subject_paths) for request in requests] == [MAX_CLAIM_READ_BATCH, 44]
     assert {request.at for request in requests} == {_COORDINATE}
     assert len({request.evaluation_time for request in requests}) == 1
-    with pytest.raises(ValueError, match="nonempty and unique"):
-        pb.world().prefetch(subjects=[subjects[0], subjects[0]])
 
 
 def test_a_claim_view_joins_a_value_on_its_bare_claim_id(

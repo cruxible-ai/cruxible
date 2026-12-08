@@ -56,6 +56,7 @@ from cruxible_client.contracts.claim_types import ClaimType, claim_type_path, pa
 from cruxible_client.contracts.claims import ClaimArtifact, SubjectClaimObject, parse_claim
 from cruxible_client.contracts.errors import CruxibleError, ProjectionIntegrityError
 from cruxible_client.contracts.floor import (
+    FloorChecksums,
     FloorManifest,
     content_digest,
     floor_notes_digest,
@@ -66,6 +67,7 @@ from cruxible_client.contracts.floor_inventory import (
     floor_manifest_state,
 )
 from cruxible_client.contracts.notes import NOTE_PATH_RE, Note, parse_note
+from cruxible_client.contracts.sources import SourceRegistration, parse_source
 from cruxible_client.contracts.subjects import SubjectShell, parse_subject
 from cruxible_core.derived.memo import memo_get, memo_put
 from cruxible_core.derived.persistent import EMPTY_PCOUNTS, EMPTY_PSET, PCounts, PMap, PSet
@@ -74,10 +76,13 @@ from cruxible_core.indexes.projection import AcceptedCoordinate, AcceptedProject
 from cruxible_core.runtime.instance import PlaybillInstance
 from cruxible_core.service.discovery.field_names import short_field_name
 from cruxible_core.service.floor.floor_content import (
+    CHANGES_INDEX_PATH,
+    FLOOR_CHANGES_INDEX_LIMIT,
     FLOOR_README,
     change_path,
     change_rationales,
-    render_changes,
+    render_change_artifacts,
+    render_changes_index,
 )
 from cruxible_core.service.floor.floor_current import (
     IncomingEdge,
@@ -113,6 +118,7 @@ from cruxible_core.service.floor.floor_ontology import (
 from cruxible_core.service.floor.floor_sources import (
     DOCUMENTS_PREFIX,
     SOURCES_LEDGER_PATH,
+    SOURCES_PREFIX,
     SourcesLedgerState,
     build_sources_ledger,
     update_sources_ledger,
@@ -132,9 +138,10 @@ _INPUT_PREFIXES = (
     CLAIM_TYPES_PREFIX,
     DOCUMENTS_PREFIX,
     CAPTURE_CONTRACTS_PREFIX,
+    SOURCES_PREFIX,
 )
-# What sources/LEDGER reads: every Claim's backing, the Documents and the contracts.
-_SOURCE_PREFIXES = (CLAIMS_PREFIX, DOCUMENTS_PREFIX, CAPTURE_CONTRACTS_PREFIX)
+# What sources/LEDGER reads: Claim backings, Documents, contracts, and SourceRegistrations.
+_SOURCE_PREFIXES = (CLAIMS_PREFIX, DOCUMENTS_PREFIX, CAPTURE_CONTRACTS_PREFIX, SOURCES_PREFIX)
 _INDEX_KEY = ("floor-index",)
 # Prior heads the index keeps, so a delta from a recently delivered base reads
 # that base from memory instead of patching the head back to it.
@@ -207,6 +214,8 @@ class FloorInputs:
     notes_about: PMap[str, PSet[str]] = field(default_factory=PMap)
     note_targets: PMap[str, _Revisions] = field(default_factory=PMap)
     noted_latest: PMap[str, PCounts] = field(default_factory=PMap)
+    # Governed SourceRegistrations (`sources/<id>.json`), by path.
+    registered_sources: PMap[str, SourceRegistration] = field(default_factory=PMap)
 
     @property
     def sources_changed(self) -> int:
@@ -247,6 +256,8 @@ class FloorRender:
     sources: tuple[int, bytes] | None = None
     # Each shown change's rationale, read once when it entered the floor.
     rationales: PMap[int, tuple[str, ...]] = field(default_factory=PMap)
+    # Bounded recent generations rendered as one TSV line each for ``changes/INDEX``.
+    change_index_rows: PMap[int, str] = field(default_factory=PMap)
     # Each file's (content digest, byte length), taken once when it was rendered.
     digests: PMap[str, tuple[str, int]] = field(default_factory=PMap)
     # Kind -> its Subjects; live sequence -> how many live Claims and live
@@ -302,7 +313,7 @@ class FloorRender:
         )
 
     def manifest(self) -> FloorManifest:
-        """The floor's manifest; its entries are the inventory's, never rebuilt."""
+        """The floor's compact manifest header (< 1 KB)."""
 
         return self._manifest.manifest
 
@@ -310,6 +321,16 @@ class FloorRender:
         """The floor's exact ``manifest.json`` bytes."""
 
         return self._manifest.content
+
+    def checksums(self) -> FloorChecksums:
+        """The floor's checksums inventory; its entries are the inventory's, never rebuilt."""
+
+        return self._manifest.checksums
+
+    def checksums_content(self) -> bytes:
+        """The floor's exact ``checksums.json`` bytes."""
+
+        return self._manifest.checksums_content
 
     @cached_property
     def manifest_digest(self) -> str:
@@ -352,6 +373,8 @@ def _parse(path: str, content: bytes) -> tuple[str, Any]:
         return "document", True
     if path.startswith(CAPTURE_CONTRACTS_PREFIX):
         return "contract", parse_capture_contract(content, path=path)
+    if path.startswith(SOURCES_PREFIX) and path.endswith(".json"):
+        return "source", parse_source(content, path=path)
     if NOTE_PATH_RE.fullmatch(path):
         return "note", parse_note(content, path=path)
     return "other", None
@@ -760,7 +783,7 @@ def build_floor_inputs(
         paths = (
             *(
                 row.path
-                for kind in ("subject", "claim", "note", *_DEFINITION_KINDS)
+                for kind in ("subject", "claim", "note", "source", *_DEFINITION_KINDS)
                 for row in projection.typed.envelopes(kind=kind)
             ),
             *(path for path in document_paths if is_tracked(path)),
@@ -769,7 +792,16 @@ def build_floor_inputs(
         raw = {path: projection.typed.member_bytes(path) for path in paths}
     held: dict[str, dict[str, Any]] = {
         name: {}
-        for name in ("subject", "claim", "note", "claim_type", "document", "contract", "other")
+        for name in (
+            "subject",
+            "claim",
+            "note",
+            "claim_type",
+            "document",
+            "contract",
+            "source",
+            "other",
+        )
     }
     for path in document_paths:
         held["document"][path] = True
@@ -874,6 +906,7 @@ def build_floor_inputs(
         notes_about=PMap((key, PSet(found)) for key, found in notes_about.items()),
         note_targets=PMap(note_targets),
         noted_latest=PMap((key, PCounts(found)) for key, found in noted_latest.items()),
+        registered_sources=PMap(held["source"]),
     )
 
 
@@ -920,6 +953,7 @@ def _patch_floor_inputs(
     claim_types = inputs.claim_types.evolver()
     documents_added: list[str] = []
     documents_removed: list[str] = []
+    registered_sources = inputs.registered_sources.evolver()
     contracts = inputs.capture_contracts.evolver()
     types = inputs.types.evolver()
     contracts_by_digest = inputs.contracts_by_digest.evolver()
@@ -991,6 +1025,11 @@ def _patch_floor_inputs(
                 claim_types.discard(path)
         elif path.startswith(DOCUMENTS_PREFIX):
             (documents_added if kind == "document" else documents_removed).append(path)
+        elif path.startswith(SOURCES_PREFIX):
+            if kind == "source":
+                registered_sources[path] = value
+            else:
+                registered_sources.discard(path)
         elif path.startswith(CAPTURE_CONTRACTS_PREFIX):
             old_digest = contract_digests.get(path)
             if old_digest is not None:
@@ -1148,6 +1187,7 @@ def _patch_floor_inputs(
             notes_about=notes_about.persistent(),
             note_targets=note_targets.persistent(),
             noted_latest=noted_latest.persistent(),
+            registered_sources=registered_sources.persistent(),
         ),
         touched,
     )
@@ -1619,28 +1659,74 @@ def render_floor(
         for sequence in moved_sequences
         if sequence in held_before and sequence not in live_sequences
     }
+    recent_start = max(1, inputs.generation - FLOOR_CHANGES_INDEX_LIMIT + 1)
+    recent_seqs = tuple(range(recent_start, inputs.generation + 1))
+    recent_set = set(recent_seqs)
+    kept_index_rows: PMap[int, str] = PMap() if previous is None else previous.change_index_rows
+    prev_recent_set = set(kept_index_rows)
+    index_entered = [sequence for sequence in recent_seqs if sequence not in kept_index_rows]
+    index_left = [sequence for sequence in kept_index_rows if sequence not in recent_set]
+    rationale_candidates = moved_sequences | (recent_set ^ prev_recent_set)
+    rationale_entered = {
+        sequence
+        for sequence in rationale_candidates
+        if (sequence in live_sequences or sequence in recent_set)
+        and not (sequence in held_before or sequence in prev_recent_set)
+    }
+    rationale_left = {
+        sequence
+        for sequence in rationale_candidates
+        if (sequence in held_before or sequence in prev_recent_set)
+        and not (sequence in live_sequences or sequence in recent_set)
+    }
     kept_rationales: PMap[int, tuple[str, ...]] = (
         PMap() if previous is None else previous.rationales
     )
     rationales = kept_rationales.evolver()
     changes = (PMap() if previous is None else previous.changes).evolver()
-    for sequence in left:
+    for sequence in rationale_left:
         rationales.discard(sequence)
+    for sequence in left:
         if sequence in changes:
             changes.discard(sequence)
             files.drop(change_path(sequence))
-    rerender: dict[int, tuple[str, ...]] = {}
-    fetched = change_rationales(
-        instance, [history.generation(sequence) for sequence in sorted(entered)]
+    if rationale_entered:
+        fetched = change_rationales(
+            instance, [history.generation(sequence) for sequence in sorted(rationale_entered)]
+        )
+        for sequence, rationale in fetched.items():
+            rationales[sequence] = rationale
+    rerender: dict[int, tuple[str, ...]] = {
+        sequence: rationales[sequence]
+        for sequence in sorted(entered)
+        if sequence not in changes or kept_rationales.get(sequence) != rationales[sequence]
+    }
+    index_rationales: dict[int, tuple[str, ...]] = {
+        sequence: rationales[sequence] for sequence in index_entered
+    }
+    rendered_files, rendered_rows = render_change_artifacts(
+        instance,
+        history,
+        json_rationales=rerender,
+        index_rationales=index_rationales,
+        claims=inputs.claims,
+        notes=inputs.notes,
     )
-    for sequence, rationale in fetched.items():
-        rationales[sequence] = rationale
-        if sequence in changes and kept_rationales.get(sequence) == rationale:
-            continue
-        rerender[sequence] = rationale
-    for sequence, content in render_changes(instance, history, rerender).items():
+    for sequence, content in rendered_files.items():
         changes[sequence] = content
         files.fresh(change_path(sequence), content, sequence)
+    change_index_rows = kept_index_rows.evolver()
+    for sequence in index_left:
+        change_index_rows.discard(sequence)
+    for sequence, row in rendered_rows.items():
+        change_index_rows[sequence] = row
+    change_index_rows_now = change_index_rows.persistent()
+    if previous is None or index_entered or index_left or inputs.generation != previous.generation:
+        files.fresh(
+            CHANGES_INDEX_PATH,
+            render_changes_index(change_index_rows_now, changed_at=inputs.generation),
+            inputs.generation,
+        )
     if previous is None:
         files.fresh(README_PATH, _README_BYTES, 0)
     sources_changed = inputs.sources_changed
@@ -1654,6 +1740,7 @@ def render_floor(
                 latest=inputs.latest,
                 contracts=inputs.contracts_by_digest,
                 documents=inputs.documents,
+                registered_sources=inputs.registered_sources,
             )
         else:
             source_state = update_sources_ledger(
@@ -1665,6 +1752,8 @@ def render_floor(
                 documents=inputs.documents,
                 changed_claims=[path for path in changed if path.startswith(CLAIMS_PREFIX)],
                 changed_documents=[path for path in changed if path.startswith(DOCUMENTS_PREFIX)],
+                registered_sources=inputs.registered_sources,
+                changed_sources=[path for path in changed if path.startswith(SOURCES_PREFIX)],
                 # A contract change relabels only the Claims whose Captures
                 # were taken under its digest, before or after.
                 changed_contracts=[
@@ -1703,6 +1792,7 @@ def render_floor(
         files_now,
         sources,
         rationales=rationales.persistent(),
+        change_index_rows=change_index_rows_now,
         digests=digests_now,
         kinds=kinds_now,
         live_sequences=live_sequences,

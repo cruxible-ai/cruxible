@@ -142,9 +142,11 @@ def test_the_terminal_state_survives_a_restart_and_deletes_nothing(tmp_path: Pat
     assert reopened.descriptor.decommissioned.reason == "retired dogfood host"
     with pytest.raises(InstanceDecommissioned):
         reopened.store_document_body(b"anything")
-    # Nothing was deleted: every path that existed before still exists.
+    # Nothing was deleted: every durable path that existed before still exists
+    # (SQLite removes transient -wal/-shm sidecars when the last handle closes).
+    before_durable = {p for p in before if not p.endswith(("-wal", "-shm"))}
     after = sorted(str(path.relative_to(instance.root)) for path in instance.root.rglob("*"))
-    assert set(before) <= set(after)
+    assert before_durable <= set(after)
     assert reopened.accepted_coordinate() == instance.accepted_coordinate()
 
 

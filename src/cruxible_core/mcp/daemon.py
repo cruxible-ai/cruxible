@@ -30,9 +30,9 @@ import threading
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import httpx
 
@@ -85,6 +85,8 @@ class DaemonTarget:
     server_url: str | None
     server_socket: str | None
     source: DaemonSource
+    #: Parsed ``/version`` payload from the liveness probe that selected this target, if any.
+    version_payload: dict[str, Any] | None = field(default=None, compare=False, repr=False)
 
     @property
     def label(self) -> str:
@@ -152,13 +154,61 @@ def _workspace_transport(env: Mapping[str, str]) -> DaemonTarget | None:
     return DaemonTarget(resolved.server_url, resolved.server_socket, "workspace")
 
 
-def _answers(*, server_url: str | None = None, server_socket: str | None = None) -> bool:
-    """Whether a Cruxible daemon answers its public version probe there."""
+_PROBED_VERSION_TTL_S = 10.0
+_PROBED_VERSIONS_LOCK = threading.Lock()
+_PROBED_VERSIONS: dict[tuple[str | None, str | None], tuple[float, dict[str, Any]]] = {}
+
+
+def _probe_key(
+    *, server_url: str | None = None, server_socket: str | None = None
+) -> tuple[str | None, str | None]:
+    if server_socket is not None:
+        try:
+            normalized = str(Path(server_socket).expanduser().resolve(strict=False))
+        except (OSError, RuntimeError):
+            normalized = server_socket
+        return (None, normalized)
+    return (server_url.rstrip("/") if server_url is not None else None, None)
+
+
+def _remember_probed_version(
+    payload: dict[str, Any],
+    *,
+    server_url: str | None = None,
+    server_socket: str | None = None,
+) -> None:
+    if not isinstance(payload.get("version"), str):
+        return
+    key = _probe_key(server_url=server_url, server_socket=server_socket)
+    with _PROBED_VERSIONS_LOCK:
+        _PROBED_VERSIONS[key] = (time.monotonic(), dict(payload))
+
+
+def consume_probed_version(
+    *, server_url: str | None = None, server_socket: str | None = None
+) -> dict[str, Any] | None:
+    """Pop the fresh ``/version`` payload captured by a recent liveness probe, if any."""
+
+    key = _probe_key(server_url=server_url, server_socket=server_socket)
+    with _PROBED_VERSIONS_LOCK:
+        entry = _PROBED_VERSIONS.pop(key, None)
+    if entry is None:
+        return None
+    recorded_at, payload = entry
+    if time.monotonic() - recorded_at > _PROBED_VERSION_TTL_S:
+        return None
+    return payload
+
+
+def _probe_version(
+    *, server_url: str | None = None, server_socket: str | None = None
+) -> dict[str, Any] | None:
+    """Probe ``GET /version`` and return its parsed JSON object (``{}`` on non-JSON 200)."""
 
     try:
         if server_socket is not None:
             if not os.path.exists(server_socket):
-                return False
+                return None
             probe = httpx.Client(
                 base_url="http://cruxible",
                 transport=httpx.HTTPTransport(uds=server_socket),
@@ -170,8 +220,43 @@ def _answers(*, server_url: str | None = None, server_socket: str | None = None)
         with probe:
             response = probe.get("/version")
     except (httpx.HTTPError, OSError):
-        return False
-    return response.status_code == 200
+        return None
+    if response.status_code != 200:
+        return None
+    try:
+        decoded = response.json()
+    except ValueError:
+        return {}
+    if isinstance(decoded, dict):
+        _remember_probed_version(decoded, server_url=server_url, server_socket=server_socket)
+        return decoded
+    return {}
+
+
+def _answers(*, server_url: str | None = None, server_socket: str | None = None) -> bool:
+    """Whether a Cruxible daemon answers its public version probe there."""
+
+    return _probe_version(server_url=server_url, server_socket=server_socket) is not None
+
+
+_DEFAULT_ANSWERS = _answers
+
+
+def probe_daemon_version(
+    *, server_url: str | None = None, server_socket: str | None = None
+) -> tuple[bool, dict[str, Any] | None]:
+    """Check whether a daemon answers, returning its parsed ``/version`` payload when available.
+
+    Respects monkeypatched ``daemon._answers`` in unit tests without extra probes.
+    """
+
+    if _answers is _DEFAULT_ANSWERS:
+        payload = _probe_version(server_url=server_url, server_socket=server_socket)
+        if payload is None:
+            return False, None
+        return True, payload if isinstance(payload.get("version"), str) else None
+    answered = _answers(server_url=server_url, server_socket=server_socket)
+    return answered, None
 
 
 def answering_default_socket(environ: Mapping[str, str] | None = None) -> str | None:
@@ -258,8 +343,9 @@ def ensure_local_daemon(
 
     env = os.environ if environ is None else environ
     socket_path = default_socket_path(state_root)
-    if _answers(server_socket=str(socket_path)):
-        return DaemonTarget(None, str(socket_path), "default_socket")
+    answered, payload = probe_daemon_version(server_socket=str(socket_path))
+    if answered:
+        return DaemonTarget(None, str(socket_path), "default_socket", version_payload=payload)
     with _autostart_lock(state_root, socket_path):
         return _start_under_lock(state_root, socket_path, env)
 
@@ -268,13 +354,17 @@ def _start_under_lock(state_root: Path, socket_path: Path, env: Mapping[str, str
     """Reuse or start the daemon while holding the auto-start lock; never two."""
 
     # Another adapter may have started it while this one waited for the lock.
-    if _answers(server_socket=str(socket_path)):
-        return DaemonTarget(None, str(socket_path), "default_socket")
+    answered, payload = probe_daemon_version(server_socket=str(socket_path))
+    if answered:
+        return DaemonTarget(None, str(socket_path), "default_socket", version_payload=payload)
     holder = read_state_lock(state_root) if state_lock_holder_is_alive(state_root) else None
     if holder is not None:
         target = _holder_target(holder.transport)
-        if _answers(server_url=target.server_url, server_socket=target.server_socket):
-            return target
+        holder_answered, holder_payload = probe_daemon_version(
+            server_url=target.server_url, server_socket=target.server_socket
+        )
+        if holder_answered:
+            return replace(target, version_payload=holder_payload)
         raise DaemonUnavailableError(
             f"state root {state_root} is held by daemon pid {holder.pid} on "
             f"{holder.transport}, which does not answer; repair: wait for it to finish "
@@ -303,12 +393,12 @@ def _start_under_lock(state_root: Path, socket_path: Path, env: Mapping[str, str
                 f"the installed Cruxible service for {state_root} did not start: {exc}; "
                 f"repair: {_repair(state_root, socket_path)}"
             ) from exc
-        _wait_until_answering(target, state_root, socket_path, process=None)
-        return target
+        service_payload = _wait_until_answering(target, state_root, socket_path, process=None)
+        return replace(target, version_payload=service_payload)
     process = _spawn_daemon(state_root, socket_path, env)
     target = DaemonTarget(None, str(socket_path), "started")
-    _wait_until_answering(target, state_root, socket_path, process=process)
-    return target
+    started_payload = _wait_until_answering(target, state_root, socket_path, process=process)
+    return replace(target, version_payload=started_payload)
 
 
 def _cruxible_executable() -> str | None:
@@ -450,11 +540,14 @@ def _wait_until_answering(
     socket_path: Path,
     *,
     process: subprocess.Popen[bytes] | None,
-) -> None:
+) -> dict[str, Any] | None:
     deadline = time.monotonic() + _START_TIMEOUT_S
     while time.monotonic() < deadline:
-        if _answers(server_url=target.server_url, server_socket=target.server_socket):
-            return
+        answered, payload = probe_daemon_version(
+            server_url=target.server_url, server_socket=target.server_socket
+        )
+        if answered:
+            return payload
         if process is not None and process.poll() is not None:
             raise DaemonUnavailableError(
                 f"the daemon started for {state_root} exited with status {process.returncode} "

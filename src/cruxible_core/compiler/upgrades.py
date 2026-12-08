@@ -21,16 +21,33 @@ from cruxible_client.contracts.laws import (
 from cruxible_client.contracts.types import CompilerCoordinate
 from cruxible_core.compiler.compiler import (
     COMPILER_REVISION_73,
+    COMPILER_REVISION_74,
+    COMPILER_REVISION_75,
+    COMPILER_REVISION_76,
     CURRENT_COMPILER,
     compiler_revision_label,
 )
 from cruxible_core.indexes.projection import AcceptedProjectionCoordinate
 
 #: Explicit forward edges: (source, target) -> the law that judges the
-#: transition. Revision 73 (0.5.x) moves to revision 74; nothing else implies
-#: permission to move, and no edge leads back.
+#: transition. Revisions 73 (0.5.x), 74 (0.6.x), 75, and 76 (rc/0.7.0) move to
+#: revision 77; historical edges stay installed so prior upgrades replay
+#: cleanly, and no edge leads back.
 _UPGRADE_EDGES: Mapping[tuple[CompilerCoordinate, CompilerCoordinate], InstalledAcceptanceLaw] = (
-    MappingProxyType({(COMPILER_REVISION_73, CURRENT_COMPILER): COMPILER_UPGRADE_ACCEPTANCE_LAW})
+    MappingProxyType(
+        {
+            (COMPILER_REVISION_73, COMPILER_REVISION_74): COMPILER_UPGRADE_ACCEPTANCE_LAW,
+            (COMPILER_REVISION_73, COMPILER_REVISION_75): COMPILER_UPGRADE_ACCEPTANCE_LAW,
+            (COMPILER_REVISION_74, COMPILER_REVISION_75): COMPILER_UPGRADE_ACCEPTANCE_LAW,
+            (COMPILER_REVISION_73, COMPILER_REVISION_76): COMPILER_UPGRADE_ACCEPTANCE_LAW,
+            (COMPILER_REVISION_74, COMPILER_REVISION_76): COMPILER_UPGRADE_ACCEPTANCE_LAW,
+            (COMPILER_REVISION_75, COMPILER_REVISION_76): COMPILER_UPGRADE_ACCEPTANCE_LAW,
+            (COMPILER_REVISION_73, CURRENT_COMPILER): COMPILER_UPGRADE_ACCEPTANCE_LAW,
+            (COMPILER_REVISION_74, CURRENT_COMPILER): COMPILER_UPGRADE_ACCEPTANCE_LAW,
+            (COMPILER_REVISION_75, CURRENT_COMPILER): COMPILER_UPGRADE_ACCEPTANCE_LAW,
+            (COMPILER_REVISION_76, CURRENT_COMPILER): COMPILER_UPGRADE_ACCEPTANCE_LAW,
+        }
+    )
 )
 
 

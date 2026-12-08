@@ -105,7 +105,19 @@ if TYPE_CHECKING:
 #: 20: a new row map of a Capture derives the Claims citing it again. A state built
 #: at 19 can hold a supported Claim with its cursor already past the conflicting map,
 #: which no later record names: it must rebuild once.
-FORMAT = 20
+#: 21: governed snapshot SourceRegistration drift rows (``SNAPSHOT_SOURCE``) and
+#: ``source_kind``/``selector_json`` columns on ``citation_commitments``.
+#: 22: unbounded stale-dependency detection (no 50-item/32 KiB prefix budget) and
+#: per-edge ``SOURCE`` keys so single-leaf refreshes stay O(1) and upgraded states
+#: recover any omitted stale tails.
+#: 23: ``claim_dependency_stale`` rows lead with ``cruxible.get`` inspect-first
+#: repairs and place ``cruxible.claim.retire`` as a secondary alternative.
+#: 24: ``whole`` column on ``citation_commitments`` so whole-file workspace
+#: citations compare the full source digest instead of unique substring matches.
+#: 25: ``claim_citation_commitments`` keeps carried-over citations visible across
+#: ClaimType succession (ignoring ``claim_type_digest``-only statement changes), so
+#: states built at 24 must rebuild once to recover any masked commitments.
+FORMAT = 25
 #: (<TEXT>, <CLAIM_ID>), and a due dispatch names its Line. A state built at 15 stores
 #: rows with the old commands and ids, so it must rebuild once. (15: subject-end entries
 #: per (end, pair) key; live key-object index.)
@@ -191,10 +203,13 @@ CREATE TABLE citation_commitments (
  claim_id TEXT NOT NULL, citation_id TEXT NOT NULL, commitment_digest TEXT NOT NULL,
  byte_length INTEGER NOT NULL, source_id TEXT, source_digest TEXT, original_start INTEGER,
  original_end INTEGER, lineage_note TEXT, set_arguments TEXT, section TEXT,
+ source_kind TEXT, selector_json TEXT, whole INTEGER NOT NULL DEFAULT 0,
  PRIMARY KEY(claim_id,citation_id)
 ) STRICT;
 CREATE INDEX citation_commitments_by_source ON citation_commitments(source_id,claim_id)
  WHERE source_id IS NOT NULL;
+CREATE INDEX citation_commitments_by_snapshot_source ON citation_commitments(source_id,claim_id)
+ WHERE source_id IS NOT NULL AND source_kind='snapshot';
 CREATE INDEX citation_commitments_by_id ON citation_commitments(citation_id);
 CREATE INDEX claim_facts_citation_errors ON claim_facts(claim_id) WHERE citation_error IS NOT NULL;
 CREATE TABLE citation_unavailable (
@@ -513,6 +528,9 @@ def _citation_row(claim_id: str, commitment: Any) -> tuple[Any, ...]:
         if commitment.set_arguments is None
         else _json([list(item) for item in commitment.set_arguments]),
         None if commitment.section is None else _json(list(commitment.section)),
+        commitment.source_kind,
+        commitment.selector_json,
+        1 if commitment.whole else 0,
     )
 
 
@@ -976,6 +994,8 @@ class _Delta:
     #: Subject and ClaimType member paths the generations changed: a threshold
     #: reads its Claim's referents at them.
     referents: set[str] = field(default_factory=set)
+    #: Governed SourceRegistration source_ids changed in the accepted generations.
+    sources: set[str] = field(default_factory=set)
     #: Live Subjects by path (their kind), None for one no longer live (R9).
     subjects: dict[str, str | None] = field(default_factory=dict)
     #: Live ProcedureMandates by path (identity, expiry), None for one no longer live.
@@ -1233,6 +1253,8 @@ class _Touched:
     members: set[tuple[str, str, str]] = field(default_factory=set)
     #: Subject and ClaimType member paths the generations changed.
     referents: set[str] = field(default_factory=set)
+    #: Governed SourceRegistration source_ids the generations changed.
+    sources: set[str] = field(default_factory=set)
 
 
 def _touched(
@@ -1263,6 +1285,7 @@ def _touched(
     shells: set[str] = set()
     members: set[tuple[str, str, str]] = set()
     referents: set[str] = set()
+    sources: set[str] = set()
     if cursors.generation != heads.generation:
         with instance.accepted_history_reader(
             at=AcceptedCoordinate.from_internal(heads.coordinate)
@@ -1281,6 +1304,8 @@ def _touched(
                 keys.add(f"law:{path}")
             elif path.startswith("providers/") and path.endswith(".json"):
                 keys.add(f"provider:Provider:{path.removeprefix('providers/')[:-5]}")
+            elif path.startswith("sources/") and path.endswith(".json"):
+                sources.add(path.removeprefix("sources/")[:-5])
             elif path.startswith("attestations/"):
                 attested.append(path)
         members = _attestation_members(
@@ -1378,6 +1403,7 @@ def _touched(
         shells=shells,
         members=members,
         referents=referents,
+        sources=sources,
     )
 
 
@@ -1592,7 +1618,9 @@ def _apply_facts(connection: sqlite3.Connection, delta: _Delta) -> set[str]:
     """Apply one Layer 1 change set in the caller's transaction.
 
     Returns the Claims whose stored status moved: a slot's rows read its
-    members' statuses, so each moved status dirties its slot.
+    members' statuses, so each moved status dirties its slot. Also records any
+    governed snapshot ``source_id``s touched by replaced or removed Claims on
+    ``delta.sources``.
     """
 
     moved: set[str] = set()
@@ -1605,6 +1633,15 @@ def _apply_facts(connection: sqlite3.Connection, delta: _Delta) -> set[str]:
             replaced,
         )
     }
+    delta.sources.update(
+        str(row[0])
+        for row in _rows(
+            connection,
+            "SELECT DISTINCT source_id FROM citation_commitments "
+            "WHERE claim_id IN ({marks}) AND source_kind='snapshot' AND source_id IS NOT NULL",
+            replaced,
+        )
+    )
     for table in (
         "claim_facts",
         "fact_reads",
@@ -1638,7 +1675,13 @@ def _apply_facts(connection: sqlite3.Connection, delta: _Delta) -> set[str]:
             "INSERT INTO fact_reads VALUES (?,?)", ((key, identity) for key in sorted(facts.reads))
         )
         connection.executemany(
-            "INSERT INTO citation_commitments VALUES (?,?,?,?,?,?,?,?,?,?,?)", facts.citations
+            "INSERT INTO citation_commitments VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            facts.citations,
+        )
+        delta.sources.update(
+            str(citation[4])
+            for citation in facts.citations
+            if citation[4] is not None and citation[11] == "snapshot"
         )
         connection.executemany(
             "INSERT INTO citation_unavailable VALUES (?,?,?)",
@@ -1830,8 +1873,11 @@ def _dirty_keys(
     after = _stored_facts(connection, replaced)
     res_slots: set[str] = set()
     conflict_slots: set[str] = set()
-    digests: set[str] = set()
-    targets: set[str] = set()
+    source_digests: dict[str, set[str]] = defaultdict(set)
+    source_ids: set[str] = set()
+    dep_digests: dict[str, set[str]] = defaultdict(set)
+    old_source_digests: dict[str, set[str]] = defaultdict(set)
+    old_dep_digests: dict[str, set[str]] = defaultdict(set)
     for identity in replaced:
         old, new = delta.before.get(identity), after.get(identity)
         if _moved(old, new, _THRESHOLD_READS) or (
@@ -1843,7 +1889,14 @@ def _dirty_keys(
         if _moved(old, new, _DOOR_READS):
             keys.add((rows.DOOR, identity))
         if _moved(old, new, _SOURCE_READS):
-            keys.add((rows.SOURCE, identity))
+            source_ids.add(identity)
+            for side in (old, new):
+                if side is not None:
+                    for digest in _json_list(side["lineage_digests"]):
+                        source_digests[digest].add(identity)
+            if old is not None:
+                for digest in _json_list(old["lineage_digests"]):
+                    old_source_digests[digest].add(identity)
         if _moved(old, new, _SLOT_READS):
             for side in (old, new):
                 if side is not None and side["lifecycle"] == "live":
@@ -1852,8 +1905,14 @@ def _dirty_keys(
         if _moved(old, new, _DEPENDENT_READS):
             for side in (old, new):
                 if side is not None:
-                    digests.update(_json_list(side["input_digests"]))
-                    targets.update(_json_list(side["pin_targets"]))
+                    for digest in _json_list(side["input_digests"]):
+                        dep_digests[digest].add(identity)
+                    for target in _json_list(side["pin_targets"]):
+                        if target.startswith("Claim:") and target != identity:
+                            keys.add((rows.SOURCE, rows.source_edge_key(target, identity)))
+            if old is not None:
+                for digest in _json_list(old["input_digests"]):
+                    old_dep_digests[digest].add(identity)
     for row in _stored_facts(connection, moved - replaced).values():
         if row["lifecycle"] == "live":
             res_slots.add(str(row["res_slot"]))
@@ -1895,20 +1954,46 @@ def _dirty_keys(
             tuple(sorted(f"capture:{digest}" for digest in delta.landed)),
         )
     )
-    keys.update(
-        (rows.SOURCE, str(row[0]))
-        for row in _rows(
+    if source_digests:
+        for digest, dep_id in _rows(
             connection,
-            "SELECT DISTINCT claim_id FROM claim_lineage WHERE digest IN ({marks})",
-            tuple(sorted(digests)),
-        )
-    )
-    keys.update((rows.SOURCE, target) for target in targets if target.startswith("Claim:"))
+            "SELECT digest,claim_id FROM claim_inputs WHERE digest IN ({marks})",
+            tuple(sorted(source_digests)),
+        ):
+            dep = str(dep_id)
+            for src in source_digests[str(digest)]:
+                if src != dep:
+                    keys.add((rows.SOURCE, rows.source_edge_key(src, dep)))
+    if source_ids:
+        for target, dep_id in _rows(
+            connection,
+            "SELECT target,claim_id FROM claim_pins WHERE target IN ({marks})",
+            tuple(sorted(source_ids)),
+        ):
+            src, dep = str(target), str(dep_id)
+            if src != dep:
+                keys.add((rows.SOURCE, rows.source_edge_key(src, dep)))
+    if dep_digests:
+        for digest, src_id in _rows(
+            connection,
+            "SELECT digest,claim_id FROM claim_lineage WHERE digest IN ({marks})",
+            tuple(sorted(dep_digests)),
+        ):
+            src = str(src_id)
+            for dep in dep_digests[str(digest)]:
+                if src != dep:
+                    keys.add((rows.SOURCE, rows.source_edge_key(src, dep)))
+    for digest in set(old_source_digests) & set(old_dep_digests):
+        for src in old_source_digests[digest]:
+            for dep in old_dep_digests[digest]:
+                if src != dep:
+                    keys.add((rows.SOURCE, rows.source_edge_key(src, dep)))
     keys.update(
         _subject_end_keys(
             connection, [(delta.before.get(identity), after.get(identity)) for identity in replaced]
         )
     )
+    keys.update((rows.SNAPSHOT_SOURCE, source_id) for source_id in delta.sources)
     return keys
 
 
@@ -2025,9 +2110,18 @@ def _all_keys(
     for claim_id, lifecycle, conflict_slot in connection.execute(
         "SELECT claim_id,lifecycle,conflict_slot FROM claim_facts"
     ):
-        keys.add((rows.SOURCE, str(claim_id)))
         if lifecycle == "live":
             keys.update(((rows.THRESHOLD, str(claim_id)), (rows.SLOT, str(conflict_slot))))
+    keys.update(
+        (rows.SOURCE, rows.source_edge_key(str(row[0]), str(row[1])))
+        for row in connection.execute(
+            "SELECT DISTINCT l.claim_id,i.claim_id FROM claim_lineage AS l "
+            "JOIN claim_inputs AS i ON i.digest=l.digest WHERE l.claim_id!=i.claim_id "
+            "UNION "
+            "SELECT target,claim_id FROM claim_pins "
+            "WHERE target LIKE 'Claim:%' AND target!=claim_id"
+        )
+    )
     keys.update(
         (rows.DOOR, str(row[0]))
         for row in connection.execute(
@@ -2039,6 +2133,14 @@ def _all_keys(
             (rows.DOOR, str(envelope.statement.claim_identity.qualified))
             for envelope in projection.typed.claim_attestations(basis="new_capture")
         )
+    keys.update(
+        (rows.SNAPSHOT_SOURCE, str(row[0]))
+        for row in connection.execute(
+            "SELECT DISTINCT source_id FROM citation_commitments "
+            "INDEXED BY citation_commitments_by_snapshot_source "
+            "WHERE source_id IS NOT NULL AND source_kind='snapshot'"
+        )
+    )
     return keys
 
 
@@ -2259,6 +2361,7 @@ def _changes(
     delta.landed = touched.landed
     delta.members = touched.members
     delta.referents = touched.referents
+    delta.sources = touched.sources
     if touched.shells:
         delta.subjects, delta.mandates = _shells(instance, heads.coordinate, touched.shells)
     return _Change(delta, touched.at)
@@ -2518,6 +2621,55 @@ def _serving(
     return result, heads
 
 
+def served_stale_based_on_claims(
+    instance: Any,
+    *,
+    coordinate: AcceptedProjectionCoordinate | None,
+    door_head: str | None,
+    evaluation_time: datetime,
+) -> tuple[str, ...] | None:
+    """Stale ``based-on`` dependent Claim identities served from Layer 2, or None if cold.
+
+    Reads only the ``dependency`` row family (seeking ``claim_rows`` on its
+    primary-key prefix ``family='dependency'``), never scanning unrelated
+    finding families or computing full-queue holds.
+    """
+
+    from cruxible_client.contracts.claims import BASED_ON_CLAIM_PIN_ROLE
+
+    def _read_based_on_seeds(
+        connection: sqlite3.Connection, _at_coordinate: AcceptedProjectionCoordinate
+    ) -> tuple[str, ...]:
+        seeds: set[str] = set()
+        for key, raw_json in connection.execute(
+            "SELECT key, row_json FROM claim_rows WHERE family=? ORDER BY key, ordinal",
+            (rows.DEPENDENCY,),
+        ):
+            payload = json.loads(str(raw_json))
+            detail = payload.get("detail") if isinstance(payload, Mapping) else None
+            stale_inputs = detail.get("stale_inputs") if isinstance(detail, Mapping) else None
+            if not isinstance(stale_inputs, list):
+                continue
+            if any(
+                isinstance(entry, Mapping) and entry.get("pin_role") == BASED_ON_CLAIM_PIN_ROLE
+                for entry in stale_inputs
+            ):
+                seeds.add(str(key).removeprefix("Claim:"))
+        return tuple(sorted(seeds, key=lambda item: item.encode("ascii")))
+
+    served = _serving(
+        instance,
+        coordinate=coordinate,
+        door_head=door_head,
+        evaluation_time=evaluation_time,
+        read=_read_based_on_seeds,
+    )
+    if served is None:
+        return None
+    found, _heads = served
+    return found
+
+
 def served_claim_rows(
     instance: Any,
     *,
@@ -2583,6 +2735,15 @@ def _selected_keys(connection: sqlite3.Connection, claims: Sequence[str]) -> set
             connection,
             "SELECT conflict_slot FROM claim_facts WHERE lifecycle='live' "
             "AND claim_id IN ({marks})",
+            tuple(sorted(set(claims))),
+        )
+    )
+    keys.update(
+        (rows.SNAPSHOT_SOURCE, str(row[0]))
+        for row in _rows(
+            connection,
+            "SELECT DISTINCT source_id FROM citation_commitments "
+            "WHERE claim_id IN ({marks}) AND source_kind='snapshot' AND source_id IS NOT NULL",
             tuple(sorted(set(claims))),
         )
     )
@@ -2665,8 +2826,10 @@ def _refuse_errors(
             derived.keys[(rows.SLOT, key)] = rows.derive_one(context, rows.SLOT, key)
         for key, result in rows.door_keys(context, of(rows.DOOR)).items():
             derived.keys[(rows.DOOR, key)] = result
-        for key in of(rows.SOURCE):
-            derived.keys[(rows.SOURCE, key)] = rows.source_key(context, key)
+        for key, result in rows.source_keys(context, of(rows.SOURCE)).items():
+            derived.keys[(rows.SOURCE, key)] = result
+        for key in of(rows.SNAPSHOT_SOURCE):
+            derived.keys[(rows.SNAPSHOT_SOURCE, key)] = rows.snapshot_source_key(context, key)
         rows.apply_dependents(connection, rows.apply(connection, derived))
     if keys is not None:
         return
@@ -2719,6 +2882,19 @@ def _read_served(
         instance, connection, coordinate=coordinate, evaluation_time=evaluation_time, keys=keys
     )
     found = rows.stored_rows(connection, keys)
+    if any(order[0] == rows.FAMILY_RANK[rows.SNAPSHOT_SOURCE] for order, _item in found):
+        from cruxible_core.service.discovery.next import _refresh_drift_coordinate
+
+        public_coordinate = AcceptedCoordinate.from_internal(coordinate)
+        selected_set = None if claims is None else set(claims)
+        refreshed: list[tuple[tuple[Any, ...], PlaybillNextItemV1]] = []
+        for order, item in found:
+            if order[0] == rows.FAMILY_RANK[rows.SNAPSHOT_SOURCE]:
+                if selected_set is not None and item.subject_identity not in selected_set:
+                    continue
+                item = _refresh_drift_coordinate(item, public_coordinate)
+            refreshed.append((order, item))
+        found = refreshed
     if expiring_within.microseconds != DEFAULT_EXPIRING_WITHIN_MICROSECONDS:
         found = _recomposed(
             instance,
@@ -2815,25 +2991,42 @@ def _served_citations(
         return None, False, ()
     error = connection.execute(_CITATION_ERROR).fetchone() is not None
     columns = (
-        "claim_id,citation_id,commitment_digest,byte_length,source_id,source_digest,"
-        "original_start,original_end,lineage_note,set_arguments,section"
+        "c.claim_id,c.citation_id,c.commitment_digest,c.byte_length,c.source_id,"
+        "c.source_digest,c.original_start,c.original_end,c.lineage_note,"
+        "c.set_arguments,c.section,c.source_kind,c.selector_json,c.whole,"
+        "f.subject_path,f.predicate"
     )
     found = (
         connection.execute(
-            f"SELECT {columns} FROM citation_commitments INDEXED BY citation_commitments_by_source "
-            "WHERE source_id IS NOT NULL AND source_digest IS NOT NULL"
+            f"SELECT {columns} FROM citation_commitments c "
+            "INDEXED BY citation_commitments_by_source "
+            "LEFT JOIN claim_facts f ON f.claim_id = c.claim_id "
+            "WHERE c.source_id IS NOT NULL AND c.source_digest IS NOT NULL"
         ).fetchall()
         if citations == "sources"
         else _rows(
             connection,
-            f"SELECT {columns} FROM citation_commitments WHERE citation_id IN ({{marks}})",
+            f"SELECT {columns} FROM citation_commitments c "
+            "LEFT JOIN claim_facts f ON f.claim_id = c.claim_id "
+            "WHERE c.citation_id IN ({marks})",
             tuple(sorted(set(citations))),
         )
     )
     commitments: dict[str, Any] = {}
     for row in sorted(found, key=lambda item: (str(item[0]), str(item[1]))):
         (claim_id, citation_id, digest, length, source_id, source_digest) = row[:6]
-        start, end, note, arguments, section = row[6:]
+        (
+            start,
+            end,
+            note,
+            arguments,
+            section,
+            source_kind,
+            selector_json,
+            whole,
+            subject_path,
+            predicate,
+        ) = row[6:]
         commitments[str(citation_id)] = _CitationCommitment(
             citation_id=str(citation_id),
             commitment_digest=str(digest),
@@ -2850,6 +3043,11 @@ def _served_citations(
                 else tuple((str(key), value) for key, value in json.loads(arguments))
             ),
             section=None if section is None else tuple(str(item) for item in json.loads(section)),
+            subject_path=None if subject_path is None else str(subject_path),
+            predicate=None if predicate is None else str(predicate),
+            source_kind=source_kind,
+            selector_json=None if selector_json is None else str(selector_json),
+            whole=bool(whole),
         )
     unavailable_found = (
         connection.execute(

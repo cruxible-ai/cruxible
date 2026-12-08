@@ -216,57 +216,48 @@ def test_retire_dry_run_and_proposal_activate(pb: Cruxible) -> None:
     ]
 
 
-def test_world_writes_keep_references_valid_after_their_own_write(
+def test_sequential_writes_and_stale_slot_refusal(
     pb: Cruxible, playbill_http: tuple[TestClient, str, Path], tmp_path: Path
 ) -> None:
-    world = pb.world()
-    item = world.project.work_item["wi-1"]
-    assert item.set(status="ready", because="Checked.").status == "accepted"
-    # The same reference, and the same World, after its own write: no refusal.
-    again = item.set(status="done", title="Tidy the CLI", because="Shipped.")
+    assert pb.set(WI1, "status", "ready", because="Checked.").status == "accepted"
+    again = (
+        pb.changes(because="Shipped.", subject=WI1)
+        .set("status", "done")
+        .set("title", "Tidy the CLI")
+        .write()
+    )
     assert again.status == "accepted", again
     assert [change.field for change in again.changes] == ["status", "title"]
-    assert item.add(governs=world.project.work_item["wi-2"], because="Linked.").status == "accepted"
+    assert pb.add(WI1, "governs", f"{KIND}/wi-2", because="Linked.").status == "accepted"
     with pytest.raises(WriteRefusalError) as present:
-        item.add(governs=world.project.work_item["wi-2"], because="Again.", expect_absent=True)
+        pb.add(WI1, "governs", f"{KIND}/wi-2", because="Again.", expect_absent=True)
     assert present.value.error_code == "cruxible.write.value_already_present"
-    assert (
-        item.add(governs=world.project.work_item["wi-2"], because="Linked.").changes[0].already_live
-    )
-    # A World pins its own basis, so a preview's next step takes no ``at`` (gapb-26).
-    preview = item.retire("title", because="Untitled.", dry_run=True)
+    assert pb.add(WI1, "governs", f"{KIND}/wi-2", because="Linked.").changes[0].already_live
+    preview = pb.retire(f"{WI1}#title", because="Untitled.", dry_run=True)
     assert preview.status == "would_accept"
-    assert preview.next == "Call it again with dry_run=False"
-    assert item.retire("title", because="Untitled.").status == "accepted"
-    # A name the World does not know refuses before the wire.
-    with pytest.raises(AttributeError, match="stauts"):
-        item.set(stauts="done", because="x")
+    assert pb.retire(f"{WI1}#title", because="Untitled.").status == "accepted"
 
-    # Someone else moves the slot: the World's next write to it refuses.
+    pinned = pb.at(pb.coordinate)
     client, instance_id, _key = playbill_http
     other = _sdk(client, instance_id, tmp_path, name="other")
     other.set(WI1, "status", "blocked", because="Someone else.")
     with pytest.raises(WriteRefusalError) as caught:
-        item.set(status="ready", because="Stale.")
+        pinned.set(WI1, "status", "ready", because="Stale.")
     assert caught.value.error_code == "cruxible.write.slot_changed"
-    # An untouched slot still writes from the same World.
-    assert world.project.work_item["wi-3"].set(status="ready", because="x").status == "accepted"
+    assert pinned.set(f"{KIND}/wi-3", "status", "ready", because="x").status == "accepted"
 
 
-def test_the_world_stub_types_set_with_enum_literals(pb: Cruxible) -> None:
-    stub = pb.world().stub()
+def test_the_schema_stub_types_subject_fields_with_enum_literals(pb: Cruxible) -> None:
+    stub = pb.stub()
     ast.parse(stub)
-    assert "def set(" in stub and "def add(" in stub and "def retire(" in stub
-    assert "evidence: Evidence | AuthoredSection | None" in stub
-    add = stub[stub.index("def add(") :]
-    assert "expect_absent: bool = ...," in add[: add.index(") -> WriteOutcome")]
-    assert "status: Literal['blocked', 'done', 'ready'] = ...," in stub
-    # A many-valued field takes one value or a sequence of them.
+    assert "class WorkItem(Subject):" in stub
+    assert "class WorkItemPatch(TypedDict, total=False):" in stub
     assert (
-        "governs: str | SubjectRef | WorldNewSubject | "
-        "Sequence[str | SubjectRef | WorldNewSubject] = ...,"
-    ) in stub
-    assert "ruling: str = ...," in stub
+        "Literal['blocked', 'done', 'ready']" in stub
+        or 'Literal["blocked", "done", "ready"]' in stub
+    )
+    assert "governs: list[Ref[WorkItem]]" in stub
+    assert "ruling: str" in stub
 
 
 def test_incoming_reads_the_edges_pointing_at_a_subject_over_http_and_the_sdk(
@@ -319,19 +310,23 @@ def test_cx_add_adds_one_value_beside_the_others_like_set(pb: Cruxible) -> None:
 
 
 def _based_on_pins(instance_id: str, claim: str | None) -> dict[str, str]:
+    from cruxible_client.contracts.claim_handles import short_claim_id
     from cruxible_client.contracts.claims import (
         BASED_ON_CLAIM_PIN_ROLE,
         claim_path,
         parse_claim,
     )
+    from cruxible_core.service.claims.claim_refs import resolve_claim_ref
 
     assert claim is not None
     instance = get_playbill_manager().get(instance_id)
-    path = claim_path(claim.removeprefix("Claim:"))
-    content = instance.blob_at(instance.accepted_coordinate().git_oid, path)
+    coord = instance.accepted_coordinate()
+    full = resolve_claim_ref(instance, coord, claim, require_live=False).claim_id
+    path = claim_path(full)
+    content = instance.blob_at(coord.git_oid, path)
     assert content is not None
     return {
-        pin.target.name: pin.artifact_digest
+        short_claim_id(pin.target.name): pin.artifact_digest
         for pin in parse_claim(content, path=path).pins
         if pin.role == BASED_ON_CLAIM_PIN_ROLE
     }
@@ -339,11 +334,14 @@ def _based_on_pins(instance_id: str, claim: str | None) -> dict[str, str]:
 
 def _digest(instance_id: str, claim: str | None) -> str:
     from cruxible_client.contracts.claims import claim_artifact_digest, claim_path, parse_claim
+    from cruxible_core.service.claims.claim_refs import resolve_claim_ref
 
     assert claim is not None
     instance = get_playbill_manager().get(instance_id)
-    path = claim_path(claim.removeprefix("Claim:"))
-    content = instance.blob_at(instance.accepted_coordinate().git_oid, path)
+    coord = instance.accepted_coordinate()
+    full = resolve_claim_ref(instance, coord, claim, require_live=False).claim_id
+    path = claim_path(full)
+    content = instance.blob_at(coord.git_oid, path)
     assert content is not None
     return claim_artifact_digest(parse_claim(content, path=path)).tagged
 
@@ -353,167 +351,46 @@ def _field_claim(outcome: WriteOutcome, field: str) -> str | None:
     return None if claim is None else claim.removeprefix("Claim:")
 
 
-@pytest.mark.parametrize("reverse", [False, True])
-def test_a_draft_pin_names_the_claim_a_sibling_draft_writes(
-    pb: Cruxible, playbill_http: tuple[TestClient, str, Path], reverse: bool
-) -> None:
-    _client, instance_id, _key = playbill_http
-    world = pb.world()
-    observed = world.project.work_item.define("wi-9").set(status="ready")
-    judged = world.project.work_item.define("wi-10").set(
-        title="Ready to ship", based_on=observed.pin("status")
-    )
-    drafts = (judged, observed) if reverse else (observed, judged)
-    outcome = world.write(*drafts, because="Judged from the sibling's status.")
-    assert outcome.status == "accepted", outcome
-    status, title = _field_claim(outcome, "status"), _field_claim(outcome, "title")
-    assert _based_on_pins(instance_id, title) == {status: _digest(instance_id, status)}
-    assert observed.address == f"{KIND}/wi-9"
-    # Once landed, a pin names address#field: the field's one live Claim.
-    follow = world.project.work_item["wi-2"].set(
-        title="After", based_on=observed.pin("status"), because="Rests on it."
-    )
-    assert follow.status == "accepted", follow
-    assert set(_based_on_pins(instance_id, _field_claim(follow, "title"))) == {status}
-
-
-def test_a_draft_named_only_by_a_pin_is_created_in_the_same_write(
+def test_same_batch_based_on_pins_sibling_claim_revision_preview_and_self_refusal(
     pb: Cruxible, playbill_http: tuple[TestClient, str, Path]
 ) -> None:
     _client, instance_id, _key = playbill_http
-    world = pb.world()
-    observed = world.project.work_item.define("wi-9").set(status="ready")
-    judged = world.project.work_item.define("wi-10").set(
-        title="Ready", based_on=[observed.pin("status")]
-    )
-    outcome = world.write(judged, because="Judged.")
-    assert outcome.status == "accepted", outcome
-    assert observed.address == f"{KIND}/wi-9" and judged.address == f"{KIND}/wi-10"
-    status = _field_claim(outcome, "status")
-    assert set(_based_on_pins(instance_id, _field_claim(outcome, "title"))) == {status}
-
-
-def test_an_edit_pin_names_the_claim_a_sibling_edit_revises(
-    pb: Cruxible, playbill_http: tuple[TestClient, str, Path]
-) -> None:
-    _client, instance_id, _key = playbill_http
-    world = pb.world()
-    first = world.project.work_item["wi-1"].set(status="ready", because="Checked.")
+    first = pb.set(WI1, "status", "ready", because="Checked.")
     status = _field_claim(first, "status")
-    source = world.project.work_item["wi-1"].edit(status="done")
-    assert source.pin("status") == f"{KIND}/wi-1#{KIND}.status"
-    judged = world.project.work_item["wi-2"].edit(title="Follows", based_on=source.pin("status"))
-    outcome = world.write(judged, source, because="Judged from the new status.")
+    assert status is not None
+
+    outcome = (
+        pb.changes(because="Judged from the new status.")
+        .set(WI1, "status", "done")
+        .set(f"{KIND}/wi-2", "title", "Follows", based_on=[f"{WI1}#{KIND}.status"])
+        .write()
+    )
     assert outcome.status == "accepted", outcome
     assert _field_claim(outcome, "status") == status
     assert _based_on_pins(instance_id, _field_claim(outcome, "title")) == {
         status: _digest(instance_id, status)
     }
 
-
-def test_a_draft_pin_previews_proposes_and_activates(pb: Cruxible) -> None:
-    world = pb.world()
-    observed = world.project.work_item.define("wi-9").set(status="ready")
-    judged = world.project.work_item.define("wi-10").set(
-        title="Ready", based_on=observed.pin("status")
+    preview = (
+        pb.changes(because="Preview based_on.")
+        .set(f"{KIND}/wi-2", "status", "ready")
+        .set(f"{KIND}/wi-3", "title", "Ready", based_on=[f"{KIND}/wi-2#status"])
+        .write(dry_run=True)
     )
-    preview = world.write(observed, judged, because="Judged.", dry_run=True)
     assert preview.status == "would_accept", preview
     (planned,) = [item for item in preview.changes if item.field == "title"]
     assert planned.based_on == (_field_claim(preview, "status"),)
-    assert observed.address is None
 
-    proposed = world.write(observed, judged, because="Judged.", accept="never")
+    proposed = (
+        pb.changes(because="Propose based_on.")
+        .set(f"{KIND}/wi-2", "status", "ready")
+        .set(f"{KIND}/wi-3", "title", "Ready", based_on=[f"{KIND}/wi-2#status"])
+        .write(accept="never")
+    )
     assert proposed.status == "awaiting_approval" and proposed.proposal is not None, proposed
-    status = _field_claim(proposed, "status")
-    (shown,) = [item for item in proposed.changes if item.field == "title"]
-    assert shown.based_on == (status,)
     receipt = pb.proposal(proposed.proposal.proposal_id).activate()
     assert receipt.status == "accepted"
 
-
-def test_a_draft_pin_checks_its_field_and_refuses_a_self_pin(pb: Cruxible) -> None:
-    world = pb.world()
-    draft = world.project.work_item.define("wi-9")
-    with pytest.raises(AttributeError, match="stauts"):
-        draft.pin("stauts")
-    draft.set(status="ready", based_on=draft.pin("status"))
     with pytest.raises(WriteRefusalError) as caught:
-        world.write(draft, because="Rests on itself.")
+        pb.set(WI1, "status", "blocked", based_on=[f"{WI1}#status"], because="Rests on itself.")
     assert caught.value.error_code == "cruxible.authoring.based_on_self"
-
-
-def test_the_world_stub_types_pin_by_field_for_drafts_and_edits(
-    pb: Cruxible, tmp_path: Path
-) -> None:
-    from tests.test_client.test_playbill_sdk_world import _mypy
-
-    stub = pb.world().stub()
-    ast.parse(stub)
-    assert "    WorldDraftPin," in stub
-    assert ") -> WorldDraftPin: ..." in stub
-    project = tmp_path / "pin-project"
-    project.mkdir()
-    (project / "world.pyi").write_text(stub, encoding="utf-8")
-    (project / "uses_pin.py").write_text(
-        "from __future__ import annotations\n"
-        "\n"
-        "from world import World\n"
-        "\n"
-        "\n"
-        "def pinned(world: World) -> None:\n"
-        "    source = world.project.work_item.define('wi-9').set(status='ready')\n"
-        "    edit = world.project.work_item['wi-1'].edit(title='x')\n"
-        "    world.project.work_item.define('wi-10').set(\n"
-        "        title='y', based_on=[source.pin('status'), edit.pin('title'), 'CLM-x']\n"
-        "    )\n"
-        "    source.pin('stauts')\n",
-        encoding="utf-8",
-    )
-    report = _mypy(project, "uses_pin.py")
-    assert "uses_pin.py:12: error:" in report, report
-    assert report.count(": error:") == 1, report
-
-
-def test_a_long_chain_of_draft_pins_is_walked_without_recursion(pb: Cruxible) -> None:
-    # Each fresh change pins the draft before it: a chain as long as a write
-    # may carry, walked from its last draft alone.
-    world = pb.world()
-    drafts = [world.project.work_item.define(f"wi-{n}") for n in range(100, 500)]
-    landed = world.write(*drafts, because="Each work item exists.")
-    assert landed.status == "accepted", landed
-    drafts[0].set(title="First")
-    for earlier, draft in zip(drafts, drafts[1:], strict=False):
-        draft.set(title=f"After {earlier.address}", based_on=earlier.pin("title"))
-
-    preview = world.write(drafts[-1], because="Each rests on the one before.", dry_run=True)
-
-    assert preview.status == "would_accept", preview
-    titles = [item for item in preview.changes if item.field == "title"]
-    assert len(titles) == len(drafts)
-    assert all(item.based_on for item in titles[1:])
-
-
-def test_a_draft_pin_on_its_key_names_the_key_claim_its_creation_writes(
-    pb: Cruxible, playbill_http: tuple[TestClient, str, Path]
-) -> None:
-    _client, instance_id, _key = playbill_http
-    world = pb.world()
-    created = world.project.work_item.define("wi-9")
-    judged = world.project.work_item["wi-2"].edit(
-        title="Follows wi-9", based_on=created.pin("slug")
-    )
-    outcome = world.write(created, judged, because="Judged from the new key.")
-    assert outcome.status == "accepted", outcome
-    instance = get_playbill_manager().get(instance_id)
-    with instance.bind_accepted_projection(instance.accepted_coordinate()) as projection:
-        (key_claim,) = [
-            str(row[0]).removeprefix("Claim:")
-            for row in projection.typed.connection.execute(
-                "SELECT identity FROM claims WHERE subject_path=? AND predicate=?",
-                (f"subjects/{KIND}/wi-9.json", f"{KIND}.slug"),
-            )
-        ]
-    assert _based_on_pins(instance_id, _field_claim(outcome, "title")) == {
-        key_claim: _digest(instance_id, key_claim)
-    }

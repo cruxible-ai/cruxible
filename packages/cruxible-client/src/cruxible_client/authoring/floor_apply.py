@@ -56,13 +56,16 @@ from typing import Literal
 from cruxible_client._safe_files import SafeFileReadError, read_regular_file
 from cruxible_client.contracts.errors import CruxibleError
 from cruxible_client.contracts.floor import (
+    FLOOR_CHECKSUMS_PATH,
     FLOOR_LOCAL_PATHS,
     FLOOR_MANIFEST_PATH,
     FLOOR_STAGING_NAME,
     FloorApplyResult,
+    FloorChecksums,
     FloorDelta,
     FloorEntry,
     FloorManifest,
+    content_digest,
     floor_path_key,
 )
 from cruxible_client.contracts.floor_inventory import (
@@ -78,6 +81,7 @@ _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _CLOEXEC
 _CREATE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _CLOEXEC
 _LOCAL_KEYS = frozenset(floor_path_key(path) for path in FLOOR_LOCAL_PATHS)
 _MANIFEST_KEY = floor_path_key(FLOOR_MANIFEST_PATH)
+_CHECKSUMS_KEY = floor_path_key(FLOOR_CHECKSUMS_PATH)
 
 
 class FloorApplyError(CruxibleError, ValueError):
@@ -254,8 +258,12 @@ class _Installed:
     # The client's own files, by the spelling they were found under.
     local: set[str] = field(default_factory=set)
     manifest: bytes | None = None
-    # The floor ``manifest`` names, when it is a valid manifest (deltas only).
+    checksums: bytes | None = None
+    # The floor ``manifest`` + ``checksums`` name, when valid (deltas only).
     state: FloorManifestState | None = None
+    # True when a prior apply crashed after writing ``checksums.json`` and
+    # before writing ``manifest.json``, and ``state`` is the proven head.
+    interrupted_commit: bool = False
 
 
 def _walk(root: int) -> _Installed:
@@ -284,6 +292,11 @@ def _walk(root: int) -> _Installed:
             elif floor_path_key(path) == _MANIFEST_KEY:
                 # The manifest under another spelling is not the manifest.
                 installed.others.add(path)
+            elif path == FLOOR_CHECKSUMS_PATH:
+                installed.checksums = _read_at(directory, name)
+            elif floor_path_key(path) == _CHECKSUMS_KEY:
+                # Checksums under another spelling are not the checksums.
+                installed.others.add(path)
             else:
                 content = _read_at(directory, name)
                 installed.files[path] = "sha256:" + hashlib.sha256(content).hexdigest()
@@ -308,34 +321,53 @@ def _changed(metadata: os.stat_result) -> int:
 
 def _inspect(
     root: int,
+    delta: FloorDelta,
     delta_files: set[str],
     tombstones: set[str],
 ) -> _Installed:
     """The installed floor a delta builds on, verified at the cost of a stat per file.
 
-    Reads the manifest first. Its write time (or, if earlier, the floor
-    root's last entry change) is when this directory was last verified: an
-    untouched file whose change time is older holds its manifest bytes unless
-    its stat says otherwise, and a directory whose entries are older holds
-    exactly what it held then. Anything newer is read again: files are
-    hashed against the manifest, directories listed for strays and aliases.
-    The delta's own files are hashed and its tombstones classified, as a
-    write needs. Raises ``_Mismatch`` naming the first damaged entry.
+    Reads the manifest and checksums first. Their write time (or, if earlier,
+    the floor root's last entry change) is when this directory was last
+    verified: an untouched file whose change time is older holds its manifest
+    bytes unless its stat says otherwise, and a directory whose entries are
+    older holds exactly what it held then. Anything newer is read again: files
+    are hashed against the inventory, directories listed for strays and aliases.
+    The delta's own files are hashed and its tombstones classified, as a write
+    needs. Raises ``_Mismatch`` naming the first damaged entry.
     """
 
     installed = _Installed()
-    if FLOOR_MANIFEST_PATH not in os.listdir(root):
+    root_entries = os.listdir(root)
+    if FLOOR_MANIFEST_PATH not in root_entries:
         # No manifest under its exact spelling: there is no base to verify.
         return installed
     manifest_stat = os.stat(FLOOR_MANIFEST_PATH, dir_fd=root, follow_symlinks=False)
     if not stat.S_ISREG(manifest_stat.st_mode):
         raise _Mismatch(FLOOR_MANIFEST_PATH)
     installed.manifest = _read_at(root, FLOOR_MANIFEST_PATH)
-    local = _manifest_state(installed.manifest)
-    if local is None:
+    if FLOOR_CHECKSUMS_PATH not in root_entries:
+        # No checksums under its exact spelling: there is no base inventory.
         return installed
-    installed.state = local
-    verified = min(manifest_stat.st_mtime_ns, os.fstat(root).st_mtime_ns) - _RECENT_NS
+    checksums_stat = os.stat(FLOOR_CHECKSUMS_PATH, dir_fd=root, follow_symlinks=False)
+    if not stat.S_ISREG(checksums_stat.st_mode):
+        raise _Mismatch(FLOOR_CHECKSUMS_PATH)
+    installed.checksums = _read_at(root, FLOOR_CHECKSUMS_PATH)
+    local = _manifest_state(installed.manifest, installed.checksums)
+    if local is None:
+        interrupted = _interrupted_head_state(installed.manifest, installed.checksums, delta)
+        if interrupted is None:
+            return installed
+        installed.state = interrupted
+        installed.interrupted_commit = True
+        local = interrupted
+        verified = 0
+    else:
+        installed.state = local
+        verified = (
+            min(manifest_stat.st_mtime_ns, checksums_stat.st_mtime_ns, os.fstat(root).st_mtime_ns)
+            - _RECENT_NS
+        )
     # Every file must be stat-ed anyway; one map by path keeps that pass to a probe each.
     expected = local.inventory.by_path()
     by_parent: dict[tuple[str, ...], set[str]] = {}
@@ -373,7 +405,7 @@ def _inspect(
                 if parts == () or _changed(os.fstat(directory)) >= verified:
                     allowed = by_parent[parts] | local_names.get(parts, set())
                     if parts == ():
-                        allowed |= {FLOOR_MANIFEST_PATH}
+                        allowed |= {FLOOR_MANIFEST_PATH, FLOOR_CHECKSUMS_PATH}
                     _check_spellings(parts, os.listdir(directory), allowed, installed)
                 for name in sorted(by_parent[parts]):
                     path = "/".join((*parts, name))
@@ -460,20 +492,26 @@ def _check_entry(
     installed.files[path] = entry.content_digest
 
 
-def _manifest_state(content: bytes | None) -> FloorManifestState | None:
-    """The floor ``content`` names, or None when it is no valid manifest.
+def _manifest_state(
+    manifest_content: bytes | None, checksums_content: bytes | None
+) -> FloorManifestState | None:
+    """The floor ``manifest_content`` + ``checksums_content`` name, or None when invalid.
 
-    The manifest a recent apply (or render) produced is found by its bytes,
+    The floor a recent apply (or render) produced is found by its bytes,
     already validated; any other is parsed and validated whole.
     """
 
-    if content is None:
+    if manifest_content is None or checksums_content is None:
         return None
-    known = known_floor_manifest(content)
+    known = known_floor_manifest(manifest_content, checksums_content)
     if known is not None:
         return known
     try:
-        state = floor_manifest_state_of(FloorManifest.model_validate(json.loads(content)))
+        manifest = FloorManifest.model_validate(json.loads(manifest_content))
+        if content_digest(checksums_content) != manifest.checksums_digest:
+            return None
+        checksums = FloorChecksums.model_validate(json.loads(checksums_content))
+        state = floor_manifest_state_of(manifest, checksums)
     except ValueError:
         return None
     # Naming it remembers it: the next read of these bytes finds it.
@@ -481,15 +519,82 @@ def _manifest_state(content: bytes | None) -> FloorManifestState | None:
     return state
 
 
-def read_floor_manifest(floor_dir: Path) -> FloorManifest | None:
-    """The directory's v6 manifest, or None when it holds no valid one."""
+def _interrupted_head_state(
+    manifest_content: bytes | None,
+    checksums_content: bytes | None,
+    delta: FloorDelta,
+) -> FloorManifestState | None:
+    """Recover a prior apply that crashed between writing ``checksums.json`` and ``manifest.json``.
+
+    Holds only when ``manifest.json`` is still the delta's exact base and
+    ``checksums.json`` already builds the delta's exact ``head_manifest_digest``.
+    """
+
+    if manifest_content is None or checksums_content is None:
+        return None
+    try:
+        base = FloorManifest.model_validate(json.loads(manifest_content))
+    except ValueError:
+        return None
+    if (
+        base.generation != delta.base_generation
+        or base.renderer != delta.renderer
+        or content_digest(manifest_content) != delta.base_manifest_digest
+    ):
+        return None
+    try:
+        checksums = FloorChecksums.model_validate(json.loads(checksums_content))
+        inventory = FloorInventory.from_entries(checksums.files)
+        head = floor_manifest_state(
+            inventory,
+            renderer=delta.renderer,
+            coordinate=delta.head.coordinate(),
+            generation=delta.head.generation,
+            notes_digest=delta.head.notes_digest,
+        )
+    except ValueError:
+        return None
+    if head.checksums_content != checksums_content or head.digest != delta.head_manifest_digest:
+        return None
+    return head
+
+
+def read_floor_manifest_header(floor_dir: Path) -> FloorManifest | None:
+    """The directory's v7 manifest header when both ``manifest.json`` and ``checksums.json`` parse.
+
+    Used to recognize a prior apply that crashed between writing ``checksums.json``
+    and ``manifest.json``, so sync can fetch the delta for the old base header and
+    let :func:`apply_floor_delta` prove and finish the interrupted commit.
+    """
 
     try:
         root = os.open(floor_dir, _DIRECTORY)
     except OSError:
         return None
     try:
-        state = _manifest_state(_read_at(root, FLOOR_MANIFEST_PATH))
+        manifest_bytes = _read_at(root, FLOOR_MANIFEST_PATH)
+        checksums_bytes = _read_at(root, FLOOR_CHECKSUMS_PATH)
+        manifest = FloorManifest.model_validate(json.loads(manifest_bytes))
+        FloorChecksums.model_validate(json.loads(checksums_bytes))
+    except (OSError, FloorApplyError, ValueError):
+        return None
+    finally:
+        os.close(root)
+    return manifest
+
+
+def read_floor_manifest(floor_dir: Path) -> FloorManifest | None:
+    """The directory's v7 manifest (bound to its ``checksums.json``), or None when invalid."""
+
+    try:
+        root = os.open(floor_dir, _DIRECTORY)
+    except OSError:
+        return None
+    try:
+        state = _manifest_state(
+            _read_at(root, FLOOR_MANIFEST_PATH),
+            _read_at(root, FLOOR_CHECKSUMS_PATH),
+        )
     except (OSError, FloorApplyError):
         return None
     finally:
@@ -570,7 +675,7 @@ def apply_floor_delta(floor_dir: Path, delta: FloorDelta) -> FloorApplyResult:
             installed = _walk(root)
         else:
             try:
-                installed = _inspect(root, set(decoded), set(delta.tombstones))
+                installed = _inspect(root, delta, set(decoded), set(delta.tombstones))
             except _Mismatch as exc:
                 return _mismatch(delta, f"the installed floor differs from its manifest at {exc}")
         local = installed.state
@@ -603,8 +708,9 @@ def apply_floor_delta(floor_dir: Path, delta: FloorDelta) -> FloorApplyResult:
         except ValueError as exc:
             raise FloorApplyError(f"the floor this delta builds is invalid: {exc}") from exc
         # The floor the delta builds from this directory is exactly the head it
-        # names. At an installed head this proves every replayed file, every
-        # tombstone and the whole coordinate against the installed manifest.
+        # names. At an installed head (or interrupted commit) this proves every
+        # replayed file, every tombstone and the whole coordinate against the
+        # installed inventory.
         if head.digest != delta.head_manifest_digest:
             raise FloorApplyError(
                 "the floor this delta builds differs from its head manifest digest"
@@ -633,8 +739,8 @@ def apply_floor_delta(floor_dir: Path, delta: FloorDelta) -> FloorApplyResult:
             wanted = set(head.inventory)
             # Installed entries are matched to the floor by exact spelling only.
             # Anything spelled otherwise -- a case or normalization alias of a
-            # floor file, the manifest or a directory -- is never taken for it:
-            # a full floor removes it and writes the one spelling.
+            # floor file, the manifest, checksums or a directory -- is never taken
+            # for it: a full floor removes it and writes the one spelling.
             removals = {path for path in installed.files if path not in wanted} | installed.others
             # The directories a floor needs: those its files (and the client's
             # own) live under, by exact spelling. Any other is stale or an alias;
@@ -647,16 +753,19 @@ def apply_floor_delta(floor_dir: Path, delta: FloorDelta) -> FloorApplyResult:
             for path, content in decoded.items()
             if installed.files.get(path) != files[path][0]
         }
+        checksums_bytes = head.checksums_content
         manifest_bytes = head.content
         if (
             not writes
             and not removals
             and not stale_directories
             and not installed.staged
+            and installed.checksums == checksums_bytes
             and installed.manifest == manifest_bytes
         ):
             return _result(delta, head, "unchanged", 0, 0)
-        # Everything is proven; now write. The manifest is last: the commit point.
+        # Everything is proven; now write. checksums.json precedes manifest.json,
+        # which stays last as the commit point.
         removed = 0
         for path in sorted(removals | installed.staged):
             if _unlink_file(root, path) and path not in installed.staged:
@@ -666,6 +775,8 @@ def apply_floor_delta(floor_dir: Path, delta: FloorDelta) -> FloorApplyResult:
         _remove_directories(root, stale_directories)
         for path in sorted(writes):
             _write_file(root, path, writes[path])
+        if installed.checksums != checksums_bytes:
+            _write_file(root, FLOOR_CHECKSUMS_PATH, checksums_bytes)
         if installed.manifest != manifest_bytes:
             _write_file(root, FLOOR_MANIFEST_PATH, manifest_bytes)
         return _result(delta, head, "applied", len(writes), removed)
@@ -702,5 +813,6 @@ __all__ = [
     "FloorApplyError",
     "apply_floor_delta",
     "read_floor_manifest",
+    "read_floor_manifest_header",
     "write_workspace_file",
 ]

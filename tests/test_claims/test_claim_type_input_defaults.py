@@ -390,7 +390,7 @@ def test_only_predicate_and_cardinality_are_required() -> None:
     lowered = _lower(minimal)
     assert lowered.allowed_subject_kinds == ("catalog.part",)
     assert lowered.value.kind == "string"
-    assert lowered.value.max_len == 256
+    assert lowered.value.max_len is None
     assert lowered.canonical_form == ("nfc", "trim")
     assert lowered.artifact_format == CLAIM_TYPE_FORMAT
     assert claim_type_digest(lowered) == claim_type_digest(
@@ -398,7 +398,7 @@ def test_only_predicate_and_cardinality_are_required() -> None:
             {
                 **minimal,
                 "allowed_subject_kinds": ["catalog.part"],
-                "value": "string{max_len: 256}",
+                "value": "string",
                 "canonical_form": ["nfc", "trim"],
             }
         )

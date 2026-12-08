@@ -79,8 +79,13 @@ def test_located_own_words_adds_copy_and_retries_without_generation(tmp_path: Pa
     assert first.status == "accepted", first
     change = first.changes[0]
     assert change.verdict == "supported"
-    path = claim_path(change.claim)
-    tree = instance.immutable_tree_at(instance.accepted_coordinate().git_oid)
+    from cruxible_core.service.claims.claim_refs import resolve_claim_ref
+
+    coord = instance.accepted_coordinate()
+    assert change.claim is not None
+    full_claim = resolve_claim_ref(instance, coord, change.claim, require_live=False).claim_id
+    path = claim_path(full_claim)
+    tree = instance.immutable_tree_at(coord.git_oid)
     claim = parse_claim(tree[path], path=path)
     (citation,) = claim.backing.citations
     assert (citation.role, citation.origin) == ("copy", "self_source")

@@ -35,6 +35,7 @@ from cruxible_client.contracts.captures import (
     DIRECT_SELF_ASSERTED_CONTRACT_ID,
     FOREIGN_SOURCE_COORDINATE_TYPE,
     FOREIGN_SOURCE_SELECTOR_TYPE,
+    SNAPSHOT_SOURCE_COORDINATE_TYPE,
     AcceptedCaptureContract,
     CaptureContractV1,
     CaptureEnvelopeAny,
@@ -62,6 +63,7 @@ from cruxible_client.contracts.captures import (
     is_coordinator_self_source_contract,
     parse_capture_envelope,
     producer_version_admitted,
+    snapshot_source_contract_id,
     verify_capture,
 )
 from cruxible_client.contracts.captures import (
@@ -1074,6 +1076,15 @@ def resolve_cited_source_window(
     return window
 
 
+def _has_readable_body(store: CaptureObjectStoreProtocol, digest: str) -> bool:
+    """Whether ``store`` holds readable bytes for ``digest`` (excluding virtual-only entries)."""
+
+    if not store.verify(digest):
+        return False
+    virtual_fn = getattr(store, "virtual_byte_length", None)
+    return not (callable(virtual_fn) and virtual_fn(digest) is not None)
+
+
 def _window_bodies_held(
     envelope: CaptureEnvelopeAny,
     *,
@@ -1089,7 +1100,7 @@ def _window_bodies_held(
         page_digest = source.coordinate.get("source_content_digest")
         if isinstance(page_digest, str):
             consulted.append(page_digest)
-    return tuple((digest, bool(store.verify(digest))) for digest in dict.fromkeys(consulted))
+    return tuple((digest, _has_readable_body(store, digest)) for digest in dict.fromkeys(consulted))
 
 
 _CITED_WINDOW = "cited_source_window"
@@ -1102,42 +1113,52 @@ def _resolve_cited_source_window(
 ) -> CitedSourceWindow | None:
     source = envelope.source
     commitment = envelope.commitment
-    if isinstance(source, ExternalSourceReference) and (
-        source.coordinate_type == FOREIGN_SOURCE_COORDINATE_TYPE
-    ):
+    if isinstance(source, ExternalSourceReference) and source.coordinate_type in {
+        FOREIGN_SOURCE_COORDINATE_TYPE,
+        SNAPSHOT_SOURCE_COORDINATE_TYPE,
+    }:
         coordinate = source.coordinate if isinstance(source.coordinate, Mapping) else {}
         selector = source.selector if isinstance(source.selector, Mapping) else {}
-        window = selector.get("working_selection", selector)
+        if source.coordinate_type == SNAPSHOT_SOURCE_COORDINATE_TYPE:
+            window = selector.get("snapshot_selection", selector)
+        else:
+            window = selector.get("working_selection", selector)
         page_digest = coordinate.get("source_content_digest")
+        mode = window.get("mode") if isinstance(window, Mapping) else None
         start = window.get("start_byte") if isinstance(window, Mapping) else None
         end = window.get("end_byte") if isinstance(window, Mapping) else None
-        if (
-            isinstance(page_digest, str)
-            and isinstance(start, int)
-            and isinstance(end, int)
-            and not isinstance(start, bool)
-            and not isinstance(end, bool)
-            and store.verify(page_digest)
-        ):
+        is_snapshot = source.coordinate_type == SNAPSHOT_SOURCE_COORDINATE_TYPE
+        if isinstance(page_digest, str) and _has_readable_body(store, page_digest):
             page = store.read(page_digest, access=_WINDOW_ACCESS)
-            if len(page) == coordinate.get("source_byte_length") and 0 <= start <= end <= len(page):
-                return CitedSourceWindow(source.source_identity, page, start, end)
-        if commitment.materialization == "cas" and store.verify(commitment.digest):
+            if len(page) == coordinate.get("source_byte_length"):
+                if is_snapshot and mode == "whole":
+                    return CitedSourceWindow(source.source_identity, page, 0, len(page))
+                if (
+                    isinstance(start, int)
+                    and isinstance(end, int)
+                    and not isinstance(start, bool)
+                    and not isinstance(end, bool)
+                    and 0 <= start <= end <= len(page)
+                ):
+                    return CitedSourceWindow(source.source_identity, page, start, end)
+        if commitment.materialization == "cas" and _has_readable_body(store, commitment.digest):
             selected = store.read(commitment.digest, access=_WINDOW_ACCESS)
             return CitedSourceWindow(
                 source.source_identity, selected, 0, len(selected), whole_source=False
             )
         return None
-    if isinstance(source, CasSourceReference) and store.verify(source.content_digest):
+    if isinstance(source, CasSourceReference) and _has_readable_body(store, source.content_digest):
         substrate = store.read(source.content_digest, access=_WINDOW_ACCESS)
-        if source.content_digest == commitment.digest or not store.verify(commitment.digest):
+        if source.content_digest == commitment.digest or not _has_readable_body(
+            store, commitment.digest
+        ):
             return CitedSourceWindow(None, substrate, 0, len(substrate))
         selected = store.read(commitment.digest, access=_WINDOW_ACCESS)
         first = substrate.find(selected)
         if selected and first >= 0 and substrate.find(selected, first + 1) < 0:
             return CitedSourceWindow(None, substrate, first, first + len(selected))
         return CitedSourceWindow(None, selected, 0, len(selected))
-    if commitment.materialization == "cas" and store.verify(commitment.digest):
+    if commitment.materialization == "cas" and _has_readable_body(store, commitment.digest):
         content = store.read(commitment.digest, access=_WINDOW_ACCESS)
         return CitedSourceWindow(None, content, 0, len(content))
     return None
@@ -1250,7 +1271,7 @@ def _verified_catalog_bound_shape(
     *,
     envelope: CaptureEnvelopeAny | None,
     historical_capture_contract: Callable[[str], AcceptedCaptureContract | None] | None,
-) -> CaptureShape | Literal["coordinator_self_source"] | None:
+) -> CaptureShape | Literal["coordinator_self_source", "snapshot_source"] | None:
     """The contract's own declared shape, but only once verified catalog-bound.
 
     Byte-identity with ``foreign_source_capture_contract``'s deterministic
@@ -1290,7 +1311,11 @@ def _verified_catalog_bound_shape(
     if logical_source is None:
         return None
     try:
-        expected_identity = foreign_source_contract_id(logical_source)
+        expected_identity = (
+            snapshot_source_contract_id(logical_source)
+            if shape == "snapshot_source"
+            else foreign_source_contract_id(logical_source)
+        )
     except FormatError:
         return None
     if expected_identity != contract.identity.name:
@@ -1309,7 +1334,7 @@ def _lazily_verified_shape(
     *,
     envelope: CaptureEnvelopeAny | None,
     historical_capture_contract: Callable[[str], AcceptedCaptureContract | None] | None,
-) -> CaptureShape | Literal["coordinator_self_source"] | None:
+) -> CaptureShape | Literal["coordinator_self_source", "snapshot_source"] | None:
     """``_verified_catalog_bound_shape``, skipped unless some rule could need it.
 
     The guard (``_policy_needs_verified_shape``) is a lookup-free scan of
@@ -2004,11 +2029,15 @@ def _citation_contract(
     named = _named_capture_contract(store, capture_digest)
     if named is None:
         return None
+    found = None if historical_capture_contract is None else historical_capture_contract(named)
+    if found is not None:
+        return found.contract.identity.qualified
+    if getattr(historical_capture_contract, "authoritative", False):
+        return None
     for candidate in capture_contracts.values():
         if capture_contract_digest(candidate.contract).tagged == named:
             return candidate.contract.identity.qualified
-    found = None if historical_capture_contract is None else historical_capture_contract(named)
-    return None if found is None else found.contract.identity.qualified
+    return None
 
 
 def _rebind_replaces(
@@ -2020,8 +2049,9 @@ def _rebind_replaces(
     capture_contracts: Mapping[str, AcceptedCaptureContract],
     historical_capture_contract: Callable[[str], AcceptedCaptureContract | None] | None,
     claim_id: str,
+    allow_held: bool = False,
 ) -> bool:
-    """Whether each dropped citation has a new one of its role, origin and contract.
+    """Whether each dropped citation has a matching replacement of its role, origin and contract.
 
     One collapse (Claim law v4 revision 3): own words once located by a second
     Capture -- a copy, independent, under the file's foreign-source contract,
@@ -2029,16 +2059,29 @@ def _rebind_replaces(
     Claim's unlocated own words over the same bytes (the pair's other half) --
     are replaced by the one located own-words Capture (a copy, self_source,
     under the coordinator contract) whose location names the same file. The
-    pair's own-words half is replaced by the same new citation under the
+    pair's own-words half is replaced by the same replacement citation under the
     ordinary rule. A copy with no such own-words half is no pair and keeps the
     ordinary rule.
 
-    Reads the envelopes of the dropped and the newly added citations only: the
-    cost is this Claim's change, never its whole history.
+    With ``allow_held`` (compiler revision 76): when a re-bind adds no new
+    citation (``A + B -> B`` because ``B`` was already held on the Claim), the
+    surviving citations in ``current`` may satisfy replacing ``dropped`` under
+    the same strict role, origin, and CaptureContract rules, and a dropped
+    located own-words citation additionally requires a surviving located
+    own-words citation of the same source identity so an unlocated or
+    other-file citation cannot strip a location. When the revision adds new
+    citation(s), only those added citations are eligible replacements under the
+    pre-existing rule so accepted revision-76 history replays unchanged and an
+    unrelated wrong-contract citation cannot slip past an already-held sibling.
+
+    Reads the envelopes of the dropped and replacement citations only: the cost
+    is this Claim's change, never its whole history.
     """
 
     inherited = {item.citation_id for item in previous}
     added = [item for item in current if item.citation_id not in inherited]
+    used_held = allow_held and not added
+    replacements = list(current) if used_held else added
 
     def contract(item: ClaimCitation) -> str | None:
         return _citation_contract(
@@ -2048,7 +2091,7 @@ def _rebind_replaces(
             historical_capture_contract=historical_capture_contract,
         )
 
-    offered = {(item.role, item.origin, contract(item)) for item in added}
+    offered = {(item.role, item.origin, contract(item)) for item in replacements}
     coordinator = f"CaptureContract:{COORDINATOR_SELF_SOURCE_CONTRACT_ID}"
     located_sources: set[str] | None = None
 
@@ -2056,7 +2099,7 @@ def _rebind_replaces(
         nonlocal located_sources
         if located_sources is None:
             located_sources = set()
-            for item in added:
+            for item in replacements:
                 if (item.role, item.origin) != ("copy", "self_source"):
                     continue
                 if contract(item) != coordinator:
@@ -2090,6 +2133,20 @@ def _rebind_replaces(
                     own_words_halves.add(envelope.commitment.digest)
         return own_words_halves
 
+    def matches_ordinary(item: ClaimCitation, identity: str) -> bool:
+        if (item.role, item.origin, identity) not in offered:
+            return False
+        if (
+            used_held
+            and (item.role, item.origin) == ("copy", "self_source")
+            and identity == coordinator
+        ):
+            envelope = _stored_capture_envelope(store, item.capture_digest)
+            if envelope is not None and coordinator_location_valid(envelope):
+                assert isinstance(envelope.source, ExternalSourceReference)
+                return envelope.source.source_identity in offered_locations()
+        return True
+
     def collapses(item: ClaimCitation, identity: str) -> bool:
         if (item.role, item.origin) != ("copy", "independent"):
             return False
@@ -2118,8 +2175,93 @@ def _rebind_replaces(
 
     return all(
         (identity := contract(item)) is not None
-        and ((item.role, item.origin, identity) in offered or collapses(item, identity))
+        and (matches_ordinary(item, identity) or collapses(item, identity))
         for item in dropped
+    )
+
+
+def _format_rebind_citation(
+    item: ClaimCitation,
+    *,
+    store: CaptureObjectStoreProtocol,
+    capture_contracts: Mapping[str, AcceptedCaptureContract],
+    historical_capture_contract: Callable[[str], AcceptedCaptureContract | None] | None,
+) -> str:
+    """Format one dropped or replacement citation's identity for mismatch diagnostics."""
+
+    short_cap = f"CAP-{item.capture_digest.partition(':')[2][:12]}"
+    contract_id = _citation_contract(
+        item.capture_digest,
+        store=store,
+        capture_contracts=capture_contracts,
+        historical_capture_contract=historical_capture_contract,
+    )
+    envelope = _stored_capture_envelope(store, item.capture_digest)
+    if contract_id is None:
+        if envelope is not None:
+            contract_label = f"unavailable({envelope.capture_contract_digest[:19]})"
+        else:
+            contract_label = "unavailable"
+    else:
+        contract_label = contract_id
+    if envelope is None:
+        source_label = "unavailable"
+    elif isinstance(envelope.source, ExternalSourceReference):
+        source_label = envelope.source.source_identity
+    elif isinstance(envelope.source, CasSourceReference):
+        source_label = f"cas:{envelope.source.content_digest[:19]}"
+    else:
+        addr = getattr(envelope.source, "address", None)
+        source_label = getattr(addr, "artifact_path", type(envelope.source).__name__)
+    return (
+        f"{short_cap}(role={item.role}, origin={item.origin}, "
+        f"source={source_label}, contract={contract_label})"
+    )
+
+
+def _describe_rebind_mismatch(
+    dropped: Sequence[ClaimCitation],
+    current: Sequence[ClaimCitation],
+    previous: Sequence[ClaimCitation],
+    *,
+    store: CaptureObjectStoreProtocol,
+    capture_contracts: Mapping[str, AcceptedCaptureContract],
+    historical_capture_contract: Callable[[str], AcceptedCaptureContract | None] | None,
+    claim_id: str,
+    allow_held: bool = False,
+) -> str:
+    """Return a concise ``cruxible.claim.rebind_unmatched`` message naming Claim and identities."""
+
+    inherited = {item.citation_id for item in previous}
+    added = [item for item in current if item.citation_id not in inherited]
+    used_held = allow_held and not added
+    replacements = list(current) if used_held else added
+
+    def _fmt_list(items: Sequence[ClaimCitation]) -> str:
+        shown = [
+            _format_rebind_citation(
+                entry,
+                store=store,
+                capture_contracts=capture_contracts,
+                historical_capture_contract=historical_capture_contract,
+            )
+            for entry in items[:3]
+        ]
+        if len(items) > 3:
+            shown.append(f"+{len(items) - 3} more")
+        return ", ".join(shown)
+
+    dropped_desc = _fmt_list(dropped)
+    if not replacements:
+        return (
+            f"Claim {claim_id}: re-bind dropped [{dropped_desc}] with no replacement citation; "
+            "a re-bind drops a citation only by replacing it with matching role, origin, and "
+            "CaptureContract."
+        )
+    repl_desc = _fmt_list(replacements)
+    return (
+        f"Claim {claim_id}: re-bind dropped [{dropped_desc}] which does not match replacement "
+        f"[{repl_desc}]; role, origin, and CaptureContract must match."
     )
 
 
@@ -2360,6 +2502,7 @@ def evaluate_claim_law(
     accepted_subject_version: Callable[[str, str], bool] | None = None,
     subject_creation_key: bool = False,
     claim_rebind: bool = False,
+    claim_rebind_held: bool = False,
     erasure_records: Callable[[tuple[str, ...]], Mapping[str, RecordedCaptureErasure]]
     | None = None,
     erasure_contract: Callable[[RecordedCaptureErasure], AcceptedCaptureContract | None]
@@ -2507,11 +2650,20 @@ def evaluate_claim_law(
                 capture_contracts=capture_contracts,
                 historical_capture_contract=historical_capture_contract,
                 claim_id=claim.identity.name,
+                allow_held=claim_rebind_held,
             ):
                 return _diagnostic(
                     "cruxible.claim.rebind_unmatched",
-                    "A re-bind drops a citation only by replacing it: the same revision cites "
-                    "new text in the same role and origin under the same CaptureContract.",
+                    _describe_rebind_mismatch(
+                        dropped,
+                        claim.backing.citations,
+                        predecessor.claim.backing.citations,
+                        store=capture_store,
+                        capture_contracts=capture_contracts,
+                        historical_capture_contract=historical_capture_contract,
+                        claim_id=claim.identity.name,
+                        allow_held=claim_rebind_held,
+                    ),
                     path=path,
                 )
             rebinding = True

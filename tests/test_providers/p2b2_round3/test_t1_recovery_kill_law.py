@@ -429,3 +429,69 @@ def test_two_records_naming_the_same_pid_do_not_double_signal(short_root: Path) 
         assert not _grew(marker)
     finally:
         _reap(victim)
+
+
+def test_darwin_libproc_fallback_when_ps_raises_permission_error(
+    short_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Inside Darwin Seatbelt, setuid ps raises EPERM; libproc keeps process fences working."""
+
+    import json
+    import platform
+
+    if platform.system() != "Darwin":
+        pytest.skip("Darwin libproc fallback test")
+
+    real_run = subprocess.run
+
+    def deny_ps(cmd: object, *args: object, **kwargs: object) -> object:
+        if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "ps":
+            raise PermissionError(1, "Operation not permitted", "ps")
+        return real_run(cmd, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(lease_module.subprocess, "run", deny_ps)
+    pid = os.getpid()
+    start_time = lease_module._process_start_time(pid)
+    assert "." in start_time
+    rows = lease_module._process_rows()
+    me = next((row for row in rows if row.pid == pid), None)
+    assert me is not None
+    assert me.parent_pid == os.getppid()
+    assert me.process_group_id == os.getpgid(pid)
+    assert me.session_id == os.getsid(pid)
+    assert me.command
+
+    store = ProviderProcessLeaseStore(short_root / "l", control_root=short_root / "c")
+    record_path = store.publish("sha256:" + "a" * 64, pid=pid, process_group_id=os.getpgid(pid))
+    assert json.loads(record_path.read_text(encoding="utf-8"))["process_start_time"] == start_time
+    record_path.unlink()
+
+    sandbox_exec = Path("/usr/bin/sandbox-exec")
+    if sandbox_exec.is_file():
+        probe = (
+            "import json, os\n"
+            "from pathlib import Path\n"
+            "from cruxible_core.providers.provider_process_leases import (\n"
+            "    ProviderProcessLeaseStore,\n"
+            "    _process_rows,\n"
+            "    _process_start_time,\n"
+            ")\n"
+            "pid = os.getpid()\n"
+            "st = _process_start_time(pid)\n"
+            "rows = _process_rows()\n"
+            "assert any(r.pid == pid for r in rows)\n"
+            f"root = Path({str(short_root / 'sb')!r})\n"
+            "store = ProviderProcessLeaseStore(root / 'l', control_root=root / 'c')\n"
+            "rec = store.publish('sha256:' + 'b' * 64, pid=pid, process_group_id=os.getpgid(pid))\n"
+            "assert json.loads(rec.read_text(encoding='utf-8'))['process_start_time'] == st\n"
+            "rec.unlink()\n"
+            "print('SEATBELT_OK')\n"
+        )
+        completed = real_run(
+            [str(sandbox_exec), "-p", "(version 1)(allow default)", sys.executable, "-c", probe],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr
+        assert "SEATBELT_OK" in completed.stdout

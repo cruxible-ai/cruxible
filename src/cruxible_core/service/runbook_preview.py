@@ -175,7 +175,7 @@ def _created_object_kinds(node: ClaimsNode) -> tuple[str, ...]:
     """The kinds a node's value templates create, with the pair ends they create."""
 
     kinds: set[str] = set()
-    for template in node.claims:
+    for template in node.all_claims():
         kinds |= spec_created_kinds(template.value)
     return _sorted(kinds)
 
@@ -225,18 +225,27 @@ def _reads(reader: DefinitionReader, definition: Any) -> tuple[RunbookPreviewRea
 
 
 def _writes(definition: Any) -> tuple[RunbookPreviewWrite, ...]:
-    return tuple(
-        RunbookPreviewWrite(
-            node_id=node.node_id,
-            subject_kind=node.subject.kind,
-            creates_subjects=node.subject.create == "if_absent",
-            claim_types=_sorted(template.claim_type.target.name for template in node.claims),
-            creates_object_kinds=_created_object_kinds(node),
-            judges_absence=node.expect is not None,
-        )
-        for node in definition.nodes
-        if isinstance(node, ClaimsNode)
-    )
+    writes: list[RunbookPreviewWrite] = []
+    for node in definition.nodes:
+        if not isinstance(node, ClaimsNode):
+            continue
+        for group in node.target_groups():
+            obj_kinds: set[str] = set()
+            for template in group.claims:
+                obj_kinds |= spec_created_kinds(template.value)
+            writes.append(
+                RunbookPreviewWrite(
+                    node_id=f"{node.node_id}.{group.name}" if node.is_grouped else node.node_id,
+                    subject_kind=group.subject.kind,
+                    creates_subjects=group.subject.create == "if_absent",
+                    claim_types=_sorted(
+                        template.claim_type.target.name for template in group.claims
+                    ),
+                    creates_object_kinds=_sorted(obj_kinds),
+                    judges_absence=group.expect is not None,
+                )
+            )
+    return tuple(writes)
 
 
 def _capability(reader: DefinitionReader, ref: CapabilityRef) -> Capability | None:
@@ -388,18 +397,19 @@ def _needed_changes(node: ClaimsNode) -> dict[str, set[tuple[str, str | None]]]:
     """Per ClaimType, every (change kind, basis) the node can produce."""
 
     needed: dict[str, set[tuple[str, str | None]]] = {}
-    for template in node.claims:
-        name = template.claim_type.target.name
-        bases = _value_bases(template)
-        changes = needed.setdefault(name, set())
-        for change in ("create", "revise"):
-            changes.update(
-                (change, basis) if bases != _VALUE_BASES else (change, None) for basis in bases
-            )
-        if node.expect is not None and template.when_absent in ("mirror", "inverse"):
-            changes.add(("retire", "absence"))
-        if node.expect is not None and template.when_absent == "inverse":
-            changes.update({("create", "absence"), ("revise", "absence")})
+    for group in node.target_groups():
+        for template in group.claims:
+            name = template.claim_type.target.name
+            bases = _value_bases(template)
+            changes = needed.setdefault(name, set())
+            for change in ("create", "revise"):
+                changes.update(
+                    (change, basis) if bases != _VALUE_BASES else (change, None) for basis in bases
+                )
+            if group.expect is not None and template.when_absent in ("mirror", "inverse"):
+                changes.add(("retire", "absence"))
+            if group.expect is not None and template.when_absent == "inverse":
+                changes.update({("create", "absence"), ("revise", "absence")})
     return needed
 
 

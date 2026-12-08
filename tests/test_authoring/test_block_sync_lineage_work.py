@@ -47,7 +47,9 @@ _WHEN = datetime(2026, 10, 1, tzinfo=UTC)
 
 
 def _write(instance: PlaybillInstance, *changes: dict[str, Any]) -> list[str]:
-    request = WriteRequest.model_validate({"because": "Checked.", "changes": list(changes)})
+    request = WriteRequest.model_validate(
+        {"because": "Checked.", "changes": list(changes), "full_ids": True}
+    )
     outcome = service_playbill_write(instance, request=request, caller=caller())
     assert outcome.status == "accepted", outcome
     return [str(change.claim) for change in outcome.changes if change.claim is not None]

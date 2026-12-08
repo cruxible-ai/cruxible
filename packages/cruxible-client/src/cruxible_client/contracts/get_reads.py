@@ -15,6 +15,7 @@ from typing import Annotated, Any, Literal, TypeAlias
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from cruxible_client.contracts import AcceptedCoordinate
+from cruxible_client.contracts.blast_radius import BlastRadius
 from cruxible_client.contracts.capture_reads import BodyRestricted
 from cruxible_client.contracts.claim_type_structure import ClaimRole
 from cruxible_client.contracts.claim_types import (
@@ -53,6 +54,7 @@ GetDetail = Literal[
     "why",
     "history",
     "incoming",
+    "dependents",
     "pairs",
     "runs",
     "backlinks",
@@ -84,6 +86,7 @@ GetRefKind = Literal[
     "contract",
     "capability",
     "runbook",
+    "source",
     "note",
 ]
 # Verdict problems a row or card carries; derived from the verdict machinery,
@@ -127,8 +130,18 @@ _GIT_OID = r"^[0-9a-f]{1,64}$"
 # Which details apply to which kind of reference.
 GET_DETAILS_BY_KIND: dict[str, tuple[str, ...]] = {
     "file": ("history", "body"),
-    "claim": ("summary", "evidence", "why", "history", "proof"),
-    "subject": ("summary", "why", "history", "incoming", "pairs", "backlinks", "notes", "proof"),
+    "claim": ("summary", "evidence", "why", "history", "dependents", "proof"),
+    "subject": (
+        "summary",
+        "why",
+        "history",
+        "incoming",
+        "dependents",
+        "pairs",
+        "backlinks",
+        "notes",
+        "proof",
+    ),
     "claim_type": ("summary", "history", "backlinks", "proof"),
     "document": ("summary", "why", "history", "proof", "body"),
     "procedure": ("summary", "history", "backlinks", "proof"),
@@ -149,6 +162,7 @@ GET_DETAILS_BY_KIND: dict[str, tuple[str, ...]] = {
     "contract": ("summary", "history", "proof"),
     "capability": ("summary", "history", "proof"),
     "runbook": ("summary", "history", "proof"),
+    "source": ("summary", "history", "proof"),
     "note": ("summary", "history", "proof"),
 }
 
@@ -205,6 +219,8 @@ class GetRequest(_StrictGetModel):
     # Also answer the full four-digest accepted coordinate, which only
     # ``detail="proof"`` carries otherwise (the SDK pins reads with it).
     full_coordinate: bool = False
+    # Keep full 32-hex Claim IDs in the answer instead of 12-hex short handles.
+    full_ids: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @field_validator("at")
     @classmethod
@@ -745,6 +761,28 @@ class GetNoteCard(_StrictGetModel):
     next: tuple[str, ...] = ()
 
 
+class GetSourceCard(_StrictGetModel):
+    """One governed SourceRegistration (`sources/<source_id>.json`)."""
+
+    #: ``Source:<source_id>``
+    source: str
+    source_id: str
+    source_class: Literal["workspace", "remote", "snapshot"]
+    observation: Literal["live", "static"]
+    lifecycle: str
+    root: str | None = Field(default=None, exclude_if=_omit_none)
+    path: str | None = Field(default=None, exclude_if=_omit_none)
+    uri: str | None = Field(default=None, exclude_if=_omit_none)
+    provider: str | None = Field(default=None, exclude_if=_omit_none)
+    body_digest: str | None = Field(default=None, exclude_if=_omit_none)
+    byte_length: int | None = Field(default=None, exclude_if=_omit_none)
+    label: str | None = Field(default=None, exclude_if=_omit_none)
+    media_type: str | None = Field(default=None, exclude_if=_omit_none)
+    document_id: str | None = Field(default=None, exclude_if=_omit_none)
+    artifact_digest: str | None = Field(default=None, exclude_if=_omit_none)
+    next: tuple[str, ...] = ()
+
+
 class GetProposalChange(_StrictGetModel):
     path: str
     change: str
@@ -855,6 +893,7 @@ GetCard = (
     | GetContractCard
     | GetCapabilityCard
     | GetRunbookCard
+    | GetSourceCard
     | GetNoteCard
 )
 
@@ -1193,6 +1232,7 @@ class GetResult(_StrictGetModel):
     evidence: GetEvidence | None = Field(default=None, exclude_if=_omit_none)
     history: GetHistoryAny | None = Field(default=None, exclude_if=_omit_none)
     incoming: GetIncoming | None = Field(default=None, exclude_if=_omit_none)
+    dependents: BlastRadius | None = Field(default=None, exclude_if=_omit_none)
     pairs: GetPairs | None = Field(default=None, exclude_if=_omit_none)
     runs: GetLineRuns | None = Field(default=None, exclude_if=_omit_none)
     backlinks: GetBacklinks | None = Field(default=None, exclude_if=_omit_none)
@@ -1246,12 +1286,21 @@ class GetBatchRequest(_StrictGetModel):
             "indexes. Other kinds retain their ordinary suggestions."
         ),
     )
+    allow_missing: bool = Field(
+        default=False,
+        description=(
+            "SDK-internal: when true, refs that fail resolution with "
+            "cruxible.get.ref_not_found are returned in `missing` instead of "
+            "failing the batch with HTTP 404."
+        ),
+    )
 
 
 class GetBatchResult(_StrictGetModel):
     tag: Literal["playbill-get-batch-result-v1"] = "playbill-get-batch-result-v1"
     coordinate: AcceptedCoordinate
     results: tuple[GetResult, ...]
+    missing: tuple[str, ...] = ()
 
 
 __all__ = [
@@ -1268,6 +1317,7 @@ __all__ = [
     "GetCapabilityCard",
     "GetContractCard",
     "GetNoteCard",
+    "GetSourceCard",
     "GetNoteLink",
     "GetNotes",
     "GetContractField",

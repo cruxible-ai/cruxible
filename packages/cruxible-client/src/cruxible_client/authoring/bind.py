@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 from pathlib import Path
+from typing import Any
 
 from cruxible_client.authoring.blocks import assert_independent_projection_evidence
 from cruxible_client.authoring.inputs import ClaimInput, lower_bound_claim_input
@@ -182,20 +183,46 @@ def bind_catalogued_selection_input(
     anchor: str,
     window_lines: int | None = None,
     occurrence: int | None = None,
+    client: Any = None,
+    instance_id: str | None = None,
 ) -> ClaimAuthoringPayload:
-    """Bind ``anchor`` in a catalogued workspace file, checking the stub's source name.
+    """Bind ``anchor`` in a registered workspace file, checking the stub's source name.
 
-    The file catalog is the one mapping from a file to its logical source, so
-    the stub's ``source_id`` must be the name the catalog gives this file: a
-    mistyped name would mint a citation ``next`` and coverage never match.
+    Checks governed workspace SourceRegistrations first (when ``client`` and
+    ``instance_id`` are supplied or local floor/export metadata exists), falling
+    back to ``.cruxible/files.yaml`` so the stub's ``source_id`` always matches
+    the logical source that ``next`` and coverage track.
     """
 
-    selected = WorkspaceFiles(workspace).select(path)
+    from cruxible_client._safe_files import read_regular_file
+    from cruxible_client.authoring.selectors import FileSelector
+    from cruxible_client.authoring.source_file import resolve_workspace_sources
+
+    root = workspace.expanduser().resolve()
+    resolved_sources = resolve_workspace_sources(root, client=client, instance_id=instance_id)
+    raw = str(path)
+    selected: FileSelector | None = None
+    if raw in resolved_sources:
+        _shown, local_p = resolved_sources[raw]
+        selected = FileSelector(path=local_p, source_id=raw, content=read_regular_file(local_p))
+    else:
+        candidate = Path(path).expanduser()
+        target = candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()
+        matches = [
+            (sid, local_p)
+            for sid, (_shown, local_p) in resolved_sources.items()
+            if local_p == target
+        ]
+        if len(matches) == 1:
+            sid, local_p = matches[0]
+            selected = FileSelector(path=local_p, source_id=sid, content=read_regular_file(local_p))
+    if selected is None:
+        selected = WorkspaceFiles(root).select(path)
     stub_source = getattr(input.source, "source_id", None)
     if stub_source is not None and stub_source != selected.source_id:
         raise AuthoringBindError(
-            f"the Claim stub names source {stub_source!r}, but the file catalog names "
-            f"{path!s} {selected.source_id!r}; set the stub's source_id to "
+            f"the Claim stub names source {stub_source!r}, but the workspace source registry "
+            f"names {path!s} {selected.source_id!r}; set the stub's source_id to "
             f"{selected.source_id!r}"
         )
     return bind_working_selection_input(

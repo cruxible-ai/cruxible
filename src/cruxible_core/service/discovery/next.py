@@ -43,6 +43,7 @@ from cruxible_client.contracts.captures import (
     COORDINATOR_SELF_SOURCE_CONTRACT_ID,
     DIRECT_SELF_ASSERTED_CONTRACT_ID,
     FOREIGN_SOURCE_COORDINATE_TYPE,
+    SNAPSHOT_SOURCE_COORDINATE_TYPE,
     CanonicalDuration,
     observed_content,
     parse_capture_envelope,
@@ -72,6 +73,7 @@ from cruxible_client.contracts.claims import (
     LiteralClaimObject,
     SubjectClaimObject,
     _is_claim_type_rederivation,
+    _statement_with_claim_type_digest,
     claim_artifact_digest,
     claim_citation_references,
     claim_path,
@@ -111,7 +113,14 @@ from cruxible_client.contracts.repair_spelling import (
     next_repair_command as _repair_command,
 )
 from cruxible_client.contracts.semantic import SemanticAddress
+from cruxible_client.contracts.snapshot_selectors import evaluate_snapshot_selector_drift
 from cruxible_client.contracts.source_references import ExternalSourceReference
+from cruxible_client.contracts.sources import (
+    RemoteSourceSpec,
+    SnapshotSourceSpec,
+    SourceRegistration,
+    WorkspaceSourceSpec,
+)
 from cruxible_client.contracts.temporal import ensure_utc, format_datetime, parse_datetime
 from cruxible_client.contracts.triggers import INTERNAL_ACTIONS
 from cruxible_client.contracts.validation_messages import validation_summary
@@ -157,6 +166,10 @@ from cruxible_core.service.discovery.query import (
     _AcceptedQueryFactsRead,
     build_accepted_query_facts,
     verify_retired_claim_adjudication,
+)
+from cruxible_core.service.discovery.source_reads import (
+    list_registered_sources,
+    sources_by_ids,
 )
 from cruxible_core.service.evidence.evidence import (
     ClaimVerdictReadContext,
@@ -403,6 +416,26 @@ class NextWorkspaceObservation(_StrictNextModel):
     vocabulary_file: NextVocabularyFileObservation | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    # Workspace roots locally attached and scanned by this caller (e.g. ("default",)).
+    # Absent for legacy callers that do not declare root coverage.
+    observed_roots: tuple[str, ...] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    # Single-use server-issued coverage observation receipt proving this observation
+    # came from a fresh coverage scan at the current accepted head.
+    observation_receipt: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @field_validator("observed_roots")
+    @classmethod
+    def _observed_roots(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        if value is None:
+            return None
+        if value != tuple(sorted(set(value), key=lambda item: item.encode("utf-8"))):
+            raise ValueError("next observed_roots must be sorted and unique")
+        for root in value:
+            if not root or len(root) > 64:
+                raise ValueError("next observed_roots entries must be non-empty root names")
+        return value
 
     @field_validator("missing_bindings")
     @classmethod
@@ -478,6 +511,7 @@ class NextRequest(_StrictNextModel):
         default=None, exclude_if=lambda value: value is None
     )
     at_attestation_head_digest: str | None = None
+    full_ids: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @field_validator("evaluation_time")
     @classmethod
@@ -763,6 +797,11 @@ class PlaybillNextStatusV1(_StrictNextModel):
     #: settled-item counts on Line rows cover retirements through that generation.
     prior_refusal_coverage: PriorRefusalCoverage | None = Field(
         default=None, exclude_if=lambda value: value is None
+    )
+    #: Workspace roots cited by accepted state that this caller did not observe
+    #: (absent from ``workspace_observation.observed_roots``). Omitted when empty.
+    unobserved_roots: tuple[str, ...] = Field(
+        default_factory=tuple, exclude_if=lambda value: not value
     )
 
     @model_validator(mode="after")
@@ -1883,6 +1922,14 @@ def _oracle_claim_rows(
             claims=claims,
             facts_reader=facts_reader,
         ),
+        *_snapshot_source_drift_items(
+            instance,
+            coordinate=coordinate,
+            evaluation_time=evaluation_time,
+            access_profile=access_profile,
+            claims=claims,
+            facts_reader=facts_reader,
+        ),
     )
 
 
@@ -2740,6 +2787,11 @@ class _CitationCommitment:
     # What the citing Claim is about: its Subject's artifact path and field.
     subject_path: str | None = None
     predicate: str | None = None
+    # Whether the cited source is a foreign workspace file or a CAS snapshot, plus
+    # the canonical snapshot selector JSON for incremental drift checks.
+    source_kind: Literal["foreign", "snapshot"] | None = None
+    selector_json: str | None = None
+    whole: bool = False
 
 
 @dataclass(frozen=True)
@@ -2776,7 +2828,7 @@ def _source_selection_span(envelope: object) -> tuple[int, int] | None:
     selector = source.selector
     if not isinstance(selector, Mapping):
         return None
-    window = selector.get("working_selection", selector)
+    window = selector.get("working_selection") or selector.get("snapshot_selection") or selector
     if not isinstance(window, Mapping):
         return None
     start, end = window.get("start_byte"), window.get("end_byte")
@@ -2867,6 +2919,7 @@ def claim_citation_commitments(
     coordinate: AcceptedProjectionCoordinate,
     store: Any,
     claim_types: dict[str, ClaimType | None],
+    effective_captures_override: set[str] | None = None,
 ) -> tuple[tuple[_CitationCommitment, ...], tuple[_UnavailableCitation, ...]]:
     """One live Claim's citation commitments: what each effective citation committed to.
 
@@ -2881,28 +2934,31 @@ def claim_citation_commitments(
     has to happen is the one that fails.
     """
 
-    evidence = _claim_law_evidence(
-        instance,
-        path=claim_path(claim.identity.name),
-        at=coordinate,
-    )
-    effective_captures = {item.capture_digest for item in evidence.verdict_captures}
-    predecessor_digest = claim.lifecycle.predecessor_digest
     lineage_note: CitationLineageNote | None = None
-    if predecessor_digest is not None:
-        historical = _historical_claim(
+    if effective_captures_override is not None:
+        effective_captures = set(effective_captures_override)
+    else:
+        evidence = _claim_law_evidence(
             instance,
-            coordinate=coordinate,
-            identity=claim.identity.qualified,
-            digest=predecessor_digest,
+            path=claim_path(claim.identity.name),
+            at=coordinate,
         )
-        predecessor = None if historical is None else historical[0]
-        if predecessor is None:
-            lineage_note = "predecessor_unresolved"
-        elif claim_statement_digest(predecessor.statement) != claim_statement_digest(
-            claim.statement
-        ):
-            effective_captures.difference_update(predecessor.backing.capture_digests)
+        effective_captures = {item.capture_digest for item in evidence.verdict_captures}
+        predecessor_digest = claim.lifecycle.predecessor_digest
+        if predecessor_digest is not None:
+            historical = _historical_claim(
+                instance,
+                coordinate=coordinate,
+                identity=claim.identity.qualified,
+                digest=predecessor_digest,
+            )
+            predecessor = None if historical is None else historical[0]
+            if predecessor is None:
+                lineage_note = "predecessor_unresolved"
+            elif claim.statement != _statement_with_claim_type_digest(
+                predecessor.statement, claim.statement.claim_type_digest
+            ):
+                effective_captures.difference_update(predecessor.backing.capture_digests)
     commitments: list[_CitationCommitment] = []
     unavailable: list[_UnavailableCitation] = []
     for citation in claim_citation_references(claim):
@@ -2933,17 +2989,23 @@ def claim_citation_commitments(
             else None
         )
         window = (
-            selector.get("working_selection", selector) if isinstance(selector, Mapping) else None
+            selector.get("working_selection") or selector.get("snapshot_selection") or selector
+            if isinstance(selector, Mapping)
+            else None
         )
         label = window.get("section") if isinstance(window, Mapping) else None
+        whole = bool(window.get("whole")) if isinstance(window, Mapping) else False
         if citation.capture_digest not in effective_captures and not isinstance(label, Mapping):
             continue
         heading_path = label.get("path") if isinstance(label, Mapping) else None
         source_id: str | None = None
         source_digest: str | None = None
+        source_kind: Literal["foreign", "snapshot"] | None = None
+        selector_json: str | None = None
         if (
             isinstance(envelope.source, ExternalSourceReference)
-            and envelope.source.coordinate_type == FOREIGN_SOURCE_COORDINATE_TYPE
+            and envelope.source.coordinate_type
+            in (FOREIGN_SOURCE_COORDINATE_TYPE, SNAPSHOT_SOURCE_COORDINATE_TYPE)
             and isinstance(envelope.source.coordinate, Mapping)
         ):
             observed_digest = envelope.source.coordinate.get("source_content_digest")
@@ -2955,6 +3017,17 @@ def claim_citation_commitments(
                 else:
                     source_id = envelope.source.source_identity
                     source_digest = observed_digest
+                    if envelope.source.coordinate_type == SNAPSHOT_SOURCE_COORDINATE_TYPE:
+                        source_kind = "snapshot"
+                        snap_sel = (
+                            selector.get("snapshot_selection")
+                            if isinstance(selector, Mapping)
+                            else None
+                        )
+                        if isinstance(snap_sel, Mapping):
+                            selector_json = canonical_json(snap_sel)
+                    else:
+                        source_kind = "foreign"
         selection_span = _source_selection_span(envelope)
         commitments.append(
             _CitationCommitment(
@@ -2969,6 +3042,9 @@ def claim_citation_commitments(
                 lineage_note=lineage_note,
                 subject_path=claim.statement.subject.artifact_path,
                 predicate=claim.statement.predicate,
+                source_kind=source_kind,
+                selector_json=selector_json,
+                whole=whole,
                 section=(
                     tuple(str(item) for item in heading_path)
                     if isinstance(heading_path, list | tuple)
@@ -3535,17 +3611,20 @@ def _claim_dependency_items(
         current_claims=current_claims,
     )
     recorded_input_digests = frozenset(
-        digest
+        digest for row in visible_rows for digest in row.accepted.claim.backing.input_claim_digests
+    )
+    based_on_targets = frozenset(
+        target
         for row in visible_rows
-        for digest in (
-            *row.accepted.claim.backing.input_claim_digests,
-            *_based_on_digests(row.accepted.claim),
-        )
+        if row.accepted.claim.lifecycle.state == "live"
+        for target in _based_on_targets(row.accepted.claim)
+        if target != row.accepted.claim.identity.qualified
     )
     dependency_sources = tuple(
         row
         for row in visible_rows
-        if recorded_input_digests.intersection(lineages[row.accepted.path])
+        if row.accepted.claim.identity.qualified in based_on_targets
+        or recorded_input_digests.intersection(lineages[row.accepted.path])
     )
 
     by_dependent: dict[str, list[dict[str, object]]] = defaultdict(list)
@@ -3560,6 +3639,7 @@ def _claim_dependency_items(
             facts=visible_facts,
             source_lineages=lineages,
             include_retired_sources=True,
+            apply_budget=False,
         )
         for identity, entry in stale_input_entries(
             source.accepted.claim.identity.qualified,
@@ -3584,6 +3664,14 @@ def _based_on_digests(claim: ClaimArtifact) -> tuple[str, ...]:
     from cruxible_client.contracts.claims import BASED_ON_CLAIM_PIN_ROLE
 
     return tuple(pin.artifact_digest for pin in claim.pins if pin.role == BASED_ON_CLAIM_PIN_ROLE)
+
+
+def _based_on_targets(claim: ClaimArtifact) -> tuple[str, ...]:
+    """The Claim identities a Claim's ``based-on`` pins target."""
+
+    from cruxible_client.contracts.claims import BASED_ON_CLAIM_PIN_ROLE
+
+    return tuple(pin.target.qualified for pin in claim.pins if pin.role == BASED_ON_CLAIM_PIN_ROLE)
 
 
 def _any_unobserved_pair_end(
@@ -3846,28 +3934,30 @@ def claim_dependency_row(
             for item in stale_inputs
         )
     )
+    read_repairs = tuple(
+        PlaybillNextRepairV1(
+            operation="cruxible.get",
+            target=identity,
+            required_change="read_what_changed_then_judge_the_claim",
+            arguments={"claim_id": claim_id, "ref": ref},
+        )
+        for ref in reads
+    )
     retire = _retire_alternative(identity, claim_id)
+    repair = (
+        read_repairs[0].model_copy(update={"alternatives": (*read_repairs[1:], retire)})
+        if read_repairs
+        else retire
+    )
     return _item(
         severity="repair",
         reason="claim_dependency_stale",
         subject_identity=identity,
         related_identities=related,
         detail={"stale_inputs": stale_inputs},
-        # Retiring clears the row; a revision from current inputs, or the end
-        # observed again, clears it too. The reads show what changed first.
-        repair=retire.model_copy(
-            update={
-                "alternatives": tuple(
-                    PlaybillNextRepairV1(
-                        operation="cruxible.get",
-                        target=identity,
-                        required_change="read_what_changed_then_judge_the_claim",
-                        arguments={"claim_id": claim_id, "ref": ref},
-                    )
-                    for ref in reads
-                )
-            }
-        ),
+        # Read what changed first so the caller can judge and revise the
+        # dependent against current inputs; retiring stays a secondary option.
+        repair=repair,
     )
 
 
@@ -3900,6 +3990,17 @@ def _source_citation_item(
     assert source_id is not None and commitment.source_digest is not None
     if observed is None:
         return _citation_unobserved_item(commitment)
+    if commitment.whole:
+        if observed.observed_source_digest != commitment.source_digest:
+            return _citation_drift_item(
+                commitment,
+                coordinate=coordinate,
+                drift_state="changed",
+                observed_window_digest=observed.observed_source_digest,
+            )
+        if _source_scan_defect_notes(observed) is not None:
+            return _citation_unobserved_item(commitment)
+        return None
     expected_source = LogicalSourceIdentity(plane="external", identity=source_id)
     proved = any(
         proof.source == expected_source
@@ -4047,7 +4148,6 @@ def _citation_drift_item(
     ]
     detail: dict[str, object] = {
         "accepted_claim_identity": commitment.claim_identity,
-        "accepted_coordinate": coordinate.model_dump(mode="json"),
         "citation_id": commitment.citation_id,
         "drift_state": drift_state,
         "expected_commitment_digest": commitment.commitment_digest,
@@ -4101,18 +4201,7 @@ def _citation_drift_item(
                 arguments=set_args,
             )
         )
-    alternatives.append(
-        PlaybillNextRepairV1(
-            operation="cruxible.claim.retire",
-            operands_to_add=("because",),
-            target=commitment.claim_identity,
-            required_change="retire_claim_with_attribution",
-            arguments={
-                "claim_id": claim_id,
-                "expected_coordinate": coordinate.model_dump(mode="json"),
-            },
-        )
-    )
+    alternatives.append(_retire_alternative(commitment.claim_identity, claim_id))
     return _item(
         severity="repair",
         reason="citation_drifted",
@@ -4130,6 +4219,239 @@ def _citation_drift_item(
             alternatives=tuple(alternatives),
         ),
     )
+
+
+def _refresh_drift_coordinate(
+    item: PlaybillNextItemV1, coordinate: AcceptedCoordinate
+) -> PlaybillNextItemV1:
+    """Strip legacy per-item coordinates from stored snapshot ``citation_drifted`` rows."""
+
+    _ = coordinate
+    has_detail_coord = isinstance(item.detail, Mapping) and "accepted_coordinate" in item.detail
+    repair = item.repair
+    has_alt_coord = bool(
+        repair is not None
+        and repair.alternatives
+        and any(
+            alt.operation == "cruxible.claim.retire"
+            and isinstance(alt.arguments, Mapping)
+            and "expected_coordinate" in alt.arguments
+            for alt in repair.alternatives
+        )
+    )
+    if not has_detail_coord and not has_alt_coord:
+        return item
+    detail = (
+        {k: v for k, v in item.detail.items() if k != "accepted_coordinate"}
+        if isinstance(item.detail, Mapping)
+        else item.detail
+    )
+    if repair is not None and has_alt_coord:
+        new_alternatives = tuple(
+            alt.model_copy(
+                update={
+                    "arguments": {
+                        k: v for k, v in alt.arguments.items() if k != "expected_coordinate"
+                    }
+                }
+            )
+            if alt.operation == "cruxible.claim.retire"
+            and isinstance(alt.arguments, Mapping)
+            and "expected_coordinate" in alt.arguments
+            else alt
+            for alt in repair.alternatives
+        )
+        repair = repair.model_copy(update={"alternatives": new_alternatives})
+    return _item(
+        severity=item.severity,
+        reason=item.reason,
+        subject_identity=item.subject_identity,
+        related_identities=item.related_identities,
+        detail=detail,
+        repair=repair,
+    )
+
+
+def snapshot_source_drift_rows(
+    instance: PlaybillInstance,
+    *,
+    coordinate: AcceptedCoordinate,
+    source_id: str,
+    registration: SourceRegistration,
+    commitments: Sequence[_CitationCommitment],
+) -> tuple[tuple[PlaybillNextItemV1, ...], tuple[str, ...]]:
+    """Evaluate drift for Claims citing one governed snapshot SourceRegistration.
+
+    Reads the current snapshot body ONCE from CAS only when at least one citing
+    Claim was bound to an earlier ``body_digest``. Returns ``(items, read_keys)``.
+    """
+
+    if registration.lifecycle.state != "live" or not isinstance(
+        registration.spec, SnapshotSourceSpec
+    ):
+        return (), ()
+    target_digest = registration.spec.body_digest
+    candidates = [
+        commitment
+        for commitment in sorted(
+            commitments,
+            key=lambda item: (
+                item.claim_identity.encode("utf-8"),
+                item.citation_id.encode("ascii"),
+            ),
+        )
+        if commitment.source_kind == "snapshot"
+        and commitment.source_id == source_id
+        and commitment.source_digest is not None
+        and commitment.source_digest != target_digest
+    ]
+    if not candidates:
+        return (), ()
+    read_keys_list: list[str] = [f"capture:{target_digest}"]
+    parsed_selectors: list[tuple[_CitationCommitment, Mapping[str, object]]] = []
+    whole_items: list[PlaybillNextItemV1] = []
+    span_candidates: list[tuple[_CitationCommitment, Mapping[str, object]]] = []
+    for commitment in candidates:
+        selector_obj: Mapping[str, object]
+        if commitment.selector_json is not None:
+            parsed = json.loads(commitment.selector_json)
+            selector_obj = parsed if isinstance(parsed, Mapping) else {"mode": "whole"}
+        else:
+            selector_obj = {"mode": "whole"}
+        parsed_selectors.append((commitment, selector_obj))
+        if selector_obj.get("mode") == "whole":
+            # Whole-file drift is known directly from the governed replacement digest
+            # even if the replacement CAS body is unavailable or erased.
+            whole_items.append(
+                _citation_drift_item(
+                    commitment,
+                    coordinate=coordinate,
+                    drift_state="changed",
+                )
+            )
+        else:
+            span_candidates.append((commitment, selector_obj))
+
+    if not span_candidates:
+        return tuple(whole_items), tuple(read_keys_list)
+
+    items: list[PlaybillNextItemV1] = list(whole_items)
+    try:
+        new_bytes = read_body(instance.body_store(), target_digest, access=_CITATION_READER)
+    except CruxibleError:
+        # Replacement bytes are unavailable, so span drift cannot be verified:
+        # surface an indeterminate unobserved finding instead of dropping it.
+        for commitment, _sel in span_candidates:
+            items.append(_citation_unobserved_item(commitment))
+        return tuple(items), tuple(read_keys_list)
+
+    from cruxible_core.evidence.capture_erasures import CaptureErasureStore
+
+    erasure_store: CaptureErasureStore | None = None
+    for commitment, selector_obj in span_candidates:
+        old_selected_bytes: bytes | None = None
+        needs_old_bytes = (
+            selector_obj.get("mode") == "span"
+            and selector_obj.get("selector_kind") == "anchor"
+            and not isinstance(selector_obj.get("anchor"), str)
+        )
+        if needs_old_bytes:
+            read_keys_list.append(f"capture:{commitment.commitment_digest}")
+            try:
+                old_selected_bytes = read_body(
+                    instance.body_store(),
+                    commitment.commitment_digest,
+                    access=_CITATION_READER,
+                )
+            except CruxibleError:
+                if erasure_store is None:
+                    erasure_store = CaptureErasureStore(instance)
+                if erasure_store.for_bodies((commitment.commitment_digest,)):
+                    # Intentionally erased under authorized erasure rule; do not emit drift.
+                    continue
+                items.append(_citation_unobserved_item(commitment))
+                continue
+        drift_state = evaluate_snapshot_selector_drift(
+            new_bytes,
+            selector=selector_obj,
+            committed_digest=commitment.commitment_digest,
+            old_selected_bytes=old_selected_bytes,
+        )
+        if drift_state == "intact":
+            continue
+        items.append(
+            _citation_drift_item(
+                commitment,
+                coordinate=coordinate,
+                drift_state=drift_state,
+            )
+        )
+    return tuple(items), tuple(dict.fromkeys(read_keys_list))
+
+
+def _snapshot_source_drift_items(
+    instance: PlaybillInstance,
+    *,
+    coordinate: AcceptedProjectionCoordinate,
+    evaluation_time: datetime,
+    access_profile: CoverageAccessProfile | None,
+    claims: tuple[ClaimArtifact, ...] | None = None,
+    facts_reader: _AcceptedQueryFactsRead | None = None,
+) -> tuple[PlaybillNextItemV1, ...]:
+    """Oracle fold for governed snapshot SourceRegistration drift (``rows.SNAPSHOT_SOURCE``)."""
+
+    if access_profile is not None and not access_profile.permits("instance"):
+        return ()
+    with instance.bind_accepted_projection(coordinate) as projection:
+        has_snapshot = (
+            projection.typed.connection.execute(
+                "SELECT 1 FROM sources WHERE source_class='snapshot' AND lifecycle='live' LIMIT 1"
+            ).fetchone()
+            is not None
+        )
+    if not has_snapshot:
+        return ()
+    live_snapshots: dict[str, SourceRegistration] = {}
+    after: str | None = None
+    while True:
+        page, next_cursor = list_registered_sources(
+            instance,
+            coordinate,
+            source_class="snapshot",
+            include_retired=False,
+            limit=500,
+            after=after,
+        )
+        for reg, _digest in page:
+            live_snapshots[reg.source_id] = reg
+        if next_cursor is None:
+            break
+        after = next_cursor
+    if not live_snapshots:
+        return ()
+    public_coordinate = AcceptedCoordinate.from_internal(coordinate)
+    inventory = _citation_commitments(
+        instance,
+        coordinate=public_coordinate,
+        evaluation_time=evaluation_time,
+        claims=claims,
+        facts_reader=facts_reader,
+    )
+    by_source: dict[str, list[_CitationCommitment]] = defaultdict(list)
+    for commitment in inventory.by_id.values():
+        if commitment.source_kind == "snapshot" and commitment.source_id in live_snapshots:
+            by_source[commitment.source_id].append(commitment)
+    items: list[PlaybillNextItemV1] = []
+    for source_id in sorted(by_source):
+        found, _reads = snapshot_source_drift_rows(
+            instance,
+            coordinate=public_coordinate,
+            source_id=source_id,
+            registration=live_snapshots[source_id],
+            commitments=by_source[source_id],
+        )
+        items.extend(found)
+    return tuple(items)
 
 
 def _citation_unavailable_item(item: _UnavailableCitation) -> PlaybillNextItemV1:
@@ -4227,18 +4549,19 @@ def _workspace_items(
     instance: PlaybillInstance,
     *,
     coordinate: AcceptedCoordinate,
+    internal_coordinate: AcceptedProjectionCoordinate | None = None,
     evaluation_time: datetime,
     access_profile: CoverageAccessProfile,
     observation: NextWorkspaceObservation | None,
     claims: tuple[ClaimArtifact, ...] | None = None,
     facts_reader: _AcceptedQueryFactsRead | None = None,
     served: ServedRows | None = None,
-) -> tuple[tuple[NextDomain, ...], tuple[PlaybillNextItemV1, ...]]:
+) -> tuple[tuple[NextDomain, ...], tuple[PlaybillNextItemV1, ...], tuple[str, ...]]:
     """Workspace rows. ``served`` carries the maintained citation commitments a
     stored-rows read took; without it the inventory is folded from every Claim."""
 
     if observation is None:
-        return (), ()
+        return (), (), ()
 
     def commitments() -> CitationInventory:
         if served is not None and served.citations is not None:
@@ -4265,6 +4588,7 @@ def _workspace_items(
 
     domains: list[NextDomain] = []
     items: list[PlaybillNextItemV1] = []
+    unobserved_roots: set[str] = set()
     if observation.floor_status is not None or observation.installed_coordinate is not None:
         domains.append("workspace_floor")
         status = observation.floor_status
@@ -4330,22 +4654,78 @@ def _workspace_items(
                     observed_window_digest=drift.observed_commitment_digest,
                 )
             )
-    elif observation.source_observations is not None and access_profile.permits("instance"):
+    elif (
+        observation.source_observations is not None or observation.observed_roots is not None
+    ) and access_profile.permits("instance"):
         domains.append("workspace_sources")
-        observed = {source.source_id: source for source in observation.source_observations}
+        source_obs = observation.source_observations or ()
+        observed = {source.source_id: source for source in source_obs}
         inventory = commitments()
         items.extend(_citation_unavailable_item(item) for item in inventory.unavailable)
         defective_scan_notes = {
             source.source_id: notes
-            for source in observation.source_observations
+            for source in source_obs
             for notes in (_source_scan_defect_notes(source),)
             if notes is not None
         }
+        cited_source_ids = tuple(
+            sorted(
+                {
+                    commitment.source_id
+                    for commitment in inventory.by_id.values()
+                    if commitment.source_id is not None
+                    and commitment.source_digest is not None
+                    and commitment.source_kind != "snapshot"
+                }
+            )
+        )
+        resolved_internal = (
+            internal_coordinate
+            if internal_coordinate is not None
+            else instance.resolve_accepted_coordinate(
+                git_oid=coordinate.git_oid,
+                semantic_root=coordinate.semantic_root,
+                generation_root=coordinate.generation_root,
+                compiler_digest=coordinate.compiler_digest,
+            )
+        )
+        registered_sources = (
+            sources_by_ids(instance, resolved_internal, cited_source_ids)
+            if cited_source_ids
+            else {}
+        )
         defective_commitments: dict[str, list[_CitationCommitment]] = defaultdict(list)
         for citation_id in sorted(inventory.by_id, key=lambda item: item.encode("ascii")):
             commitment = inventory.by_id[citation_id]
-            if commitment.source_id is None or commitment.source_digest is None:
+            if (
+                commitment.source_id is None
+                or commitment.source_digest is None
+                or commitment.source_kind == "snapshot"
+            ):
                 continue
+            reg = registered_sources.get(commitment.source_id)
+            if reg is not None and reg.lifecycle.state != "live":
+                reg = None
+            if reg is not None and isinstance(reg.spec, (SnapshotSourceSpec, RemoteSourceSpec)):
+                continue
+            if reg is not None and isinstance(reg.spec, WorkspaceSourceSpec):
+                if observation.observed_roots is not None:
+                    if reg.spec.root not in observation.observed_roots:
+                        unobserved_roots.add(reg.spec.root)
+                        continue
+                    if observed.get(commitment.source_id) is None:
+                        items.append(
+                            _citation_drift_item(
+                                commitment,
+                                coordinate=coordinate,
+                                drift_state="gone",
+                            )
+                        )
+                        continue
+            elif reg is None:
+                if observation.observed_roots is not None and not observation.observed_roots:
+                    unobserved_roots.add("default")
+                    continue
             item = _source_citation_item(
                 citation_id=citation_id,
                 commitment=commitment,
@@ -4381,7 +4761,11 @@ def _workspace_items(
         and "workspace_projections" not in domains
     ):
         domains.append("workspace_projections")
-    return tuple(domains), tuple(items)
+    return (
+        tuple(domains),
+        tuple(items),
+        tuple(sorted(unobserved_roots, key=lambda item: item.encode("utf-8"))),
+    )
 
 
 def _citation_request(observation: NextWorkspaceObservation | None) -> CitationRequest:
@@ -4392,7 +4776,7 @@ def _citation_request(observation: NextWorkspaceObservation | None) -> CitationR
         return None
     if observation.drift_observations is not None:
         return tuple(drift.citation_id for drift in observation.drift_observations)
-    if observation.source_observations is not None:
+    if observation.source_observations is not None or observation.observed_roots is not None:
         return "sources"
     return None
 
@@ -4768,6 +5152,7 @@ def _line_attention_items(
     *,
     evaluation_time: datetime,
     access_profile: CoverageAccessProfile,
+    body_access: BodyAccessContext | None = None,
 ) -> tuple[PlaybillNextItemV1, ...]:
     """What enabled Lines owe explicit work after a daemon restart.
 
@@ -4831,26 +5216,145 @@ def _line_attention_items(
         )
         for (target, trigger), (first, last, count, repair) in missed.items()
     )
+    withheld_cache: dict[str, bool] = {}
+
+    def _obligation_repair(item: Any) -> str | None:
+        if item.repair is None:
+            return None
+        if body_access is not None and body_access.can_read_restricted:
+            return str(item.repair)
+        if item.run_id is None:
+            return str(item.repair)
+        rid = str(item.run_id)
+        if rid not in withheld_cache:
+            from cruxible_core.service.discovery.runs import run_values_withheld
+
+            withheld_cache[rid] = run_values_withheld(instance, rid, body_access) is not None
+        if not withheld_cache[rid]:
+            return str(item.repair)
+        if item.obligation_state == "proposal_open" and item.proposal_id is not None:
+            return f"cruxible proposal review {item.proposal_id}"
+        return "details withheld (body_restricted)"
+
     for work in pending:
+        line_name = work.line.removeprefix("Line:")
+        counts = {
+            "pending": work.pending_count,
+            "proposal_open": work.proposal_open_count,
+            "review_required": work.review_required_count,
+            "failed": work.failed_count,
+        }
+        oldest_obligations = []
+        for item in work.oldest_obligations:
+            visible_repair = _obligation_repair(item)
+            oldest_obligations.append(
+                {
+                    "occurrence_id": item.occurrence_id,
+                    "eligible_at": format_datetime(item.eligible_at),
+                    "obligation_state": item.obligation_state,
+                    **({"run_id": item.run_id} if item.run_id is not None else {}),
+                    **({"proposal_id": item.proposal_id} if item.proposal_id is not None else {}),
+                    **({"code": item.code} if item.code is not None else {}),
+                    **({"repair": visible_repair} if visible_repair is not None else {}),
+                }
+            )
+        detail: dict[str, object] = {
+            "due": work.due,
+            "oldest_eligible_at": format_datetime(work.oldest_eligible_at),
+            "counts": counts,
+            "oldest_obligations": oldest_obligations,
+        }
+        if work.pending_count > 0:
+            detail["detail"] = (
+                "Matched before a restart or evaluated explicitly; an enabled Line "
+                "admits only what it matched itself."
+            )
+            repair = PlaybillNextRepairV1(
+                operation="cruxible.line.dispatch",
+                target=work.line,
+                required_change="dispatch_the_lines_pending_work",
+                arguments={"line": line_name},
+            )
+        elif work.proposal_open_count > 0:
+            first_prop = next(
+                (
+                    item
+                    for item in work.oldest_obligations
+                    if item.obligation_state == "proposal_open" and item.proposal_id is not None
+                ),
+                None,
+            )
+            detail["detail"] = (
+                "Line obligations await review of open proposals; accepting, rejecting, "
+                "or withdrawing each proposal closes its obligation."
+            )
+            if first_prop is not None and first_prop.proposal_id is not None:
+                detail["repair_command"] = f"cruxible proposal review {first_prop.proposal_id}"
+                if first_prop.proposal_status == "awaiting_readmit":
+                    repair = PlaybillNextRepairV1(
+                        operation="cruxible.proposal.readmit",
+                        target=first_prop.proposal_id,
+                        required_change="readmit_the_stale_proposal",
+                        arguments={"proposal_id": first_prop.proposal_id},
+                    )
+                else:
+                    repair = PlaybillNextRepairV1(
+                        operation="cruxible.get",
+                        target=first_prop.proposal_id,
+                        required_change="review_and_settle_or_reject_the_lines_open_proposal",
+                        arguments={"ref": first_prop.proposal_id},
+                    )
+            else:
+                repair = PlaybillNextRepairV1(
+                    operation="cruxible.line.dispatch",
+                    target=work.line,
+                    required_change="dispatch_the_lines_pending_work",
+                    arguments={"line": line_name},
+                )
+        else:
+            first_unresolved = next(
+                (
+                    item
+                    for item in work.oldest_obligations
+                    if item.obligation_state in {"review_required", "failed"}
+                ),
+                None,
+            )
+            detail["detail"] = (
+                "Line obligations stopped on a declared refusal or operational failure; "
+                "inspect the run and resolve or re-run each obligation explicitly."
+            )
+            if first_unresolved is not None:
+                detail["repair_command"] = (
+                    f"cruxible line dispatch {line_name} "
+                    f"--occurrence-id {first_unresolved.occurrence_id} "
+                    "--resolve --because <note>"
+                )
+                target_ref = (
+                    f"ProcedureRun:{first_unresolved.run_id}"
+                    if first_unresolved.run_id is not None
+                    else work.line
+                )
+                repair = PlaybillNextRepairV1(
+                    operation="cruxible.get",
+                    target=target_ref,
+                    required_change="inspect_failed_or_refused_obligation_then_resolve_or_rerun",
+                    arguments={"ref": target_ref},
+                )
+            else:
+                repair = PlaybillNextRepairV1(
+                    operation="cruxible.line.dispatch",
+                    target=work.line,
+                    required_change="dispatch_the_lines_pending_work",
+                    arguments={"line": line_name},
+                )
         items.append(
             _item(
                 severity="repair",
                 reason="line_work_pending",
                 subject_identity=work.line,
-                detail={
-                    "due": work.due,
-                    "oldest_eligible_at": format_datetime(work.oldest_eligible_at),
-                    "detail": (
-                        "Matched before a restart or evaluated explicitly; an enabled Line "
-                        "admits only what it matched itself."
-                    ),
-                },
-                repair=PlaybillNextRepairV1(
-                    operation="cruxible.line.dispatch",
-                    target=work.line,
-                    required_change="dispatch_the_lines_pending_work",
-                    arguments={"line": work.line.removeprefix("Line:")},
-                ),
+                detail=detail,
+                repair=repair,
             )
         )
     return tuple(items)
@@ -6753,6 +7257,7 @@ class _NextQueue:
     caller: _CallerView
     items: tuple[PlaybillNextItemV1, ...]
     held: int
+    unobserved_roots: tuple[str, ...] = ()
 
 
 def _next_queue(
@@ -6765,6 +7270,7 @@ def _next_queue(
     caller_authoring_refusal: AuthoringRefusal | None = None,
     heads: ReadHeads | None = None,
     workspace_file_reader: WorkspaceFileReader | None = None,
+    body_access: BodyAccessContext | None = None,
 ) -> _NextQueue:
     """The single fold for full next and its bounded attention summary: a point-in-time read.
 
@@ -6814,6 +7320,7 @@ def _next_queue(
             read_context=read_context,
             caller_authoring_refusal=caller_authoring_refusal,
             workspace_file_reader=workspace_file_reader,
+            body_access=body_access,
         )
 
 
@@ -6829,6 +7336,7 @@ def _queue_at(
     read_context: ClaimVerdictReadContext | None,
     caller_authoring_refusal: AuthoringRefusal | None,
     workspace_file_reader: WorkspaceFileReader | None = None,
+    body_access: BodyAccessContext | None = None,
 ) -> _NextQueue:
     """The queue at one read's recorded heads (``_next_queue``)."""
 
@@ -6876,9 +7384,10 @@ def _queue_at(
             # resolved as a whole -- a missing ClaimType, an unreadable store --
             # each fold falls back to deriving what it needs and reporting on it.
             verdicts_by_identity.clear()
-    workspace_domains, workspace_items = _workspace_items(
+    workspace_domains, workspace_items, unobserved_roots = _workspace_items(
         instance,
         coordinate=public_coordinate,
+        internal_coordinate=coordinate,
         evaluation_time=request.evaluation_time,
         access_profile=request.access_profile,
         observation=request.workspace_observation,
@@ -6980,7 +7489,10 @@ def _queue_at(
         ),
         *_consumer_stalled_items(consumer_healths),
         *_line_attention_items(
-            instance, evaluation_time=request.evaluation_time, access_profile=request.access_profile
+            instance,
+            evaluation_time=request.evaluation_time,
+            access_profile=request.access_profile,
+            body_access=body_access,
         ),
         *_trigger_missed_items(instance, access_profile=request.access_profile),
         *_line_settled_refusal_items(
@@ -7028,6 +7540,7 @@ def _queue_at(
         caller,
         items,
         held,
+        unobserved_roots,
     )
 
 
@@ -7155,6 +7668,218 @@ def _stamp_since(
     return tuple(stamped)
 
 
+def _collect_claim_ids_from_value(value: Any, out: set[str]) -> None:
+    from cruxible_client.contracts.claim_handles import CLAIM_FULL_RE
+
+    if isinstance(value, str):
+        bare = value.removeprefix("Claim:")
+        if CLAIM_FULL_RE.fullmatch(bare):
+            out.add(bare)
+        return
+    if isinstance(value, Mapping):
+        for item in value.values():
+            _collect_claim_ids_from_value(item, out)
+    elif isinstance(value, list | tuple):
+        for item in value:
+            _collect_claim_ids_from_value(item, out)
+
+
+def _collect_next_claim_ids(items: Sequence[PlaybillNextItemV1]) -> set[str]:
+    found: set[str] = set()
+
+    def scan_repair(repair: PlaybillNextRepairV1 | None) -> None:
+        if repair is None:
+            return
+        _collect_claim_ids_from_value(repair.target, found)
+        _collect_claim_ids_from_value(repair.arguments, found)
+        for alt in repair.alternatives:
+            scan_repair(alt)
+
+    def scan_row(row: PlaybillNextItemV1 | PlaybillNextFindingV1) -> None:
+        _collect_claim_ids_from_value(row.subject_identity, found)
+        _collect_claim_ids_from_value(row.related_identities, found)
+        _collect_claim_ids_from_value(row.detail, found)
+        scan_repair(row.repair)
+
+    for item in items:
+        scan_row(item)
+        for finding in item.findings:
+            scan_row(finding)
+    return found
+
+
+def _humanize_next_items(
+    instance: PlaybillInstance,
+    coordinate: AcceptedProjectionCoordinate,
+    items: tuple[PlaybillNextItemV1, ...],
+    *,
+    surface: Literal["cli", "mcp", "sdk"] | None,
+) -> tuple[PlaybillNextItemV1, ...]:
+    """Replace 32-hex Claim IDs in ``next`` items with ``kind/id#field`` and 12-hex handles.
+
+    Single-live-Claim slots surface as ``kind/id#field`` for display
+    (``subject_identity``, ``related_identities``, ``repair.target``), while
+    executable Claim arguments (``claim_id``, ``ref``, ``claim``, ``claim_ids``,
+    ``changes[].target``) always resolve to unambiguous 12-hex ``CLM-<12 hex>``
+    handles so emitted CLI/MCP/SDK commands never fail with slot ambiguity on
+    many-valued or newly contested fields. Cost: O(rows).
+    """
+
+    from cruxible_client.contracts.claim_handles import (
+        CLAIM_FULL_RE,
+        short_claim_handles_in_text,
+        short_claim_id,
+        shorten_claim_ids_in_data,
+    )
+    from cruxible_core.service.claims.claim_refs import ClaimDisplayRef, claim_display_refs
+
+    claim_ids = _collect_next_claim_ids(items)
+    if not claim_ids:
+        return items
+    refs: dict[str, ClaimDisplayRef] = claim_display_refs(instance, coordinate, claim_ids)
+
+    def preferred(raw: str) -> str:
+        info = refs.get(raw)
+        return info.preferred_ref if info is not None else short_claim_id(raw)
+
+    def handle(raw: str) -> str:
+        info = refs.get(raw)
+        return info.handle if info is not None else short_claim_id(raw).removeprefix("Claim:")
+
+    def claim_arg_handle(raw: str) -> str:
+        """Exact 12-hex handle when ``raw`` names a Claim; non-Claim refs stay intact."""
+
+        info = refs.get(raw)
+        if info is not None:
+            return info.handle
+        bare = raw.removeprefix("Claim:")
+        if CLAIM_FULL_RE.fullmatch(bare):
+            return short_claim_id(bare)
+        return raw
+
+    def rewrite_repair(repair: PlaybillNextRepairV1) -> PlaybillNextRepairV1:
+        new_target = preferred(repair.target)
+        new_args: dict[str, Any] = {}
+        raw_args = repair.arguments if isinstance(repair.arguments, Mapping) else {}
+        for key, val in raw_args.items():
+            if key in {"claim_id", "ref"} and isinstance(val, str):
+                new_args[key] = claim_arg_handle(val)
+            elif key == "claim_ids" and isinstance(val, list):
+                new_args[key] = [
+                    claim_arg_handle(item) if isinstance(item, str) else item for item in val
+                ]
+            elif key == "claim" and isinstance(val, list):
+                new_args[key] = [
+                    claim_arg_handle(item) if isinstance(item, str) else item for item in val
+                ]
+            elif key == "changes" and isinstance(val, list):
+                rewritten_changes: list[Any] = []
+                for change in val:
+                    if isinstance(change, Mapping) and isinstance(change.get("target"), str):
+                        target_val = change["target"]
+                        bare_target = target_val.removeprefix("Claim:")
+                        if CLAIM_FULL_RE.fullmatch(bare_target):
+                            rewritten_changes.append({**change, "target": handle(target_val)})
+                        else:
+                            rewritten_changes.append(dict(change))
+                    else:
+                        rewritten_changes.append(change)
+                new_args[key] = rewritten_changes
+            else:
+                new_args[key] = shorten_claim_ids_in_data(val)
+        new_command = (
+            None
+            if repair.command is None
+            else _repair_command(
+                repair.operation,
+                arguments=new_args,
+                surface=surface,
+                operands=repair.operands_to_add,
+            )
+            or short_claim_handles_in_text(repair.command)
+        )
+        new_alts = tuple(rewrite_repair(alt) for alt in repair.alternatives)
+        return repair.model_copy(
+            update={
+                "target": new_target,
+                "arguments": new_args,
+                "command": new_command,
+                "alternatives": new_alts,
+            }
+        )
+
+    def rewrite_detail(detail: Any, orig_subject: str, new_subject: str) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        items_iter = detail.items() if isinstance(detail, Mapping) else ()
+        for key, val in items_iter:
+            if key in {"accepted_claim_identity", "claim_identity", "claim_id"} and isinstance(
+                val, str
+            ):
+                out[key] = handle(val)
+            elif key == "stale_inputs" and isinstance(val, list):
+                new_inputs: list[Any] = []
+                for entry in val:
+                    if isinstance(entry, Mapping):
+                        updated = dict(entry)
+                        src = updated.get("source_claim_identity")
+                        if isinstance(src, str):
+                            updated["source_claim_identity"] = preferred(src)
+                        new_inputs.append(shorten_claim_ids_in_data(updated))
+                    else:
+                        new_inputs.append(entry)
+                out[key] = new_inputs
+            else:
+                out[key] = shorten_claim_ids_in_data(val)
+        subject_info = refs.get(orig_subject)
+        if subject_info is not None:
+            if subject_info.slot_ref is not None and subject_info.slot_ref != new_subject:
+                out.setdefault("field_ref", subject_info.slot_ref)
+            if subject_info.unambiguous_slot and not any(
+                k in out for k in ("claim", "claim_id", "claim_identity", "accepted_claim_identity")
+            ):
+                out["claim"] = subject_info.handle
+        return out
+
+    def rewrite_finding(finding: PlaybillNextFindingV1) -> PlaybillNextFindingV1:
+        new_subject = preferred(finding.subject_identity)
+        return finding.model_copy(
+            update={
+                "subject_identity": new_subject,
+                "related_identities": tuple(preferred(r) for r in finding.related_identities),
+                "detail": rewrite_detail(finding.detail, finding.subject_identity, new_subject),
+                "repair": None if finding.repair is None else rewrite_repair(finding.repair),
+            }
+        )
+
+    humanized: list[PlaybillNextItemV1] = []
+    for item in items:
+        new_subject = preferred(item.subject_identity)
+        new_related = tuple(preferred(r) for r in item.related_identities)
+        new_detail = rewrite_detail(item.detail, item.subject_identity, new_subject)
+        new_repair = None if item.repair is None else rewrite_repair(item.repair)
+        new_findings = tuple(rewrite_finding(f) for f in item.findings)
+        if (
+            new_subject == item.subject_identity
+            and new_related == item.related_identities
+            and new_detail == item.detail
+            and new_repair == item.repair
+            and new_findings == item.findings
+        ):
+            humanized.append(item)
+            continue
+        updated = item.model_copy(
+            update={
+                "subject_identity": new_subject,
+                "related_identities": new_related,
+                "detail": new_detail,
+                "repair": new_repair,
+                "findings": new_findings,
+            }
+        )
+        humanized.append(updated.model_copy(update={"item_id": playbill_next_item_id(updated)}))
+    return tuple(sorted(humanized, key=_item_sort_key))
+
+
 @dataclass(frozen=True)
 class PlaybillNextSummary:
     """A bounded view of the same grouped queue, without health, paging or digest work.
@@ -7206,7 +7931,10 @@ def summarize_playbill_next(
     )
     setup = sum(item.severity == "setup" for item in queue.items)
     problems = queue.items[: len(queue.items) - setup]
-    return PlaybillNextSummary(problems[:3], len(problems), setup)
+    top = problems[:3]
+    if not request.full_ids:
+        top = _humanize_next_items(instance, queue.coordinate, top, surface=request.caller_surface)
+    return PlaybillNextSummary(top, len(problems), setup)
 
 
 def service_playbill_next(
@@ -7219,6 +7947,7 @@ def service_playbill_next(
     caller_rung: int | None = None,
     caller_authoring_refusal: AuthoringRefusal | None = None,
     workspace_file_reader: WorkspaceFileReader | None = None,
+    body_access: BodyAccessContext | None = None,
 ) -> PlaybillNextResultV2:
     """Fold accepted state and explicit client observations into one repair queue.
 
@@ -7251,6 +7980,7 @@ def service_playbill_next(
         caller_rung=caller_rung,
         caller_authoring_refusal=caller_authoring_refusal,
         workspace_file_reader=workspace_file_reader,
+        body_access=body_access,
     )
     coordinate = queue.coordinate
     public_coordinate = AcceptedCoordinate.from_internal(coordinate)
@@ -7258,12 +7988,15 @@ def service_playbill_next(
     observed, unobserved = queue.observed, queue.unobserved
     consumer_healths, caller = queue.consumer_healths, queue.caller
     items = _stamp_since(instance, queue.items, coordinate=public_coordinate)
+    if not request.full_ids:
+        items = _humanize_next_items(instance, coordinate, items, surface=request.caller_surface)
     held = queue.held
     terminal = instance.descriptor.decommissioned
     status = PlaybillNextStatusV1(
         blocking=terminal is not None,
         held=held,
         prior_refusal_coverage=instance.refusal_index().peek_coverage(instance),
+        unobserved_roots=queue.unobserved_roots,
         instance=(
             PlaybillNextHealthV1(state="active")
             if terminal is None
@@ -7411,6 +8144,7 @@ def _queue_scope(
             "caller_authoring_refusal": (
                 None if caller_authoring_refusal is None else caller_authoring_refusal.code
             ),
+            "full_ids": request.full_ids,
         },
     ).tagged
 

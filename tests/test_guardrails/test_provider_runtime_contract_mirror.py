@@ -18,6 +18,7 @@ from cruxible_client.contracts.provider_operations import (
 )
 from cruxible_client.contracts.provider_registration import (
     DeclaredOperation,
+    DeclaredSecretSlot,
     PackageRegistration,
     RegistrationRuntimeRequirement,
     evaluate_registration_law,
@@ -57,7 +58,7 @@ FIXTURE_PATH = REPO_ROOT / "tests/fixtures/provider_runtime_contract_v2.json"
 #: exactly: registration schema 3 (operations that serve capabilities, with
 #: carried shapes) and the result's generic ``incomplete_captures``.
 PROVIDER_RUNTIME_CONTRACT_FIXTURE_DIGEST = (
-    "sha256:dea885c2e80000ec26553ed73ff264d5ca3e9c902335d329eb83d6c7dcadb257"
+    "sha256:f4fc0a05a22a951340d2ae17cae22ec1793091eed408bb498f3accd233df27b5"
 )
 
 _MODEL_MAP: dict[str, type[BaseModel]] = {
@@ -68,6 +69,7 @@ _MODEL_MAP: dict[str, type[BaseModel]] = {
     "ContractRef": ContractRef,
     "ImplementationManifest": ProviderImplementationManifest,
     "OperationRefusal": OperationRefusal,
+    "OperationSecretSlot": DeclaredSecretSlot,
     "ProviderManifest": ProviderRuntimeManifest,
     "ProviderOperation": DeclaredOperation,
     "RuntimeRequirement": RegistrationRuntimeRequirement,

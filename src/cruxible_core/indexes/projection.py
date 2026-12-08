@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from typing import Final, Literal, cast
+from typing import Annotated, Any, Final, Literal, cast
 
 from pydantic import Field, PrivateAttr, field_validator, model_validator
 
@@ -87,7 +87,7 @@ def verify_provisional_tree(
 
 # The typed projection's SQLite storage format. Any schema change moves it, so
 # an existing projection of another version rebuilds from authority once.
-PROJECTION_STORAGE_SCHEMA_VERSION: Final = 40
+PROJECTION_STORAGE_SCHEMA_VERSION: Final = 44
 _PIECE_RE = re.compile(r"^piece-[0-9a-f]{64}-[0-9]{4}\.sqlite$")
 
 
@@ -96,7 +96,7 @@ class AssemblerRequest(_StrictProjectionModel):
 
     tag: Literal["playbill-assembler-request-v3"] = "playbill-assembler-request-v3"
     contract_version: Literal[1] = 1
-    storage_schema_version: Literal[40] = PROJECTION_STORAGE_SCHEMA_VERSION
+    storage_schema_version: Literal[44] = PROJECTION_STORAGE_SCHEMA_VERSION
     instance_id: str = Field(min_length=1, max_length=256)
     repository_path: str
     git_object_format: GitObjectFormat
@@ -166,12 +166,36 @@ class ProjectionPiece(_StrictProjectionModel):
         return _tagged_sha256(value, label="physical_digest")
 
 
+class MVCCProjectionPiece(_StrictProjectionModel):
+    """Binding to one accepted generation inside the shared WAL MVCC database."""
+
+    ordinal: int = Field(ge=0)
+    name: Literal["projection.sqlite3"] = "projection.sqlite3"
+    format: Literal["mvcc-sqlite-v2"] = "mvcc-sqlite-v2"
+    mvcc_gen: int = Field(ge=0)
+    byte_length: int = Field(default=0, ge=0)
+    stage_digest: str | None = None
+
+    @field_validator("stage_digest")
+    @classmethod
+    def _stage_digest(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _tagged_sha256(value, label="stage_digest")
+
+
+AnyProjectionPiece = Annotated[
+    ProjectionPiece | MVCCProjectionPiece,
+    Field(discriminator="format"),
+]
+
+
 class ProjectionManifest(_StrictProjectionModel):
     """Atomic serving contract. It is a binding record, never ledger authority."""
 
     tag: Literal["playbill-projection-manifest-v3"] = "playbill-projection-manifest-v3"
     manifest_version: Literal[1] = 1
-    storage_schema_version: Literal[40] = PROJECTION_STORAGE_SCHEMA_VERSION
+    storage_schema_version: Literal[44] = PROJECTION_STORAGE_SCHEMA_VERSION
     instance_id: str
     git_object_format: GitObjectFormat
     git_oid: str
@@ -179,7 +203,7 @@ class ProjectionManifest(_StrictProjectionModel):
     generation_root: str
     compiler_digest: str
     schema_version: Literal[1] = 1
-    pieces: tuple[ProjectionPiece, ...]
+    pieces: tuple[AnyProjectionPiece, ...]
     logical_digest: str
     row_counts: dict[str, int]
 
@@ -258,6 +282,7 @@ class AssemblerResult(_StrictProjectionModel):
     # it to keep the new head's stamp on disk however many other stamps were
     # written between the build and the publication.
     _source_authentication_stamp: dict[str, object] | None = PrivateAttr(default=None)
+    _mvcc_staged_delta: Any = PrivateAttr(default=None)
 
     @property
     def source_authentication_stamp(self) -> dict[str, object] | None:
@@ -265,6 +290,14 @@ class AssemblerResult(_StrictProjectionModel):
 
     def with_source_authentication_stamp(self, stamp: dict[str, object]) -> "AssemblerResult":
         self._source_authentication_stamp = stamp
+        return self
+
+    @property
+    def mvcc_staged_delta(self) -> Any:
+        return self._mvcc_staged_delta
+
+    def with_mvcc_staged_delta(self, delta: Any) -> "AssemblerResult":
+        self._mvcc_staged_delta = delta
         return self
 
     def __eq__(self, other: object) -> bool:
@@ -351,9 +384,11 @@ __all__ = [
     "AcceptedCoordinate",
     "AcceptedProjectionCoordinate",
     "CandidateGenerationProjectionCoordinate",
+    "AnyProjectionPiece",
     "AssemblerRequest",
     "AssemblerResult",
     "BuildInstrumentation",
+    "MVCCProjectionPiece",
     "ProjectionManifest",
     "ProjectionOrphan",
     "ProjectionPiece",

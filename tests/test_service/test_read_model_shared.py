@@ -405,8 +405,10 @@ def test_get_and_query_show_native_bounded_text(exact_world: tuple[Any, dict[str
         assert "content_digest" not in claim.model_dump()
         subject = _exact_get(instance, item.subject).card
         assert isinstance(subject, GetSubjectCard)
+        from cruxible_client.contracts.claim_handles import short_claim_id
+
         (row,) = without_keys(subject.claims)
-        assert (row.claim, row.value) == (item.claim_id, text)
+        assert (row.claim, row.value) == (short_claim_id(item.claim_id), text)
         assert "content_digest" not in row.model_dump()
         history = _exact_get(instance, item.claim_id, detail="history").history
         assert history is not None

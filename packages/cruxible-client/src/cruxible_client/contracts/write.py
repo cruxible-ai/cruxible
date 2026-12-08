@@ -28,9 +28,10 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeAlias, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, TypeAlias, cast, overload
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     BeforeValidator,
     ConfigDict,
@@ -44,14 +45,38 @@ from pydantic import (
     model_validator,
 )
 from pydantic_core import PydanticCustomError
+from typing_extensions import TypeAliasType
 
 from cruxible_client.contracts import AcceptedCoordinate
+from cruxible_client.contracts.authoring.inputs import (
+    CapabilityInput,
+    CaptureContractInput,
+    ClaimTypeInput,
+    ClaimTypeSuccessionInput,
+    ContractInput,
+    LineInput,
+    ProcedureInput,
+    ProcedureMandateInput,
+    QueryDefinitionInput,
+    RunbookInput,
+    SourceInput,
+    SubjectKindInput,
+    TriggerInput,
+    _authored_procedure_input_shape,
+)
 from cruxible_client.contracts.authoring.models import (
+    SnapshotSelectionObservation,
     WorkingDigestCoordinate,
     WorkingSelectionObservation,
     _canonical_base64,
 )
+from cruxible_client.contracts.blast_radius import BlastRadius
 from cruxible_client.contracts.captures import FOREIGN_SOURCE_MAX_BYTES
+from cruxible_client.contracts.claim_handles import (
+    CLAIM_ANY_ID_RE,
+    CLAIM_ID_INPUT_PATTERN,
+    parse_claim_slot_ref,
+)
 from cruxible_client.contracts.codes import CurrentCode, code_told_union
 from cruxible_client.contracts.doc_sections import HeadingText, SectionPath, section_digest
 from cruxible_client.contracts.get_reads import GetCoordinate, ReadSurface
@@ -59,6 +84,7 @@ from cruxible_client.contracts.placeholders import NotPlaceholder
 from cruxible_client.contracts.proposal_models import CHANGE_SET_RATIONALE_MAX_LENGTH
 from cruxible_client.contracts.read_values import ShownValue
 from cruxible_client.contracts.shapes import CLAIM_RATIONALE_MAX, claim_rationale_problems
+from cruxible_client.contracts.sources import SourceSpec, source_path
 from cruxible_client.contracts.subject_kinds import SubjectKeyValue, key_value_problem
 
 #: The kind part of a Subject reference: a canonical Subject kind.
@@ -69,7 +95,16 @@ SUBJECT_KIND_PATTERN = r"[a-z][a-z0-9_]{0,63}(?:\.[a-z][a-z0-9_]{0,63})*"
 #: its case and spelling: ``security.vulnerability/CVE-2021-44228``.
 SUBJECT_REF_TEXT_PATTERN = r"[^\x00-\x1f\x7f]{1,1024}"
 SUBJECT_REF_PATTERN = rf"^{SUBJECT_KIND_PATTERN}/{SUBJECT_REF_TEXT_PATTERN}$"
-CLAIM_ID_PATTERN = r"^(?:Claim:)?CLM-[0-9a-f]{32}$"
+CLAIM_ID_PATTERN = CLAIM_ID_INPUT_PATTERN
+CLAIM_SLOT_REF_PATTERN = (
+    rf"^(?:Subject:|@)?{SUBJECT_KIND_PATTERN}/[^\x00-\x1f\x7f#]{{1,1024}}"
+    r"#[a-z][a-z0-9_]{0,63}(?:\.[a-z][a-z0-9_]{0,63})*$"
+)
+CLAIM_REF_PATTERN = (
+    rf"^(?:(?:Claim:)?CLM-[0-9a-f]{{4,32}}|"
+    rf"(?:Subject:|@)?{SUBJECT_KIND_PATTERN}/[^\x00-\x1f\x7f#]{{1,1024}}"
+    r"#[a-z][a-z0-9_]{0,63}(?:\.[a-z][a-z0-9_]{0,63})*)$"
+)
 CAPTURE_DIGEST_PATTERN = r"^sha256:[0-9a-f]{64}$"
 CAPTURE_HANDLE_PATTERN = r"^CAP-[0-9a-f]{12,64}$"
 CAPTURE_REF_PATTERN = r"^(?:sha256:[0-9a-f]{64}|CAP-[0-9a-f]{12,64})$"
@@ -85,18 +120,54 @@ CITATION_REF_PATTERN = r"^(?:sha256:)?[0-9a-f]{12,64}$"
 _GIT_OID = re.compile(r"^[0-9a-f]{1,64}$")
 
 _SUBJECT_REF = re.compile(SUBJECT_REF_PATTERN)
+_SUBJECT_PATH_RE = re.compile(
+    rf"^subjects/({SUBJECT_KIND_PATTERN})/([^/\x00-\x1f\x7f]{{1,1024}})\.json$"
+)
+
+
+def canonical_subject_ref(value: str) -> str | None:
+    """Canonicalize a Subject path or prefixed reference to ``kind/id``, or None if not one.
+
+    Recognizes ``subjects/<kind>/<id>.json``, ``Subject:subjects/<kind>/<id>.json``,
+    ``Subject:<kind>/<id>``, ``@<kind>/<id>``, and ``<kind>/<id>``. Preserves an ID
+    that itself ends in ``.json`` (``kind/report.json``) when there is no leading
+    ``subjects/`` prefix.
+    """
+
+    text = value
+    if text.startswith("Subject:"):
+        text = text[len("Subject:") :]
+    elif text.startswith("@"):
+        text = text[1:]
+    matched_path = _SUBJECT_PATH_RE.fullmatch(text)
+    if matched_path is not None:
+        return f"{matched_path.group(1)}/{matched_path.group(2)}"
+    if _SUBJECT_REF.fullmatch(text):
+        return text
+    return None
 
 
 def subject_reference(value: object) -> object:
-    """``@kind/id`` names the same Subject as ``kind/id``; anything else is unchanged.
+    """Canonicalize ``@kind/id``, ``Subject:kind/id``, or ``subjects/kind/id.json`` to ``kind/id``.
 
-    Scripts mark a Subject with a leading ``@`` to tell it from a string. No
-    Subject kind starts with ``@``, so wherever a Subject is expected the sigil
-    is unambiguous: one is dropped when what follows is a Subject reference.
+    Anything that does not match a Subject reference is returned unchanged so
+    downstream validators report the caller's exact input.
     """
 
-    if isinstance(value, str) and value.startswith("@") and _SUBJECT_REF.fullmatch(value[1:]):
-        return value[1:]
+    if not isinstance(value, str):
+        return value
+    if value.startswith("@"):
+        inner = value[1:]
+        if _SUBJECT_REF.fullmatch(inner):
+            return inner
+        return value
+    if value.startswith("Subject:"):
+        canonical = canonical_subject_ref(value)
+        return value if canonical is None else canonical
+    if value.startswith("subjects/") and value.endswith(".json"):
+        matched_path = _SUBJECT_PATH_RE.fullmatch(value)
+        if matched_path is not None:
+            return f"{matched_path.group(1)}/{matched_path.group(2)}"
     return value
 
 
@@ -108,9 +179,19 @@ SubjectRef = Annotated[
         description="kind/id (or kind/alias, kind/key; '@' optional).",
     ),
 ]
+_CLAIM_REF_RE = re.compile(CLAIM_REF_PATTERN)
+
+
+def _validate_claim_ref(value: str) -> str:
+    if not _CLAIM_REF_RE.fullmatch(value):
+        raise ValueError("must be kind/id#field or CLM- plus 4..32 lowercase hex")
+    return value
+
+
 ClaimId = Annotated[
     str,
-    Field(pattern=CLAIM_ID_PATTERN, description="CLM-… (or Claim:CLM-…)."),
+    AfterValidator(_validate_claim_ref),
+    Field(description="kind/id#field or CLM-…"),
 ]
 FieldName = Annotated[
     str,
@@ -120,14 +201,42 @@ FieldName = Annotated[
         description="A field as orient names it, or its predicate.",
     ),
 ]
-ClaimValue = bool | int | str
-"""A scalar value. A Subject-valued field takes the Subject as kind/id (or
-``@kind/id``). Prose lives in Document sections. Accepted values
-hold integers only (canonical JSON has no fractions): a number field counts in
-a scaled unit, or takes a decimal as text when its schema is a string."""
 
-ExpectedValue = ClaimValue | tuple[ClaimValue, ...]
-"""What a field must hold for a write to go ahead: one value, or every live
+
+def _reject_unordered_set(value: object) -> object:
+    """Refuse unordered Python sets before Pydantic coerces them into lists or tuples."""
+
+    if isinstance(value, (set, frozenset)):
+        raise ValueError("a set has no order; pass a list or a tuple")
+    return value
+
+
+ClaimScalar: TypeAlias = bool | int | str
+"""A scalar Claim value: boolean, integer, or string."""
+
+_ClaimValue = TypeAliasType(
+    "_ClaimValue",
+    "Annotated[ClaimScalar | list[_ClaimValue], BeforeValidator(_reject_unordered_set)]",
+)
+
+# Keep recursive validation for nested list<T> ClaimTypes while advertising a flat,
+# non-cyclic Draft 2020-12 JSON Schema so MCP tool catalogs stay within token budget
+# and schema walkers never hit self-referential $defs cycles.
+_CLAIM_VALUE_JSON_SCHEMA: dict[str, Any] = {"type": ["boolean", "integer", "string", "array"]}
+
+ClaimValue: TypeAlias = Annotated[_ClaimValue, WithJsonSchema(_CLAIM_VALUE_JSON_SCHEMA)]
+"""A scalar value or a typed collection literal (list of values). A Subject-valued
+field takes the Subject as kind/id (or ``@kind/id``). Prose lives in Document
+sections. Accepted values hold integers only (canonical JSON has no fractions):
+a number field counts in a scaled unit, or takes a decimal as text when its
+schema is a string."""
+
+ExpectedValue: TypeAlias = Annotated[
+    ClaimScalar | tuple[ClaimValue, ...],
+    BeforeValidator(_reject_unordered_set),
+    WithJsonSchema(_CLAIM_VALUE_JSON_SCHEMA),
+]
+"""What a field must hold for a write to go ahead: one scalar value, or every live
 value of the field as a list (``[]`` when it must hold none)."""
 
 _EXPECT_DESCRIPTION = "Compare-and-set: the value(s) you read, [] for none; else slot_changed."
@@ -162,7 +271,7 @@ WriteStatus = Literal[
     "would_await_approval",
     "would_refuse",
 ]
-WriteOp = Literal["create", "set", "add", "retire", "rebind", "about"]
+WriteOp = Literal["create", "set", "add", "retire", "rebind", "repin", "about"]
 ApprovalReason = Literal[
     "independent_approval_required", "activation_not_permitted", "accept_never"
 ]
@@ -275,10 +384,85 @@ class FileEvidence(_StrictWriteModel):
             }
         ),
     ] = Field(default=None, exclude_if=_omit_none, json_schema_extra=bare_json_schema)
+    whole: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        json_schema_extra=bare_json_schema,
+        description="Cite the whole workspace file as exact bytes.",
+    )
     observation: WorkingSelectionObservation | None = Field(
         default=None,
         description="Filled by the client that read the file; leave it out.",
     )
+
+    if TYPE_CHECKING:
+        # Static type checkers reject bare FileEvidence(file="path") with no selector;
+        # require lines=, anchor=, whole=True, or observation=, or use from_lines / from_anchor.
+        @overload
+        def __init__(
+            self,
+            *,
+            file: str,
+            lines: int | tuple[int, int],
+            kind: Literal["file"] = "file",
+            observation: WorkingSelectionObservation | None = None,
+        ) -> None: ...
+
+        @overload
+        def __init__(
+            self,
+            *,
+            file: str,
+            anchor: str,
+            kind: Literal["file"] = "file",
+            observation: WorkingSelectionObservation | None = None,
+        ) -> None: ...
+
+        @overload
+        def __init__(
+            self,
+            *,
+            file: str,
+            whole: Literal[True],
+            kind: Literal["file"] = "file",
+            observation: WorkingSelectionObservation | None = None,
+        ) -> None: ...
+
+        @overload
+        def __init__(
+            self,
+            *,
+            file: str,
+            observation: WorkingSelectionObservation,
+            kind: Literal["file"] = "file",
+            lines: int | tuple[int, int] | None = None,
+            whole: bool = False,
+        ) -> None: ...
+
+        def __init__(self, **data: Any) -> None: ...
+
+    @model_validator(mode="before")
+    @classmethod
+    def _anchor_kwarg(cls, data: object) -> object:
+        # Accept explicit anchor= beside file="PATH" and fold into PATH#ANCHOR so
+        # wire serialization and JSON schema keep their exact shape.
+        if not isinstance(data, Mapping) or "anchor" not in data:
+            return data
+        raw = dict(data)
+        anchor = raw.pop("anchor")
+        if anchor is None:
+            return raw
+        if not isinstance(anchor, str) or not anchor:
+            raise ValueError(
+                "anchor must be a non-empty quote string; for a whole-file snapshot, use "
+                "SnapshotEvidence(snapshot=path, whole=True)"
+            )
+        file_value = raw.get("file")
+        if isinstance(file_value, str):
+            if "#" in file_value:
+                raise ValueError("file evidence takes PATH#ANCHOR or anchor=..., not both")
+            raw["file"] = f"{file_value}#{anchor}"
+        return raw
 
     @field_validator("lines", mode="before")
     @classmethod
@@ -291,10 +475,20 @@ class FileEvidence(_StrictWriteModel):
     @model_validator(mode="after")
     def _selector(self) -> FileEvidence:
         anchored = "#" in self.file
+        if self.whole:
+            if anchored or self.lines is not None:
+                raise ValueError(
+                    "file evidence cannot combine whole=True with PATH#ANCHOR or lines"
+                )
+            return self
         if self.lines is None:
             if not anchored:
                 raise ValueError(
-                    "file evidence needs PATH#ANCHOR, or PATH with lines=N or lines=(START, END)"
+                    "file evidence needs PATH#ANCHOR, or PATH with lines=N or lines=(START, END), "
+                    "or whole=True (prefer FileEvidence.from_anchor(path, quote), "
+                    "FileEvidence.from_lines(path, start, end), or "
+                    "FileEvidence(file=path, whole=True)); "
+                    "for a whole-file CAS snapshot, use SnapshotEvidence(snapshot=path, whole=True)"
                 )
             return self
         if anchored:
@@ -307,8 +501,9 @@ class FileEvidence(_StrictWriteModel):
         if end - start + 1 > FILE_EVIDENCE_MAX_LINES:
             raise ValueError(
                 f"lines ({start}, {end}) span {end - start + 1} lines; a line citation "
-                f"takes at most {FILE_EVIDENCE_MAX_LINES}: cite a section, or propose "
-                "the file as a governed Document"
+                f"takes at most {FILE_EVIDENCE_MAX_LINES}: cite a section, use "
+                "SnapshotEvidence(snapshot=path, whole=True) for a whole-file snapshot, "
+                "or propose the file as a governed Document"
             )
         return self
 
@@ -321,7 +516,38 @@ class FileEvidence(_StrictWriteModel):
         return self.file.partition("#")[2]
 
     @classmethod
-    def parse(cls, spec: str) -> FileEvidence:
+    def from_lines(cls, path: str, start: int, end: int | None = None) -> Self:
+        """Cite lines ``start..end`` (1-indexed, inclusive) of workspace file ``path``.
+
+        For a whole-file snapshot, use ``SnapshotEvidence(snapshot=path, whole=True)``.
+        """
+
+        if not path or "#" in path:
+            raise ValueError(
+                "from_lines takes a bare file path without '#'; use "
+                "FileEvidence.from_anchor(path, quote) for an anchor citation"
+            )
+        resolved_end = start if end is None else end
+        return cls(file=path, lines=(start, resolved_end))
+
+    @classmethod
+    def from_anchor(cls, path: str, quote: str) -> Self:
+        """Cite exact unique text ``quote`` in workspace file ``path``.
+
+        For a whole-file snapshot, use ``SnapshotEvidence(snapshot=path, whole=True)``.
+        """
+
+        if not path or "#" in path:
+            raise ValueError("from_anchor takes a bare file path without '#'")
+        if not quote:
+            raise ValueError(
+                "from_anchor requires a non-empty quote; for a whole-file snapshot, use "
+                "SnapshotEvidence(snapshot=path, whole=True)"
+            )
+        return cls(file=path, anchor=quote)
+
+    @classmethod
+    def parse(cls, spec: str) -> Self:
         """``PATH#ANCHOR``, ``PATH:LINE`` or ``PATH:START-END``, as ``--evidence-file`` takes it.
 
         A ``#`` always means an anchor, so a quoted ``x:12`` stays a quote.
@@ -333,7 +559,7 @@ class FileEvidence(_StrictWriteModel):
                 start = int(matched["start"])
                 end = int(matched["end"] or start)
                 return cls(file=matched["path"], lines=(start, end))
-        return cls(file=spec)
+        return cls.model_validate({"file": spec})
 
 
 class SectionEvidence(_StrictWriteModel):
@@ -375,9 +601,216 @@ class SectionEvidence(_StrictWriteModel):
         return self
 
 
+class SnapshotEvidence(_StrictWriteModel):
+    """Detached snapshot evidence stored in CAS and registered as a governed Source."""
+
+    kind: Literal["snapshot"] = "snapshot"
+    snapshot: str | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=_omit_none,
+        description="Local path (PATH, PATH#ANCHOR, or PATH:START-END) to upload to CAS.",
+    )
+    source_id: str | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=_omit_none,
+        description="Existing registered snapshot source_id, or explicit slot name when ingesting.",
+    )
+    anchor: str | None = Field(default=None, min_length=1, exclude_if=_omit_none)
+    lines: Annotated[
+        tuple[int, int] | None,
+        WithJsonSchema(
+            {
+                "type": ["integer", "array"],
+                "items": {"type": "integer"},
+                "description": "Line N, or [START, END], of a UTF-8 snapshot.",
+            }
+        ),
+    ] = Field(default=None, exclude_if=_omit_none, json_schema_extra=bare_json_schema)
+    section: SectionPath | None = Field(default=None, exclude_if=_omit_none)
+    whole: bool = Field(default=False, exclude_if=lambda value: not value)
+    replace: bool = Field(default=False, exclude_if=lambda value: not value)
+    media_type: str | None = Field(default=None, exclude_if=_omit_none)
+    observation: SnapshotSelectionObservation | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description="Filled by the client after uploading to CAS; leave it out.",
+    )
+
+    @field_validator("lines", mode="before")
+    @classmethod
+    def _one_line(cls, value: object) -> object:
+        if isinstance(value, int) and not isinstance(value, bool):
+            return (value, value)
+        return value
+
+    @field_validator("source_id")
+    @classmethod
+    def _source_id(cls, value: str | None) -> str | None:
+        if value is not None:
+            source_path(value)
+        return value
+
+    @model_validator(mode="after")
+    def _shape(self) -> SnapshotEvidence:
+        if self.snapshot is None and self.source_id is None and self.observation is None:
+            raise ValueError("snapshot evidence requires snapshot path, source_id, or observation")
+        inline_anchor = self.snapshot is not None and "#" in self.snapshot
+        selectors = sum(
+            bool(flag)
+            for flag in (
+                inline_anchor,
+                self.anchor is not None,
+                self.lines is not None,
+                self.section is not None,
+            )
+        )
+        if self.whole and selectors:
+            raise ValueError("snapshot evidence cannot combine whole=True with a passage selector")
+        if selectors > 1:
+            raise ValueError("snapshot evidence takes at most one of anchor, lines, or section")
+        if self.lines is not None:
+            start, end = self.lines
+            if start < 1 or end < start:
+                raise ValueError(
+                    f"lines ({start}, {end}): lines count from 1 and END is at least START"
+                )
+            if end - start + 1 > FILE_EVIDENCE_MAX_LINES:
+                raise ValueError(
+                    f"lines ({start}, {end}) span {end - start + 1} lines; a line citation "
+                    f"takes at most {FILE_EVIDENCE_MAX_LINES}: cite a section or the whole snapshot"
+                )
+        return self
+
+    @property
+    def path(self) -> str | None:
+        if self.snapshot is None:
+            return None
+        return self.snapshot.partition("#")[0]
+
+    @property
+    def resolved_anchor(self) -> str | None:
+        if self.anchor is not None:
+            return self.anchor
+        if self.snapshot is not None and "#" in self.snapshot:
+            return self.snapshot.partition("#")[2] or None
+        return None
+
+    @classmethod
+    def parse(
+        cls,
+        spec: str,
+        *,
+        source_id: str | None = None,
+        section: SectionPath | None = None,
+        whole: bool = False,
+        replace: bool = False,
+        media_type: str | None = None,
+    ) -> SnapshotEvidence:
+        """Parse ``PATH``, ``PATH#ANCHOR``, ``PATH:LINE``, or ``PATH:START-END``."""
+
+        if "#" not in spec:
+            matched = _LINE_SPEC.fullmatch(spec)
+            if matched is not None:
+                start = int(matched["start"])
+                end = int(matched["end"] or start)
+                return cls(
+                    snapshot=matched["path"],
+                    source_id=source_id,
+                    lines=(start, end),
+                    section=section,
+                    whole=whole,
+                    replace=replace,
+                    media_type=media_type,
+                )
+        return cls(
+            snapshot=spec,
+            source_id=source_id,
+            section=section,
+            whole=whole,
+            replace=replace,
+            media_type=media_type,
+        )
+
+
+class WriteSourceRegistration(_StrictWriteModel):
+    """Register or reuse one governed Source atomically alongside a write's Claims."""
+
+    source_id: str
+    spec: SourceSpec
+    media_type: str | None = Field(default=None, exclude_if=_omit_none)
+    document_id: str | None = Field(default=None, exclude_if=_omit_none)
+    replace: bool = Field(default=False, exclude_if=lambda value: not value)
+
+    @field_validator("source_id")
+    @classmethod
+    def _source_id(cls, value: str) -> str:
+        source_path(value)
+        return value
+
+
 Evidence = Annotated[
-    SelfEvidence | CaptureEvidence | FileEvidence | ContractEvidence | SectionEvidence,
+    SelfEvidence
+    | CaptureEvidence
+    | FileEvidence
+    | ContractEvidence
+    | SectionEvidence
+    | SnapshotEvidence,
     Field(discriminator="kind"),
+]
+
+MAX_WRITE_EVIDENCE_ITEMS = 32
+
+
+def _normalize_write_evidence(value: object) -> object:
+    """Validate and normalize single or multi-citation ``evidence`` on a write change."""
+
+    if value is None:
+        return None
+    if isinstance(value, (set, frozenset)):
+        raise ValueError("evidence sequence must be a list or tuple, not a set")
+    if isinstance(value, (list, tuple)):
+        if not value:
+            raise ValueError(
+                "evidence list must not be empty; pass at least one Evidence item or omit evidence"
+            )
+        if len(value) > MAX_WRITE_EVIDENCE_ITEMS:
+            raise ValueError(
+                f"evidence accepts at most {MAX_WRITE_EVIDENCE_ITEMS} citations per change"
+            )
+        if len(value) == 1:
+            return value[0]
+        return tuple(value)
+    return value
+
+
+def _check_multi_evidence(
+    value: Evidence | tuple[Evidence, ...],
+) -> Evidence | tuple[Evidence, ...]:
+    if not isinstance(value, tuple):
+        return value
+    if len(value) == 1:
+        return value[0]
+    own_words_count = 0
+    for item in value:
+        if isinstance(item, SelfEvidence):
+            raise ValueError(
+                "multi-citation evidence takes independent primary citations "
+                "(FileEvidence, SectionEvidence, SnapshotEvidence, CaptureEvidence, "
+                "ContractEvidence), not SelfEvidence"
+            )
+        if isinstance(item, SectionEvidence) and item.own_words:
+            own_words_count += 1
+    if own_words_count > 1:
+        raise ValueError("multi-citation evidence takes at most one own-words SectionEvidence")
+    return value
+
+
+WriteEvidence: TypeAlias = Annotated[
+    Evidence | tuple[Evidence, ...],
+    BeforeValidator(_normalize_write_evidence),
+    AfterValidator(_check_multi_evidence),
 ]
 
 
@@ -622,12 +1055,12 @@ class CreateChange(_StrictWriteModel):
         default=None,
         description="The key Claims' role, when the key field permits more than one.",
     )
-    evidence: Evidence | None = Field(
+    evidence: WriteEvidence | None = Field(
         default=None,
         description=(
             "What the key Claims cite, as a set's evidence: a section (one this write "
-            "appends: its text is the author's own words), a file, a Capture, or self. "
-            "Default: the write's `because`."
+            "appends: its text is the author's own words), a file, a Capture, or self, "
+            "or a sequence of independent citations. Default: the write's `because`."
         ),
     )
 
@@ -730,7 +1163,7 @@ def _based_on_ids(value: tuple[str, ...] | None) -> tuple[str, ...] | None:
     names: set[str] = set()
     for item in value:
         name = item.removeprefix("Claim:")
-        if _CLAIM_ID.fullmatch(name):
+        if CLAIM_ANY_ID_RE.fullmatch(item):
             names.add(name)
             continue
         created = based_on_created_slot(item)
@@ -740,7 +1173,7 @@ def _based_on_ids(value: tuple[str, ...] | None) -> tuple[str, ...] | None:
         slot = based_on_slot(item)
         if slot is None:
             raise ValueError(
-                "based_on names Claims as CLM-<32 hex> or kind/id#field (label#field for "
+                "based_on names Claims as kind/id#field or CLM-<12+ hex> (label#field for "
                 "a Subject a create change of this write labels)"
             )
         names.add(f"{slot[0]}#{slot[1]}")
@@ -761,7 +1194,7 @@ class SetChange(_StrictWriteModel):
         default=None,
         description="Only when the field permits more than one role.",
     )
-    evidence: Evidence | None = Field(
+    evidence: WriteEvidence | None = Field(
         default=None, description="Default: the write's `because` as self evidence."
     )
     contend: bool = False
@@ -785,7 +1218,7 @@ class AddChange(_StrictWriteModel):
         default=None,
         description="Only when the field permits more than one role.",
     )
-    evidence: Evidence | None = Field(
+    evidence: WriteEvidence | None = Field(
         default=None, description="Default: the write's `because` as self evidence."
     )
     expect_absent: bool = Field(
@@ -798,7 +1231,11 @@ class AddChange(_StrictWriteModel):
 
 
 def _with_claims_target(target: object, with_claims: bool) -> None:
-    if with_claims and not (isinstance(target, str) and _SUBJECT_REF.fullmatch(target)):
+    if with_claims and not (
+        isinstance(target, str)
+        and _SUBJECT_REF.fullmatch(target)
+        and parse_claim_slot_ref(target) is None
+    ):
         raise ValueError("with_claims retires a Subject's Claims, so the target is kind/id")
 
 
@@ -846,7 +1283,7 @@ class RebindChange(_StrictWriteModel):
     # Capture on the fresh one (``evidence`` a capture), at most 500. The class
     # docstring is the MCP tool text too, so this note stays out of it.
     op: Literal["rebind"] = "rebind"
-    target: ClaimId | None = Field(default=None, exclude_if=_omit_none)
+    target: ClaimId | SlotRef | None = Field(default=None, exclude_if=_omit_none)
     from_capture: str | None = Field(
         default=None,
         pattern=CAPTURE_REF_PATTERN,
@@ -860,7 +1297,8 @@ class RebindChange(_StrictWriteModel):
         "or that Capture's contract.",
     )
     evidence: Annotated[
-        FileEvidence | SectionEvidence | CaptureEvidence, Field(discriminator="kind")
+        FileEvidence | SectionEvidence | CaptureEvidence | SnapshotEvidence,
+        Field(discriminator="kind"),
     ]
 
     @model_validator(mode="after")
@@ -878,6 +1316,72 @@ class RebindChange(_StrictWriteModel):
         return self
 
 
+class RepinChange(_StrictWriteModel):
+    """Re-pin stale based-on Claim pins onto current upstream versions; the value stays."""
+
+    op: Literal["repin"] = "repin"
+    targets: tuple[str, ...] = Field(
+        default=(),
+        max_length=500,
+        exclude_if=_omit_empty,
+        description=(
+            "Claim IDs (CLM-...), kind/id#field slots, or whole Subject refs (kind/id) to repin."
+        ),
+    )
+    all_stale: bool = Field(
+        default=False,
+        description=(
+            "Select all stale based-on Claims whose upstream changes are proven meaning-preserving."
+        ),
+    )
+    from_upstream: str | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description="Select stale based-on dependents of this upstream Claim ID or slot.",
+    )
+    allow_value_changed: bool = Field(
+        default=False,
+        description=(
+            "Allow repinning value_changed edges on explicitly named unambiguous Claim targets "
+            "(never whole-Subject expansion, all_stale, or from_upstream)."
+        ),
+    )
+
+    @field_validator("targets")
+    @classmethod
+    def _clean_targets(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        cleaned: list[str] = []
+        for item in value:
+            stripped = item.strip()
+            if not stripped:
+                raise ValueError("repin targets must be non-empty references")
+            cleaned.append(stripped)
+        return tuple(cleaned)
+
+    @field_validator("from_upstream")
+    @classmethod
+    def _clean_from_upstream(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("from_upstream must be a non-empty Claim ID or slot reference")
+        return stripped
+
+    @model_validator(mode="after")
+    def _one_selector(self) -> RepinChange:
+        selectors = (
+            int(bool(self.targets)) + int(self.all_stale) + int(self.from_upstream is not None)
+        )
+        if selectors != 1:
+            raise ValueError(
+                "a repin change requires exactly one of targets, all_stale, or from_upstream"
+            )
+        if self.allow_value_changed and not self.targets:
+            raise ValueError("allow_value_changed=True requires explicit unambiguous Claim targets")
+        return self
+
+
 class AboutChange(_StrictWriteModel):
     """Link a workspace section ``about`` Subjects: a note, never a Claim (D-R12).
 
@@ -892,11 +1396,14 @@ class AboutChange(_StrictWriteModel):
     file: str = ""
     section: SectionPath = ()
     ref: str | None = Field(default=None, min_length=1, exclude_if=_omit_none)
-    subjects: tuple[SubjectRef, ...] = Field(
+    subjects: tuple[SubjectTarget, ...] = Field(
         default=(),
         max_length=64,
         exclude_if=_omit_empty,
-        description="Subjects the section is about (kind/id); default: the write's subject.",
+        description=(
+            "Subjects the section is about (kind/id or {created: label}); "
+            "default: the write's subject."
+        ),
     )
     unlink: tuple[SubjectRef, ...] = Field(default=(), max_length=64, exclude_if=_omit_empty)
     observation: WorkingSelectionObservation | None = Field(
@@ -920,7 +1427,7 @@ class AboutChange(_StrictWriteModel):
                 raise ValueError("about ref cannot be combined with file, section or observation")
         elif not self.file or not self.section:
             raise ValueError("about names a section: ref, or file and a nonempty section")
-        if set(self.subjects) & set(self.unlink):
+        if {item for item in self.subjects if isinstance(item, str)} & set(self.unlink):
             raise ValueError("about cannot both link and unlink one Subject")
         if self.observation is not None:
             label = self.observation.selector.section
@@ -930,7 +1437,7 @@ class AboutChange(_StrictWriteModel):
 
 
 Change = Annotated[
-    CreateChange | SetChange | AddChange | RetireChange | RebindChange | AboutChange,
+    CreateChange | SetChange | AddChange | RetireChange | RebindChange | RepinChange | AboutChange,
     Field(discriminator="op"),
 ]
 
@@ -1033,6 +1540,7 @@ class _WriteRequestBase(_StrictWriteModel):
     )
     surface: ReadSurface = "mcp"
     full_coordinate: bool = False
+    full_ids: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @field_validator("at")
     @classmethod
@@ -1048,10 +1556,16 @@ class SetRequest(_WriteRequestBase):
     field: FieldName
     value: WriteValue
     role: WriteRole | None = None
-    evidence: Evidence | None = None
+    evidence: WriteEvidence | None = None
     contend: bool = False
     expect: ExpectedValue | None = Field(default=None, description=_EXPECT_DESCRIPTION)
     based_on: tuple[str, ...] | None = Field(default=None, exclude_if=_omit_none)
+    sources: tuple[WriteSourceRegistration, ...] = Field(
+        default=(),
+        max_length=500,
+        exclude_if=_omit_empty,
+        description="Governed Sources to register or reuse atomically with this write.",
+    )
 
     _based_on = field_validator("based_on")(_based_on_ids)
 
@@ -1081,7 +1595,11 @@ def _refuse_definition_target(value: object) -> object:
     """A definition is not a value: say how it does retire."""
 
     match = _DEFINITION_TARGET.match(value) if isinstance(value, str) else None
-    if match is None or match.group(1) == "Claim":
+    if (
+        match is None
+        or match.group(1) == "Claim"
+        or (isinstance(value, str) and parse_claim_slot_ref(value) is not None)
+    ):
         return value
     kind = match.group(1)
     if kind in {"ClaimType", "SubjectKind"}:
@@ -1125,6 +1643,25 @@ class RetireRequest(_WriteRequestBase):
         )
 
 
+WriteDefinitionInput: TypeAlias = Annotated[
+    ClaimTypeInput
+    | ClaimTypeSuccessionInput
+    | SubjectKindInput
+    | ContractInput
+    | CapabilityInput
+    | CaptureContractInput
+    | QueryDefinitionInput
+    | ProcedureInput
+    | LineInput
+    | ProcedureMandateInput
+    | TriggerInput
+    | RunbookInput
+    | SourceInput,
+    Field(discriminator="kind"),
+    BeforeValidator(_authored_procedure_input_shape),
+]
+
+
 class WriteRequest(_WriteRequestBase):
     tag: Literal["playbill-write-request-v1"] = "playbill-write-request-v1"
     subject: SubjectRef | None = Field(
@@ -1134,22 +1671,48 @@ class WriteRequest(_WriteRequestBase):
             "subject overrides it."
         ),
     )
+    definitions: tuple[WriteDefinitionInput, ...] = Field(
+        default=(),
+        max_length=500,
+        exclude_if=_omit_empty,
+        description=(
+            "Schema and automation definitions (SubjectKind, ClaimType, Procedure, "
+            "Line, ProcedureMandate, Trigger, etc.) authored atomically before value "
+            "changes in the same proposal."
+        ),
+    )
     changes: tuple[Change, ...] = Field(default=(), max_length=500)
     docs: tuple[DocOp | DocEditObservation, ...] = Field(default=(), max_length=500)
+    sources: tuple[WriteSourceRegistration, ...] = Field(
+        default=(),
+        max_length=500,
+        exclude_if=_omit_empty,
+        description="Governed Sources to register or reuse atomically with this write.",
+    )
     doc_confirmations: tuple[Annotated[str, Field(pattern=r"^DCE-[0-9a-f]{32}$")], ...] = Field(
         default=(),
         max_length=500,
         exclude_if=_omit_empty,
         description="Writer-side acknowledgement of edits whose local file CAS succeeded.",
     )
+    workspace_observation: dict[str, Any] | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description=(
+            "Client-side workspace citation observation (playbill-next-workspace-observation-v1) "
+            "used to verify affected workspace citations for repin changes in this write."
+        ),
+    )
 
     @model_validator(mode="after")
     def _nonempty(self) -> WriteRequest:
         if self.doc_confirmations:
-            if self.changes or self.docs or self.dry_run:
+            if self.definitions or self.changes or self.docs or self.sources or self.dry_run:
                 raise ValueError("document confirmations cannot accompany edits or a dry run")
-        elif not self.changes and not self.docs:
-            raise ValueError("write requires at least one change or document operation")
+        elif not self.definitions and not self.changes and not self.docs and not self.sources:
+            raise ValueError(
+                "write requires at least one definition, change, document, or source operation"
+            )
         # Every change but a retire or an about link states a Claim on because.
         if any(not isinstance(change, RetireChange | AboutChange) for change in self.changes):
             claim_because(self.because)
@@ -1173,10 +1736,11 @@ def as_write_request(
     if isinstance(request, WriteRequest):
         return request
     common = request.model_dump(
-        include={"because", "dry_run", "accept", "at", "surface", "full_coordinate"}
+        include={"because", "dry_run", "accept", "at", "surface", "full_coordinate", "full_ids"}
     )
     common["at"] = request.at
-    return WriteRequest(changes=(request.change(),), **common)
+    sources = request.sources if isinstance(request, SetRequest) else ()
+    return WriteRequest(changes=(request.change(),), sources=sources, **common)
 
 
 # -- outcome --------------------------------------------------------------------
@@ -1309,14 +1873,45 @@ class NewerCaptureNotCitableWarning(_StrictWriteModel):
     repair: str | None = Field(default=None, exclude_if=_omit_none)
 
 
+MAX_RETAINED_CITATION_WARNINGS = 5
+
+
+class CitationsRetainedWarning(_StrictWriteModel):
+    """A same-value write added evidence while keeping earlier citations on the Claim.
+
+    Same-value restatements accumulate evidence instead of replacing earlier
+    citations. ``retained_citations`` lists the 12-hex IDs of the predecessor
+    citations still attached alongside the new evidence; ``repair`` names the
+    ``rebind`` call that replaces a retained citation instead of accumulating.
+    """
+
+    code: Annotated[Literal["cruxible.write.citations_retained"], CurrentCode] = (
+        "cruxible.write.citations_retained"
+    )
+    change: int
+    claim: str = Field(description="The Claim whose earlier citations were kept.")
+    retained_citations: tuple[Annotated[str, Field(pattern=CITATION_REF_PATTERN)], ...] = Field(
+        min_length=1,
+        description="12-hex IDs of predecessor citations retained alongside the new evidence.",
+    )
+    message: str
+    repair: str = Field(
+        min_length=1,
+        description="The rebind call to replace a retained citation instead of accumulating.",
+    )
+
+
 if TYPE_CHECKING:
-    WriteWarning: TypeAlias = VerdictNotSupportedWarning | NewerCaptureNotCitableWarning
+    WriteWarning: TypeAlias = (
+        VerdictNotSupportedWarning | NewerCaptureNotCitableWarning | CitationsRetainedWarning
+    )
 else:
     WriteWarning = code_told_union(
         "code",
         (
             (VerdictNotSupportedWarning, "cruxible.write.verdict_not_supported"),
             (NewerCaptureNotCitableWarning, "cruxible.write.newer_capture_not_citable"),
+            (CitationsRetainedWarning, "cruxible.write.citations_retained"),
         ),
     )
 """Something the write did that the writer did not ask for, said plainly."""
@@ -1382,6 +1977,12 @@ class WriteOutcome(_StrictWriteModel):
     tag: Literal["playbill-write-outcome-v1"] = "playbill-write-outcome-v1"
     status: WriteStatus
     changes: tuple[ChangeOutcome, ...] = ()
+    definitions_applied: int | None = Field(
+        default=None,
+        ge=1,
+        exclude_if=_omit_none,
+        description="Number of definition members lowered atomically with this write.",
+    )
     docs: tuple[DocOutcome, ...] = Field(default=(), exclude_if=_omit_empty)
     catalogued: tuple[CataloguedFile, ...] = Field(default=(), exclude_if=_omit_empty)
     doc_confirmations: tuple[DocConfirmationOutcome, ...] = Field(
@@ -1415,8 +2016,33 @@ class WriteOutcome(_StrictWriteModel):
         description="The full accepted coordinate, when the request asked for it.",
     )
     approval: ApprovalNeeded | None = Field(default=None, exclude_if=_omit_none)
+    blast_radius: BlastRadius | None = Field(
+        default=None,
+        exclude_if=_omit_none,
+        description=(
+            "Bounded transitive downstream Claims pinned to any Claim this write revises, "
+            "retires, or contends with."
+        ),
+    )
     warnings: tuple[WriteWarning, ...] = Field(default=(), exclude_if=_omit_empty)
+    retained_citations_omitted: int | None = Field(
+        default=None,
+        ge=1,
+        exclude_if=_omit_none,
+        description=(
+            "Count of additional cruxible.write.citations_retained warnings omitted "
+            "after the first 5."
+        ),
+    )
     refusal: WriteRefusal | None = Field(default=None, exclude_if=_omit_none)
+    required_workspace_sources: tuple[str, ...] = Field(
+        default=(),
+        exclude_if=_omit_empty,
+        description=(
+            "Workspace source IDs that must be observed and supplied in workspace_observation "
+            "when this write includes repin changes affecting workspace-cited Claims."
+        ),
+    )
     next: str | None = Field(default=None, exclude_if=_omit_none)
     # Display only, never serialized: the workspace catalog's file names to their
     # paths, as the client's workspace write read it, so text names a note's or
@@ -1465,12 +2091,15 @@ __all__ = [
     "ReplaceSection",
     "SectionEvidence",
     "SectionPath",
+    "SnapshotEvidence",
+    "WriteSourceRegistration",
     "ApprovalNeeded",
     "ApprovalReason",
     "CaptureEvidence",
     "CataloguedFile",
     "Change",
     "ChangeOutcome",
+    "CitationsRetainedWarning",
     "ContractEvidence",
     "CreateChange",
     "CreateKeyPart",
@@ -1480,6 +2109,7 @@ __all__ = [
     "NEW_SUBJECT_LABEL_PATTERN",
     "NewSubjectLabel",
     "ClaimId",
+    "ClaimScalar",
     "ClaimValue",
     "Evidence",
     "ExpectedValue",
@@ -1493,7 +2123,9 @@ __all__ = [
     "SetRequest",
     "WriteRequest",
     "MAX_REBIND_FROM_CAPTURE",
+    "MAX_WRITE_EVIDENCE_ITEMS",
     "RebindChange",
+    "RepinChange",
     "RetireChange",
     "SelfEvidence",
     "SetChange",
@@ -1501,9 +2133,11 @@ __all__ = [
     "SlotRef",
     "SubjectRef",
     "SubjectTarget",
+    "canonical_subject_ref",
     "subject_reference",
     "VerdictNotSupportedWarning",
     "WriteAccept",
+    "WriteEvidence",
     "write_accept",
     "WriteOp",
     "WriteOutcome",

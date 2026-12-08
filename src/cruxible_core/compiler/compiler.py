@@ -51,18 +51,35 @@ def _coordinate(semantic_revision: int, revision_name: str) -> CompilerCoordinat
 COMPILER_REVISION_73 = _coordinate(73, "retiring-query-traversal")
 COMPILER_REVISION_73_NAME = "retiring-query-traversal"
 
-#: The coordinate this release writes at genesis. Revision 74 admits a
-#: ``based-on`` Claim pin (a judgment's pin to the observation it rests on) and
-#: keeps an observation-only settle grant across a pure, non-widening provider
-#: build move.
-CURRENT_COMPILER = _coordinate(74, "based-on-observation-carry")
+#: Revision 74, the coordinate 0.6.x records. Installed as an upgrade source:
+#: its instances are served under revision 74's laws and move forward to 75 by upgrade.
+COMPILER_REVISION_74 = _coordinate(74, "based-on-observation-carry")
+COMPILER_REVISION_74_NAME = "based-on-observation-carry"
+
+#: Revision 75, the coordinate admitting provider operation secret slots
+#: (``cruxible-provider-v7``) and Line secret bindings (``cruxible-line-v9``).
+COMPILER_REVISION_75 = _coordinate(75, "provider-credentials")
+COMPILER_REVISION_75_NAME = "provider-credentials"
+
+#: Revision 76, the coordinate admitting governed evidence source registrations
+#: (``sources/<source_id>.json``, ``cruxible-source-v1``) and static
+#: universal-CAS snapshot evidence.
+COMPILER_REVISION_76 = _coordinate(76, "source-registry")
+COMPILER_REVISION_76_NAME = "source-registry"
+
+#: The coordinate this release writes at genesis. Revision 77 admits atomic
+#: grouped-target Claims terminals (``graph_format=9``) preserving graph rule R5.
+CURRENT_COMPILER = _coordinate(77, "grouped-claims-terminal")
 #: Display label only; the digest is the authority.
-CURRENT_COMPILER_REVISION = "based-on-observation-carry"
+CURRENT_COMPILER_REVISION = "grouped-claims-terminal"
 
 #: Every coordinate this release serves, with its display label.
 INSTALLED_COMPILERS = MappingProxyType(
     {
         COMPILER_REVISION_73: COMPILER_REVISION_73_NAME,
+        COMPILER_REVISION_74: COMPILER_REVISION_74_NAME,
+        COMPILER_REVISION_75: COMPILER_REVISION_75_NAME,
+        COMPILER_REVISION_76: COMPILER_REVISION_76_NAME,
         CURRENT_COMPILER: CURRENT_COMPILER_REVISION,
     }
 )
@@ -98,15 +115,47 @@ def admits_revision_74(compiler: CompilerCoordinate) -> bool:
     return compiler != COMPILER_REVISION_73
 
 
+def admits_revision_75(compiler: CompilerCoordinate) -> bool:
+    """Whether laws new in revision 75 (provider & Line secret slots) judge under ``compiler``."""
+
+    return compiler not in {COMPILER_REVISION_73, COMPILER_REVISION_74}
+
+
+def admits_revision_76(compiler: CompilerCoordinate) -> bool:
+    """Whether laws new in revision 76 (governed source registry) judge under ``compiler``."""
+
+    return compiler not in {COMPILER_REVISION_73, COMPILER_REVISION_74, COMPILER_REVISION_75}
+
+
+def admits_revision_77(compiler: CompilerCoordinate) -> bool:
+    """Whether laws new in revision 77 (grouped-target Claims terminal) judge under ``compiler``."""
+
+    return compiler not in {
+        COMPILER_REVISION_73,
+        COMPILER_REVISION_74,
+        COMPILER_REVISION_75,
+        COMPILER_REVISION_76,
+    }
+
+
 __all__ = [
     "ARTIFACT_KINDS",
     "COMPILER_REVISION_73",
     "COMPILER_REVISION_73_NAME",
+    "COMPILER_REVISION_74",
+    "COMPILER_REVISION_74_NAME",
+    "COMPILER_REVISION_75",
+    "COMPILER_REVISION_75_NAME",
+    "COMPILER_REVISION_76",
+    "COMPILER_REVISION_76_NAME",
     "CURRENT_COMPILER",
     "CURRENT_COMPILER_REVISION",
     "INSTALLED_COMPILERS",
     "PROJECTION_REGISTRY",
     "admits_revision_74",
+    "admits_revision_75",
+    "admits_revision_76",
+    "admits_revision_77",
     "compiler_revision_label",
     "current_compiler_coordinate",
     "require_installed_compiler",

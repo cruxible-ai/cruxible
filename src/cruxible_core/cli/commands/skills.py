@@ -121,11 +121,27 @@ def skills_install(
     skipped = [item.name for item in results if item.outcome == "skipped"]
     if output_json:
         from cruxible_core import __version__
+        from cruxible_core.bundled_docs import (
+            DocBundleError,
+            bundled_docs_root,
+            bundled_python_sdk_doc,
+        )
+
+        try:
+            docs_dir: str | None = str(bundled_docs_root().resolve())
+        except DocBundleError:
+            docs_dir = None
+        try:
+            sdk_doc: str | None = str(bundled_python_sdk_doc())
+        except DocBundleError:
+            sdk_doc = None
 
         _emit_json(
             {
                 "version": __version__,
                 "directory": str(destination),
+                "docs_dir": docs_dir,
+                "sdk_doc": sdk_doc,
                 "dry_run": dry_run,
                 "skills": [
                     {
@@ -139,6 +155,12 @@ def skills_install(
             }
         )
     else:
+        from cruxible_core.bundled_docs import (
+            DocBundleError,
+            bundled_docs_root,
+            bundled_python_sdk_doc,
+        )
+
         verb = {
             "installed": "would install" if dry_run else "installed",
             "replaced": "would replace" if dry_run else "replaced",
@@ -147,5 +169,13 @@ def skills_install(
         }
         for item in results:
             click.echo(f"{item.name}: {verb[item.outcome]} {item.path}")
+        try:
+            click.echo(f"docs: {bundled_docs_root().resolve()}")
+        except DocBundleError:
+            pass
+        try:
+            click.echo(f"sdk doc: {bundled_python_sdk_doc()}")
+        except DocBundleError:
+            pass
     if skipped:
         raise SystemExit(1)

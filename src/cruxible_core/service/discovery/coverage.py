@@ -140,6 +140,7 @@ def _accepted_evidence_inputs_v2(
     *,
     at: AcceptedCoordinate,
     access: BodyAccessContext | None = None,
+    only_logical_sources: Sequence[LogicalSourceIdentity] | None = None,
 ) -> tuple[EvidenceCitationIndexV2, dict[str, CaptureEnvelopeAny]]:
     """Retain only this request's exact envelopes and full digest export.
 
@@ -167,7 +168,11 @@ def _accepted_evidence_inputs_v2(
     )
     with instance.bind_accepted_projection(internal) as projection:
         return coverage_rows(
-            projection.citations, bodies=instance.body_store(), at=at, access=classify
+            projection.citations,
+            bodies=instance.body_store(),
+            at=at,
+            access=classify,
+            only_logical_sources=only_logical_sources,
         )
 
 
@@ -431,24 +436,38 @@ def service_resolve_playbill_coverage(
     budget: CoverageCardBudget | None = None,
     scan_budget: CoverageScanBudget | None = None,
     access: BodyAccessContext | None = None,
+    only_observed_sources: bool = False,
 ) -> CoverageResultV3:
     """Resolve one batch of working-set observations against accepted state.
 
     ``access`` decides whether restricted evidence is shown (C14): only with
     ``can_read_restricted``; ``None`` is the instance read profile.
 
-    The whole operation is: rebuild the index, hash the observed snapshot into
-    the overlay, publish the freshness manifest, resolve. Every step is a pure
-    function of accepted state and the observed bytes, so deleting both
-    disposable indexes and the manifest and running it again reproduces the
-    same answer.
+    When ``only_observed_sources`` is true, the accepted citation lookup is
+    scoped via ``captures_by_logical_source`` to only the sources named in
+    ``observations`` (O(observed) instead of O(all cited Captures)), and the
+    freshness manifest is built in memory without overwriting the instance's
+    full-instance manifest file on disk.
     """
 
     if not observations:
         raise ProposalIntegrityError("a coverage request must name at least one working source")
 
     coordinate = _resolve_coordinate(instance, at)
-    index, envelopes = _accepted_evidence_inputs_v2(instance, at=coordinate, access=access)
+    if only_observed_sources:
+        scoped_sources = tuple(dict.fromkeys(obs.source for obs in observations))
+        index, envelopes = _accepted_evidence_inputs_v2(
+            instance,
+            at=coordinate,
+            access=access,
+            only_logical_sources=scoped_sources,
+        )
+    else:
+        index, envelopes = _accepted_evidence_inputs_v2(
+            instance,
+            at=coordinate,
+            access=access,
+        )
     retired_associations = _retired_citation_window_inputs(
         instance,
         coordinate=coordinate,
@@ -466,13 +485,22 @@ def service_resolve_playbill_coverage(
         and access.can_read_restricted
         and any(item.access_class == "restricted" for item in index.citations)
     )
-    manifest = _publish_manifest_v2(
-        instance,
-        instance_id=instance_id,
-        index=index,
-        overlay=overlay,
-        access_profile=access_profile,
-    )
+    if only_observed_sources:
+        manifest = coverage_manifest_body_v2(
+            instance_id=instance_id,
+            index=index,
+            overlay=overlay,
+            access_profile=access_profile,
+            epoch=0,
+        )
+    else:
+        manifest = _publish_manifest_v2(
+            instance,
+            instance_id=instance_id,
+            index=index,
+            overlay=overlay,
+            access_profile=access_profile,
+        )
     request = CoverageRequestV1(
         instance_id=instance_id,
         at=coordinate,

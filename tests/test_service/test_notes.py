@@ -274,3 +274,176 @@ def test_a_missing_note_handle_reads_no_note_at_two_sizes(tmp_path, monkeypatch)
                     service_playbill_get(instance, request=GetRequest(ref=ref), access=access)
                 assert refused.value.error_code == "cruxible.get.ref_not_found"
         assert sum(rows_read) == 0, (size, rows_read)
+
+
+def _seed_minted_kind(instance) -> str:
+    """Accept one minted SubjectKind (``project.finding``) on ``instance``."""
+    from cruxible_client.contracts.subject_kinds import render_subject_kind, subject_kind_path
+    from cruxible_core.proposals.proposals import AuthenticatedActor, ProposalAdmissionRequest
+    from cruxible_core.service.authoring.documents import service_activate_playbill_proposal
+    from tests.core_support._subject_kind_support import minted_subject_kind
+
+    minted_kind = "project.finding"
+    base = instance.accepted_coordinate()
+    tree = instance.tree_at(base.git_oid)
+    tree[subject_kind_path(minted_kind)] = render_subject_kind(minted_subject_kind(minted_kind))
+    proposed = instance.proposal_service().submit(
+        actor=AuthenticatedActor(actor_id="owner"),
+        request=ProposalAdmissionRequest(
+            target_ref="refs/proposals/owner/minted-kind",
+            proposed_base_oid=base.git_oid,
+        ),
+        candidate_tree=tree,
+        timestamp="2026-09-29T12:00:00.000000Z",
+    )
+    assert proposed.candidate is not None, proposed.evaluation
+    receipt = service_activate_playbill_proposal(
+        instance, proposal_id=proposed.admission.proposal_id, activated_by="owner"
+    )
+    assert receipt.status == "accepted"
+    return minted_kind
+
+
+def test_about_links_minted_and_keyed_subjects_created_in_same_write(tmp_path: Path) -> None:
+    """D3: AboutChange.subjects accepts CreatedSubject for minted, keyed, and existing creates."""
+    from cruxible_client.contracts.text_display import render_write_outcome
+    from cruxible_client.contracts.write import CreateChange, CreatedSubject
+
+    instance, _ = seed_write_surface(tmp_path)
+    minted_kind = _seed_minted_kind(instance)
+
+    # 1. Minted Subject + Note in one write: dry_run vs submit parity.
+    minted_req = WriteRequest(
+        because="Create minted finding with note",
+        changes=(
+            CreateChange(label="f", subject_kind=minted_kind),
+            AboutChange(
+                file=SOURCE,
+                section=("Minted",),
+                subjects=(CreatedSubject(created="f"),),
+                observation=observed(b"# Minted\nFinding context.\n", ("Minted",)),
+            ),
+        ),
+    )
+    dry_minted = service_playbill_write(
+        instance,
+        request=minted_req.model_copy(update={"dry_run": True}),
+        caller=caller(),
+    )
+    assert dry_minted.status == "would_accept", dry_minted
+    assert dry_minted.changes[0].subject is None
+    assert dry_minted.changes[1].about is None
+    rendered_dry = render_write_outcome(dry_minted)
+    assert "(id assigned on submit)" in rendered_dry
+    assert "(unlinked: retired)" not in rendered_dry
+
+    live_minted = service_playbill_write(instance, request=minted_req, caller=caller())
+    assert live_minted.status == "accepted", live_minted
+    minted_subject = live_minted.changes[0].subject
+    assert minted_subject is not None and minted_subject.startswith(f"{minted_kind}/")
+    assert live_minted.changes[1].about == (minted_subject,)
+    assert live_minted.subjects_added == (minted_subject,)
+    minted_note = note_at(instance, note_id(SOURCE, ("Minted",)))
+    assert minted_note is not None and minted_note.lifecycle.state == "live"
+    assert [item.qualified for item in minted_note.about] == [f"Subject:{minted_subject}"]
+
+    # 2. Keyed new Subject + Note in one write (plus existing Subject): dry_run predicts keyed id.
+    keyed_req = WriteRequest(
+        because="Create keyed work item with note",
+        changes=(
+            CreateChange(label="w", subject_kind=KIND, key="wi-new"),
+            AboutChange(
+                file=SOURCE,
+                section=("Keyed",),
+                subjects=(CreatedSubject(created="w"), f"{KIND}/wi-1"),
+                observation=observed(b"# Keyed\nKeyed context.\n", ("Keyed",)),
+            ),
+        ),
+    )
+    dry_keyed = service_playbill_write(
+        instance,
+        request=keyed_req.model_copy(update={"dry_run": True}),
+        caller=caller(),
+    )
+    assert dry_keyed.status == "would_accept", dry_keyed
+    assert dry_keyed.changes[0].subject == f"{KIND}/wi-new"
+    assert dry_keyed.changes[1].about == (f"{KIND}/wi-1", f"{KIND}/wi-new")
+
+    live_keyed = service_playbill_write(instance, request=keyed_req, caller=caller())
+    assert live_keyed.status == "accepted", live_keyed
+    assert live_keyed.changes[0].subject == f"{KIND}/wi-new"
+    assert live_keyed.changes[1].about == (f"{KIND}/wi-1", f"{KIND}/wi-new")
+    keyed_note = note_at(instance, note_id(SOURCE, ("Keyed",)))
+    assert keyed_note is not None
+    assert [item.qualified for item in keyed_note.about] == [
+        f"Subject:{KIND}/wi-1",
+        f"Subject:{KIND}/wi-new",
+    ]
+
+    # 3. Keyed create that resolves to an EXISTING Subject + Note in one write.
+    existing_req = WriteRequest(
+        because="Reuse keyed subject and link note",
+        changes=(
+            CreateChange(label="reused", subject_kind=KIND, key="wi-new"),
+            AboutChange(
+                file=SOURCE,
+                section=("Existing",),
+                subjects=(CreatedSubject(created="reused"),),
+                observation=observed(b"# Existing\nReused context.\n", ("Existing",)),
+            ),
+        ),
+    )
+    dry_existing = service_playbill_write(
+        instance,
+        request=existing_req.model_copy(update={"dry_run": True}),
+        caller=caller(),
+    )
+    assert dry_existing.status == "would_accept", dry_existing
+    assert dry_existing.changes[0].resolved == "existing"
+    assert dry_existing.changes[1].about == (f"{KIND}/wi-new",)
+
+    live_existing = service_playbill_write(instance, request=existing_req, caller=caller())
+    assert live_existing.status == "accepted", live_existing
+    assert live_existing.changes[0].resolved == "existing"
+    assert live_existing.subjects_added == ()
+    assert live_existing.changes[1].about == (f"{KIND}/wi-new",)
+
+    # 4. Unknown created label refuses cleanly.
+    bad_label = service_playbill_write(
+        instance,
+        request=WriteRequest(
+            because="Unknown created label",
+            changes=(
+                AboutChange(
+                    file=SOURCE,
+                    section=("Bad",),
+                    subjects=(CreatedSubject(created="missing"),),
+                    observation=observed(b"# Bad\nBody.\n", ("Bad",)),
+                ),
+            ),
+        ),
+        caller=caller(),
+    )
+    assert bad_label.refusal is not None
+    assert bad_label.refusal.code == "cruxible.write.label_unknown"
+
+    # 5. Linking a created label that resolves to an existing Subject while unlinking it refuses.
+    conflict = service_playbill_write(
+        instance,
+        request=WriteRequest(
+            because="Conflicting link and unlink",
+            changes=(
+                CreateChange(label="same", subject_kind=KIND, key="wi-new"),
+                AboutChange(
+                    file=SOURCE,
+                    section=("Existing",),
+                    subjects=(CreatedSubject(created="same"),),
+                    unlink=(f"{KIND}/wi-new",),
+                    observation=observed(b"# Existing\nReused context.\n", ("Existing",)),
+                ),
+            ),
+        ),
+        caller=caller(),
+    )
+    assert conflict.refusal is not None
+    assert conflict.refusal.code == "cruxible.write.about_conflict"

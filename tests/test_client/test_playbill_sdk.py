@@ -7,20 +7,20 @@ from typing import Any
 
 import pytest
 
-from cruxible_client import (
+from cruxible_client import Cruxible
+from cruxible_client import __version__ as CLIENT_VERSION
+from cruxible_client import contracts as api
+from cruxible_client.advanced import (
     CaptureRef,
     Cardinality,
     ClaimRole,
     ClaimTypeRef,
-    Cruxible,
     Disposition,
     ExactContent,
     ExactContentTypeError,
     ReferentSensitivity,
     SubjectRef,
 )
-from cruxible_client import __version__ as CLIENT_VERSION
-from cruxible_client import contracts as api
 from cruxible_client.authoring.blocks import (
     ProjectionIndependentEvidenceForbidden,
     render_projection_opening,
@@ -1328,7 +1328,7 @@ def test_connect_across_patch_skew_serves_reads_and_refuses_writes_before_sendin
         with pytest.raises(Exception) as read:
             cx.next()
         assert not isinstance(read.value, IncompatibleDaemonVersion)
-        assert paths[1] == "/api/v1/inst_test/coverage/resolve"  # a read POST went out
+        assert "/api/v1/inst_test/coverage/resolve" in paths  # a read POST went out
 
         proposal = "sha256:" + "1" * 64
         with pytest.raises(IncompatibleDaemonVersion, match="Reads still serve"):

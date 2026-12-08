@@ -10,7 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from cruxible_client import AccessProfile
+from cruxible_client.advanced import AccessProfile
 from cruxible_client.authoring.sdk import Cruxible, Runbook
 from cruxible_client.contracts.repair_spelling import next_repair_command, render_repair
 from cruxible_client.contracts.repairs import RepairOperation

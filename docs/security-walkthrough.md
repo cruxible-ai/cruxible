@@ -8,7 +8,7 @@ both dependency triage and code audits with the kit's **`security-audit` skill**
 
 You do not need to be a security specialist to follow this walkthrough: it uses
 standard vulnerability-triage feeds as a real-world example of Cruxible's
-automated pipelines, verified absences, and code-cited judgments.
+automated pipelines, verified absences, and reachability judgments.
 
 <details markdown="1">
 <summary>New to these security terms? (6-term cheat sheet)</summary>
@@ -246,7 +246,7 @@ Activated at 247a0fac7496...
 </details>
 
 Check `kit status` and `orient` to confirm the installed vocabulary, recipes,
-scripts, and generated `.cruxible/world.pyi` type stub:
+scripts, and generated `.cruxible/schema.py` typed models:
 
 ~~~bash
 cruxible kit status
@@ -277,7 +277,7 @@ Kinds (11):
   no subjects yet (11): it.asset, security.app_exposure, security.catalog, security.code_fact, security.component, security.coverage_unit, security.exposure, security.finding, security.inventory, security.occurrence, security.vulnerability
 Artifacts: claim_types=55 procedures=10 documents=6 queries=33 operations=11 capture_contracts=10 capabilities=13
 ...
-SDK: cruxible python SCRIPT (types: .cruxible/world.pyi)
+SDK: cruxible python SCRIPT (types: .cruxible/schema.py)
 ~~~
 
 </details>
@@ -723,128 +723,35 @@ links:
 next: cruxible get Document:security.guidance.dependency --detail body
 ~~~
 
-In short: read the code that uses the package, and cite the passage that
-decides it (by single-line quote `PATH#TEXT`, or by 1-indexed line range
-`FileEvidence(file=PATH, lines=(START, END))` / `--evidence-file
-PATH:START-END`). A judgment is one write of two changes: `define` (create) the
-`security.app_exposure` pair keyed by the occurrence and the vulnerability, and
-`set` either its `justification` (`not_affected`, with a standard VEX reason
-explaining why) or its `verdict` (`affected`). It is written with
-`accept="never"`, and `reviewer` inspects and approves it.
+For a reachable call path, cite the specific code passage with
+`FileEvidence`. Use `SectionEvidence` for a documented configuration or
+ruling. These citations track exact bytes. A new call site in an uncited
+file leaves those passages intact.
 
-### Judgment 1: PyYAML 5.1 (`CVE-2020-14343`) via typed Python SDK or MCP
+### Judgment 1: Investigate PyYAML 5.1 (`CVE-2020-14343`)
 
-pygoat pins PyYAML 5.1, which OSV lists for `CVE-2020-14343` (arbitrary code
-execution through `yaml.full_load`). The Django application this SBOM describes
-never imports `yaml`: the only `yaml.load` in the repository lives in a
-separate lab container with its own requirements. Write the judgment with the
-typed `World` SDK (`cruxible python` uses the `.cruxible/world.pyi` stub):
+Separate the deployed Django application from the lab containers when
+defining the scope. A line in a lab can establish that the lab calls a
+function. To establish that the deployed application cannot reach the
+vulnerable code, record a completed reachability analysis of the deployed
+entry points, build and configuration. Cite a [scope-backed Capture](evidence-and-admission.md#scope-backed-scans-for-negative-claims)
+that retains that scope, the analyzer and rule, and the matches or paths
+found. A completed analysis with `matches: []` supports verified absence
+within the analyzer's coverage. A partial analysis or an empty SARIF run
+whose rules lack the required coverage leaves the answer `unknown`.
 
-~~~python
-from cruxible_client import Cruxible, FileEvidence
+When the analysis supports `vulnerable_code_not_in_execute_path`, propose
+that `justification` on the `security.app_exposure` pair for the instance's
+occurrence and CVE. Admit the scan's CaptureContract on the ClaimType and cite
+the exact result with `CaptureEvidence(capture=CAPTURE)` in the SDK or
+`{"kind": "capture", "capture": CAPTURE}` over MCP. Have the reviewer inspect
+the report's coverage and retained result before approving. Rerun the same
+scope as the application changes. If a new file yields a matching path,
+record a contradiction citing the new Capture so `cruxible next` brings the
+Claim back for review. Changes outside cited passages and scanned scopes
+can go unnoticed.
 
-with Cruxible.connect() as cx:
-    w = cx.world()
-    outcome = (
-        w.security.app_exposure.define(
-            occurrence=w.security.occurrence["sbom.cdx.json--pkg-pypi-pyyaml-5.1"],
-            vulnerability=w.security.vulnerability["cve-2020-14343"],
-        )
-        .set(
-            justification="vulnerable_code_not_in_execute_path",
-            evidence=FileEvidence(
-                file="dockerized_labs/a9_uckv_lab/app.py#data = yaml.load(file.stream, Loader=yaml.Loader)"
-            ),
-        )
-        .write(
-            because=(
-                "CVE-2020-14343: the only yaml.load in the repo is in dockerized_labs/a9_uckv_lab, "
-                "a separate container with its own requirements; the Django app this SBOM describes "
-                "never imports yaml."
-            ),
-            accept="never",
-        )
-    )
-    outcome.status    # 'awaiting_approval'
-~~~
-
-`print(outcome)` shows what it proposed. The cited file is catalogued
-automatically by the write itself:
-
-~~~text
-awaiting approval (generation 9, fa32fe523b94)
-  catalogued dockerized_labs/a9_uckv_lab/app.py (as doc-dockerized_labs-a9_uckv_lab-app.py)
-  create security.app_exposure/sbom.cdx.json--pkg-pypi-pyyaml-5.1--cve-2020-14343: created
-  set security.app_exposure/sbom.cdx.json--pkg-pypi-pyyaml-5.1--cve-2020-14343 justification: vulnerable_code_not_in_execute_path  [CLM-357fa88e0244...; verdict supported]
-  + subject security.app_exposure/sbom.cdx.json--pkg-pypi-pyyaml-5.1--cve-2020-14343
-proposal: sha256:5fb9c967630f... (awaiting_external_approval)
-awaiting: independent approval; approvers: reviewer
-next: cx.proposal("sha256:5fb9c967630f...").approve(signer=cx.signer("reviewer"), reviewed=cx.proposal("sha256:5fb9c967630f...").review())
-~~~
-
-The same write over MCP is one `cruxible_write` call (the same change through a
-different client; sent after the SDK write has landed, it sees the pair and
-value already live and changes nothing):
-
-~~~json
-{
-  "because": "CVE-2020-14343: the only yaml.load in the repo is in dockerized_labs/a9_uckv_lab, a separate container with its own requirements; the Django app this SBOM describes never imports yaml.",
-  "accept": "never",
-  "changes": [
-    {
-      "op": "create",
-      "label": "pair",
-      "subject_kind": "security.app_exposure",
-      "key": {
-        "occurrence": "security.occurrence/sbom.cdx.json--pkg-pypi-pyyaml-5.1",
-        "vulnerability": "security.vulnerability/cve-2020-14343"
-      }
-    },
-    {
-      "op": "set",
-      "subject": {"created": "pair"},
-      "field": "justification",
-      "value": "vulnerable_code_not_in_execute_path",
-      "evidence": {
-        "kind": "file",
-        "file": "dockerized_labs/a9_uckv_lab/app.py#data = yaml.load(file.stream, Loader=yaml.Loader)"
-      }
-    }
-  ]
-}
-~~~
-
-In its own session, `reviewer` reviews the proposal, sees the linked guidance
-Document and the exact quoted line of code, and approves it:
-
-~~~console
-$ CRUXIBLE_PRINCIPAL_ID=reviewer cruxible proposal review 5fb9c967630f
-Proposal: sha256:5fb9c967630f...
-Candidate: sha256:d3bc792938ce...
-Why: CVE-2020-14343: the only yaml.load in the repo is in dockerized_labs/a9_uckv_lab, a separate container with its own requirements; the Django app this SBOM describes never imports yaml.
-Required tier: governed_write; activation: snapshot
-Approval: independent-principal, 1 distinct signer(s)
-Guidance for ClaimType:security.app_exposure.justification: document:security.guidance.dependency (Judging a dependency exposure)
-Changes: 5 created / 0 revised / 0 retired
-  capture-contract: 1 created / 0 revised / 0 retired
-  security.app_exposure: 4 created / 0 revised / 0 retired
-Values (4):
-  create security.app_exposure/sbom.cdx.json--pkg-pypi-pyyaml-5.1--cve-2020-14343: created
-  set security.app_exposure/sbom.cdx.json--pkg-pypi-pyyaml-5.1--cve-2020-14343 justification: vulnerable_code_not_in_execute_path  [CLM-357fa88e0244...; verdict supported; role normative]
-    cites CAP-802d2b62bc6a dockerized_labs/a9_uckv_lab/app.py#data = yaml.load(file.stream, Loader=yaml.Loader)
-      | data = yaml.load(file.stream, Loader=yaml.Loader)
-...
-
-$ CRUXIBLE_PRINCIPAL_ID=reviewer cruxible proposal approve 5fb9c967630f --yes
-Signing sha256:d3bc792938ce... (sha256:5fb9c967630f...): 5 changes (5 create)
-Approved sha256:d3bc792938ce... (sha256:5fb9c967630f...) as reviewer
-Activated at 1554fa5943e4...
-~~~
-
-A reviewer that disagrees rejects instead (`cruxible proposal reject
-PROPOSAL_ID --reason TEXT`), and the author writes again.
-
-### Judgments 2 and 3: Django 4.2 (`CVE-2023-36053`, `CVE-2023-46695`) via CLI
+### Judgments 2 and 3: Django 4.2 (`CVE-2023-36053`, `CVE-2023-46695`)
 
 An exposure the code does reach gets `verdict: affected`, citing the passage on
 the call path. pygoat's registration form validates attacker-supplied input
@@ -883,16 +790,69 @@ Approved sha256:8a00a53a7b3b... (sha256:0a09bab820a7...) as reviewer
 Activated at d40ffdf24bff...
 ~~~
 
+The same write is available through the typed SDK. In this example the
+`reviewer` will inspect the proposal before approving it:
+
+~~~python
+from cruxible_client import Cruxible, cite
+
+with Cruxible.connect() as cx:
+    with cx.tx(
+        because=(
+            "CVE-2023-36053: NewUserForm validates an attacker-supplied email with EmailField "
+            "on django 4.2 (fixed in 4.2.3); the registration view reaches EmailValidator."
+        ),
+        accept="never",
+    ) as tx:
+        tx.put_raw(
+            "security.app_exposure",
+            create_key={
+                "occurrence": "security.occurrence/sbom.cdx.json--pkg-pypi-django-4.2",
+                "vulnerability": "security.vulnerability/cve-2023-36053",
+            },
+            verdict="affected",
+            cite=cite("introduction/forms.py#email = forms.EmailField(required=True)"),
+        )
+    outcome = tx.receipt.outcome
+    outcome.status    # 'awaiting_approval'
+~~~
+
+For MCP, send the following arguments to `cruxible_write`:
+
+~~~json
+{
+  "because": "CVE-2023-36053: NewUserForm validates an attacker-supplied email with EmailField on django 4.2 (fixed in 4.2.3); the registration view reaches EmailValidator.",
+  "accept": "never",
+  "changes": [
+    {
+      "op": "create",
+      "label": "pair",
+      "subject_kind": "security.app_exposure",
+      "key": {
+        "occurrence": "security.occurrence/sbom.cdx.json--pkg-pypi-django-4.2",
+        "vulnerability": "security.vulnerability/cve-2023-36053"
+      }
+    },
+    {
+      "op": "set",
+      "subject": {"created": "pair"},
+      "field": "verdict",
+      "value": "affected",
+      "evidence": {"kind": "file", "file": "introduction/forms.py#email = forms.EmailField(required=True)"}
+    }
+  ]
+}
+~~~
+
+Before approving, the reviewer runs `cruxible proposal review PROPOSAL_ID`
+to inspect the exact citation and the proposed value. A reviewer who
+disagrees can use `cruxible proposal reject PROPOSAL_ID --reason TEXT`.
+
 Recording `CVE-2023-46695` the same way (citing
-`introduction/forms.py#class NewUserForm(UserCreationForm):`, approved at
-`02227d326a74`) moves all three pairs off the unjudged worklist into their
-respective queries:
+`introduction/forms.py#class NewUserForm(UserCreationForm):`) moves both
+approved judgments into the confirmed-exposures query.
 
 ~~~console
-$ cruxible query --name security.app_not_affected_judgments
-subject                                                                   app_exposure                                        component            cve_id          inventory      justification                        flags
-security.app_exposure/sbom.cdx.json--pkg-pypi-pyyaml-5.1--cve-2020-14343  sbom.cdx.json--pkg-pypi-pyyaml-5.1--cve-2020-14343  pkg:pypi/pyyaml@5.1  CVE-2020-14343  sbom.cdx.json  vulnerable_code_not_in_execute_path  -
-
 $ cruxible query --name security.confirmed_exposures
 subject                                                                   app_exposure                                        component            cve_id          epss_percentile  epss_score  inventory      kev_date_added  kev_due_date  kev_ransomware_use  occurrence                          scope     flags
 security.app_exposure/sbom.cdx.json--pkg-pypi-django-4.2--cve-2023-36053  sbom.cdx.json--pkg-pypi-django-4.2--cve-2023-36053  pkg:pypi/django@4.2  CVE-2023-36053  0.89356          0.03318     sbom.cdx.json  -               -             -                   sbom.cdx.json--pkg-pypi-django-4.2  required  -
@@ -925,7 +885,8 @@ Ask your agent to run either loop with `/security-audit`:
 
 - **Dependency triage:** *"Use the `security-audit` skill to triage the top
   unjudged exposures in `security.urgent_exposures`, check whether each
-  vulnerable path is reachable in this repo, and propose code-cited verdicts."*
+  vulnerable path is reachable, and propose verdicts backed by a call-site
+  citation or a complete scoped analysis Capture."*
 - **Code audit:** *"Use the `security-audit` skill to partition this repo's
   entry points into coverage units, run isolated Hunter sessions to report
   findings with exact code citations, and dispatch a fresh Verifier session to
@@ -948,31 +909,9 @@ generation, Git OID, Claim IDs, and Capture IDs that back it:
 cruxible kit run security:export-vex -- --format openvex -o vex.openvex.json
 ~~~
 
-Excerpt from `vex.openvex.json` showing our approved `not_affected` judgment
-for `CVE-2020-14343`:
-
-~~~json
-{
-  "impact_statement": "CVE-2020-14343: the only yaml.load in the repo is in dockerized_labs/a9_uckv_lab, a separate container with its own requirements; the Django app this SBOM describes never imports yaml.",
-  "justification": "vulnerable_code_not_in_execute_path",
-  "products": [
-    {
-      "@id": "urn:cruxible:inventory:sbom.cdx.json",
-      "subcomponents": [
-        {
-          "@id": "pkg:pypi/pyyaml@5.1"
-        }
-      ]
-    }
-  ],
-  "status": "not_affected",
-  "status_notes": "CVE-2020-14343: ... Cruxible inst_d82a0b4a7e4a4352 generation 12 (git 02227d326a74...): app_judgment. Claims: CLM-357fa88e0244... (security.app_exposure.justification); CLM-e9d8f61cc651... (security.component.affected_by); CLM-fcbaf96c3c1f... (security.occurrence.scope). Evidence: CAP-802d2b62bc6a ...; CAP-dfd515e4f63f ...; CAP-738dfea9a785 ...",
-  "vulnerability": {
-    "@id": "https://nvd.nist.gov/vuln/detail/CVE-2020-14343",
-    "name": "CVE-2020-14343"
-  }
-}
-~~~
+Inspect `status_notes` in the exported statements for their Cruxible
+generation, Claim IDs and Capture IDs. An exposure with no accepted
+reachability judgment stays on the unjudged worklist.
 
 On subsequent refreshes (`security.maintain`, run daily by
 `Trigger:security.maintain-daily` or manually), unchanged facts settle zero
@@ -1093,9 +1032,9 @@ Read the advisories and decide (upgrade, or `ack` the item).
 
 ## What's next
 
-- `cruxible next` lists what needs attention, including judgments whose cited
-  code changed (`citation_drifted`). [Keeping knowledge
-  current](keeping-knowledge-current.md) explains each kind of row.
+- `cruxible next` lists what needs attention, including changed citations
+  (`citation_drifted`) and recorded contradictions from new scan Captures.
+  [Keeping knowledge current](keeping-knowledge-current.md) explains each kind of row.
 - The [security kit README](https://github.com/cruxible-ai/cruxible-kits/blob/main/kits/security/README.md)
   covers the rest: `it.asset` deployment context, `security:sarif` scanner
   intake, package-level judgments, and the full **audit loop** (Hunter,

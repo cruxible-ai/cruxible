@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
-import hashlib
 import sqlite3
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from cruxible_client.contracts.authoring.models import ClaimRetirementMember
 from cruxible_client.contracts.errors import ProjectionIntegrityError, SettlementIntegrityError
-from cruxible_core.compiler import projection_delta as delta_module
 from cruxible_core.compiler.assembler import ProjectionAssembler
 from cruxible_core.proposals.proposals import AuthenticatedActor
 from tests.core_support._support import initialize_local
@@ -24,9 +21,38 @@ from tests.test_authoring.test_authoring_change_set_intents import (
 from tests.test_authoring.test_authoring_preflight import TIMESTAMP, _seed_claim_surface
 
 
-def _rows(path):
-    with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as db:
-        names = [r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+def _rows(path, *, mvcc_gen=None):
+    target = Path(path)
+    with sqlite3.connect(f"file:{target}?mode=ro", uri=True) as db:
+        if target.name == "projection.sqlite3":
+            from cruxible_core.indexes.mvcc import (
+                _METADATA_VIEW_NAMES,
+                _install_temp_views,
+                mvcc_schema_specs,
+            )
+
+            head = int(
+                db.execute("SELECT head_gen FROM main.mvcc_state WHERE singleton = 1").fetchone()[0]
+            )
+            gen = head if mvcc_gen is None else int(mvcc_gen)
+            _install_temp_views(db, mvcc_gen=gen, head_fast_path=(gen == head))
+            specs, _by_name, _lookup, _names = mvcc_schema_specs()
+            out = {
+                spec.name: sorted(db.execute(f"SELECT * FROM temp.{spec.name}").fetchall())
+                for spec in specs
+            }
+            for meta in _METADATA_VIEW_NAMES:
+                out[meta] = sorted(db.execute(f"SELECT * FROM temp.{meta}").fetchall())
+            if gen == head:
+                out["logical_accumulators"] = sorted(
+                    db.execute("SELECT * FROM main.logical_accumulators").fetchall()
+                )
+            return out
+        names = [
+            r[0]
+            for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            if r[0] != "sqlite_stat1"
+        ]
         return {name: sorted(db.execute(f"SELECT * FROM {name}").fetchall()) for name in names}
 
 
@@ -59,106 +85,116 @@ def test_standalone_cold_preserves_historical_consumed_input_resolution(tmp_path
 
 
 def test_successor_matches_every_cold_row_across_create_revise_and_retire(tmp_path, monkeypatch):
+    from cruxible_core.runtime import instance as instance_module
+
     instance, owner = initialize_local(tmp_path)
     _seed_claim_surface(instance, owner)
     coordinator = _coordinator(instance)
     actor = AuthenticatedActor(actor_id="owner")
-    assemble = ProjectionAssembler.assemble
+    prebuild = instance_module._MVCCActivationPublisher.prebuild
+    stage = instance_module.stage_mvcc_successor
     seen = []
+    staged_count = [0]
     compiled_paths = []
-    parse = delta_module.parse_projection_tree
+    parse = instance_module.parse_projection_tree
 
     def bounded_parse(blobs, **kwargs):
         compiled_paths.append(set(blobs))
         return parse(blobs, **kwargs)
 
-    monkeypatch.setattr(delta_module, "parse_projection_tree", bounded_parse)
+    def counted_stage(*args, **kwargs):
+        out = stage(*args, **kwargs)
+        if out is not None:
+            staged_count[0] += 1
+        return out
 
-    def checked(assembler, request, *, crash_hook=None, delta=None):
+    def checked_prebuild(self, bundle, *, base, crash_hook=None):
         inventories = []
-        listing = assembler._repository.list_tree_with_sizes
+        listing = self.ledger.list_tree_with_sizes
 
         def counted(oid):
             inventories.append(oid)
             return listing(oid)
 
+        before_staged = staged_count[0]
         with monkeypatch.context() as patch:
-            patch.setattr(assembler._repository, "list_tree_with_sizes", counted)
-            result = assemble(assembler, request, crash_hook=crash_hook, delta=delta)
-        if delta is None:
-            return result
+            patch.setattr(self.ledger, "list_tree_with_sizes", counted)
+            result = prebuild(self, bundle, base=base, crash_hook=crash_hook)
+        assert staged_count[0] == before_staged + 1
         # The successor is gated through Git's diff and the parent's carried
         # inventory, never by listing its whole tree.
-        assert inventories.count(request.git_oid) == 0
-        directory = tmp_path / f"cold-{len(seen)}"
-        directory.mkdir()
-        # Candidate citation maintenance also binds its exact immutable parent.
-        parent_files = list(assembler.publication_directory.glob("*.sqlite")) + list(
-            assembler.publication_directory.glob("projection-*.json")
-        )
-        for p in parent_files:
-            if p.name != Path(result.manifest_path).name and p.name not in {
-                piece.name for piece in result.manifest.pieces
-            }:
-                (directory / p.name).write_bytes(p.read_bytes())
-        cold = ProjectionAssembler(
-            assembler._repository,
-            accepted=assembler.accepted,
-            publication_directory=directory,
-            bodies=assembler.bodies,
-            accepted_coordinates_by_sequence=assembler.accepted_coordinates_by_sequence,
-        )
-        rebuilt = assemble(cold, cold.request(output_staging_directory=directory / ".stage-cold"))
-        assert result.logical_digest == rebuilt.logical_digest
-        assert result.row_counts == rebuilt.row_counts
-        assert _rows(Path(result.manifest_path).parent / result.manifest.pieces[0].name) == _rows(
-            directory / rebuilt.manifest.pieces[0].name
-        )
-        assert compiled_paths[-1] <= {m.path for m in delta.bundle.record.members}
+        assert inventories.count(bundle.oid) == 0
+        assert compiled_paths[-1] <= {m.path for m in bundle.record.members}
         seen.append(result)
         return result
 
-    monkeypatch.setattr(ProjectionAssembler, "assemble", checked)
+    monkeypatch.setattr(instance_module, "parse_projection_tree", bounded_parse)
+    monkeypatch.setattr(instance_module, "stage_mvcc_successor", counted_stage)
+    monkeypatch.setattr(instance_module._MVCCActivationPublisher, "prebuild", checked_prebuild)
 
-    def accept(payload):
+    def assert_matches_cold(label):
+        coord = instance.accepted_coordinate()
+        directory = tmp_path / f"cold-{label}"
+        directory.mkdir()
+        cold = ProjectionAssembler(
+            instance._ledger,
+            accepted=coord,
+            publication_directory=directory,
+            bodies=instance.body_store(),
+            accepted_coordinates_by_sequence=instance._accepted_coordinates_by_sequence(),
+        )
+        rebuilt = cold.assemble(cold.request(output_staging_directory=directory / ".stage-cold"))
+        pub_db = Path(instance.inspect().storage_directories["projections"]) / "projection.sqlite3"
+        with instance.bind_accepted_projection(coord) as handle:
+            assert handle.manifest.logical_digest == rebuilt.logical_digest
+            assert handle.manifest.row_counts == rebuilt.row_counts
+        assert _rows(pub_db) == _rows(directory / rebuilt.manifest.pieces[0].name)
+
+    def accept(payload, label):
         intent = coordinator.create(
             actor=actor, payload=payload, canonical_timestamp=TIMESTAMP
         ).intent
         _accept(instance, owner, coordinator, intent.intent_id, actor)
+        assert_matches_cold(label)
         return intent
 
-    first = accept(_change_set(_claim(qualifier="a"), _claim(qualifier="b")))
+    first = accept(_change_set(_claim(qualifier="a"), _claim(qualifier="b")), "create")
+    first_coord = instance.accepted_coordinate()
+    first_gen = seen[0].manifest.pieces[0].mvcc_gen
+    pub_db = Path(instance.inspect().storage_directories["projections"]) / "projection.sqlite3"
+    first_rows = _rows(pub_db, mvcc_gen=first_gen)
+    first_rows.pop("logical_accumulators", None)
     from cruxible_client.contracts.claims import claim_path, parse_claim
 
     ids_by_qualifier = {
         parse_claim(
-            instance.tree_at(instance.accepted_coordinate().git_oid)[claim_path(i.claim_id)],
+            instance.tree_at(first_coord.git_oid)[claim_path(i.claim_id)],
             path=claim_path(i.claim_id),
         ).statement.qualifier: i.claim_id
         for i in first.change_set_claim_identities
     }
     ids = [ids_by_qualifier["a"], ids_by_qualifier["b"]]
-    historical = Path(seen[0].manifest_path).parent / seen[0].manifest.pieces[0].name
-    old_bytes = hashlib.sha256(historical.read_bytes()).digest()
-    accept(_change_set(_claim(qualifier="a", revises=ids[0], value="done")))
-    accept(_change_set(ClaimRetirementMember(retires=ids[1], reason="was-rescinded")))
+    accept(_change_set(_claim(qualifier="a", revises=ids[0], value="done")), "revise")
+    accept(_change_set(ClaimRetirementMember(retires=ids[1], reason="was-rescinded")), "retire")
     assert len(seen) == 3
-    assert hashlib.sha256(historical.read_bytes()).digest() == old_bytes
+    # Historical generation remains bit-for-bit identical under MVCC temporal views.
+    assert _rows(pub_db, mvcc_gen=first_gen) == first_rows
 
 
 def test_delta_rejects_wrong_successor_before_consuming_artifacts(tmp_path, monkeypatch):
+    from cruxible_core.runtime import instance as instance_module
+
     instance, owner = initialize_local(tmp_path)
     _seed_claim_surface(instance, owner)
     coordinator = _coordinator(instance)
     actor = AuthenticatedActor(actor_id="owner")
-    assemble = ProjectionAssembler.assemble
+    prebuild = instance_module._MVCCActivationPublisher.prebuild
 
-    def wrong(assembler, request, *, crash_hook=None, delta=None):
-        if delta is not None:
-            delta = replace(delta, base=delta.base.model_copy(update={"git_oid": "0" * 40}))
-        return assemble(assembler, request, crash_hook=crash_hook, delta=delta)
+    def wrong(self, bundle, *, base, crash_hook=None):
+        bad_base = base.model_copy(update={"git_oid": "0" * 40})
+        return prebuild(self, bundle, base=bad_base, crash_hook=crash_hook)
 
-    monkeypatch.setattr(ProjectionAssembler, "assemble", wrong)
+    monkeypatch.setattr(instance_module._MVCCActivationPublisher, "prebuild", wrong)
     before = instance.accepted_coordinate()
     intent = coordinator.create(
         actor=actor, payload=_change_set(_claim()), canonical_timestamp=TIMESTAMP
@@ -173,30 +209,34 @@ def test_delta_rejects_wrong_successor_before_consuming_artifacts(tmp_path, monk
 @pytest.mark.parametrize("parent_state", ["missing", "corrupt"])
 def test_parent_recovery_or_refusal_preserves_authority(tmp_path, monkeypatch, parent_state):
     from cruxible_core.indexes.projection import AssemblerRequest, projection_manifest_name
+    from cruxible_core.runtime import instance as instance_module
 
     instance, owner = initialize_local(tmp_path)
     _seed_claim_surface(instance, owner)
     coordinator = _coordinator(instance)
     actor = AuthenticatedActor(actor_id="owner")
-    assemble = ProjectionAssembler.assemble
     existing = coordinator.create(
         actor=actor,
         payload=_change_set(_claim(qualifier="existing")),
         canonical_timestamp=TIMESTAMP,
     ).intent
     _accept(instance, owner, coordinator, existing.intent_id, actor)
-    populate = delta_module.populate_successor
+    prebuild = instance_module._MVCCActivationPublisher.prebuild
+    stage_inc = instance_module.stage_mvcc_successor
+    stage_cold = instance_module.stage_mvcc_cold_successor
     outcomes = []
 
-    def tracked(*args, **kwargs):
-        result = populate(*args, **kwargs)
-        outcomes.append(result)
-        return result
+    def tracked_inc(*args, **kwargs):
+        out = stage_inc(*args, **kwargs)
+        outcomes.append("incremental" if out is not None else None)
+        return out
 
-    def damaged(assembler, request, *, crash_hook=None, delta=None):
-        if delta is None:
-            return assemble(assembler, request, crash_hook=crash_hook)
-        base = delta.base
+    def tracked_cold(*args, **kwargs):
+        out = stage_cold(*args, **kwargs)
+        outcomes.append("cold")
+        return out
+
+    def damaged(self, bundle, *, base, crash_hook=None):
         parent_request = AssemblerRequest(
             instance_id=base.instance_id,
             repository_path=base.repository_path,
@@ -206,19 +246,19 @@ def test_parent_recovery_or_refusal_preserves_authority(tmp_path, monkeypatch, p
             generation_root=base.generation_root,
             compiler_digest=base.compiler.rule_digest,
             schema_version=base.compiler.schema_version,
-            output_staging_directory=request.output_staging_directory,
-            limits=request.limits,
+            output_staging_directory=str(self.publication_directory / ".parent"),
         )
-        manifest = assembler.publication_directory / projection_manifest_name(parent_request)
+        manifest = self.publication_directory / projection_manifest_name(parent_request)
         if parent_state == "missing":
             manifest.unlink()
         else:
             manifest.chmod(0o600)
             manifest.write_bytes(b"corrupt")
-        return assemble(assembler, request, crash_hook=crash_hook, delta=delta)
+        return prebuild(self, bundle, base=base, crash_hook=crash_hook)
 
-    monkeypatch.setattr(delta_module, "populate_successor", tracked)
-    monkeypatch.setattr(ProjectionAssembler, "assemble", damaged)
+    monkeypatch.setattr(instance_module, "stage_mvcc_successor", tracked_inc)
+    monkeypatch.setattr(instance_module, "stage_mvcc_cold_successor", tracked_cold)
+    monkeypatch.setattr(instance_module._MVCCActivationPublisher, "prebuild", damaged)
     before = instance.accepted_coordinate()
     intent = coordinator.create(
         actor=actor, payload=_change_set(_claim()), canonical_timestamp=TIMESTAMP
@@ -229,7 +269,7 @@ def test_parent_recovery_or_refusal_preserves_authority(tmp_path, monkeypatch, p
         assert instance.accepted_coordinate() == before
     else:
         _accept(instance, owner, coordinator, intent.intent_id, actor)
-        assert outcomes == [None]
+        assert outcomes == ["cold"]
         assert instance.accepted_coordinate() != before
         recovered = type(instance).open(instance.root, trust_root=instance.trust_root)
         assert recovered.accepted_coordinate() == instance.accepted_coordinate()

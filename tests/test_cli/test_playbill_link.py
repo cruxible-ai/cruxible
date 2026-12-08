@@ -119,13 +119,18 @@ def test_link_about_links_an_existing_section_by_path_or_name_and_unlinks(
 def test_link_guides_records_the_link_and_files_propose_keeps_it(
     served: _Served, tmp_path: Path
 ) -> None:
+    from cruxible_client.authoring.files import catalog_file
+
     (tmp_path / "guide.md").write_text("# Status guide\nHow to judge status.\n")
-    added = _run(
-        "files", "add", "status.guide", "guide.md", "--document-id", "status-guide",
-        "--document-kind", "guidance", "--title", "Status guide", "--scope", "project",
-        "--root", str(tmp_path),
-    )  # fmt: skip
-    assert added.exit_code == 0, added.output
+    catalog_file(
+        tmp_path,
+        name="status.guide",
+        path=tmp_path / "guide.md",
+        document_id="status-guide",
+        document_kind="guidance",
+        title="Status guide",
+        governance_scope=("project",),
+    )
 
     preview = _run("link", "status.guide", "--guides", STATUS, "--dry-run")
     assert preview.exit_code == 0, preview.output
@@ -170,7 +175,7 @@ def test_link_guides_on_a_write_catalogued_page_declares_its_one_document(
         "--because", "Triage",
     )  # fmt: skip
     assert noted.exit_code == 0, noted.output
-    assert "document_id" not in _entries(tmp_path)["doc-notes.md"]
+    assert not (tmp_path / ".cruxible" / "files.yaml").exists()
     linked = _run("link", "notes.md", "--guides", STATUS)
     assert linked.exit_code == 0, linked.output
     assert "Declared Document doc-notes.md" in linked.output
@@ -194,8 +199,10 @@ def test_link_guides_on_a_write_catalogued_page_declares_its_one_document(
 def test_a_refused_guides_proposal_leaves_the_catalog_unchanged(
     served: _Served, tmp_path: Path
 ) -> None:
+    from cruxible_client.authoring.files import catalog_file
+
     (tmp_path / "guide.md").write_text("# Guide\nText.\n")
-    assert _run("files", "add", "guide.md", "--root", str(tmp_path)).exit_code == 0
+    catalog_file(tmp_path, name=None, path=tmp_path / "guide.md")
     before = (tmp_path / ".cruxible" / "files.yaml").read_text()
     refused = _run("link", "guide.md", "--guides", "ClaimType:no.such.field")
     assert (tmp_path / ".cruxible" / "files.yaml").read_text() == before, refused.output
@@ -217,7 +224,7 @@ def test_a_refused_guides_proposal_leaves_the_catalog_unchanged(
             "a whole file",
         ),
         (("notes.md#Triage", "--guides", STATUS), "cruxible.link.guides_needs_page", "a section"),
-        (("loose.md", "--guides", STATUS), "cruxible.link.file_unregistered", "files add"),
+        (("loose.md", "--guides", STATUS), "cruxible.link.file_unregistered", "source add"),
     ],
 )
 def test_mismatched_link_arguments_refuse_and_say_which_link_is_which(
@@ -250,8 +257,10 @@ def test_an_entry_edited_during_the_proposal_is_not_overwritten(
 ) -> None:
     """The catalog lock is not held across the daemon call: compare, then write."""
 
+    from cruxible_client.authoring.files import catalog_file
+
     (tmp_path / "guide.md").write_text("# Guide\nText.\n")
-    assert _run("files", "add", "guide.md", "--root", str(tmp_path)).exit_code == 0
+    catalog_file(tmp_path, name=None, path=tmp_path / "guide.md")
     propose = _Served.propose_file_bundle
 
     def edit_meanwhile(self: _Served, *args: Any, **kwargs: Any) -> Any:
@@ -276,18 +285,24 @@ def test_guides_resolves_a_path_before_a_colliding_catalog_name(
 ) -> None:
     """An existing path wins, as for every citation; it is never re-read as a name."""
 
+    from cruxible_client.authoring.files import catalog_file
+
     (tmp_path / "guide").write_text("# Actual guide\nThe page at path guide.\n")
     (tmp_path / "other.md").write_text("# Other\nA different page.\n")
     for name, path, document in (
         ("guide", "other.md", "other-doc"),
         ("actual", "guide", "actual-doc"),
     ):
-        added = _run(
-            "files", "add", name, path, "--document-id", document, "--document-kind", "guidance",
-            "--title", name, "--media-type", "text/markdown", "--scope", "project",
-            "--root", str(tmp_path),
-        )  # fmt: skip
-        assert added.exit_code == 0, added.output
+        catalog_file(
+            tmp_path,
+            name=name,
+            path=tmp_path / path,
+            document_id=document,
+            document_kind="guidance",
+            title=name,
+            media_type="text/markdown",
+            governance_scope=("project",),
+        )
     linked = _run("link", "guide", "--guides", STATUS, "--json")
     assert linked.exit_code == 0, linked.output
     assert json.loads(linked.stdout)["file"] == "actual"
@@ -306,14 +321,21 @@ def test_a_local_overlay_of_the_page_refuses_before_anything_is_sent(
 ) -> None:
     """The overlay replaces the whole entry on merge, so portable links would be hidden."""
 
+    from cruxible_client.authoring.files import catalog_file
+
     (tmp_path / "guide.md").write_text("# Guide\nText.\n")
-    fields = (
-        ["--document-id", "guide", "--document-kind", "guidance", "--title", "Guide"]
-        + ["--scope", "project"]
-        if document
-        else []
-    )
-    assert _run("files", "add", "guide.md", *fields, "--root", str(tmp_path)).exit_code == 0
+    if document:
+        catalog_file(
+            tmp_path,
+            name=None,
+            path=tmp_path / "guide.md",
+            document_id="guide",
+            document_kind="guidance",
+            title="Guide",
+            governance_scope=("project",),
+        )
+    else:
+        catalog_file(tmp_path, name=None, path=tmp_path / "guide.md")
     extra = (
         "    document_id: guide\n    document_kind: guidance\n    title: Local\n"
         "    media_type: text/markdown\n    governance_scope: [project]\n"
@@ -334,8 +356,10 @@ def test_a_local_overlay_of_the_page_refuses_before_anything_is_sent(
 def test_an_overlay_added_during_the_proposal_is_a_conflict(
     served: _Served, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from cruxible_client.authoring.files import catalog_file
+
     (tmp_path / "guide.md").write_text("# Guide\nText.\n")
-    assert _run("files", "add", "guide.md", "--root", str(tmp_path)).exit_code == 0
+    catalog_file(tmp_path, name=None, path=tmp_path / "guide.md")
     before = (tmp_path / ".cruxible" / "files.yaml").read_text()
     propose = _Served.propose_file_bundle
 
@@ -357,23 +381,27 @@ def test_linking_one_page_compiles_and_looks_up_only_that_page(
 ) -> None:
     """The work is the linked page's: no other catalogued file, no other accepted Document."""
 
+    from cruxible_client.authoring.files import catalog_file
     from cruxible_core.service.evidence import file_catalog
 
     for index in range(unrelated):
         (tmp_path / f"page{index}.md").write_text(f"# Page {index}\n")
-        added = _run(
-            "files", "add", f"page{index}.md", "--document-id", f"page{index}",
-            "--document-kind", "note", "--title", f"Page {index}", "--scope", "project",
-            "--root", str(tmp_path),
-        )  # fmt: skip
-        assert added.exit_code == 0, added.output
+        catalog_file(
+            tmp_path,
+            name=None,
+            path=tmp_path / f"page{index}.md",
+            document_id=f"page{index}",
+            document_kind="note",
+            title=f"Page {index}",
+            governance_scope=("project",),
+        )
     proposed = _run("files", "propose", "--file", "doc-page0.md", "--name", "p0",
                     "--root", str(tmp_path))  # fmt: skip
     assert proposed.exit_code == 0, proposed.output
     # An unrelated catalogued file that has gone missing does not block the link.
     (tmp_path / f"page{unrelated - 1}.md").unlink()
     (tmp_path / "guide.md").write_text("# Guide\nText.\n")
-    assert _run("files", "add", "guide.md", "--root", str(tmp_path)).exit_code == 0
+    catalog_file(tmp_path, name=None, path=tmp_path / "guide.md")
 
     def no_listing(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError("linking one page listed every accepted Document")
@@ -405,8 +433,10 @@ def test_an_overlay_made_unreadable_after_admission_keeps_the_receipt(
 ) -> None:
     """After the daemon admits the proposal, local catalog trouble is a conflict, not a crash."""
 
+    from cruxible_client.authoring.files import catalog_file
+
     (tmp_path / "guide.md").write_text("# Guide\nText.\n")
-    assert _run("files", "add", "guide.md", "--root", str(tmp_path)).exit_code == 0
+    catalog_file(tmp_path, name=None, path=tmp_path / "guide.md")
     before = (tmp_path / ".cruxible" / "files.yaml").read_text()
     propose = _Served.propose_file_bundle
 
@@ -426,12 +456,12 @@ def test_an_overlay_made_unreadable_after_admission_keeps_the_receipt(
 @pytest.mark.parametrize(
     ("surface", "repair"),
     [
-        ("cli", "Register it first: cruxible files add loose.md"),
-        ("sdk", 'Register it first: cx.files.add("loose.md")'),
+        ("cli", "Register it first: cruxible source add loose.md"),
+        ("sdk", 'Register it first: cx.sources.add("loose.md")'),
         (
             "mcp",
-            "Register it first: cruxible files add loose.md  (on the CLI; MCP has no tool "
-            "that edits the file catalog)",
+            "Register it first: cruxible source add loose.md  (on the CLI; MCP has no tool "
+            "that edits the source registry)",
         ),
     ],
 )

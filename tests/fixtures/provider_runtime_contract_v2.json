@@ -248,7 +248,7 @@
     "unsupported_backend",
     "unsupported_protocol"
   ],
-  "runtime_version": "0.5.0",
+  "runtime_version": "0.6.0",
   "schemas": {
     "Budgets": {
       "additionalProperties": false,
@@ -418,6 +418,33 @@
         "contract"
       ],
       "title": "OperationRefusal",
+      "type": "object"
+    },
+    "OperationSecretSlot": {
+      "additionalProperties": false,
+      "description": "One named credential slot a non-pure provider operation declares.",
+      "properties": {
+        "description": {
+          "maxLength": 256,
+          "minLength": 1,
+          "title": "Description",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "required": {
+          "default": true,
+          "title": "Required",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "description"
+      ],
+      "title": "OperationSecretSlot",
       "type": "object"
     },
     "PackageRegistration": {
@@ -637,6 +664,33 @@
           "title": "OperationRefusal",
           "type": "object"
         },
+        "OperationSecretSlot": {
+          "additionalProperties": false,
+          "description": "One named credential slot a non-pure provider operation declares.",
+          "properties": {
+            "description": {
+              "maxLength": 256,
+              "minLength": 1,
+              "title": "Description",
+              "type": "string"
+            },
+            "name": {
+              "title": "Name",
+              "type": "string"
+            },
+            "required": {
+              "default": true,
+              "title": "Required",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "name",
+            "description"
+          ],
+          "title": "OperationSecretSlot",
+          "type": "object"
+        },
         "OperationSource": {
           "additionalProperties": false,
           "description": "Where an operation's code is.\n\n``path`` is relative to the root of ``repository`` (or, for a local build\nwith no repository, to the provider's project directory). ``revision`` is\nthe full commit id the build was made from, and needs ``repository``.",
@@ -773,6 +827,15 @@
               },
               "title": "Refusals",
               "type": "object"
+            },
+            "secrets": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/OperationSecretSlot"
+              },
+              "maxItems": 16,
+              "title": "Secrets",
+              "type": "array"
             },
             "serves": {
               "items": {
@@ -1130,6 +1193,33 @@
           "title": "OperationRefusal",
           "type": "object"
         },
+        "OperationSecretSlot": {
+          "additionalProperties": false,
+          "description": "One named credential slot a non-pure provider operation declares.",
+          "properties": {
+            "description": {
+              "maxLength": 256,
+              "minLength": 1,
+              "title": "Description",
+              "type": "string"
+            },
+            "name": {
+              "title": "Name",
+              "type": "string"
+            },
+            "required": {
+              "default": true,
+              "title": "Required",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "name",
+            "description"
+          ],
+          "title": "OperationSecretSlot",
+          "type": "object"
+        },
         "OperationSource": {
           "additionalProperties": false,
           "description": "Where an operation's code is.\n\n``path`` is relative to the root of ``repository`` (or, for a local build\nwith no repository, to the provider's project directory). ``revision`` is\nthe full commit id the build was made from, and needs ``repository``.",
@@ -1214,6 +1304,15 @@
           },
           "title": "Refusals",
           "type": "object"
+        },
+        "secrets": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/OperationSecretSlot"
+          },
+          "maxItems": 16,
+          "title": "Secrets",
+          "type": "array"
         },
         "serves": {
           "items": {

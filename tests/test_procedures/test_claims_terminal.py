@@ -453,3 +453,347 @@ def test_a_normative_holder_is_protected_before_proposal(tmp_path: Path) -> None
     (diagnostic,) = egress.claims_diagnostics
     assert diagnostic.kind == "held_disagrees"
     assert diagnostic.claim == held.identity.name and diagnostic.role == "normative"
+
+
+def test_cardinality_many_list_extraction_validation_and_repeat_runs(tmp_path: Path) -> None:
+    """Cardinality=many accepts lists/empty lists, dedupes, and rejects bad/one-valued lists."""
+    import json
+
+    from cruxible_client.contracts.policies import ClaimResolutionPolicy
+
+    imports_pred = KIND + ".import_names"
+    imports_ct = claim_type(
+        imports_pred,
+        "string{max_len: 128}",
+        cardinality="many",
+        resolution_policy=ClaimResolutionPolicy(
+            cardinality="many", eligible_verdicts=("supported",), selector="all"
+        ),
+    )
+    row_contract = Contract.model_validate(
+        {
+            "name": "test.many-extract.row",
+            "version": 1,
+            "fields": {
+                "status": "enum[open, closed, unknown]?",
+                "import_names": "list<string{max_len: 128}>{max_items: 100}?",
+                "single_import": "string{max_len: 128}?",
+            },
+        }
+    )
+    instance, root = claims_world(
+        tmp_path,
+        {
+            "entries": [
+                {
+                    "id": "CVE-2026-0001",
+                    "status": "open",
+                    "import_names": ["jinja2", "itsdangerous", "jinja2"],
+                },
+                {"id": "CVE-2026-0002", "status": "open", "import_names": []},
+                {"id": "CVE-2026-0003", "status": "open", "single_import": "solo"},
+                {"id": "CVE-2026-0004", "status": "open", "import_names": ["ok", 123]},
+                {"id": "CVE-2026-0005", "status": ["open"], "import_names": ["click"]},
+            ]
+        },
+        types=(claim_type(), imports_ct),
+        rows=row_contract,
+    )
+    # Admission MUST reject list<string> mapped to a cardinality="one" ClaimType.
+    from cruxible_core.procedures.claims_typing import ClaimsTypingRefused
+
+    with pytest.raises(Exception) as bad_admit:
+        install(
+            instance,
+            claims_spec(
+                mappings=[
+                    {"type": PREDICATE, "value": "$item.fields.import_names"},
+                ]
+            ),
+        )
+    assert isinstance(bad_admit.value, ClaimsTypingRefused) or "not assignable" in str(
+        bad_admit.value
+    )
+
+    install(
+        instance,
+        claims_spec(
+            mappings=[
+                {"type": PREDICATE, "value": "$item.fields.status"},
+                {"type": imports_pred, "value": "$item.fields.import_names"},
+                {"type": imports_pred, "value": "$item.fields.single_import"},
+            ]
+        ),
+        findings=("extract_refused",),
+    )
+
+    first = run(instance, root)
+    assert first.status == "succeeded", first.terminal
+    claims = candidate_claims(instance, first)
+
+    by_pred_subj: dict[tuple[str, str], list[Any]] = {}
+    for claim in claims:
+        subj = claim.statement.subject.artifact_path
+        by_pred_subj.setdefault((claim.statement.predicate, subj), []).append(
+            claim.statement.object.value
+        )
+
+    # CVE-2026-0001: deduplicated list ["itsdangerous", "jinja2"].
+    subj1 = next(s for p, s in by_pred_subj if p == imports_pred and "0001" in s)
+    assert sorted(by_pred_subj[(imports_pred, subj1)]) == ["itsdangerous", "jinja2"]
+    # CVE-2026-0002: empty list [] emits zero import_names claims (and zero diagnostics).
+    assert not any(p == imports_pred and "0002" in s for p, s in by_pred_subj)
+    # CVE-2026-0003: scalar compatibility preserved.
+    subj3 = next(s for p, s in by_pred_subj if p == imports_pred and "0003" in s)
+    assert by_pred_subj[(imports_pred, subj3)] == ["solo"]
+    # CVE-2026-0004: invalid element [123] refused; no partial "ok" emitted.
+    assert not any(p == imports_pred and "0004" in s for p, s in by_pred_subj)
+    # CVE-2026-0005: cardinality="one" status=["open"] refused; sibling import_names=["click"] kept.
+    assert not any(p == PREDICATE and "0005" in s for p, s in by_pred_subj)
+    subj5 = next(s for p, s in by_pred_subj if p == imports_pred and "0005" in s)
+    assert by_pred_subj[(imports_pred, subj5)] == ["click"]
+
+    diagnostics = first.terminal_egress[0].claims_diagnostics
+    refused = [d for d in diagnostics if d.kind == "extract_refused"]
+    assert len(refused) == 2
+    assert {d.problem for d in refused} == {"type_mismatch"}
+    assert any("0004" in d.target and imports_pred in d.target for d in refused)
+    assert any("0005" in d.target and PREDICATE in d.target for d in refused)
+
+    # Activate and run a deterministic repeat with reordered list elements -> unchanged.
+    activate(instance, first)
+    (root / "data/doc.json").write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {
+                        "id": "CVE-2026-0001",
+                        "status": "open",
+                        "import_names": ["itsdangerous", "jinja2"],
+                    },
+                    {"id": "CVE-2026-0002", "status": "open", "import_names": []},
+                    {"id": "CVE-2026-0003", "status": "open", "single_import": "solo"},
+                ]
+            }
+        )
+    )
+    second = run(instance, root, minute=1)
+    assert second.status == "succeeded", second.terminal
+    assert second.terminal_egress[0].proposal_id is None
+
+
+def test_cardinality_many_list_update_replacement_with_mirror_absence(tmp_path: Path) -> None:
+    """Cardinality=many list updates add new members and retire removed members under mirror."""
+    import json
+
+    from cruxible_client.contracts.policies import ClaimResolutionPolicy
+    from tests.test_pilot.support import _watched
+
+    def live_claim_values(inst: Any, predicate: str) -> set[Any]:
+        tree = inst.tree_at(inst.accepted_coordinate().git_oid)
+        values: set[Any] = set()
+        for path, raw_bytes in tree.items():
+            if not path.startswith("claims/"):
+                continue
+            claim = parse_claim(raw_bytes, path=path)
+            if claim.statement.predicate == predicate and claim.lifecycle.state == "live":
+                values.add(claim.statement.object.value)
+        return values
+
+    imports_pred = KIND + ".import_names"
+    imports_ct = claim_type(
+        imports_pred,
+        "string{max_len: 128}",
+        cardinality="many",
+        resolution_policy=ClaimResolutionPolicy(
+            cardinality="many", eligible_verdicts=("supported",), selector="all"
+        ),
+    )
+    row_contract = Contract.model_validate(
+        {
+            "name": "test.many-mirror.row",
+            "version": 1,
+            "fields": {"import_names": "list<string{max_len: 128}>{max_items: 100}?"},
+        }
+    )
+    instance, root = claims_world(
+        tmp_path,
+        {
+            "count": 1,
+            "entries": [{"id": "CVE-2026-0001", "import_names": ["itsdangerous", "jinja2"]}],
+        },
+        types=(imports_ct,),
+        rows=row_contract,
+    )
+    _watched(instance)
+    raw = claims_spec(
+        mappings=[
+            {
+                "type": imports_pred,
+                "value": "$item.fields.import_names",
+            }
+        ]
+    ).model_dump(mode="python", by_alias=True)
+    raw["steps"][-2]["records"] = "entries_counted"
+    raw["steps"][-1]["claims"][0]["when_absent"] = "mirror"
+    raw["steps"][-1]["expect"] = {"$ref": "step", "step": "watched", "path": ["rows"]}
+    raw["steps"].insert(
+        0,
+        {
+            "read": "watched",
+            "query": "security.watched-vulnerabilities",
+        },
+    )
+    install(instance, procedure_spec(base=raw))
+
+    # Run 1: seeds ["itsdangerous", "jinja2"].
+    first = run(instance, root)
+    assert first.status == "succeeded", first.terminal
+    activate(instance, first)
+    assert live_claim_values(instance, imports_pred) == {"itsdangerous", "jinja2"}
+
+    # Run 2: replaces set with ["jinja2", "werkzeug"]
+    # (keeps jinja2, adds werkzeug, retires itsdangerous).
+    (root / "data/doc.json").write_text(
+        json.dumps(
+            {
+                "count": 1,
+                "entries": [{"id": "CVE-2026-0001", "import_names": ["jinja2", "werkzeug"]}],
+            }
+        )
+    )
+    second = run(instance, root, minute=1)
+    assert second.status == "succeeded", second.terminal
+    activate(instance, second)
+    assert live_claim_values(instance, imports_pred) == {"jinja2", "werkzeug"}
+
+    # Run 3: empty list [] retires all remaining members cleanly.
+    (root / "data/doc.json").write_text(
+        json.dumps({"count": 1, "entries": [{"id": "CVE-2026-0001", "import_names": []}]})
+    )
+    third = run(instance, root, minute=2)
+    assert third.status == "succeeded", third.terminal
+    activate(instance, third)
+    assert live_claim_values(instance, imports_pred) == set()
+
+
+def test_cardinality_many_mirror_absence_preserves_subject_filtered_out_of_for_each(
+    tmp_path: Path,
+) -> None:
+    """Filtering subject B out of for_each must NOT retire B's still-present list claims."""
+    import json
+
+    from cruxible_client.contracts.policies import ClaimResolutionPolicy
+    from tests.test_pilot.support import _watched
+
+    def live_claims_by_subject(inst: Any, predicate: str) -> dict[str, set[Any]]:
+        tree = inst.tree_at(inst.accepted_coordinate().git_oid)
+        out: dict[str, set[Any]] = {}
+        for path, raw_bytes in tree.items():
+            if not path.startswith("claims/"):
+                continue
+            claim = parse_claim(raw_bytes, path=path)
+            if claim.statement.predicate == predicate and claim.lifecycle.state == "live":
+                out.setdefault(claim.statement.subject.artifact_path, set()).add(
+                    claim.statement.object.value
+                )
+        return out
+
+    imports_pred = KIND + ".import_names"
+    imports_ct = claim_type(
+        imports_pred,
+        "string{max_len: 128}",
+        cardinality="many",
+        resolution_policy=ClaimResolutionPolicy(
+            cardinality="many", eligible_verdicts=("supported",), selector="all"
+        ),
+    )
+    row_contract = Contract.model_validate(
+        {
+            "name": "test.many-filter.row",
+            "version": 1,
+            "fields": {
+                "status": "enum[open, closed]?",
+                "import_names": "list<string{max_len: 128}>{max_items: 100}?",
+            },
+        }
+    )
+    instance, root = claims_world(
+        tmp_path,
+        {
+            "count": 2,
+            "entries": [
+                {
+                    "id": "CVE-2026-0001",
+                    "status": "open",
+                    "import_names": ["alpha", "beta"],
+                },
+                {
+                    "id": "CVE-2026-0002",
+                    "status": "open",
+                    "import_names": ["gamma", "delta"],
+                },
+            ],
+        },
+        types=(claim_type(), imports_ct),
+        rows=row_contract,
+    )
+    _watched(instance)
+    raw = claims_spec(
+        mappings=[{"type": imports_pred, "value": "$item.fields.import_names"}]
+    ).model_dump(mode="python", by_alias=True)
+    raw["steps"][-2]["records"] = "entries_counted"
+    extract_step = raw["steps"][-2]
+    claims_step = raw["steps"][-1]
+    filter_step = {
+        "transform": "only_open",
+        "kind": "filter",
+        "spec": {
+            "input": {"$ref": "step", "step": extract_step["extract"], "path": ["records"]},
+            "where": {
+                "op": "eq",
+                "left": {"$ref": "item", "path": ["fields", "status"]},
+                "right": {"literal": "open"},
+            },
+        },
+    }
+    claims_step["for_each"] = {"$ref": "step", "step": "only_open", "path": ["records"]}
+    claims_step["claims"][0]["when_absent"] = "mirror"
+    claims_step["expect"] = {"$ref": "step", "step": "watched", "path": ["rows"]}
+    raw["steps"].insert(-1, filter_step)
+    raw["steps"].insert(0, {"read": "watched", "query": "security.watched-vulnerabilities"})
+    install(instance, procedure_spec(base=raw))
+
+    # Run 1: both A and B have status="open", seeding both subjects' lists.
+    first = run(instance, root)
+    assert first.status == "succeeded", first.terminal
+    activate(instance, first)
+    seeded = live_claims_by_subject(instance, imports_pred)
+    subj_a = next(k for k in seeded if "0001" in k)
+    subj_b = next(k for k in seeded if "0002" in k)
+    assert seeded[subj_a] == {"alpha", "beta"}
+    assert seeded[subj_b] == {"gamma", "delta"}
+
+    # Run 2: A stays "open" and shrinks to ["alpha"]; B becomes "closed" so it is filtered
+    # out of for_each, while its full enumeration still lists ["gamma", "delta"].
+    (root / "data/doc.json").write_text(
+        json.dumps(
+            {
+                "count": 2,
+                "entries": [
+                    {"id": "CVE-2026-0001", "status": "open", "import_names": ["alpha"]},
+                    {
+                        "id": "CVE-2026-0002",
+                        "status": "closed",
+                        "import_names": ["gamma", "delta"],
+                    },
+                ],
+            }
+        )
+    )
+    second = run(instance, root, minute=1)
+    assert second.status == "succeeded", second.terminal
+    activate(instance, second)
+    after = live_claims_by_subject(instance, imports_pred)
+    assert after[subj_a] == {"alpha"}
+    assert after[subj_b] == {"gamma", "delta"}

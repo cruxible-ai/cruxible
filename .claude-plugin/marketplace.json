@@ -7,7 +7,7 @@
   "plugins": [
     {
       "name": "cruxible",
-      "version": "0.6.5",
+      "version": "0.7.0",
       "description": "Local-first, Git-backed state engine for AI agents: cited claims, drift flags, Python pipelines.",
       "source": "./plugins/cruxible"
     }

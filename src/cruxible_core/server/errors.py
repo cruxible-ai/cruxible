@@ -211,6 +211,10 @@ def _status_for_error(exc: CoreError) -> int:
         return 500
     if isinstance(exc, ProposalEvaluationIntegrityError | FloorAdmissionMisuse):
         return 500
+    # ProposalStale (and ProposalReadmitRefused) subclass ProposalAdmissionError;
+    # check them before the 400 ProposalAdmissionError branch so stale conflicts return 409.
+    if isinstance(exc, ProposalStale):
+        return 409
     if isinstance(
         exc,
         (
@@ -254,7 +258,6 @@ def _status_for_error(exc: CoreError) -> int:
             ProposalIntegrityError,
             ReviewOperationalConcurrentChangeError,
             ProposalSelectorAmbiguousError,
-            ProposalStale,
         ),
     ):
         return 409
@@ -331,6 +334,9 @@ def error_to_response(exc: CoreError) -> tuple[int, ErrorResponse]:
             context["recompile_reason"] = exc.reason
         if exc.detail is not None:
             context["detail"] = exc.detail
+        required_sources = getattr(exc, "required_workspace_sources", ())
+        if required_sources:
+            context["required_workspace_sources"] = list(required_sources)
     if isinstance(exc, ProposalReadmitNotStale):
         context["proposal_id"] = exc.proposal_id
         context["status"] = exc.status

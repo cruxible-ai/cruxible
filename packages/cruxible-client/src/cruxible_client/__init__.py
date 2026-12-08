@@ -1,303 +1,96 @@
 """Client package for talking to a governed Cruxible daemon.
 
-Start with ``cx = Cruxible.connect()``, then read: ``cx.orient()`` maps
-accepted state, ``cx.query(kind, ...)`` answers questions over it, ``cx.get(ref)``
-opens one thing, and the exported floor (``.cruxible/floor/current/``) is
-greppable. ``cx.world().describe()`` names every verb and the vocabulary;
-``cx.next(...)`` says what needs attention.
+Start with ``cx = Cruxible.connect()`` and plain typed ``Subject`` subclasses
+(generated into ``.cruxible/schema.py`` by ``cruxible stub`` or defined inline).
+Write atomically with ``with cx.tx(because=...) as tx:`` (``tx.schema``,
+``tx.put``, ``tx.update``, ``tx.retire``, ``tx.rebind``, ``tx.stage``), attach
+evidence with ``cite(...)``, read plain values with ``cx.get(Model, id)`` and
+``cx.list(Model)``, and build deterministic automation with ``cx.pipeline(...)``.
+Low-level authoring, DAG, source, signing, and contract APIs live under
+``cruxible_client.advanced``.
 """
 
 from __future__ import annotations
 
+import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from cruxible_client.authoring.approval import ApprovalReviewMismatch, ReviewedProposal
-    from cruxible_client.authoring.attestations import (
-        ClaimAttestationSigner,
-        LocalEd25519ClaimAttestationSigner,
+    from cruxible_client import advanced, contracts, errors
+    from cruxible_client.authoring.cite import CitationSpec, cite
+    from cruxible_client.authoring.schema import (
+        ContendedClaimError,
+        Field,
+        Ref,
+        SchemaDefinitionError,
+        Subject,
+        ref,
     )
-    from cruxible_client.authoring.compact_query import CompactQuery, QueryNameError, QueryResult
-    from cruxible_client.authoring.sdk import Cruxible, Prediction, PredictionSettlement
-    from cruxible_client.authoring.sdk_types import (
-        AbsentSubject,
-        AccessProfile,
-        ActivationPolicy,
-        CapabilityNotServed,
-        CaptureRef,
-        CaptureView,
-        Cardinality,
-        ClaimRef,
-        ClaimRole,
-        ClaimRoleNotPermittedError,
-        ClaimTypeRef,
-        ClaimValueError,
-        Disposition,
-        Duration,
-        EffectivePeriod,
-        ExactContent,
-        ExactContentTypeError,
-        LiteralValue,
-        LiteralValueTypeError,
-        PendingClaimTypeRef,
-        PendingSubjectRef,
-        ProcedureRef,
-        QueryRef,
-        ReferentSensitivity,
-        SourceRef,
-        SubjectRef,
-        TypedRef,
-        WholeValueUnavailable,
-    )
-    from cruxible_client.authoring.signing import ApprovalSigner, LocalEd25519ApprovalSigner
-    from cruxible_client.authoring.workspace import (
-        WorkspaceError,
-        observe_next_workspace,
-    )
-    from cruxible_client.authoring.world import (
-        KindNamespace,
-        World,
-        WorldClaimType,
-        WorldStructureError,
-        WorldSubject,
-    )
-    from cruxible_client.contracts.artifacts import (
-        ArtifactIdentity,
-        ArtifactLifecycle,
-        ArtifactPin,
-    )
-    from cruxible_client.contracts.captures import CanonicalDuration
-    from cruxible_client.contracts.policies import (
-        ClaimAdmissionPolicy,
-        ClaimResolutionPolicy,
-    )
-    from cruxible_client.contracts.procedures.models import (
-        ProcedureBudget,
-        ProcedureDefinition,
-        ProcedureHardCaps,
-        ProcedureSlot,
-        ProjectNode,
-        ReadNode,
-        TransformNode,
-    )
-    from cruxible_client.contracts.read_values import (
-        ShownObject,
-        TruncatedText,
-    )
-    from cruxible_client.contracts.write import (
-        CaptureEvidence,
-        ContractEvidence,
-        Evidence,
-        FileEvidence,
-        NoneValue,
-        SectionEvidence,
-        SelfEvidence,
-        SlotRef,
-    )
+    from cruxible_client.authoring.sdk import Cruxible
+    from cruxible_client.authoring.tx import Tx, TxReceipt, TxRefusalError, TxStatus
+    from cruxible_client.contracts.gate_outcome import GateOutcome
     from cruxible_client.transport.http import CruxibleClient
 
+_PRIMARY_EXPORTS: dict[str, tuple[str, str]] = {
+    "CitationSpec": ("cruxible_client.authoring.cite", "CitationSpec"),
+    "ContendedClaimError": ("cruxible_client.authoring.schema", "ContendedClaimError"),
+    "Cruxible": ("cruxible_client.authoring.sdk", "Cruxible"),
+    "CruxibleClient": ("cruxible_client.transport.http", "CruxibleClient"),
+    "Field": ("cruxible_client.authoring.schema", "Field"),
+    "GateOutcome": ("cruxible_client.contracts.gate_outcome", "GateOutcome"),
+    "Ref": ("cruxible_client.authoring.schema", "Ref"),
+    "SchemaDefinitionError": ("cruxible_client.authoring.schema", "SchemaDefinitionError"),
+    "Subject": ("cruxible_client.authoring.schema", "Subject"),
+    "Tx": ("cruxible_client.authoring.tx", "Tx"),
+    "TxReceipt": ("cruxible_client.authoring.tx", "TxReceipt"),
+    "TxRefusalError": ("cruxible_client.authoring.tx", "TxRefusalError"),
+    "TxStatus": ("cruxible_client.authoring.tx", "TxStatus"),
+    "cite": ("cruxible_client.authoring.cite", "cite"),
+    "ref": ("cruxible_client.authoring.schema", "ref"),
+}
+
+_SUBMODULES = frozenset({"advanced", "contracts", "errors"})
 
 __all__ = [
-    "ApprovalReviewMismatch",
-    "ReviewedProposal",
-    "ApprovalSigner",
-    "LocalEd25519ApprovalSigner",
-    "AbsentSubject",
-    "AccessProfile",
-    "ActivationPolicy",
-    "ArtifactIdentity",
-    "ArtifactLifecycle",
-    "ArtifactPin",
-    "CapabilityNotServed",
-    "Cardinality",
-    "CompactQuery",
-    "CaptureRef",
-    "CaptureView",
-    "ClaimAdmissionPolicy",
-    "ClaimAttestationSigner",
-    "ClaimRef",
-    "ClaimRole",
-    "ClaimTypeRef",
-    "ClaimResolutionPolicy",
-    "CruxibleClient",
-    "Disposition",
-    "Duration",
-    "CanonicalDuration",
-    "EffectivePeriod",
-    "ExactContent",
-    "ClaimRoleNotPermittedError",
-    "ExactContentTypeError",
-    "KindNamespace",
-    "ClaimValueError",
-    "LiteralValue",
-    "LiteralValueTypeError",
-    "LocalEd25519ClaimAttestationSigner",
-    "PendingClaimTypeRef",
-    "PendingSubjectRef",
+    "CitationSpec",
+    "ContendedClaimError",
     "Cruxible",
-    "Prediction",
-    "PredictionSettlement",
-    "WorkspaceError",
-    "observe_next_workspace",
-    "ProcedureRef",
-    "ProcedureBudget",
-    "ProcedureDefinition",
-    "ProcedureHardCaps",
-    "ProcedureSlot",
-    "ProjectNode",
-    "QueryNameError",
-    "QueryRef",
-    "QueryResult",
-    "ReferentSensitivity",
-    "CaptureEvidence",
-    "ContractEvidence",
-    "Evidence",
-    "FileEvidence",
-    "NoneValue",
-    "SectionEvidence",
-    "SelfEvidence",
-    "SlotRef",
-    "SourceRef",
-    "ReadNode",
-    "SubjectRef",
-    "TypedRef",
-    "TransformNode",
-    "World",
-    "WorldClaimType",
-    "WorldStructureError",
-    "WorldSubject",
-    "ShownObject",
-    "TruncatedText",
-    "WholeValueUnavailable",
+    "CruxibleClient",
+    "Field",
+    "GateOutcome",
+    "Ref",
+    "SchemaDefinitionError",
+    "Subject",
+    "Tx",
+    "TxReceipt",
+    "TxRefusalError",
+    "TxStatus",
+    "advanced",
+    "cite",
+    "contracts",
+    "errors",
+    "ref",
 ]
 
-__version__ = "0.6.5"
+__version__ = "0.7.0"
 
 
 def __dir__() -> list[str]:
-    """Every public name, though most load only on first use.
+    """Primary public names; low-level APIs live in ``cruxible_client.advanced``.
 
-    Next: ``Cruxible.connect(...)`` to open a connection, then ``cx.orient()``.
+    Next: ``Cruxible.connect(...)`` to open a connection, then ``cx.tx(...)`` or ``cx.get(...)``.
     """
 
     return sorted({*__all__, "__version__"})
 
 
 def __getattr__(name: str) -> Any:
-    """Load public adapters only when requested."""
-    if name in {"ApprovalReviewMismatch", "ReviewedProposal"}:
-        from cruxible_client.authoring import approval
-
-        return getattr(approval, name)
-    if name in {"ApprovalSigner", "LocalEd25519ApprovalSigner"}:
-        from cruxible_client.authoring import signing
-
-        return getattr(signing, name)
-    if name == "CruxibleClient":
-        from cruxible_client.transport.http import CruxibleClient
-
-        return CruxibleClient
-    if name in {"Cruxible", "Prediction", "PredictionSettlement"}:
-        from cruxible_client.authoring import sdk
-
-        return getattr(sdk, name)
-    if name in {"CompactQuery", "QueryNameError", "QueryResult"}:
-        from cruxible_client.authoring import compact_query
-
-        return getattr(compact_query, name)
-    if name in {"ClaimAttestationSigner", "LocalEd25519ClaimAttestationSigner"}:
-        from cruxible_client.authoring import attestations
-
-        return getattr(attestations, name)
-    if name in {
-        "AbsentSubject",
-        "AccessProfile",
-        "ActivationPolicy",
-        "CapabilityNotServed",
-        "Cardinality",
-        "CaptureRef",
-        "CaptureView",
-        "ClaimRef",
-        "ClaimRole",
-        "ClaimTypeRef",
-        "Disposition",
-        "Duration",
-        "EffectivePeriod",
-        "ExactContent",
-        "ClaimRoleNotPermittedError",
-        "ExactContentTypeError",
-        "ClaimValueError",
-        "LiteralValue",
-        "LiteralValueTypeError",
-        "PendingClaimTypeRef",
-        "PendingSubjectRef",
-        "ProcedureRef",
-        "QueryRef",
-        "ReferentSensitivity",
-        "SourceRef",
-        "SubjectRef",
-        "TypedRef",
-        "WholeValueUnavailable",
-    }:
-        from cruxible_client.authoring import sdk_types
-
-        return getattr(sdk_types, name)
-    if name in {"ShownObject", "TruncatedText"}:
-        from cruxible_client.contracts import read_values
-
-        return getattr(read_values, name)
-    if name in {
-        "CaptureEvidence",
-        "ContractEvidence",
-        "Evidence",
-        "FileEvidence",
-        "NoneValue",
-        "SectionEvidence",
-        "SelfEvidence",
-        "SlotRef",
-    }:
-        from cruxible_client.contracts import write
-
-        return getattr(write, name)
-    if name in {
-        "KindNamespace",
-        "World",
-        "WorldClaimType",
-        "WorldStructureError",
-        "WorldSubject",
-    }:
-        from cruxible_client.authoring import world
-
-        return getattr(world, name)
-    if name in {"ArtifactIdentity", "ArtifactLifecycle", "ArtifactPin"}:
-        from cruxible_client.contracts import artifacts as artifact_models
-
-        return getattr(artifact_models, name)
-    if name == "CanonicalDuration":
-        from cruxible_client.contracts import captures
-
-        return captures.CanonicalDuration
-    if name in {"ClaimAdmissionPolicy", "ClaimResolutionPolicy"}:
-        from cruxible_client.contracts import policies
-
-        return getattr(policies, name)
-    if name in {
-        "ProcedureBudget",
-        "ProcedureDefinition",
-        "ProcedureHardCaps",
-        "ProcedureSlot",
-        "ProjectNode",
-        "ReadNode",
-        "TransformNode",
-    }:
-        from cruxible_client.contracts.procedures import models
-
-        return getattr(models, name)
-    if name in {
-        "WorkspaceError",
-        "observe_next_workspace",
-    }:
-        from cruxible_client.authoring import workspace
-
-        return getattr(workspace, name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    """Load primary public symbols lazily on first access."""
+    if name in _SUBMODULES:
+        return importlib.import_module(f"cruxible_client.{name}")
+    target = _PRIMARY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    module = importlib.import_module(module_name)
+    return getattr(module, attr_name)

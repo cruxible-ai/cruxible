@@ -24,7 +24,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import Literal
 
-from cruxible_client import ClaimRef, ClaimRole, ClaimTypeRef, Cruxible, Disposition, SubjectRef
+from cruxible_client import Cruxible
+from cruxible_client.advanced import ClaimRef, ClaimRole, ClaimTypeRef, Disposition, SubjectRef
 from cruxible_client.authoring.sdk import ChangeSetDraft, ClaimView
 
 Field = Literal["rule", "rationale"]

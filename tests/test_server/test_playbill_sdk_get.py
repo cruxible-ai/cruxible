@@ -97,9 +97,11 @@ def test_get_resolves_strings_and_typed_refs_directly(
             "SELECT identity FROM claims WHERE subject_path LIKE '%wi-42%' "
             "AND predicate NOT LIKE '%.slug'"
         ).fetchall()
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
     claim_id = str(row[0]).removeprefix("Claim:")
     card = pb.get(claim_id[:12])
-    assert card.kind is RefKind.CLAIM and card.identity == claim_id
+    assert card.kind is RefKind.CLAIM and card.identity == short_claim_id(claim_id)
     assert isinstance(card.value, ClaimView)
     assert (card.value.value, card.value.verdict) == ("ready", "supported")
     assert isinstance(card.ref, ClaimRef)
@@ -435,15 +437,15 @@ def test_the_compact_coordinate_passes_back_as_at_on_every_surface(
     prefix = ["--server-url", "http://testserver", "--instance-id", instance_id]
     as_json = CliRunner().invoke(cli, [*prefix, "get", ref, "--at", compact, "--json"])
     assert as_json.exit_code == 0, as_json.output
-    assert json.loads(as_json.output)["coordinate"]["git_oid"] == compact
+    assert json.loads(as_json.stdout)["coordinate"]["git_oid"] == compact
     queried_cli = CliRunner().invoke(
         cli, [*prefix, "query", "ClaimType", "--at", compact, "--json"]
     )
     assert queried_cli.exit_code == 0, queried_cli.output
-    assert json.loads(queried_cli.output)["receipt"]["coordinate"]["git_oid"] == earlier.oid
+    assert json.loads(queried_cli.stdout)["receipt"]["coordinate"]["git_oid"] == earlier.oid
     oriented_cli = CliRunner().invoke(cli, [*prefix, "orient", "--at", compact, "--json"])
     assert oriented_cli.exit_code == 0, oriented_cli.output
-    assert json.loads(oriented_cli.output)["generation"] == earlier.sequence
+    assert json.loads(oriented_cli.stdout)["generation"] == earlier.sequence
 
 
 def test_world_reads_values_subjects_and_vocabulary_through_the_read_verbs(
@@ -463,18 +465,15 @@ def test_world_reads_values_subjects_and_vocabulary_through_the_read_verbs(
     )
     pb = _sdk(client, instance_id, tmp_path)
 
-    world = pb.world()
-    assert PREDICATE in world.predicates
-    assert world.kind("project.work_item").subject_ids == ("wi-42", "wi-43")
+    predicates = {item.predicate for item in pb.orient(section="claim_types").claim_types or ()}
+    assert PREDICATE in predicates
+    rows = pb.query("project.work_item", order_by=("subject_id",)).rows
+    assert tuple(row["subject_id"] for row in rows) == ("wi-42", "wi-43")
 
-    values = world.values(subjects=["project.work_item/wi-42"], predicates=[PREDICATE])
-    (value,) = values
-    assert (value.subject, value.predicate, value.value) == (
-        "project.work_item/wi-42",
-        PREDICATE,
-        "ready",
-    )
-    assert value.status == "accepted" and value.claim.startswith("CLM-")
+    card = pb.get("project.work_item/wi-42")
+    (value,) = card.claims(PREDICATE)
+    assert (value.predicate, value.value) == (PREDICATE, "ready")
+    assert value.claim.startswith("CLM-")
 
     head = pb.refresh()
     assert head.coordinate.git_oid == pb.coordinate.git_oid

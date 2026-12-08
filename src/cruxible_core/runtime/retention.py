@@ -15,7 +15,7 @@ from dataclasses import dataclass
 class RetentionSettings:
     """The one retention setting: projection generations and raw-receipt days."""
 
-    generations: int = 64
+    generations: int = 8
     days: int = 14
 
     def __post_init__(self) -> None:

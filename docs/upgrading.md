@@ -205,6 +205,25 @@ compiler, so reads and proofs at them are unchanged. The instance descriptor
 keeps its genesis compiler; inspection reports the active compiler from
 accepted history.
 
+## Compilers in 0.7.0
+
+This release writes compiler revision 75 (`provider-credentials`) at genesis.
+Revision 75 admits Provider builds that declare operation secret slots
+(`cruxible-provider-v7`, only on `external_read` and `external_mutation`
+operations; pure operations refuse secret slots) and Lines that bind those
+slots to logical local custody references (`cruxible-line-v9`). Secret-free
+builds and Lines remain `cruxible-provider-v6` and `cruxible-line-v8` with
+unchanged digests.
+
+It also serves revisions 73 (`retiring-query-traversal`, 0.5.x) and 74
+(`based-on-observation-carry`, 0.6.x), with one-way upgrade edges
+`73 -> 74`, `73 -> 75`, and `74 -> 75`. Existing 0.5.x and 0.6.x instances keep
+working under their recorded compiler revision until `cruxible compiler upgrade`
+adopts revision 75. Adding a new secret slot to an operation during a
+`provider move` demotes carried `settle` Mandates (`secrets_widened`), while
+rotating credential epochs in local custody (`cruxible secret set REALM/NAME`)
+never touches governed Lines or Mandates.
+
 ## Compilers in 0.6.0
 
 This release writes compiler revision 74 (`based-on-observation-carry`) at

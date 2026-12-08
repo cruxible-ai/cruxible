@@ -83,12 +83,21 @@ def load_file_catalog(
     for path in (portable_path, local_path):
         if path is not None and path.name in {"sources.yaml", "sources.local.yaml"}:
             raise FileCatalogRenameRequired((path,))
-    portable = FileCatalog.model_validate(yaml.safe_load(portable_path.read_bytes()))
-    local = (
-        None
-        if local_path is None
-        else FileCatalog.model_validate(yaml.safe_load(local_path.read_bytes()))
-    )
+    raw_portable = yaml.safe_load(portable_path.read_bytes())
+    local: FileCatalog | None = None
+    if local_path is not None:
+        raw_local = yaml.safe_load(local_path.read_bytes())
+        if not (
+            isinstance(raw_local, dict)
+            and "root_aliases" in raw_local
+            and "catalog_kind" not in raw_local
+        ):
+            local = FileCatalog.model_validate(raw_local)
+    if isinstance(raw_portable, dict) and raw_portable.get("format") == "cruxible-sources-v1":
+        from cruxible_client.authoring.source_file import source_file_to_file_catalog
+
+        return source_file_to_file_catalog(portable_path, local=local)
+    portable = FileCatalog.model_validate(raw_portable)
     return merge_file_catalogs(portable, local)
 
 
@@ -139,6 +148,7 @@ FileCatalogEditRefusal = Literal[
     "catalog_ambiguous",
     "path_outside_workspace",
     "path_not_a_file",
+    "protected_path",
 ]
 
 
@@ -256,9 +266,16 @@ def _workspace_locator(root: Path, path: Path) -> str:
             f"{path} is outside the workspace {root}; a portable catalog names "
             "workspace-relative files only",
         )
+    rel = resolved.relative_to(root)
+    if any(part.casefold() in {".cruxible", ".git"} for part in rel.parts):
+        raise FileCatalogEditError(
+            "protected_path",
+            f"{rel.as_posix()} targets a protected directory; choose a workspace file "
+            "outside .cruxible and .git",
+        )
     if not resolved.is_file():
         raise FileCatalogEditError("path_not_a_file", f"{path} is not a regular file")
-    return resolved.relative_to(root).as_posix()
+    return rel.as_posix()
 
 
 #: A catalog name, as ``FileCatalogEntry.name`` takes it.
@@ -633,20 +650,24 @@ class WorkspaceCatalog:
 
 
 def catalog_step(
-    surface: Literal["cli", "mcp", "sdk"], verb: Literal["add", "remove"], *operands: str
+    surface: Literal["cli", "mcp", "sdk"],
+    verb: Literal["add", "remove", "ingest", "export", "plan", "apply"],
+    *operands: str,
 ) -> str:
-    """A file-catalog edit as the caller's own client runs it: a refusal's repair.
+    """A source-registry edit as the caller's own client runs it: a refusal's repair.
 
-    The SDK edits the catalog itself (``cx.files``). No MCP tool does, so an MCP
-    caller is told the command is the CLI's, as a rendered repair says of any
-    operation its client has no form for.
+    The SDK edits the governed source registry through ``cx.sources``. No MCP
+    tool does, so an MCP caller is told the command is the CLI's, as a rendered
+    repair says of any operation its client has no form for.
     """
 
     if surface == "sdk":
-        return f"cx.files.{verb}({', '.join(json.dumps(item) for item in operands)})"
-    line = f"cruxible files {verb} {shlex.join(operands)}"
+        args = ", ".join(json.dumps(item) for item in operands)
+        return f"cx.sources.{verb}({args})"
+    joined = shlex.join(operands)
+    line = f"cruxible source {verb}" + (f" {joined}" if joined else "")
     if surface == "mcp":
-        return f"{line}  (on the CLI; MCP has no tool that edits the file catalog)"
+        return f"{line}  (on the CLI; MCP has no tool that edits the source registry)"
     return line
 
 

@@ -5,50 +5,23 @@ description: Start from a Cruxible kit, install or upgrade it, and tailor its au
 
 # Start from a kit
 
-> Requires the `cruxible` CLI or MCP server (`uv tool install cruxible` or `pip install cruxible`).
+> Start with `cruxible orient`, `cruxible next`, and `.cruxible/floor/`. Author through the typed Python SDK (`cruxible python`, typed by `.cruxible/schema.py`). When you need exact syntax, grep the `Docs:` folder printed by `cruxible orient` with `rg` instead of dumping whole doc files.
 
-A kit is a starting point, not a schema to adopt: a seed of vocabulary,
-queries, Procedures with their provider packages, guidance Documents,
-reference pages and an automation template. Claims, principals, approval policy and local automation
-belong to the instance, which is the user's to grow. Read `cruxible orient`
-and `cruxible kit status` to see what exists. ClaimType descriptions explain
-each field's meaning; governed Documents linked by `guides` carry domain
-guidance. Build on those meanings rather than adding a parallel model.
+A kit is a starting seed of vocabulary, queries, Procedures, provider packages, guidance Documents, and an inert automation template; Claims, principals, and local automation belong to the instance.
 
-A registry version names a release; its digest identifies the bytes. `cruxible
-kit pull NAME:VERSION --out DIRECTORY` fetches and verifies without installing.
-`cruxible kit add REFERENCE` previews the change. Its guarded commit uses
-`--commit --at OID` with the preview's coordinate. Provider installation
-needs admin authority. A commit can land as several changes (one registration
-per missing provider, then definitions); a blocked or awaiting-providers
-result means earlier changes may be accepted but the definitions are not. A
-kit can require another kit (`requires`), usually the base kit every instance
-starts with; a missing requirement refuses with the command that adds it.
-Report its served repair.
+## 1. Inspect before adding
 
-The manifest's `automation_template` names inert local automation, not an
-assumed examples path. The `kit add` result carries its text
-(`automation_template_content`) whether the kit came from a directory or a
-registry: write it to a file in the workspace, tailor it and submit that file.
-Tailoring it is the normal path: adjust its sources,
-names, timing and grants, then submit and obtain review and approval from a
-separate agent session (its own principal); after acceptance, inspect
-`cruxible runbook preview <start>` and run `cruxible runbook run <start>` when
-authorized. A review stop leaves a proposal, not permission to approve it
-yourself. Enabling scheduled Lines is separate consent: `cruxible line enable
---runbook <start>` enables every Line the Runbook runs, one receipt line each.
-A template mandate's span `expires` (`"90d"`) counts from submission, so it
-needs no hand-edited dates. Facts copied from
-sources settle under a Line's Mandate; judgments always need review.
+- Run `cruxible orient` and check `.cruxible/floor/` and existing guidance Documents before adding parallel types.
+- Grep the `Docs:` folder (`kits.md`) when you need exact kit install or upgrade syntax.
 
-Installed kit definitions, Procedures and guidance Documents included, can be
-revised locally like any definition; new vocabulary can also go in a local
-namespace. An upgrade preview names your local edits and dependent
-definitions; the release's version replaces an edit unless you keep it. Keep or retire each one deliberately.
+## 2. Preview, install, and upgrade
 
-The bundled [kits reference](references/kits.md) explains manifests, releases,
-upgrades and kit automation. For proposal handling read
-[governance](references/governance-flow.md); for guarded edits read
-[concurrent edits](references/concurrent-edits.md). Kit adoption
-does not itself justify copying external data: apply the
-[copy-in rule](references/copy-in.md).
+- Preview kit adds and upgrades before committing so local edits and dependents are handled deliberately.
+- Installed kit definitions can be edited locally like any definition; keep or replace each local edit explicitly on upgrade.
+
+## 3. Tailor and run kit automation
+
+- A kit's automation template is inert until tailored (sources, names, timing, and bounded Mandate limits) and independently reviewed.
+- Obtain independent `reviewer` approval; never self-approve.
+- Preview before running, and enable scheduled execution separately. Facts settle under observation Mandates; judgments always need review.
+- Follow the [copy-in rule](references/copy-in.md), [guarded edits](references/concurrent-edits.md), and [governance](references/governance-flow.md).

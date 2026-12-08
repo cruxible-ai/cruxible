@@ -26,6 +26,7 @@ from cruxible_client.contracts.procedures.models import (
     ProcedureHardCaps,
     caps_budget,
 )
+from cruxible_client.contracts.provider_execution import ProviderSecretResolutionPlan
 from cruxible_client.contracts.provider_operations import LineBinding
 from cruxible_core.claims.enum_resolution import accepted_enum_resolver
 from cruxible_core.documents.workspace_file import WorkspaceFileReader
@@ -216,11 +217,22 @@ class ServedNestedProcedureRunner:
     #: keyed by capture output or ``<invoke node path>.<alias>.<field>``; a
     #: child runs its own capture outputs under the rules keyed by its path.
     acquisition: Mapping[str, LineAcquisitionRule] = field(default_factory=dict)
+    #: Pre-admitted secret plans for descendant slots, keyed by dotted binding
+    #: path from the root run, so child runs execute with the exact epochs the
+    #: root admission committed.
+    secret_plans: Mapping[str, ProviderSecretResolutionPlan] = field(default_factory=dict)
     #: The invoke node path of the Procedure this runner runs children for.
     prefix: str = ""
 
     def _child_prefix(self, node: InvokeNode) -> str:
         return self.prefix + node.node_id + "."
+
+    def _child_secret_plans(self, prefix: str) -> dict[str, ProviderSecretResolutionPlan]:
+        return {
+            path[len(prefix) :]: plan
+            for path, plan in self.secret_plans.items()
+            if path.startswith(prefix)
+        }
 
     def _accepted(self, pin: ArtifactPin, *, prefix: str) -> AcceptedProcedure:
         from cruxible_core.providers.operation_index import child_bindings
@@ -300,6 +312,7 @@ class ServedNestedProcedureRunner:
                     provider_runtime_operator=self.provider_runtime_operator,
                     budget=child_budget,
                     acquisition=child_acquisition(self.acquisition, child_prefix),
+                    pre_admitted_secret_plans=self._child_secret_plans(child_prefix),
                 )
                 if isinstance(plan, ProcedureRunStateV2):
                     raise ProcedureBoundaryRefused(
@@ -376,6 +389,7 @@ class ServedNestedProcedureRunner:
             effective_budget=budget,
             effective_caps=caps,
             acquisition=child_acquisition(self.acquisition, child_prefix),
+            pre_admitted_secret_plans=self._child_secret_plans(child_prefix),
         )
         if isinstance(planned, ProcedureRunStateV2):
             raise ProcedureBoundaryRefused(

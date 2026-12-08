@@ -37,6 +37,14 @@ from pathlib import Path
 from typing import Literal
 
 from cruxible_client.contracts.errors import ProjectionIntegrityError
+from cruxible_core.indexes.mvcc import (
+    compact_mvcc_retired_rows,
+    evict_mvcc_generation,
+    has_mvcc_database,
+    mvcc_generation_for_manifest_name,
+    released_mvcc_manifests,
+)
+from cruxible_core.indexes.projection import MVCCProjectionPiece
 from cruxible_core.indexes.sqlite import (
     ProjectionEvicted,
     held_here,
@@ -68,7 +76,11 @@ def retention_lock(directory: Path) -> Iterator[None]:
 
 
 def evict_projection(
-    directory: Path, manifest_name: str, *, freed: list[int] | None = None
+    directory: Path,
+    manifest_name: str,
+    *,
+    freed: list[int] | None = None,
+    mvcc_gen: int | None = None,
 ) -> bool | None:
     """Delete one manifest and its piece unless a reader holds it.
 
@@ -80,10 +92,30 @@ def evict_projection(
 
     manifest_path = directory / manifest_name
     if not manifest_path.exists():
+        if has_mvcc_database(directory):
+            orphaned_gen = (
+                mvcc_gen
+                if mvcc_gen is not None
+                else mvcc_generation_for_manifest_name(directory, manifest_name)
+            )
+            if orphaned_gen is not None:
+                outcome = evict_mvcc_generation(directory, manifest_name, 0, mvcc_gen=orphaned_gen)
+                if outcome == "evicted":
+                    return True
+                if outcome in ("waiting", "held_elsewhere"):
+                    return False
         return None
     try:
         manifest = load_projection_manifest(manifest_path)
     except ProjectionIntegrityError:
+        return None
+    first = manifest.pieces[0]
+    if isinstance(first, MVCCProjectionPiece):
+        outcome = evict_mvcc_generation(directory, manifest_name, 0, mvcc_gen=first.mvcc_gen)
+        if outcome == "evicted":
+            return True
+        if outcome in ("waiting", "held_elsewhere"):
+            return False
         return None
     held: list[int] = []
     pieces = [directory / piece.name for piece in manifest.pieces]
@@ -117,7 +149,12 @@ EvictionOutcome = Literal["evicted", "absent", "waiting", "held_elsewhere"]
 
 
 def evict_or_wait(
-    directory: Path, manifest_name: str, sequence: int, *, freed: list[int] | None = None
+    directory: Path,
+    manifest_name: str,
+    sequence: int,
+    *,
+    freed: list[int] | None = None,
+    mvcc_gen: int | None = None,
 ) -> EvictionOutcome:
     """Evict one manifest and its piece, or say what it waits for.
 
@@ -127,14 +164,39 @@ def evict_or_wait(
     ``retention_lock``. ``freed`` receives the byte size of each piece deleted.
     """
 
-    outcome = evict_projection(directory, manifest_name, freed=freed)
+    manifest_path = directory / manifest_name
+    if manifest_path.exists():
+        try:
+            manifest = load_projection_manifest(manifest_path)
+        except ProjectionIntegrityError:
+            manifest = None
+        if manifest is not None and isinstance(manifest.pieces[0], MVCCProjectionPiece):
+            try:
+                manifest_size = manifest_path.stat().st_size
+            except OSError:
+                manifest_size = 0
+            mvcc_outcome = evict_mvcc_generation(
+                directory, manifest_name, sequence, mvcc_gen=manifest.pieces[0].mvcc_gen
+            )
+            if mvcc_outcome == "evicted" and freed is not None and manifest_size > 0:
+                freed.append(manifest_size)
+            return mvcc_outcome
+    elif has_mvcc_database(directory):
+        orphaned_gen = (
+            mvcc_gen
+            if mvcc_gen is not None
+            else mvcc_generation_for_manifest_name(directory, manifest_name)
+        )
+        if orphaned_gen is not None:
+            return evict_mvcc_generation(directory, manifest_name, sequence, mvcc_gen=orphaned_gen)
+    outcome = evict_projection(directory, manifest_name, freed=freed, mvcc_gen=mvcc_gen)
     if outcome is False:
         with held_here(directory / manifest_name, sequence) as here:
             if here:
                 return "waiting"
             # No hold here can come or go now: one released just before the
             # registry was read is evicted, and one still held is elsewhere.
-            outcome = evict_projection(directory, manifest_name, freed=freed)
+            outcome = evict_projection(directory, manifest_name, freed=freed, mvcc_gen=mvcc_gen)
         if outcome is False:
             return "held_elsewhere"
     return "evicted" if outcome else "absent"
@@ -144,10 +206,12 @@ __all__ = [
     "RETENTION_LOCK",
     "EvictionOutcome",
     "ProjectionEvicted",
+    "compact_mvcc_retired_rows",
     "evict_or_wait",
     "evict_projection",
     "held_here",
     "lock_piece_shared",
+    "released_mvcc_manifests",
     "released_pieces",
     "retention_lock",
 ]

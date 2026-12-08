@@ -12,14 +12,16 @@ Literal indexes carry exactly the scalar columns already projected.
 
 SCHEMA_SQL = """
 CREATE INDEX subjects_by_kind_id ON subjects(subject_kind,subject_id,path);
-CREATE INDEX subjects_by_kind_path ON subjects(subject_kind,path);
 CREATE INDEX subjects_by_kind_lifecycle_path ON subjects(subject_kind,lifecycle,path);
 CREATE INDEX claims_by_literal_text
-    ON claims(predicate,literal_type,literal_text,lifecycle,subject_path);
+    ON claims(predicate,literal_type,literal_text,lifecycle,subject_path)
+    WHERE literal_text IS NOT NULL;
 CREATE INDEX claims_by_literal_integer
-    ON claims(predicate,literal_type,literal_integer_text,lifecycle,subject_path);
+    ON claims(predicate,literal_type,literal_integer_text,lifecycle,subject_path)
+    WHERE literal_integer_text IS NOT NULL;
 CREATE INDEX claims_by_literal_boolean
-    ON claims(predicate,literal_type,literal_boolean,lifecycle,subject_path);
+    ON claims(predicate,literal_type,literal_boolean,lifecycle,subject_path)
+    WHERE literal_boolean IS NOT NULL;
 CREATE TABLE query_subject_counts (
     subject_kind TEXT NOT NULL, lifecycle TEXT NOT NULL,
     amount INTEGER NOT NULL CHECK(amount >= 0),

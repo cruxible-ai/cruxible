@@ -89,10 +89,14 @@ def test_subject_counts_read_the_maintained_counters(instance: PlaybillInstance)
 
 
 def test_subject_counts_are_key_reads_of_the_counter_table(instance: PlaybillInstance) -> None:
-    assert _plan(instance, LIVE_SUBJECT_COUNTS_SQL) == ["SCAN query_subject_counts"]
-    assert _plan(instance, LIVE_SUBJECT_COUNT_SQL, (KIND,)) == [
-        "SEARCH query_subject_counts USING PRIMARY KEY (subject_kind=? AND lifecycle=?)"
-    ]
+    assert _plan(instance, LIVE_SUBJECT_COUNTS_SQL) in (
+        ["SCAN query_subject_counts"],
+        ["SCAN t"],
+    )
+    assert _plan(instance, LIVE_SUBJECT_COUNT_SQL, (KIND,)) in (
+        ["SEARCH query_subject_counts USING PRIMARY KEY (subject_kind=? AND lifecycle=?)"],
+        ["SEARCH t USING PRIMARY KEY (subject_kind=? AND lifecycle=?)"],
+    )
 
 
 # -- K5: contention policy, format, revision and path on ClaimType reads ----------------
@@ -276,7 +280,9 @@ def test_the_pins_section_seeks_definition_rows_only(tmp_path: Path) -> None:
     assert prefixes == sorted(prefixes)
     for kind in ORIENT_PIN_SOURCE_KINDS:
         plan = _plan(instance, pins_sql(kind), (f"{kind}:", -1, f"{kind};", 5))
-        assert plan[0].startswith("SEARCH p USING INDEX sqlite_autoindex_pins_1"), plan
+        assert plan[0].startswith(
+            ("SEARCH p USING INDEX sqlite_autoindex_pins_1", "SEARCH t USING PRIMARY KEY")
+        ), plan
         assert not any(line.startswith("SCAN") for line in plan), plan
     title = f"ClaimType:{KIND}.title"
     coordinate = instance.accepted_coordinate()
@@ -474,13 +480,18 @@ def test_the_predicate_counters_are_key_seeks(instance: PlaybillInstance) -> Non
         PREDICATE_COUNTS_SQL,
     )
 
-    assert _plan(instance, KIND_PREDICATE_COUNTS_SQL, (KIND,)) == [
-        "SEARCH predicate_counts USING PRIMARY KEY (subject_kind=?)"
-    ]
+    assert _plan(instance, KIND_PREDICATE_COUNTS_SQL, (KIND,)) in (
+        ["SEARCH predicate_counts USING PRIMARY KEY (subject_kind=?)"],
+        ["SEARCH t USING PRIMARY KEY (subject_kind=?)"],
+    )
     (plan,) = _plan(instance, PREDICATE_COUNTS_SQL, (f"{KIND}.title",))
-    assert plan.startswith("SEARCH predicate_counts USING ") and plan.endswith(
-        "INDEX predicate_counts_by_predicate (predicate=?)"
+    assert plan.startswith(("SEARCH predicate_counts USING ", "SEARCH t USING ")) and plan.endswith(
+        (
+            "INDEX predicate_counts_by_predicate (predicate=?)",
+            "INDEX _mvcc_predicate_counts_by_predicate (predicate=?)",
+        )
     ), plan
-    assert _plan(instance, CAPTURE_COUNT_SQL) == [
-        "SEARCH capture_count USING INTEGER PRIMARY KEY (rowid=?)"
-    ]
+    assert _plan(instance, CAPTURE_COUNT_SQL) in (
+        ["SEARCH capture_count USING INTEGER PRIMARY KEY (rowid=?)"],
+        ["SEARCH t USING INDEX _mvcc_capture_count_live (singleton=?)"],
+    )

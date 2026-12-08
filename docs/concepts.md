@@ -303,14 +303,18 @@ evidence is one or more of:
   example a supplier API response that a Procedure fetched (`--capture CAP-…`,
   or `--evidence-contract` for the newest one about the Subject).
 
-Which citation fits depends on what the judgment rests on. A quoted code line
-(`--evidence-file PATH#TEXT`) detects edits to *that exact passage* (surfacing
-`citation_drifted` when the line changes), so it is useful for pointing
-reviewers at a specific call site, but it cannot catch a semantic change
-elsewhere in the codebase, such as a new caller added in another file. Where an
-automated check exists (such as a scanner or static analyzer), cite its Capture
-too so the evidence moves whenever the check's answer does. Prose keeps quote
-and `--section` citations.
+Use a code quote (`FileEvidence`) or a heading citation (`SectionEvidence`)
+for a specific call site, configuration value, or documented ruling. It
+tracks the exact cited bytes and surfaces `citation_drifted` when they
+change. A new caller in an uncited file leaves the citation intact.
+
+To claim “no callers anywhere in `src/`,” cite a Capture of a completed scan
+with the scope, query or tool, and `matches: []`. That is verified absence
+within that scope. An unrun, failed, or incomplete scan leaves the answer
+unknown. On a rerun, a newly recorded match can reopen the Claim through a
+Capture-backed contradiction in `next`. Changes outside cited passages and
+scanned scopes can go unnoticed. See the [starter CaptureContract and review
+flow](evidence-and-admission.md#scope-backed-scans-for-negative-claims).
 
 A Capture's bytes are the document its producer returned, verbatim: the body an
 origin sent, the file read, the document a conversion produced, in whatever
@@ -341,18 +345,20 @@ prose to a Markdown file and record the Claims that rest on it:
 from cruxible_client import Cruxible
 
 with Cruxible.connect() as cx:
-    w = cx.world()
     note = cx.section(
         "docs/fitment.md",
         heading="bp-1142 front brake pads",
         under=("Fitment notes",),
         body="Acme catalog 2026, page 12: fits the 2019 Honda Civic (front axle).",
     )
-    outcome = w.catalog.part["bp-1142"].add(
-        fits=w.catalog.vehicle["honda-civic-2019"],
-        evidence=note,
-        because="Acme catalog 2026, brakes page.",
-    )
+    with cx.tx(because="Acme catalog 2026, brakes page.") as tx:
+        tx.update_raw(
+            "catalog.part",
+            "bp-1142",
+            fits=["catalog.vehicle/honda-civic-2019"],
+            cite=note,
+        )
+    outcome = tx.receipt.outcome
     outcome.status                                    # 'accepted'
 ~~~
 
@@ -516,9 +522,9 @@ or refused as a whole. Two lanes lead to a change set, over the same engine.
 **Values** change with `set` (replace one field's value), `add` (one more
 value in a many-valued field), `retire` (end one Claim, by its ID or by
 naming its value) and `write` (several of these, plus any document sections,
-as one atomic change with one reason). In the SDK, use the typed world
-(`w = cx.world()` with `define()`, `edit()`, `set()`, `add()`, `retire()`,
-`w.write(...)`, and `cx.section(...)`), or the lower-level `cx.set(...)`,
+as one atomic change with one reason). In the SDK, use `with cx.tx(because=...) as tx:`
+with plain typed `Subject` models (`tx.schema`, `tx.put`, `tx.update`, `tx.retire`,
+`tx.note`, `cite(...)`, and `cx.section(...)`), or the lower-level `cx.set(...)`,
 `cx.retire(...)`, and `cx.changes(because=...)`. A value change is accepted in
 the same call when the approval
 policy and the caller's tier allow it, and otherwise stops at a proposal that
@@ -548,7 +554,7 @@ moves older ClaimTypes to the current format. Changing vocabulary disposes
 dependent Claims, so it is never a side effect of another write ([Evolving
 your vocabulary](evolving-your-vocabulary.md) walks through one). With floor
 delivery on, the daemon rewrites the workspace's typed stub
-(`.cruxible/world.pyi`) when an activation changes vocabulary; with it off,
+(`.cruxible/schema.py`) when an activation changes vocabulary; with it off,
 rerun `cruxible stub`.
 
 Every payload argument accepts `-` for standard input, so a heredoc or a pipe
@@ -710,7 +716,7 @@ accepted generation, while delivery is on (`cruxible floor delivery on|off`;
 with delivery off, pull it with `cruxible floor export` or
 `cx.refresh_workspace()`.
 
-`.cruxible/world.pyi` does the same for the vocabulary, as Python types an
+`.cruxible/schema.py` does the same for the vocabulary, as Python `Subject` types an
 editor or a model can complete. It depends on the vocabulary alone (Subjects
 are typed by kind), so floor delivery keeps it current by rewriting it only
 when the vocabulary changes; `cruxible stub --out PATH` writes one explicitly.

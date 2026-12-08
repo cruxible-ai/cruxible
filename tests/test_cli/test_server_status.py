@@ -207,7 +207,7 @@ def test_status_json_includes_transport(monkeypatch, runner: CliRunner) -> None:
     result = runner.invoke(cli, ["--server-url", "http://server", "server", "status", "--json"])
 
     assert result.exit_code == 0, result.output
-    payload = json.loads(result.output)
+    payload = json.loads(result.stdout)
     assert payload["version"] == "0.2.0"
     assert payload["instance_count"] == 1
     assert payload["transport"] == "http://server"
@@ -290,7 +290,7 @@ def test_status_against_ephemeral_daemon_reports_live_fields(
     )
 
     assert result.exit_code == 0, result.output
-    payload = json.loads(result.output)
+    payload = json.loads(result.stdout)
     assert payload["version"] == __version__
     assert payload["instance_count"] == 0
     assert payload["transport"] == "http://cruxible-daemon"
@@ -351,7 +351,7 @@ def test_status_answers_an_instance_scoped_token_with_its_own_host(
 
     as_json = runner.invoke(cli, ["--server-url", "http://server", "server", "status", "--json"])
     assert as_json.exit_code == 0, as_json.output
-    payload = json.loads(as_json.output)
+    payload = json.loads(as_json.stdout)
     assert payload["scope"] == "instance"
     assert payload["instance_id"] == "inst_scoped"
     assert payload["host"]["compatibility"] == "writable"

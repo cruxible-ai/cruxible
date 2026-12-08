@@ -63,8 +63,8 @@ def test_local_workspace_delivery_controls(tmp_path, monkeypatch, command):
     assert payload["instance_id"] == "inst_floor"
     if command.startswith("attach"):
         assert (workspace / ".cruxible" / "coverage.json").exists()
-        # Attach writes the world stub the first time; delivery keeps it current.
-        assert (workspace / ".cruxible" / "world.pyi").exists()
+        # Attach writes the schema stub the first time; delivery keeps it current.
+        assert (workspace / ".cruxible" / "schema.py").exists()
     else:
         assert payload["floor_delivery"] == (command == "on")
 

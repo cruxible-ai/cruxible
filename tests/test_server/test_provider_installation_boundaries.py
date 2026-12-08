@@ -1,6 +1,7 @@
 """Installation authority and request failures stay ahead of executable work."""
 
 import contextlib
+from pathlib import Path
 
 import pytest
 
@@ -155,3 +156,133 @@ def test_a_preparation_refusal_keeps_the_runtimes_message(monkeypatch):
     )
     assert "token" not in message
     assert len(message) < 1200
+
+
+def test_offline_artifact_transport_blocks_network_and_allows_local_custody(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cruxible_core.errors import RequestRefusedError
+    from cruxible_core.providers import package_materialization as materialization
+
+    monkeypatch.setattr(
+        materialization.httpx,
+        "stream",
+        lambda *args, **kwargs: pytest.fail("offline transport attempted network fetch"),
+    )
+    local_file = tmp_path / "pyyaml-6.0.3-cp313-cp313-macosx_11_0_arm64.whl"
+    local_file.write_bytes(b"wheel-bytes")
+
+    url = "https://files.pythonhosted.org/packages/pyyaml-6.0.3-cp313-cp313-macosx_11_0_arm64.whl"
+    transport = materialization.ArtifactTransport(
+        tmp_path,
+        offline=True,
+        offline_context={
+            url: materialization.OfflineArtifactContext(
+                package="pyyaml",
+                version="6.0.3",
+                lock_entry=(
+                    "pyyaml-6.0.3-cp313-cp313-macosx_11_0_arm64.whl "
+                    "(source=registry=https://pypi.org/simple)"
+                ),
+            )
+        },
+        supplied_wheels=("cruxible_provider_runtime-0.6.0-py3-none-any.whl",),
+    )
+    assert transport.get(local_file.as_uri()).body == b"wheel-bytes"
+    with pytest.raises(RequestRefusedError) as refused:
+        transport.get(url)
+    assert refused.value.error_code == "cruxible.provider.offline_artifact_missing"
+    detail = str(refused.value)
+    assert "pyyaml==6.0.3" in detail
+    assert "registry=https://pypi.org/simple" in detail
+    assert "cruxible_provider_runtime-0.6.0-py3-none-any.whl" in detail
+    assert "--dependency" in detail
+
+    multi_refusal = materialization._offline_artifact_refusal(
+        contexts=(
+            materialization.OfflineArtifactContext(
+                package="pyyaml",
+                version="6.0.3",
+                lock_entry="source=registry=https://pypi.org/simple",
+            ),
+            materialization.OfflineArtifactContext(
+                package="packaging",
+                version="26.0",
+                lock_entry="source=path=wheels/packaging-26.0-py3-none-any.whl",
+            ),
+        ),
+        supplied_wheels=("cruxible_provider_runtime-0.6.0-py3-none-any.whl",),
+    )
+    assert multi_refusal.error_code == "cruxible.provider.offline_artifact_missing"
+    multi_detail = str(multi_refusal)
+    assert "2 missing or incompatible locked distributions" in multi_detail
+    assert "packaging==26.0" in multi_detail
+    assert "pyyaml==6.0.3" in multi_detail
+    assert "cruxible_provider_runtime-0.6.0-py3-none-any.whl" in multi_detail
+
+
+def test_offline_install_by_name_skips_remote_index_when_local_file_index_is_configured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Offline install-by-name skips remote URLs when a local file: index is configured."""
+
+    import types
+    from typing import Any
+
+    from cruxible_client.contracts.provider_installation import ProviderInstallRequest
+    from cruxible_core.service.procedures import provider_installation as service_mod
+
+    local_index = (tmp_path / "local-index").resolve()
+    local_index.mkdir()
+    remote_url = "https://pypi.example/simple"
+    local_url = local_index.as_uri()
+    seen: list[tuple[tuple[str, ...], bool]] = []
+
+    class _StopAfterIndexSelection(RuntimeError):
+        pass
+
+    def fake_find_release(
+        index_urls: tuple[str, ...],
+        package: str,
+        version: str | None,
+        transport: Any,
+    ) -> Any:
+        seen.append((tuple(index_urls), bool(transport.offline)))
+        raise _StopAfterIndexSelection("captured")
+
+    monkeypatch.setattr(service_mod, "find_release", fake_find_release)
+
+    fake_instance = types.SimpleNamespace(require_writable=lambda: None)
+    operator = types.SimpleNamespace(
+        config=types.SimpleNamespace(
+            provider_repository=None,
+            provider_index_urls=(remote_url, local_url),
+        )
+    )
+    with pytest.raises(_StopAfterIndexSelection):
+        service_mod.service_install_provider(
+            fake_instance,  # type: ignore[arg-type]
+            operator=operator,  # type: ignore[arg-type]
+            request=ProviderInstallRequest(package="demo-provider", offline=True),
+            actor_id="owner",
+            timestamp="2026-12-03T12:00:00Z",
+        )
+    assert seen == [((local_url,), True)]
+
+    # When only remote indexes are configured, offline install keeps them so transport refuses.
+    seen.clear()
+    remote_only_operator = types.SimpleNamespace(
+        config=types.SimpleNamespace(
+            provider_repository=None,
+            provider_index_urls=(remote_url,),
+        )
+    )
+    with pytest.raises(_StopAfterIndexSelection):
+        service_mod.service_install_provider(
+            fake_instance,  # type: ignore[arg-type]
+            operator=remote_only_operator,  # type: ignore[arg-type]
+            request=ProviderInstallRequest(package="demo-provider", offline=True),
+            actor_id="owner",
+            timestamp="2026-12-03T12:00:00Z",
+        )
+    assert seen == [((remote_url,), True)]

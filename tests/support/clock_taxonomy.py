@@ -116,6 +116,12 @@ CLOCK_FIELD_DECLARATIONS: Mapping[tuple[str, str], ClockDomainV1] = {
     # Each timer's first and last instant inside that range.
     ("LineCoverageGap", "missed"): "VALIDITY WINDOW",
     ("LinePendingWork", "oldest_eligible_at"): "VALIDITY WINDOW",
+    ("LineOutstandingObligation", "eligible_at"): "VALIDITY WINDOW",
+    # Governed SourceRegistration capture admission: observed_at is the caller's
+    # or bound snapshot's assertion instant; max_age is the freshness validity bound.
+    ("SourceCaptureAdmissionRequest", "observed_at"): "ASSERTION TIME",
+    ("SourceCaptureAdmissionRequest", "max_age"): "VALIDITY WINDOW",
+    ("SourceCaptureAdmissionResult", "observed_at"): "ASSERTION TIME",
     ("FixedWindow", "starts_at"): "VALIDITY WINDOW",
     ("FixedWindow", "duration_seconds"): "VALIDITY WINDOW",
     ("CaptureEventWindow", "duration_seconds"): "VALIDITY WINDOW",
@@ -150,6 +156,8 @@ CLOCK_FIELD_DECLARATIONS: Mapping[tuple[str, str], ClockDomainV1] = {
     # Canonical candidate timestamps are the author's assertion of when the
     # candidate was made; nothing checks them against a daemon clock.
     ("AuthoringIntent", "canonical_timestamp"): "ASSERTION TIME",
+    ("FinishedAuthoringIntentReceipt", "canonical_timestamp"): "ASSERTION TIME",
+    ("FinishedAuthoringIntentReceiptV1", "canonical_timestamp"): "ASSERTION TIME",
     ("PreflightCertificate", "canonical_timestamp"): "ASSERTION TIME",
     ("SemanticCandidate", "timestamp"): "ASSERTION TIME",
     # The accepted record's own C_s instant, carried as a verified fact.
@@ -167,6 +175,8 @@ CLOCK_FIELD_DECLARATIONS: Mapping[tuple[str, str], ClockDomainV1] = {
     ("AuthoringClaimStatement", "effective_from"): "VALIDITY WINDOW",
     ("AuthoringClaimStatement", "effective_until"): "VALIDITY WINDOW",
     ("AuthoringIntentEvent", "sequence"): "SETTLEMENT ORDER",
+    ("FinishedAuthoringIntentReceipt", "sequence"): "SETTLEMENT ORDER",
+    ("FinishedAuthoringIntentReceiptV1", "sequence"): "SETTLEMENT ORDER",
     ("BlockObservationV1", "scan_generation"): "SETTLEMENT ORDER",
     ("CandidateStatus", "accepted_generation"): "SETTLEMENT ORDER",
     ("CaptureAcquisitionReceiptV1", "observed_at"): "EVALUATION INSTANT",
@@ -603,6 +613,7 @@ CLOCK_FIELD_DECLARATIONS: Mapping[tuple[str, str], ClockDomainV1] = {
     ("SourceEffectiveTime", "effective_until"): "VALIDITY WINDOW",
     ("SubjectProfileV1", "evaluation_time"): "EVALUATION INSTANT",
     ("StaleProposal", "admitted_at"): "ASSERTION TIME",
+    ("StagedMVCCDelta", "sequence"): "SETTLEMENT ORDER",
     ("TerminalEgressRequestV1", "prepared_at"): "EVALUATION INSTANT",
     ("TerminalEgressRequestV1", "observation_calls"): "EVALUATION INSTANT",
     ("ReobservationRequest", "call"): "EVALUATION INSTANT",

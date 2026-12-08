@@ -76,6 +76,7 @@ def test_an_obsolete_derived_schema_refuses_and_current_coordinates_rebuild(tmp_
             == subject.identity.qualified
         )
     with reopened.bind_accepted_projection(genesis) as projection:
+        assert projection.manifest.storage_schema_version == current
         tables = {
             str(row[0])
             for row in projection.typed.connection.execute(
@@ -85,11 +86,10 @@ def test_an_obsolete_derived_schema_refuses_and_current_coordinates_rebuild(tmp_
         assert {"subject_keys", "subject_keys_by_key", "claims_by_predicate"} <= tables
         assert projection.typed.envelope(subject.identity.qualified) is None
     rebuilt = _manifests(root)
-    assert sorted(version for version in rebuilt.values() if version == current) == [
-        current,
-        current,
-    ]
-    assert set(retained) <= set(rebuilt)
+    # Under MVCC, head persists in projection.sqlite3 while evicted historical
+    # coordinates rebuild into ephemeral read-only DBs cleaned up on close.
+    assert sorted(version for version in rebuilt.values() if version == current) == [current]
+    assert any(name in rebuilt for name in retained)
     for path, original in stale.items():
         if path.exists():
             assert path.read_bytes() == original

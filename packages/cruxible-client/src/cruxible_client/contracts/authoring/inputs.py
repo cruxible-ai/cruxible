@@ -32,6 +32,7 @@ from cruxible_client.contracts.authoring.models import (
     AuthoringPayload,
     AuthoringTriggerSchedule,
     CapabilityAuthoringPayload,
+    CaptureContractAuthoringPayload,
     ChangeSetAuthoringPayload,
     ClaimAuthoringPayload,
     ClaimDependencyDrafts,
@@ -51,6 +52,7 @@ from cruxible_client.contracts.authoring.models import (
     RunbookAuthoringPayload,
     RunbookStepAuthoring,
     SelfSourceBody,
+    SourceAuthoringPayload,
     SubjectAuthoringPayload,
     SubjectCreationAuthoringPayload,
     SubjectKindAuthoringPayload,
@@ -59,6 +61,8 @@ from cruxible_client.contracts.authoring.models import (
     authoring_member_identity,
     mandate_validity_problem,
 )
+from cruxible_client.contracts.capture_contract_inputs import CaptureContractInputRecord
+from cruxible_client.contracts.captures import CaptureContract, NamedCaptureContract
 from cruxible_client.contracts.claim_types import ClaimType
 from cruxible_client.contracts.claims import (
     ClaimRetireDependent,
@@ -76,7 +80,11 @@ from cruxible_client.contracts.procedures.authored import (
     lower_procedure_spec,
     refuse_closed_steps,
 )
-from cruxible_client.contracts.procedures.bindings import ProcedureBindings
+from cruxible_client.contracts.procedures.bindings import (
+    ProcedureBindings,
+    ProcedureSecretBindings,
+    normalize_procedure_secret_bindings,
+)
 from cruxible_client.contracts.procedures.line_specs import LineBudgetsInput, LineFindings
 from cruxible_client.contracts.proposal_models import (
     CHANGE_SET_RATIONALE_MAX_LENGTH,
@@ -98,6 +106,7 @@ from cruxible_client.contracts.shapes import (
     parse_contract_ref,
     parse_field_spelling,
 )
+from cruxible_client.contracts.sources import SourceSpec
 from cruxible_client.contracts.subject_kinds import SubjectKeyPart, SubjectKeyReference
 from cruxible_client.contracts.subjects import SubjectShell
 from cruxible_client.contracts.triggers import InternalActionName
@@ -472,6 +481,14 @@ class LineInput(_StrictInputModel):
             "child's slot is '<invoke node>.<slot>'. Omitted slots are fitted."
         ),
     )
+    secrets: ProcedureSecretBindings = Field(
+        default_factory=dict,
+        description=(
+            "Per slot (or '<invoke node>.<slot>'), secret slot -> '<realm>/<name>' or "
+            "{realm, name, resolver_kind?}. Names logical local custody only; never an epoch "
+            "or secret material."
+        ),
+    )
     findings: LineFindings = Field(default_factory=LineFindings)
     acquisition: dict[str, LineAcquisitionRule] = Field(
         default_factory=dict,
@@ -501,6 +518,11 @@ class LineInput(_StrictInputModel):
     )
     occurrence_epoch: int = Field(default=1, ge=1)
     retire: bool = False
+
+    @field_validator("secrets", mode="before")
+    @classmethod
+    def _secrets(cls, value: object) -> object:
+        return normalize_procedure_secret_bindings(value)
 
 
 class TriggerInput(_StrictInputModel):
@@ -555,6 +577,22 @@ class RunbookInput(_StrictInputModel):
         ),
     )
     retire: bool = False
+
+
+class SourceInput(_StrictInputModel):
+    """One governed evidence source (`sources/<source_id>.json`): workspace, remote, or snapshot."""
+
+    kind: Literal["source"]
+    source_id: str = Field(description="Logical source identifier, e.g. 'doc-readme.md'.")
+    spec: SourceSpec | None = Field(
+        default=None,
+        description="Discriminated source spec (workspace, remote, snapshot); omit when retiring.",
+    )
+    media_type: str | None = None
+    document_id: str | None = None
+    replace: bool = False
+    retire: bool = False
+    predecessor_digest: str | None = None
 
 
 class SubjectKindInput(_StrictInputModel):
@@ -647,7 +685,9 @@ class CapabilityInput(_StrictInputModel):
     version never changes: author the next.
     """
 
-    model_config = ConfigDict(extra="forbid", frozen=True, populate_by_name=True)
+    model_config = ConfigDict(
+        extra="forbid", frozen=True, populate_by_name=True, serialize_by_alias=True
+    )
 
     kind: Literal["capability"]
     name: str = Field(description="The capability name, e.g. 'security.osv.match'.")
@@ -662,6 +702,26 @@ class CapabilityInput(_StrictInputModel):
     out: str = Field(description="The result Contract, 'name@N'.")
 
 
+class CaptureContractInput(_StrictInputModel):
+    """One CaptureContract authored in a change set or as a standalone input.
+
+    Accepts either ``{"kind": "capture_contract", "capture_contract": {...}}``
+    or flat ``CaptureContractInputRecord`` fields beside ``"kind": "capture_contract"``.
+    """
+
+    kind: Literal["capture_contract"]
+    capture_contract: CaptureContract | NamedCaptureContract | CaptureContractInputRecord
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_flat_record(cls, value: object) -> object:
+        if isinstance(value, dict) and "capture_contract" not in value and "name" in value:
+            body = dict(value)
+            kind = body.pop("kind", "capture_contract")
+            return {"kind": kind, "capture_contract": body}
+        return value
+
+
 AuthoringChangeSetMemberInput: TypeAlias = Annotated[
     ClaimInput
     | ClaimTypeInput
@@ -673,9 +733,11 @@ AuthoringChangeSetMemberInput: TypeAlias = Annotated[
     | ApprovalPolicyInput
     | ProcedureRuntimePolicyInput
     | ProcedureMandateInput
+    | CaptureContractInput
     | LineInput
     | TriggerInput
     | RunbookInput
+    | SourceInput
     | SubjectKindInput
     | ContractInput
     | CapabilityInput
@@ -709,9 +771,11 @@ AuthoringInput: TypeAlias = Annotated[
     | ApprovalPolicyInput
     | ProcedureRuntimePolicyInput
     | ProcedureMandateInput
+    | CaptureContractInput
     | LineInput
     | TriggerInput
     | RunbookInput
+    | SourceInput
     | SubjectKindInput
     | ContractInput
     | CapabilityInput
@@ -965,6 +1029,7 @@ def _line_payload(value: LineInput) -> LineAuthoringPayload:
         name=value.name,
         procedure_name=value.procedure_name,
         bindings=value.bindings,
+        secrets=value.secrets,
         acquisition=value.acquisition,
         findings=value.findings,
         max_authority=value.max_authority,
@@ -983,6 +1048,18 @@ def _trigger_payload(value: TriggerInput) -> TriggerAuthoringPayload:
 def _runbook_payload(value: RunbookInput) -> RunbookAuthoringPayload:
     return RunbookAuthoringPayload(
         name=value.name, description=value.description, steps=value.steps, retire=value.retire
+    )
+
+
+def _source_payload(value: SourceInput) -> SourceAuthoringPayload:
+    return SourceAuthoringPayload(
+        source_id=value.source_id,
+        spec=value.spec,
+        media_type=value.media_type,
+        document_id=value.document_id,
+        replace=value.replace,
+        retire=value.retire,
+        predecessor_digest=value.predecessor_digest,
     )
 
 
@@ -1140,12 +1217,16 @@ def _change_set_member(member: AuthoringChangeSetMemberInput) -> AuthoringChange
         return ProcedureRuntimePolicyAuthoringPayload(
             procedure_runtime_policy=member.procedure_runtime_policy
         )
+    if isinstance(member, CaptureContractInput):
+        return CaptureContractAuthoringPayload(capture_contract=member.capture_contract)
     if isinstance(member, LineInput):
         return _line_payload(member)
     if isinstance(member, TriggerInput):
         return _trigger_payload(member)
     if isinstance(member, RunbookInput):
         return _runbook_payload(member)
+    if isinstance(member, SourceInput):
+        return _source_payload(member)
     if isinstance(member, SubjectKindInput):
         return _subject_kind_payload(member)
     if isinstance(member, ContractInput):
@@ -1205,12 +1286,16 @@ def _lower_authoring_input(value: AuthoringInput) -> AuthoringPayload:
         )
     if isinstance(value, ProcedureMandateInput):
         return _mandate_payload(value)
+    if isinstance(value, CaptureContractInput):
+        return CaptureContractAuthoringPayload(capture_contract=value.capture_contract)
     if isinstance(value, LineInput):
         return _line_payload(value)
     if isinstance(value, TriggerInput):
         return _trigger_payload(value)
     if isinstance(value, RunbookInput):
         return _runbook_payload(value)
+    if isinstance(value, SourceInput):
+        return _source_payload(value)
     if isinstance(value, SubjectKindInput):
         return _subject_kind_payload(value)
     if isinstance(value, ContractInput):
@@ -1267,6 +1352,7 @@ __all__ = [
     "AuthoringObjectInput",
     "AuthoringSourceInput",
     "CapabilityInput",
+    "CaptureContractInput",
     "ChangeSetInput",
     "ClaimDispositionInput",
     "ClaimRetirementInput",
@@ -1280,6 +1366,7 @@ __all__ = [
     "LineInput",
     "TriggerInput",
     "RunbookInput",
+    "SourceInput",
     "LiteralObjectInput",
     "ProcedureInput",
     "lowered_procedure_payload",

@@ -385,9 +385,11 @@ def test_promotion_passes_proposal_replay_and_projects_canonical_output(
     # accepting coordinate. Compare all rows against a ledger-only rebuild.
     from cruxible_core.compiler import projection_delta as delta_module
     from cruxible_core.compiler.assembler import ProjectionAssembler
+    from cruxible_core.runtime import instance as instance_module
     from tests.test_indexes.test_projection_delta import _rows
 
     update = delta_module.update_projection_database
+    stage_mvcc = instance_module.stage_mvcc_successor
     updates = []
 
     def tracked(*args, **kwargs):
@@ -395,7 +397,14 @@ def test_promotion_passes_proposal_replay_and_projects_canonical_output(
         updates.append(kwargs["changed_paths"])
         return result
 
+    def tracked_mvcc(*args, **kwargs):
+        result = stage_mvcc(*args, **kwargs)
+        if result is not None:
+            updates.append(kwargs["changed_paths"])
+        return result
+
     monkeypatch.setattr(delta_module, "update_projection_database", tracked)
+    monkeypatch.setattr(instance_module, "stage_mvcc_successor", tracked_mvcc)
     from cruxible_client.contracts.documents import (
         DocumentAuthority,
         DocumentLifecycle,

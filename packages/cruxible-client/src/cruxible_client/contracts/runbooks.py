@@ -44,6 +44,7 @@ from cruxible_client.contracts.canonical import (
 )
 from cruxible_client.contracts.diagnostics import CompilerDiagnostic
 from cruxible_client.contracts.errors import FormatError
+from cruxible_client.contracts.gate_outcome import GateOutcome, gate_outcome_for_runbook_run
 from cruxible_client.contracts.governance import PermissionTier
 from cruxible_client.contracts.mandate_scope import MandateBasis, MandateChangeKind, SettleScopeGap
 from cruxible_client.contracts.procedures.node_summary import RunCounts
@@ -366,6 +367,14 @@ class RunbookStepOutcome(_StrictRunbookModel):
     counts: RunCounts | None = Field(default=None, exclude_if=lambda value: value is None)
     #: For a Line step expanded from a Procedure fan-out step, that Procedure's name.
     from_procedure: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Accepted generation Git OID written when a Line step settled cleanly.
+    accepted_git_oid: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Affected identities reported by a declared domain refusal or policy stop.
+    affected_identities: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
+    #: Actionable repair hint from a declared domain refusal, policy stop, or proposal.
+    repair: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Structured gate outcome for this step when it ran.
+    gate_outcome: GateOutcome | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 def runbook_attention_steps(steps: tuple[RunbookStepOutcome, ...]) -> tuple[int, ...]:
@@ -401,6 +410,8 @@ class RunbookRunResult(_StrictRunbookModel):
     #: The steps whose Line run was incomplete, refused items, or posted to the
     #: inbox: a "completed" run with any of these did not do all it could.
     attention_steps: tuple[int, ...] = Field(default=(), exclude_if=lambda value: not value)
+    #: F6.2: single top-level structured gate outcome across the Runbook run.
+    gate_outcome: GateOutcome | None = Field(default=None, exclude_if=lambda value: value is None)
 
     _times = field_validator("started_at", "finished_at")(ensure_utc)
 
@@ -413,6 +424,8 @@ class RunbookRunResult(_StrictRunbookModel):
         attention = runbook_attention_steps(self.steps)
         if self.attention_steps != attention:
             raise ValueError("attention_steps names exactly the steps whose counts need attention")
+        if self.gate_outcome is None:
+            object.__setattr__(self, "gate_outcome", gate_outcome_for_runbook_run(self))
         return self
 
     def __str__(self) -> str:
@@ -642,6 +655,14 @@ class RunbookPreviewStep(_StrictRunbookModel):
     unavailable: bool = Field(default=False, exclude_if=lambda value: not value)
     #: For a Line step expanded from a Procedure fan-out step, that Procedure's name.
     from_procedure: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Accepted generation Git OID written when a Line step settled cleanly.
+    accepted_git_oid: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Affected identities reported by a declared domain refusal or policy stop.
+    affected_identities: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
+    #: Actionable repair hint from a declared domain refusal, policy stop, or proposal.
+    repair: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Structured gate outcome for this step when it ran.
+    gate_outcome: GateOutcome | None = Field(default=None, exclude_if=lambda value: value is None)
     #: A Procedure step's Line the run leaves out, and why: it takes an event.
     #: Listed under the Procedure step's number with nothing else; it never runs.
     excluded: Literal["cruxible.runbook.line_takes_event"] | None = Field(

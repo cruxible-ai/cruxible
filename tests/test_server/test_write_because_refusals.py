@@ -204,6 +204,7 @@ def test_retire_notes_over_the_limit_together_are_a_typed_refusal(
         json={
             "because": "Labelled.",
             "subject": WI1,
+            "full_ids": True,
             "changes": [{"op": "add", "field": "labels", "value": v} for v in ("a", "b", "c")],
         },
     )

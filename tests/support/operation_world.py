@@ -122,6 +122,7 @@ def operation(
     entrypoint: str = "demo.runtime:Provider",
     signature: tuple[str, str] = ("test.value@1", "test.value@1"),
     serves: tuple[str, ...] | None = None,
+    secrets: tuple[Mapping[str, object], ...] = (),
 ) -> DeclaredOperation:
     """One unpinned operation (``signature`` = in, out); ``refusals`` maps code -> absorbable.
 
@@ -147,6 +148,7 @@ def operation(
                 code: {"contract": "test.refusal@1", "absorbable": absorbable}
                 for code, absorbable in (refusals or {}).items()
             },
+            **({"secrets": [dict(item) for item in secrets]} if secrets else {}),
             "entrypoint": entrypoint,
         }
     )
@@ -298,12 +300,43 @@ class Invoker:
 class Operator:
     """A ProviderRuntimeOperator whose deployments are already materialized."""
 
-    def __init__(self, invoker: Invoker | None = None) -> None:
+    def __init__(
+        self,
+        invoker: Invoker | None = None,
+        secret_resolvers: Any | None = None,
+    ) -> None:
         self.invoker = invoker or Invoker()
+        self.secret_resolvers = secret_resolvers
 
     def invoker_for(self, instance, *, accepted_oid, pins=()):  # type: ignore[no-untyped-def]
         del instance, accepted_oid, pins
         return self.invoker
+
+    def admit_secret_plan(self, slot_secrets: Mapping[str, Any]) -> Any:
+        from cruxible_client.contracts.provider_execution import ProviderSecretResolutionPlan
+
+        if not slot_secrets:
+            return ProviderSecretResolutionPlan()
+        if self.secret_resolvers is None:
+            from cruxible_core.providers.provider_process_leases import ProviderLocalRuntimeRefused
+
+            raise ProviderLocalRuntimeRefused(
+                "secret_resolver_not_installed",
+                "No secret resolver is configured on the test Operator.",
+            )
+        return self.secret_resolvers.build_plan(slot_secrets)
+
+    def validate_secret_plan(self, plan: Any) -> None:
+        if not plan.references:
+            return
+        if self.secret_resolvers is None:
+            from cruxible_core.providers.provider_process_leases import ProviderLocalRuntimeRefused
+
+            raise ProviderLocalRuntimeRefused(
+                "secret_resolver_not_installed",
+                "No secret resolver is configured on the test Operator.",
+            )
+        self.secret_resolvers.validate_plan(plan, check_availability=True)
 
     def admit_line_provider(  # type: ignore[no-untyped-def]
         self,
@@ -380,6 +413,7 @@ def author_line(
     name: str = LINE,
     procedure: str = PROCEDURE,
     bindings: Mapping[str, str] | None = None,
+    secrets: Mapping[str, Mapping[str, object]] | None = None,
     parameters: Mapping[str, object] | None = None,
     max_authority: str | None = None,
     acquisition: Mapping[str, Mapping[str, object]] | None = None,
@@ -395,6 +429,11 @@ def author_line(
                 "name": name,
                 "procedure_name": procedure,
                 "bindings": dict(bindings or {}),
+                **(
+                    {"secrets": {slot: dict(refs) for slot, refs in secrets.items()}}
+                    if secrets
+                    else {}
+                ),
                 "acquisition": dict(acquisition or {}),
                 "findings": findings or {},
                 "parameters": {"value": 1} if parameters is None else dict(parameters),

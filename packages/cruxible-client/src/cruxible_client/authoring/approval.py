@@ -24,7 +24,11 @@ from cruxible_client.contracts.candidates import (
     candidate_digest,
 )
 from cruxible_client.contracts.canonical import canonical_bytes
-from cruxible_client.contracts.errors import ReviewedCandidateChanged, SigningKeyError
+from cruxible_client.contracts.errors import (
+    ProposalStale,
+    ReviewedCandidateChanged,
+    SigningKeyError,
+)
 from cruxible_client.contracts.repair_spelling import render_repair
 from cruxible_client.contracts.types import PrincipalRecord
 
@@ -189,14 +193,40 @@ def approve_reviewed(
     signer_id, public_key = signer.signer_id, signer.public_key
     # Bound to the reviewed candidate: a proposal the daemon proposed again at
     # the head (its base predates the signer, or accepted state moved) is
-    # refused there, naming the successor to review.
-    raw = cx._client.prepare_approval(
-        cx._instance_id,
-        proposal_id,
-        signer_id=signer_id,
-        include_body=True,
-        reviewed_candidate_digest=reviewed.candidate_digest,
-    )
+    # refused there, naming the successor to review. When a late signer lands a
+    # workspace-cited repin proposal at the head, retry once with scoped
+    # workspace observation for only the required sources.
+    try:
+        raw = cx._client.prepare_approval(
+            cx._instance_id,
+            proposal_id,
+            signer_id=signer_id,
+            include_body=True,
+            reviewed_candidate_digest=reviewed.candidate_digest,
+        )
+    except ProposalStale as exc:
+        if (
+            exc.reason != "cruxible.repin.workspace_observation_required"
+            or not exc.required_workspace_sources
+            or cx._workspace is None
+        ):
+            raise
+        from cruxible_client.authoring.workspace import observe_next_workspace_with_coverage
+
+        observed, _scanned = observe_next_workspace_with_coverage(
+            cx._client,
+            cx._instance_id,
+            cx._workspace,
+            only_source_ids=frozenset(exc.required_workspace_sources),
+        )
+        raw = cx._client.prepare_approval(
+            cx._instance_id,
+            proposal_id,
+            signer_id=signer_id,
+            include_body=True,
+            reviewed_candidate_digest=reviewed.candidate_digest,
+            workspace_observation=observed,
+        )
     if raw.proposal_id != proposal_id:
         landed_digest = str(raw.statement.get("payload_digest"))
         if landed_digest == reviewed.candidate_digest:
@@ -274,13 +304,59 @@ def approve_reviewed(
     except (ValueError, InvalidSignature, AttributeError) as exc:
         raise ApprovalReviewMismatch("Signer returned an invalid or substituted approval") from exc
     expected_digest = approval_digest(attestation).tagged
-    raw_receipt = cx._client.submit_approval(
-        cx._instance_id,
-        proposal_id,
-        attestation=attestation.model_dump(mode="json"),
-        hold=hold,
-        reviewed_candidate_digest=reviewed.candidate_digest,
-    )
+    attestation_payload = attestation.model_dump(mode="json")
+    observed_upfront = None
+    if challenge.required_workspace_sources and cx._workspace is not None:
+        from cruxible_client.authoring.workspace import observe_next_workspace_with_coverage
+
+        observed_upfront, _scanned = observe_next_workspace_with_coverage(
+            cx._client,
+            cx._instance_id,
+            cx._workspace,
+            only_source_ids=frozenset(challenge.required_workspace_sources),
+            resolve_coordinate=lambda: cx._client.whoami(cx._instance_id).coordinate,
+        )
+    try:
+        if observed_upfront is not None:
+            raw_receipt = cx._client.submit_approval(
+                cx._instance_id,
+                proposal_id,
+                attestation=attestation_payload,
+                hold=hold,
+                reviewed_candidate_digest=reviewed.candidate_digest,
+                workspace_observation=observed_upfront,
+            )
+        else:
+            raw_receipt = cx._client.submit_approval(
+                cx._instance_id,
+                proposal_id,
+                attestation=attestation_payload,
+                hold=hold,
+                reviewed_candidate_digest=reviewed.candidate_digest,
+            )
+    except ProposalStale as exc:
+        if (
+            exc.reason != "cruxible.repin.workspace_observation_required"
+            or not exc.required_workspace_sources
+        ):
+            raise
+        from cruxible_client.authoring.workspace import observe_next_workspace_with_coverage
+
+        observed, _scanned = observe_next_workspace_with_coverage(
+            cx._client,
+            cx._instance_id,
+            cx._workspace_root,
+            only_source_ids=frozenset(exc.required_workspace_sources),
+            resolve_coordinate=lambda: cx._client.whoami(cx._instance_id).coordinate,
+        )
+        raw_receipt = cx._client.submit_approval(
+            cx._instance_id,
+            proposal_id,
+            attestation=attestation_payload,
+            hold=hold,
+            reviewed_candidate_digest=reviewed.candidate_digest,
+            workspace_observation=observed,
+        )
     if isinstance(raw_receipt, api.ProposalRecompiled):
         if raw_receipt.source_proposal_id != proposal_id:
             raise ApprovalReviewMismatch("Recompilation receipt names a different source")

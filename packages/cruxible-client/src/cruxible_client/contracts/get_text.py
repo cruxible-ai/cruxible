@@ -56,6 +56,7 @@ _NAMED_FAMILIES = {
     "lines/": "Line",
     "triggers/": "Trigger",
     "runbooks/": "Runbook",
+    "sources/": "Source",
     "documents/": "Document",
     "notes/": "Note",
     "resolution-contracts/": "ResolutionContract",
@@ -273,13 +274,14 @@ def provider_operation_line(row: dict[str, Any]) -> str:
 
 
 def backlink_line(link: Any, *, file_paths: Mapping[str, str] | None = None) -> str:
-    """One backlink row; a cited section names its file by workspace path (``file_shown``)."""
+    """One backlink row; a cited file or section prints its workspace path (``file_shown``)."""
 
-    where = (
-        ""
-        if link.file is None
-        else f" {file_shown(link.file, file_paths)}#{'/'.join(link.section or ())}"
-    )
+    if link.file is None:
+        where = ""
+    elif link.section:
+        where = f" {file_shown(link.file, file_paths)}#{'/'.join(link.section)}"
+    else:
+        where = f" {file_shown(link.file, file_paths)}"
     extra = [
         item
         for item in (
@@ -615,12 +617,18 @@ def render_get(
                     f"[{contender['verdict']}]"
                 )
         elif result.kind == "subject":
-            lines.append(
-                f"{card['subject']}  ({card['lifecycle']}, {card['incoming_count']} incoming)"
-            )
+            if "#" in result.ref:
+                lines.append(f"{result.ref}  ({card['lifecycle']})")
+            else:
+                lines.append(
+                    f"{card['subject']}  ({card['lifecycle']}, {card['incoming_count']} incoming)"
+                )
             # A pair's ends, then its fields, then the pairs it is an end of.
             ends = card.get("ends", ())
             rows = card["claims"]
+            if "#" in result.ref and not rows:
+                slot_field = result.ref.split("#", 1)[1]
+                lines.append(f"  {slot_field}  (no live value)")
             width = max(
                 (len(row["predicate"]) for row in rows),
                 default=0,
@@ -839,6 +847,15 @@ def render_get(
             qualifier = "" if row.qualifier is None else f"[{row.qualifier}]"
             lines.append(f"{row.subject}  {row.predicate}{qualifier}  {row.claim}")
         return "\n".join(lines)
+    if result.dependents is not None:
+        if not result.dependents.dependents and not result.dependents.truncated:
+            noun = (
+                "Claim" if result.kind == "claim" else "field" if "#" in result.ref else "Subject"
+            )
+            lines.append(f"(no live Claims depend on this {noun})")
+            return "\n".join(lines)
+        lines.extend(blast_radius_lines(result.dependents, short_id=short_id))
+        return "\n".join(lines)
     if result.body is not None:
         # The bytes as served; the CLI adds where a ranged read continues, on stderr.
         body = result.body
@@ -859,10 +876,13 @@ def claim_view_lines(view: Any) -> list[str]:
     contenders, so it prints what it holds, in the card's first two lines' form.
     """
 
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
     subject = str(view.subject).removeprefix("subjects/").removesuffix(".json")
+    shown_claim = short_claim_id(str(view.claim))
     return [
-        f"{subject}  {view.predicate} = {get_value_text(view.value, claim=view.claim)}",
-        f"{view.claim}  verdict={view.verdict} lifecycle={view.lifecycle_state} "
+        f"{subject}  {view.predicate} = {get_value_text(view.value, claim=shown_claim)}",
+        f"{shown_claim}  verdict={view.verdict} lifecycle={view.lifecycle_state} "
         f"revision={view.revision}",
     ]
 
@@ -872,6 +892,66 @@ def based_on_text(claim: str, subject: str | None, field: str | None) -> str:
 
     about = " ".join(part for part in (subject, field) if part)
     return printable(f"{claim} {about}" if about else claim)
+
+
+def blast_radius_lines(
+    blast_radius: Any,
+    *,
+    header: str = "blast radius",
+    short_id: Callable[[str], str] | None = None,
+) -> list[str]:
+    """Format a ``BlastRadius`` as compact, scannable lines for CLI and SDK text output."""
+
+    def _id(value: str) -> str:
+        return short_id(value) if short_id is not None else value
+
+    reason_labels = {
+        "node_limit": "node limit",
+        "depth_limit": "depth limit",
+        "root_limit": "root limit",
+        "scan_limit": "scan limit",
+    }
+    total = len(blast_radius.dependents)
+    count_total = blast_radius.direct_count + blast_radius.transitive_count
+    if total == 0 and count_total == 0:
+        if not blast_radius.truncated:
+            return []
+        reason = reason_labels.get(blast_radius.truncated_reason, "limit")
+        return [
+            f"{header}: incomplete (stopped at {reason}; live dependents may exist — "
+            "inspect a Claim with cruxible get <CLM-...> --detail dependents)"
+        ]
+    shown_total = total if total else count_total
+    subjects = blast_radius.affected_subject_count
+    claim_word = "Claim" if shown_total == 1 else "Claims"
+    subject_word = "Subject" if subjects == 1 else "Subjects"
+    parts = [f"{blast_radius.direct_count} direct"]
+    if blast_radius.transitive_count:
+        parts.append(f"{blast_radius.transitive_count} transitive")
+    if blast_radius.max_depth_reached > 1:
+        parts.append(f"max depth {blast_radius.max_depth_reached}")
+    if total == 0:
+        parts.append("--include-blast-radius for details")
+    lines = [
+        f"{header}: {shown_total} downstream {claim_word} across {subjects} {subject_word} "
+        f"({', '.join(parts)})"
+    ]
+    for dep in blast_radius.dependents:
+        qual = "" if dep.qualifier is None else f"[{printable(dep.qualifier)}]"
+        stale = " [already stale]" if dep.already_stale else ""
+        via = _id(dep.via)
+        claim = _id(dep.claim)
+        lines.append(
+            f"  depth {dep.depth}  {printable(dep.subject)}  {printable(dep.field)}{qual}"
+            f"  {claim}  ({dep.edge_kind} {via}){stale}"
+        )
+    if blast_radius.truncated:
+        reason = reason_labels.get(blast_radius.truncated_reason, "limit")
+        lines.append(
+            f"  (truncated at {reason}; inspect a Claim with cruxible get <CLM-...> "
+            "--detail dependents)"
+        )
+    return lines
 
 
 def claim_proof_based_on(proof: Mapping[str, Any]) -> tuple[str, ...]:
@@ -897,6 +977,7 @@ def claim_proof_summary(
     proof: Mapping[str, Any],
     *,
     based_on_context: Mapping[str, tuple[str | None, str | None]] | None = None,
+    short_ids: bool = True,
 ) -> dict[str, Any]:
     """A Claim's proof as a summary: its verdict, each cited Capture, and its based_on pins.
 
@@ -906,6 +987,8 @@ def claim_proof_summary(
     ``based_on`` lists each pinned Claim, with its Subject and field when
     ``based_on_context`` (Claim id to (Subject, field)) knows them.
     """
+
+    from cruxible_client.contracts.claim_handles import short_claim_id
 
     verdict = ""
     for fact in proof.get("facts", ()):
@@ -930,8 +1013,10 @@ def claim_proof_summary(
         context = based_on_context or {}
         rows: list[dict[str, str]] = []
         for claim in pinned:
-            subject, field = context.get(claim, (None, None))
-            row = {"claim": claim}
+            short = short_claim_id(claim)
+            subject, field = context.get(claim) or context.get(short) or (None, None)
+            shown_claim = short if short_ids else claim
+            row = {"claim": shown_claim}
             if subject:
                 row["subject"] = subject
             if field:
@@ -946,10 +1031,11 @@ def claim_proof_summary_lines(
     proof: Mapping[str, Any],
     *,
     based_on_context: Mapping[str, tuple[str | None, str | None]] | None = None,
+    short_ids: bool = True,
 ) -> list[str]:
     """The summary as the CLI prints it."""
 
-    summary = claim_proof_summary(proof, based_on_context=based_on_context)
+    summary = claim_proof_summary(proof, based_on_context=based_on_context, short_ids=short_ids)
     lines = [f"verdict: {summary['verdict'] or '-'}"]
     lines.extend(f"  {line}" for line in summary["captures"])
     if not summary["captures"]:

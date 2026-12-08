@@ -193,22 +193,23 @@ the retained proof bodies afresh.
 
 ## Retention
 
-One setting (`RetentionSettings`: 64 generations, 14 days) bounds what is kept
+One setting (`RetentionSettings`: 8 generations, 14 days) bounds what is kept
 of rebuildable and raw operational state; nothing a signed or authoritative
 record references is deleted under it.
 
 - **Projection pieces.** Each accepted generation's projection is a full SQLite
-  piece. The serving head and the last 64 accepted generations are kept (an
+  piece. The serving head and the last 8 accepted generations are kept (an
   open proposal is evaluated at the head, so its base is among them), and so
   is any piece a reader holds open in any process. Each activation evicts the
   generation that left the window, and the daemon's open evicts the backlog,
   each manifest before its piece. A piece skipped because a reader in the
   daemon held it is evicted by the pass after that reader closes it; one
-  another process held then waits for the daemon's next open. Binding an
-  evicted coordinate (`--at`, a pinned read, a stale proposal's base)
-  rebuilds it from the ledger and the body store, including when the
-  coordinate is evicted while the bind is reading it and another reader
-  rebuilds it before that read's failure is classified.
+  another process held gets one deferred retry on the next acceptance (to clear
+  transient fork/exec holds) and if still held waits for the daemon's next
+  open. Binding an evicted coordinate (`--at`, a pinned read, a stale
+  proposal's base) rebuilds it from the ledger and the body store, including
+  when the coordinate is evicted while the bind is reading it and another
+  reader rebuilds it before that read's failure is classified.
 - **Accepted proposals' candidates and approvals.** An accepted proposal's
   change-set record carries every field of its candidate and the approvals
   settlement verified, so after activation the candidate file and the

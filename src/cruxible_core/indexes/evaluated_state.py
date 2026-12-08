@@ -142,8 +142,11 @@ class EvaluationRows:
         self.identities = SelectedRows(
             self.identity_path, lambda: self.keys("artifact_lookup", "identity", "1")
         )
+        self._member_digests: dict[str, str] | None = None
         self.members = SelectedRows(
-            self.member_digest, lambda: self.keys("members", "path", "path NOT LIKE 'changesets/%'")
+            self.member_digest,
+            self._member_keys,
+            prefetch=self._prefetch_members,
         )
 
     def table(self, name: str) -> str:
@@ -163,7 +166,26 @@ class EvaluationRows:
             raise KeyError(key)
         return row
 
+    def _load_member_digests(self) -> dict[str, str]:
+        if self._member_digests is None:
+            self._member_digests = {
+                str(row[0]): str(row[1]).removeprefix("sha256:")
+                for row in self.connection.execute(
+                    f"SELECT path, file_digest FROM {self.table('members')} "
+                    "WHERE path NOT LIKE 'changesets/%' ORDER BY path"
+                )
+            }
+        return self._member_digests
+
+    def _member_keys(self) -> tuple[str, ...]:
+        return tuple(self._load_member_digests())
+
+    def _prefetch_members(self, _keys: tuple[str, ...]) -> None:
+        self._load_member_digests()
+
     def member_digest(self, path: str) -> str:
+        if self._member_digests is not None:
+            return self._member_digests[path]
         row = self.one(
             f"SELECT file_digest FROM {self.table('members')} WHERE path=? AND path NOT LIKE 'changesets/%'",
             path,
@@ -347,24 +369,53 @@ class EvaluationRows:
             else "target.artifact_digest=p.target_digest"
         )
 
+    _BY_NAME_SOURCE_KINDS = frozenset(
+        {
+            "procedure",
+            "blueprint",
+            "query-definition",
+            "trigger",
+            "line",
+            "source-acquisition-policy",
+            "capture-contract",
+            "provider",
+        }
+    )
+
     def projected_edges(self) -> tuple[DependencyProofReference, ...]:
         """Every dependency edge of the projected tree, from its pin rows."""
-        return _sorted_edges(
-            dependency_proof(
-                source_path=row[0],
-                source_artifact_digest=row[1],
-                target_path=row[2],
-                target_artifact_digest=row[3],
-                pin_role=row[4],
-            )
+        lookup = {
+            str(row[0]): (str(row[1]), str(row[2]), str(row[3]))
             for row in self.connection.execute(
-                f"SELECT source.path, source.artifact_digest, target.path, "
-                f"target.artifact_digest, p.pin_role FROM {self.table('pins')} p "
-                f"JOIN {self.table('artifact_lookup')} source ON source.identity=p.source_identity "
-                f"JOIN {self.table('artifact_lookup')} target ON target.identity=p.target_identity "
-                f"AND {self.edge_match()} WHERE p.edge_kind='required_pin'"
+                f"SELECT identity, kind, path, artifact_digest FROM {self.table('artifact_lookup')}"
             )
-        )
+        }
+        edges: list[DependencyProofReference] = []
+        by_name = self.by_name
+        for source_id, target_id, target_digest, pin_role in self.connection.execute(
+            f"SELECT source_identity, target_identity, target_digest, pin_role "
+            f"FROM {self.table('pins')} WHERE edge_kind='required_pin'"
+        ):
+            if target_id is None:
+                continue
+            src = lookup.get(str(source_id))
+            tgt = lookup.get(str(target_id))
+            if src is None or tgt is None:
+                continue
+            if tgt[2] != target_digest and not (
+                by_name and (target_digest is None or src[0] in self._BY_NAME_SOURCE_KINDS)
+            ):
+                continue
+            edges.append(
+                dependency_proof(
+                    source_path=src[1],
+                    source_artifact_digest=src[2],
+                    target_path=tgt[1],
+                    target_artifact_digest=tgt[2],
+                    pin_role=pin_role,
+                )
+            )
+        return _sorted_edges(edges)
 
     def resolved_edge_paths(self, side: str) -> tuple[str, ...]:
         return tuple(
@@ -476,6 +527,10 @@ class EvaluationRows:
         # its pathname could bind a replacement inode between authentication and
         # ATTACH, even while the original verified connection remains sound.
         self.children.append(candidate)
+        from cruxible_core.indexes.mvcc import MVCCReadConnection
+
+        if isinstance(candidate.connection, MVCCReadConnection):
+            candidate.connection.prepare_overlay_base()
         candidate.connection.executescript(
             schema_sql()
             .replace("CREATE TABLE", "CREATE TEMP TABLE")

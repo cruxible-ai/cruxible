@@ -106,7 +106,7 @@ def test_server_restart_json_output(monkeypatch, runner: CliRunner):
     result = runner.invoke(cli, ["--server-url", "http://server", "server", "restart", "--json"])
 
     assert result.exit_code == 0, result.output
-    payload = json.loads(result.output)
+    payload = json.loads(result.stdout)
     assert payload["scheduled"] is True
     assert payload["version"] == "0.1.5"
     assert payload["state_root"] == "/srv/state"

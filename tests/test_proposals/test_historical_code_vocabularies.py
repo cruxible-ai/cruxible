@@ -49,6 +49,20 @@ def _newer(prefix: str) -> dict[str, object]:
     }
 
 
+def _retained(prefix: str) -> dict[str, object]:
+    return {
+        "code": f"{prefix}.write.citations_retained",
+        "change": 2,
+        "claim": "CLM-0123456789ab",
+        "retained_citations": ["abcdef012345"],
+        "message": "kept earlier citation",
+        "repair": (
+            "cruxible rebind CLM-0123456789ab --citation abcdef012345 "
+            "--capture '<CAP>' --because '<TEXT>'"
+        ),
+    }
+
+
 @pytest.mark.parametrize("prefix", PREFIXES)
 def test_write_warnings_read_either_spelling_at_every_reader(prefix: str) -> None:
     """Each member alone, the exported union, and the outcome that carries it."""
@@ -56,6 +70,7 @@ def test_write_warnings_read_either_spelling_at_every_reader(prefix: str) -> Non
     from pydantic import TypeAdapter
 
     from cruxible_client.contracts.write import (
+        CitationsRetainedWarning,
         NewerCaptureNotCitableWarning,
         VerdictNotSupportedWarning,
         WriteOutcome,
@@ -66,22 +81,27 @@ def test_write_warnings_read_either_spelling_at_every_reader(prefix: str) -> Non
     assert verdict.code == "cruxible.write.verdict_not_supported"
     newer = NewerCaptureNotCitableWarning.model_validate(_newer(prefix))
     assert newer.code == "cruxible.write.newer_capture_not_citable"
+    retained = CitationsRetainedWarning.model_validate(_retained(prefix))
+    assert retained.code == "cruxible.write.citations_retained"
 
     adapter: TypeAdapter[object] = TypeAdapter(WriteWarning)
     assert isinstance(adapter.validate_python(_verdict(prefix)), VerdictNotSupportedWarning)
     assert isinstance(adapter.validate_python(_newer(prefix)), NewerCaptureNotCitableWarning)
+    assert isinstance(adapter.validate_python(_retained(prefix)), CitationsRetainedWarning)
 
     outcome = WriteOutcome.model_validate(
         {
             "status": "accepted",
             "coordinate": {"git_oid": "a" * 12, "generation": 3},
-            "warnings": [_verdict(prefix), _newer(prefix)],
+            "warnings": [_verdict(prefix), _newer(prefix), _retained(prefix)],
         }
     )
-    first, second = outcome.warnings
+    first, second, third = outcome.warnings
     assert isinstance(first, VerdictNotSupportedWarning)
     assert isinstance(second, NewerCaptureNotCitableWarning)
+    assert isinstance(third, CitationsRetainedWarning)
     assert first.code == "cruxible.write.verdict_not_supported"
+    assert third.code == "cruxible.write.citations_retained"
 
 
 @pytest.mark.parametrize("wrap", [MappingProxyType, UserDict], ids=["proxy", "userdict"])
@@ -92,6 +112,7 @@ def test_write_warnings_read_any_mapping(prefix: str, wrap: Callable[[dict], obj
     from pydantic import TypeAdapter
 
     from cruxible_client.contracts.write import (
+        CitationsRetainedWarning,
         NewerCaptureNotCitableWarning,
         VerdictNotSupportedWarning,
         WriteOutcome,
@@ -102,6 +123,7 @@ def test_write_warnings_read_any_mapping(prefix: str, wrap: Callable[[dict], obj
     for payload, model, code in (
         (_verdict(prefix), VerdictNotSupportedWarning, "cruxible.write.verdict_not_supported"),
         (_newer(prefix), NewerCaptureNotCitableWarning, "cruxible.write.newer_capture_not_citable"),
+        (_retained(prefix), CitationsRetainedWarning, "cruxible.write.citations_retained"),
     ):
         alone = model.model_validate(wrap(payload))
         assert alone.code == code
@@ -114,12 +136,13 @@ def test_write_warnings_read_any_mapping(prefix: str, wrap: Callable[[dict], obj
         {
             "status": "accepted",
             "coordinate": {"git_oid": "a" * 12, "generation": 3},
-            "warnings": [wrap(_verdict(prefix)), wrap(_newer(prefix))],
+            "warnings": [wrap(_verdict(prefix)), wrap(_newer(prefix)), wrap(_retained(prefix))],
         }
     )
     assert [type(item) for item in outcome.warnings] == [
         VerdictNotSupportedWarning,
         NewerCaptureNotCitableWarning,
+        CitationsRetainedWarning,
     ]
     assert outcome.warnings[0].code == "cruxible.write.verdict_not_supported"
 
@@ -134,6 +157,7 @@ def test_the_write_warning_schema_keeps_its_code_discriminator() -> None:
         "mapping": {
             "cruxible.write.verdict_not_supported": "#/$defs/VerdictNotSupportedWarning",
             "cruxible.write.newer_capture_not_citable": "#/$defs/NewerCaptureNotCitableWarning",
+            "cruxible.write.citations_retained": "#/$defs/CitationsRetainedWarning",
         },
         "propertyName": "code",
     }

@@ -366,3 +366,41 @@ def test_http_next_accepts_the_callers_surface_and_tools(
     assert retired.status_code == 422, retired.text
     unknown = client.post(f"/api/v1/{instance_id}/next", json=body | {"caller_surface": "web"})
     assert unknown.status_code == 422, unknown.text
+
+
+def test_proposal_stale_and_readmit_refused_map_to_http_409_not_shadowed_by_400() -> None:
+    """ProposalStale subclasses ProposalAdmissionError and must still map to HTTP 409."""
+    from cruxible_client.contracts.errors import (
+        ProposalAdmissionError,
+        ProposalReadmitRefused,
+        ProposalStale,
+    )
+
+    stale = ProposalStale(
+        "prop_stale_0001",
+        reason="cruxible.repin.workspace_observation_required",
+        required_workspace_sources=("docs/spec.md",),
+    )
+    stale_status, stale_body = error_to_response(stale)
+    assert stale_status == 409
+    assert stale_body.error_type == "ProposalStale"
+    restored = client_errors.response_to_error(stale_status, stale_body)
+    assert isinstance(restored, ProposalStale)
+    assert getattr(restored, "http_status", None) == 409
+    assert restored.reason == "cruxible.repin.workspace_observation_required"
+    assert restored.required_workspace_sources == ("docs/spec.md",)
+
+    readmit_refused = ProposalReadmitRefused(
+        "prop_stale_0002",
+        reason="proposal_lowering_refused",
+        detail="Recompilation failed",
+        origin="authoring",
+    )
+    readmit_status, readmit_body = error_to_response(readmit_refused)
+    assert readmit_status == 409
+    assert readmit_body.error_type == "ProposalReadmitRefused"
+
+    ordinary = ProposalAdmissionError("bad admission payload")
+    ordinary_status, ordinary_body = error_to_response(ordinary)
+    assert ordinary_status == 400
+    assert ordinary_body.error_type == "ProposalAdmissionError"

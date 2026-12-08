@@ -7,14 +7,12 @@ for row, by logical digest and by row counts.
 
 from __future__ import annotations
 
-import sqlite3
 from pathlib import Path
 
 import pytest
 
 from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.subjects import SubjectShell, render_subject, subject_path
-from cruxible_core.compiler import projection_delta as delta_module
 from cruxible_core.compiler.assembler import ProjectionAssembler
 from tests.core_support._support import initialize_local
 
@@ -28,61 +26,97 @@ def _world(tmp_path: Path) -> Path:
 
 
 def _rows(path: Path) -> dict[str, list[tuple[object, ...]]]:
-    with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as db:
-        names = [r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
-        return {name: sorted(db.execute(f"SELECT * FROM {name}").fetchall()) for name in names}
+    from tests.test_indexes.test_projection_delta import _rows as logical_rows
+
+    return logical_rows(path)
 
 
 @pytest.fixture
 def delta_kinds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> set[str]:
     """The member kinds of every delta-built successor, each checked against a cold build."""
+    from cruxible_core.indexes.projection import AcceptedCoordinate
+    from cruxible_core.ledger import activation as activation_module
+    from cruxible_core.runtime import instance as instance_module
 
     kinds: set[str] = set()
-    taken: list[frozenset[str]] = []
-    populate = delta_module.populate_successor
-    assemble = ProjectionAssembler.assemble
+    pending: dict[str, tuple[frozenset[str], object, object, object, dict[int, object]]] = {}
+    staged_hits = [0]
+    stage = instance_module.stage_mvcc_successor
+    prebuild = instance_module._MVCCActivationPublisher.prebuild
+    publish = activation_module.publish_serving_manifest
+    counter = [0]
 
-    def counted(assembler, *, request, destination, delta, timings):  # type: ignore[no-untyped-def]
-        result = populate(
-            assembler, request=request, destination=destination, delta=delta, timings=timings
-        )
-        if result is not None:
-            taken.append(frozenset(member.artifact_kind for member in delta.bundle.record.members))
+    def counted_stage(*args, **kwargs):  # type: ignore[no-untyped-def]
+        out = stage(*args, **kwargs)
+        if out is not None:
+            staged_hits[0] += 1
+        return out
+
+    def checked_prebuild(self, bundle, *, base, crash_hook=None):  # type: ignore[no-untyped-def]
+        before = staged_hits[0]
+        result = prebuild(self, bundle, base=base, crash_hook=crash_hook)
+        if staged_hits[0] > before:
+            coord = bundle.projection_coordinate(base=base)
+            coords = dict(self.accepted_coordinates_by_sequence)
+            coords.setdefault(
+                bundle.record.sequence - 1,
+                AcceptedCoordinate(
+                    git_oid=base.git_oid,
+                    semantic_root=base.semantic_root,
+                    generation_root=base.generation_root,
+                    compiler_digest=base.compiler.rule_digest,
+                ),
+            )
+            coords[bundle.record.sequence] = AcceptedCoordinate(
+                git_oid=coord.git_oid,
+                semantic_root=coord.semantic_root,
+                generation_root=coord.generation_root,
+                compiler_digest=coord.compiler.rule_digest,
+            )
+            pending[result.git_oid] = (
+                frozenset(member.artifact_kind for member in bundle.record.members),
+                self.ledger,
+                self.bodies,
+                base,
+                coords,
+            )
         return result
 
-    def checked(assembler, request, *, crash_hook=None, delta=None):  # type: ignore[no-untyped-def]
-        before = len(taken)
-        result = assemble(assembler, request, crash_hook=crash_hook, delta=delta)
-        if delta is None or len(taken) == before:
-            return result
-        directory = tmp_path / f"cold-{len(taken)}-{len(kinds)}"
+    def checked_publish(publication_directory, result, *, crash_hook=None):  # type: ignore[no-untyped-def]
+        serving = publish(publication_directory, result, crash_hook=crash_hook)
+        info = pending.pop(result.git_oid, None)
+        if info is None:
+            return serving
+        member_kinds, ledger, bodies, base, coords = info
+        counter[0] += 1
+        directory = tmp_path / f"cold-{counter[0]}"
         directory.mkdir()
-        for path in (
-            *assembler.publication_directory.glob("*.sqlite"),
-            *assembler.publication_directory.glob("projection-*.json"),
-        ):
-            if path.name != Path(result.manifest_path).name and path.name not in {
-                piece.name for piece in result.manifest.pieces
-            }:
-                (directory / path.name).write_bytes(path.read_bytes())
-        cold = ProjectionAssembler(
-            assembler._repository,
-            accepted=assembler.accepted,
-            publication_directory=directory,
-            bodies=assembler.bodies,
-            accepted_coordinates_by_sequence=assembler.accepted_coordinates_by_sequence,
+        accepted_coord = base.model_copy(
+            update={
+                "git_oid": result.git_oid,
+                "semantic_root": result.semantic_root,
+                "generation_root": result.generation_root,
+            }
         )
-        rebuilt = assemble(cold, cold.request(output_staging_directory=directory / ".stage-cold"))
+        cold = ProjectionAssembler(
+            ledger,
+            accepted=accepted_coord,
+            publication_directory=directory,
+            bodies=bodies,
+            accepted_coordinates_by_sequence=coords,
+        )
+        rebuilt = cold.assemble(cold.request(output_staging_directory=directory / ".stage-cold"))
         assert result.logical_digest == rebuilt.logical_digest
         assert result.row_counts == rebuilt.row_counts
-        assert _rows(Path(result.manifest_path).parent / result.manifest.pieces[0].name) == _rows(
+        assert _rows(Path(publication_directory) / "projection.sqlite3") == _rows(
             directory / rebuilt.manifest.pieces[0].name
         )
-        kinds.update(taken[-1])
-        return result
+        kinds.update(member_kinds)
+        return serving
 
-    monkeypatch.setattr(delta_module, "populate_successor", counted)
-    monkeypatch.setattr(ProjectionAssembler, "assemble", checked)
+    monkeypatch.setattr(instance_module, "stage_mvcc_successor", counted_stage)
+    monkeypatch.setattr(instance_module._MVCCActivationPublisher, "prebuild", checked_prebuild)
+    monkeypatch.setattr(activation_module, "publish_serving_manifest", checked_publish)
     return kinds
 
 

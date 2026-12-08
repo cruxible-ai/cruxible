@@ -397,3 +397,78 @@ def test_atomic_review_cannot_hide_invalidation_members(tmp_path: Path) -> None:
     assert rendered.count("Closure role: invalidation") == 3
     assert rendered.count("Semantic delta:") == 3
     assert all(member.semantic_delta for member in review.members)
+
+
+def test_detailed_review_render_with_body_redactions_and_withheld_creates_deletes(
+    tmp_path: Path,
+) -> None:
+    """B5: body redactions do not suppress create/delete fields, and withheld detail is explicit."""
+    instance, _owner = initialize_local(tmp_path)
+    base = instance.accepted_coordinate()
+    ct = claim_type("project.work_item.note")
+    claim_path = "claim-types/project.work_item/note.json"
+    submitted = instance.proposal_service().submit(
+        actor=AuthenticatedActor(actor_id="owner"),
+        request=ProposalAdmissionRequest(
+            target_ref="refs/proposals/owner/create-claim-type",
+            proposed_base_oid=base.git_oid,
+        ),
+        candidate_tree=core_assigned(
+            instance,
+            {
+                **instance.tree_at(base.git_oid),
+                claim_path: render_claim_type(ct),
+            },
+        ),
+        timestamp=TIMESTAMP,
+    )
+    assert isinstance(submitted.candidate, CandidateRecord)
+
+    # 1. Ordinary body redactions (can_read_body=False) still render newly created member fields.
+    review = service_review_playbill_proposal(
+        instance,
+        proposal_id=submitted.admission.proposal_id,
+        access=BodyAccessContext(principal_id="owner", can_read_body=False),
+        detail=True,
+    )
+    assert review.redactions == ("body", "readable_diff", "source_mapping")
+    created_member = next(m for m in review.members if m.path == claim_path)
+    assert created_member.disposition == "create"
+    assert created_member.semantic_delta == ()
+    rendered = render_playbill_proposal_review(review)
+    assert "(no semantic field changes)" not in rendered
+    assert '"project.work_item.note"' in rendered
+
+    # 2. When detail is withheld due to redaction on a create or delete member,
+    #    real ProposalReview.model_validate accepts `withheld` and renders disposition + notice.
+    from cruxible_client.contracts.capture_reads import BodyRestricted
+    from cruxible_core.service.proposals.review import ProposalReview
+
+    deleted_member = created_member.model_copy(
+        update={
+            "path": "claim-types/project.work_item/deleted.json",
+            "disposition": "delete",
+            "base_semantic_artifact": created_member.candidate_semantic_artifact,
+            "candidate_semantic_artifact": None,
+            "semantic_delta": (),
+        }
+    )
+    notice = BodyRestricted(
+        capture_digests=("sha256:" + "a" * 64,),
+        capture_kinds=("CaptureKind:sec.restricted",),
+    )
+    raw_withheld = {
+        **review.model_dump(mode="json"),
+        "members": [
+            created_member.model_dump(mode="json"),
+            deleted_member.model_dump(mode="json"),
+        ],
+        "withheld": notice.model_dump(mode="json"),
+    }
+    withheld_review = ProposalReview.model_validate(raw_withheld)
+    assert withheld_review.withheld is not None
+    rendered_withheld = render_playbill_proposal_review(withheld_review)
+    assert "(no semantic field changes)" not in rendered_withheld
+    assert "(create; semantic field detail withheld due to redaction)" in rendered_withheld
+    assert "(delete; semantic field detail withheld due to redaction)" in rendered_withheld
+    assert '"project.work_item.note"' not in rendered_withheld

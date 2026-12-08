@@ -62,7 +62,9 @@ coverage, and it is never rendered.
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal
@@ -262,7 +264,10 @@ class FloorOutputV1(_StrictMiddlewareModel):
 
     tag: Literal["playbill-floor-output-v1"] = "playbill-floor-output-v1"
     format: Literal[
-        "playbill-floor-export-v2", "playbill-floor-export-v5", "playbill-floor-export-v6"
+        "playbill-floor-export-v2",
+        "playbill-floor-export-v5",
+        "playbill-floor-export-v6",
+        "playbill-floor-export-v7",
     ] = "playbill-floor-export-v2"
     # Opt-in parts a refresh exports; "discovery" adds the discovery cards.
     include: tuple[Literal["discovery"], ...] = ()
@@ -356,20 +361,29 @@ class FloorManifestFileV1(_StrictMiddlewareModel):
 
 
 class FloorFreshnessManifestV2(_StrictMiddlewareModel):
-    """The exact v2 manifest shape needed by the presentation-only freshness check."""
+    """The manifest shape needed by the presentation-only freshness check (v2, v5, v6, v7)."""
 
     tag: Literal[
-        "playbill-floor-manifest-v2", "playbill-floor-manifest-v5", "playbill-floor-manifest-v6"
+        "playbill-floor-manifest-v2",
+        "playbill-floor-manifest-v5",
+        "playbill-floor-manifest-v6",
+        "playbill-floor-manifest-v7",
     ] = "playbill-floor-manifest-v2"
     format: Literal[
-        "playbill-floor-export-v2", "playbill-floor-export-v5", "playbill-floor-export-v6"
+        "playbill-floor-export-v2",
+        "playbill-floor-export-v5",
+        "playbill-floor-export-v6",
+        "playbill-floor-export-v7",
     ] = "playbill-floor-export-v2"
-    # v5 names its rendering rule, the coordinate's generation and its notes.
+    # v5+ names its rendering rule, the coordinate's generation and its notes.
     renderer: str | None = None
     coordinate: AcceptedCoordinate
     generation: int | None = Field(default=None, ge=0)
     notes_digest: str | None = None
-    files: tuple[FloorManifestFileV1, ...]
+    # v7 splits per-file entries into checksums.json, binding them by count and digest.
+    file_count: int | None = Field(default=None, ge=0)
+    checksums_digest: str | None = None
+    files: tuple[FloorManifestFileV1, ...] | None = None
     floor_digest: str
 
     @field_validator("floor_digest")
@@ -379,15 +393,35 @@ class FloorFreshnessManifestV2(_StrictMiddlewareModel):
             raise ValueError("floor digest must be tagged SHA-256")
         return value
 
+    @field_validator("checksums_digest")
+    @classmethod
+    def _checksums_digest(cls, value: str | None) -> str | None:
+        if value is not None and _SHA256_RE.fullmatch(value) is None:
+            raise ValueError("floor checksums digest must be tagged SHA-256")
+        return value
+
     @model_validator(mode="after")
     def _inventory_is_canonical(self) -> "FloorFreshnessManifestV2":
+        if self.tag != self.format.replace("export", "manifest"):
+            raise ValueError("floor manifest tag differs from its format")
+        if self.format == "playbill-floor-export-v7":
+            if (
+                self.renderer is None
+                or self.generation is None
+                or self.notes_digest is None
+                or self.file_count is None
+                or self.checksums_digest is None
+                or self.files is not None
+            ):
+                raise ValueError("floor manifest fields differ from its format")
+            return self
+        if self.files is None or self.file_count is not None or self.checksums_digest is not None:
+            raise ValueError("floor manifest fields differ from its format")
         paths = [item.path for item in self.files]
         if paths != sorted(paths, key=lambda item: item.encode("utf-8")):
             raise ValueError("floor manifest inventory must be byte-sorted")
         if len(paths) != len(set(paths)) or "manifest.json" in paths:
             raise ValueError("floor manifest inventory paths must be unique and exclude itself")
-        if self.tag != self.format.replace("export", "manifest"):
-            raise ValueError("floor manifest tag differs from its format")
         expected_digest = typed_digest(
             Sha256Value,
             self.format,
@@ -704,19 +738,44 @@ class CoverageMiddlewareV1:
         return parts[: len(floor_parts)] == floor_parts
 
     def _read_floor_manifest(self) -> FloorFreshnessManifestV2:
+        import hashlib
+
+        from cruxible_client.contracts.floor import (
+            FLOOR_CHECKSUMS_PATH,
+            FloorChecksums,
+        )
+
         root = self._root.resolve()
         floor_root = (self._root / FLOOR_PATH).resolve()
         if not floor_root.is_relative_to(root):
             raise CoverageError("floor output escapes the workspace root")
         path = floor_root / "manifest.json"
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            payload = json.loads(_read_regular_file(path).decode("utf-8"))
+        except (OSError, _SafeFileReadError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise CoverageError("floor manifest is unavailable") from exc
         try:
-            return FloorFreshnessManifestV2.model_validate(payload)
+            manifest = FloorFreshnessManifestV2.model_validate(payload)
         except ValueError as exc:
             raise CoverageError("floor manifest is invalid") from exc
+        if manifest.tag == "playbill-floor-manifest-v7":
+            checksums_path = floor_root / FLOOR_CHECKSUMS_PATH
+            try:
+                checksums_bytes = _read_regular_file(checksums_path)
+            except (OSError, _SafeFileReadError) as exc:
+                raise CoverageError("floor checksums are unavailable") from exc
+            actual_digest = "sha256:" + hashlib.sha256(checksums_bytes).hexdigest()
+            if actual_digest != manifest.checksums_digest:
+                raise CoverageError("floor checksums digest differs from manifest")
+            try:
+                checksums = FloorChecksums.model_validate(json.loads(checksums_bytes))
+            except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+                raise CoverageError("floor checksums are invalid") from exc
+            if checksums.floor_digest != manifest.floor_digest or (
+                manifest.file_count is not None and len(checksums.files) != manifest.file_count
+            ):
+                raise CoverageError("floor checksums do not match manifest")
+        return manifest
 
     # -- event -> observations ----------------------------------------------
 
@@ -781,6 +840,31 @@ def coverage_middleware(
         resolve=resolve,
         resolve_floor_generations=resolve_floor_generations,
     )
+
+
+_READ_REGULAR_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+
+
+class _SafeFileReadError(OSError):
+    """The opened floor file is not a regular file."""
+
+
+def _read_regular_file(path: Path) -> bytes:
+    """Read a workspace floor file from a non-symlink regular-file descriptor."""
+
+    handle = os.open(path, _READ_REGULAR_FLAGS)
+    try:
+        if not stat.S_ISREG(os.fstat(handle).st_mode):
+            raise _SafeFileReadError(f"{path} is not a regular file")
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(handle, 1 << 20)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(handle)
 
 
 __all__ = [

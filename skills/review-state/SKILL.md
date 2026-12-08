@@ -5,57 +5,23 @@ description: Diagnose requested questions about Cruxible state, evidence, propos
 
 # Review state
 
-> Requires the `cruxible` CLI or MCP server (`uv tool install cruxible` or `pip install cruxible`).
+> Start with `cruxible orient`, `cruxible next`, and `.cruxible/floor/`. For read or review scripts, use `cruxible python` typed by `.cruxible/schema.py` (`cx.get(Model, id)`, `cx.list(Model)`). Grep `python-sdk.md` or `Docs:` only when needed (`rg ... | head -40`; skip `advanced-sdk.md` and `cli-reference.md` unless needed).
 
-An instance describes its own vocabulary through `cruxible orient` (the
-index), ClaimType descriptions (`cruxible get ClaimType:NAME`), named queries and governed Documents linked by
-`guides`. Read the part relevant to the user's question. A requested diagnosis
-does not imply an audit of every kind or permission to repair the instance.
+## 1. Read minimally, inline, and stay read-only
 
-`next` reports attention and served repairs; `query` answers questions as
-rows with verdict flags; `get` exposes a reference's summary, evidence, why
-and history. Evidence belongs to each Claim: `query KIND --claims` names the
-Claims behind each cell, and `get CLAIM --detail evidence` shows what one
-rests on. Distinguish an explicit none from an unknown or unexamined value.
-A stored Claim is not automatically supported, and a proposal is not accepted
-state. Name the evidence and coordinate behind a conclusion. Before
-re-deriving one, check whether an accepted Claim already answers the question;
-cite it instead of recomputing, and use `next` to see what changed since.
-`since` lists what was accepted after a generation you name (a coordinate
-carries one): each changed member and how it changed, so the state itself
-answers what happened since last time and no separate end-of-session report
-is needed.
+- Accepted state and `.cruxible/floor/` are the durable memory; avoid parallel session logs or re-reading old one-off write scripts.
+- Map the instance with `cruxible orient`, `cruxible next --json` (compact single-line output omitting `repair.alternatives`; add `--verbose` only when full alternatives are needed), and `.cruxible/floor/` without turning diagnosis into unrequested writes.
+- Filter JSON inline instead of redirecting to temp files and parsing in a second turn. Prefer one `cruxible python` review script or `cruxible query KIND --limit 5000` / `--all` over 15 to 35 separate CLI calls.
+- Distinguish explicit `none`, `unknown`, `uncovered`, and `contested` verdicts. Name the evidence, coordinate, and limits of what you checked.
 
-Pair Subjects have immutable ends and facts of their own. Follow served
-pair/backlink cursors; hidden counts do not disclose hidden members. Governed
-Documents retain their own links and citations. A Runbook's retained runs
-describe the definition each run used; its current preview describes the
-head, not a historical execution.
+## 2. Attestations, drift, and stale dependencies
 
-An attestation records examination of an exact Claim version. It accepts the
-same evidence choices as a write: because/own words, a section, a file
-passage, a Capture or a contract. Supporting, contradicting and unsure have
-different consequences. An attestation is a signed append, never proposal
-approval; append one only when requested, with what was actually examined.
-A judgment's `based_on` pins name the Claims it was made from; a requested
-judgment over a live observation pins it as `--based-on kind/id#field`, and a
-field holding several Claims refuses with each candidate `CLM-...` id.
+- Attestations record signed examination of an exact Claim version only when requested. They are never proposal approval.
+- Attestations never rebind drifted citations and never refresh stale dependency pins; inspect what changed, then rebind, revise, or retire as appropriate. On compare-and-set or stale-coordinate refusals during authorized repairs, re-read the new head and reconcile instead of dropping guards or retrying blindly.
 
-Never approve your own proposal, even with auth off. A second agent (normally
-a subagent) acting as its own principal (`reviewer`, from `init
---require-independent-approval` or `principal add`) reviews the exact
-candidate digest and approves; with no second principal, set one up rather than
-self-approve, and the person approves only if they asked to. A reviewer
-subagent uses the CLI with the reviewer's settings (`cruxible context use
---principal reviewer` or `CRUXIBLE_PRINCIPAL_ID=reviewer`): subagents share the
-parent's MCP servers. `proposal review` prints each proposed value change with the Captures it
-cites and their text (an erased or unavailable body says so), then one block
-per definition (a Line's bindings and parameters, a mandate's ClaimType table,
-a Runbook's steps, a Trigger's schedule, a provider build's package and
-each operation's effect, capability, Contracts and endpoints; a `--move`
-proposal says which observation settle grants and Line enablements it keeps); `--json` adds the stored fields
-grouped by kind, `--detail` every member. The [governance reference](references/governance-flow.md)
-covers acceptance and changed candidates. Authorized repairs use
-[guarded edits](references/concurrent-edits.md). Report findings with
-references, evidence, repair and limits of what was checked; do not turn
-diagnosis into an unrequested mutation.
+## 3. Independent proposal review
+
+- Never approve your own proposal, even with daemon auth off or local policy allowing self-approval. Cold trust-boundary changes (principals, provider publishes, vocabulary, settle grants beyond observations) always need review; a proposal is not accepted state until its acceptance receipt coordinate lands.
+- Register the `reviewer` principal once (`cruxible principal add reviewer --key-dir <DIR>`) and commit the proposal (`accept="never"`) **before** spawning the reviewer. Pass `--signer-id reviewer` / signer key path (or signer env vars), the proposal ID, and the exact `candidate_digest`. On the writer side, trust `tx.receipt` instead of dumping full `proposal review` before handoff, and wait once on the reviewer instead of polling `cruxible proposal list`.
+- Spawn a fresh ephemeral reviewer per batched proposal so context stays bounded. Inspect candidates with `cruxible proposal review ID --json --include-changes` (default page size is `50` value changes and `20` definitions; raise with `--changes-limit N` up to `200`, or run a single `cruxible python` script). Repeated identical citations are hoisted to `citations` (referenced by `citation_refs`) and repeated excerpt text (`>= 40` chars) across distinct `CAP-` handles is hoisted to `cited_texts` (`text_ref`) while preserving per-Claim `CAP-` handles.
+- Page remaining items with `--changes-from N` and `--definitions-from N`, add `--include-blast-radius` when blast-radius counts are nonzero, verify values, primary-source citations, definitions, affected identities, and exact `candidate_digest`, then sign and approve that exact digest. A changed or stale candidate needs fresh review; only its author readmits a stale proposal, and old approvals never transfer.

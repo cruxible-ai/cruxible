@@ -1,16 +1,18 @@
-"""The floor v6 manifest and the floor delta: one shape on both sides of the wire.
+"""The floor v7 manifest, checksums inventory, and floor delta: one shape on both sides of the wire.
 
-The floor is a pure function of an accepted coordinate. Its root
-``manifest.json`` binds every file to its content digest and to ``changed_at``,
+The floor is a pure function of an accepted coordinate. Its compact root
+``manifest.json`` (< 1 KB) names the coordinate, generation, renderer, notes
+digest, file count, ``checksums_digest`` and ``floor_digest``. Its sibling
+``checksums.json`` binds every file to its content digest and to ``changed_at``,
 the latest accepted generation that touched any of the file's inputs. Because
 the stamp is ledger-derived, the files a client at ``base`` lacks are exactly
 those with ``changed_at > base`` plus the paths the floor dropped since then,
 and a delta between two generations is a deterministic function of the pair.
 
-Both sides derive ``manifest.json`` from the same model and the same renderer,
-so the manifest is never shipped inside a delta: the receiver rebuilds it from
-its own base manifest plus the delta, and the head manifest digest proves the
-result before anything is written.
+Both sides derive ``checksums.json`` and ``manifest.json`` from the same models
+and renderers, so neither is shipped inside a delta: the receiver rebuilds both
+from its own base inventory plus the delta, and the head manifest digest proves
+the result before anything is written.
 """
 
 from __future__ import annotations
@@ -30,13 +32,15 @@ from cruxible_client.contracts.canonical import Sha256Value, canonical_bytes, ty
 from cruxible_client.contracts.primitives import pretty_json
 from cruxible_client.contracts.projection import AcceptedCoordinate
 
-FLOOR_FORMAT = "playbill-floor-export-v6"
+FLOOR_FORMAT: Literal["playbill-floor-export-v7"] = "playbill-floor-export-v7"
 FLOOR_MANIFEST_PATH = "manifest.json"
+FLOOR_CHECKSUMS_PATH = "checksums.json"
 # Local metadata the workspace writer adds outside the daemon-verified manifest:
-# `.gitignore` ignores the floor itself; the indexes join workspace bindings:
+# `.gitignore` keeps the floor out of Git; `.ignore` lets ripgrep search inside
+# `.cruxible/floor` by default; the indexes join workspace bindings:
 # `sources/INDEX` is the daemon's `sources/LEDGER` with workspace paths joined
 # in, and `projections/INDEX` binds workspace files to accepted refs.
-FLOOR_LOCAL_PATHS = frozenset({".gitignore", "projections/INDEX", "sources/INDEX"})
+FLOOR_LOCAL_PATHS = frozenset({".gitignore", ".ignore", "projections/INDEX", "sources/INDEX"})
 
 _SHA256 = r"^sha256:[0-9a-f]{64}$"
 _OID = r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
@@ -80,12 +84,12 @@ def floor_path_key(value: str) -> str:
 
 
 _RESERVED_KEYS = frozenset(
-    floor_path_key(path) for path in (FLOOR_MANIFEST_PATH, *FLOOR_LOCAL_PATHS)
+    floor_path_key(path) for path in (FLOOR_MANIFEST_PATH, FLOOR_CHECKSUMS_PATH, *FLOOR_LOCAL_PATHS)
 )
 
 
 def floor_path_reserved(value: str) -> bool:
-    """Whether ``value`` names, on some filesystem, the manifest or a client-owned file."""
+    """Whether ``value`` names, on some filesystem, floor metadata or a client-owned file."""
 
     return floor_path_key(value) in _RESERVED_KEYS
 
@@ -115,7 +119,12 @@ def check_floor_paths(paths: Iterable[str], *, label: str) -> None:
         keys[key] = path
     directories = {
         key
-        for path in (*keys.values(), FLOOR_MANIFEST_PATH, *FLOOR_LOCAL_PATHS)
+        for path in (
+            *keys.values(),
+            FLOOR_MANIFEST_PATH,
+            FLOOR_CHECKSUMS_PATH,
+            *FLOOR_LOCAL_PATHS,
+        )
         for key in _directory_keys(path)
     }
     for key, path in keys.items():
@@ -152,35 +161,50 @@ def floor_inventory_digest(
     return typed_digest(Sha256Value, FLOOR_FORMAT, {"files": rows}).tagged
 
 
+class FloorChecksums(_StrictFloorModel):
+    """The per-file SHA-256 inventory stored in ``checksums.json``.
+
+    Byte-sorted entries bound by ``floor_digest`` (and bound from the compact
+    root ``manifest.json`` by ``checksums_digest``, ``floor_digest`` and
+    ``file_count``).
+    """
+
+    tag: Literal["playbill-floor-checksums-v1"] = "playbill-floor-checksums-v1"
+    format: Literal["playbill-floor-export-v7"] = "playbill-floor-export-v7"
+    files: tuple[FloorEntry, ...]
+    floor_digest: str = Field(pattern=_SHA256)
+
+    @model_validator(mode="after")
+    def _inventory(self) -> FloorChecksums:
+        paths = [item.path for item in self.files]
+        if paths != sorted(set(paths), key=lambda item: item.encode("utf-8")):
+            raise ValueError("floor checksums inventory must be byte-sorted and unique")
+        check_floor_paths(paths, label="a floor manifest")
+        if self.floor_digest != floor_inventory_digest(self.files):
+            raise ValueError("floor checksums root digest differs from its inventory")
+        return self
+
+
 class FloorManifest(_StrictFloorModel):
-    """The root manifest: the coordinate, its generation, the renderer and every file.
+    """The compact root manifest header: coordinate, generation, renderer and digests.
 
     ``renderer`` names the rendering rule (format revision and compiler digest).
     Two floors with the same renderer and generation are the same bytes.
+    Per-file SHA-256 entries live in ``checksums.json`` (``FloorChecksums``),
+    bound here by ``file_count``, ``checksums_digest`` and ``floor_digest``.
     """
 
-    tag: Literal["playbill-floor-manifest-v6"] = "playbill-floor-manifest-v6"
-    format: Literal["playbill-floor-export-v6"] = "playbill-floor-export-v6"
+    tag: Literal["playbill-floor-manifest-v7"] = "playbill-floor-manifest-v7"
+    format: Literal["playbill-floor-export-v7"] = "playbill-floor-export-v7"
     renderer: str = Field(pattern=_SHA256)
     coordinate: AcceptedCoordinate
     generation: int = Field(ge=0)
     # The digest of every rationale the floor's changes/ files show
     # (``floor_notes_digest``).
     notes_digest: str = Field(pattern=_SHA256)
-    files: tuple[FloorEntry, ...]
+    file_count: int = Field(ge=0)
+    checksums_digest: str = Field(pattern=_SHA256)
     floor_digest: str = Field(pattern=_SHA256)
-
-    @model_validator(mode="after")
-    def _inventory(self) -> FloorManifest:
-        paths = [item.path for item in self.files]
-        if paths != sorted(set(paths), key=lambda item: item.encode("utf-8")):
-            raise ValueError("floor manifest inventory must be byte-sorted and unique")
-        check_floor_paths(paths, label="a floor manifest")
-        if any(item.changed_at > self.generation for item in self.files):
-            raise ValueError("a floor file cannot change after the floor's generation")
-        if self.floor_digest != floor_inventory_digest(self.files):
-            raise ValueError("floor manifest root digest differs from its inventory")
-        return self
 
 
 def floor_notes_digest(rationales: Mapping[int, Iterable[str]]) -> str:
@@ -197,31 +221,69 @@ def floor_notes_digest(rationales: Mapping[int, Iterable[str]]) -> str:
     ).tagged
 
 
-def build_floor_manifest(
+def build_floor_checksums(
+    files: Mapping[str, tuple[str, int, int]],
     *,
-    renderer: str,
-    coordinate: BaseModel,
-    generation: int,
-    notes_digest: str,
-    files: dict[str, tuple[str, int, int]],
-) -> FloorManifest:
-    """Build the manifest from ``path -> (content_digest, byte_length, changed_at)``.
-
-    ``coordinate`` is any accepted-coordinate model of the one wire shape.
-    """
+    generation: int | None = None,
+) -> FloorChecksums:
+    """Build ``checksums.json`` from ``path -> (content_digest, byte_length, changed_at)``."""
 
     entries = tuple(
         FloorEntry(path=path, content_digest=digest, byte_length=size, changed_at=changed)
         for path in sorted(files, key=lambda item: item.encode("utf-8"))
         for digest, size, changed in (files[path],)
     )
+    if generation is not None and any(item.changed_at > generation for item in entries):
+        raise ValueError("a floor file cannot change after the floor's generation")
+    return FloorChecksums(files=entries, floor_digest=floor_inventory_digest(entries))
+
+
+def render_floor_checksums(checksums: FloorChecksums) -> bytes:
+    """The exact ``checksums.json`` bytes both sides derive from the model."""
+
+    value = json.loads(canonical_bytes(checksums.model_dump(mode="json")))
+    return pretty_json(value).encode("utf-8") + b"\n"
+
+
+def content_digest(content: bytes) -> str:
+    return "sha256:" + hashlib.sha256(content).hexdigest()
+
+
+def floor_checksums_digest(checksums: FloorChecksums) -> str:
+    """The digest of a floor's rendered ``checksums.json`` bytes."""
+
+    return content_digest(render_floor_checksums(checksums))
+
+
+def build_floor_manifest(
+    *,
+    renderer: str,
+    coordinate: BaseModel,
+    generation: int,
+    notes_digest: str,
+    files: Mapping[str, tuple[str, int, int]] | FloorChecksums,
+) -> FloorManifest:
+    """Build the compact manifest from ``path -> (content_digest, byte_length, changed_at)``
+    or a validated ``FloorChecksums``.
+
+    ``coordinate`` is any accepted-coordinate model of the one wire shape.
+    """
+
+    checksums = (
+        files
+        if isinstance(files, FloorChecksums)
+        else build_floor_checksums(files, generation=generation)
+    )
+    if any(item.changed_at > generation for item in checksums.files):
+        raise ValueError("a floor file cannot change after the floor's generation")
     return FloorManifest(
         renderer=renderer,
         coordinate=AcceptedCoordinate.model_validate(coordinate.model_dump(mode="json")),
         generation=generation,
         notes_digest=notes_digest,
-        files=entries,
-        floor_digest=floor_inventory_digest(entries),
+        file_count=len(checksums.files),
+        checksums_digest=floor_checksums_digest(checksums),
+        floor_digest=checksums.floor_digest,
     )
 
 
@@ -230,10 +292,6 @@ def render_floor_manifest(manifest: FloorManifest) -> bytes:
 
     value = json.loads(canonical_bytes(manifest.model_dump(mode="json")))
     return pretty_json(value).encode("utf-8") + b"\n"
-
-
-def content_digest(content: bytes) -> str:
-    return "sha256:" + hashlib.sha256(content).hexdigest()
 
 
 def floor_manifest_digest(manifest: FloorManifest) -> str:
@@ -390,22 +448,27 @@ class FloorApplyResult(_StrictFloorModel):
 
 
 __all__ = [
+    "FLOOR_CHECKSUMS_PATH",
     "FLOOR_STAGING_NAME",
     "FLOOR_FORMAT",
     "FLOOR_LOCAL_PATHS",
     "FLOOR_MANIFEST_PATH",
     "FloorApplyResult",
+    "FloorChecksums",
     "FloorDeltaFile",
     "FloorDelta",
     "FloorEntry",
     "FloorHead",
     "FloorManifest",
+    "build_floor_checksums",
     "build_floor_manifest",
     "content_digest",
+    "floor_checksums_digest",
     "floor_delta_digest",
     "floor_inventory_digest",
     "floor_manifest_digest",
     "floor_notes_digest",
+    "render_floor_checksums",
     "render_floor_manifest",
     "check_floor_paths",
     "floor_path_key",

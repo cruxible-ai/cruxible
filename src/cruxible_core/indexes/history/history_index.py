@@ -23,7 +23,7 @@ import threading
 import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -1109,6 +1109,39 @@ class HistoryReader:
         ).fetchall()
         return tuple(ArtifactVersionLocation(*row) for row in rows)
 
+    def recent_digests_by_path(
+        self,
+        path: str,
+        *,
+        identity: str | None = None,
+        limit: int,
+    ) -> tuple[tuple[str, ...], bool]:
+        """Newest accepted digests for ``path`` up to ``limit``, in ``versions_by_path`` order.
+
+        Returns ``(digests, truncated)`` where ``truncated`` is True if older accepted
+        versions exist beyond ``limit``. One bounded index walk with no temporary B-tree.
+        """
+
+        cap = max(1, limit)
+        rows = self._connection.execute(
+            "SELECT artifact_digest, identity FROM artifact_versions "
+            "INDEXED BY versions_by_path "
+            "WHERE path=? AND occurrence_sequence<=? "
+            "ORDER BY occurrence_sequence DESC LIMIT ?",
+            (path, self.sequence, cap + 1),
+        ).fetchall()
+        truncated = len(rows) > cap
+        found: list[str] = []
+        seen: set[str] = set()
+        for artifact_digest, row_identity in rows[:cap]:
+            if identity is not None and str(row_identity) != identity:
+                continue
+            digest = str(artifact_digest)
+            if digest and digest not in seen:
+                seen.add(digest)
+                found.append(digest)
+        return tuple(found), truncated
+
     def artifact_occurrences(self) -> tuple[ArtifactVersionLocation, ...]:
         """Enumerate retained artifact appearances for whole-history curation."""
         return tuple(
@@ -1152,6 +1185,68 @@ def _history_chain(connection: sqlite3.Connection, *, through: int) -> str:
     return digest
 
 
+#: Bound retained SQLite WAL file size after checkpoints (4 MiB).
+WORKING_WAL_JOURNAL_SIZE_LIMIT = 4 * 1024 * 1024
+#: Run a non-blocking WAL checkpoint once per this many committed working writes.
+WORKING_WAL_CHECKPOINT_STRIDE = 16
+_WAL_COMMIT_COUNTS: OrderedDict[tuple[int, int], int] = OrderedDict()
+_WAL_COMMIT_LOCK = threading.Lock()
+_WAL_COMMIT_TRACKED_MAX = 256
+
+
+def configure_working_wal(connection: sqlite3.Connection) -> None:
+    """Apply explicit WAL journal size limit to a derived SQLite writer connection."""
+
+    connection.execute(f"PRAGMA journal_size_limit={WORKING_WAL_JOURNAL_SIZE_LIMIT}")
+
+
+def _record_wal_commit(identity: tuple[int, int]) -> int:
+    with _WAL_COMMIT_LOCK:
+        count = _WAL_COMMIT_COUNTS.get(identity, 0) + 1
+        _WAL_COMMIT_COUNTS[identity] = count
+        _WAL_COMMIT_COUNTS.move_to_end(identity)
+        while len(_WAL_COMMIT_COUNTS) > _WAL_COMMIT_TRACKED_MAX:
+            _WAL_COMMIT_COUNTS.popitem(last=False)
+        return count
+
+
+def _maybe_checkpoint_working_wal(
+    connection: sqlite3.Connection,
+    before: tuple[int, ...] | None,
+) -> None:
+    """Opportunistically fold WAL pages between COMMIT and stamp publication.
+
+    Runs a non-blocking ``PASSIVE`` checkpoint once every
+    ``WORKING_WAL_CHECKPOINT_STRIDE`` commits, or a zero-wait ``TRUNCATE``
+    checkpoint whenever the prior stamp already showed the WAL at or above
+    ``WORKING_WAL_JOURNAL_SIZE_LIMIT``. Errors never fail the enclosing commit.
+    """
+
+    if before is None or len(before) < 2:
+        return
+    wal_size = before[7] if len(before) > 7 else 0
+    over_limit = wal_size >= WORKING_WAL_JOURNAL_SIZE_LIMIT
+    count = _record_wal_commit((before[0], before[1]))
+    if not over_limit and count % WORKING_WAL_CHECKPOINT_STRIDE != 0:
+        return
+    if over_limit:
+        prior_timeout_row = connection.execute("PRAGMA busy_timeout").fetchone()
+        prior_timeout = int(prior_timeout_row[0]) if prior_timeout_row is not None else 5000
+        try:
+            connection.execute("PRAGMA busy_timeout=0")
+            row = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if row is not None and row[0] != 0:
+                connection.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        except sqlite3.Error:
+            pass
+        finally:
+            with suppress(sqlite3.Error):
+                connection.execute(f"PRAGMA busy_timeout={prior_timeout}")
+        return
+    with suppress(sqlite3.Error):
+        connection.execute("PRAGMA wal_checkpoint(PASSIVE)")
+
+
 def commit_working_write(
     connection: sqlite3.Connection,
     file_stamp: Callable[[], tuple[int, ...] | None],
@@ -1170,6 +1265,7 @@ def commit_working_write(
     """
     version = connection.execute("PRAGMA data_version").fetchone()
     connection.commit()
+    _maybe_checkpoint_working_wal(connection, before)
     connection.execute("BEGIN IMMEDIATE")
     after = file_stamp()
     if (
@@ -1516,6 +1612,7 @@ class AcceptedHistoryIndex:
             connection.execute("PRAGMA foreign_keys=ON")
             if connection.execute("PRAGMA journal_mode=WAL").fetchone() != ("wal",):
                 raise ProjectionIntegrityError("history index requires WAL mode")
+            configure_working_wal(connection)
             schema = _schema_rows(connection)
             if not schema:
                 connection.executescript(_SCHEMA)

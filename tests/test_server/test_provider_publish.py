@@ -10,14 +10,37 @@ runtime wheel the publish transfers.
 
 from __future__ import annotations
 
+import json
+import os
 import sys
+import tomllib
+import zipfile
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import pytest
+from packaging.utils import canonicalize_name, parse_wheel_filename
+from scripts.provision_provider_wheelhouse import (
+    WHEELHOUSE_ENV,
+    load_provisioned_wheelhouse,
+    provision_wheelhouse,
+)
 
+from cruxible_client._error_base import CoreError
+from cruxible_client.contracts.cas_contracts import BodyAccessContext
+from cruxible_client.contracts.provider_installation import ProviderInstallRequest
 from cruxible_client.transport.http import CruxibleClient
-from cruxible_core.cli.provider_publish import RUNTIME_PYTHON_ENV, publish_provider_file
+from cruxible_core.cli.provider_publish import (
+    RUNTIME_PYTHON_ENV,
+    publish_provider_file,
+)
+from cruxible_core.cli.provider_wheels import install_provider_wheel
 from cruxible_core.errors import ConfigError
+from cruxible_core.providers import package_materialization
+from cruxible_core.runtime.playbill_manager import get_playbill_manager
+from cruxible_core.runtime.provider_runtime import PROVIDER_RUNTIME_CONFIG_PATH
+from tests.support.provider_checkout import provider_checkout_path
 from tests.support.provider_installation import (
     local_call_capability_files,
     local_call_contract_files,
@@ -30,6 +53,8 @@ from tests.test_server.test_provider_installation import (  # noqa: F401 (fixtur
 )
 
 pytestmark = pytest.mark.executor_only
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 SOURCE = '''"""Adds {step} to n."""
 
@@ -51,8 +76,130 @@ def increment(n: int) -> dict:
 def _require_packager() -> None:
     try:
         import cruxible_provider_runtime.single_file  # noqa: F401
-    except ModuleNotFoundError:
-        pytest.skip("the installed cruxible-provider-runtime has no single-file packager (0.6.0)")
+    except ModuleNotFoundError as exc:
+        pytest.fail(
+            "cruxible-provider-runtime>=0.6.0 with single_file packager is required "
+            "(declared in pyproject.toml and pinned via CRUXIBLE_PROVIDERS_COMMIT); "
+            f"cannot import cruxible_provider_runtime.single_file: {exc}"
+        )
+
+
+def _make_unrelated_wheel(directory: Path) -> Path:
+    name = "unrelated-extra-pkg"
+    dist = "unrelated_extra_pkg"
+    version = "1.0.0"
+    path = directory / f"{dist}-{version}-py3-none-any.whl"
+    dist_info = f"{dist}-{version}.dist-info"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(f"{dist}/__init__.py", "VALUE = 1\n")
+        archive.writestr(
+            f"{dist_info}/METADATA",
+            f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n",
+        )
+        archive.writestr(
+            f"{dist_info}/WHEEL",
+            "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        )
+        archive.writestr(f"{dist_info}/RECORD", "")
+    return path
+
+
+@dataclass(frozen=True)
+class _OfflineWheelhouse:
+    runtime_wheel: Path
+    runtime_deps: tuple[Path, ...]
+    build_deps: tuple[Path, ...]
+    unrelated_wheel: Path
+    registry_packages: dict[str, dict[str, Any]]
+
+    @property
+    def registry_pyyaml_package(self) -> dict[str, Any]:
+        return self.registry_packages["pyyaml"]
+
+    @property
+    def all_wheels(self) -> tuple[Path, ...]:
+        return (self.runtime_wheel, *self.runtime_deps, *self.build_deps, self.unrelated_wheel)
+
+    def runtime_deps_without(self, *excluded: str) -> tuple[Path, ...]:
+        excluded_names = {canonicalize_name(name) for name in excluded}
+        return tuple(
+            path
+            for path in self.runtime_deps
+            if canonicalize_name(parse_wheel_filename(path.name)[0]) not in excluded_names
+        )
+
+    @property
+    def runtime_deps_without_pyyaml(self) -> tuple[Path, ...]:
+        return self.runtime_deps_without("pyyaml")
+
+
+@pytest.fixture(scope="session")
+def offline_wheelhouse(tmp_path_factory: pytest.TempPathFactory) -> _OfflineWheelhouse:
+    """Complete target-compatible runtime and build-backend wheels for offline tests.
+
+    Reuses ``CRUXIBLE_OFFLINE_WHEELHOUSE`` when provisioned by CI (via
+    ``scripts/provision_provider_wheelhouse.py``), or resolves and provisions
+    the complete target-compatible locked closure once per session from
+    ``CRUXIBLE_PROVIDERS_CHECKOUT`` / ``uv.lock`` before offline tests deny
+    network access and clear ``UV_CACHE_DIR``.
+    """
+
+    _require_packager()
+    provisioned = None
+    env_root = os.environ.get(WHEELHOUSE_ENV)
+    if env_root:
+        provisioned = load_provisioned_wheelhouse(Path(env_root))
+        assert provisioned is not None, (
+            f"{WHEELHOUSE_ENV}={env_root} is incomplete or targets another environment"
+        )
+    if provisioned is None:
+        directory = tmp_path_factory.mktemp("offline-publish-wheelhouse")
+        provisioned = provision_wheelhouse(
+            directory,
+            providers_checkout=provider_checkout_path(),
+            repo_root=REPO_ROOT,
+        )
+    assert "pyyaml" in provisioned.registry_packages, (
+        "provisioned wheelhouse must retain locked registry package metadata for pyyaml"
+    )
+    extra_dir = tmp_path_factory.mktemp("offline-publish-extra")
+    unrelated_wheel = _make_unrelated_wheel(extra_dir)
+    return _OfflineWheelhouse(
+        runtime_wheel=provisioned.runtime_wheel,
+        runtime_deps=provisioned.runtime_deps,
+        build_deps=provisioned.build_deps,
+        unrelated_wheel=unrelated_wheel,
+        registry_packages=provisioned.registry_packages,
+    )
+
+
+@pytest.fixture
+def offline_installer_http(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: Any):
+    """Daemon HTTP fixture for offline publish tests (never skips when runtime is installed)."""
+
+    _require_packager()
+    state = tmp_path / "server-state"
+    config = state / PROVIDER_RUNTIME_CONFIG_PATH
+    config.parent.mkdir(parents=True)
+    config.write_text(
+        json.dumps(
+            {
+                "provider_index_urls": [
+                    "https://pypi.org/simple",
+                    "https://files.pythonhosted.org/",
+                ],
+            }
+        )
+    )
+    from tests.test_server.conftest import _playbill_http
+
+    world = _playbill_http(
+        tmp_path, monkeypatch, require_independent_approval=getattr(request, "param", False)
+    )
+    http, instance_id, reviewer = next(world)
+    yield http, instance_id, reviewer
+    for _ in world:
+        pass
 
 
 @pytest.fixture
@@ -129,6 +276,302 @@ def test_publish_run_edit_and_move_is_one_command_and_one_approval(
     assert _run_line(instance_id, line) == {"n": 4}
 
 
+def test_publish_discovers_accepted_structured_row_contracts_and_partial_declares(
+    publisher: tuple[Any, CruxibleClient, str, Any, Path],
+    tmp_path: Path,
+) -> None:
+    """Publish discovers structured row Contracts from accepted kinds and partial --declares."""
+
+    from cruxible_client import Cruxible
+    from cruxible_client.advanced import (
+        CaptureContractInputRecord,
+        CaptureDecoding,
+        CaptureDecodingLimits,
+        CaptureLayout,
+        ExtractField,
+        LayoutRecordSet,
+    )
+    from cruxible_client.contracts.get_reads import GetRequest
+
+    _http, client, instance_id, _reviewer, runtime = publisher
+    cx = Cruxible._from_client(client, instance_id=instance_id, workspace=tmp_path)
+
+    # Seed accepted nested detail Contracts, row Contracts, a CaptureContract with a structured
+    # LayoutRecordSet.row, and the operation's in/out Contracts.
+    contracts_intent = (
+        cx.change_set(rationale="Seed row Contracts and nested detail Contracts.")
+        .contract(
+            "feed.row.detail",
+            version=1,
+            fields={"code": "string{min_len: 1, max_len: 32}"},
+            description="Nested detail pinned by feed.row.",
+        )
+        .contract(
+            "feed.row",
+            version=1,
+            fields={
+                "item_id": "string{min_len: 1, max_len: 64}",
+                "detail": "feed.row.detail@1",
+            },
+            description="Row Contract for feed.json.",
+        )
+        .contract(
+            "partial.struct.detail",
+            version=1,
+            fields={"code": "string{min_len: 1, max_len: 32}"},
+            description="Nested detail pinned by partial.struct.row.",
+        )
+        .contract(
+            "partial.struct.row",
+            version=1,
+            fields={
+                "item_id": "string{min_len: 1, max_len: 64}",
+                "detail": "partial.struct.detail@1",
+            },
+            description="Row Contract reached via structured row ref in partial --declares.",
+        )
+        .contract(
+            "partial.str.detail",
+            version=1,
+            fields={"note": "string{min_len: 1, max_len: 64}"},
+            description="Nested detail pinned by partial.str.row.",
+        )
+        .contract(
+            "partial.str.row",
+            version=1,
+            fields={
+                "item_id": "string{min_len: 1, max_len: 64}",
+                "detail": "partial.str.detail@1",
+            },
+            description="Row Contract reached via string row ref in partial --declares.",
+        )
+        .submit()
+    )
+    assert contracts_intent.outcome is not None and contracts_intent.outcome.status == "landed", (
+        contracts_intent.diagnostics
+    )
+
+    accepted_kind_intent = (
+        cx.change_set(rationale="Accept CaptureContract with structured row Contract.")
+        .capture_contract(
+            CaptureContractInputRecord(
+                name="feed.json",
+                shape="foreign_span",
+                decoding=CaptureDecoding(
+                    format="json",
+                    limits=CaptureDecodingLimits(decoded_bytes=65536, depth=16, records=100),
+                ),
+                layout=CaptureLayout(
+                    records={
+                        "rows": LayoutRecordSet(
+                            at="/rows/*",
+                            row="feed.row@1",
+                            fields={
+                                "item_id": ExtractField(at="/item_id"),
+                                "detail": ExtractField(at="/detail", type="feed.row.detail@1"),
+                            },
+                        )
+                    }
+                ),
+            )
+        )
+        .contract(
+            "feed.consume.in",
+            version=1,
+            fields={"doc": "capture<feed.json>"},
+            description="Input referencing accepted CaptureKind feed.json.",
+        )
+        .contract(
+            "feed.consume.out",
+            version=1,
+            fields={"count": "int{min: 0}"},
+            description="Output count.",
+        )
+        .capability(
+            "feed.consume",
+            version=1,
+            description="Consume feed.json captures.",
+            effect="pure",
+            in_="feed.consume.in@1",
+            out="feed.consume.out@1",
+        )
+        .submit()
+    )
+    assert (
+        accepted_kind_intent.outcome is not None and accepted_kind_intent.outcome.status == "landed"
+    ), accepted_kind_intent.diagnostics
+
+    # Verify the accepted CaptureContract proof envelope serializes row as a structured dict.
+    proof = client.get(
+        instance_id,
+        request=GetRequest(ref="CaptureContract:feed.json", detail="proof", surface="cli"),
+    ).proof
+    assert proof is not None
+    accepted_row = proof["envelope"]["layout"]["records"]["rows"]["row"]
+    assert isinstance(accepted_row, dict)
+    assert accepted_row["name"] == "feed.row"
+    assert accepted_row["version"] == 1
+
+    # 1. Zero --declares against already-accepted structured row Contract.
+    zero_declares_src = tmp_path / "consume_accepted_feed.py"
+    zero_declares_src.write_text(
+        '''"""Consume an accepted feed.json CaptureKind."""
+
+from cruxible_provider_runtime import derive
+
+
+@derive(
+    "feed.consume",
+    serves="feed.consume",
+    input_contract="feed.consume.in@1",
+    output_contract="feed.consume.out@1",
+)
+def consume(doc) -> dict:
+    """Count rows in doc."""
+    return {"count": 0}
+''',
+        encoding="utf-8",
+    )
+    published_accepted = publish_provider_file(
+        client,
+        instance_id,
+        zero_declares_src,
+        runtime_wheel=runtime,
+    )
+    assert published_accepted.install.status == "ready"
+    assert published_accepted.install.registered is True
+    assert set(published_accepted.package.carries) == {
+        "feed.consume.in@1",
+        "feed.consume.out@1",
+        "feed.row@1",
+        "feed.row.detail@1",
+        "feed.json",
+    }
+
+    # 2. Partial --declares supplying unaccepted CaptureKinds (one structured row ref, one string
+    # row ref) while omitting the already-accepted row Contracts and nested detail Contracts.
+    partial_declares = tmp_path / "partial_declares.json"
+    partial_declares.write_text(
+        json.dumps(
+            {
+                "contracts": [
+                    {
+                        "artifact_format": "cruxible-contract-v1",
+                        "name": "partial.consume.in",
+                        "version": 1,
+                        "fields": {
+                            "structured_doc": {
+                                "type": {
+                                    "kind": "capture",
+                                    "capture_kind": "partial.struct.json",
+                                }
+                            },
+                            "string_doc": {
+                                "type": {
+                                    "kind": "capture",
+                                    "capture_kind": "partial.str.json",
+                                }
+                            },
+                        },
+                    },
+                    {
+                        "artifact_format": "cruxible-contract-v1",
+                        "name": "partial.consume.out",
+                        "version": 1,
+                        "fields": {"ok": {"type": {"kind": "bool"}}},
+                    },
+                ],
+                "capture_kinds": [
+                    {
+                        "name": "partial.struct.json",
+                        "decoding": {
+                            "format": "json",
+                            "limits": {"decoded_bytes": 65536, "depth": 16, "records": 100},
+                        },
+                        "layout": {
+                            "records": {
+                                "rows": {
+                                    "at": "/rows/*",
+                                    "row": {"name": "partial.struct.row", "version": 1},
+                                    "fields": {
+                                        "item_id": {"at": "/item_id"},
+                                        "detail": {
+                                            "at": "/detail",
+                                            "type": "partial.struct.detail@1",
+                                        },
+                                    },
+                                }
+                            }
+                        },
+                    },
+                    {
+                        "name": "partial.str.json",
+                        "decoding": {
+                            "format": "json",
+                            "limits": {"decoded_bytes": 65536, "depth": 16, "records": 100},
+                        },
+                        "layout": {
+                            "records": {
+                                "rows": {
+                                    "at": "/rows/*",
+                                    "row": "partial.str.row@1",
+                                    "fields": {
+                                        "item_id": {"at": "/item_id"},
+                                        "detail": {
+                                            "at": "/detail",
+                                            "type": "partial.str.detail@1",
+                                        },
+                                    },
+                                }
+                            }
+                        },
+                    },
+                ],
+                "built_against": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    partial_src = tmp_path / "consume_partial_feed.py"
+    partial_src.write_text(
+        '''"""Consume CaptureKinds supplied via partial --declares."""
+
+from cruxible_provider_runtime import derive
+
+
+@derive(
+    "partial.consume",
+    serves="partial.consume",
+    input_contract="partial.consume.in@1",
+    output_contract="partial.consume.out@1",
+)
+def consume_partial(structured_doc, string_doc) -> dict:
+    """Acknowledge both feeds."""
+    return {"ok": True}
+''',
+        encoding="utf-8",
+    )
+    published_partial = publish_provider_file(
+        client,
+        instance_id,
+        partial_src,
+        runtime_wheel=runtime,
+        declares=partial_declares,
+    )
+    assert published_partial.install.status == "ready"
+    assert published_partial.install.registered is True
+    assert set(published_partial.package.carries) == {
+        "partial.consume.in@1",
+        "partial.consume.out@1",
+        "partial.struct.row@1",
+        "partial.struct.detail@1",
+        "partial.str.row@1",
+        "partial.str.detail@1",
+        "partial.struct.json",
+        "partial.str.json",
+    }
+
+
 @pytest.mark.parametrize(
     ("body", "kind", "fragment"),
     [
@@ -171,3 +614,1245 @@ def test_a_file_the_packager_refuses_is_a_typed_error_before_anything_is_sent(
         publish_provider_file(Untouched(), "inst", source)  # type: ignore[arg-type]
     assert str(refused.value).startswith(f"broken_provider.py: {kind}: ")
     assert fragment in str(refused.value)
+
+
+def _format_toml_value(value: Any) -> str:
+    if isinstance(value, str):
+        return json.dumps(value)
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(_format_toml_value(item) for item in value) + "]"
+    if isinstance(value, dict):
+        inner = ", ".join(f"{k} = {_format_toml_value(v)}" for k, v in value.items())
+        return "{ " + inner + " }"
+    raise TypeError(f"unsupported TOML value: {value!r}")
+
+
+def _render_registry_package_toml(package: dict[str, Any]) -> str:
+    lines = ["[[package]]"]
+    for key in ("name", "version", "source"):
+        if key in package:
+            lines.append(f"{key} = {_format_toml_value(package[key])}")
+    if "dependencies" in package:
+        lines.append(f"dependencies = {_format_toml_value(package['dependencies'])}")
+    if "sdist" in package:
+        lines.append(f"sdist = {_format_toml_value(package['sdist'])}")
+    if "wheels" in package:
+        lines.append("wheels = [")
+        for wheel in package["wheels"]:
+            lines.append(f"    {_format_toml_value(wheel)},")
+        lines.append("]")
+    return "\n".join(lines) + "\n"
+
+
+def _replace_package_in_lock(lock_text: str, package_name: str, replacement_toml: str) -> str:
+    """Replace one ``[[package]]`` section in a ``uv.lock`` document."""
+
+    sections = lock_text.split("\n[[package]]\n")
+    out = [sections[0]]
+    replaced = False
+    for section in sections[1:]:
+        parsed = tomllib.loads("[[package]]\n" + section)["package"][0]
+        if canonicalize_name(str(parsed["name"])) == canonicalize_name(package_name):
+            out.append(replacement_toml.removeprefix("[[package]]\n").rstrip("\n"))
+            replaced = True
+        else:
+            out.append(section)
+    assert replaced, f"package {package_name!r} not found in uv.lock"
+    return "\n[[package]]\n".join(out)
+
+
+def _deny_network(monkeypatch: pytest.MonkeyPatch, cold_cache: Path) -> None:
+    cold_cache.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("UV_CACHE_DIR", str(cold_cache))
+    monkeypatch.setenv("UV_NO_CONFIG", "1")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:1")
+
+    def forbidden_stream(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(f"daemon attempted network fetch in offline mode: {args!r}")
+
+    monkeypatch.setattr(package_materialization.httpx, "stream", forbidden_stream)
+
+
+@pytest.mark.parametrize("offline_installer_http", [True], indirect=True)
+def test_offline_publish_cold_wheelhouse_installs_and_runs_without_network(
+    offline_installer_http: tuple[Any, str, Any],
+    offline_wheelhouse: _OfflineWheelhouse,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cold offline publish builds, locks locally (including transitives), installs, and runs."""
+
+    from tests.test_server.test_playbill_sdk_demo_world import _approve_and_activate
+
+    http, instance_id, reviewer = offline_installer_http
+    client = CruxibleClient(base_url="http://cruxible")
+    client._client = http
+    _accept(
+        http,
+        instance_id,
+        reviewer,
+        {**local_call_contract_files(), **local_call_capability_files()},
+        name="offline-local-call-capability",
+    )
+
+    # Cold uv cache, no pre-configured runtime interpreter, and every network path denied.
+    monkeypatch.delenv(RUNTIME_PYTHON_ENV, raising=False)
+    _deny_network(monkeypatch, tmp_path / "cold-uv-cache")
+
+    captured_requests: list[ProviderInstallRequest] = []
+    original_install = client.install_provider
+
+    def record_install(inst: str, req: ProviderInstallRequest) -> Any:
+        captured_requests.append(req)
+        return original_install(inst, req)
+
+    monkeypatch.setattr(client, "install_provider", record_install)
+
+    source = tmp_path / "offline_inc.py"
+    source.write_text(SOURCE.format(step=1))
+
+    # Supply the full wheelhouse including a duplicate runtime wheel, transitive runtime
+    # wheels (pyyaml, pydantic, pydantic-core, ...), build-only wheels (hatchling, ...),
+    # and an unrelated wheel.
+    published = publish_provider_file(
+        client,
+        instance_id,
+        source,
+        runtime_wheel=offline_wheelhouse.runtime_wheel,
+        dependency_wheels=offline_wheelhouse.all_wheels,
+        offline=True,
+    )
+    assert published.install.status == "awaiting_approval", published.install
+    assert len(captured_requests) == 1
+    install_req = captured_requests[0]
+    assert install_req.offline is True
+    assert install_req.lock_digest is not None
+    assert install_req.wheel is not None
+
+    # Inspect the actual generated uv.lock and wheel METADATA stored in CAS.
+    instance = get_playbill_manager().get(instance_id)
+    access = BodyAccessContext(principal_id="test", can_read_body=True)
+    lock_bytes = instance.body_store().read(install_req.lock_digest, access=access)
+    parsed_lock = tomllib.loads(lock_bytes.decode("utf-8"))
+    locked_by_name = {
+        canonicalize_name(str(row["name"])): row
+        for row in parsed_lock["package"]
+        if canonicalize_name(str(row["name"])) != published.package.distribution
+    }
+    assert {
+        "cruxible-provider-runtime",
+        "pyyaml",
+        "pydantic",
+        "pydantic-core",
+        "packaging",
+    } <= set(locked_by_name), sorted(locked_by_name)
+    for pkg_name, row in locked_by_name.items():
+        pkg_source = row.get("source")
+        assert isinstance(pkg_source, dict), (pkg_name, pkg_source)
+        assert "registry" not in pkg_source, f"{pkg_name} locked as registry: {pkg_source}"
+        assert "path" in pkg_source and str(pkg_source["path"]).startswith("wheels/"), (
+            pkg_name,
+            pkg_source,
+        )
+
+    # Unrelated and build-only wheels must NOT enter uv.lock, wheel METADATA, or transferred deps.
+    excluded_names = {
+        canonicalize_name(parse_wheel_filename(path.name)[0])
+        for path in (*offline_wheelhouse.build_deps, offline_wheelhouse.unrelated_wheel)
+    }
+    assert excluded_names
+    assert excluded_names.isdisjoint(locked_by_name)
+    manifest_constraint_names = {
+        canonicalize_name(str(item["name"]))
+        for item in parsed_lock.get("manifest", {}).get("constraints", ())
+    }
+    assert excluded_names.isdisjoint(manifest_constraint_names)
+    transferred_names = {
+        canonicalize_name(parse_wheel_filename(item.filename)[0])
+        for item in install_req.dependencies
+    }
+    assert excluded_names.isdisjoint(transferred_names)
+    assert {"cruxible-provider-runtime", "pyyaml", "pydantic", "pydantic-core"} <= transferred_names
+
+    wheel_bytes = instance.body_store().read(install_req.wheel.digest, access=access)
+    built_wheel_path = tmp_path / install_req.wheel.filename
+    built_wheel_path.write_bytes(wheel_bytes)
+    with zipfile.ZipFile(built_wheel_path) as archive:
+        (metadata_name,) = [n for n in archive.namelist() if n.endswith(".dist-info/METADATA")]
+        metadata_text = archive.read(metadata_name).decode("utf-8")
+    requires_dist = [
+        line.removeprefix("Requires-Dist:").strip()
+        for line in metadata_text.splitlines()
+        if line.startswith("Requires-Dist:")
+    ]
+    assert len(requires_dist) == 1
+    assert requires_dist[0].startswith("cruxible-provider-runtime")
+
+    _approve_and_activate(http, instance_id, reviewer, published.install.proposal_id)
+    assert _run_call(
+        http,
+        instance_id,
+        reviewer,
+        build=published.install.build,
+        value={"n": 2},
+        name="offline-published-call",
+    ) == {"n": 3}
+
+    # Re-publishing offline without the unrelated or duplicate wheels reproduces
+    # the exact same version, build, and installation_id.
+    again = publish_provider_file(
+        client,
+        instance_id,
+        source,
+        runtime_wheel=offline_wheelhouse.runtime_wheel,
+        dependency_wheels=(*offline_wheelhouse.runtime_deps, *offline_wheelhouse.build_deps),
+        offline=True,
+    )
+    assert again.package.version == published.package.version
+    assert again.install.build == published.install.build
+    assert again.install.installation_id == published.install.installation_id
+    assert again.install.status == "ready" and again.install.registered
+
+
+@pytest.mark.parametrize("offline_installer_http", [False], indirect=True)
+def test_offline_publish_missing_wheel_returns_actionable_refusal(
+    offline_installer_http: tuple[Any, str, Any],
+    offline_wheelhouse: _OfflineWheelhouse,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Offline mode blocks daemon network fetches and refuses missing wheels clearly."""
+
+    http, instance_id, reviewer = offline_installer_http
+    client = CruxibleClient(base_url="http://cruxible")
+    client._client = http
+    _accept(
+        http,
+        instance_id,
+        reviewer,
+        {**local_call_contract_files(), **local_call_capability_files()},
+        name="offline-refusal-capability",
+    )
+
+    monkeypatch.setenv(RUNTIME_PYTHON_ENV, sys.executable)
+    _deny_network(monkeypatch, tmp_path / "cold-uv-cache")
+
+    source = tmp_path / "offline_missing.py"
+    source.write_text(SOURCE.format(step=5))
+
+    # 1. Cold offline publish missing pyyaml fails cleanly before any network call.
+    with pytest.raises(ConfigError, match="uv lock failed"):
+        publish_provider_file(
+            client,
+            instance_id,
+            source,
+            runtime_wheel=offline_wheelhouse.runtime_wheel,
+            dependency_wheels=(
+                *offline_wheelhouse.runtime_deps_without_pyyaml,
+                *offline_wheelhouse.build_deps,
+            ),
+            offline=True,
+        )
+
+    # First produce a valid wheel and lock offline so we can test daemon-side missing-wheel
+    # enforcement on both a registry-locked entry (transport guard) and a path-locked entry.
+    captured_requests: list[ProviderInstallRequest] = []
+    original_install = client.install_provider
+
+    def record_install(inst: str, req: ProviderInstallRequest) -> Any:
+        captured_requests.append(req)
+        return original_install(inst, req)
+
+    monkeypatch.setattr(client, "install_provider", record_install)
+    baseline = publish_provider_file(
+        client,
+        instance_id,
+        source,
+        runtime_wheel=offline_wheelhouse.runtime_wheel,
+        dependency_wheels=offline_wheelhouse.all_wheels,
+        offline=True,
+    )
+    assert baseline.install.status == "ready"
+    install_req = captured_requests[-1]
+    assert install_req.wheel is not None and install_req.lock_digest is not None
+
+    instance = get_playbill_manager().get(instance_id)
+    access = BodyAccessContext(principal_id="test", can_read_body=True)
+    wheel_file = tmp_path / install_req.wheel.filename
+    wheel_file.write_bytes(instance.body_store().read(install_req.wheel.digest, access=access))
+    local_lock_text = (
+        instance.body_store().read(install_req.lock_digest, access=access).decode("utf-8")
+    )
+
+    supplied_without_pyyaml = (
+        offline_wheelhouse.runtime_wheel,
+        *offline_wheelhouse.runtime_deps_without_pyyaml,
+    )
+
+    # 2. Registry-locked pyyaml omitted from transferred wheels: daemon ArtifactTransport
+    # refuses offline network fetch (httpx.stream is never called) naming package, lock entry,
+    # and supplied wheels.
+    registry_lock_file = tmp_path / "registry-pyyaml.uv.lock"
+    registry_lock_file.write_text(
+        _replace_package_in_lock(
+            local_lock_text,
+            "pyyaml",
+            _render_registry_package_toml(offline_wheelhouse.registry_pyyaml_package),
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(CoreError) as refused_registry:
+        install_provider_wheel(
+            client,
+            instance_id,
+            wheel=wheel_file,
+            lock=registry_lock_file,
+            dependency_wheels=supplied_without_pyyaml,
+            offline=True,
+        )
+    assert getattr(refused_registry.value, "error_code", None) == (
+        "cruxible.provider.offline_artifact_missing"
+    )
+    registry_msg = str(refused_registry.value)
+    assert "pyyaml==" in registry_msg
+    assert "registry=https://pypi.org/simple" in registry_msg
+    assert "https://files.pythonhosted.org/" in registry_msg
+    assert "no supplied wheel for pyyaml" in registry_msg
+    assert offline_wheelhouse.runtime_wheel.name in registry_msg
+    assert "--dependency" in registry_msg
+    assert getattr(refused_registry.value, "repair", None) is not None
+
+    # 3. Path-locked pyyaml omitted from transferred wheels: daemon offline resolution refuses
+    # naming package, lock entry, and supplied wheels.
+    path_lock_file = tmp_path / "path-pyyaml.uv.lock"
+    path_lock_file.write_text(local_lock_text, encoding="utf-8")
+    with pytest.raises(CoreError) as refused_path:
+        install_provider_wheel(
+            client,
+            instance_id,
+            wheel=wheel_file,
+            lock=path_lock_file,
+            dependency_wheels=supplied_without_pyyaml,
+            offline=True,
+        )
+    assert getattr(refused_path.value, "error_code", None) == (
+        "cruxible.provider.offline_artifact_missing"
+    )
+    path_msg = str(refused_path.value)
+    assert "pyyaml==" in path_msg
+    assert "wheels/pyyaml-" in path_msg
+    assert "no supplied wheel for pyyaml" in path_msg
+    assert offline_wheelhouse.runtime_wheel.name in path_msg
+    assert "--dependency" in path_msg
+
+
+@pytest.mark.parametrize("offline_installer_http", [False], indirect=True)
+def test_offline_publish_and_daemon_report_complete_missing_closure_in_one_refusal(
+    offline_installer_http: tuple[Any, str, Any],
+    offline_wheelhouse: _OfflineWheelhouse,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multiple missing offline wheels are reported together in one CLI or daemon refusal."""
+
+    http, instance_id, reviewer = offline_installer_http
+    client = CruxibleClient(base_url="http://cruxible")
+    client._client = http
+    _accept(
+        http,
+        instance_id,
+        reviewer,
+        {**local_call_contract_files(), **local_call_capability_files()},
+        name="offline-closure-capability",
+    )
+
+    monkeypatch.setenv(RUNTIME_PYTHON_ENV, sys.executable)
+    cold_cache = tmp_path / "cold-uv-cache"
+    _deny_network(monkeypatch, cold_cache)
+
+    source = tmp_path / "offline_closure_missing.py"
+    source.write_text(SOURCE.format(step=7))
+
+    # 1. Cold CLI `provider publish --offline` missing multiple runtime deps AND build backend
+    # reports all knowable missing distributions in ONE ConfigError.
+    with pytest.raises(ConfigError) as refused_cli_cold:
+        publish_provider_file(
+            client,
+            instance_id,
+            source,
+            runtime_wheel=offline_wheelhouse.runtime_wheel,
+            dependency_wheels=(
+                offline_wheelhouse.runtime_deps_without(
+                    "packaging",
+                    "pydantic",
+                    "pydantic-core",
+                    "pyyaml",
+                    "typing-extensions",
+                    "typing-inspection",
+                )
+            ),
+            offline=True,
+        )
+    cli_cold_msg = str(refused_cli_cold.value)
+    assert "uv lock failed" in cli_cold_msg
+    for expected_pkg in (
+        "packaging",
+        "pydantic",
+        "pydantic-core",
+        "pyyaml",
+        "typing-extensions",
+        "typing-inspection",
+        "hatchling",
+    ):
+        assert expected_pkg in cli_cold_msg, (expected_pkg, cli_cold_msg)
+    assert "annotated-types" not in cli_cold_msg.split("Supplied wheels:")[0]
+
+    # 2. Cold CLI packager path (CRUXIBLE_PROVIDER_RUNTIME_PYTHON unset, uv run --offline)
+    # also reports all knowable missing distributions in ONE ConfigError.
+    monkeypatch.delenv(RUNTIME_PYTHON_ENV, raising=False)
+    with pytest.raises(ConfigError) as refused_packager:
+        publish_provider_file(
+            client,
+            instance_id,
+            source,
+            runtime_wheel=offline_wheelhouse.runtime_wheel,
+            dependency_wheels=offline_wheelhouse.runtime_deps_without("pyyaml", "packaging"),
+            offline=True,
+        )
+    packager_msg = str(refused_packager.value)
+    assert "pyyaml" in packager_msg
+    assert "packaging" in packager_msg
+    assert "hatchling" in packager_msg
+    monkeypatch.setenv(RUNTIME_PYTHON_ENV, sys.executable)
+
+    # 3. Cold `uv build --wheel --offline` missing multiple build-backend wheels (hatchling
+    # supplied without its transitive build deps, or build deps omitted) reports them together.
+    hatchling_only = tuple(
+        path
+        for path in offline_wheelhouse.build_deps
+        if canonicalize_name(parse_wheel_filename(path.name)[0]) == "hatchling"
+    )
+    assert hatchling_only
+    with pytest.raises(ConfigError) as refused_build:
+        publish_provider_file(
+            client,
+            instance_id,
+            source,
+            runtime_wheel=offline_wheelhouse.runtime_wheel,
+            dependency_wheels=(*offline_wheelhouse.runtime_deps, *hatchling_only),
+            offline=True,
+        )
+    build_msg = str(refused_build.value)
+    assert "uv build --wheel failed" in build_msg
+    for expected_build_dep in ("pathspec", "pluggy", "trove-classifiers"):
+        assert expected_build_dep in build_msg, (expected_build_dep, build_msg)
+
+    # Produce a valid baseline offline wheel and lock to test daemon materialization refusals.
+    captured_requests: list[ProviderInstallRequest] = []
+    original_install = client.install_provider
+
+    def record_install(inst: str, req: ProviderInstallRequest) -> Any:
+        captured_requests.append(req)
+        return original_install(inst, req)
+
+    monkeypatch.setattr(client, "install_provider", record_install)
+    baseline = publish_provider_file(
+        client,
+        instance_id,
+        source,
+        runtime_wheel=offline_wheelhouse.runtime_wheel,
+        dependency_wheels=offline_wheelhouse.all_wheels,
+        offline=True,
+    )
+    assert baseline.install.status == "ready"
+    install_req = captured_requests[-1]
+    assert install_req.wheel is not None and install_req.lock_digest is not None
+
+    instance = get_playbill_manager().get(instance_id)
+    access = BodyAccessContext(principal_id="test", can_read_body=True)
+    wheel_file = tmp_path / install_req.wheel.filename
+    wheel_file.write_bytes(instance.body_store().read(install_req.wheel.digest, access=access))
+    local_lock_text = (
+        instance.body_store().read(install_req.lock_digest, access=access).decode("utf-8")
+    )
+
+    # 4. Daemon offline resolution with MULTIPLE path-locked wheels omitted lists ALL of them
+    # in ONE cruxible.provider.offline_artifact_missing refusal.
+    only_runtime_and_annotated = (
+        offline_wheelhouse.runtime_wheel,
+        *offline_wheelhouse.runtime_deps_without(
+            "packaging",
+            "pydantic",
+            "pydantic-core",
+            "pyyaml",
+            "typing-extensions",
+            "typing-inspection",
+        ),
+    )
+    path_lock = tmp_path / "multi-path.uv.lock"
+    path_lock.write_text(local_lock_text, encoding="utf-8")
+    with pytest.raises(CoreError) as refused_daemon_path:
+        install_provider_wheel(
+            client,
+            instance_id,
+            wheel=wheel_file,
+            lock=path_lock,
+            dependency_wheels=only_runtime_and_annotated,
+            offline=True,
+        )
+    assert getattr(refused_daemon_path.value, "error_code", None) == (
+        "cruxible.provider.offline_artifact_missing"
+    )
+    daemon_path_msg = str(refused_daemon_path.value)
+    for expected_pkg in (
+        "packaging==",
+        "pydantic==",
+        "pydantic-core==",
+        "pyyaml==",
+        "typing-extensions==",
+        "typing-inspection==",
+    ):
+        assert expected_pkg in daemon_path_msg, (expected_pkg, daemon_path_msg)
+    assert "annotated-types==" not in daemon_path_msg
+
+    # 5. Daemon offline materialization with MULTIPLE registry-locked wheels omitted lists ALL
+    # of them in ONE cruxible.provider.offline_artifact_missing refusal.
+    multi_registry_text = local_lock_text
+    for pkg_name in ("annotated-types", "packaging", "pyyaml"):
+        multi_registry_text = _replace_package_in_lock(
+            multi_registry_text,
+            pkg_name,
+            _render_registry_package_toml(offline_wheelhouse.registry_packages[pkg_name]),
+        )
+    registry_lock = tmp_path / "multi-registry.uv.lock"
+    registry_lock.write_text(multi_registry_text, encoding="utf-8")
+    with pytest.raises(CoreError) as refused_daemon_registry:
+        install_provider_wheel(
+            client,
+            instance_id,
+            wheel=wheel_file,
+            lock=registry_lock,
+            dependency_wheels=(
+                offline_wheelhouse.runtime_wheel,
+                *offline_wheelhouse.runtime_deps_without("annotated-types", "packaging", "pyyaml"),
+            ),
+            offline=True,
+        )
+    assert getattr(refused_daemon_registry.value, "error_code", None) == (
+        "cruxible.provider.offline_artifact_missing"
+    )
+    daemon_registry_msg = str(refused_daemon_registry.value)
+    for expected_pkg in ("annotated-types==", "packaging==", "pyyaml=="):
+        assert expected_pkg in daemon_registry_msg, (expected_pkg, daemon_registry_msg)
+    assert "pydantic==" not in daemon_registry_msg
+
+    # 6. Mixed lock (missing path-locked pydantic-core + missing registry-locked packaging/pyyaml
+    # + non-target-compatible marker dependency) reports all target-compatible gaps together
+    # and excludes non-target-compatible dependencies.
+    mixed_text = local_lock_text
+    for pkg_name in ("packaging", "pyyaml"):
+        mixed_text = _replace_package_in_lock(
+            mixed_text,
+            pkg_name,
+            _render_registry_package_toml(offline_wheelhouse.registry_packages[pkg_name]),
+        )
+    # Inject a non-target-compatible marker dependency onto cruxible-provider-runtime.
+    mixed_text = mixed_text.replace(
+        '{ name = "pyyaml" },',
+        (
+            '{ name = "pyyaml" },\n'
+            '    { name = "non-target-os-only", marker = "sys_platform == \'nonexistent-os\'" },'
+        ),
+        1,
+    )
+    mixed_text += (
+        '\n[[package]]\nname = "non-target-os-only"\nversion = "1.0.0"\n'
+        'source = { path = "wheels/non_target_os_only-1.0.0-py3-none-any.whl" }\n'
+    )
+    mixed_lock = tmp_path / "mixed-marker.uv.lock"
+    mixed_lock.write_text(mixed_text, encoding="utf-8")
+    with pytest.raises(CoreError) as refused_mixed:
+        install_provider_wheel(
+            client,
+            instance_id,
+            wheel=wheel_file,
+            lock=mixed_lock,
+            dependency_wheels=(
+                offline_wheelhouse.runtime_wheel,
+                *offline_wheelhouse.runtime_deps_without("packaging", "pydantic-core", "pyyaml"),
+            ),
+            offline=True,
+        )
+    assert getattr(refused_mixed.value, "error_code", None) == (
+        "cruxible.provider.offline_artifact_missing"
+    )
+    mixed_msg = str(refused_mixed.value)
+    for expected_pkg in ("packaging==", "pydantic-core==", "pyyaml=="):
+        assert expected_pkg in mixed_msg, (expected_pkg, mixed_msg)
+    assert "non-target-os-only" not in mixed_msg
+
+
+@pytest.mark.parametrize("installer_http", [True], indirect=True)
+def test_pipeline_plain_reducer_publish_bind_line_and_run_end_to_end(
+    publisher: tuple[Any, CruxibleClient, str, Any, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wave 2 F5.1 end-to-end: cx.pipeline + plain reducer --pipeline publish + bind_line + run."""
+
+    import hashlib
+    from datetime import UTC, datetime
+
+    from cruxible_client import Cruxible
+    from cruxible_client.advanced import CaptureContractInputRecord
+    from cruxible_core.runtime import host_api
+    from tests.test_server.test_playbill_sdk_demo_world import _approve_and_activate
+
+    http, client, instance_id, reviewer, runtime = publisher
+    workspace = tmp_path / "workspace"
+    (workspace / "feeds").mkdir(parents=True)
+    feed_file = workspace / "feeds" / "advisories.json"
+    feed_file.write_text(
+        json.dumps(
+            {
+                "items": [
+                    {"id": "ADV-1", "raw_status": "bad"},
+                    {"id": "ADV-2", "raw_status": "clean"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Attach workspace and allow it in daemon operational config so workspace.file@1 reads it.
+    host_api.attach_workspace(instance_id, str(workspace))
+    manager = get_playbill_manager()
+    operator = manager.provider_runtime_operator()
+    monkeypatch.setattr(
+        operator,
+        "config",
+        operator.config.model_copy(update={"workspace_allowed_roots": (str(workspace.resolve()),)}),
+    )
+
+    cx = Cruxible._from_client(  # noqa: SLF001
+        client,
+        instance_id=instance_id,
+        workspace=workspace,
+        clock=lambda: datetime.now(UTC),
+    )
+
+    # Under independent approval, approve & activate any pending genesis seed proposal first
+    # (which installs workspace.file@1 and its builtin Contracts).
+    for pending in client.list_proposals(instance_id).entries:
+        if pending.status not in {"activated", "accepted", "superseded", "withdrawn", "rejected"}:
+            _approve_and_activate(http, instance_id, reviewer, pending.proposal_id)
+
+    # 1. Seed world vocabulary.
+    vocab = cx.change_set(rationale="seed advisory world")
+    vocab.capture_contract(
+        CaptureContractInputRecord(
+            name="sec.raw_feed",
+            shape="http_response",
+            grade="observed",
+        )
+    )
+    vocab.field("sec.advisory", "slug", "string{max_len: 32}", key=True)
+    vocab.field(
+        "sec.advisory",
+        "status",
+        "enum[affected, not_affected]",
+        default_role="observation",
+        evidence=("sec.raw_feed",),
+    )
+    vocab.subject_kind(name="sec.advisory", description="Advisory under pipeline triage.")
+    vocab_intent = vocab.submit(accept="never")
+    assert vocab_intent.proposal_id is not None
+    _approve_and_activate(http, instance_id, reviewer, vocab_intent.proposal_id)
+
+    # 2. Author declarative pipeline via cx.pipeline(...) + cx.target("sec.advisory", ...).
+    pipe = cx.pipeline(
+        "sec.triage",
+        inputs=cx.file_input(
+            "source",
+            capture_contract="sec.raw_feed",
+            logical_source="advisory.feed",
+            path="feeds/advisories.json",
+        ),
+        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
+        description="Reduce raw advisory feed into advisory status claims.",
+        rationale="Author declarative sec.triage pipeline.",
+    )
+    assert pipe.preview().ready
+    pipe_intent = pipe.submit(accept="never")
+    assert pipe_intent.proposal_id is not None
+    _approve_and_activate(http, instance_id, reviewer, pipe_intent.proposal_id)
+    plan_before = pipe.plan()
+
+    # 3. Publish a plain Python reducer (ZERO @derive, ZERO runtime imports!) via --pipeline.
+    reducer = tmp_path / "triage_reducer.py"
+    v1_text = (
+        "def reduce(source):\n"
+        "    data = source.json()\n"
+        "    return [\n"
+        "        {\n"
+        "            'slug': row['id'],\n"
+        "            'status': 'affected' if row['raw_status'] == 'bad' else 'not_affected',\n"
+        "        }\n"
+        "        for row in data['items']\n"
+        "    ]\n"
+    )
+    reducer.write_text(v1_text, encoding="utf-8")
+    v1_digest = "sha256:" + hashlib.sha256(v1_text.encode("utf-8")).hexdigest()
+
+    pub1 = pipe.publish_provider(reducer, runtime_wheel=runtime)
+    assert pub1.package.pipeline == "sec.triage"
+    assert pub1.package.source_digest == v1_digest
+    assert pub1.package.operations == ("sec.triage.reduce",)
+    assert pub1.install.status == "awaiting_approval", pub1.install
+    _approve_and_activate(http, instance_id, reviewer, pub1.install.proposal_id)
+
+    # Repeat publish unchanged -> exact same version and build key (idempotent).
+    pub1_repeat = pipe.publish_provider(reducer, runtime_wheel=runtime)
+    assert pub1_repeat.package.version == pub1.package.version
+    assert pub1_repeat.install.build == pub1.install.build
+    assert pub1_repeat.install.status == "ready"
+
+    # 4. Bind Line + settle Mandate via pipe.bind_line(...), independently approve, and run.
+    line_intent = pipe.bind_line(
+        max_authority="settle",
+        mandate="settle",
+        allow_create=True,
+        expires="P30D",
+    ).submit(accept="never")
+    assert line_intent.proposal_id is not None
+    _approve_and_activate(http, instance_id, reviewer, line_intent.proposal_id)
+
+    run1 = cx.line("sec.triage").run()
+    assert run1.succeeded, run1
+    adv1_claims = cx.get("sec.advisory/ADV-1").claims("sec.advisory.status")
+    adv2_claims = cx.get("sec.advisory/ADV-2").claims("sec.advisory.status")
+    assert [c.value for c in adv1_claims] == ["affected"]
+    assert adv1_claims[0].verdict == "supported"
+    assert [c.value for c in adv2_claims] == ["not_affected"]
+
+    # 5. Edit plain reducer logic and republish --move: distinct build, unchanged schemas!
+    v2_text = (
+        "def reduce(source):\n"
+        "    data = source.json()\n"
+        "    return [\n"
+        "        {\n"
+        "            'slug': row['id'],\n"
+        "            'status': 'not_affected' if row['raw_status'] == 'bad' else 'affected',\n"
+        "        }\n"
+        "        for row in data['items']\n"
+        "    ]\n"
+    )
+    reducer.write_text(v2_text, encoding="utf-8")
+    v2_digest = "sha256:" + hashlib.sha256(v2_text.encode("utf-8")).hexdigest()
+
+    pub2 = pipe.publish_provider(reducer, runtime_wheel=runtime, move=True)
+    assert pub2.package.version != pub1.package.version
+    assert pub2.install.build != pub1.install.build
+    assert pub2.package.source_digest == v2_digest
+    assert pub2.install.status == "awaiting_approval", pub2.install
+    _approve_and_activate(http, instance_id, reviewer, pub2.install.proposal_id)
+
+    # Underlying schema identities did not change at all.
+    pipe_recheck = cx.pipeline(
+        "sec.triage",
+        inputs=cx.file_input(
+            "source",
+            capture_contract="sec.raw_feed",
+            logical_source="advisory.feed",
+            path="feeds/advisories.json",
+        ),
+        outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
+        description="Reduce raw advisory feed into advisory status claims.",
+    )
+    plan_after = pipe_recheck.plan()
+    assert plan_after.input_contract == plan_before.input_contract
+    assert plan_after.output_contract == plan_before.output_contract
+    assert plan_after.derived_capture_contract == plan_before.derived_capture_contract
+    assert plan_after.capability_ref == plan_before.capability_ref
+    assert plan_after.created_artifacts == ()
+
+    # Run 2 uses the new reducer build! Notice that because the Line moved to a new build
+    # with subject_creation, governance C3 demoted the carried Mandate from settle -> propose
+    # (until renewed via F5.3 renew_mandate), so Run 2 submits a proposal with the new values.
+    run2 = cx.line("sec.triage").run()
+    assert run2.succeeded, run2
+    # If settled directly, read back immediately; if demoted to propose, approve the run proposal.
+    if [c.value for c in cx.get("sec.advisory/ADV-1").claims("sec.advisory.status")] != [
+        "not_affected"
+    ]:
+        pending_after_run2 = [
+            entry
+            for entry in client.list_proposals(instance_id, status="open").entries
+            if entry.accepted_generation is None
+        ]
+        assert len(pending_after_run2) == 1, pending_after_run2
+        _approve_and_activate(http, instance_id, reviewer, pending_after_run2[0].proposal_id)
+    assert [c.value for c in cx.get("sec.advisory/ADV-1").claims("sec.advisory.status")] == [
+        "not_affected"
+    ]
+    assert [c.value for c in cx.get("sec.advisory/ADV-2").claims("sec.advisory.status")] == [
+        "affected"
+    ]
+
+
+@pytest.mark.parametrize("installer_http", [True], indirect=True)
+def test_pipeline_state_only_plain_reducer_runs_end_to_end(
+    publisher: tuple[Any, CruxibleClient, str, Any, Path],
+    tmp_path: Path,
+) -> None:
+    """Wave 2 Review #1 P1 #5: state-only cx.pipeline(state_input(query=...)) with plain reducer
+    publishes and settles end to end on unmodified runtime 0.6.0 with deterministic observed_at."""
+
+    from datetime import UTC, datetime
+
+    from cruxible_client import Cruxible
+    from cruxible_client.contracts.artifacts import ArtifactIdentity
+    from cruxible_client.contracts.authoring.inputs import QueryDefinitionInput
+    from cruxible_client.contracts.query.definitions import QueryDefinitionSpec
+    from cruxible_client.contracts.query.grammar import (
+        QueryClaimValueRef,
+        QueryEntry,
+        QueryProjection,
+        QueryProjectionField,
+    )
+    from tests.test_server.test_playbill_sdk_demo_world import _approve_and_activate
+
+    http, client, instance_id, reviewer, runtime = publisher
+    workspace = tmp_path / "state_only_workspace"
+    workspace.mkdir()
+
+    cx = Cruxible._from_client(  # noqa: SLF001
+        client,
+        instance_id=instance_id,
+        workspace=workspace,
+        clock=lambda: datetime.now(UTC),
+    )
+
+    for entry in client.list_proposals(instance_id, status="open").entries:
+        if entry.accepted_generation is None:
+            _approve_and_activate(http, instance_id, reviewer, entry.proposal_id)
+
+    # 1. Seed vocabulary + row_contract + QueryDefinition + two baseline Subjects.
+    vocab = cx.change_set(rationale="Seed state-only advisory vocabulary and typed query.")
+    vocab.field("sec.advisory", "slug", "string{max_len: 32}", key=True)
+    vocab.field("sec.advisory", "raw_status", "string{max_len: 32}", default_role="normative")
+    vocab.field(
+        "sec.advisory",
+        "status",
+        "enum[affected, not_affected]",
+        default_role="normative",
+    )
+    vocab.subject_kind(name="sec.advisory", description="Advisory evaluated from state.")
+    vocab.contract(
+        "sec.raw_adv_row",
+        version=1,
+        fields={
+            "slug": "string{max_len: 32}",
+            "raw_status": "string{max_len: 32}",
+        },
+        description="Typed row contract for sec.raw_advisories query.",
+    )
+    vocab.query_definition(
+        QueryDefinitionInput(
+            kind="query_definition",
+            query_definition=QueryDefinitionSpec(
+                identity=ArtifactIdentity(kind="QueryDefinition", name="sec.raw_advisories"),
+                entry=QueryEntry(binding="a", subject_kinds=("sec.advisory",)),
+                result_binding="a",
+                projection=QueryProjection(
+                    fields=(
+                        QueryProjectionField(
+                            name="raw_status",
+                            value=QueryClaimValueRef(
+                                binding="a", predicate="sec.advisory.raw_status"
+                            ),
+                        ),
+                        QueryProjectionField(
+                            name="slug",
+                            value=QueryClaimValueRef(binding="a", predicate="sec.advisory.slug"),
+                        ),
+                    )
+                ),
+                row_contract="sec.raw_adv_row@1",
+            ),
+        )
+    )
+    vocab_intent = vocab.submit(accept="never")
+    assert vocab_intent.proposal_id is not None, vocab_intent.diagnostics
+    _approve_and_activate(http, instance_id, reviewer, vocab_intent.proposal_id)
+
+    with cx.tx(because="Seed two baseline advisories.", accept="never") as seed_tx:
+        seed_tx.put_raw("sec.advisory", "ADV-1", raw_status="bad")
+        seed_tx.put_raw("sec.advisory", "ADV-2", raw_status="ok")
+    assert seed_tx.receipt is not None and seed_tx.receipt.outcome is not None
+    seed_write = seed_tx.receipt.outcome
+    assert seed_write.proposal is not None
+    _approve_and_activate(http, instance_id, reviewer, seed_write.proposal.proposal_id)
+
+    # 2. Author state-only pipeline (ZERO capture inputs!).
+    pipe = cx.pipeline(
+        "sec.state_triage",
+        inputs=cx.state_input("baseline", query="sec.raw_advisories"),
+        outputs=cx.target("sec.advisory", fields=("status",), create="never"),
+        description="Derive advisory status from accepted raw_status state rows.",
+        rationale="Author state-only sec.state_triage pipeline.",
+    )
+    preview = pipe.preview()
+    assert preview.ready, (preview.local_diagnostics, preview.diagnostics)
+    pipe_intent = pipe.submit(accept="never")
+    assert pipe_intent.proposal_id is not None
+    _approve_and_activate(http, instance_id, reviewer, pipe_intent.proposal_id)
+
+    # 3. Publish plain Python reducer (no @derive, no Capture inputs!).
+    reducer = tmp_path / "state_triage.py"
+    reducer.write_text(
+        "def reduce(baseline):\n"
+        "    return [\n"
+        "        {\n"
+        "            'slug': row['slug'],\n"
+        "            'status': 'affected' if row['raw_status'] == 'bad' else 'not_affected',\n"
+        "        }\n"
+        "        for row in baseline\n"
+        "    ]\n",
+        encoding="utf-8",
+    )
+    pub = pipe.publish_provider(reducer, runtime_wheel=runtime)
+    assert pub.install.status == "awaiting_approval", pub.install
+    _approve_and_activate(http, instance_id, reviewer, pub.install.proposal_id)
+
+    # 4. Bind Line + settle Mandate, independently approve, and run state-only pipeline!
+    line_intent = pipe.bind_line(
+        max_authority="settle",
+        mandate="settle",
+        expires="P30D",
+    ).submit(accept="never")
+    assert line_intent.proposal_id is not None, line_intent.diagnostics
+    _approve_and_activate(http, instance_id, reviewer, line_intent.proposal_id)
+
+    run = cx.line("sec.state_triage").run()
+    assert run.succeeded, (run.status, run.outcome.terminal)
+    adv1_status = cx.get("sec.advisory/ADV-1").claims("sec.advisory.status")
+    adv2_status = cx.get("sec.advisory/ADV-2").claims("sec.advisory.status")
+    assert [c.value for c in adv1_status] == ["affected"]
+    assert [c.value for c in adv2_status] == ["not_affected"]
+    assert adv1_status[0].verdict == "supported"
+    assert adv2_status[0].verdict == "supported"
+
+
+@pytest.mark.parametrize("installer_http", [True], indirect=True)
+def test_pipeline_claim_only_plain_reducer_uses_canonical_evaluation_time(
+    publisher: tuple[Any, CruxibleClient, str, Any, Path],
+    tmp_path: Path,
+) -> None:
+    """Wave 2 Re-Check #2 Item #5: Claim-only state_input pipeline carries canonical
+    evaluation_time via runtime coordinates (never 1970-01-01 UTC epoch fallback) and
+    refuses source-free derivation if no canonical observation timestamp is supplied."""
+
+    from datetime import UTC, datetime
+
+    from cruxible_client import Cruxible
+    from cruxible_core.cli.provider_publish import (
+        _resolve_pipeline_binding,
+        _stage_pipeline_source,
+    )
+    from tests.test_server.test_playbill_sdk_demo_world import _approve_and_activate
+
+    http, client, instance_id, reviewer, runtime = publisher
+    workspace = tmp_path / "claim_only_workspace"
+    workspace.mkdir()
+
+    cx = Cruxible._from_client(  # noqa: SLF001
+        client,
+        instance_id=instance_id,
+        workspace=workspace,
+        clock=lambda: datetime.now(UTC),
+    )
+
+    for entry in client.list_proposals(instance_id, status="open").entries:
+        if entry.accepted_generation is None:
+            _approve_and_activate(http, instance_id, reviewer, entry.proposal_id)
+
+    vocab = cx.change_set(rationale="Seed Claim-only advisory vocabulary.")
+    vocab.field("sec.advisory", "slug", "string{max_len: 32}", key=True)
+    vocab.field("sec.advisory", "raw_status", "string{max_len: 32}", default_role="normative")
+    vocab.field(
+        "sec.advisory",
+        "status",
+        "enum[affected, not_affected]",
+        default_role="normative",
+    )
+    vocab.subject_kind(name="sec.advisory", description="Advisory evaluated from single Claim.")
+    vocab_intent = vocab.submit(accept="never")
+    assert vocab_intent.proposal_id is not None, vocab_intent.diagnostics
+    _approve_and_activate(http, instance_id, reviewer, vocab_intent.proposal_id)
+
+    with cx.tx(because="Seed one advisory raw_status Claim.", accept="never") as seed_tx:
+        seed_tx.put_raw("sec.advisory", "adv-1", raw_status="bad")
+    assert seed_tx.receipt is not None and seed_tx.receipt.outcome is not None
+    seed_write = seed_tx.receipt.outcome
+    assert seed_write.proposal is not None
+    _approve_and_activate(http, instance_id, reviewer, seed_write.proposal.proposal_id)
+
+    pipe = cx.pipeline(
+        "sec.claim_triage",
+        inputs=cx.state_input(
+            "raw_claim",
+            claim_type="sec.advisory.raw_status",
+            subject="adv-1",
+            subject_kind="sec.advisory",
+        ),
+        outputs=cx.target("sec.advisory", fields=("status",), create="never"),
+        description="Derive advisory status from one accepted Claim read.",
+        rationale="Author Claim-only sec.claim_triage pipeline.",
+    )
+    preview = pipe.preview()
+    assert preview.ready, (preview.local_diagnostics, preview.diagnostics)
+    pipe_intent = pipe.submit(accept="never")
+    assert pipe_intent.proposal_id is not None
+    _approve_and_activate(http, instance_id, reviewer, pipe_intent.proposal_id)
+
+    binding = _resolve_pipeline_binding(client, instance_id, "sec.claim_triage")
+    assert binding.observed_at_field == "cruxible_observed_at"
+
+    reducer = tmp_path / "claim_triage.py"
+    reducer.write_text(
+        "def reduce(raw_claim):\n"
+        "    return [\n"
+        "        {\n"
+        "            'slug': 'adv-1',\n"
+        "            'status': 'affected' if raw_claim['value'] == 'bad' else 'not_affected',\n"
+        "        }\n"
+        "    ]\n",
+        encoding="utf-8",
+    )
+    # Verify staged module refuses source-free derivation when no timestamp is supplied
+    # (zero 1970-01-01 epoch fallback).
+    staged_bytes, _ = _stage_pipeline_source(
+        reducer.read_bytes(), file=reducer, fn=None, binding=binding
+    )
+    staged_ns: dict[str, Any] = {"__name__": "test_claim_triage_staged"}
+    exec(compile(staged_bytes, str(reducer), "exec"), staged_ns)
+    with pytest.raises(ValueError, match="canonical observation timestamp"):
+        staged_ns["__cruxible_pipeline_op__"].run({"raw_claim": {"value": "bad"}})
+
+    pub = pipe.publish_provider(reducer, runtime_wheel=runtime)
+    assert pub.install.status == "awaiting_approval", pub.install
+    _approve_and_activate(http, instance_id, reviewer, pub.install.proposal_id)
+
+    line_intent = pipe.bind_line(
+        max_authority="settle",
+        mandate="settle",
+        expires="P30D",
+    ).submit(accept="never")
+    assert line_intent.proposal_id is not None, line_intent.diagnostics
+    _approve_and_activate(http, instance_id, reviewer, line_intent.proposal_id)
+
+    run = cx.line("sec.claim_triage").run()
+    assert run.succeeded, (run.status, run.outcome.terminal)
+    adv_status = cx.get("sec.advisory/adv-1").claims("sec.advisory.status")
+    assert [c.value for c in adv_status] == ["affected"]
+    assert adv_status[0].verdict == "supported"
+
+    # Verify the derived Capture envelope carries the canonical run evaluation instant,
+    # NEVER 1970-01-01 UTC.
+    captures = adv_status[0].captures
+    assert captures
+    cap_item = cx.get(f"Capture:{captures[0].capture_digest}", detail="proof")
+    assert isinstance(cap_item.value, dict)
+    cap_env = cap_item.value["envelope"]
+    assert isinstance(cap_env, dict)
+    observed_at = datetime.fromisoformat(str(cap_env["observed_at"]).replace("Z", "+00:00"))
+    run_eval_time = datetime.fromisoformat(str(run.outcome.evaluation_time).replace("Z", "+00:00"))
+    assert observed_at == run_eval_time
+    assert observed_at.year >= 2026
+
+
+@pytest.mark.parametrize("installer_http", [True], indirect=True)
+def test_pipeline_multi_output_plain_reducer_settles_two_targets_atomically(
+    publisher: tuple[Any, CruxibleClient, str, Any, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F6.1: cx.pipeline(..., outputs={'advisories': ..., 'ticks': ...}) lowers to rev-77
+    grouped ClaimsStep (graph_format=9), shows both emitted targets in proposal review,
+    publishes a plain reducer on unmodified runtime 0.6.0, and settles BOTH SubjectKinds
+    atomically in ONE accepted generation.
+    """
+    from datetime import UTC, datetime
+
+    from cruxible_client import Cruxible
+    from cruxible_client.advanced import CaptureContractInputRecord
+    from cruxible_core.runtime import host_api
+    from tests.test_server.test_playbill_sdk_demo_world import _approve_and_activate
+
+    http, client, instance_id, reviewer, runtime = publisher
+    workspace = tmp_path / "multi_workspace"
+    (workspace / "feeds").mkdir(parents=True)
+    (workspace / "feeds" / "batch.json").write_text(
+        json.dumps(
+            {
+                "tick": "tick-01",
+                "advisories": [
+                    {"id": "ADV-10", "severity": "critical"},
+                    {"id": "ADV-11", "severity": "low"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    host_api.attach_workspace(instance_id, str(workspace))
+    manager = get_playbill_manager()
+    operator = manager.provider_runtime_operator()
+    monkeypatch.setattr(
+        operator,
+        "config",
+        operator.config.model_copy(update={"workspace_allowed_roots": (str(workspace.resolve()),)}),
+    )
+
+    cx = Cruxible._from_client(  # noqa: SLF001
+        client,
+        instance_id=instance_id,
+        workspace=workspace,
+        clock=lambda: datetime.now(UTC),
+    )
+
+    for entry in client.list_proposals(instance_id, status="open").entries:
+        if entry.accepted_generation is None:
+            _approve_and_activate(http, instance_id, reviewer, entry.proposal_id)
+
+    # Seed two SubjectKinds (sec.advisory and sec.tick) plus raw feed CaptureContract.
+    vocab = cx.change_set(rationale="Define two target SubjectKinds and feed CaptureContract.")
+    vocab.capture_contract(
+        CaptureContractInputRecord(
+            name="sec.batch_feed",
+            shape="http_response",
+            grade="observed",
+        )
+    )
+    vocab.field("sec.advisory", "slug", "string{max_len: 64}", key=True)
+    vocab.field(
+        "sec.advisory",
+        "status",
+        "enum[affected, not_affected]",
+        default_role="normative",
+    )
+    vocab.subject_kind(name="sec.advisory", description="Security advisory.")
+    vocab.field("sec.tick", "tick_id", "string{max_len: 64}", key=True)
+    vocab.field(
+        "sec.tick",
+        "verdict",
+        "enum[clear, escalate]",
+        default_role="normative",
+    )
+    vocab.subject_kind(name="sec.tick", description="Assessment tick.")
+    vocab_intent = vocab.submit(accept="never")
+    assert vocab_intent.proposal_id is not None, vocab_intent.diagnostics
+    _approve_and_activate(http, instance_id, reviewer, vocab_intent.proposal_id)
+
+    pipe = cx.pipeline(
+        "sec.multi_triage",
+        inputs=cx.file_input(
+            "feed",
+            capture_contract="sec.batch_feed",
+            logical_source="sec.batch",
+            path="feeds/batch.json",
+        ),
+        outputs={
+            "advisories": cx.target("sec.advisory", fields=("status",), create="if_absent"),
+            "ticks": cx.target("sec.tick", fields=("verdict",), create="if_absent"),
+        },
+        description="Atomically emit advisory statuses and tick verdict in one grouped terminal.",
+        rationale="Author multi-output sec.multi_triage pipeline.",
+    )
+    preview = pipe.preview()
+    assert preview.ready, (preview.local_diagnostics, preview.diagnostics)
+    assert preview.local_diagnostics == ()
+    assert [name for name, _ in preview.plan.record_sets] == ["advisories", "ticks"]
+
+    pipe_intent = pipe.submit(accept="never")
+    assert pipe_intent.proposal_id is not None, pipe_intent.diagnostics
+
+    # Proposal review exposes BOTH emitted targets cleanly!
+    from cruxible_client.contracts.proposal_summary import ReviewProcedureDefinition
+
+    reviewed = pipe_intent.review()
+    proc_defs = [
+        d
+        for d in reviewed.summary.definitions
+        if d.kind == "Procedure" and d.name == "sec.multi_triage"
+    ]
+    assert len(proc_defs) == 1
+    proc_detail = proc_defs[0].detail
+    assert isinstance(proc_detail, ReviewProcedureDefinition)
+    assert {e.subject_kind for e in proc_detail.emissions} == {"sec.advisory", "sec.tick"}
+
+    _approve_and_activate(http, instance_id, reviewer, pipe_intent.proposal_id)
+
+    # Confirm accepted Procedure uses graph_format=9.
+    readiness = client.procedure_readiness(instance_id, "sec.multi_triage")
+    assert readiness.artifact.definition.graph_format == 9
+
+    # Plain reducer returns a dict keyed by both record set names (zero @derive boilerplate).
+    reducer = tmp_path / "multi_triage.py"
+    reducer.write_text(
+        "def reduce(feed):\n"
+        "    data = feed.json()\n"
+        "    advs = [\n"
+        "        {\n"
+        "            'slug': row['id'],\n"
+        "            'status': 'affected' if row['severity'] == 'critical' else 'not_affected',\n"
+        "        }\n"
+        "        for row in data['advisories']\n"
+        "    ]\n"
+        "    has_affected = any(a['status'] == 'affected' for a in advs)\n"
+        "    ticks = [\n"
+        "        {\n"
+        "            'tick_id': data['tick'],\n"
+        "            'verdict': 'escalate' if has_affected else 'clear',\n"
+        "        }\n"
+        "    ]\n"
+        "    return {'advisories': advs, 'ticks': ticks}\n",
+        encoding="utf-8",
+    )
+    pub = pipe.publish_provider(reducer, runtime_wheel=runtime)
+    assert pub.install.status == "awaiting_approval", pub.install
+    _approve_and_activate(http, instance_id, reviewer, pub.install.proposal_id)
+
+    line_intent = pipe.bind_line(
+        max_authority="settle",
+        mandate="settle",
+        allow_create=True,
+        expires="P30D",
+    ).submit(accept="never")
+    assert line_intent.proposal_id is not None, line_intent.diagnostics
+    _approve_and_activate(http, instance_id, reviewer, line_intent.proposal_id)
+
+    head_before = client.head(instance_id).coordinate
+    assert head_before is not None
+    run = cx.line("sec.multi_triage").run()
+    assert run.succeeded, (run.status, run.outcome.terminal)
+    assert len(run.outcome.terminal_egress) == 1
+    assert run.outcome.terminal_egress[0].settle_outcome == "settled"
+    head_after = client.head(instance_id).coordinate
+    assert head_after is not None and head_after.git_oid != head_before.git_oid
+
+    adv10_status = cx.get("sec.advisory/ADV-10").claims("sec.advisory.status")
+    adv11_status = cx.get("sec.advisory/ADV-11").claims("sec.advisory.status")
+    tick01_verdict = cx.get("sec.tick/tick-01").claims("sec.tick.verdict")
+    assert [c.value for c in adv10_status] == ["affected"]
+    assert [c.value for c in adv11_status] == ["not_affected"]
+    assert [c.value for c in tick01_verdict] == ["escalate"]
+    assert adv10_status[0].verdict == "supported"
+    assert tick01_verdict[0].verdict == "supported"

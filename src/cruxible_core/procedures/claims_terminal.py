@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import ValidationError
@@ -39,6 +40,10 @@ from cruxible_client.contracts.procedures.models import (
     TransformNode,
 )
 from cruxible_client.contracts.shapes import (
+    FieldInvalid,
+    ListType,
+    SubjectType,
+    check_value,
     claim_has_line_break,
     claim_rationale,
     requires_complete_input,
@@ -141,42 +146,9 @@ def expand_claims(
             item=row,
         )
 
-    enumeration: LayoutExtractNode | None = None
-    if node.expect is not None:
-        from cruxible_core.procedures.claims_typing import (
-            ClaimsTypingRefused,
-            absence_enumeration,
-        )
+    from cruxible_core.procedures.claims_changes import CoreRetirementChange
 
-        aliases = (
-            {}
-            if executor.plan is None
-            else {getattr(n, "as_", None): n for n in executor.plan.definition.nodes}
-        )
-        try:
-            enumeration = absence_enumeration(node, aliases)
-        except ClaimsTypingRefused as exc:
-            raise _RunRefusal(exc.code.rsplit(".", 1)[-1], str(exc), node_id=node.node_id) from exc
-    rows, row_tokens = _fan_out_list(
-        node.for_each,
-        state=state,
-        node_id=node.node_id,
-        field="for_each",
-        noun="Claim rows",
-        invalid_code="proposal_item_invalid",
-        ambiguous_code="proposal_item_evidence_ambiguous",
-    )
     max_items = admission.budget.max_items or admission.hard_caps.max_items
-    # Bound rows before expansion as well as emitted members at the terminal boundary.
-    if len(rows) > max_items:
-        raise _budget_refusal(
-            budget_kind="max_items",
-            limit=max_items,
-            observed=len(rows),
-            node_id=node.node_id,
-            boundary=f"terminal:{node.node_id}",
-            field_path="for_each",
-        )
     diagnostics = state.claims_diagnostics.setdefault(node.node_id, ClaimsDiagnostics())
     evidence: list[ClaimEvidenceReceipt | None] = []
     changes: list[CoreClaimsChange] = []
@@ -352,46 +324,8 @@ def expand_claims(
     ) -> None:
         diagnostics.add(ClaimsDiagnostic(kind=kind, target=target, **details))
 
-    shared = _exact_evidence(
-        [node.subject.key, node.subject.within, node.where],
-        state=state,
-        node_id=node.node_id,
-        field="subject",
-    )
-    within_paths: set[object] | None = None
-    if node.subject.within is not None:
-        if _mentions_item_reference(node.subject.within):
-            raise _RunRefusal(
-                "proposal_item_invalid",
-                "subject.within must be independent of $item; project the Subject set first",
-                node_id=node.node_id,
-            )
-        within = resolve(node.subject.within)
-        if not isinstance(within, list):
-            raise _RunRefusal(
-                "proposal_item_invalid",
-                "subject.within must be a Subject list",
-                node_id=node.node_id,
-            )
-
-        def path_of(item: object) -> object:
-            if isinstance(item, str):
-                if item.startswith("subjects/"):
-                    return item
-                return (
-                    "subjects/"
-                    + (item if "/" in item else node.subject.kind + "/" + item)
-                    + ".json"
-                )
-            if isinstance(item, dict):
-                if "path" in item:
-                    return item["path"]
-                if "subject_kind" in item and "subject_id" in item:
-                    return f"subjects/{item['subject_kind']}/{item['subject_id']}.json"
-            return None
-
-        within_paths = {path_of(item) for item in within}
     attempted = 0
+    total_rows = 0
 
     def reserve() -> None:
         nonlocal attempted
@@ -407,604 +341,926 @@ def expand_claims(
                 field_path="claims",
             )
 
-    for row_index, (row, own_tokens) in enumerate(zip(rows, row_tokens, strict=True)):
-        record = _record(row, row_index, "claims")
-        if (
-            node.where is not None
-            and _truth(
-                node.where, record, state.parameters if isinstance(state.parameters, dict) else {}
+    # Cross-group conflict tracking for grouped-target Claims terminals (rev 77):
+    # no two distinct target groups may emit competing writes or retirements to
+    # the same (subject, predicate, qualifier) slot or Claim identity.
+    slot_owners: dict[tuple[str, str, str | None], str] = {}
+    claim_owners: dict[str, str] = {}
+
+    def _claim_slot_conflict(
+        group_name: str,
+        subj_id: str,
+        predicate: str,
+        qualifier: str | None,
+        claim_id: str | None = None,
+    ) -> None:
+        slot_key = (subj_id, predicate, qualifier)
+        prev_group = slot_owners.get(slot_key)
+        if prev_group is not None and prev_group != group_name:
+            raise _RunRefusal(
+                "proposal_item_invalid",
+                f"Cross-group Claims conflict on {subj_id} predicate {predicate!r} "
+                f"(qualifier={qualifier!r}) between groups {prev_group!r} and {group_name!r}.",
+                node_id=node.node_id,
             )
-            != "true"
-        ):
-            continue
-        key = resolve(node.subject.key, row)
-        try:
-            named = context.named(node.subject.kind, key)
-        except KeyPartUnresolved as exc:
-            # A pair's end (or key part) names nothing here: this row alone,
-            # never a guess; the read is incomplete, so absence retires nothing.
-            state.completeness.note(node.node_id, "invalid_field")
-            report(
-                "extract_refused",
-                f"{node.subject.kind}:{row_index}",
-                field="subject.key",
-                problem="key_part_unresolved",
-                lexeme=str(exc)[:512],
-            )
-            continue
-        except ValueError as exc:
-            raise _RunRefusal("proposal_item_invalid", str(exc), node_id=node.node_id) from exc
-        subject = named.address
-        row_target = named.target
-        if subject is None and (node.subject.create == "never" or row_target is None):
-            continue
-        if within_paths is not None and (
-            subject is None or subject.artifact_path not in within_paths
-        ):
-            continue
-        assert subject is not None or row_target is not None
-        subject_wire: Any = (
-            subject.model_dump(mode="json")
-            if subject is not None
-            else {
-                "subject_kind": node.subject.kind,
-                "key": key,
-            }
-            if row_target is None or not row_target.parts
-            # A pair this run creates is named by its Subject item's key.
-            else row_target.created(slot_keys)
-        )
-        # D-R37 g fix: an existing Subject's identity is its resolved
-        # whole-artifact address (``subject_wire``); a Subject this run creates
-        # is finalized from the address delivery's lowering assigns it.
-        created_key = None if subject is not None or row_target is None else row_target.slot
-        for template_index, mapping in enumerate(node.claims):
-            reserve()
-            target = (
-                f"{node.subject.kind}:"
-                + canonical_bytes(key).decode("utf-8")
-                + f":{mapping.claim_type.target.name}"
-            )
-            # An invalid mapped field is reported even when present(...) is false.
-            raw = resolve(mapping.value, row)
-            if isinstance(raw, dict) and raw.get("tag") == "invalid":
-                state.completeness.note(node.node_id, "invalid_field")
-                problem = raw.get("problem", {})
-                report(
-                    "extract_refused",
-                    target,
-                    field=str(mapping.value),
-                    problem=str(problem.get("code", "value_invalid")),
-                    lexeme=None if problem.get("lexeme") is None else str(problem["lexeme"])[:512],
+        slot_owners[slot_key] = group_name
+        if claim_id is not None:
+            prev_claim_group = claim_owners.get(claim_id)
+            if prev_claim_group is not None and prev_claim_group != group_name:
+                raise _RunRefusal(
+                    "proposal_item_invalid",
+                    f"Cross-group Claims conflict on Claim {claim_id!r} between groups "
+                    f"{prev_claim_group!r} and {group_name!r}.",
+                    node_id=node.node_id,
                 )
-                continue
+            claim_owners[claim_id] = group_name
+
+    template_offset = 0
+    for group in node.target_groups():
+        enumeration: LayoutExtractNode | None = None
+        if group.expect is not None:
+            from cruxible_core.procedures.claims_typing import (
+                ClaimsTypingRefused,
+                absence_enumeration,
+            )
+
+            try:
+                enumeration = absence_enumeration(group, nodes)
+            except ClaimsTypingRefused as exc:
+                raise _RunRefusal(
+                    exc.code.rsplit(".", 1)[-1], str(exc), node_id=node.node_id
+                ) from exc
+        rows, row_tokens = _fan_out_list(
+            group.for_each,
+            state=state,
+            node_id=node.node_id,
+            field=f"groups.{group.name}.for_each" if node.is_grouped else "for_each",
+            noun="Claim rows",
+            invalid_code="proposal_item_invalid",
+            ambiguous_code="proposal_item_evidence_ambiguous",
+        )
+        total_rows += len(rows)
+        # Bound rows before expansion as well as emitted members at the terminal boundary.
+        if total_rows > max_items:
+            raise _budget_refusal(
+                budget_kind="max_items",
+                limit=max_items,
+                observed=total_rows,
+                node_id=node.node_id,
+                boundary=f"terminal:{node.node_id}",
+                field_path=f"groups.{group.name}.for_each" if node.is_grouped else "for_each",
+            )
+        shared = _exact_evidence(
+            [group.subject.key, group.subject.within, group.where],
+            state=state,
+            node_id=node.node_id,
+            field=f"groups.{group.name}.subject" if node.is_grouped else "subject",
+        )
+        within_paths: set[object] | None = None
+        if group.subject.within is not None:
+            if _mentions_item_reference(group.subject.within):
+                raise _RunRefusal(
+                    "proposal_item_invalid",
+                    "subject.within must be independent of $item; project the Subject set first",
+                    node_id=node.node_id,
+                )
+            within = resolve(group.subject.within)
+            if not isinstance(within, list):
+                raise _RunRefusal(
+                    "proposal_item_invalid",
+                    "subject.within must be a Subject list",
+                    node_id=node.node_id,
+                )
+
+            def path_of(item: object, _kind: str = group.subject.kind) -> object:
+                if isinstance(item, str):
+                    if item.startswith("subjects/"):
+                        return item
+                    return "subjects/" + (item if "/" in item else _kind + "/" + item) + ".json"
+                if isinstance(item, dict):
+                    if "path" in item:
+                        return item["path"]
+                    if "subject_kind" in item and "subject_id" in item:
+                        return f"subjects/{item['subject_kind']}/{item['subject_id']}.json"
+                return None
+
+            within_paths = {path_of(item) for item in within}
+
+        for row_index, (row, own_tokens) in enumerate(zip(rows, row_tokens, strict=True)):
+            record = _record(row, row_index, "claims")
             if (
-                mapping.when is not None
+                group.where is not None
                 and _truth(
-                    mapping.when,
+                    group.where,
                     record,
                     state.parameters if isinstance(state.parameters, dict) else {},
                 )
                 != "true"
             ):
                 continue
-            if isinstance(raw, dict) and raw.get("tag") == "absent":
-                continue
-            present = isinstance(raw, dict) and raw.get("tag") == "present"
-            value = raw["value"] if present else raw
-            ct = context.claim_type(mapping.claim_type.target.name)
-            if ct is None:
-                raise _RunRefusal(
-                    "proposal_item_invalid", "ClaimType.value is required", node_id=node.node_id
-                )
-            role = mapping.role or ct.default_role
-            if role not in ct.permitted_roles:
-                raise _RunRefusal(
-                    "proposal_item_invalid", "claims_role_forbidden", node_id=node.node_id
-                )
+            key = resolve(group.subject.key, row)
             try:
-                replaces = ct.precedence.replacements(role, mapping.replaces)
-            except ValueError as exc:
-                raise _RunRefusal("proposal_item_invalid", str(exc), node_id=node.node_id) from exc
-            if claim_has_line_break(value):
+                named = context.named(group.subject.kind, key)
+            except KeyPartUnresolved as exc:
+                # A pair's end (or key part) names nothing here: this row alone,
+                # never a guess; the read is incomplete, so absence retires nothing.
+                state.completeness.note(node.node_id, "invalid_field")
                 report(
                     "extract_refused",
-                    target,
-                    field=str(mapping.value),
-                    problem="multiline_string",
-                    lexeme=str(value)[:512],
+                    f"{group.subject.kind}:{row_index}",
+                    field="subject.key",
+                    problem="key_part_unresolved",
+                    lexeme=str(exc)[:512],
                 )
                 continue
-            obj, value_target = resolve_value(value, ct, context, executor, trusted=present)
-            if obj is None:
-                report("extract_refused", target, field=str(mapping.value), problem="value_invalid")
+            except ValueError as exc:
+                raise _RunRefusal("proposal_item_invalid", str(exc), node_id=node.node_id) from exc
+            subject = named.address
+            row_target = named.target
+            if subject is None and (group.subject.create == "never" or row_target is None):
                 continue
-            if obj["kind"] == "literal":
-                value = obj["value"]
-            value_reads = _referenced_reads(
-                [
-                    node.for_each,
-                    node.where,
-                    node.subject.key,
-                    node.subject.within,
-                    mapping.value,
-                    mapping.when,
-                    mapping.qualifier,
-                    mapping.effective_from,
-                    mapping.effective_until,
-                    mapping.inputs,
-                ]
-            )
-            complete = state.completeness.at_sink(value_reads)
-            # An invalid used field makes a record incomplete independently of an alias flag.
-            metadata: dict[str, Any] = {}
-            metadata_invalid = False
-            for name, template in (
-                ("qualifier", mapping.qualifier),
-                ("effective_from", mapping.effective_from),
-                ("effective_until", mapping.effective_until),
+            if within_paths is not None and (
+                subject is None or subject.artifact_path not in within_paths
             ):
-                resolved = resolve(template, row)
-                if isinstance(resolved, dict) and resolved.get("tag") == "invalid":
-                    problem = resolved.get("problem", {})
+                continue
+            assert subject is not None or row_target is not None
+            subject_wire: Any = (
+                subject.model_dump(mode="json")
+                if subject is not None
+                else {
+                    "subject_kind": group.subject.kind,
+                    "key": key,
+                }
+                if row_target is None or not row_target.parts
+                # A pair this run creates is named by its Subject item's key.
+                else row_target.created(slot_keys)
+            )
+            # D-R37 g fix: an existing Subject's identity is its resolved
+            # whole-artifact address (``subject_wire``); a Subject this run creates
+            # is finalized from the address delivery's lowering assigns it.
+            created_key = None if subject is not None or row_target is None else row_target.slot
+            subj_slot_id = (
+                subject.artifact_path
+                if subject is not None
+                else f"created:{created_key[0]}:{created_key[1]}"
+                if created_key is not None
+                else f"new:{group.subject.kind}:{canonical_bytes(key).decode('utf-8')}"
+            )
+            for template_index, mapping in enumerate(group.claims):
+                flat_template_index = template_offset + template_index
+                reserve()
+                target = (
+                    f"{group.subject.kind}:"
+                    + canonical_bytes(key).decode("utf-8")
+                    + f":{mapping.claim_type.target.name}"
+                )
+                # An invalid mapped field is reported even when present(...) is false.
+                raw = resolve(mapping.value, row)
+                if isinstance(raw, dict) and raw.get("tag") == "invalid":
+                    state.completeness.note(node.node_id, "invalid_field")
+                    problem = raw.get("problem", {})
                     report(
                         "extract_refused",
                         target,
-                        field=name,
+                        field=str(mapping.value),
                         problem=str(problem.get("code", "value_invalid")),
-                        lexeme=str(problem.get("lexeme", ""))[:512],
+                        lexeme=None
+                        if problem.get("lexeme") is None
+                        else str(problem["lexeme"])[:512],
                     )
-                    metadata_invalid = True
-                metadata[name] = (
-                    resolved.get("value")
-                    if isinstance(resolved, dict) and resolved.get("tag") in {"present", "absent"}
-                    else resolved
-                )
-            if metadata_invalid:
-                continue
-            qualifier = metadata["qualifier"]
-            held = () if subject is None else context.slot(subject, ct.predicate, qualifier)
-            if requires_complete_input(value, ct.requires_complete_input) and not complete:
-                incomplete = state.completeness.incomplete_inputs(value_reads)
-                report(
-                    "incomplete_source",
-                    target,
-                    input=",".join(incomplete) or "control lineage",
-                    incomplete_reasons=state.completeness.reasons_for(
-                        value_reads, producers=producer_ids, upstream=extract_upstream
-                    ),
-                )
-                # No destructive replacement over incomplete input, including a downgrade.
-                if ct.incomplete_fallback is None or held:
-                    state.completeness.skipped += 1
                     continue
-                state.completeness.downgraded += 1
-                value = ct.incomplete_fallback
-                obj = {"kind": "literal", "value": value}
-                value_target = None
-            if obj["kind"] == "literal":
-                obj["value"] = canonicalize_literal(obj["value"], effective_canonical_form(ct))
-            # Typed once: every held-vs-incoming comparison and the write read
-            # this period (F6: never its wire text).
-            times: list[datetime | None] = []
-            for name in ("effective_from", "effective_until"):
-                try:
-                    times.append(claim_time(metadata[name]))
-                except ValidationError:
-                    report("extract_refused", target, field=name, problem="value_invalid")
-                    break
-            if len(times) != 2:
-                continue
-            period = (times[0], times[1])
-            try:
-                # D-R30: a many-valued slot's unit is the object; one-valued, the slot.
-                holders = (
-                    unit_holders((), obj, ct, context)
-                    if subject is None
-                    else slot_unit_holders(context, subject, obj, ct, qualifier)
-                )
-            except ClaimUnitUnresolved:
-                report(
-                    "extract_refused",
-                    target,
-                    field=str(mapping.value),
-                    problem="inverse_unit_unresolved",
-                )
-                continue
-            blocked = [c for c in holders if c.statement.role not in replaces]
-            if blocked:
-                if any(same_value(c.statement, obj) for c in blocked):
-                    diagnostics.same += 1
-                else:
-                    for claim in blocked:
-                        report(
-                            "held_disagrees",
-                            target,
-                            claim=claim.identity.name,
-                            role=claim.statement.role,
-                            held_value=claim.statement.object.model_dump(mode="json"),
-                            incoming_value=obj,
-                        )
-                continue
-            if len(holders) > 1:
-                report("slot_contested", target)
-                continue
-            # The unit's one eligible holder is revised (a changed value, period or
-            # role) or, with the same content, re-observed; never a second live Claim.
-            predecessor = holders[0] if holders else None
-            refresh = (
-                [predecessor]
-                if predecessor is not None
-                and same_content(predecessor.statement, obj=obj, role=role, period=period)
-                else []
-            )
-            revises = None if predecessor is None else predecessor.identity.name
-            item_templates = [
-                mapping.value,
-                mapping.qualifier,
-                mapping.effective_from,
-                mapping.effective_until,
-                mapping.when,
-                list(rationale_references(mapping.rationale)),
-            ]
-            own = (
-                own_tokens
-                | shared
-                | _exact_evidence(item_templates, state=state, node_id=node.node_id, field="claims")
-            )
-            inputs: list[ArtifactPin] = []
-            input_captures: set[str] = set()
-            for template in mapping.inputs:
-                supplied = resolve(template, row)
-                try:
-                    pin, captures_read = bind_claim_input(
-                        supplied,
-                        outputs=state.outputs,
-                        provenance=state.provenance,
-                        read_aliases=frozenset(
-                            name
-                            for name, n in nodes.items()
-                            if isinstance(name, str) and isinstance(n, ReadNode) and n.reads_claims
-                        ),
-                        own_tokens=own,
-                        read_digests={
-                            name: entry.result_digest
-                            for name, producer in nodes.items()
-                            if isinstance(name, str)
-                            and isinstance(producer, ReadNode)
-                            and producer.reads_claims
-                            # A late read's record is the run's, not its admission's (D-R38).
-                            for entry in (
-                                *admission.accepted_state_inputs,
-                                *state.late_reads.values(),
-                            )
-                            if entry.input_name in {name, producer.node_id}
-                        },
+                if (
+                    mapping.when is not None
+                    and _truth(
+                        mapping.when,
+                        record,
+                        state.parameters if isinstance(state.parameters, dict) else {},
                     )
+                    != "true"
+                ):
+                    continue
+                if isinstance(raw, dict) and raw.get("tag") == "absent":
+                    continue
+                present = isinstance(raw, dict) and raw.get("tag") == "present"
+                value = raw["value"] if present else raw
+                ct = context.claim_type(mapping.claim_type.target.name)
+                if ct is None:
+                    raise _RunRefusal(
+                        "proposal_item_invalid",
+                        "ClaimType.value is required",
+                        node_id=node.node_id,
+                    )
+                role = mapping.role or ct.default_role
+                if role not in ct.permitted_roles:
+                    raise _RunRefusal(
+                        "proposal_item_invalid", "claims_role_forbidden", node_id=node.node_id
+                    )
+                try:
+                    replaces = ct.precedence.replacements(role, mapping.replaces)
                 except ValueError as exc:
                     raise _RunRefusal(
                         "proposal_item_invalid", str(exc), node_id=node.node_id
                     ) from exc
-                inputs.append(pin)
-                input_captures.update(captures_read)
-            if inputs and role != "derivation":
-                raise _RunRefusal(
-                    "proposal_item_invalid",
-                    "claims_inputs_invalid: only derivation uses inputs",
-                    node_id=node.node_id,
+                is_many_list = (
+                    isinstance(value, list)
+                    and not isinstance(ct.value, ListType)
+                    and ct.cardinality == "many"
                 )
-            if len({p.target for p in inputs}) != len(inputs):
-                raise _RunRefusal(
-                    "proposal_item_invalid",
-                    "claims_inputs_invalid: inputs must be distinct",
-                    node_id=node.node_id,
-                )
-            direct_aliases = _referenced_aliases(mapping.value)
-            source_aliases = direct_aliases or _referenced_aliases(node.for_each)
-            # The interim ruling leaves literal/$params attribution unchanged:
-            # those templates still cite the selected record's extract. $item,
-            # explicit step reads and $input must prove their own data lineage.
-            record_constant = (
-                not direct_aliases
-                and not _mentions_item_reference(mapping.value)
-                and not includes_input(mapping.value)
-            )
-            sources: dict[str, Any] = {}
-            transforms: dict[str, None] = {}
-            unsupported = includes_input(mapping.value)
-            for alias in source_aliases:
-                s, t, blocked_basis = lineage(alias)
-                sources.update((n.node_id, n) for n in s)
-                transforms.update(dict.fromkeys(t))
-                unsupported |= blocked_basis and not record_constant
-            if unsupported and not inputs:
-                report(
-                    "extract_refused", target, field=str(mapping.value), problem="basis_unsupported"
-                )
-                continue
-            extractors = [n for n in sources.values() if isinstance(n, LayoutExtractNode)]
-            computed = any(
-                isinstance(n, TransformNode)
-                and n.node_id in transforms
-                and n.transform_kind in {"derive", "aggregate"}
-                for n in nodes.values()
-            )
-            if computed and role != "derivation":
-                report(
-                    "extract_refused",
-                    target,
-                    field=str(mapping.value),
-                    problem="derived_role_required",
-                )
-                continue
-
-            if inputs and not any(t.slot in {"produced_capture", "admitted_capture"} for t in own):
-                from cruxible_core.procedures.terminal_dependencies import admitted_capture_token
-
-                own |= frozenset(admitted_capture_token(c) for c in input_captures)
-            from cruxible_core.procedures.terminal_dependencies import capture_root
-
-            root = capture_root(
-                (t.digest for t in own if t.slot in {"produced_capture", "admitted_capture"}),
-                state.derivations,
-                cache=state.capture_root_cache,
-            )
-            if root is None:
-                raise _RunRefusal(
-                    "proposal_item_evidence_missing",
-                    "Claims value requires exactly one root Capture in its own closure: one "
-                    "Capture, or one derived from all the others",
-                    node_id=node.node_id,
-                )
-            capture = root
-            basis: dict[str, Any]
-            if inputs:
-                basis = {
-                    "basis": "derived",
-                    "inputs": [
-                        p.model_dump(mode="json")
-                        for p in sorted(inputs, key=lambda p: p.target.qualified)
-                    ],
-                    "transform_node_ids": list(transforms),
-                }
-            elif len(extractors) == 1 and len(sources) == 1:
-                extracting = extractors[0]
-                read = state.outputs.get(extracting.capture_alias)
-                read_capture = (
-                    read.get(extracting.capture_field) if isinstance(read, dict) else None
-                )
-                # Over a list, the record's root is the one member it came from (D-R37 a5).
-                if isinstance(read, dict) and (
-                    capture
-                    not in listed_capture_members(listed_members, extracting.node_id, read_capture)
-                    if isinstance(read_capture, list)
-                    else read_capture != capture
+                if (
+                    isinstance(value, list)
+                    and not isinstance(ct.value, ListType)
+                    and not is_many_list
                 ):
-                    # The root is cited for the records the extract read; a root
-                    # other than the Capture they came from would misattribute them.
-                    raise _RunRefusal(
-                        "proposal_item_evidence_missing",
-                        "Claims value's root Capture is not the Capture its extract read",
-                        node_id=node.node_id,
+                    state.completeness.note(node.node_id, "invalid_field")
+                    report(
+                        "extract_refused",
+                        target,
+                        field=str(mapping.value),
+                        problem="type_mismatch",
+                        lexeme=str(value)[:512],
                     )
-                contract = executor.capture_contracts.get(state.capture_contracts.get(capture, ""))
-                basis = {
-                    "basis": "extracted",
-                    "capture_digest": capture,
-                    "extract_spec_digest": extract_digests[extracting.node_id],
-                    "extractor_version": EXTRACTOR_VERSIONS[
-                        getattr(getattr(contract, "decoding", None), "format", "json")
-                    ],
-                    "record_locator": str(record["record"]),
-                    "record_key": record["key"],
-                    "field_path": str(raw.get("at", "")) if present else "",
-                    "transform_node_ids": list(transforms),
-                }
-            else:
-                calls = [n for n in sources.values() if isinstance(n, CallNode)]
-                binding = executor.slot_bindings.get(calls[0].slot) if len(calls) == 1 else None
-                from cruxible_client.contracts.workspace_file import is_workspace_file_signature
-
-                if binding is None and value != capture:
-                    raise _RunRefusal(
-                        "proposal_item_evidence_missing",
-                        "Value basis is unavailable: extract its source "
-                        "or bind exact read Claim inputs.",
-                        node_id=node.node_id,
-                    )
-                whole_capture = binding is None or is_workspace_file_signature(
-                    binding.operation_signature_digest
-                )
-                binding = cast(Any, binding)
-                basis = (
-                    {"basis": "capture", "capture_digest": capture}
-                    if whole_capture
-                    else {
-                        "basis": "measured",
-                        "capture_digest": capture,
-                        "operation": binding.operation.name,
-                        "build": binding.build.model_dump(mode="json"),
-                        "field_path": str(mapping.value),
-                        "transform_node_ids": list(transforms),
-                    }
-                )
-            if computed and basis["basis"] == "extracted":
-                basis = {
-                    "basis": "derived",
-                    "extractions": [basis],
-                    "transform_node_ids": list(transforms),
-                }
-            if role == "derivation" and basis["basis"] != "derived":
-                report(
-                    "extract_refused",
-                    target,
-                    field=str(mapping.value),
-                    problem="derivation_basis_required",
-                )
-                continue
-            receipt = ClaimEvidenceReceipt.model_validate(
-                {
-                    "node_id": node.node_id,
-                    "template": template_index,
-                    "procedure_digest": admission.procedure_artifact_digest,
-                    "value": basis,
-                }
-            )
-            if receipt.value.basis == "extracted":
-                matched = [
-                    c
-                    for c in refresh
-                    if c.backing.procedure_evidence is not None
-                    and c.backing.procedure_evidence.value.basis == "extracted"
-                    and c.backing.procedure_evidence.value.record_key == receipt.value.record_key
-                ]
-                if len(matched) == 1:
-                    diagnostics.same += 1
-                    held_claim = matched[0]
-                    if (
-                        receipt.value.capture_digest not in held_claim.backing.capture_digests
-                        and not _observed_same_content(
-                            receipt.value.capture_digest, held_claim, state=state, context=context
-                        )
-                        and not _observed_same_row(
-                            receipt.value, held_claim, state=state, executor=executor
-                        )
-                        and not _already_rechecked(held_claim, receipt.value, executor=executor)
-                    ):
-                        changes.append(
-                            CoreReobservationChange(
-                                rationale="Re-observed the same declared value.",
-                                claim_id=held_claim.identity.name,
-                                artifact_digest=claim_artifact_digest(held_claim).tagged,
-                                value=obj,
-                            )
-                        )
-                        identify(
-                            subject_wire,
-                            created_key,
-                            claim_type=ct,
-                            qualifier=qualifier,
-                            obj=obj,
-                            context=context,
-                        )
-                        values.append(
-                            cast(
-                                CanonicalValue,
-                                {"key": key, "template": template_index, "value": value},
-                            )
-                        )
-                        tokens.append(own)
-                        evidence.append(receipt)
                     continue
-            rationale = mapping.rationale
-            for ref in rationale_references(mapping.rationale):
-                quoted = resolve(ref, row)
-                if isinstance(quoted, dict) and quoted.get("tag") in {
-                    "present",
-                    "absent",
-                    "invalid",
-                }:
-                    quoted = quoted.get("value", "unknown")
-                rationale = rationale.replace("{" + ref + "}", str(quoted))
-            try:
-                claim_rationale(rationale)
-            except ValueError:
-                report("extract_refused", target, field="rationale", problem="rationale_invalid")
-                continue
-            if created_key is not None and row_target is not None:
-                create_target(row_target, rationale=rationale, closure=own, row_key=key)
-                if row_target.parts:
-                    subject_wire = row_target.created(slot_keys)
-            target_key = None if value_target is None else value_target.slot
-            if value_target is not None:
-                # The value's target is created in the same change (V1), by the
-                # one Subject item a row naming it would also use (V5); a pair
-                # target's ends first.
-                create_target(value_target, rationale=rationale, closure=own)
-                if value_target.parts:
-                    obj = value_target.object(slot_keys)
-            changes.append(
-                CoreClaimChange.model_validate(
-                    {
-                        "statement": {
-                            "subject": subject_wire,
-                            "predicate": ct.predicate,
-                            "object": obj,
-                            "role": role,
-                            "qualifier": qualifier,
-                            "effective_from": period[0],
-                            "effective_until": period[1],
-                        },
-                        "rationale": rationale,
-                        "predecessor": revises,
-                        "derivation": None
-                        if role != "derivation"
-                        else ClaimDerivationBinding(
-                            procedure=ArtifactPin(
-                                role="reducer",
-                                target=admission.procedure_identity,
-                                artifact_digest=admission.procedure_artifact_digest,
+                items_to_emit: list[tuple[Any, dict[str, Any], ValueTarget | None]] = []
+                if is_many_list:
+                    deduped: list[tuple[Any, dict[str, Any], ValueTarget | None, bytes]] = []
+                    seen_elem_keys: set[bytes] = set()
+                    elem_failed = False
+                    for elem_index, elem in enumerate(value):
+                        if claim_has_line_break(elem):
+                            state.completeness.note(node.node_id, "invalid_field")
+                            report(
+                                "extract_refused",
+                                target,
+                                field=f"{mapping.value}[{elem_index}]",
+                                problem="multiline_string",
+                                lexeme=str(elem)[:512],
+                            )
+                            elem_failed = True
+                            break
+                        elem_obj, elem_target = resolve_value(
+                            elem, ct, context, executor, trusted=present
+                        )
+                        if elem_obj is None:
+                            state.completeness.note(node.node_id, "invalid_field")
+                            problem_code = "value_invalid"
+                            if not present and not isinstance(ct.value, SubjectType):
+                                checked = check_value(
+                                    elem,
+                                    ct.value,
+                                    at=f"{mapping.value}[{elem_index}]",
+                                    resolve=executor.contract_resolver,
+                                    enum_members=executor.enum_resolver,
+                                    keys=executor.key_rules,
+                                )
+                                if isinstance(checked, FieldInvalid):
+                                    problem_code = checked.problem.code
+                            report(
+                                "extract_refused",
+                                target,
+                                field=f"{mapping.value}[{elem_index}]",
+                                problem=problem_code,
+                                lexeme=str(elem)[:512],
+                            )
+                            elem_failed = True
+                            break
+                        elem_value = elem
+                        if elem_obj["kind"] == "literal":
+                            elem_obj["value"] = canonicalize_literal(
+                                elem_obj["value"], effective_canonical_form(ct)
+                            )
+                            elem_value = elem_obj["value"]
+                        dedupe_key = canonical_bytes(elem_obj)
+                        if dedupe_key in seen_elem_keys:
+                            continue
+                        seen_elem_keys.add(dedupe_key)
+                        deduped.append((elem_value, elem_obj, elem_target, dedupe_key))
+                    if elem_failed:
+                        continue
+                    deduped.sort(key=lambda item: item[3])
+                    items_to_emit = [(v, o, t) for v, o, t, _k in deduped]
+                else:
+                    if claim_has_line_break(value):
+                        report(
+                            "extract_refused",
+                            target,
+                            field=str(mapping.value),
+                            problem="multiline_string",
+                            lexeme=str(value)[:512],
+                        )
+                        continue
+                    obj, value_target = resolve_value(value, ct, context, executor, trusted=present)
+                    if obj is None:
+                        report(
+                            "extract_refused",
+                            target,
+                            field=str(mapping.value),
+                            problem="value_invalid",
+                        )
+                        continue
+                    if obj["kind"] == "literal":
+                        value = obj["value"]
+                    items_to_emit = [(value, obj, value_target)]
+                value_reads = _referenced_reads(
+                    [
+                        group.for_each,
+                        group.where,
+                        group.subject.key,
+                        group.subject.within,
+                        mapping.value,
+                        mapping.when,
+                        mapping.qualifier,
+                        mapping.effective_from,
+                        mapping.effective_until,
+                        mapping.inputs,
+                    ]
+                )
+                complete = state.completeness.at_sink(value_reads)
+                # An invalid used field makes a record incomplete independently of an alias flag.
+                metadata: dict[str, Any] = {}
+                metadata_invalid = False
+                for name, template in (
+                    ("qualifier", mapping.qualifier),
+                    ("effective_from", mapping.effective_from),
+                    ("effective_until", mapping.effective_until),
+                ):
+                    resolved = resolve(template, row)
+                    if isinstance(resolved, dict) and resolved.get("tag") == "invalid":
+                        problem = resolved.get("problem", {})
+                        report(
+                            "extract_refused",
+                            target,
+                            field=name,
+                            problem=str(problem.get("code", "value_invalid")),
+                            lexeme=str(problem.get("lexeme", ""))[:512],
+                        )
+                        metadata_invalid = True
+                    metadata[name] = (
+                        resolved.get("value")
+                        if isinstance(resolved, dict)
+                        and resolved.get("tag") in {"present", "absent"}
+                        else resolved
+                    )
+                if metadata_invalid:
+                    continue
+                qualifier = metadata["qualifier"]
+                held = () if subject is None else context.slot(subject, ct.predicate, qualifier)
+                # Typed once: every held-vs-incoming comparison and the write read
+                # this period (F6: never its wire text).
+                times: list[datetime | None] = []
+                for name in ("effective_from", "effective_until"):
+                    try:
+                        times.append(claim_time(metadata[name]))
+                    except ValidationError:
+                        report("extract_refused", target, field=name, problem="value_invalid")
+                        break
+                if len(times) != 2:
+                    continue
+                period = (times[0], times[1])
+                if not items_to_emit:
+                    continue
+                for elem_pos, (item_value, item_obj, item_target) in enumerate(items_to_emit):
+                    if elem_pos > 0:
+                        reserve()
+                    value = item_value
+                    obj = dict(item_obj)
+                    value_target = item_target
+                    if requires_complete_input(value, ct.requires_complete_input) and not complete:
+                        incomplete = state.completeness.incomplete_inputs(value_reads)
+                        report(
+                            "incomplete_source",
+                            target,
+                            input=",".join(incomplete) or "control lineage",
+                            incomplete_reasons=state.completeness.reasons_for(
+                                value_reads, producers=producer_ids, upstream=extract_upstream
                             ),
-                            inputs=tuple(sorted(inputs, key=lambda p: p.target.qualified)),
-                        ),
-                    }
-                )
-            )
-            identify(
-                subject_wire,
-                created_key,
-                target_key,
-                claim_type=ct,
-                qualifier=qualifier,
-                obj=obj,
-                context=context,
-            )
-            values.append(
-                cast(
-                    CanonicalValue,
-                    {
-                        "key": key,
-                        "template": template_index,
-                        "value": value,
-                    },
-                )
-            )
-            tokens.append(own)
-            evidence.append(receipt)
-    if enumeration is not None:
-        from cruxible_core.procedures.claims_absence import append_absence
+                        )
+                        # No destructive replacement over incomplete input, including a downgrade.
+                        if ct.incomplete_fallback is None or held:
+                            state.completeness.skipped += 1
+                            continue
+                        state.completeness.downgraded += 1
+                        value = ct.incomplete_fallback
+                        obj = {"kind": "literal", "value": value}
+                        value_target = None
+                    if obj["kind"] == "literal":
+                        obj["value"] = canonicalize_literal(
+                            obj["value"], effective_canonical_form(ct)
+                        )
+                    try:
+                        # D-R30: a many-valued slot's unit is the object; one-valued, the slot.
+                        holders = (
+                            unit_holders((), obj, ct, context)
+                            if subject is None
+                            else slot_unit_holders(context, subject, obj, ct, qualifier)
+                        )
+                    except ClaimUnitUnresolved:
+                        report(
+                            "extract_refused",
+                            target,
+                            field=str(mapping.value),
+                            problem="inverse_unit_unresolved",
+                        )
+                        continue
+                    blocked = [c for c in holders if c.statement.role not in replaces]
+                    if blocked:
+                        if any(same_value(c.statement, obj) for c in blocked):
+                            diagnostics.same += 1
+                        else:
+                            for claim in blocked:
+                                report(
+                                    "held_disagrees",
+                                    target,
+                                    claim=claim.identity.name,
+                                    role=claim.statement.role,
+                                    held_value=claim.statement.object.model_dump(mode="json"),
+                                    incoming_value=obj,
+                                )
+                        continue
+                    if len(holders) > 1:
+                        report("slot_contested", target)
+                        continue
+                    # The unit's one eligible holder is revised (a changed value, period or
+                    # role) or, with the same content, re-observed; never a second live Claim.
+                    predecessor = holders[0] if holders else None
+                    refresh = (
+                        [predecessor]
+                        if predecessor is not None
+                        and same_content(predecessor.statement, obj=obj, role=role, period=period)
+                        else []
+                    )
+                    revises = None if predecessor is None else predecessor.identity.name
+                    item_templates = [
+                        mapping.value,
+                        mapping.qualifier,
+                        mapping.effective_from,
+                        mapping.effective_until,
+                        mapping.when,
+                        list(rationale_references(mapping.rationale)),
+                    ]
+                    own = (
+                        own_tokens
+                        | shared
+                        | _exact_evidence(
+                            item_templates, state=state, node_id=node.node_id, field="claims"
+                        )
+                    )
+                    inputs: list[ArtifactPin] = []
+                    input_captures: set[str] = set()
+                    for template in mapping.inputs:
+                        supplied = resolve(template, row)
+                        try:
+                            pin, captures_read = bind_claim_input(
+                                supplied,
+                                outputs=state.outputs,
+                                provenance=state.provenance,
+                                read_aliases=frozenset(
+                                    name
+                                    for name, n in nodes.items()
+                                    if isinstance(name, str)
+                                    and isinstance(n, ReadNode)
+                                    and n.reads_claims
+                                ),
+                                own_tokens=own,
+                                read_digests={
+                                    name: entry.result_digest
+                                    for name, producer in nodes.items()
+                                    if isinstance(name, str)
+                                    and isinstance(producer, ReadNode)
+                                    and producer.reads_claims
+                                    # A late read's record is the run's, not its admission's
+                                    # (D-R38).
+                                    for entry in (
+                                        *admission.accepted_state_inputs,
+                                        *state.late_reads.values(),
+                                    )
+                                    if entry.input_name in {name, producer.node_id}
+                                },
+                            )
+                        except ValueError as exc:
+                            raise _RunRefusal(
+                                "proposal_item_invalid", str(exc), node_id=node.node_id
+                            ) from exc
+                        inputs.append(pin)
+                        input_captures.update(captures_read)
+                    if inputs and role != "derivation":
+                        raise _RunRefusal(
+                            "proposal_item_invalid",
+                            "claims_inputs_invalid: only derivation uses inputs",
+                            node_id=node.node_id,
+                        )
+                    if len({p.target for p in inputs}) != len(inputs):
+                        raise _RunRefusal(
+                            "proposal_item_invalid",
+                            "claims_inputs_invalid: inputs must be distinct",
+                            node_id=node.node_id,
+                        )
+                    direct_aliases = _referenced_aliases(mapping.value)
+                    source_aliases = direct_aliases or _referenced_aliases(group.for_each)
+                    # The interim ruling leaves literal/$params attribution unchanged:
+                    # those templates still cite the selected record's extract. $item,
+                    # explicit step reads and $input must prove their own data lineage.
+                    record_constant = (
+                        not direct_aliases
+                        and not _mentions_item_reference(mapping.value)
+                        and not includes_input(mapping.value)
+                    )
+                    sources: dict[str, Any] = {}
+                    transforms: dict[str, None] = {}
+                    unsupported = includes_input(mapping.value)
+                    for alias in source_aliases:
+                        s, t, blocked_basis = lineage(alias)
+                        sources.update((n.node_id, n) for n in s)
+                        transforms.update(dict.fromkeys(t))
+                        unsupported |= blocked_basis and not record_constant
+                    if unsupported and not inputs:
+                        report(
+                            "extract_refused",
+                            target,
+                            field=str(mapping.value),
+                            problem="basis_unsupported",
+                        )
+                        continue
+                    extractors = [n for n in sources.values() if isinstance(n, LayoutExtractNode)]
+                    computed = any(
+                        isinstance(n, TransformNode)
+                        and n.node_id in transforms
+                        and n.transform_kind in {"derive", "aggregate"}
+                        for n in nodes.values()
+                    )
+                    if computed and role != "derivation":
+                        report(
+                            "extract_refused",
+                            target,
+                            field=str(mapping.value),
+                            problem="derived_role_required",
+                        )
+                        continue
 
-        try:
-            append_absence(
-                node,
-                enumeration=enumeration,
-                executor=executor,
-                admission=admission,
-                state=state,
-                context=context,
-                resolve=resolve,
-                values=values,
-                tokens=tokens,
-                evidence=evidence,
-                changes=changes,
-                identities=identities,
-                diagnostics=diagnostics,
-                reserve=reserve,
-                within=within_paths,
-                create_target=lambda found, closure: create_target(
-                    found,
-                    rationale="Complete source establishes the declared inverse.",
-                    closure=closure,
-                ),
-                creates=lambda slot: slot in created,
-                pend_object=lambda index, found, subject_wire, parts: pending.append(
-                    (index, None, found.slot, subject_wire, parts)
-                ),
+                    if inputs and not any(
+                        t.slot in {"produced_capture", "admitted_capture"} for t in own
+                    ):
+                        from cruxible_core.procedures.terminal_dependencies import (
+                            admitted_capture_token,
+                        )
+
+                        own |= frozenset(admitted_capture_token(c) for c in input_captures)
+                    from cruxible_core.procedures.terminal_dependencies import capture_root
+
+                    root = capture_root(
+                        (
+                            t.digest
+                            for t in own
+                            if t.slot in {"produced_capture", "admitted_capture"}
+                        ),
+                        state.derivations,
+                        cache=state.capture_root_cache,
+                    )
+                    if root is None:
+                        raise _RunRefusal(
+                            "proposal_item_evidence_missing",
+                            "Claims value requires exactly one root Capture in its own closure: "
+                            "one Capture, or one derived from all the others",
+                            node_id=node.node_id,
+                        )
+                    capture = root
+                    basis: dict[str, Any]
+                    if inputs:
+                        basis = {
+                            "basis": "derived",
+                            "inputs": [
+                                p.model_dump(mode="json")
+                                for p in sorted(inputs, key=lambda p: p.target.qualified)
+                            ],
+                            "transform_node_ids": list(transforms),
+                        }
+                    elif len(extractors) == 1 and len(sources) == 1:
+                        extracting = extractors[0]
+                        read = state.outputs.get(extracting.capture_alias)
+                        read_capture = (
+                            read.get(extracting.capture_field) if isinstance(read, dict) else None
+                        )
+                        # Over a list, the record's root is the one member it came from (D-R37 a5).
+                        if isinstance(read, dict) and (
+                            capture
+                            not in listed_capture_members(
+                                listed_members, extracting.node_id, read_capture
+                            )
+                            if isinstance(read_capture, list)
+                            else read_capture != capture
+                        ):
+                            # The root is cited for the records the extract read; a root
+                            # other than the Capture they came from would misattribute them.
+                            raise _RunRefusal(
+                                "proposal_item_evidence_missing",
+                                "Claims value's root Capture is not the Capture its extract read",
+                                node_id=node.node_id,
+                            )
+                        contract = executor.capture_contracts.get(
+                            state.capture_contracts.get(capture, "")
+                        )
+                        basis = {
+                            "basis": "extracted",
+                            "capture_digest": capture,
+                            "extract_spec_digest": extract_digests[extracting.node_id],
+                            "extractor_version": EXTRACTOR_VERSIONS[
+                                getattr(getattr(contract, "decoding", None), "format", "json")
+                            ],
+                            "record_locator": str(record["record"]),
+                            "record_key": record["key"],
+                            "field_path": str(raw.get("at", "")) if present else "",
+                            "transform_node_ids": list(transforms),
+                        }
+                    else:
+                        calls = [n for n in sources.values() if isinstance(n, CallNode)]
+                        binding = (
+                            executor.slot_bindings.get(calls[0].slot) if len(calls) == 1 else None
+                        )
+                        from cruxible_client.contracts.workspace_file import (
+                            is_workspace_file_signature,
+                        )
+
+                        if binding is None and value != capture:
+                            raise _RunRefusal(
+                                "proposal_item_evidence_missing",
+                                "Value basis is unavailable: extract its source "
+                                "or bind exact read Claim inputs.",
+                                node_id=node.node_id,
+                            )
+                        whole_capture = binding is None or is_workspace_file_signature(
+                            binding.operation_signature_digest
+                        )
+                        binding = cast(Any, binding)
+                        basis = (
+                            {"basis": "capture", "capture_digest": capture}
+                            if whole_capture
+                            else {
+                                "basis": "measured",
+                                "capture_digest": capture,
+                                "operation": binding.operation.name,
+                                "build": binding.build.model_dump(mode="json"),
+                                "field_path": str(mapping.value),
+                                "transform_node_ids": list(transforms),
+                            }
+                        )
+                    if computed and basis["basis"] == "extracted":
+                        basis = {
+                            "basis": "derived",
+                            "extractions": [basis],
+                            "transform_node_ids": list(transforms),
+                        }
+                    if role == "derivation" and basis["basis"] != "derived":
+                        report(
+                            "extract_refused",
+                            target,
+                            field=str(mapping.value),
+                            problem="derivation_basis_required",
+                        )
+                        continue
+                    receipt = ClaimEvidenceReceipt.model_validate(
+                        {
+                            "node_id": node.node_id,
+                            "template": flat_template_index,
+                            "procedure_digest": admission.procedure_artifact_digest,
+                            "value": basis,
+                        }
+                    )
+                    if receipt.value.basis == "extracted":
+                        matched = [
+                            c
+                            for c in refresh
+                            if c.backing.procedure_evidence is not None
+                            and c.backing.procedure_evidence.value.basis == "extracted"
+                            and c.backing.procedure_evidence.value.record_key
+                            == receipt.value.record_key
+                        ]
+                        if len(matched) == 1:
+                            diagnostics.same += 1
+                            held_claim = matched[0]
+                            if (
+                                receipt.value.capture_digest
+                                not in held_claim.backing.capture_digests
+                                and not _observed_same_content(
+                                    receipt.value.capture_digest,
+                                    held_claim,
+                                    state=state,
+                                    context=context,
+                                )
+                                and not _observed_same_row(
+                                    receipt.value, held_claim, state=state, executor=executor
+                                )
+                                and not _already_rechecked(
+                                    held_claim, receipt.value, executor=executor
+                                )
+                            ):
+                                _claim_slot_conflict(
+                                    group.name,
+                                    subj_slot_id,
+                                    ct.predicate,
+                                    qualifier,
+                                    claim_id=held_claim.identity.name,
+                                )
+                                changes.append(
+                                    CoreReobservationChange(
+                                        rationale="Re-observed the same declared value.",
+                                        claim_id=held_claim.identity.name,
+                                        artifact_digest=claim_artifact_digest(held_claim).tagged,
+                                        value=obj,
+                                    )
+                                )
+                                identify(
+                                    subject_wire,
+                                    created_key,
+                                    claim_type=ct,
+                                    qualifier=qualifier,
+                                    obj=obj,
+                                    context=context,
+                                )
+                                values.append(
+                                    cast(
+                                        CanonicalValue,
+                                        {
+                                            "key": key,
+                                            "template": flat_template_index,
+                                            "value": value,
+                                        },
+                                    )
+                                )
+                                tokens.append(own)
+                                evidence.append(receipt)
+                            continue
+                    rationale = mapping.rationale
+                    for ref in rationale_references(mapping.rationale):
+                        if is_many_list and ref == mapping.value:
+                            quoted: Any = value
+                        else:
+                            quoted = resolve(ref, row)
+                            if isinstance(quoted, dict) and quoted.get("tag") in {
+                                "present",
+                                "absent",
+                                "invalid",
+                            }:
+                                quoted = quoted.get("value", "unknown")
+                        rationale = rationale.replace("{" + ref + "}", str(quoted))
+                    try:
+                        claim_rationale(rationale)
+                    except ValueError:
+                        report(
+                            "extract_refused",
+                            target,
+                            field="rationale",
+                            problem="rationale_invalid",
+                        )
+                        continue
+                    _claim_slot_conflict(
+                        group.name,
+                        subj_slot_id,
+                        ct.predicate,
+                        qualifier,
+                        claim_id=revises,
+                    )
+                    if created_key is not None and row_target is not None:
+                        create_target(row_target, rationale=rationale, closure=own, row_key=key)
+                        if row_target.parts:
+                            subject_wire = row_target.created(slot_keys)
+                    target_key = None if value_target is None else value_target.slot
+                    if value_target is not None:
+                        # The value's target is created in the same change (V1), by the
+                        # one Subject item a row naming it would also use (V5); a pair
+                        # target's ends first.
+                        create_target(value_target, rationale=rationale, closure=own)
+                        if value_target.parts:
+                            obj = value_target.object(slot_keys)
+                    changes.append(
+                        CoreClaimChange.model_validate(
+                            {
+                                "statement": {
+                                    "subject": subject_wire,
+                                    "predicate": ct.predicate,
+                                    "object": obj,
+                                    "role": role,
+                                    "qualifier": qualifier,
+                                    "effective_from": period[0],
+                                    "effective_until": period[1],
+                                },
+                                "rationale": rationale,
+                                "predecessor": revises,
+                                "derivation": None
+                                if role != "derivation"
+                                else ClaimDerivationBinding(
+                                    procedure=ArtifactPin(
+                                        role="reducer",
+                                        target=admission.procedure_identity,
+                                        artifact_digest=admission.procedure_artifact_digest,
+                                    ),
+                                    inputs=tuple(sorted(inputs, key=lambda p: p.target.qualified)),
+                                ),
+                            }
+                        )
+                    )
+                    identify(
+                        subject_wire,
+                        created_key,
+                        target_key,
+                        claim_type=ct,
+                        qualifier=qualifier,
+                        obj=obj,
+                        context=context,
+                    )
+                    values.append(
+                        cast(
+                            CanonicalValue,
+                            {
+                                "key": key,
+                                "template": flat_template_index,
+                                "value": value,
+                            },
+                        )
+                    )
+                    tokens.append(own)
+                    evidence.append(receipt)
+        if enumeration is not None:
+            from cruxible_core.procedures.claims_absence import append_absence
+
+            before_absence = len(changes)
+            absence_slots: dict[str, tuple[str, str, str | None]] = {}
+            group_view = SimpleNamespace(
+                node_id=node.node_id,
+                for_each=group.for_each,
+                where=group.where,
+                expect=group.expect,
+                subject=group.subject,
+                claims=group.claims,
             )
-        except ClaimUnitUnresolved as exc:
-            raise _RunRefusal(
-                "claims_inverse_unit_unresolved", str(exc), node_id=node.node_id
-            ) from exc
+            try:
+                append_absence(
+                    group_view,
+                    enumeration=enumeration,
+                    executor=executor,
+                    admission=admission,
+                    state=state,
+                    context=context,
+                    resolve=resolve,
+                    values=values,
+                    tokens=tokens,
+                    evidence=evidence,
+                    changes=changes,
+                    identities=identities,
+                    diagnostics=diagnostics,
+                    reserve=reserve,
+                    within=within_paths,
+                    create_target=lambda found, closure: create_target(
+                        found,
+                        rationale="Complete source establishes the declared inverse.",
+                        closure=closure,
+                    ),
+                    creates=lambda slot: slot in created,
+                    pend_object=lambda index, found, subject_wire, parts: pending.append(
+                        (index, None, found.slot, subject_wire, parts)
+                    ),
+                    template_offset=template_offset,
+                    absence_slots=absence_slots,
+                )
+            except ClaimUnitUnresolved as exc:
+                raise _RunRefusal(
+                    "claims_inverse_unit_unresolved", str(exc), node_id=node.node_id
+                ) from exc
+            for absence_change in changes[before_absence:]:
+                if isinstance(absence_change, (CoreRetirementChange, CoreReobservationChange)):
+                    slot_info = absence_slots.get(absence_change.claim_id)
+                    if slot_info is not None:
+                        _claim_slot_conflict(
+                            group.name,
+                            slot_info[0],
+                            slot_info[1],
+                            slot_info[2],
+                            claim_id=absence_change.claim_id,
+                        )
+                    else:
+                        prev_owner = claim_owners.get(absence_change.claim_id)
+                        if prev_owner is not None and prev_owner != group.name:
+                            raise _RunRefusal(
+                                "proposal_item_invalid",
+                                f"Cross-group Claims conflict on Claim "
+                                f"{absence_change.claim_id!r} between groups {prev_owner!r} and "
+                                f"{group.name!r}.",
+                                node_id=node.node_id,
+                            )
+                        claim_owners[absence_change.claim_id] = group.name
+                elif isinstance(absence_change, CoreClaimChange):
+                    st = absence_change.statement
+                    st_subj = (
+                        st.subject.artifact_path
+                        if hasattr(st.subject, "artifact_path")
+                        else canonical_bytes(st.subject.model_dump(mode="json")).decode("utf-8")
+                    )
+                    _claim_slot_conflict(
+                        group.name,
+                        st_subj,
+                        st.predicate,
+                        st.qualifier,
+                        claim_id=absence_change.predecessor,
+                    )
+        template_offset += len(group.claims)
     return ExpandedClaims(
         values,
         tuple(tokens),

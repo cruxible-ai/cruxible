@@ -5,7 +5,8 @@ from datetime import timedelta
 
 from click.testing import CliRunner
 
-from cruxible_client import AccessProfile, Cruxible, CruxibleClient
+from cruxible_client import Cruxible, CruxibleClient
+from cruxible_client.advanced import AccessProfile
 from cruxible_client.contracts.operational_reads import GetLineCard
 from cruxible_client.contracts.principals import PRINCIPAL_ID_HEADER
 from cruxible_client.contracts.triggers import CaptureLandingSchedule
@@ -142,7 +143,7 @@ def test_cli_line_dispatch_drains_every_pending_occurrence_by_default(
     assert evaluated.exit_code == 0, evaluated.output
     pending = [
         item["occurrence_id"]
-        for item in json.loads(evaluated.output)["occurrences"]
+        for item in json.loads(evaluated.stdout)["occurrences"]
         if item["pending"]
     ]
     assert len(pending) == 3, evaluated.output
@@ -151,12 +152,12 @@ def test_cli_line_dispatch_drains_every_pending_occurrence_by_default(
         commands.line_group, ["dispatch", line.identity.name, "--limit", "1", "--json"]
     )
     assert one.exit_code == 0, one.output
-    first = json.loads(one.output)["items"]
+    first = json.loads(one.stdout)["items"]
     assert [item["status"] for item in first] == ["admitted"], one.output
 
     rest = runner.invoke(commands.line_group, ["dispatch", line.identity.name, "--json"])
     assert rest.exit_code == 0, rest.output
-    drained = json.loads(rest.output)["items"]
+    drained = json.loads(rest.stdout)["items"]
     assert [item["status"] for item in drained] == ["admitted", "admitted"], rest.output
     assert {item["occurrence_id"] for item in first + drained} == set(pending)
 
@@ -188,7 +189,7 @@ def test_cli_line_evaluate_dispatch_runs_what_the_range_enqueued_in_one_command(
         ["evaluate", line.identity.name, *gap, "--limit", "1", "--dispatch", "--json"],
     )
     assert both.exit_code == 0, both.output
-    payload = json.loads(both.output)
+    payload = json.loads(both.stdout)
     pending = [
         item["occurrence_id"]
         for page in payload["evaluations"]
@@ -225,7 +226,7 @@ def test_cli_line_evaluate_dispatch_skips_occurrences_pending_before_this_evalua
         commands.line_group, ["evaluate", line.identity.name, *gap, "--json"]
     )
     assert preexisting.exit_code == 0, preexisting.output
-    (before,) = json.loads(preexisting.output)["occurrences"]
+    (before,) = json.loads(preexisting.stdout)["occurrences"]
     assert before["pending"] is True
     pending_before = before["occurrence_id"]
 
@@ -237,7 +238,7 @@ def test_cli_line_evaluate_dispatch_skips_occurrences_pending_before_this_evalua
         ["evaluate", line.identity.name, *gap, "--dispatch", "--json"],
     )
     assert both.exit_code == 0, both.output
-    payload = json.loads(both.output)
+    payload = json.loads(both.stdout)
     (page,) = payload["evaluations"]
     occurrences = {item["occurrence_id"]: item["pending"] for item in page["occurrences"]}
     # Every occurrence in range reads pending -- the general flag does not
@@ -253,7 +254,7 @@ def test_cli_line_evaluate_dispatch_skips_occurrences_pending_before_this_evalua
     # to an explicit `line dispatch`.
     drain = runner.invoke(commands.line_group, ["dispatch", line.identity.name, "--json"])
     assert drain.exit_code == 0, drain.output
-    drained = json.loads(drain.output)["items"]
+    drained = json.loads(drain.stdout)["items"]
     assert [item["occurrence_id"] for item in drained] == [pending_before], drain.output
     assert [item["status"] for item in drained] == ["admitted"], drain.output
 
@@ -326,7 +327,7 @@ def test_cli_line_dispatch_drains_past_a_full_page_that_stays_blocked(
     )
     assert evaluated.exit_code == 0, evaluated.output
     ordered = sorted(
-        (item for item in json.loads(evaluated.output)["occurrences"] if item["pending"]),
+        (item for item in json.loads(evaluated.stdout)["occurrences"] if item["pending"]),
         key=lambda item: (item["eligible_at"], item["occurrence_id"]),
     )
     assert len(ordered) == 5
@@ -343,7 +344,7 @@ def test_cli_line_dispatch_drains_past_a_full_page_that_stays_blocked(
     drained = runner.invoke(commands.line_group, ["dispatch", line.identity.name, "--json"])
 
     assert drained.exit_code == 0, drained.output
-    items = json.loads(drained.output)["items"]
+    items = json.loads(drained.stdout)["items"]
     # Every occurrence is visited exactly once: the two blocked ones are
     # reported once and stay pending, the three after them are admitted.
     assert [item["occurrence_id"] for item in items] == [item["occurrence_id"] for item in ordered]

@@ -19,7 +19,8 @@ from cruxible_client.contracts.primitives import canonical_json  # noqa: E402
 
 SNAPSHOT_PATH = REPO_ROOT / "tests/goldens/cruxible_client/contracts_snapshot.json"
 AUTHORING_MODELS_PATH = (
-    REPO_ROOT / "packages/cruxible-client/src/cruxible_client/contracts/authoring/models.py"
+    REPO_ROOT
+    / "packages/cruxible-client/src/cruxible_client/contracts/authoring/snapshot_digest.py"
 )
 
 

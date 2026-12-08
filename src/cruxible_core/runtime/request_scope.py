@@ -4,16 +4,15 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable
-from typing import Concatenate, ParamSpec, TypeVar
+from typing import ParamSpec, TypeVar
 
 _P = ParamSpec("_P")
-_I = TypeVar("_I")
 _R = TypeVar("_R")
 
 
 def projection_request(
-    service: Callable[Concatenate[_I, _P], _R],
-) -> Callable[Concatenate[_I, _P], _R]:
+    service: Callable[_P, _R],
+) -> Callable[_P, _R]:
     """Run a service call inside its instance's projection scope.
 
     Every lookup the call makes at one accepted coordinate then reuses one bound
@@ -22,12 +21,13 @@ def projection_request(
     """
 
     @functools.wraps(service)
-    def scoped(instance: _I, /, *args: _P.args, **kwargs: _P.kwargs) -> _R:
+    def scoped(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        instance = args[0] if args else kwargs.get("instance")
         scope = getattr(instance, "projection_scope", None)
         if scope is None:
-            return service(instance, *args, **kwargs)
+            return service(*args, **kwargs)
         with scope():
-            return service(instance, *args, **kwargs)
+            return service(*args, **kwargs)
 
     return scoped
 

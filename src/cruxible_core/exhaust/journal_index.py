@@ -54,8 +54,9 @@ _R = TypeVar("_R")
 #: Bumped whenever a table or index changes shape: an index file written under
 #: another version is migrated or rebuilt from the retained journal, which is
 #: the authority (this file is a disposable cache).
-_SCHEMA_VERSION = 10
+_SCHEMA_VERSION = 12
 _TABLES = (
+    "source_capture_landings",
     "capture_source_tallies",
     "capture_unattributed",
     "capture_contract_names",
@@ -264,6 +265,8 @@ CREATE TABLE IF NOT EXISTS capture_name_progress
 CREATE INDEX IF NOT EXISTS capture_name
  ON capture_selectors(contract_identity,logical_source,record_id);
 CREATE INDEX IF NOT EXISTS capture_contract ON capture_selectors(contract_digest, record_id);
+CREATE INDEX IF NOT EXISTS capture_selectors_stream_record
+ ON capture_selectors(stream, record_id);
 CREATE INDEX IF NOT EXISTS capture_contract_source
  ON capture_selectors(contract_digest, logical_source, record_id) WHERE logical_source IS NOT NULL;
 CREATE INDEX IF NOT EXISTS records_kind_position ON records(stream,event_kind,id);
@@ -271,6 +274,19 @@ CREATE INDEX IF NOT EXISTS records_stream_position ON records(stream,id);
 CREATE INDEX IF NOT EXISTS records_partition_position
  ON records(stream,partition_id,event_kind,id);
 CREATE TABLE IF NOT EXISTS capture_progress(stream TEXT PRIMARY KEY, record_id INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS source_capture_landings (
+ record_id INTEGER PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,
+ stream TEXT NOT NULL, source_id TEXT NOT NULL, logical_source TEXT NOT NULL,
+ contract_digest TEXT NOT NULL, contract_identity TEXT, capture_digest TEXT NOT NULL,
+ recorded_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS source_capture_by_digest
+ ON source_capture_landings(stream, source_id, capture_digest);
+CREATE INDEX IF NOT EXISTS source_capture_latest_digest
+ ON source_capture_landings(
+  stream, source_id, logical_source, contract_digest, recorded_at DESC, record_id DESC);
+CREATE INDEX IF NOT EXISTS source_capture_latest_identity
+ ON source_capture_landings(
+  stream, source_id, logical_source, contract_identity, recorded_at DESC, record_id DESC);
 """
     + _LANDING_SCHEMA
     + """-- The Provider invocation each provider_invocation_started record names. The
@@ -1554,6 +1570,32 @@ class JournalIndex:
                     int(lost),
                 ),
             )
+            src_id = payload.get("source_id")
+            cap_dig = payload.get("capture_digest")
+            log_src = payload.get("logical_source")
+            if (
+                isinstance(src_id, str)
+                and src_id
+                and row["partition_id"] == f"source:{src_id}"
+                and isinstance(cap_dig, str)
+                and cap_dig
+                and isinstance(log_src, str)
+                and log_src
+            ):
+                conn.execute(
+                    "INSERT OR IGNORE INTO source_capture_landings("
+                    "record_id,stream,source_id,logical_source,contract_digest,"
+                    "capture_digest,recorded_at) VALUES (?,?,?,?,?,?,?)",
+                    (
+                        row["id"],
+                        _key(stream),
+                        src_id,
+                        log_src,
+                        payload["capture_contract_digest"],
+                        cap_dig,
+                        row["recorded_at"],
+                    ),
+                )
         if fresh:
             conn.execute(
                 "INSERT OR REPLACE INTO capture_progress VALUES(?,?)",
@@ -1582,6 +1624,114 @@ class JournalIndex:
             with self.connection() as conn:
                 if self._project_landings(conn, stream, bodies):
                     return source_landing_page(conn, _key(stream), limit=limit, after=after)
+
+    def _project_capture_contract_names(
+        self,
+        conn: sqlite3.Connection,
+        stream: JournalStreamIdentityV1,
+        resolve_contract: Callable[[str], str | None],
+    ) -> bool:
+        """Resolve contract_identity once per projected produced_capture record."""
+
+        progress = conn.execute(
+            "SELECT record_id FROM capture_name_progress WHERE stream=?", (_key(stream),)
+        ).fetchone()
+        pending = conn.execute(
+            "SELECT record_id, contract_digest FROM capture_selectors "
+            "INDEXED BY capture_selectors_stream_record "
+            "WHERE stream=? AND record_id>? ORDER BY record_id LIMIT 1025",
+            (_key(stream), 0 if progress is None else progress[0]),
+        ).fetchall()
+        for record_id, digest in pending[:1024]:
+            known = conn.execute(
+                "SELECT identity FROM capture_contract_names WHERE digest=?", (digest,)
+            ).fetchone()
+            if known is None:
+                identity = resolve_contract(digest)
+                conn.execute("INSERT INTO capture_contract_names VALUES(?,?)", (digest, identity))
+            else:
+                identity = known[0]
+            conn.execute(
+                "UPDATE capture_selectors SET contract_identity=? WHERE record_id=?",
+                (identity, record_id),
+            )
+            conn.execute(
+                "UPDATE source_capture_landings SET contract_identity=? WHERE record_id=?",
+                (identity, record_id),
+            )
+        if pending:
+            conn.execute(
+                "INSERT OR REPLACE INTO capture_name_progress VALUES(?,?)",
+                (_key(stream), pending[min(len(pending), 1024) - 1][0]),
+            )
+        return len(pending) <= 1024
+
+    def has_source_capture(
+        self,
+        stream: JournalStreamIdentityV1,
+        *,
+        bodies: Any,
+        source_id: str,
+        capture_digest: str,
+    ) -> bool:
+        """O(1) indexed check whether ``capture_digest`` was admitted under ``source_id``."""
+
+        while True:
+            with self.connection() as conn:
+                if self._project_landings(conn, stream, bodies):
+                    row = conn.execute(
+                        "SELECT 1 FROM source_capture_landings "
+                        "INDEXED BY source_capture_by_digest "
+                        "WHERE stream=? AND source_id=? AND capture_digest=? LIMIT 1",
+                        (_key(stream), source_id, capture_digest),
+                    ).fetchone()
+                    return row is not None
+
+    def latest_source_capture(
+        self,
+        stream: JournalStreamIdentityV1,
+        *,
+        bodies: Any,
+        source_id: str,
+        logical_source: str,
+        contract_digest: str,
+        contract_identity: str,
+        resolve_contract: Callable[[str], str | None],
+        until: datetime,
+    ) -> tuple[StoredProcedureJournalRecordV1, str] | None:
+        """O(1) indexed lookup of the newest admitted observation for one governed Source."""
+
+        until_iso = format_datetime(until)
+        while True:
+            with self.connection() as conn:
+                if not self._project_landings(conn, stream, bodies):
+                    continue
+                if not self._project_capture_contract_names(conn, stream, resolve_contract):
+                    continue
+                key = _key(stream)
+                by_digest = conn.execute(
+                    "SELECT r.*, s.capture_digest "
+                    "FROM source_capture_landings s INDEXED BY source_capture_latest_digest "
+                    "JOIN records r ON r.id=s.record_id "
+                    "WHERE s.stream=? AND s.source_id=? AND s.logical_source=? "
+                    "AND s.contract_digest=? AND s.recorded_at<=? "
+                    "ORDER BY s.recorded_at DESC, s.record_id DESC LIMIT 1",
+                    (key, source_id, logical_source, contract_digest, until_iso),
+                ).fetchone()
+                by_identity = conn.execute(
+                    "SELECT r.*, s.capture_digest "
+                    "FROM source_capture_landings s INDEXED BY source_capture_latest_identity "
+                    "JOIN records r ON r.id=s.record_id "
+                    "WHERE s.stream=? AND s.source_id=? AND s.logical_source=? "
+                    "AND s.contract_identity=? AND s.recorded_at<=? "
+                    "ORDER BY s.recorded_at DESC, s.record_id DESC LIMIT 1",
+                    (key, source_id, logical_source, contract_identity, until_iso),
+                ).fetchone()
+                candidates = [row for row in (by_digest, by_identity) if row is not None]
+                if not candidates:
+                    return None
+                best = max(candidates, key=lambda row: (str(row["recorded_at"]), int(row["id"])))
+                return self.read_row(best), str(best["capture_digest"])
 
     def captures(
         self,
@@ -1612,36 +1762,7 @@ class JournalIndex:
                     raise ValueError(
                         "named Capture discovery requires an accepted-history resolver"
                     )
-                progress = conn.execute(
-                    "SELECT record_id FROM capture_name_progress WHERE stream=?", (_key(stream),)
-                ).fetchone()
-                pending = conn.execute(
-                    "SELECT c.record_id,c.contract_digest FROM capture_selectors c "
-                    "JOIN records r ON r.id=c.record_id "
-                    "WHERE r.stream=? AND c.record_id>? ORDER BY c.record_id LIMIT 1025",
-                    (_key(stream), 0 if progress is None else progress[0]),
-                ).fetchall()
-                for record_id, digest in pending[:1024]:
-                    known = conn.execute(
-                        "SELECT identity FROM capture_contract_names WHERE digest=?", (digest,)
-                    ).fetchone()
-                    if known is None:
-                        identity = resolve_contract(digest)
-                        conn.execute(
-                            "INSERT INTO capture_contract_names VALUES(?,?)", (digest, identity)
-                        )
-                    else:
-                        identity = known[0]
-                    conn.execute(
-                        "UPDATE capture_selectors SET contract_identity=? WHERE record_id=?",
-                        (identity, record_id),
-                    )
-                if pending:
-                    conn.execute(
-                        "INSERT OR REPLACE INTO capture_name_progress VALUES(?,?)",
-                        (_key(stream), pending[min(len(pending), 1024) - 1][0]),
-                    )
-                if len(pending) > 1024:
+                if not self._project_capture_contract_names(conn, stream, resolve_contract):
                     return (), None, False
             args: list[Any]
             where, args = (

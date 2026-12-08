@@ -18,10 +18,12 @@ from pydantic import (
 
 from cruxible_client.contracts import SemanticFieldDelta
 from cruxible_client.contracts.attestations import ApprovalStatement, approval_digest
+from cruxible_client.contracts.blast_radius import BlastRadius
 from cruxible_client.contracts.candidates import (
     CandidateMemberLawEvidence,
     CandidateRecord,
 )
+from cruxible_client.contracts.capture_reads import BodyRestricted
 from cruxible_client.contracts.compiler_upgrade import (
     COMPILER_UPGRADE_PATH,
     CompilerUpgradeNotice,
@@ -38,6 +40,7 @@ from cruxible_client.contracts.errors import (
     ApprovalSignerAfterBase,
     ProposalIntegrityError,
     ProposalReviewOptionsInvalid,
+    ProposalStale,
     ReviewedCandidateChanged,
 )
 from cruxible_client.contracts.proposal_models import (
@@ -45,7 +48,11 @@ from cruxible_client.contracts.proposal_models import (
     ProposalItemReason,
     ProposalResult,
 )
-from cruxible_client.contracts.proposal_summary import ProposalReviewSummary, ReviewGuidance
+from cruxible_client.contracts.proposal_summary import (
+    REVIEW_CHANGES_PAGE,
+    ProposalReviewSummary,
+    ReviewGuidance,
+)
 from cruxible_client.contracts.refusal_receipts import (
     PriorRefusalCoverage,
     PriorRefusalReceipt,
@@ -183,6 +190,9 @@ class ProposalReview(_StrictReviewModel):
     # Review guidance for the ClaimTypes and Procedure this proposal touches:
     # Documents linked `guides` them, read at the current head (bounded).
     guidance: tuple[ReviewGuidance, ...] = Field(default=(), exclude_if=lambda value: not value)
+    # Bounded transitive downstream Claims pinned to premises this proposal
+    # revises, retires, or contends with, read live at the current head.
+    blast_radius: BlastRadius | None = Field(default=None, exclude_if=lambda value: value is None)
     redactions: tuple[str, ...]
     projection_advisory: ProjectionAdvisory | None = None
     projection_evidence: ProjectionEvidence | None = None
@@ -191,6 +201,10 @@ class ProposalReview(_StrictReviewModel):
     prior_refusal_coverage: PriorRefusalCoverage | None = None
     # A compiler upgrade's one-way notice: what activating it means.
     compiler_upgrade: CompilerUpgradeNotice | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+    withheld: BodyRestricted | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
     )
@@ -203,6 +217,9 @@ class ApprovalChallenge(_StrictReviewModel):
     signer_key_history_ref: str
     statement: ApprovalStatement
     review: ProposalReview
+    required_workspace_sources: tuple[str, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
 
 
 def _text_body(media_type: str, body: bytes) -> str | None:
@@ -319,9 +336,14 @@ def _review_members(
         base: dict[str, object] | None,
         candidate_value: dict[str, object] | None,
     ) -> tuple[SemanticFieldDelta, ...]:
-        return semantic_field_delta(base or {}, candidate_value or {})
+        # Only materialize per-leaf deltas when both sides exist (replace/retire).
+        # For creates and deletes, the full artifact is already carried directly
+        # in candidate_semantic_artifact / base_semantic_artifact without the ~3x
+        # SemanticFieldDelta wrapper expansion.
+        if base is None or candidate_value is None:
+            return ()
+        return semantic_field_delta(base, candidate_value)
 
-    evidence_by_path = {item.path: item for item in candidate.law_evidence}
     reviewed: list[ReviewedMember] = []
     for versioned_member in candidate.members:
         base_artifact = semantic_artifact(base_tree.get(versioned_member.path))
@@ -339,10 +361,10 @@ def _review_members(
                 semantic_delta=member_delta(base_artifact, candidate_artifact),
                 law_identifier=versioned_member.law_identifier,
                 law_digest=versioned_member.law_digest,
-                law_evidence=evidence_by_path[versioned_member.path].model_dump(mode="json"),
-                dependency_proof_refs=tuple(
-                    item.model_dump(mode="json") for item in versioned_member.dependency_proof_refs
-                ),
+                # Deduplicated against review.candidate.law_evidence (exact digest ref).
+                law_evidence={"law_evidence_digest": versioned_member.law_evidence_digest},
+                # Deduplicated against review.candidate.members[*].dependency_proof_refs.
+                dependency_proof_refs=(),
             )
         )
     return tuple(reviewed)
@@ -506,8 +528,11 @@ def service_review_playbill_proposal(
     groups_limit: int = 5,
     findings_after: str | None = None,
     changes_from: int = 0,
+    changes_limit: int = REVIEW_CHANGES_PAGE,
     definitions_from: int = 0,
     groups: bool = True,
+    include_changes: bool = True,
+    include_blast_radius: bool = True,
 ) -> ProposalReview | ProposalReviewSummary:
     """Return bounded summary pages, or the full immutable review with detail=True.
 
@@ -540,8 +565,11 @@ def service_review_playbill_proposal(
             findings_after=findings_after,
             access=access,
             changes_from=changes_from,
+            changes_limit=changes_limit,
             definitions_from=definitions_from,
             groups=groups,
+            include_changes=include_changes,
+            include_blast_radius=include_blast_radius,
         )
     inspection = service_inspect_playbill_proposal(instance, proposal_id=proposal_id)
     proposal = inspection.proposal
@@ -672,6 +700,11 @@ def service_review_playbill_proposal(
             if proposal.admission.originating_line is None
             else proposal.admission.originating_line.identity.qualified,
         ),
+        blast_radius=_review_blast_radius(
+            instance,
+            members=reviewed_members,
+            candidate_tree=candidate_tree,
+        ),
         redactions=redactions,
         projection_advisory=_projection_advisory(
             members=reviewed_members,
@@ -707,6 +740,7 @@ def service_prepare_playbill_approval(
     access: BodyAccessContext,
     land: Callable[[], str] | None = None,
     reviewed_candidate_digest: str | None = None,
+    workspace_observation: dict[str, Any] | None = None,
 ) -> ApprovalChallenge:
     """Return the exact public statement a client signer may choose to approve.
 
@@ -755,7 +789,12 @@ def service_prepare_playbill_approval(
                 raise ApprovalSignerAfterBase(
                     review.proposal_id, signer_id=signer_id, author=author
                 )
-            landed = land_for_signer(instance, review.proposal_id, triggered_by=land())
+            landed = land_for_signer(
+                instance,
+                review.proposal_id,
+                triggered_by=land(),
+                workspace_observation=workspace_observation,
+            )
             assert landed.proposal_id is not None and landed.candidate_digest is not None
             if reviewed_candidate_digest is not None or not landed.members_identical:
                 # Landed, then refused: the reviewer's next review is of the
@@ -786,6 +825,25 @@ def service_prepare_playbill_approval(
         )
     principal = generation.principals.require_active(signer_id)
     _refuse_ineligible_signer(principal, review)
+    required_workspace_sources: tuple[str, ...] = ()
+    if any(member.artifact_kind == "claim" for member in review.complete_members):
+        from cruxible_core.service.authoring.repin import (
+            inherited_backing_members_for_proposal,
+            required_workspace_sources_for_inherited_members,
+        )
+
+        try:
+            inspected = service_inspect_playbill_proposal(instance, proposal_id=proposal_id)
+            inherited = inherited_backing_members_for_proposal(instance, inspected.proposal)
+            if inherited:
+                required_workspace_sources = required_workspace_sources_for_inherited_members(
+                    instance,
+                    base=instance.accepted_coordinate(),
+                    inherited_members=inherited,
+                )
+        except ProposalStale:
+            # Leave submit/activate as the fail-closed authority for pruned/cyclic intents.
+            required_workspace_sources = ()
     return ApprovalChallenge(
         proposal_id=proposal_id,
         signer_principal=principal,
@@ -796,6 +854,7 @@ def service_prepare_playbill_approval(
             payload_digest=review.candidate_digest,
         ),
         review=review,
+        required_workspace_sources=required_workspace_sources,
     )
 
 
@@ -1013,12 +1072,60 @@ def _originating_line_lines(review: ProposalReview) -> list[str]:
     )
 
 
+def _review_blast_radius(
+    instance: PlaybillInstance,
+    *,
+    members: tuple[ReviewedMember, ...],
+    candidate_tree: Mapping[str, bytes],
+) -> BlastRadius | None:
+    from cruxible_core.service.discovery.blast_radius import (
+        proposal_blast_radius,
+        proposal_member_blast_radius_target,
+    )
+    from cruxible_core.service.proposals.review_view import claim_type_cardinality
+
+    created_subjects = {
+        member.path
+        for member in members
+        if member.artifact_kind == "subject" and member.disposition == "create"
+    }
+    cardinality = claim_type_cardinality(lambda path: candidate_tree.get(path))
+    targets: list[dict[str, Any]] = []
+    for member in members:
+        if member.artifact_kind != "claim":
+            continue
+        target = proposal_member_blast_radius_target(
+            path=member.path,
+            disposition=member.disposition,
+            old=member.base_semantic_artifact,
+            new=member.candidate_semantic_artifact,
+            op=None,
+            cardinality=cardinality,
+        )
+        if target is not None and not (
+            target.get("kind") == "slot" and target.get("subject_path") in created_subjects
+        ):
+            targets.append(target)
+    from cruxible_core.service.claims.shorten_payloads import shorten_blast_radius
+
+    blast = proposal_blast_radius(instance, targets)
+    return None if blast is None else shorten_blast_radius(blast)
+
+
 def _guidance_lines(review: ProposalReview) -> list[str]:
     return [
         f"Guidance for {item.definition}: {item.document}"
         + ("" if item.title is None else f" ({item.title})")
         for item in review.guidance
     ]
+
+
+def _blast_radius_lines(review: ProposalReview) -> list[str]:
+    if review.blast_radius is None:
+        return []
+    from cruxible_client.contracts.get_text import blast_radius_lines
+
+    return blast_radius_lines(review.blast_radius, header="Blast radius")
 
 
 def render_playbill_proposal_review_pointer(review: ProposalReview) -> str:
@@ -1047,6 +1154,7 @@ def render_playbill_proposal_review_pointer(review: ProposalReview) -> str:
                 "",
                 *proposal_change_lines(review),
                 *_guidance_lines(review),
+                *_blast_radius_lines(review),
                 *_compiler_upgrade_lines(review),
                 *_item_reason_lines(review),
                 *_prior_refusal_lines(review),
@@ -1149,6 +1257,7 @@ def render_playbill_proposal_review(review: ProposalReview) -> str:
     if review.rationale is not None:
         lines.extend(("", "Rationale:", *(f"  {line}" for line in review.rationale.splitlines())))
     lines.extend(_compiler_upgrade_lines(review))
+    lines.extend(_blast_radius_lines(review))
     lines.extend(_item_reason_lines(review))
     lines.extend(_prior_refusal_lines(review))
     if review.projection_evidence is not None:
@@ -1187,12 +1296,49 @@ def render_playbill_proposal_review(review: ProposalReview) -> str:
                 f"Law: {member.law_identifier} ({member.law_digest})",
             )
         )
+    _ordinary_body_redactions = frozenset({"body", "readable_diff", "source_mapping"})
+    has_withheld = getattr(review, "withheld", None) is not None
+    has_semantic_redaction = any(
+        item not in _ordinary_body_redactions for item in review.redactions
+    )
+    semantic_withheld = has_withheld or has_semantic_redaction
     for member in review.members:
         lines.extend(("", f"Semantic delta: {member.path}"))
-        if not member.semantic_delta:
-            lines.append("  (no semantic field changes)")
+        delta_rows = member.semantic_delta
+        is_create_or_delete = (member.base_semantic_artifact is None) != (
+            member.candidate_semantic_artifact is None
+        )
+        if not delta_rows and not semantic_withheld and is_create_or_delete:
+            delta_rows = semantic_field_delta(
+                member.base_semantic_artifact or {},
+                member.candidate_semantic_artifact or {},
+            )
+        if not delta_rows:
+            disposition = member.disposition
+            if disposition not in {"create", "delete"}:
+                if (
+                    member.base_semantic_artifact is None
+                    and member.candidate_semantic_artifact is not None
+                ):
+                    disposition = "create"
+                elif (
+                    member.base_semantic_artifact is not None
+                    and member.candidate_semantic_artifact is None
+                ):
+                    disposition = "delete"
+            if semantic_withheld or (
+                disposition in {"create", "delete"}
+                and member.base_semantic_artifact is None
+                and member.candidate_semantic_artifact is None
+                and bool(review.redactions)
+            ):
+                lines.append(f"  ({disposition}; semantic field detail withheld due to redaction)")
+            elif disposition in {"create", "delete"}:
+                lines.append(f"  ({disposition}; no semantic fields)")
+            else:
+                lines.append("  (no semantic field changes)")
             continue
-        for row in member.semantic_delta:
+        for row in delta_rows:
             before = (
                 "<absent>"
                 if row.before.state == "absent"

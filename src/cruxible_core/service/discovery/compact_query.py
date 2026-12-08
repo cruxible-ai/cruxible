@@ -108,6 +108,7 @@ from cruxible_core.indexes.projection import AcceptedProjectionCoordinate
 from cruxible_core.indexes.subject_aliases import resolve_subject_ref
 from cruxible_core.indexes.typed_state import LIVE_SUBJECT_PREDICATE_CLAIMS_SQL
 from cruxible_core.runtime.instance import PlaybillInstance
+from cruxible_core.runtime.request_scope import projection_request
 from cruxible_core.service.discovery.contract_names import CaptureContractNames
 from cruxible_core.service.discovery.field_names import reserved_meaning
 from cruxible_core.service.discovery.kit_owners import kit_owners, owned_by
@@ -2558,6 +2559,8 @@ def _bare_kind_names_query(instance: PlaybillInstance, request: QueryRequest) ->
     return kind not in load_query_vocabulary(instance, coordinate).kinds
 
 
+@projection_request
+@positioned_read
 def service_playbill_query(
     instance: PlaybillInstance,
     *,
@@ -2710,7 +2713,7 @@ def service_playbill_query(
             snapshot=snapshot,
             offset=start + len(page),
         )
-    return QueryResultRecord(
+    result = QueryResultRecord(
         kind=answer.kind,
         columns=answer.columns,
         rows=tuple(rows),
@@ -2727,6 +2730,11 @@ def service_playbill_query(
             replay=answer.replay,
         ),
     )
+    if not request.full_ids:
+        from cruxible_core.service.claims.shorten_payloads import shorten_query_result
+
+        result = shorten_query_result(result)
+    return result
 
 
 __all__ = [

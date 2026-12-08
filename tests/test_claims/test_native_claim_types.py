@@ -13,11 +13,13 @@ from cruxible_client.contracts.claim_types import (
 )
 from cruxible_client.contracts.procedures.claims import ClaimTemplate
 from cruxible_client.contracts.shapes import (
+    CLAIM_STRING_MAX_BYTES,
     Contract,
     FieldInvalid,
     StringType,
     assignable,
     check_value,
+    claim_literal_problem,
     parse_type,
     render_type,
 )
@@ -38,13 +40,30 @@ def test_subject_union_is_canonical_and_accepts_only_named_kinds():
         parse_type("subject<catalog.a | catalog.a>")
 
 
-@pytest.mark.parametrize("maximum", [None, 257])
-def test_string_claim_types_refuse_unbounded_or_prose_size(maximum):
+@pytest.mark.parametrize("maximum", [None, 256, 512, CLAIM_STRING_MAX_BYTES])
+def test_string_claim_types_allow_default_and_physical_bounds(maximum):
+    value = claim_type().model_copy(update={"value": StringType(max_len=maximum)})
+    law = evaluate_claim_type_law(value, path=claim_type_path(value.predicate), predecessor=None)
+    assert law.verdict == "accepted"
+
+
+@pytest.mark.parametrize("maximum", [CLAIM_STRING_MAX_BYTES + 1, 100_000])
+def test_string_claim_types_refuse_above_physical_byte_bound(maximum):
     value = claim_type().model_copy(update={"value": StringType(max_len=maximum)})
     law = evaluate_claim_type_law(value, path=claim_type_path(value.predicate), predecessor=None)
     assert law.verdict == "refused"
     assert law.diagnostics[0].code == "cruxible.claim_type.string_unbounded"
     assert "cite a Document section" in law.diagnostics[0].message
+
+
+def test_default_string_claim_literal_enforces_physical_utf8_byte_bound():
+    assert claim_literal_problem("x" * 512, StringType()) is None
+    assert claim_literal_problem("x" * (CLAIM_STRING_MAX_BYTES + 1), StringType()) == (
+        f"string_too_large: exceeds {CLAIM_STRING_MAX_BYTES} UTF-8 bytes"
+    )
+    assert claim_literal_problem("\u00e9" * (CLAIM_STRING_MAX_BYTES // 2 + 1), StringType()) == (
+        f"string_too_large: exceeds {CLAIM_STRING_MAX_BYTES} UTF-8 bytes"
+    )
 
 
 @pytest.mark.parametrize("value", ["exact_content", {"kind": "exact_content"}])
@@ -152,11 +171,17 @@ def test_expanded_rationale_cannot_turn_a_short_template_into_prose(tmp_path):
     assert egress.claims_diagnostics[0].problem == "rationale_invalid"
 
 
-@pytest.mark.parametrize(
-    "spelling", ["list<string>{max_items: 10}", "list<string{max_len: 100000}>{max_items: 10}"]
-)
-def test_prose_guard_checks_list_elements(spelling):
-    value = claim_type().model_copy(update={"value": parse_type(spelling)})
+def test_prose_guard_checks_list_elements():
+    unbounded = claim_type().model_copy(update={"value": parse_type("list<string>{max_items: 10}")})
+    assert (
+        evaluate_claim_type_law(
+            unbounded, path=claim_type_path(unbounded.predicate), predecessor=None
+        ).verdict
+        == "accepted"
+    )
+    value = claim_type().model_copy(
+        update={"value": parse_type("list<string{max_len: 100000}>{max_items: 10}")}
+    )
     law = evaluate_claim_type_law(value, path=claim_type_path(value.predicate), predecessor=None)
     assert law.verdict == "refused"
     assert law.diagnostics[0].code == "cruxible.claim_type.string_unbounded"
@@ -170,7 +195,11 @@ def test_prose_guard_follows_nested_contracts_and_variant_arms(optional, variant
     row = Contract(
         name="test.prose",
         version=1,
-        fields={"text": ContractField(type=StringType(), optional=optional)},
+        fields={
+            "text": ContractField(
+                type=StringType(max_len=CLAIM_STRING_MAX_BYTES + 1), optional=optional
+            )
+        },
     )
     field = VariantType(arms={"note": row.ref}) if variant else NestedType(contract=row.ref)
     value = claim_type().model_copy(update={"value": field})

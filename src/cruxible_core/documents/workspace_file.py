@@ -11,7 +11,8 @@ import os
 import stat
 import sys
 import unicodedata
-from collections.abc import Sequence
+from collections import deque
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -77,6 +78,60 @@ class WorkspaceFileReadRefused(Exception):
 #: the workspace holds.
 MAX_GLOB_SCAN_ENTRIES = 16 * MAX_WORKSPACE_GLOB_FILES
 
+#: The deepest directory nesting one glob read traverses below the workspace
+#: root. Attempting to descend into a real directory deeper than this refuses
+#: ``glob_scan_budget`` before any member file is read.
+MAX_GLOB_DEPTH = 32
+
+
+def _normalize_glob_parts(glob: str) -> tuple[str, ...]:
+    """Split a validated glob and collapse consecutive ``**`` components."""
+
+    collapsed: list[str] = []
+    for part in glob.split("/"):
+        if part == "**" and collapsed and collapsed[-1] == "**":
+            continue
+        collapsed.append(part)
+    return tuple(collapsed)
+
+
+def _is_wildcard_component(part: str) -> bool:
+    return part == "**" or any(character in part for character in "*?[")
+
+
+def _component_matches(name: str, pattern: str) -> bool:
+    if name.startswith(".") and not pattern.startswith("."):
+        return False
+    return fnmatch.fnmatchcase(name, pattern)
+
+
+def _epsilon_table(parts: tuple[str, ...]) -> tuple[frozenset[int], ...]:
+    """For each index, every index reachable via zero-directory ``**`` skips.
+
+    A non-leaf ``**`` may match zero directories, so state ``i`` also activates
+    state ``i + 1`` (and transitively any further zero-directory skips). A
+    trailing ``**`` matches files in the current directory and its descendants,
+    so it has no zero-component skip past the leaf.
+    """
+
+    last = len(parts) - 1
+    closures: list[frozenset[int]] = []
+    for start in range(len(parts)):
+        reached = {start}
+        index = start
+        while index < last and parts[index] == "**":
+            index += 1
+            reached.add(index)
+        closures.append(frozenset(reached))
+    return tuple(closures)
+
+
+def _close_targets(targets: Iterable[int], closures: tuple[frozenset[int], ...]) -> frozenset[int]:
+    closed: set[int] = set()
+    for index in targets:
+        closed.update(closures[index])
+    return frozenset(closed)
+
 
 class WorkspaceReadOverRunBudget(Exception):
     """A file holds more bytes than the run's remaining Capture-byte budget.
@@ -136,7 +191,9 @@ class WorkspaceFileReader:
         instance_id: str,
         operating_profile: Literal["local", "cloud"],
         attached_roots: Sequence[Path],
+        attached_roots_bound: bool = False,
         operational_allowed_roots: Sequence[Path] = (),
+        operational_roots_bound: bool = False,
         managed_roots: Sequence[Path] = (),
         daemon_owned: bool = False,
     ) -> None:
@@ -146,16 +203,35 @@ class WorkspaceFileReader:
         #: ``uploads`` workspace), never a client mount, so a cloud profile
         #: reads it too.
         self.daemon_owned = daemon_owned
-        self._attached = self._canonical_roots(attached_roots)
-        self._roots = self._canonical_roots((*attached_roots, *operational_allowed_roots))
+        self._attached = self._canonical_roots(attached_roots, preserve_bound=attached_roots_bound)
+        self._roots = tuple(
+            sorted(
+                {
+                    *self._attached,
+                    *self._canonical_roots(
+                        operational_allowed_roots, preserve_bound=operational_roots_bound
+                    ),
+                },
+                key=lambda item: str(item).encode("utf-8"),
+            )
+        )
         self._managed_roots = self._canonical_roots(managed_roots, require_directory=False)
 
     @staticmethod
     def _canonical_roots(
-        roots: Sequence[Path], *, require_directory: bool = True
+        roots: Sequence[Path],
+        *,
+        require_directory: bool = True,
+        preserve_bound: bool = False,
     ) -> tuple[Path, ...]:
         resolved: set[Path] = set()
         for raw in roots:
+            if preserve_bound:
+                bound = raw.expanduser()
+                if not bound.is_absolute():
+                    raise WorkspaceFileReadRefused("binding", "authorized root is unavailable")
+                resolved.add(bound)
+                continue
             try:
                 root = raw.expanduser().resolve(strict=require_directory)
             except OSError as exc:
@@ -235,27 +311,54 @@ class WorkspaceFileReader:
         return root
 
     def expand(self, request: WorkspaceFileGlobRequestV1) -> tuple[str, ...]:
-        """The relative paths a glob matches under its workspace, sorted, within its cap.
+        """The unique relative paths a glob matches under its workspace, sorted, within its bounds.
 
-        One incremental directory scan per directory a pattern component reads,
-        never a tree walk. A match is a candidate only: each is read afterwards
-        as an ordinary one-file read, which applies every containment and
-        no-follow check. Hidden entries match only a pattern that starts with
-        ``.``, and Git metadata, Cruxible control and key paths and managed
-        roots never match.
+        Supports single-component patterns (``*``, ``?``, ``[...]``) and bounded
+        recursive ``**`` components (zero or more non-hidden directories, or any
+        non-hidden descendant file when trailing). Each reachable real directory
+        is opened strictly no-follow from the root descriptor and scanned at
+        most once via NFA state-set tracking, so overlapping ``**`` patterns
+        never emit duplicate paths or rescan directories.
+
+        A match is a candidate only: each is read afterwards as an ordinary
+        one-file read, which applies every containment and no-follow check.
+        Hidden entries match only a pattern that starts with ``.`` (so ``**``
+        never traverses hidden directories), and Git metadata (``.git``),
+        Cruxible control paths (``.cruxible``), client custody files and managed
+        roots are never traversed or matched (case-insensitively).
 
         The work is bounded whatever the workspace holds: the scan refuses
-        ``glob_over_cap`` as soon as the matches pass ``max_files``, and
+        ``glob_over_cap`` as soon as unique matches pass ``max_files``, and
         ``glob_scan_budget`` once it has examined more than
-        ``MAX_GLOB_SCAN_ENTRIES`` directory entries across every component. A
-        refusal is never a truncated list and never says a file is absent; a
-        result is every match, sorted by its path's bytes.
+        ``MAX_GLOB_SCAN_ENTRIES`` directory entries across the traversal or
+        would descend deeper than ``MAX_GLOB_DEPTH`` directory levels. Every
+        overflow refuses before any member file is read: a refusal is never a
+        truncated list and never says a file is absent; a result is every
+        unique match, sorted by its UTF-8 path bytes.
         """
 
         root = self._resolve_root(request.workspace)
-        found: list[str] = [""]
-        parts = request.glob.split("/")
+        parts = _normalize_glob_parts(request.glob)
+        has_doublestar = "**" in parts
+        closures = _epsilon_table(parts)
+        last = len(parts) - 1
+        flags_directory = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            root_fd = os.open(root, flags_directory)
+        except (FileNotFoundError, NotADirectoryError):
+            return ()
+        except PermissionError as exc:
+            raise WorkspaceFileReadRefused(
+                "unreadable", "a workspace glob directory cannot be listed"
+            ) from exc
+        except OSError as exc:
+            raise WorkspaceFileReadRefused(
+                "symlink" if exc.errno == errno.ELOOP else "binding",
+                "authorized root is unavailable",
+            ) from exc
+
         examined = 0
+        matches: set[str] = set()
 
         def examine() -> None:
             nonlocal examined
@@ -267,65 +370,251 @@ class WorkspaceFileReader:
                     "name a narrower pattern or a directory holding fewer entries",
                 )
 
-        for position, part in enumerate(parts):
-            leaf = position == len(parts) - 1
-            pattern = any(character in part for character in "*?[")
-            following: list[str] = []
-            for prefix in found:
-                directory = root.joinpath(*prefix.split("/")) if prefix else root
-                if pattern:
+        try:
+            root_real = self._fd_path(root_fd)
+            if root_real != root:
+                raise WorkspaceFileReadRefused(
+                    "symlink", "authorized workspace root resolved outside its bound location"
+                )
+            self._check_managed_root(root_real)
+            self._deny_path(tuple(root_real.parts))
+            queue: deque[tuple[tuple[str, ...], frozenset[int]]] = deque([((), closures[0])])
+            while queue:
+                prefix_parts, states = queue.popleft()
+                next_depth = len(prefix_parts) + 1
+
+                doublestar_leaf = last in states and parts[last] == "**"
+                leaf_pattern = None if (last not in states or doublestar_leaf) else parts[last]
+                leaf_is_wildcard = leaf_pattern is not None and _is_wildcard_component(leaf_pattern)
+                doublestar_dirs = tuple(index for index in states if parts[index] == "**")
+                dir_literals: dict[str, set[int]] = {}
+                dir_wildcards: dict[str, set[int]] = {}
+                for index in states:
+                    if index >= last:
+                        continue
+                    part = parts[index]
+                    if part == "**":
+                        continue
+                    if _is_wildcard_component(part):
+                        dir_wildcards.setdefault(part, set()).add(index + 1)
+                    else:
+                        dir_literals.setdefault(part, set()).add(index + 1)
+
+                needs_scan = (
+                    doublestar_leaf
+                    or leaf_is_wildcard
+                    or bool(doublestar_dirs)
+                    or bool(dir_wildcards)
+                )
+
+                if not prefix_parts:
+                    dir_fd = root_fd
+                    close_dir = False
+                else:
+                    opened_fd = self._open_glob_directory(
+                        root_fd, root_real, prefix_parts, flags_directory=flags_directory
+                    )
+                    if opened_fd is None:
+                        continue
+                    dir_fd = opened_fd
+                    close_dir = True
+
+                try:
+                    if not needs_scan:
+                        literal_names: list[str] = []
+                        if leaf_pattern is not None:
+                            literal_names.append(leaf_pattern)
+                        for name in sorted(dir_literals, key=lambda item: item.encode("utf-8")):
+                            if name != leaf_pattern:
+                                literal_names.append(name)
+                        for name in literal_names:
+                            examine()
+                            child_parts = (*prefix_parts, name)
+                            try:
+                                self._deny_path(child_parts)
+                                self._check_managed_root(root_real.joinpath(*child_parts))
+                                status = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                            except (
+                                WorkspaceFileReadRefused,
+                                FileNotFoundError,
+                                NotADirectoryError,
+                            ):
+                                continue
+                            except PermissionError as exc:
+                                raise WorkspaceFileReadRefused(
+                                    "unreadable", "a workspace glob directory cannot be listed"
+                                ) from exc
+                            except OSError as exc:
+                                if exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}:
+                                    continue
+                                raise WorkspaceFileReadRefused(
+                                    "unreadable", "a workspace glob directory cannot be listed"
+                                ) from exc
+                            if stat.S_ISDIR(status.st_mode):
+                                targets = dir_literals.get(name)
+                                if targets:
+                                    if has_doublestar and next_depth > MAX_GLOB_DEPTH:
+                                        raise WorkspaceFileReadRefused(
+                                            "glob_scan_budget",
+                                            f"the glob traverses deeper than {MAX_GLOB_DEPTH} "
+                                            "directory levels; name a narrower prefix or a "
+                                            "shallower directory",
+                                        )
+                                    queue.append((child_parts, _close_targets(targets, closures)))
+                            elif name == leaf_pattern:
+                                matches.add("/".join(child_parts))
+                                if len(matches) > request.max_files:
+                                    raise WorkspaceFileReadRefused(
+                                        "glob_over_cap",
+                                        f"the glob matches more than its {request.max_files} files",
+                                    )
+                        continue
+
                     try:
-                        scanner = os.scandir(directory)
+                        scanner = os.scandir(dir_fd)
                     except (FileNotFoundError, NotADirectoryError):
                         continue
                     except PermissionError as exc:
                         raise WorkspaceFileReadRefused(
                             "unreadable", "a workspace glob directory cannot be listed"
                         ) from exc
+                    except OSError as exc:
+                        if exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}:
+                            continue
+                        raise WorkspaceFileReadRefused(
+                            "unreadable", "a workspace glob directory cannot be listed"
+                        ) from exc
+
+                    subdirs: list[tuple[str, frozenset[int]]] = []
                     with scanner:
                         for entry in scanner:
                             examine()
                             name = entry.name
-                            if not fnmatch.fnmatchcase(name, part) or (
-                                name.startswith(".") and not part.startswith(".")
+                            hidden = name.startswith(".")
+
+                            wants_leaf = False
+                            if doublestar_leaf:
+                                wants_leaf = not hidden
+                            elif leaf_pattern is not None:
+                                wants_leaf = (
+                                    _component_matches(name, leaf_pattern)
+                                    if leaf_is_wildcard
+                                    else name == leaf_pattern
+                                )
+
+                            target_states: set[int] = set()
+                            if doublestar_dirs and not hidden:
+                                target_states.update(doublestar_dirs)
+                            literal_targets = dir_literals.get(name)
+                            if literal_targets is not None:
+                                target_states.update(literal_targets)
+                            if dir_wildcards:
+                                for pattern, targets in dir_wildcards.items():
+                                    if _component_matches(name, pattern):
+                                        target_states.update(targets)
+
+                            if not wants_leaf and not target_states:
+                                continue
+
+                            child_parts = (*prefix_parts, name)
+                            try:
+                                self._deny_path(child_parts)
+                                self._check_managed_root(root_real.joinpath(*child_parts))
+                                is_dir = entry.is_dir(follow_symlinks=False)
+                            except (
+                                WorkspaceFileReadRefused,
+                                FileNotFoundError,
+                                NotADirectoryError,
                             ):
                                 continue
-                            self._candidate(root, prefix, name, leaf=leaf, into=following)
-                            if leaf and len(following) > request.max_files:
+                            except PermissionError as exc:
                                 raise WorkspaceFileReadRefused(
-                                    "glob_over_cap",
-                                    f"the glob matches more than its {request.max_files} files",
-                                )
-                else:
-                    examine()
-                    self._candidate(root, prefix, part, leaf=leaf, into=following)
-                    if leaf and len(following) > request.max_files:
-                        raise WorkspaceFileReadRefused(
-                            "glob_over_cap",
-                            f"the glob matches more than its {request.max_files} files",
-                        )
-            found = following
-        return tuple(sorted(found, key=lambda item: item.encode("utf-8")))
+                                    "unreadable", "a workspace glob directory cannot be listed"
+                                ) from exc
+                            except OSError as exc:
+                                if exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}:
+                                    continue
+                                raise WorkspaceFileReadRefused(
+                                    "unreadable", "a workspace glob directory cannot be listed"
+                                ) from exc
 
-    def _candidate(
-        self, root: Path, prefix: str, name: str, *, leaf: bool, into: list[str]
-    ) -> None:
-        """Keep ``prefix/name`` when it is a candidate for this glob component.
+                            if is_dir:
+                                if target_states:
+                                    if has_doublestar and next_depth > MAX_GLOB_DEPTH:
+                                        raise WorkspaceFileReadRefused(
+                                            "glob_scan_budget",
+                                            f"the glob traverses deeper than {MAX_GLOB_DEPTH} "
+                                            "directory levels; name a narrower prefix or a "
+                                            "shallower directory",
+                                        )
+                                    subdirs.append((name, _close_targets(target_states, closures)))
+                            elif wants_leaf:
+                                matches.add("/".join(child_parts))
+                                if len(matches) > request.max_files:
+                                    raise WorkspaceFileReadRefused(
+                                        "glob_over_cap",
+                                        f"the glob matches more than its {request.max_files} files",
+                                    )
 
-        A directory is never a match; only a directory (never a link to one) is
-        walked into. A link or special file that matches is a candidate, and
-        its read refuses it.
+                    subdirs.sort(key=lambda item: item[0].encode("utf-8"))
+                    for name, next_states in subdirs:
+                        queue.append(((*prefix_parts, name), next_states))
+                finally:
+                    if close_dir:
+                        os.close(dir_fd)
+        finally:
+            os.close(root_fd)
+
+        return tuple(sorted(matches, key=lambda item: item.encode("utf-8")))
+
+    def _open_glob_directory(
+        self,
+        root_fd: int,
+        root_real: Path,
+        prefix_parts: tuple[str, ...],
+        *,
+        flags_directory: int,
+    ) -> int | None:
+        """Open ``prefix_parts`` from ``root_fd`` strictly no-follow and confirm containment.
+
+        Returns ``None`` when any component vanished, ceased to be a directory,
+        became a symlink, or moved outside the authorized root or into a denied
+        path. Raises ``WorkspaceFileReadRefused("unreadable", ...)`` on
+        permission denial.
         """
 
-        relative = f"{prefix}/{name}" if prefix else name
+        current_fd = root_fd
         try:
-            self._deny_path(tuple(relative.split("/")))
-            self._check_managed_root(root.joinpath(*relative.split("/")))
-            status = os.lstat(root.joinpath(*relative.split("/")))
-        except (WorkspaceFileReadRefused, FileNotFoundError, NotADirectoryError):
-            return
-        if stat.S_ISDIR(status.st_mode) != leaf:
-            into.append(relative)
+            for component in prefix_parts:
+                try:
+                    next_fd = os.open(component, flags_directory, dir_fd=current_fd)
+                except PermissionError as exc:
+                    raise WorkspaceFileReadRefused(
+                        "unreadable", "a workspace glob directory cannot be listed"
+                    ) from exc
+                except OSError as exc:
+                    if exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}:
+                        return None
+                    raise WorkspaceFileReadRefused(
+                        "unreadable", "a workspace glob directory cannot be listed"
+                    ) from exc
+                if current_fd != root_fd:
+                    os.close(current_fd)
+                current_fd = next_fd
+            try:
+                opened_path = self._fd_path(current_fd)
+                self._deny_path(tuple(opened_path.parts))
+                self._check_managed_root(opened_path)
+            except WorkspaceFileReadRefused:
+                return None
+            if not self._within(opened_path, root_real):
+                return None
+            result = current_fd
+            current_fd = root_fd
+            return result
+        finally:
+            if current_fd != root_fd:
+                os.close(current_fd)
 
     def presence(
         self,
@@ -363,6 +652,9 @@ class WorkspaceFileReader:
         descriptors: list[int] = []
         try:
             descriptors.append(os.open(root, flags))
+            root_real = self._fd_path(descriptors[0])
+            if root_real != root:
+                return "refused", "symlink"
             for component in parts[:-1]:
                 status = os.stat(component, dir_fd=descriptors[-1], follow_symlinks=False)
                 if stat.S_ISLNK(status.st_mode):
@@ -379,6 +671,8 @@ class WorkspaceFileReader:
                 # with no byte read. Only a file or directory is opened (a
                 # device or FIFO is refused without touching it).
                 os.close(os.open(parts[-1], leaf_flags, dir_fd=descriptors[-1]))
+        except WorkspaceFileReadRefused as exc:
+            return "refused", exc.path_class
         except FileNotFoundError:
             return "absent", None
         except PermissionError:
@@ -706,6 +1000,10 @@ class WorkspaceFileReader:
         try:
             descriptors.append(os.open(root, flags_directory))
             root_real = self._fd_path(descriptors[0])
+            if root_real != root:
+                raise WorkspaceFileReadRefused(
+                    "symlink", "authorized workspace root resolved outside its bound location"
+                )
             self._check_managed_root(root_real)
             for component in parts[:-1]:
                 actual, _ = self._actual_component(
@@ -859,6 +1157,7 @@ class WorkspaceFileReader:
 
 
 __all__ = [
+    "MAX_GLOB_DEPTH",
     "MAX_GLOB_SCAN_ENTRIES",
     "WorkspaceFileReadRefused",
     "WorkspaceReadOverRunBudget",

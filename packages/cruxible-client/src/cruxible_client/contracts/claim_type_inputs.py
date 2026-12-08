@@ -241,7 +241,7 @@ class ClaimTypeInputRecord(_StrictClaimTypeInputModel):
     A new ClaimType states ``predicate`` and ``cardinality``. The predicate's
     prefix before its last dot supplies ``allowed_subject_kinds``; state it for
     a multi-kind field. ``value`` declares a native Contract field type;
-    omitted, it is ``string{max_len: 256}``. Subject-valued fields state
+    omitted, it is ``string`` (bounded by physical byte limit). Subject-valued fields state
     ``subject<K>`` or ``subject<K1 | K2>``. Prose belongs in Documents.
     Every other field takes its default, written out in full in the stored ClaimType
     (``cruxible claim-type propose --template --expanded`` prints them):
@@ -519,7 +519,9 @@ class ClaimTypeEvidenceRulesRequired(FormatError):
 #: Both repairs for a captured-only field with no source: the contract one and
 #: the cheap one (a hand-cited value is normative and needs no contract).
 _EVIDENCE_RULES_REPAIR = (
-    "Repair: list its shaped CaptureContracts in evidence: [<contract name>, ...]; "
+    "Repair: list its shaped CaptureContracts in evidence: [<contract name>, ...] "
+    '(or in Python Subject models, Field(role="observation", contracts=("<contract>",)) '
+    'or Field(role="observation", evidence="self")); '
     "or, for a value cited by hand from a workspace file, permitted_roles: [normative] "
     "(a file citation needs no contract)"
 )
@@ -664,7 +666,7 @@ def claim_type_input_defaults(
     if "allowed_subject_kinds" not in stated:
         data["allowed_subject_kinds"] = [value.predicate.rpartition(".")[0]]
     if "value" not in stated:
-        data["value"] = StringType(max_len=256).model_dump(mode="json")
+        data["value"] = StringType().model_dump(mode="json")
     if "canonical_form" not in stated and coerce_field_type(data["value"]).kind in {
         "string",
         "enum",

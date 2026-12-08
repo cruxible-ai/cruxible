@@ -77,9 +77,9 @@ def test_the_stub_lives_beside_the_cli_context_keyed_by_instance(context_path: P
     client, render = _Client(), _Render()
     cached = cached_world_stub(client, "inst_a", transport="unix:///s", render=render)  # type: ignore[arg-type]
 
-    assert cached.path == context_path.parent.resolve() / "stubs" / "inst_a" / "world.pyi"
+    assert cached.path == context_path.parent.resolve() / "stubs" / "inst_a" / "schema.py"
     assert cached.directory == world_stub_cache_directory("inst_a")
-    assert WORLD_STUB_MODULE == "world"
+    assert WORLD_STUB_MODULE == "schema"
     assert cached.status == "rendered"
     assert cached.path.read_text(encoding="utf-8") == _stub("1")
     assert cached.vocabulary_digest == "sha256:" + "1" * 64

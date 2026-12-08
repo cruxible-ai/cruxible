@@ -110,6 +110,7 @@ ARTIFACT_KINDS = ArtifactKindRegistry(
             ("query-definition", rf"^query-definitions/{_NAME}\.json$"),
             ("resolution-contract", rf"^resolution-contracts/{_NAME}\.json$"),
             ("runbook", rf"^runbooks/{_NAME}\.json$"),
+            ("source", rf"^sources/{_NAME}\.json$"),
             ("subject", rf"^subjects/{_DOTTED}/{_NAME}\.json$"),
             ("subject-kind", rf"^subject-kinds/{_DOTTED}\.json$"),
             ("trigger", rf"^triggers/{_NAME}\.json$"),
@@ -144,6 +145,7 @@ RegisteredPathKind = Literal[
     "provider",
     "query-definition",
     "runbook",
+    "source",
     "subject",
     "subject-kind",
     "trigger",
@@ -871,6 +873,33 @@ def parse_projection_tree(
                     retired_identities.append(identity)
                 # A Runbook pins nothing: it names its Lines by identity, and its
                 # own law and every run judge them live.
+                continue
+            if kind == "source":
+                from cruxible_client.contracts.sources import parse_source, source_digest
+
+                source = parse_source(content, path=path)
+                identity = source.identity.qualified
+                if identity in identities:
+                    raise ProjectionFormatError(f"duplicate semantic identity {identity!r}")
+                identities[identity] = path
+                digest = source_digest(source).tagged
+                envelopes.append(
+                    ArtifactEnvelopeRow(
+                        identity,
+                        kind,
+                        source.artifact_format,
+                        path,
+                        digest,
+                        source.lifecycle.predecessor_digest,
+                        projected_revision(
+                            accepted_change_sets,
+                            path=path,
+                            artifact_digest=digest,
+                        ),
+                    )
+                )
+                if source.lifecycle.state == "retired":
+                    retired_identities.append(identity)
                 continue
             if kind == "note":
                 from cruxible_client.contracts.notes import note_digest, parse_note

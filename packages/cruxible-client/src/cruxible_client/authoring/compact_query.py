@@ -2,14 +2,6 @@
 
 - ``QueryResult`` wraps one answer page: ``.rows`` (dicts), ``.columns``,
   ``.truncated``, ``.next_page()``, ``.table()`` and iteration over the rows.
-- ``CompactQuery`` is the typed sugar a World kind hands back:
-  ``w.dev.roadmap_item.where(adoption_state="adopted").select("task_title")``.
-  Keyword filters take operator suffixes (``__ne``, ``__lt``, ``__lte``,
-  ``__gt``, ``__gte``, ``__in``, ``__exists``, ``__contains``); every name and
-  enum value is checked against the World's vocabulary before the wire. A
-  field leaf that is ``self``, a Python keyword, contains ``__`` or ends in
-  ``_`` is spelled with one trailing underscore (``self_``, ``class_``,
-  ``status__ne_``), before any operator suffix (``self___ne``).
 - ``parse_where`` reads the CLI's ``f=v`` / ``f!=v`` / ``f<v`` / ``f in a,b`` /
   ``f exists`` / ``f~text`` expressions, and ``render_query_table`` prints a page
   as an aligned table of values and flags.
@@ -17,35 +9,29 @@
 
 from __future__ import annotations
 
-import difflib
 import json
 import keyword
 import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from pydantic import BaseModel
 
-from cruxible_client.authoring.sdk_types import LiteralValue, SdkError, SubjectRef
+from cruxible_client.authoring.sdk_types import SdkError
+from cruxible_client.contracts._read_limits import WHERE_SYNTAX as WHERE_SYNTAX
 from cruxible_client.contracts.compact_query import (
     QUERY_FILTER_OPERATORS,
     QueryColumn,
     QueryFilter,
-    QueryRequest,
     QueryResultRecord,
     query_filter,
 )
 from cruxible_client.contracts.public_names import public_name
 from cruxible_client.contracts.read_values import ShownObject, TruncatedText
-from cruxible_client.contracts.shapes import claim_value_kind, ordered_enum, value_type_name
-from cruxible_client.contracts.temporal import temporal_value_text
-
-if TYPE_CHECKING:  # pragma: no cover - typing only
-    from cruxible_client.authoring.world import World
 
 
 class QueryNameError(SdkError):
-    """A query names a field, operator or value the World's vocabulary does not hold."""
+    """A query names a field, operator or value the accepted vocabulary does not hold."""
 
     code = "cruxible.sdk.query_name_refused"
 
@@ -289,7 +275,6 @@ _SYMBOLS = {
     ">=": "gte",
     "~": "contains",
 }
-WHERE_SYNTAX = "'f=v', 'f!=v', 'f<v', 'f<=v', 'f>v', 'f>=v', 'f in a,b', 'f exists', 'f~text'"
 
 
 def parse_where(expression: str) -> QueryFilter:
@@ -396,233 +381,6 @@ def keyword_field(key: str) -> tuple[str, str]:
     return name, operator
 
 
-def _nearest(value: str, names: Sequence[str]) -> tuple[str, ...]:
-    return tuple(difflib.get_close_matches(value, sorted(set(names)), n=5, cutoff=0.5))
-
-
-def _wire_value(value: object) -> object:
-    if isinstance(value, LiteralValue):
-        return value.value
-    if isinstance(value, SubjectRef):
-        return value.address
-    temporal = temporal_value_text(value)
-    return value if temporal is None else temporal
-
-
-class CompactQuery:
-    """A compact query over one World kind, built one step at a time.
-
-    Each step returns a new query, so a partial query can be reused. ``run()``
-    answers one page; iterating the query walks every page.
-    """
-
-    def __init__(
-        self,
-        world: World,
-        kind: str,
-        *,
-        where: tuple[QueryFilter, ...] = (),
-        select: tuple[str, ...] = (),
-        order_by: tuple[str, ...] = (),
-        limit: int | None = None,
-    ) -> None:
-        self._world = world
-        self._kind = kind
-        self._where = where
-        self._select = select
-        self._order_by = order_by
-        self._limit = limit
-
-    def _with(self, **changes: Any) -> CompactQuery:
-        fields: dict[str, Any] = {
-            "where": self._where,
-            "select": self._select,
-            "order_by": self._order_by,
-            "limit": self._limit,
-        }
-        fields.update(changes)
-        return CompactQuery(self._world, self._kind, **fields)
-
-    # -- vocabulary --------------------------------------------------------------
-
-    def _fields(self) -> dict[str, str]:
-        """Every name a field may be spelled as, mapped to its full predicate."""
-
-        names: dict[str, str] = {}
-        for leaf, predicates in self._world._leaf_map(self._kind).items():
-            for predicate in predicates:
-                names[predicate] = predicate
-            if len(predicates) == 1:
-                names[leaf] = predicates[0]
-        return names
-
-    def _recency(self, name: str) -> bool:
-        """``last_changed`` keeps its reserved meaning unless a predicate's full name is it."""
-
-        return name == LAST_CHANGED_FIELD and self._fields().get(name) != name
-
-    def _predicate(self, name: str) -> str | None:
-        if name == "subject_id" or self._recency(name):
-            return None
-        names = self._fields()
-        if name not in names:
-            raise QueryNameError(
-                f"{self._kind} has no field {name!r}",
-                nearest=_nearest(name, [*names, "subject_id", LAST_CHANGED_FIELD]),
-            )
-        return names[name]
-
-    def _check(self, name: str, operator: str, value: object) -> object:
-        if self._recency(name):
-            if operator not in _LAST_CHANGED_OPERATORS:
-                raise QueryNameError(
-                    f"{operator!r} does not apply to {LAST_CHANGED_FIELD}; use "
-                    + ", ".join(_LAST_CHANGED_OPERATORS)
-                )
-            values = list(value) if operator == "in" and isinstance(value, Sequence) else [value]
-            if operator == "in" and (isinstance(value, str) or not values):
-                raise QueryNameError(f"{LAST_CHANGED_FIELD}__in takes a nonempty list")
-            if any(isinstance(item, bool) or not isinstance(item, int) for item in values):
-                raise QueryNameError(f"{LAST_CHANGED_FIELD} compares with a generation number")
-            return values if operator == "in" else values[0]
-        predicate = self._predicate(name)
-        if predicate is None:
-            if operator == "exists":
-                raise QueryNameError("subject_id always exists; use eq, ne, in or contains")
-            return value
-        claim_type = self._world.claim_type(predicate)
-        object_kind = claim_value_kind(claim_type.value_type)
-        members = claim_type.members
-        declared = (
-            value_type_name(claim_type.value_type) if object_kind == "literal" else object_kind
-        )
-        if operator == "exists":
-            if not isinstance(value, bool):
-                raise QueryNameError(f"{name}__exists takes true or false")
-            return value
-        ranked = ordered_enum(claim_type.value_type)
-        if (
-            operator in {"lt", "lte", "gt", "gte"}
-            and ranked is None
-            and (members or declared not in _ORDERED)
-        ):
-            raise QueryNameError(
-                f"{operator!r} does not apply to {name}; use eq, ne, in, exists"
-                + (", contains" if members or declared == "string" else "")
-                + (" (its enum is unordered)" if members else "")
-            )
-        if operator == "contains" and declared not in {"string", "subject"}:
-            raise QueryNameError(f"'contains' does not apply to {name}, which is not text")
-        values = list(value) if operator == "in" and isinstance(value, Sequence) else [value]
-        if operator == "in" and (isinstance(value, str) or not values):
-            raise QueryNameError(f"{name}__in takes a nonempty list of values")
-        wired = [_wire_value(item) for item in values]
-        if members and operator != "contains":
-            for item in wired:
-                if item not in members:
-                    raise QueryNameError(
-                        f"{item!r} is not a member of {predicate}", nearest=tuple(members)
-                    )
-        return wired if operator == "in" else wired[0]
-
-    # -- building ------------------------------------------------------------------
-
-    def where(self, /, **filters: object) -> CompactQuery:
-        """Add all-of filters: ``field=value`` or ``field__<op>=value``.
-
-        A leaf that is ``self``, a Python keyword, contains ``__`` or ends in
-        ``_`` is spelled with one trailing underscore (see ``keyword_name``).
-
-        Next: ``.select(...)``, then ``.run()`` or iterate it.
-        """
-
-        added: list[QueryFilter] = []
-        for key, value in filters.items():
-            name, operator = keyword_field(key)
-            head, _, suffix = key.rpartition("__")
-            if (
-                operator == "eq"
-                and head
-                and suffix
-                and name not in {"subject_id", LAST_CHANGED_FIELD}
-                and name not in self._fields()
-            ):
-                raise QueryNameError(
-                    f"{key!r} names no operator {suffix!r}",
-                    nearest=_nearest(suffix, _SUFFIXES),
-                )
-            checked = self._check(name, operator, value)
-            added.append(query_filter(self._wire_field(name), operator, checked))
-        return self._with(where=(*self._where, *added))
-
-    def _wire_field(self, name: str) -> str:
-        """The full predicate a World name sends, which the daemon resolves as itself."""
-
-        if self._recency(name):
-            return name
-        return self._predicate(name) or "subject_id"
-
-    def select(self, *fields: str) -> CompactQuery:
-        """Choose the columns, by short or full predicate name.
-
-        Next: ``.run()`` or iterate it.
-        """
-
-        wired = tuple(self._wire_field(name) for name in fields)
-        return self._with(select=(*self._select, *wired))
-
-    def order_by(self, *fields: str) -> CompactQuery:
-        """Order rows by fields; prefix ``-`` for descending.
-
-        ``-last_changed`` (first) lists the most recently changed Subjects first.
-
-        Next: ``.run()``.
-        """
-
-        wired = tuple(
-            ("-" if name.startswith("-") else "") + self._wire_field(name.removeprefix("-"))
-            for name in fields
-        )
-        return self._with(order_by=(*self._order_by, *wired))
-
-    def limit(self, count: int) -> CompactQuery:
-        """Cap the page at ``count`` rows. Next: ``.run()``, then ``result.next_page()``."""
-
-        return self._with(limit=count)
-
-    def request(self) -> QueryRequest:
-        """The ``cx.query`` request this builds, checked against the World.
-
-        Next: ``.run()``, or pass it to ``cx.query(...)`` yourself.
-        """
-
-        fields: dict[str, Any] = {
-            "kind": self._kind,
-            "where": self._where,
-            "select": self._select,
-            "order_by": self._order_by,
-        }
-        if self._limit is not None:
-            fields["limit"] = self._limit
-        return QueryRequest(**fields)
-
-    def run(self) -> QueryResult:
-        """Answer one page at the World's coordinate.
-
-        Next: ``result.rows`` or ``result.table()``; ``result.next_page()`` while truncated.
-        """
-
-        self._world._assert_current()
-        return self._world._playbill._run_query_request(self.request())
-
-    def __iter__(self) -> Iterator[dict[str, Any]]:
-        for page in self.run().pages():
-            yield from page
-
-    def __repr__(self) -> str:
-        return f"<CompactQuery {self._kind} where={len(self._where)} select={self._select}>"
-
-
 def filters_from_mappings(where: Sequence[QueryFilter | Mapping[str, Any]]) -> tuple[Any, ...]:
     """Normalize SDK ``where`` items (typed filters or plain mappings) for a request."""
 
@@ -634,7 +392,6 @@ def filters_from_mappings(where: Sequence[QueryFilter | Mapping[str, Any]]) -> t
 
 __all__ = [
     "LAST_CHANGED_FIELD",
-    "CompactQuery",
     "QueryNameError",
     "QueryResult",
     "WHERE_SYNTAX",

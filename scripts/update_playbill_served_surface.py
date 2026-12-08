@@ -183,10 +183,14 @@ def _client_operations(
 # Preserve the labels across internal package moves; they are not import aliases.
 # Request/response schemas and all other surface fields are still compared exactly.
 _FROZEN_MODEL_MODULE_LABELS = {
+    "cruxible_client.contracts._root": "cruxible_client.contracts",
     "cruxible_core.claims.claim_type_migrations": "cruxible_core.playbill.claim_type_migrations",
     "cruxible_core.service.procedures.procedure_runs": (
         "cruxible_core.service.playbill_procedure_runs"
     ),
+}
+_FROZEN_CLI_DELEGATE_MODULE_LABELS = {
+    "cruxible_core.cli.commands.read_commands": "cruxible_core.cli.commands.playbill",
 }
 
 
@@ -378,10 +382,13 @@ def _cli_surface() -> list[dict[str, object]]:
         if callback is None:
             raise RuntimeError(f"CLI leaf {' '.join(path)!r} has no callback")
         unwrapped = inspect.unwrap(callback)
+        delegate_module = _FROZEN_CLI_DELEGATE_MODULE_LABELS.get(
+            unwrapped.__module__, unwrapped.__module__
+        )
         result.append(
             {
                 "command": " ".join(path),
-                "delegate": f"{unwrapped.__module__}.{unwrapped.__qualname__}",
+                "delegate": f"{delegate_module}.{unwrapped.__qualname__}",
                 "client_operations": _cli_client_calls(unwrapped),
             }
         )

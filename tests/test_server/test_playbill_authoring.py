@@ -317,6 +317,7 @@ def test_http_authoring_openapi_exposes_frozen_union_and_rejects_removed_brief_i
         mapping = schemas[name]["properties"]["input"]["discriminator"]["mapping"]
         assert set(mapping) == {
             "approval_policy",
+            "capture_contract",
             "change_set",
             "claim",
             "procedure",
@@ -329,6 +330,7 @@ def test_http_authoring_openapi_exposes_frozen_union_and_rejects_removed_brief_i
             "line",
             "trigger",
             "runbook",
+            "source",
             "contract",
             "capability",
         }
@@ -800,3 +802,180 @@ def test_http_intent_routes_refuse_an_unknown_intent_typed(playbill_http, intent
         body = response.json()
         assert body["error_code"] == "cruxible.authoring.intent_not_found"
         assert body["repair"] == {"operation": "cruxible.authoring.list", "arguments": {}}
+
+
+def test_compacted_finished_intent_sdk_round_trip_get_and_retry_submit(
+    playbill_http: tuple[TestClient, str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Compacted finished intents validate on both GET and idempotent retry submit."""
+    from cruxible_client import Cruxible, CruxibleClient
+    from cruxible_client.advanced import AccessProfile
+    from cruxible_client.contracts.authoring.models import (
+        AuthoringIntent,
+        AuthoringIntentView,
+        ChangeSetAuthoringPayload,
+        ClaimAuthoringPayload,
+        ClaimTypeAuthoringPayload,
+        SelfSourceBody,
+    )
+    from cruxible_client.contracts.policies import (
+        ClaimEvidenceAdmissionPolicy,
+        ClaimEvidenceAdmissionRule,
+    )
+    from cruxible_client.contracts.temporal import utc_now
+    from cruxible_core.authoring.store import AUTHORING_INTENTS_ENV
+    from cruxible_core.runtime.playbill_manager import get_playbill_manager
+    from cruxible_core.server.auth import PRINCIPAL_ID_HEADER
+    from tests.test_authoring.test_authoring_preflight import _claim_type, _self_source_payload
+
+    monkeypatch.delenv(AUTHORING_INTENTS_ENV, raising=False)
+    http, instance_id, _reviewer_key = playbill_http
+    http.headers[PRINCIPAL_ID_HEADER] = "operator"
+    instance = get_playbill_manager().get(instance_id)
+
+    transport = CruxibleClient(base_url="http://testserver")
+    transport._client.close()
+    transport._client = http
+    sdk = Cruxible(
+        client=transport,
+        instance_id=instance_id,
+        workspace=tmp_path,
+        access_profile=AccessProfile("test", (), False),
+        clock=utc_now,
+    )
+
+    # Seed SubjectKind, ClaimType, and Subject through the HTTP authoring API.
+    seeded_kind = transport.submit_authoring_input(
+        instance_id,
+        input={
+            "kind": "subject_kind",
+            "name": "project.work_item",
+            "description": "Tracked work item.",
+            "minted": True,
+        },
+    )
+    assert seeded_kind.status.state == "accepted"
+    ct = _claim_type().model_copy(
+        update={
+            "evidence_admission_policy": ClaimEvidenceAdmissionPolicy(
+                rules=(
+                    ClaimEvidenceAdmissionRule(
+                        rule_id="self-source",
+                        claim_roles=("normative", "observation"),
+                        capture_contracts=("playbill.coordinator-self-source-v1",),
+                        admission="direct",
+                        subject_binding="exact_claim_subject",
+                    ),
+                )
+            )
+        }
+    )
+    ct_compiled = transport.compile_authoring(
+        instance_id,
+        payload=ChangeSetAuthoringPayload(
+            members=(ClaimTypeAuthoringPayload(claim_type=ct),)
+        ).model_dump(mode="json"),
+    )
+    assert ct_compiled.verdict == "passed", ct_compiled
+    assert (
+        transport.submit_authoring_intent(
+            instance_id, ct_compiled.certificate.intent_id
+        ).status.state
+        == "accepted"
+    )
+    subj_submitted = transport.submit_authoring_input(
+        instance_id,
+        input={
+            "kind": "subject",
+            "subject_kind": "project.work_item",
+            "rationale": "Seed work item.",
+        },
+    )
+    assert subj_submitted.status.state == "accepted"
+    subject_id = next(
+        member["subject"]
+        for member in subj_submitted.members
+        if isinstance(member.get("subject"), str)
+    )
+    subject_path = f"subjects/{subject_id}.json"
+
+    # Single-Claim intent compacted on acceptance.
+    base_claim = _self_source_payload()
+    claim_payload = ClaimAuthoringPayload(
+        statement=base_claim.statement.model_copy(
+            update={
+                "subject": base_claim.statement.subject.model_copy(
+                    update={"artifact_path": subject_path}
+                )
+            }
+        ),
+        rationale="Observed ready.",
+        source=SelfSourceBody(content_base64="cmVhZHk="),
+    )
+    compiled = transport.compile_authoring(
+        instance_id, payload=claim_payload.model_dump(mode="json")
+    )
+    assert compiled.verdict == "passed", compiled
+    claim_intent_id = compiled.certificate.intent_id
+    first_submit = transport.submit_authoring_intent(instance_id, claim_intent_id)
+    assert first_submit.status.state == "accepted"
+
+    exhaust = instance.root / instance.descriptor.storage.exhaust / "authoring-intents"
+    assert not (exhaust / claim_intent_id).exists()
+    assert (exhaust / ".finished" / f"{claim_intent_id}.json").is_file()
+
+    # GET /authoring/intents/{id} and SDK resume_intent both pass full wire validation.
+    fetched = transport.get_authoring_intent(instance_id, claim_intent_id)
+    validated_get = AuthoringIntent.model_validate(fetched.intent)
+    assert validated_get.intent_id == claim_intent_id
+    assert validated_get.candidate_status.state == "accepted"
+    assert AuthoringIntentView.model_validate(fetched.model_dump(mode="json")).intent.intent_id == (
+        claim_intent_id
+    )
+
+    resumed = sdk.resume_intent(claim_intent_id)
+    assert resumed.intent_id == claim_intent_id
+
+    # Idempotent retry submit over both transport and SDK passes full wire validation.
+    retried = transport.submit_authoring_intent(instance_id, claim_intent_id)
+    assert retried.status.state == "accepted"
+    assert retried.outcome.status == "landed"
+    validated_retry = AuthoringIntent.model_validate(retried.intent)
+    assert validated_retry.intent_id == claim_intent_id
+    assert validated_retry.payload_digest == validated_get.payload_digest
+
+    resumed_retry = resumed.submit()
+    assert resumed_retry.outcome is not None
+    assert resumed_retry.outcome.status == "landed"
+
+    # ChangeSet intent with a Claim member preserves change_set_claim_identities on compaction.
+    cs_payload = ChangeSetAuthoringPayload(
+        members=(
+            claim_payload.model_copy(
+                update={
+                    "revises": validated_get.semantic_identity,
+                    "rationale": "ChangeSet observation.",
+                }
+            ),
+        )
+    )
+    cs_compiled = transport.compile_authoring(
+        instance_id, payload=cs_payload.model_dump(mode="json")
+    )
+    assert cs_compiled.verdict == "passed"
+    cs_intent_id = cs_compiled.certificate.intent_id
+    cs_first = transport.submit_authoring_intent(instance_id, cs_intent_id)
+    assert cs_first.status.state == "accepted"
+    assert not (exhaust / cs_intent_id).exists()
+    assert (exhaust / ".finished" / f"{cs_intent_id}.json").is_file()
+
+    cs_fetched = transport.get_authoring_intent(instance_id, cs_intent_id)
+    cs_validated = AuthoringIntent.model_validate(cs_fetched.intent)
+    assert cs_validated.intent_id == cs_intent_id
+    assert len(cs_validated.change_set_claim_identities) == 1
+
+    cs_retried = transport.submit_authoring_intent(instance_id, cs_intent_id)
+    assert cs_retried.status.state == "accepted"
+    assert AuthoringIntent.model_validate(cs_retried.intent).intent_id == cs_intent_id

@@ -27,6 +27,11 @@ from typing import Any, Literal, cast
 from cruxible_client.contracts import AcceptedCoordinate as ClientCoordinate
 from cruxible_client.contracts.approval_policy import ApprovalPolicy
 from cruxible_client.contracts.artifacts import ArtifactIdentity, parse_artifact_identity
+from cruxible_client.contracts.blast_radius import BlastRadius
+from cruxible_client.contracts.builtin_claim_types import (
+    DESCRIPTOR_PREDICATES,
+    SEMANTIC_SUBJECT_KIND,
+)
 from cruxible_client.contracts.capabilities import capability_ref_for_identity
 from cruxible_client.contracts.capture_reads import BodyRestricted
 from cruxible_client.contracts.captures import (
@@ -35,6 +40,7 @@ from cruxible_client.contracts.captures import (
 from cruxible_client.contracts.captures import (
     contract_source_kinds,
 )
+from cruxible_client.contracts.claim_handles import distinguishing_claim_handles
 from cruxible_client.contracts.claim_reads import ClaimValueRecord, ClaimValuesRequest
 from cruxible_client.contracts.claim_types import (
     ClaimType,
@@ -162,10 +168,19 @@ from cruxible_core.indexes.projection import AcceptedCoordinate, AcceptedProject
 from cruxible_core.indexes.query_selection import LIVE_SUBJECT_COUNT_SQL, PREDICATE_COUNTS_SQL
 from cruxible_core.indexes.subject_identity import KeyReader, KeyTuple
 from cruxible_core.runtime.instance import PlaybillInstance
+from cruxible_core.runtime.request_scope import projection_request
+from cruxible_core.service.discovery.blast_radius import (
+    BlastRadiusSeed,
+    compute_blast_radius,
+    compute_subject_blast_radius,
+    compute_subject_field_blast_radius,
+    has_live_dependents,
+    history_prior_digests_lookup,
+)
 from cruxible_core.service.discovery.change_reasons import ChangeReasons
 from cruxible_core.service.discovery.claim_lines import served_claim_value, served_none
 from cruxible_core.service.discovery.contract_names import CaptureContractNames
-from cruxible_core.service.discovery.field_names import short_field_name
+from cruxible_core.service.discovery.field_names import is_reserved_field_name, short_field_name
 from cruxible_core.service.discovery.kit_owners import kit_owners, owned_by
 from cruxible_core.service.discovery.operational import (
     LIVE_CARD_FIELDS,
@@ -226,6 +241,26 @@ from cruxible_core.storage.read_positions import PositionedBodies, positioned_re
 _CLAIM_ID = re.compile(r"^CLM-[0-9a-f]{32}$")
 _CLAIM_PREFIX = re.compile(r"^CLM-[0-9a-f]{4,31}$")
 _SUBJECT = re.compile(rf"^(?P<kind>{SUBJECT_KIND_PATTERN})/(?P<id>{SUBJECT_REF_TEXT_PATTERN})$")
+_FIELD_SELECTOR_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}(?:\.[a-z][a-z0-9_]{0,63})*$")
+_SLOT_DETAILS: tuple[str, ...] = (
+    "summary",
+    "evidence",
+    "why",
+    "history",
+    "dependents",
+    "proof",
+)
+_SLOT_LIVE_CLAIMS_SQL = (
+    "SELECT identity FROM claims INDEXED BY claims_by_subject_predicate "
+    "WHERE subject_path = ? AND predicate = ? AND lifecycle = 'live' "
+    "ORDER BY subject_selector_scheme, subject_selector_value, identity "
+    "LIMIT ?"
+)
+_SUBJECT_KIND_CLAIM_TYPES_SQL = (
+    "SELECT source_identity FROM claim_type_names INDEXED BY claim_type_names_by_name "
+    "WHERE name = ? AND kind = 'subject_kind' "
+    "ORDER BY source_identity"
+)
 _SERVICE_ACCESS = BodyAccessContext(principal_id="playbill-service", can_read_body=True)
 _MAX_CANDIDATES = 10
 _MAX_CHANGES = 25
@@ -257,6 +292,7 @@ _TYPED_PREFIXES: Mapping[str, GetRefKind] = {
     "ProcedureRuntimePolicy": "procedure_runtime_policy",
     "Provider": "provider",
     "Runbook": "runbook",
+    "Source": "source",
     "Note": "note",
 }
 # The projection's artifact kind for each reference kind, and back.
@@ -279,6 +315,7 @@ _PROJECTION_KIND: Mapping[GetRefKind, str] = {
     "contract": "contract",
     "capability": "capability",
     "runbook": "runbook",
+    "source": "source",
     "note": "note",
 }
 _REF_KIND = {value: key for key, value in _PROJECTION_KIND.items()}
@@ -301,6 +338,7 @@ _QUALIFIER: Mapping[GetRefKind, str] = {
     "contract": "Contract",
     "capability": "Capability",
     "runbook": "Runbook",
+    "source": "Source",
     "note": "Note",
 }
 _NAMED_KINDS: tuple[GetRefKind, ...] = (
@@ -314,6 +352,7 @@ _NAMED_KINDS: tuple[GetRefKind, ...] = (
     "resolution_contract",
     "mandate",
     "runbook",
+    "source",
 )
 _DISPLAY_PREFIX: Mapping[GetRefKind, str] = {
     "claim_type": "ClaimType",
@@ -336,6 +375,7 @@ _DISPLAY_PREFIX: Mapping[GetRefKind, str] = {
     "contract": "Contract",
     "capability": "Capability",
     "runbook": "Runbook",
+    "source": "Source",
     "note": "Note",
 }
 # The orient section that lists each operational kind, named by a refusal
@@ -343,6 +383,7 @@ _DISPLAY_PREFIX: Mapping[GetRefKind, str] = {
 _ORIENT_SECTION: Mapping[GetRefKind, str] = {
     "line": "lines",
     "runbook": "runbooks",
+    "source": "sources",
     "capture": "captures",
     "resolution_contract": "predictions",
     "mandate": "mandates",
@@ -367,6 +408,9 @@ class ResolvedRef:
     # The canonical reference shown back to the caller.
     display: str
     path: str | None = None
+    # Set when the reference named one field of a Subject (``kind/id#field``).
+    slot_predicate: str | None = None
+    slot_field: str | None = None
 
 
 def _name(identity: str) -> str:
@@ -526,6 +570,15 @@ def _resolve_get_ref_as_written(
 ) -> ResolvedRef:
     if not value:
         raise _not_found("artifact", ref, (), surface=surface)
+    if "#" in value:
+        return _resolve_subject_field_ref(
+            instance,
+            coordinate,
+            value,
+            ref=ref,
+            surface=surface,
+            subject_suggestions=subject_suggestions,
+        )
     if value.startswith("sha256:"):
         # The identity digest next names a due Line by, else a proposal id.
         if is_line_digest(value):
@@ -620,6 +673,220 @@ def _resolve_get_ref_as_written(
 
 #: A proposal id, or a prefix of one, written without ``sha256:``.
 _BARE_PROPOSAL_ID = re.compile(r"^[0-9a-f]{8,64}$")
+
+
+def _predicate_applies_to_kind(claim_type: ClaimType, kind: str) -> bool:
+    if claim_type.lifecycle.state != "live":
+        return False
+    if kind in claim_type.allowed_subject_kinds:
+        return True
+    return (
+        claim_type.predicate in DESCRIPTOR_PREDICATES
+        and SEMANTIC_SUBJECT_KIND in claim_type.allowed_subject_kinds
+    )
+
+
+def _live_claim_type_exists(projection: Any, identity: str) -> bool:
+    return (
+        projection.typed.connection.execute(
+            "SELECT 1 FROM claim_types WHERE identity=? AND lifecycle='live' LIMIT 1",
+            (identity,),
+        ).fetchone()
+        is not None
+    )
+
+
+def _short_field_name_indexed(projection: Any, predicate: str, kind: str) -> str:
+    """Short field name for ``predicate`` on ``kind`` in O(1) via indexed lookup."""
+
+    prefix = f"{kind}."
+    if predicate.startswith(prefix):
+        short = predicate[len(prefix) :]
+        if not is_reserved_field_name(short) and not _live_claim_type_exists(
+            projection, f"ClaimType:{short}"
+        ):
+            return short
+    return predicate
+
+
+def _resolve_subject_field(
+    projection: Any,
+    subject_resolved: ResolvedRef,
+    field: str,
+    *,
+    ref: str,
+    surface: ReadSurface,
+) -> tuple[str, str]:
+    """Resolve one field name on a resolved Subject in O(1) indexed seeks."""
+
+    subject_display = subject_resolved.display
+    kind = subject_display.split("/", 1)[0]
+    exists_elsewhere = False
+    for candidate in (field, f"{kind}.{field}"):
+        identity = f"ClaimType:{candidate}"
+        if not _live_claim_type_exists(projection, identity):
+            continue
+        claim_type = cast(ClaimType, projection.typed.source(identity))
+        if _predicate_applies_to_kind(claim_type, kind):
+            return candidate, _short_field_name_indexed(projection, candidate, kind)
+        if candidate == field:
+            exists_elsewhere = True
+    # Refusal path only: collect live fields applicable to ``kind`` via the
+    # indexed subject_kind reverse lookup for nearest-name candidates.
+    kind_rows = projection.typed.connection.execute(
+        _SUBJECT_KIND_CLAIM_TYPES_SQL, (kind,)
+    ).fetchall()
+    shown: list[str] = []
+    for (identity,) in kind_rows:
+        ident = str(identity)
+        if not _live_claim_type_exists(projection, ident):
+            continue
+        ct = cast(ClaimType, projection.typed.source(ident))
+        if kind in ct.allowed_subject_kinds:
+            shown.append(_short_field_name_indexed(projection, ct.predicate, kind))
+    shown.sort()
+    message = (
+        f"predicate {field!r} does not apply to {kind}"
+        if exists_elsewhere
+        else f"{kind} has no field {field!r}"
+    )
+    raise ReadRefusalError(
+        "cruxible.get.unknown_field",
+        message,
+        repair=RepairOperation(operation="cruxible.get", arguments={"ref": subject_display}),
+        repair_line=f"Name a field of {kind}, or run {_render_get(surface, subject_display)}",
+        candidates=nearest(field, shown),
+        context={"ref": ref, "field": field},
+    )
+
+
+def _resolve_subject_field_ref(
+    instance: PlaybillInstance,
+    coordinate: AcceptedProjectionCoordinate,
+    value: str,
+    *,
+    ref: str,
+    surface: ReadSurface,
+    subject_suggestions: bool,
+) -> ResolvedRef:
+    """Resolve ``kind/id#field`` (matching ``based_on`` syntax) to a Subject field slot."""
+
+    raw_subject, _, raw_field = value.partition("#")
+    subject_text = raw_subject
+    if subject_text.startswith("Subject:"):
+        subject_text = subject_text[len("Subject:") :]
+    elif subject_text.startswith("@"):
+        subject_text = subject_text[1:]
+    if (
+        not raw_field
+        or len(raw_field) > 512
+        or _FIELD_SELECTOR_RE.fullmatch(raw_field) is None
+        or _SUBJECT.fullmatch(subject_text) is None
+    ):
+        raise ReadRefusalError(
+            "cruxible.get.ref_malformed",
+            f"{ref!r} is not a valid Subject field reference; expected kind/id#field",
+            candidates=(),
+            repair=RepairOperation(operation="cruxible.orient"),
+            repair_line=(
+                "Pass kind/id#field (matching based_on syntax), for example arch.premise/p1#status"
+            ),
+            context={"ref": ref},
+        )
+    with instance.bind_accepted_projection(coordinate) as projection:
+        subject_resolved = _resolve_typed(
+            projection,
+            "subject",
+            subject_text,
+            ref=raw_subject,
+            surface=surface,
+            key_reader=_tree_key_reader(instance, coordinate),
+            subject_suggestions=subject_suggestions,
+        )
+        predicate, short_field = _resolve_subject_field(
+            projection,
+            subject_resolved,
+            raw_field,
+            ref=ref,
+            surface=surface,
+        )
+    return ResolvedRef(
+        kind="subject",
+        identity=subject_resolved.identity,
+        display=f"{subject_resolved.display}#{short_field}",
+        path=subject_resolved.path,
+        slot_predicate=predicate,
+        slot_field=short_field,
+    )
+
+
+def _resolve_slot_single_claim(
+    instance: PlaybillInstance,
+    coordinate: AcceptedProjectionCoordinate,
+    resolved: ResolvedRef,
+    *,
+    detail: str,
+    surface: ReadSurface,
+) -> ResolvedRef:
+    """Resolve a ``kind/id#field`` slot to its single live Claim for claim-level details."""
+
+    assert resolved.slot_predicate is not None
+    subject_path = resolved.path or f"subjects/{_name(resolved.identity)}.json"
+    with instance.bind_accepted_projection(coordinate) as projection:
+        rows = projection.typed.connection.execute(
+            _SLOT_LIVE_CLAIMS_SQL,
+            (subject_path, resolved.slot_predicate, _MAX_CANDIDATES + 1),
+        ).fetchall()
+    live_identities = [str(row[0]) for row in rows]
+    if not live_identities:
+        raise ReadRefusalError(
+            "cruxible.get.ref_not_found",
+            f"{resolved.display} has no live Claim",
+            http_status=404,
+            candidates=(),
+            repair=RepairOperation(
+                operation="cruxible.get",
+                arguments={"ref": resolved.display, "detail": "history"},
+            ),
+            repair_line=(
+                f"Run {_render_get(surface, resolved.display, 'history')} "
+                "to inspect past values of this field"
+            ),
+            context={"ref": resolved.display, "field": resolved.slot_field},
+        )
+    if len(live_identities) > 1:
+        candidates = distinguishing_claim_handles(live_identities[:_MAX_CANDIDATES])
+        count_text = (
+            f"more than {_MAX_CANDIDATES}"
+            if len(live_identities) > _MAX_CANDIDATES
+            else str(len(live_identities))
+        )
+        raise ReadRefusalError(
+            "cruxible.get.ref_ambiguous",
+            f"{resolved.display} has {count_text} live Claims; name one Claim id for "
+            f'detail="{detail}"',
+            http_status=409,
+            candidates=candidates,
+            repair=RepairOperation(
+                operation="cruxible.get",
+                arguments={"ref": candidates[0], "detail": detail},
+            ),
+            repair_line=(
+                f"Run {_render_get(surface, candidates[0], detail)} "
+                f"(or {_render_get(surface, resolved.display)} to see all live values)"
+            ),
+            context={"ref": resolved.display, "field": resolved.slot_field},
+        )
+    claim_identity = live_identities[0]
+    claim_id = _name(claim_identity)
+    return ResolvedRef(
+        kind="claim",
+        identity=claim_identity,
+        display=resolved.display,
+        path=claim_path(claim_id),
+        slot_predicate=resolved.slot_predicate,
+        slot_field=resolved.slot_field,
+    )
 
 
 def _declared_subject_kind(projection: Any, kind: str) -> bool:
@@ -844,7 +1111,9 @@ def _resolve_typed(
     if kind == "note":
         return _resolve_note(projection, name.removeprefix("Note:"), ref=ref, surface=surface)
     if kind == "claim_type":
-        return _resolve_claim_type(projection, name, ref=ref, surface=surface)
+        return _resolve_claim_type(
+            projection, name, ref=ref, surface=surface, suggestions=subject_suggestions
+        )
     if kind == "provider":
         return _resolve_provider(projection, name, ref=ref)
     if kind == "contract":
@@ -863,11 +1132,12 @@ def _resolve_typed(
     row = _envelope(projection, identity)
     if row is not None:
         return ResolvedRef(kind, row.identity, _display(kind, row.identity), row.path)
-    if kind == "subject" and not subject_suggestions:
-        # World supplies its own AbsentSubject repair. Identity/alias/key
-        # resolution above already established absence; do not enumerate the
-        # instance just to compute names that this caller will discard.
-        raise _not_found("Subject", ref, (), surface=surface)
+    if kind in {"subject", "subject_kind"} and not subject_suggestions:
+        # SDK-internal exact lookup: identity/alias/key resolution above already
+        # established absence; do not enumerate the instance just to compute
+        # nearest-name suggestions that this caller will discard.
+        label = "Subject" if kind == "subject" else "SubjectKind"
+        raise _not_found(label, ref, (), surface=surface)
     names = _names_of(projection, kind)
     if kind == "subject":
         match = _SUBJECT.fullmatch(name)
@@ -896,6 +1166,7 @@ def _resolve_typed(
         "approval_policy": "ApprovalPolicy",
         "procedure_runtime_policy": "ProcedureRuntimePolicy",
         "runbook": "Runbook",
+        "source": "Source",
         "note": "Note",
     }[kind]
     candidates = tuple(
@@ -1114,7 +1385,7 @@ def _resolve_claim(projection: Any, name: str, *, ref: str, surface: ReadSurface
     if not matches:
         raise _not_found("Claim with prefix", ref, (), surface=surface)
     if len(matches) > 1:
-        raise _ambiguous(ref, [_name(item) for item in matches])
+        raise _ambiguous(ref, distinguishing_claim_handles(matches[:_MAX_CANDIDATES]))
     row = _envelope(projection, matches[0])
     return ResolvedRef("claim", matches[0], _name(matches[0]), row.path if row else None)
 
@@ -1144,13 +1415,20 @@ def _predicates_ending_in(projection: Any, name: str) -> list[str]:
 
 
 def _resolve_claim_type(
-    projection: Any, name: str, *, ref: str, surface: ReadSurface
+    projection: Any,
+    name: str,
+    *,
+    ref: str,
+    surface: ReadSurface,
+    suggestions: bool = True,
 ) -> ResolvedRef:
     row = _envelope(projection, f"ClaimType:{name}")
     if row is not None:
         return ResolvedRef(
             "claim_type", row.identity, _display("claim_type", row.identity), row.path
         )
+    if not suggestions:
+        raise _not_found("ClaimType", ref, (), surface=surface)
     leaf = _predicates_ending_in(projection, name)
     if len(leaf) == 1:
         identity = f"ClaimType:{leaf[0]}"
@@ -1237,12 +1515,23 @@ def _detail_unsupported(
     whose ids the Subject's summary card lists by field.
     """
 
-    message = (
-        f'detail="{detail}" does not apply to a {resolved.kind.replace("_", " ")}; '
-        f"it takes {', '.join(allowed)}"
+    kind_label = (
+        "Subject field" if resolved.slot_predicate is not None else resolved.kind.replace("_", " ")
     )
+    message = f'detail="{detail}" does not apply to a {kind_label}; it takes {", ".join(allowed)}'
     repair_line = f"Run {_render_get(surface, resolved.display)}"
-    if resolved.kind == "subject" and detail == "evidence":
+    if resolved.slot_predicate is not None and detail in {
+        "incoming",
+        "pairs",
+        "backlinks",
+        "notes",
+    }:
+        whole_subject = _name(resolved.identity)
+        repair_line = (
+            f"Run {_render_get(surface, whole_subject, detail)} on the whole Subject, "
+            f"or {_render_get(surface, resolved.display)}"
+        )
+    elif resolved.kind == "subject" and resolved.slot_predicate is None and detail == "evidence":
         claim_form = _render_get(surface, "CLM-...", "evidence")
         message += f". Evidence is read per Claim: {claim_form}"
         repair_line += f"; it names each field's Claim, then {claim_form}"
@@ -1488,6 +1777,14 @@ def _claim_card(
     status = own.status if own is not None else "retired"
     with instance.bind_accepted_projection(coordinate) as projection:
         accepted_predicates = _live_predicates(projection)
+        dependents_exist = has_live_dependents(
+            projection.typed.connection,
+            claim.identity.name,
+            claim_digest=None if row is None else row.artifact_digest,
+            predecessor_digest=None if row is None else row.predecessor_digest,
+            revision=int(row.revision) if row is not None else 1,
+            prior_digests=history_prior_digests_lookup(instance, coordinate),
+        )
         contenders = tuple(
             cast(ClaimArtifact, projection.typed.source(f"Claim:{item.claim_id}"))
             for item in slot
@@ -1525,8 +1822,9 @@ def _claim_card(
             node = next(
                 (n for n in procedure.definition.nodes if n.node_id == receipt.node_id), None
             )
-            if isinstance(node, ClaimsNode) and receipt.template < len(node.claims):
-                template = node.claims[receipt.template].value
+            all_templates = node.all_claims() if isinstance(node, ClaimsNode) else ()
+            if isinstance(node, ClaimsNode) and receipt.template < len(all_templates):
+                template = all_templates[receipt.template].value
                 ref = ref_from_graph_text(template) if isinstance(template, str) else None
                 value_source = (
                     "literal" if ref is None else "param" if ref.root == "param" else "field"
@@ -1570,6 +1868,7 @@ def _claim_card(
             # contested, contradicted, uncovered or held), not on every
             # ordinary supported read.
             *((_render_get(surface, name, "why"),) if flags else ()),
+            *((_render_get(surface, name, "dependents"),) if dependents_exist else ()),
             _render_get(surface, _subject_ref(subject_path)),
         ),
     )
@@ -1600,10 +1899,20 @@ def _subject_card(
     subject = _name(resolved.identity)
     kind = subject.split("/", 1)[0]
     path = resolved.path or f"subjects/{subject}.json"
-    rows = _slot_values(instance, coordinate, subject_path=path, evaluation_time=evaluation_time)
+    slot_predicate = resolved.slot_predicate
+    slot_field = resolved.slot_field
+    rows = _slot_values(
+        instance,
+        coordinate,
+        subject_path=path,
+        predicates=(slot_predicate,) if slot_predicate is not None else (),
+        evaluation_time=evaluation_time,
+    )
     with instance.bind_accepted_projection(coordinate) as projection:
         shell = cast(SubjectShell, projection.typed.source(resolved.identity))
-        accepted_predicates = _live_predicates(projection)
+        accepted_predicates = (
+            frozenset() if slot_predicate is not None else _live_predicates(projection)
+        )
         claim_types: dict[str, ClaimType] = {}
         claims: list[ClaimArtifact] = []
         for item in rows:
@@ -1612,37 +1921,38 @@ def _subject_card(
                     ClaimType, projection.typed.source(f"ClaimType:{item.predicate}")
                 )
             claims.append(cast(ClaimArtifact, projection.typed.source(f"Claim:{item.claim_id}")))
-        incoming = int(
-            projection.typed.connection.execute(
-                "SELECT count(*) FROM claims WHERE object_kind='subject' AND object_path=? "
-                "AND lifecycle='live'",
-                (path,),
-            ).fetchone()[0]
-        )
-        # A pair's ends (its pair_ends rows) and, as an end, its pair candidates
-        # per pair kind and part (pair_units seeks): at most CARD_SCAN per group.
-        ends = pair_ends(projection.typed.connection, path)
-        scanned = [
-            (group, group_pairs(projection.typed.connection, path, group, limit=CARD_SCAN + 1))
-            for group in end_pair_groups(projection.typed.connection, path)
-        ]
-        examined = [(group, pair) for group, found in scanned for pair in found[:CARD_SCAN]]
-        fact_paths = fact_claim_paths(projection.typed.connection, examined)
-        # Whether `backlinks` has anything for it: two point seeks on the index.
-        linked = subject_has_backlinks(projection.typed.connection, subject)
-        # The notes about it, as section pointers (never prose): one bounded range.
-        notes, notes_total = card_notes(
-            instance,
-            coordinate,
-            projection.typed.connection,
-            subject,
-            limit=GET_CARD_LINKS,
-            access=access,
-        )
-        # The sections its live Claims cite, deduplicated (never prose): one
-        # bounded range of this Subject's citation rows, only when it has any.
-        cited, cited_total = (
-            card_cited_sections(
+        if slot_predicate is not None:
+            incoming = 0
+            ends: tuple[tuple[str, str], ...] = ()
+            scanned: list[tuple[Any, list[str]]] = []
+            examined: list[tuple[Any, str]] = []
+            fact_paths: tuple[str, ...] = ()
+            linked = False
+            notes: tuple[Any, ...] = ()
+            notes_total: int | None = None
+            cited: tuple[Any, ...] = ()
+            cited_total: int | None = None
+        else:
+            incoming = int(
+                projection.typed.connection.execute(
+                    "SELECT count(*) FROM claims WHERE object_kind='subject' AND object_path=? "
+                    "AND lifecycle='live'",
+                    (path,),
+                ).fetchone()[0]
+            )
+            # A pair's ends (its pair_ends rows) and, as an end, its pair candidates
+            # per pair kind and part (pair_units seeks): at most CARD_SCAN per group.
+            ends = pair_ends(projection.typed.connection, path)
+            scanned = [
+                (group, group_pairs(projection.typed.connection, path, group, limit=CARD_SCAN + 1))
+                for group in end_pair_groups(projection.typed.connection, path)
+            ]
+            examined = [(group, pair) for group, found in scanned for pair in found[:CARD_SCAN]]
+            fact_paths = fact_claim_paths(projection.typed.connection, examined)
+            # Whether `backlinks` has anything for it: two point seeks on the index.
+            linked = subject_has_backlinks(projection.typed.connection, subject)
+            # The notes about it, as section pointers (never prose): one bounded range.
+            notes, notes_total = card_notes(
                 instance,
                 coordinate,
                 projection.typed.connection,
@@ -1650,17 +1960,42 @@ def _subject_card(
                 limit=GET_CARD_LINKS,
                 access=access,
             )
-            if linked
-            else ((), None)
+            # The sections its live Claims cite, deduplicated (never prose): one
+            # bounded range of this Subject's citation rows, only when it has any.
+            cited, cited_total = (
+                card_cited_sections(
+                    instance,
+                    coordinate,
+                    projection.typed.connection,
+                    subject,
+                    limit=GET_CARD_LINKS,
+                    access=access,
+                )
+                if linked
+                else ((), None)
+            )
+    pending = (
+        _pending_proposals(
+            instance,
+            coordinate,
+            path,
+            slot_predicate=slot_predicate,
+            slot_field=slot_field,
         )
-    pending = _pending_proposals(instance, coordinate, path) if at_head else ()
+        if at_head
+        else ()
+    )
     # Candidates only propose: each is listed when one of its facts is visible.
-    visible = visible_pairs(
-        instance,
-        coordinate,
-        pairs=[pair for _group, pair in examined],
-        claim_paths=fact_paths,
-        evaluation_time=evaluation_time,
+    visible = (
+        visible_pairs(
+            instance,
+            coordinate,
+            pairs=[pair for _group, pair in examined],
+            claim_paths=fact_paths,
+            evaluation_time=evaluation_time,
+        )
+        if examined
+        else frozenset()
     )
     end_groups = []
     for group, found in scanned:
@@ -1740,10 +2075,15 @@ def _subject_card(
             for item in slot_members
             if item.object_kind == "none"
         )
+        predicate_label = (
+            slot_field
+            if slot_field is not None
+            else short_field_name(predicate, kind, accepted_predicates)
+        )
         if not members:
             entries.append(
                 GetSubjectClaim(
-                    predicate=short_field_name(predicate, kind, accepted_predicates),
+                    predicate=predicate_label,
                     qualifier=qualifier,
                     claim=(),
                     value=[],
@@ -1786,10 +2126,10 @@ def _subject_card(
         )
         if listed and surface == "cli" and _value_was_cut(displayed_value, surface=surface):
             # The whole list, with each value's Claim ID, is in the card's --json.
-            evidence_steps.append(f"{_render_get(surface, subject)} --json")
+            evidence_steps.append(f"{_render_get(surface, resolved.display)} --json")
         entries.append(
             GetSubjectClaim(
-                predicate=short_field_name(predicate, kind, accepted_predicates),
+                predicate=predicate_label,
                 qualifier=qualifier,
                 claim=claims_shown if listed else claims_shown[0],
                 value=displayed_value,
@@ -1800,25 +2140,16 @@ def _subject_card(
     any_claim_flagged = any(entry.flags for entry in entries) or any(
         end.flags for end in pair_end_rows
     )
-    return GetSubjectCard(
-        subject=subject,
-        kind=kind,
-        lifecycle=shell.lifecycle.state,
-        ends=pair_end_rows,
-        claims=tuple(entries),
-        incoming_count=incoming,
-        pairs=tuple(end_groups),
-        pending=pending,
-        # The daemon only knows a later observation moved a section; "unknown"
-        # stays off the card, and an adapter beside the files says the rest.
-        notes=tuple(
-            link.model_copy(update={"drift": None}) if link.drift == "unknown" else link
-            for link in notes
-        ),
-        notes_total=notes_total,
-        cited=cited,
-        cited_total=cited_total,
-        next=(
+    next_steps = (
+        (
+            *dict.fromkeys(evidence_steps),
+            *((_render_get(surface, resolved.display, "why"),) if any_claim_flagged else ()),
+            _render_get(surface, resolved.display, "history"),
+            *(_render_get(surface, item.proposal) for item in pending),
+            _render_get(surface, subject),
+        )
+        if slot_predicate is not None
+        else (
             *dict.fromkeys(evidence_steps),
             # See the matching note in _claim_card: suggest ``why`` only when
             # some claim here is actually notable.
@@ -1838,12 +2169,37 @@ def _subject_card(
                 if any(group.more for group in end_groups)
                 else ()
             ),
+        )
+    )
+    return GetSubjectCard(
+        subject=subject,
+        kind=kind,
+        lifecycle=shell.lifecycle.state,
+        ends=pair_end_rows,
+        claims=tuple(entries),
+        incoming_count=incoming,
+        pairs=tuple(end_groups),
+        pending=pending,
+        # The daemon only knows a later observation moved a section; "unknown"
+        # stays off the card, and an adapter beside the files says the rest.
+        notes=tuple(
+            link.model_copy(update={"drift": None}) if link.drift == "unknown" else link
+            for link in notes
         ),
+        notes_total=notes_total,
+        cited=cited,
+        cited_total=cited_total,
+        next=next_steps,
     )
 
 
 def _pending_proposals(
-    instance: PlaybillInstance, coordinate: AcceptedProjectionCoordinate, path: str
+    instance: PlaybillInstance,
+    coordinate: AcceptedProjectionCoordinate,
+    path: str,
+    *,
+    slot_predicate: str | None = None,
+    slot_field: str | None = None,
 ) -> tuple[GetPendingProposal, ...]:
     """The open proposals with a Claim member about the Subject at ``path``.
 
@@ -1857,6 +2213,17 @@ def _pending_proposals(
     found = open_proposals_about(instance, subject_path=path)
     if not found:
         return ()
+    if slot_predicate is not None:
+        field_label = slot_field or slot_predicate
+        return tuple(
+            GetPendingProposal(
+                proposal=item.proposal_id,
+                fields=(field_label,),
+                by=item.actor_id,
+            )
+            for item in found
+            if slot_predicate in item.predicates
+        )
     with instance.bind_accepted_projection(coordinate) as projection:
         accepted_predicates = _live_predicates(projection)
     return tuple(
@@ -2521,6 +2888,7 @@ def _proposal_records(instance: PlaybillInstance, proposal_id: str) -> dict[str,
         if evaluation is None
         or evaluation.candidate_digest is None
         or "missing_candidate" in missing
+        or evidence.read_closed_locator(evaluation.candidate_digest) is not None
         else evidence.read_candidate(evaluation.candidate_digest)
     )
     return {
@@ -3059,6 +3427,20 @@ def _history(
     reasons = ChangeReasons(instance)
     surface = request.surface
     with instance.accepted_history_reader(at=at) as history:
+        if resolved.kind == "subject" and (
+            request.field is not None or resolved.slot_predicate is not None
+        ):
+            return _subject_events(
+                instance,
+                coordinate,
+                resolved,
+                history,
+                shell=(),
+                request=request,
+                limit=limit,
+                continuation=continuation,
+                reasons=reasons,
+            )
         newest_first = list(reversed(_history_entries(instance, resolved, history)))
         revisions = tuple(
             _revision(
@@ -3070,9 +3452,7 @@ def _history(
                 reasons=reasons,
             )
             # A Subject's shell revisions, unless the read names one field.
-            for entry in (
-                newest_first if resolved.kind == "subject" and request.field is None else ()
-            )
+            for entry in (newest_first if resolved.kind == "subject" else ())
         )
         if resolved.kind == "subject":
             return _subject_events(
@@ -3175,17 +3555,51 @@ def _subject_events(
     subject = resolved.path or f"subjects/{_name(resolved.identity)}.json"
     kind = _subject_ref(subject).split("/", 1)[0]
     with instance.bind_accepted_projection(coordinate) as projection:
-        accepted = _live_predicates(projection)
-        predicate = (
-            None
-            if request.field is None
-            else _history_field(
-                kind, request.field, accepted, ref=resolved.display, surface=request.surface
+        if resolved.slot_predicate is not None:
+            accepted: frozenset[str] = frozenset()
+            if request.field is not None:
+                subject_resolved = ResolvedRef(
+                    kind="subject",
+                    identity=resolved.identity,
+                    display=_name(resolved.identity),
+                    path=resolved.path,
+                )
+                req_predicate, _ = _resolve_subject_field(
+                    projection,
+                    subject_resolved,
+                    request.field,
+                    ref=resolved.display,
+                    surface=request.surface,
+                )
+                if req_predicate != resolved.slot_predicate:
+                    raise ReadRefusalError(
+                        "cruxible.get.field_unsupported",
+                        f"{resolved.display} already names field {resolved.slot_field!r}; "
+                        f"cannot also narrow to {request.field!r}",
+                        repair=RepairOperation(
+                            operation="cruxible.get",
+                            arguments={"ref": resolved.display, "detail": "history"},
+                        ),
+                        repair_line=(
+                            f"Run {_render_get(request.surface, resolved.display, 'history')} "
+                            "without a conflicting field"
+                        ),
+                        context={"ref": resolved.display, "field": request.field},
+                    )
+            predicate: str | None = resolved.slot_predicate
+        else:
+            accepted = _live_predicates(projection)
+            predicate = (
+                None
+                if request.field is None
+                else _history_field(
+                    kind, request.field, accepted, ref=resolved.display, surface=request.surface
+                )
             )
-        )
         connection = projection.typed.connection
         rows = connection.execute(
-            "SELECT identity, predicate, qualifier, lifecycle FROM claims WHERE subject_path=?"
+            "SELECT identity, predicate, qualifier, lifecycle FROM claims "
+            "INDEXED BY claims_by_subject_predicate WHERE subject_path=?"
             + ("" if predicate is None else " AND predicate=?")
             + " ORDER BY identity",
             (subject,) if predicate is None else (subject, predicate),
@@ -3255,7 +3669,11 @@ def _subject_events(
             history,
             versions[path],
             index,
-            field=short_field_name(lineages[path][0], kind, accepted),
+            field=(
+                resolved.slot_field
+                if resolved.slot_field is not None
+                else short_field_name(lineages[path][0], kind, accepted)
+            ),
             predicate=lineages[path][0],
             qualifier=lineages[path][1],
             contended=index == 0 and contended(path, sequence),
@@ -3436,6 +3854,40 @@ def _incoming(
         else None
     )
     return GetIncoming(claims=claims), truncated, next_cursor
+
+
+def _dependents(
+    instance: PlaybillInstance,
+    coordinate: AcceptedProjectionCoordinate,
+    resolved: ResolvedRef,
+) -> BlastRadius:
+    """Bounded transitive ``based_on`` / ``backing_input`` dependents (Claim, field, or Subject)."""
+
+    prior_digests = history_prior_digests_lookup(instance, coordinate)
+    with instance.bind_accepted_projection(coordinate) as projection:
+        connection = projection.typed.connection
+        if resolved.kind == "claim":
+            result = compute_blast_radius(
+                connection,
+                (BlastRadiusSeed(_name(resolved.identity), "inspected"),),
+                include_empty=True,
+                prior_digests=prior_digests,
+            )
+            assert result is not None
+            return result
+        path = resolved.path or f"subjects/{_name(resolved.identity)}.json"
+        if resolved.slot_predicate is not None:
+            return compute_subject_field_blast_radius(
+                connection,
+                path,
+                resolved.slot_predicate,
+                prior_digests=prior_digests,
+            )
+        return compute_subject_blast_radius(
+            connection,
+            path,
+            prior_digests=prior_digests,
+        )
 
 
 # -- pairs ----------------------------------------------------------------------------
@@ -3777,6 +4229,7 @@ def _proof(
         "contract",
         "capability",
         "runbook",
+        "source",
         "note",
     }:
         with instance.bind_accepted_projection(coordinate) as projection:
@@ -3874,34 +4327,48 @@ def _why(
 # -- entry point ----------------------------------------------------------------------------
 
 
+def _consumed_ledger_path(resolved: ResolvedRef) -> str | None:
+    """Exact Git ledger path for consumption logging (never derives from display/slot refs)."""
+
+    if resolved.kind == "claim":
+        return resolved.path or claim_path(_name(resolved.identity))
+    if resolved.kind == "subject":
+        return resolved.path or f"subjects/{_name(resolved.identity)}.json"
+    if resolved.kind == "claim_type":
+        from cruxible_client.contracts.claim_types import claim_type_path
+
+        return resolved.path or claim_type_path(_name(resolved.identity))
+    if resolved.kind == "query":
+        from cruxible_client.contracts.query.definitions import query_definition_path
+
+        return resolved.path or query_definition_path(_name(resolved.identity))
+    return None
+
+
+@projection_request
 @positioned_read
-def service_playbill_get(
+def service_playbill_get_with_path(
     instance: PlaybillInstance,
     *,
     request: GetRequest,
     access: BodyAccessContext,
     viewer: OperationalViewer | None = None,
     subject_suggestions: bool = True,
-) -> GetResult:
-    """Resolve one reference and answer it at one ``detail`` level.
+) -> tuple[GetResult, str | None]:
+    """Resolve one reference, answer it at ``detail``, and return its ledger consumption path."""
 
-    ``access`` is the reader's body access: Document bodies at the read tier,
-    a restricted CaptureKind's envelope and cited spans only with
-    ``can_read_restricted`` (C14). Claim values are never withheld. ``viewer`` is the
-    authenticated reader: a Line or run card names a runtime arming
-    credential only to that credential or an admin (``None`` sees none).
-    Only the SDK-internal batch reader may disable ``subject_suggestions``;
-    ordinary public get always keeps its nearest-name repair suggestions.
-    """
+    from cruxible_core.service.claims.shorten_payloads import shorten_get_result
 
     if request.ref.startswith("file:"):
         from cruxible_core.service.authoring.doc_writes import read_doc_edits
 
-        return read_doc_edits(instance, request=request, access=access)
+        return read_doc_edits(instance, request=request, access=access), None
     if request.detail == "backlinks":
-        return _get_backlinks(instance, request, access=access)
+        res, path = _get_backlinks_with_path(instance, request, access=access)
+        return (res if request.full_ids else shorten_get_result(res)), path
     if request.detail == "notes":
-        return _get_notes(instance, request, access=access)
+        res, path = _get_notes_with_path(instance, request, access=access)
+        return (res if request.full_ids else shorten_get_result(res)), path
     continuation, at = _history_continuation(instance, request)
     coordinate = resolve_read_coordinate(instance, at)
     evaluation_time = (
@@ -3934,9 +4401,22 @@ def service_playbill_get(
                 context={"ref": resolved.display, "kind": resolved.kind},
             )
         coordinate = head
-    allowed = GET_DETAILS_BY_KIND[resolved.kind]
+    allowed = (
+        _SLOT_DETAILS if resolved.slot_predicate is not None else GET_DETAILS_BY_KIND[resolved.kind]
+    )
     if request.detail not in allowed:
         raise _detail_unsupported(request.detail, request.surface, resolved, allowed)
+    target = (
+        _resolve_slot_single_claim(
+            instance,
+            coordinate,
+            resolved,
+            detail=request.detail,
+            surface=request.surface,
+        )
+        if resolved.slot_predicate is not None and request.detail in {"evidence", "why", "proof"}
+        else resolved
+    )
     card: GetCard | None = None
     fields: dict[str, Any] = {}
     surface = request.surface
@@ -4014,7 +4494,13 @@ def service_playbill_get(
         elif resolved.kind == "runbook":
             from cruxible_core.service.discovery.runbook_reads import runbook_card
 
-            card = runbook_card(instance, coordinate, resolved.identity, render=render)
+            card = runbook_card(
+                instance, coordinate, resolved.identity, render=render, access=access
+            )
+        elif resolved.kind == "source":
+            from cruxible_core.service.discovery.source_reads import source_card
+
+            card = source_card(instance, coordinate, resolved.identity, render=render)
         elif resolved.kind == "note":
             card = _note_card(instance, coordinate, resolved, surface=surface, access=access)
         elif resolved.kind == "capture":
@@ -4069,16 +4555,16 @@ def service_playbill_get(
             fields["live"] = live_view(instance, ("measurement_reviews",))
     elif request.detail == "evidence":
         fields["evidence"] = _claim_evidence(
-            instance, coordinate, resolved, evaluation_time=evaluation_time, access=access
+            instance, coordinate, target, evaluation_time=evaluation_time, access=access
         )
     elif request.detail == "why":
         fields["why"] = _why(
-            instance, coordinate, resolved, evaluation_time=evaluation_time, access=access
+            instance, coordinate, target, evaluation_time=evaluation_time, access=access
         )
         member = (
-            claim_path(_name(resolved.identity))
-            if resolved.kind == "claim"
-            else resolved.path or f"subjects/{_name(resolved.identity)}.json"
+            claim_path(_name(target.identity))
+            if target.kind == "claim"
+            else target.path or f"subjects/{_name(target.identity)}.json"
         )
         accepted_at = _latest_generation(instance, coordinate, member)
         reason = (
@@ -4090,18 +4576,18 @@ def service_playbill_get(
         fields["history"], fields["truncated"], fields["next_cursor"] = _history(
             instance,
             coordinate,
-            resolved,
+            target,
             request=request,
             limit=request.limit or GET_HISTORY_DEFAULT_LIMIT,
             continuation=continuation,
         )
-        if resolved.kind == "procedure" and fields["history"].measurement_reviews:
+        if target.kind == "procedure" and fields["history"].measurement_reviews:
             fields["live"] = live_view(instance, ("history.measurement_reviews",))
     elif request.detail == "runs":
         fields["runs"], fields["truncated"], fields["next_cursor"] = _line_runs(
             instance,
             coordinate,
-            resolved,
+            target,
             request=request,
             limit=request.limit or GET_HISTORY_DEFAULT_LIMIT,
             continuation=continuation,
@@ -4111,16 +4597,18 @@ def service_playbill_get(
         fields["incoming"], fields["truncated"], fields["next_cursor"] = _incoming(
             instance,
             coordinate,
-            resolved,
+            target,
             request=request,
             limit=request.limit or GET_HISTORY_DEFAULT_LIMIT,
             continuation=continuation,
         )
+    elif request.detail == "dependents":
+        fields["dependents"] = _dependents(instance, coordinate, target)
     elif request.detail == "pairs":
         fields["pairs"], fields["truncated"], fields["next_cursor"] = _pairs(
             instance,
             coordinate,
-            resolved,
+            target,
             evaluation_time=evaluation_time,
             request=request,
             limit=request.limit or GET_HISTORY_DEFAULT_LIMIT,
@@ -4130,18 +4618,18 @@ def service_playbill_get(
         fields["proof"] = _proof(
             instance,
             coordinate,
-            resolved,
+            target,
             evaluation_time=evaluation_time,
             access=access,
             viewer=viewer,
         )
-        if resolved.kind == "procedure_run":
+        if target.kind == "procedure_run":
             fields["live"] = live_view(instance, ("proof",))
     else:
         fields["body"] = _body(
             instance,
             coordinate,
-            resolved,
+            target,
             requested=request.range,
             access=access,
             surface=surface,
@@ -4153,22 +4641,55 @@ def service_playbill_get(
         fields["accepted_coordinate"] = ClientCoordinate.model_validate(
             served.model_dump(mode="json")
         )
-    return GetResult(
-        ref=resolved.display,
-        kind=resolved.kind,
+    result = GetResult(
+        ref=target.display,
+        kind=target.kind,
         detail=request.detail,
         coordinate=GetCoordinate(git_oid=served.git_oid[:12], generation=generation),
         evaluation_time=evaluation_time,
         **fields,
     )
+    consumed_path = _consumed_ledger_path(target)
+    if not request.full_ids:
+        result = shorten_get_result(result)
+    return result, consumed_path
 
 
-def _get_backlinks(
+def service_playbill_get(
+    instance: PlaybillInstance,
+    *,
+    request: GetRequest,
+    access: BodyAccessContext,
+    viewer: OperationalViewer | None = None,
+    subject_suggestions: bool = True,
+) -> GetResult:
+    """Resolve one reference and answer it at one ``detail`` level.
+
+    ``access`` is the reader's body access: Document bodies at the read tier,
+    a restricted CaptureKind's envelope and cited spans only with
+    ``can_read_restricted`` (C14). Claim values are never withheld. ``viewer`` is the
+    authenticated reader: a Line or run card names a runtime arming
+    credential only to that credential or an admin (``None`` sees none).
+    Only the SDK-internal batch reader may disable ``subject_suggestions``;
+    ordinary public get always keeps its nearest-name repair suggestions.
+    """
+
+    result, _path = service_playbill_get_with_path(
+        instance,
+        request=request,
+        access=access,
+        viewer=viewer,
+        subject_suggestions=subject_suggestions,
+    )
+    return result
+
+
+def _get_backlinks_with_path(
     instance: PlaybillInstance,
     request: GetRequest,
     *,
     access: BodyAccessContext,
-) -> GetResult:
+) -> tuple[GetResult, str | None]:
     """``detail="backlinks"`` (D-R32): one page of the backlinks read, as a ``get`` answer.
 
     The page is the ``backlinks`` read's own keyset page (and cursor), so it
@@ -4187,9 +4708,12 @@ def _get_backlinks(
         cursor=request.cursor,
         at=request.at,
         surface=request.surface,
+        full_ids=request.full_ids,
     )
     resolved, coordinate = resolve_backlink_target(instance, backlinks_request, access=access)
-    allowed = GET_DETAILS_BY_KIND[resolved.kind]
+    allowed = (
+        _SLOT_DETAILS if resolved.slot_predicate is not None else GET_DETAILS_BY_KIND[resolved.kind]
+    )
     if request.detail not in allowed:
         raise _detail_unsupported(request.detail, request.surface, resolved, allowed)
     page = backlinks_of_resolved(instance, resolved, request=backlinks_request, access=access)
@@ -4198,16 +4722,19 @@ def _get_backlinks(
         fields["accepted_coordinate"] = ClientCoordinate.model_validate(
             AcceptedCoordinate.from_internal(coordinate).model_dump(mode="json")
         )
-    return GetResult(
-        ref=resolved.display,
-        kind=resolved.kind,
-        detail="backlinks",
-        backlinks=GetBacklinks(target=page.target, links=page.links, withheld=page.withheld),
-        truncated=page.truncated,
-        next_cursor=page.next_cursor,
-        coordinate=page.coordinate,
-        evaluation_time=request.evaluation_time or utc_now(),
-        **fields,
+    return (
+        GetResult(
+            ref=resolved.display,
+            kind=resolved.kind,
+            detail="backlinks",
+            backlinks=GetBacklinks(target=page.target, links=page.links, withheld=page.withheld),
+            truncated=page.truncated,
+            next_cursor=page.next_cursor,
+            coordinate=page.coordinate,
+            evaluation_time=request.evaluation_time or utc_now(),
+            **fields,
+        ),
+        _consumed_ledger_path(resolved),
     )
 
 
@@ -4222,12 +4749,12 @@ def _render_section(file: str, section: tuple[str, ...]) -> str:
     return f"cruxible section {shlex.quote(f'{file}#' + '/'.join(section))}"
 
 
-def _get_notes(
+def _get_notes_with_path(
     instance: PlaybillInstance,
     request: GetRequest,
     *,
     access: BodyAccessContext,
-) -> GetResult:
+) -> tuple[GetResult, str | None]:
     """``detail="notes"``: one page of the notes about a Subject, as section pointers.
 
     A page of the note rows of the backlink index for this one Subject, and one
@@ -4248,7 +4775,9 @@ def _get_notes(
         surface=request.surface,
     )
     resolved, coordinate = resolve_backlink_target(instance, notes_request, access=access)
-    allowed = GET_DETAILS_BY_KIND[resolved.kind]
+    allowed = (
+        _SLOT_DETAILS if resolved.slot_predicate is not None else GET_DETAILS_BY_KIND[resolved.kind]
+    )
     if request.detail not in allowed:
         raise _detail_unsupported(request.detail, request.surface, resolved, allowed)
     page = service_subject_notes(
@@ -4262,25 +4791,28 @@ def _get_notes(
         fields["accepted_coordinate"] = ClientCoordinate.model_validate(
             AcceptedCoordinate.from_internal(coordinate).model_dump(mode="json")
         )
-    return GetResult(
-        ref=resolved.display,
-        kind=resolved.kind,
-        detail="notes",
-        notes=GetNotes(
-            target=page.target,
-            notes=page.notes,
-            withheld=page.withheld,
-            next=tuple(
-                _render_section(link.file, link.section)
-                for link in page.notes
-                if link.file is not None and link.section is not None
+    return (
+        GetResult(
+            ref=resolved.display,
+            kind=resolved.kind,
+            detail="notes",
+            notes=GetNotes(
+                target=page.target,
+                notes=page.notes,
+                withheld=page.withheld,
+                next=tuple(
+                    _render_section(link.file, link.section)
+                    for link in page.notes
+                    if link.file is not None and link.section is not None
+                ),
             ),
+            truncated=page.truncated,
+            next_cursor=page.next_cursor,
+            coordinate=page.coordinate,
+            evaluation_time=request.evaluation_time or utc_now(),
+            **fields,
         ),
-        truncated=page.truncated,
-        next_cursor=page.next_cursor,
-        coordinate=page.coordinate,
-        evaluation_time=request.evaluation_time or utc_now(),
-        **fields,
+        _consumed_ledger_path(resolved),
     )
 
 
@@ -4288,4 +4820,5 @@ __all__ = [
     "ResolvedRef",
     "resolve_get_ref",
     "service_playbill_get",
+    "service_playbill_get_with_path",
 ]

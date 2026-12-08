@@ -7,10 +7,11 @@ ENV UV_COMPILE_BYTECODE=1 \
 
 WORKDIR /app
 
-COPY pyproject.toml uv.lock README.md ./
+COPY pyproject.toml uv.lock README.md hatch_build.py ./
 COPY src ./src
 COPY packages/cruxible-client ./packages/cruxible-client
 COPY skills ./skills
+COPY docs/*.md ./docs/
 
 # No --extra server: fastapi/uvicorn are base dependencies, so the default
 # install already carries everything the daemon runs on.

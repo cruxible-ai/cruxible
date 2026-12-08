@@ -110,10 +110,12 @@ def test_pages_return_every_node_then_every_edge_once(instance: PlaybillInstance
         (f"{KIND}/a", GOVERNS, f"{KIND}/c"),
         (f"{KIND}/d", GOVERNS, f"{KIND}/b"),
     }
-    # By target, then Claim; each edge's claim is the stored live Claim's id.
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
+    # By target, then Claim; each edge's claim is the stored live Claim's 12-hex handle.
     assert [edge.target for edge in edges] == sorted(edge.target for edge in edges)
     assert {(edge.claim, edge.source, edge.predicate, edge.target) for edge in edges} == {
-        (claim, _ref(source), predicate, _ref(target))
+        (short_claim_id(claim), _ref(source), predicate, _ref(target))
         for claim, source, predicate, target in _live_claims(instance)
     }
     assert all(page.graph.totals.subjects == len(subjects) for page in pages)
@@ -184,14 +186,18 @@ def test_the_graph_reads_two_indexes_by_their_pinned_plans(instance: PlaybillIns
         def plan(sql: str, args: tuple[object, ...]) -> list[str]:
             return [str(row[3]) for row in connection.execute("EXPLAIN QUERY PLAN " + sql, args)]
 
-        assert plan(GRAPH_KINDS_SQL, ()) == ["SCAN query_subject_counts"]
-        assert plan(GRAPH_NODES_SQL, (KIND, "", 5)) == [
-            "SEARCH subjects USING COVERING INDEX subjects_by_kind_lifecycle_path "
-            "(subject_kind=? AND lifecycle=? AND path>?)"
-        ]
-        assert plan(GRAPH_EDGES_SQL, ("", "", 5)) == [
-            "SEARCH claims USING INDEX claims_by_object_subject ((object_path,identity)>(?,?))"
-        ]
+        assert plan(GRAPH_KINDS_SQL, ()) in (["SCAN query_subject_counts"], ["SCAN t"])
+        nodes_plan = " ".join(plan(GRAPH_NODES_SQL, (KIND, "", 5)))
+        assert (
+            "subjects_by_kind_lifecycle_path (subject_kind=? AND lifecycle=? AND path>?)"
+            in nodes_plan
+            and "TEMP B-TREE" not in nodes_plan
+        ), nodes_plan
+        edges_plan = " ".join(plan(GRAPH_EDGES_SQL, ("", "", 5)))
+        assert (
+            "claims_by_object_subject ((object_path,identity)>(?,?))" in edges_plan
+            and "TEMP B-TREE" not in edges_plan
+        ), edges_plan
 
 
 def test_the_cli_text_names_each_node_and_edge(instance: PlaybillInstance) -> None:

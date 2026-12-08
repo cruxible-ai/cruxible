@@ -9,9 +9,9 @@ environment. The connection the CLI resolved (``--env-file`` /
 child through its environment only: never on its command line, never printed.
 
 ``--check`` type-checks instead of running, with pyright, against the instance's
-world stub cached in the per-user Cruxible directory
-(`cruxible_client.authoring.world_stub_cache`), imported as
-``from world import World``; no pyright configuration is needed.
+schema stub cached in the per-user Cruxible directory
+(`cruxible_client.authoring.world_stub_cache`), written as ``schema.py``; no
+pyright configuration is needed.
 """
 
 from __future__ import annotations
@@ -82,13 +82,31 @@ def child_environment(
             env[_URL_ENV] = str(server_url)
         else:
             env[_SOCKET_ENV] = str(server_socket)
+    from cruxible_client.compatibility import PROBED_VERSION_ENV, encode_probed_version_env
+
+    env.pop(PROBED_VERSION_ENV, None)
+    probed = obj.get("_probed_version")
+    probed_transport = obj.get("_probed_version_transport")
+    if isinstance(probed, Mapping) and probed_transport == (server_url, server_socket):
+        encoded = encode_probed_version_env(
+            probed,
+            server_url=str(server_url) if server_url else None,
+            server_socket=str(server_socket) if server_socket else None,
+        )
+        if encoded is not None:
+            env[PROBED_VERSION_ENV] = encoded
     if obj.get("instance_id"):
         env[_INSTANCE_ENV] = str(obj["instance_id"])
     if obj.get("principal_id"):
         env[PRINCIPAL_ID_ENV] = str(obj["principal_id"])
     if obj.get("no_workspace"):
         env[_NO_WORKSPACE_ENV] = "1"
-    roots = [root for root in _package_roots() if root]
+    roots = list(_package_roots())
+    local_schema_dir = Path.cwd() / ".cruxible"
+    if (local_schema_dir / "schema.py").is_file():
+        resolved_schema_dir = str(local_schema_dir.resolve())
+        if resolved_schema_dir not in roots:
+            roots.append(resolved_schema_dir)
     existing = [item for item in env.get("PYTHONPATH", "").split(os.pathsep) if item]
     merged = roots + [item for item in existing if item not in roots]
     if merged:
@@ -214,7 +232,7 @@ def _check(targets: Sequence[Path], labels: Mapping[str, str], scratch: Path) ->
     "--check",
     is_flag=True,
     default=False,
-    help="Type-check with pyright against the instance's world stub instead of running.",
+    help="Type-check with pyright against the instance's schema stub instead of running.",
 )
 @click.argument("args", nargs=-1, type=click.UNPROCESSED)
 @handle_errors
@@ -236,16 +254,15 @@ def python_cmd(code: str | None, check: bool, args: tuple[str, ...]) -> None:
     cruxible python - <<'PY'
     from cruxible_client import Cruxible
     with Cruxible.connect() as cx:
-        w = cx.world()
+        print(cx.orient())
     PY
 
-    .cruxible/world.pyi types the instance's vocabulary (its kinds, fields and
-    enums) for an editor or pyright: floor delivery keeps it current, and
-    `cruxible stub --out .cruxible/world.pyi` writes it. --check type-checks
+    .cruxible/schema.py types the instance's Subject kinds, fields and enums for
+    an editor or pyright: floor delivery keeps it current, and
+    `cruxible stub --out .cruxible/schema.py` writes it. --check type-checks
     the script (or CODE, or standard input) with pyright against this
-    instance's world stub, cached per instance in the per-user Cruxible
-    directory and refreshed when the vocabulary moves; import it as `from
-    world import World` under TYPE_CHECKING. Needs pyright on PATH.
+    instance's schema stub, cached per instance in the per-user Cruxible
+    directory and refreshed when the vocabulary moves. Needs pyright on PATH.
     """
 
     obj = _root_ctx_obj()

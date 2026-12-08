@@ -555,3 +555,67 @@ def test_a_same_value_revision_is_a_rebind_only_when_it_leaves_a_citation_out() 
 
     assert op(claim("a"), claim("a", "b")) == "set"  # evidence added: reobserved
     assert op(claim("a"), claim("b")) == "rebind"  # a held citation replaced: rebound
+
+
+def test_detailed_review_deduplicates_member_evidence_and_create_deltas(tmp_path: Path) -> None:
+    """E4: detailed ProposalReview avoids echoing law_evidence, proof refs, and create deltas."""
+
+    import json
+
+    from cruxible_client import contracts as client_contracts
+    from cruxible_client.authoring.approval import _checked_review
+    from cruxible_client.contracts.write import WriteRequest
+    from cruxible_core.service.authoring.write_verbs import service_playbill_write
+    from cruxible_core.service.proposals.review import ProposalReview
+    from tests.core_support._write_support import KIND, caller, seed_write_surface
+    from tests.test_floor.test_floor_index import _set
+
+    instance, _owner = seed_write_surface(tmp_path)
+    try:
+        changes = [
+            _set(f"{KIND}/wi-{idx}", "title", f"Work item {idx} with descriptive text")
+            for idx in range(1, 35)
+        ]
+        result = service_playbill_write(
+            instance,
+            request=WriteRequest.model_validate(
+                {"because": "Batch write test", "changes": changes, "accept": "never"}
+            ),
+            caller=caller(),
+        )
+        assert result.proposal is not None
+        proposal_id = result.proposal.proposal_id
+        review = service_review_playbill_proposal(
+            instance,
+            proposal_id=proposal_id,
+            access=BodyAccessContext(principal_id="owner", can_read_body=True),
+            detail=True,
+        )
+        assert isinstance(review, ProposalReview)
+        assert len(review.members) == len(review.candidate.members)
+        for rendered, candidate_member in zip(
+            review.members, review.candidate.members, strict=True
+        ):
+            assert rendered.law_evidence == {
+                "law_evidence_digest": candidate_member.law_evidence_digest
+            }
+            assert rendered.dependency_proof_refs == ()
+            if rendered.base_semantic_artifact is None:
+                assert rendered.semantic_delta == ()
+
+        dumped = review.model_dump(mode="json")
+        # Wire ProposalReview stays strictly valid for SDK approve(reviewed=...).
+        wire_review = client_contracts.ProposalReview.model_validate(dumped)
+        _checked_review(wire_review, proposal_id)
+
+        compact_bytes = len(json.dumps(dumped))
+        members_bytes = len(json.dumps(dumped["members"]))
+        # Previously 1.91 MB total / 1.22 MB in members for 34 create writes.
+        assert compact_bytes < 1_000_000
+        assert members_bytes < 300_000
+
+        # Text rendering still includes expanded fields for newly created members.
+        rendered_text = render_playbill_proposal_review(review)
+        assert "Work item 1 with descriptive text" in rendered_text
+    finally:
+        instance.settled_workspace_advertisement()

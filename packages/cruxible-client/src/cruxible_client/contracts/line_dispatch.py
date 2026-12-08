@@ -7,6 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from cruxible_client.contracts.gate_outcome import GateOutcome
 from cruxible_client.contracts.procedures.results import (
     ProcedureAdmissionRefusal,
     ProcedureNodeRefusal,
@@ -14,6 +15,24 @@ from cruxible_client.contracts.procedures.results import (
 from cruxible_client.contracts.procedures.windows import LineTriggerBinding
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.temporal import ensure_utc
+
+#: Durable obligation lifecycle state for one Line occurrence.
+#:
+#: Outstanding states (``pending``, ``proposal_open``, ``review_required``,
+#: ``failed``) stay visible until closed by verified acceptance (``settled``),
+#: a durable no-change receipt (``no_changes``), an explicitly reviewed
+#: disposition or closed proposal (``reviewed``), or pre-admission closure
+#: (``closed``).
+LineObligationState = Literal[
+    "pending",
+    "proposal_open",
+    "review_required",
+    "failed",
+    "settled",
+    "no_changes",
+    "reviewed",
+    "closed",
+]
 
 
 class LineEvaluateRequest(BaseModel):
@@ -37,6 +56,13 @@ class LineEvaluateRequest(BaseModel):
     dry_run: bool = Field(
         default=False,
         description="Report what the range makes eligible without enqueueing it (read-only).",
+    )
+    backfill: bool = Field(
+        default=False,
+        description=(
+            "Include events and windows at or before the Trigger version's acceptance "
+            "as a bounded explicit backfill (never enabled for automatic listening)."
+        ),
     )
 
     @field_validator("since", "until")
@@ -84,6 +110,10 @@ class LineTriggerOccurrence(BaseModel):
     dispatch_status: Literal["pending", "admitted", "rejected", "superseded", "lapsed"] | None = (
         None
     )
+    obligation_state: LineObligationState | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    proposal_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class LineEvaluateResult(BaseModel):
@@ -124,11 +154,32 @@ class LineDispatchRequest(BaseModel):
             "aims at the Line unchanged."
         ),
     )
+    resolve: bool = Field(
+        default=False,
+        description=(
+            "Explicitly close one failed or review-required obligation as reviewed "
+            "without running it again; requires occurrence_id and resolution_note."
+        ),
+    )
+    resolution_note: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Audit note explaining the reviewed disposition (required with resolve=True).",
+    )
 
     @model_validator(mode="after")
     def _retry_target(self) -> LineDispatchRequest:
+        if self.retry and self.resolve:
+            raise ValueError("retry and resolve cannot both be set")
         if self.retry and self.occurrence_id is None:
             raise ValueError("retry requires one explicit occurrence_id")
+        if self.resolve:
+            if self.occurrence_id is None:
+                raise ValueError("resolve requires one explicit occurrence_id")
+            if self.resolution_note is None or not self.resolution_note.strip():
+                raise ValueError("resolve requires a non-empty resolution_note")
+        elif self.resolution_note is not None:
+            raise ValueError("resolution_note requires resolve=True")
         return self
 
 
@@ -266,6 +317,12 @@ class LineDispatchItem(BaseModel):
     run_id: str | None = None
     detail: str | None = None
     refusal: ProcedureAdmissionRefusal | ProcedureNodeRefusal | None = None
+    obligation_state: LineObligationState | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    proposal_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    written_coordinate: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    gate_outcome: GateOutcome | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class LineDispatchResult(BaseModel):

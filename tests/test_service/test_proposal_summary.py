@@ -383,20 +383,22 @@ def test_admitted_mixed_proposal_preserves_before_after_and_action_counts(tmp_pa
     )
     # The same members in the write outcome's form: a revision shows before -> after,
     # a retirement the value it ends, a new Claim its value.
+    from cruxible_client.contracts.claim_handles import short_claim_id
+
     by_claim = {item.change.claim: item.change for item in summary.changes}
     assert len(by_claim) == 3
-    set_change = by_claim[revised.identity.name]
+    revised_key = short_claim_id(revised.identity.name)
+    retired_key = short_claim_id(retired.identity.name)
+    set_change = by_claim[revised_key]
     before_value = revised.statement.object.value
     after_value = changed.candidate_semantic_artifact["statement"]["object"]["value"]
     assert set_change.op == "set" and set_change.before == before_value
     assert set_change.after == after_value != before_value
-    ended = by_claim[retired.identity.name]
+    ended = by_claim[retired_key]
     assert ended.op == "retire" and ended.after is None
     assert ended.before == retired.statement.object.value
     (added,) = [
-        change
-        for claim, change in by_claim.items()
-        if claim not in {revised.identity.name, retired.identity.name}
+        change for claim, change in by_claim.items() if claim not in {revised_key, retired_key}
     ]
     assert added.op in {"set", "add"} and added.after and added.before is None
     rendered = str(summary)

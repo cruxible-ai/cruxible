@@ -121,8 +121,11 @@ PER_ITEM = {
     # A new row set's subscription index (ruling 2026-11-16 b) writes each new
     # row's set membership, its source head and its source once: two more
     # statements per newly settled item (measured 37); an unchanged run writes
-    # none (tests/test_scale/test_unchanged_run_cost.py).
-    "sql_statements": 38,
+    # none (tests/test_scale/test_unchanged_run_cost.py). File-level backlinks
+    # (`live_file_citations`, 0.7.0) adds one maintained index table row per
+    # newly settled Claim with a file citation (+2 row-delta trigger statements,
+    # measured 39, flat at 12 and 48).
+    "sql_statements": 40,
     "non_acceptance_fsyncs": 0.1,
     "journal_fsyncs": 0,
     # One payload file per body; a shard handle counts only when reopened.
@@ -638,6 +641,12 @@ def _measure_work_per_item(
             claims_many=many,
             claims_dated=many,
         )
+        # Enter steady-state projection eviction during warm-up so small, large,
+        # and after_large each evict one piece rather than straddling the
+        # default 8-generation cutoff between small (seq 7) and large (seq 8).
+        from dataclasses import replace as dataclass_replace
+
+        instance.retention = dataclass_replace(instance.retention, generations=2)
         _create_subjects(instance, settle_support.OWNERS[instance.root], 5 * count)
         world = (instance, root, line)
         _settle(world, 0, count, 0, many=many)

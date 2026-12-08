@@ -366,65 +366,90 @@ def validate_row_references(definition: Any, lookup: Callable[[Any], Any]) -> No
     for node in definition.nodes:
         if not isinstance(node, InboxEgressNode | ClaimsNode):
             continue
-        if isinstance(node, ClaimsNode) and node.expect is not None:
-            # Absence judges only an extract's records: claims typing refuses
-            # expect over Query rows with its own code (claims_enumeration_invalid).
-            continue
-        read, lost = _row_source(node.for_each, producers)
-        if read is None:
-            continue
-        query = lookup(ArtifactIdentity(kind="QueryDefinition", name=read.query.target.name))
-        if query is None or not hasattr(query, "row_bindings"):
-            continue
-        name = query.identity.name
-        columns = query_columns(query)
-        row = None if query.row_contract is None else contract(query.row_contract)
-        column_types = {} if row is None else {n: f.type for n, f in row.fields.items()}
-        rebuilt = None if lost is None else producers.get(rows_alias(node.for_each))
-        declared = set(getattr(getattr(rebuilt, "spec", None), "fields", None) or ())
-        for element, template in _elements(reference_templates(node)):
-            for reference in _item_strings(template):
-                path = reference.split(".")[1:]
-                if lost is not None:
-                    if path and path[0] in ("subject", "bindings") and path[0] not in declared:
-                        raise ItemReferenceUnresolved(
-                            f"{reference} does not resolve: for_each {node.for_each} reaches "
-                            f"the rows of Query {name} through step {lost!r}, which rebuilds "
-                            "them, so its rows no longer carry each row's subject and bindings "
-                            "(only filter and dedupe keep them)",
-                            node_id=node.node_id,
-                            element=element,
-                            repair=f"Iterate the read's rows directly or through filter/dedupe "
-                            f"only, or declare the value as a column of Query {name} and carry "
-                            f"it through step {lost!r}.",
-                        )
+        if isinstance(node, ClaimsNode):
+            from cruxible_client.contracts.procedures.claims import rationale_references
+
+            targets: list[tuple[object, list[tuple[str, object]]]] = []
+            for group in node.target_groups():
+                if group.expect is not None:
+                    # Absence judges only an extract's records: claims typing refuses
+                    # expect over Query rows with its own code (claims_enumeration_invalid).
                     continue
-                if path and path[0] in columns and len(path) > 1:
-                    declared_type = column_types.get(path[0])
-                    problem = (
-                        None
-                        if declared_type is None
-                        else _member_problem(path[0], declared_type, path[1:], contract)
+                prefix = f"groups.{group.name}." if node.is_grouped else ""
+                group_templates: list[tuple[str, object]] = [
+                    (prefix + "for_each", group.for_each),
+                    (prefix + "subject", group.subject),
+                    (prefix + "claims", group.claims),
+                    (
+                        prefix + "rationale",
+                        tuple(
+                            ref
+                            for mapping in group.claims
+                            for ref in rationale_references(mapping.rationale)
+                        ),
+                    ),
+                    (prefix + "where", group.where),
+                ]
+                targets.append((group.for_each, group_templates))
+        else:
+            targets = [(node.for_each, list(reference_templates(node)))]
+
+        for for_each_ref, template_items in targets:
+            read, lost = _row_source(for_each_ref, producers)
+            if read is None:
+                continue
+            query = lookup(ArtifactIdentity(kind="QueryDefinition", name=read.query.target.name))
+            if query is None or not hasattr(query, "row_bindings"):
+                continue
+            name = query.identity.name
+            columns = query_columns(query)
+            row = None if query.row_contract is None else contract(query.row_contract)
+            column_types = {} if row is None else {n: f.type for n, f in row.fields.items()}
+            rebuilt = None if lost is None else producers.get(rows_alias(for_each_ref))
+            declared = set(getattr(getattr(rebuilt, "spec", None), "fields", None) or ())
+            for element, template in _elements(iter(template_items)):
+                for reference in _item_strings(template):
+                    path = reference.split(".")[1:]
+                    if lost is not None:
+                        if path and path[0] in ("subject", "bindings") and path[0] not in declared:
+                            raise ItemReferenceUnresolved(
+                                f"{reference} does not resolve: for_each {for_each_ref} reaches "
+                                f"the rows of Query {name} through step {lost!r}, which rebuilds "
+                                "them, so its rows no longer carry each row's subject and bindings "
+                                "(only filter and dedupe keep them)",
+                                node_id=node.node_id,
+                                element=element,
+                                repair=f"Iterate the read's rows directly or through filter/dedupe "
+                                f"only, or declare the value as a column of Query {name} and carry "
+                                f"it through step {lost!r}.",
+                            )
+                        continue
+                    if path and path[0] in columns and len(path) > 1:
+                        declared_type = column_types.get(path[0])
+                        problem = (
+                            None
+                            if declared_type is None
+                            else _member_problem(path[0], declared_type, path[1:], contract)
+                        )
+                        if problem is not None:
+                            raise ItemReferenceUnresolved(
+                                f"{reference} does not resolve: {problem}",
+                                node_id=node.node_id,
+                                element=element,
+                                repair=f"Read $item.{path[0]} itself, or declare the nested value "
+                                f"as its own column of Query {name}.",
+                            )
+                        continue
+                    if _offers(query, path):
+                        continue
+                    raise ItemReferenceUnresolved(
+                        f"{reference} does not resolve: a row of Query {name} (for_each "
+                        f"{for_each_ref}) offers {_offer_text(query)}",
+                        node_id=node.node_id,
+                        element=element,
+                        repair=f"Read one of those, or declare the value as a column of Query "
+                        f"{name} (a projection field) and read it as $item.<column>.",
                     )
-                    if problem is not None:
-                        raise ItemReferenceUnresolved(
-                            f"{reference} does not resolve: {problem}",
-                            node_id=node.node_id,
-                            element=element,
-                            repair=f"Read $item.{path[0]} itself, or declare the nested value "
-                            f"as its own column of Query {name}.",
-                        )
-                    continue
-                if _offers(query, path):
-                    continue
-                raise ItemReferenceUnresolved(
-                    f"{reference} does not resolve: a row of Query {name} (for_each "
-                    f"{node.for_each}) offers {_offer_text(query)}",
-                    node_id=node.node_id,
-                    element=element,
-                    repair=f"Read one of those, or declare the value as a column of Query "
-                    f"{name} (a projection field) and read it as $item.<column>.",
-                )
 
 
 __all__ = [

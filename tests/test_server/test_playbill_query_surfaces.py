@@ -100,7 +100,7 @@ def test_every_surface_returns_the_same_page(
             ],
         )
         assert invoked.exit_code == 0, invoked.output
-        result = contracts.QueryResultRecord.model_validate(json.loads(invoked.output))
+        result = contracts.QueryResultRecord.model_validate(json.loads(invoked.stdout))
     elif surface == "sdk":
         playbill = Cruxible._from_client(  # type: ignore[arg-type]
             client,
@@ -164,7 +164,7 @@ def test_every_surface_orders_by_last_changed_newest_first(
             ],
         )
         assert invoked.exit_code == 0, invoked.output
-        result = contracts.QueryResultRecord.model_validate(json.loads(invoked.output))
+        result = contracts.QueryResultRecord.model_validate(json.loads(invoked.stdout))
         table = CliRunner().invoke(
             cli,
             ["query", SUBJECT_KIND, "--order-by", "-last_changed", "--select", "status"],

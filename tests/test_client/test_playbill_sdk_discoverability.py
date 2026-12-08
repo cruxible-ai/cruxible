@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 import cruxible_client
-from cruxible_client.authoring import compact_query, sdk, world
+from cruxible_client.authoring import compact_query, sdk
 from cruxible_client.authoring.sdk_types import (
     CaptureRef,
     ClaimRef,
@@ -52,12 +52,6 @@ _SDK_CLASSES: tuple[type, ...] = (
     sdk.KnowledgeCard,
     sdk.ClaimView,
     sdk.ProjectionBlocks,
-    world.World,
-    world.Names,
-    world.KindNamespace,
-    world.WorldSubject,
-    world.WorldClaimType,
-    compact_query.CompactQuery,
     compact_query.QueryResult,
 )
 
@@ -127,7 +121,21 @@ def test_no_sdk_docstring_sends_the_reader_to_a_cut_read_tool() -> None:
 def test_the_package_dir_lists_every_lazily_loaded_name() -> None:
     listed = dir(cruxible_client)
 
-    assert {"Cruxible", "World", "SubjectRef", "CruxibleClient", "__version__"} <= set(listed)
+    assert {
+        "Cruxible",
+        "Subject",
+        "Ref",
+        "Field",
+        "cite",
+        "GateOutcome",
+        "Tx",
+        "CruxibleClient",
+        "advanced",
+        "__version__",
+    } <= set(listed)
+    assert "World" not in set(listed)
+    for removed in ("gate", "GateFunction", "GateSpec", "NeedsReview"):
+        assert removed not in set(listed)
     assert set(cruxible_client.__all__) <= set(listed)
     assert listed == sorted(listed)
     assert "Next:" in (cruxible_client.__dir__.__doc__ or "")
@@ -224,17 +232,22 @@ def test_read_whole_and_the_values_it_reads_are_top_level_names() -> None:
     from cruxible_client.authoring.sdk_types import WholeValueUnavailable
     from cruxible_client.contracts.read_values import ShownObject, TruncatedText
 
-    assert cruxible_client.WholeValueUnavailable is WholeValueUnavailable
-    assert cruxible_client.TruncatedText is TruncatedText
-    assert cruxible_client.ShownObject is ShownObject
+    assert cruxible_client.advanced.WholeValueUnavailable is WholeValueUnavailable
+    assert cruxible_client.advanced.TruncatedText is TruncatedText
+    assert cruxible_client.advanced.ShownObject is ShownObject
     for name in ("WholeValueUnavailable", "TruncatedText", "ShownObject"):
-        assert name in cruxible_client.__all__
+        assert name in cruxible_client.advanced.__all__
 
 
-def test_write_evidence_types_are_top_level_exports() -> None:
-    """Every write-evidence option is importable from top-level ``cruxible_client``."""
+def test_write_evidence_types_are_in_advanced_and_primary_surface_is_clean() -> None:
+    """Low-level write-evidence types live in ``cruxible_client.advanced``; ``cite`` is primary."""
 
     from cruxible_client.contracts import write
+
+    assert "cite" in cruxible_client.__all__
+    assert "Subject" in cruxible_client.__all__
+    assert "World" not in cruxible_client.__all__
+    assert not hasattr(cruxible_client, "World")
 
     names = (
         "CaptureEvidence",
@@ -245,6 +258,212 @@ def test_write_evidence_types_are_top_level_exports() -> None:
         "SelfEvidence",
     )
     for name in names:
-        assert name in cruxible_client.__all__
-        assert name in dir(cruxible_client)
-        assert getattr(cruxible_client, name) is getattr(write, name)
+        assert name in cruxible_client.advanced.__all__
+        assert name in dir(cruxible_client.advanced)
+        assert getattr(cruxible_client.advanced, name) is getattr(write, name)
+
+
+def test_every_top_level_export_resolves_and_automation_builders_lower() -> None:
+    """Every ``__all__`` export loads cleanly, and Contract/Capability builders lower."""
+
+    from cruxible_client import Cruxible
+    from cruxible_client.advanced import CapabilityInput, ContractFieldInput, ContractInput
+    from cruxible_client.contracts.authoring.models import (
+        CapabilityAuthoringPayload,
+        ContractAuthoringPayload,
+        authoring_member_identity,
+    )
+
+    for name in cruxible_client.__all__:
+        assert getattr(cruxible_client, name) is not None
+    for name in cruxible_client.advanced.__all__:
+        assert getattr(cruxible_client.advanced, name) is not None
+
+    pb = object.__new__(Cruxible)
+    draft = sdk.ChangeSetDraft(pb)
+    assert not hasattr(draft, "runbook")
+
+    # Both typed input models and concise keyword forms lower through the shared path.
+    draft.contract(
+        ContractInput(
+            kind="contract",
+            name="demo.req",
+            version=1,
+            fields={"id": ContractFieldInput(type="string", description="Identifier.")},
+        )
+    )
+    draft.contract("demo.res", fields={"ok": "bool"}, description="Result.")
+    draft.capability(
+        CapabilityInput(
+            kind="capability",
+            name="demo.check",
+            version=1,
+            description="Check identifier.",
+            effect="pure",
+            in_="demo.req@1",
+            out="demo.res@1",
+        )
+    )
+    draft.capability(
+        "demo.check",
+        version=2,
+        description="Check identifier v2.",
+        effect="pure",
+        in_="demo.req@1",
+        out="demo.res@1",
+    )
+
+    compiled = draft._compiled()
+    identities = {authoring_member_identity(m) for m in compiled.payload.members}
+    assert identities == {
+        "Contract:demo.req/v1",
+        "Contract:demo.res/v1",
+        "Capability:demo.check/v1",
+        "Capability:demo.check/v2",
+    }
+    assert any(isinstance(m, ContractAuthoringPayload) for m in compiled.payload.members)
+    assert any(isinstance(m, CapabilityAuthoringPayload) for m in compiled.payload.members)
+
+    with pytest.raises(TypeError, match="requires fields="):
+        sdk.ChangeSetDraft(pb).contract("demo.missing")  # type: ignore[call-overload]
+    with pytest.raises(TypeError, match="requires description="):
+        sdk.ChangeSetDraft(pb).capability("demo.missing")  # type: ignore[call-overload]
+
+
+def test_changeset_draft_exported_from_advanced_and_merges_purely() -> None:
+    """``ChangeSetDraft`` is exported from ``cruxible_client.advanced`` and ``.merge()`` is pure."""
+
+    from cruxible_client import Cruxible
+    from cruxible_client.advanced import ChangeSetDraft
+    from cruxible_client.contracts import AcceptedCoordinate
+    from cruxible_client.contracts.authoring.models import authoring_member_identity
+
+    assert ChangeSetDraft is sdk.ChangeSetDraft
+    assert "ChangeSetDraft" in cruxible_client.advanced.__all__
+
+    coord_a = AcceptedCoordinate(
+        git_oid="a" * 40,
+        semantic_root="sha256:" + "1" * 64,
+        generation_root="sha256:" + "2" * 64,
+        compiler_digest="sha256:" + "3" * 64,
+    )
+    coord_b = AcceptedCoordinate(
+        git_oid="b" * 40,
+        semantic_root="sha256:" + "4" * 64,
+        generation_root="sha256:" + "5" * 64,
+        compiler_digest="sha256:" + "6" * 64,
+    )
+
+    def _stub_cx(instance_id: str, coord: AcceptedCoordinate | None) -> Cruxible:
+        pb = object.__new__(Cruxible)
+        pb._instance_id = instance_id
+        pb._coordinate = coord
+        return pb
+
+    cx_a = _stub_cx("inst_1", coord_a)
+    d1 = ChangeSetDraft(cx_a, rationale="Add request contract")
+    d1.contract("demo.req", fields={"id": "string"}, description="Req.")
+    d1._keys["demo.item"] = ["demo.item.code"]
+
+    d2 = ChangeSetDraft(cx_a, rationale="Add response contract")
+    d2.contract("demo.req", fields={"id": "string"}, description="Req.")  # identical shared member
+    d2.contract("demo.res", fields={"ok": "bool"}, description="Res.")
+    d2._keys["demo.item"] = ["demo.item.code", "demo.item.region"]
+
+    d3 = ChangeSetDraft(cx_a)
+    d3.capability(
+        "demo.check",
+        description="Check.",
+        effect="pure",
+        in_="demo.req@1",
+        out="demo.res@1",
+    )
+
+    merged = d1.merge(d2, d3)
+
+    # Pure / non-mutating: originals keep their original member counts, keys, and rationales.
+    assert len(d1._members) == 1
+    assert len(d2._members) == 2
+    assert len(d3._members) == 1
+    assert d1._keys == {"demo.item": ["demo.item.code"]}
+    assert d1.rationale == "Add request contract"
+
+    # Merged combines all unique members, merges _keys in order, and joins distinct rationales.
+    identities = {authoring_member_identity(m) for m in merged._compiled().payload.members}
+    assert identities == {
+        "Contract:demo.req/v1",
+        "Contract:demo.res/v1",
+        "Capability:demo.check/v1",
+    }
+    assert merged._keys == {"demo.item": ["demo.item.code", "demo.item.region"]}
+    assert merged.rationale == "Add request contract; Add response contract"
+
+    # Explicit rationale override works and mutating merged does not affect inputs.
+    overridden = d1.merge(d2, rationale="Combined release")
+    assert overridden.rationale == "Combined release"
+    overridden.contract("demo.extra", fields={"x": "int"}, description="Extra.")
+    assert len(d1._members) == 1 and len(d2._members) == 2
+
+    # Conflicting member payloads for the same semantic identity raise ValueError.
+    conflict = ChangeSetDraft(cx_a)
+    conflict.contract("demo.req", fields={"id": "int"}, description="Different.")
+    with pytest.raises(ValueError, match="conflicting members for 'Contract:demo.req/v1'"):
+        d1.merge(conflict)
+
+    # Non-ChangeSetDraft arguments raise TypeError.
+    with pytest.raises(TypeError, match="ChangeSetDraft"):
+        d1.merge("not-a-draft")  # type: ignore[arg-type]
+
+    # Different instance or base coordinate raises ValueError.
+    other_instance = ChangeSetDraft(_stub_cx("inst_2", coord_a))
+    with pytest.raises(ValueError, match="different instances"):
+        d1.merge(other_instance)
+
+    other_coord = ChangeSetDraft(_stub_cx("inst_1", coord_b))
+    with pytest.raises(ValueError, match="different base coordinates"):
+        d1.merge(other_coord)
+
+    # Identical payloads union compatible reference_expectations in both merge orders.
+    from cruxible_client.contracts.authoring.models import AuthoringReferenceExpectation
+
+    exp_a = AuthoringReferenceExpectation(
+        payload_path="members[0].claim_type",
+        artifact_kind="ClaimType",
+        address="demo.item.code",
+        minted_coordinate=coord_a,
+    )
+    exp_b = AuthoringReferenceExpectation(
+        payload_path="members[0].claim_type",
+        artifact_kind="ClaimType",
+        address="demo.item.code",
+        minted_coordinate=coord_b,
+    )
+    bare = ChangeSetDraft(cx_a)
+    bare.contract("demo.shared", fields={"id": "string"}, description="Shared.")
+    pinned = ChangeSetDraft(cx_a)
+    pinned.contract("demo.shared", fields={"id": "string"}, description="Shared.")
+    pinned._members[0] = type(pinned._members[0])(
+        payload=pinned._members[0].payload,
+        expectations=(exp_a,),
+        source_map=pinned._members[0].source_map,
+        decisions=dict(pinned._members[0].decisions),
+        procedure_spec=pinned._members[0].procedure_spec,
+    )
+    forward = bare.merge(pinned)
+    reverse = pinned.merge(bare)
+    assert forward._members[0].expectations == (exp_a,)
+    assert reverse._members[0].expectations == (exp_a,)
+    assert bare._members[0].expectations == ()
+
+    # Conflicting reference_expectations for the same reference raise ValueError.
+    pinned_conflict = ChangeSetDraft(cx_a)
+    pinned_conflict.contract("demo.shared", fields={"id": "string"}, description="Shared.")
+    pinned_conflict._members[0] = type(pinned_conflict._members[0])(
+        payload=pinned_conflict._members[0].payload,
+        expectations=(exp_b,),
+        source_map=pinned_conflict._members[0].source_map,
+        decisions=dict(pinned_conflict._members[0].decisions),
+        procedure_spec=pinned_conflict._members[0].procedure_spec,
+    )
+    with pytest.raises(ValueError, match="conflicting reference expectations"):
+        pinned.merge(pinned_conflict)

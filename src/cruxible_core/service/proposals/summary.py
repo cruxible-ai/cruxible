@@ -18,6 +18,7 @@ from contextlib import closing
 from functools import partial
 from typing import Any
 
+from cruxible_client.contracts.blast_radius import BlastRadius
 from cruxible_client.contracts.candidates import CandidateRecord
 from cruxible_client.contracts.capture_reads import BodyRestricted
 from cruxible_client.contracts.cas_contracts import BodyAccessContext
@@ -27,9 +28,12 @@ from cruxible_client.contracts.primitives import canonical_json
 from cruxible_client.contracts.proposal_summary import (
     REVIEW_CHANGE_COUNTS_MAX,
     REVIEW_CHANGES_PAGE,
+    REVIEW_CHANGES_PAGE_MAX,
     REVIEW_DEFINITIONS_PAGE,
     ProposalReviewSummary,
+    ReviewChange,
     ReviewChangeCount,
+    ReviewCitation,
     ReviewDefinition,
     ReviewSummaryCounts,
     ReviewSummaryGroup,
@@ -212,6 +216,10 @@ def _columns(before: dict[str, Any] | None, after: dict[str, Any] | None) -> dic
     }
 
 
+#: Schema version for cached blast-radius target classification in ``review_builds.metadata``.
+_BLAST_RADIUS_CACHE_VERSION = 2
+
+
 def _build(
     connection: sqlite3.Connection,
     instance: PlaybillInstance,
@@ -235,14 +243,27 @@ def _build(
     # was extracted from a restricted kind without rereading any member.
     cited: set[str] = set()
     definitions: set[str] = set()
+    blast_radius_targets: list[dict[str, Any]] = []
+    created_subjects: set[str] = {
+        member.path
+        for member in candidate.members
+        if member.artifact_kind == "subject" and member.disposition == "create"
+    }
     evidence = {item.path: item for item in candidate.law_evidence}
     # The reviewer's view, from the same members: value changes and definitions.
     change_rows: list[tuple[tuple[str, ...], dict[str, Any]]] = []
     change_counts: dict[tuple[str, str, str], int] = {}
     definition_rows: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-    cardinality = claim_type_cardinality(
-        lambda path: instance.proposal_blobs(tree_oid, (path,), proposal_id=proposal_id).get(path)
-    )
+    _candidate_blobs: dict[str, bytes | None] = {}
+
+    def read_candidate(path: str) -> bytes | None:
+        if path not in _candidate_blobs:
+            _candidate_blobs[path] = instance.proposal_blobs(
+                tree_oid, (path,), proposal_id=proposal_id
+            ).get(path)
+        return _candidate_blobs[path]
+
+    cardinality = claim_type_cardinality(read_candidate)
 
     def read_claims(paths: tuple[str, ...]) -> Mapping[str, bytes]:
         # The Claims a member's based_on pins name, in the candidate's tree.
@@ -327,6 +348,23 @@ def _build(
                     base_oid=base_oid,
                     read_claims=read_claims,
                 )
+                from cruxible_core.service.discovery.blast_radius import (
+                    proposal_member_blast_radius_target,
+                )
+
+                br_target = proposal_member_blast_radius_target(
+                    path=member.path,
+                    disposition=member.disposition,
+                    old=old,
+                    new=new,
+                    op=op,
+                    cardinality=cardinality,
+                )
+                if br_target is not None and not (
+                    br_target.get("kind") == "slot"
+                    and br_target.get("subject_path") in created_subjects
+                ):
+                    blast_radius_targets.append(br_target)
             elif member.artifact_kind == "subject" and member.disposition != "replace":
                 row_key, row_kind, row_field, op, row = subject_change_row(
                     path=member.path, disposition=member.disposition
@@ -362,6 +400,7 @@ def _build(
                             and new is not None
                             else None
                         ),
+                        read_candidate=read_candidate,
                     )
                 )
             if row is not None:
@@ -477,6 +516,13 @@ def _build(
         "INSERT INTO review_definitions VALUES (?,?,?)",
         [(digest, position, _json(row)) for position, (_, row) in enumerate(definition_rows)],
     )
+    from cruxible_core.service.discovery.blast_radius import (
+        resolve_proposal_slot_targets_at_head,
+    )
+
+    resolved_at_oid, resolved_blast_targets, slots_truncated = (
+        resolve_proposal_slot_targets_at_head(instance, blast_radius_targets)
+    )
     connection.execute(
         "INSERT INTO review_builds VALUES (?,?,?,?,?)",
         (
@@ -491,12 +537,68 @@ def _build(
                     "prior_refusal_member_count": prior_refusal_member_count,
                     "cited_captures": sorted(cited),
                     "guided_definitions": sorted(definitions),
+                    "blast_radius_version": _BLAST_RADIUS_CACHE_VERSION,
+                    "blast_radius_targets": blast_radius_targets,
+                    "blast_radius_resolved_at": resolved_at_oid,
+                    "blast_radius_resolved": resolved_blast_targets,
+                    "blast_radius_slots_truncated": slots_truncated,
                     "change_count": len(change_rows),
                     "definition_count": len(definition_rows),
                 }
             ),
         ),
     )
+
+
+def _fallback_blast_radius_targets(
+    instance: PlaybillInstance,
+    candidate: CandidateRecord,
+    base_oid: str,
+    tree_oid: str,
+    proposal_id: str,
+) -> list[dict[str, Any]]:
+    """Derive blast-radius targets for cached review_builds predating blast_radius_targets."""
+
+    from cruxible_core.service.discovery.blast_radius import proposal_member_blast_radius_target
+
+    created_subjects = {
+        member.path
+        for member in candidate.members
+        if member.artifact_kind == "subject" and member.disposition == "create"
+    }
+    _candidate_blobs: dict[str, bytes | None] = {}
+
+    def read_candidate(path: str) -> bytes | None:
+        if path not in _candidate_blobs:
+            _candidate_blobs[path] = instance.proposal_blobs(
+                tree_oid, (path,), proposal_id=proposal_id
+            ).get(path)
+        return _candidate_blobs[path]
+
+    cardinality = claim_type_cardinality(read_candidate)
+    targets: list[dict[str, Any]] = []
+    claim_members = [m for m in candidate.members if m.artifact_kind == "claim"]
+    for start in range(0, len(claim_members), BATCH_SIZE):
+        batch = claim_members[start : start + BATCH_SIZE]
+        paths = tuple(member.path for member in batch)
+        base = instance.blobs_at(base_oid, paths)
+        proposed = instance.proposal_blobs(tree_oid, paths, proposal_id=proposal_id)
+        for member in batch:
+            old = json.loads(base[member.path]) if member.path in base else None
+            new = json.loads(proposed[member.path]) if member.path in proposed else None
+            target = proposal_member_blast_radius_target(
+                path=member.path,
+                disposition=member.disposition,
+                old=old,
+                new=new,
+                op=None,
+                cardinality=cardinality,
+            )
+            if target is not None and not (
+                target.get("kind") == "slot" and target.get("subject_path") in created_subjects
+            ):
+                targets.append(target)
+    return targets
 
 
 def _rows(
@@ -548,17 +650,24 @@ def service_review_summary(
     findings_after: str | None = None,
     access: BodyAccessContext | None = None,
     changes_from: int = 0,
+    changes_limit: int = REVIEW_CHANGES_PAGE,
     definitions_from: int = 0,
     groups: bool = True,
+    include_changes: bool = True,
+    include_blast_radius: bool = True,
 ) -> ProposalReviewSummary:
     """Read bounded groups/rows; ``access`` decides restricted-derived values (C14).
 
     The reviewer's view pages by position: ``changes_from`` and
     ``definitions_from`` (the previous page's ``changes_next`` and
     ``definitions_next``). ``groups=False`` leaves out the grouped rows; any
-    group or row cursor asks for them. Cold reconstruction is atomic and
-    candidate-local; a page reads its own rows and the text its shown changes
-    cite (one body read per cited Capture body), never the instance."""
+    group or row cursor asks for them. ``include_changes=False`` omits the
+    ``changes`` page unless ``changes_from > 0`` while preserving ``change_count``,
+    ``changes_next`` and ``change_counts``. ``include_blast_radius=False`` keeps
+    only ``blast_radius`` summary counts without its root/dependent lists. Cold
+    reconstruction is atomic and candidate-local; a page reads its own rows and
+    the text its shown changes cite (one body read per cited Capture body), never
+    the instance."""
     evidence = instance.proposal_evidence()
     admission = evidence.read_admission(proposal_id)
     evaluation = evidence.read_evaluation(admission.proposal_id)
@@ -572,6 +681,7 @@ def service_review_summary(
     cache_key = f"{digest};{admission.proposal_id}"
     limit = max(1, min(limit, MAX_ROWS))
     groups_limit = max(1, min(groups_limit, MAX_GROUPS))
+    changes_limit = max(1, min(changes_limit, REVIEW_CHANGES_PAGE_MAX))
     if group is not None and after is not None:
         raise ProposalIntegrityError("Choose group paging or row paging, using the returned cursor")
     if rows_after is not None and group is None:
@@ -685,11 +795,16 @@ def service_review_summary(
             raise ProposalIntegrityError(
                 "changes_from and definitions_from are positions: 0 or a page's *_next"
             )
-        change_records = connection.execute(
-            "SELECT position,data FROM review_changes WHERE candidate=? AND position>=? "
-            "ORDER BY position LIMIT ?",
-            (cache_key, changes_from, REVIEW_CHANGES_PAGE + 1),
-        ).fetchall()
+        want_changes = include_changes or changes_from > 0
+        change_records = (
+            connection.execute(
+                "SELECT position,data FROM review_changes WHERE candidate=? AND position>=? "
+                "ORDER BY position LIMIT ?",
+                (cache_key, changes_from, changes_limit + 1),
+            ).fetchall()
+            if want_changes
+            else []
+        )
         definition_records = connection.execute(
             "SELECT position,data FROM review_definitions WHERE candidate=? AND position>=? "
             "ORDER BY position LIMIT ?",
@@ -707,6 +822,76 @@ def service_review_summary(
             if admission.originating_line is None
             else admission.originating_line.identity.qualified,
         )
+        blast_version = metadata.pop("blast_radius_version", None)
+        blast_targets = metadata.pop("blast_radius_targets", None)
+        resolved_at = metadata.pop("blast_radius_resolved_at", None)
+        resolved_targets = metadata.pop("blast_radius_resolved", None)
+        slots_truncated = bool(metadata.pop("blast_radius_slots_truncated", False))
+        from cruxible_core.service.discovery.blast_radius import (
+            proposal_blast_radius,
+            proposal_blast_radius_with_slot_snapshot,
+        )
+
+        blast_radius = None
+        if (
+            blast_version != _BLAST_RADIUS_CACHE_VERSION
+            or blast_targets is None
+            or resolved_targets is None
+        ):
+            if hasattr(evidence, "read_candidate"):
+                raw_targets = _fallback_blast_radius_targets(
+                    instance,
+                    evidence.read_candidate(digest),
+                    evaluation.evaluated_base_oid,
+                    evaluation.evaluated_tree_oid,
+                    admission.proposal_id,
+                )
+                blast_radius, new_at, new_resolved, new_truncated = (
+                    proposal_blast_radius_with_slot_snapshot(instance, raw_targets)
+                )
+                persisted = json.loads(built[3])
+                persisted["blast_radius_version"] = _BLAST_RADIUS_CACHE_VERSION
+                persisted["blast_radius_targets"] = raw_targets
+                persisted["blast_radius_resolved_at"] = new_at
+                persisted["blast_radius_resolved"] = new_resolved
+                persisted["blast_radius_slots_truncated"] = new_truncated
+                with connection:
+                    connection.execute(
+                        "UPDATE review_builds SET metadata=? WHERE candidate=?",
+                        (_json(persisted), cache_key),
+                    )
+            elif blast_targets:
+                blast_radius = proposal_blast_radius(instance, blast_targets)
+        elif blast_targets:
+            has_slots = any(
+                isinstance(item, Mapping) and item.get("kind") == "slot" for item in blast_targets
+            )
+            if has_slots:
+                current_head = instance.accepted_coordinate()
+                if resolved_at == current_head.git_oid and resolved_targets is not None:
+                    blast_radius = proposal_blast_radius(
+                        instance,
+                        resolved_targets,
+                        head=current_head,
+                        pre_truncated=slots_truncated,
+                    )
+                else:
+                    blast_radius, new_at, new_resolved, new_truncated = (
+                        proposal_blast_radius_with_slot_snapshot(
+                            instance, blast_targets, head=current_head
+                        )
+                    )
+                    persisted = json.loads(built[3])
+                    persisted["blast_radius_resolved_at"] = new_at
+                    persisted["blast_radius_resolved"] = new_resolved
+                    persisted["blast_radius_slots_truncated"] = new_truncated
+                    with connection:
+                        connection.execute(
+                            "UPDATE review_builds SET metadata=? WHERE candidate=?",
+                            (_json(persisted), cache_key),
+                        )
+            else:
+                blast_radius = proposal_blast_radius(instance, blast_targets)
         findings_key = _after(findings_after, cache_key, "findings", -1)
         if not isinstance(findings_key, int):
             raise ProposalIntegrityError("Invalid findings cursor; use findings_next_cursor")
@@ -715,6 +900,20 @@ def service_review_summary(
             "AND position>? ORDER BY position LIMIT ?",
             (cache_key, findings_key, MAX_FINDINGS + 1),
         ).fetchall()
+        from cruxible_core.service.claims.shorten_payloads import shorten_blast_radius
+
+        if blast_radius is not None:
+            if include_blast_radius:
+                blast_radius = shorten_blast_radius(blast_radius)
+            else:
+                blast_radius = BlastRadius(
+                    direct_count=blast_radius.direct_count,
+                    transitive_count=blast_radius.transitive_count,
+                    affected_subject_count=blast_radius.affected_subject_count,
+                    max_depth_reached=blast_radius.max_depth_reached,
+                    truncated=blast_radius.truncated,
+                    truncated_reason=blast_radius.truncated_reason,
+                )
         summary = ProposalReviewSummary(
             proposal_id=admission.proposal_id,
             candidate_digest=digest,
@@ -737,6 +936,7 @@ def service_review_summary(
                 else None
             ),
             guidance=guidance,
+            blast_radius=blast_radius,
             groups=tuple(result),
             group_count=built[1],
             next_cursor=(
@@ -746,9 +946,9 @@ def service_review_summary(
             ),
             change_count=change_count,
             changes_next=(
-                change_records[REVIEW_CHANGES_PAGE][0]
-                if len(change_records) > REVIEW_CHANGES_PAGE
-                else None
+                (change_records[changes_limit][0] if len(change_records) > changes_limit else None)
+                if want_changes
+                else (0 if change_count > 0 else None)
             ),
             change_counts=tuple(
                 ReviewChangeCount(subject_kind=kind, field=field or None, op=op, count=count)
@@ -771,7 +971,7 @@ def service_review_summary(
         instance,
         summary,
         admission,
-        [json.loads(data) for _, data in change_records[:REVIEW_CHANGES_PAGE]],
+        [json.loads(data) for _, data in change_records[:changes_limit]],
         access,
     )
 
@@ -807,13 +1007,102 @@ def _with_changes(
         access or BodyAccessContext(principal_id="anonymous"),
         withheld=withheld,
     )
+    built_changes = [
+        review_change(row, cited=cited, reason=reason, withheld=withheld) for row in rows
+    ]
+    hoisted_changes, citation_pool, text_pool = _hoist_repeated_citations(built_changes)
     return summary.model_copy(
         update={
-            "changes": tuple(
-                review_change(row, cited=cited, reason=reason, withheld=withheld) for row in rows
-            )
+            "changes": hoisted_changes,
+            "citations": citation_pool,
+            "cited_texts": text_pool,
         }
     )
+
+
+_MIN_HOIST_TEXT_LEN = 40
+
+
+def _hoist_repeated_citations(
+    changes: list[ReviewChange],
+) -> tuple[tuple[ReviewChange, ...], dict[str, ReviewCitation], dict[str, str]]:
+    """Hoist repeated ``ReviewCitation`` entries and repeated excerpt texts on one page.
+
+    1. When identical ``ReviewCitation`` objects (including ``capture``) appear 2+ times
+       on the page, hoist them into ``citations`` and replace that change's citations
+       with ``citation_refs`` in original order.
+    2. When distinct Captures (for example sibling workspace-file Claims with distinct
+       ``CAP-`` handles) share an identical ``text`` excerpt (>= 40 chars) 2+ times
+       across the serialized ``ReviewCitation`` objects on the page, hoist that text
+       into ``cited_texts`` and point ``text_ref`` at it while keeping every Claim's
+       own ``capture`` handle, ``source``, ``section``, and ``origin`` intact.
+    """
+
+    key_counts: dict[str, int] = {}
+    per_change: list[list[tuple[str, ReviewCitation]]] = []
+    for item in changes:
+        entries: list[tuple[str, ReviewCitation]] = []
+        for citation in item.citations:
+            key = canonical_json(citation.model_dump(mode="json"))
+            key_counts[key] = key_counts.get(key, 0) + 1
+            entries.append((key, citation))
+        per_change.append(entries)
+
+    repeated = {key for key, count in key_counts.items() if count >= 2}
+    pool: dict[str, ReviewCitation] = {}
+    key_to_ref: dict[str, str] = {}
+    if repeated:
+        step1: list[ReviewChange] = []
+        for item, entries in zip(changes, per_change, strict=True):
+            if not any(key in repeated for key, _ in entries):
+                step1.append(item)
+                continue
+            refs: list[str] = []
+            for key, citation in entries:
+                ref = key_to_ref.get(key)
+                if ref is None:
+                    ref = f"c{len(pool) + 1}"
+                    key_to_ref[key] = ref
+                    pool[ref] = citation
+                refs.append(ref)
+            step1.append(item.model_copy(update={"citations": (), "citation_refs": tuple(refs)}))
+    else:
+        step1 = list(changes)
+
+    text_counts: dict[str, int] = {}
+    for citation in pool.values():
+        if citation.text is not None and len(citation.text) >= _MIN_HOIST_TEXT_LEN:
+            text_counts[citation.text] = text_counts.get(citation.text, 0) + 1
+    for item in step1:
+        for citation in item.citations:
+            if citation.text is not None and len(citation.text) >= _MIN_HOIST_TEXT_LEN:
+                text_counts[citation.text] = text_counts.get(citation.text, 0) + 1
+
+    repeated_texts = {text for text, count in text_counts.items() if count >= 2}
+    if not repeated_texts:
+        return tuple(step1), pool, {}
+
+    text_pool: dict[str, str] = {}
+    text_to_ref: dict[str, str] = {}
+
+    def _dedup_text(citation: ReviewCitation) -> ReviewCitation:
+        if citation.text is None or citation.text not in repeated_texts:
+            return citation
+        ref = text_to_ref.get(citation.text)
+        if ref is None:
+            ref = f"t{len(text_pool) + 1}"
+            text_to_ref[citation.text] = ref
+            text_pool[ref] = citation.text
+        return citation.model_copy(update={"text": None, "text_ref": ref})
+
+    pool = {ref: _dedup_text(cit) for ref, cit in pool.items()}
+    final_changes = tuple(
+        item.model_copy(update={"citations": tuple(_dedup_text(c) for c in item.citations)})
+        if item.citations and any(c.text in repeated_texts for c in item.citations)
+        else item
+        for item in step1
+    )
+    return final_changes, pool, text_pool
 
 
 def withhold_summary_values(

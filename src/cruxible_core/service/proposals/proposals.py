@@ -372,7 +372,11 @@ def service_playbill_proposal_status(
         evidence.read_admission(resolved)
     if "missing_evaluation" not in missing:
         evaluation = evidence.read_evaluation(resolved)
-        if evaluation.candidate_digest is not None and "missing_candidate" not in missing:
+        if (
+            evaluation.candidate_digest is not None
+            and "missing_candidate" not in missing
+            and evidence.read_closed_locator(evaluation.candidate_digest) is None
+        ):
             evidence.read_candidate(evaluation.candidate_digest)
     if entry.withdrawal_present:
         evidence.read_withdrawal(resolved)
@@ -445,7 +449,10 @@ def _proposal_entries(
         # A selected status is an evidence read, not an inventory-only answer.
         evidence.read_admission(proposal_id)
         evaluation = evidence.read_evaluation(proposal_id)
-        if evaluation.candidate_digest is not None:
+        if (
+            evaluation.candidate_digest is not None
+            and evidence.read_closed_locator(evaluation.candidate_digest) is None
+        ):
             evidence.read_candidate(evaluation.candidate_digest)
         evidence.read_withdrawal(proposal_id)
     with _bound_inventory(instance, coordinate) as bound:
@@ -1289,15 +1296,25 @@ def service_resolve_playbill_proposal_selector(
     raise ProposalNotFoundError(selector)
 
 
-def _proposal_result(instance: PlaybillInstance, proposal_id: str) -> ProposalResult:
+def _proposal_result(
+    instance: PlaybillInstance,
+    proposal_id: str,
+    *,
+    allow_closed_candidate: bool = False,
+) -> ProposalResult:
     evidence = instance.proposal_evidence()
     admission = evidence.read_admission(proposal_id)
     evaluation = evidence.read_evaluation(admission.proposal_id)
-    candidate = (
-        None
-        if evaluation.candidate_digest is None
-        else evidence.read_candidate(evaluation.candidate_digest)
-    )
+    if evaluation.candidate_digest is None:
+        return ProposalResult(admission=admission, evaluation=evaluation, candidate=None)
+    if (
+        allow_closed_candidate
+        and evidence.read_closed_locator(evaluation.candidate_digest) is not None
+    ):
+        return ProposalResult.model_construct(
+            admission=admission, evaluation=evaluation, candidate=None
+        )
+    candidate = evidence.read_candidate(evaluation.candidate_digest)
     return ProposalResult(admission=admission, evaluation=evaluation, candidate=candidate)
 
 
@@ -1329,7 +1346,7 @@ def service_readmit_playbill_proposal(
 def _readmit(
     instance: PlaybillInstance, mode: ChangeMode, *, proposal_id: str, actor_id: str
 ) -> PlaybillProposalReadmitResultV1:
-    source = _proposal_result(instance, proposal_id)
+    source = _proposal_result(instance, proposal_id, allow_closed_candidate=True)
     if source.admission.actor_id != actor_id:
         raise ProposalReadmitNotAuthor(proposal_id, author=source.admission.actor_id)
     from cruxible_core.service.proposals.recompile import recompiled_successor
@@ -1411,7 +1428,7 @@ def _readmit(
             source_proposal_id=proposal_id, coordinate=recompiled.coordinate
         )
         if recompiled.proposal is None:
-            return PlaybillProposalReadmitResultV1(
+            result = PlaybillProposalReadmitResultV1(
                 status="already_live",
                 source_proposal_id=proposal_id,
                 operation_digest=link.operation_digest,
@@ -1419,29 +1436,54 @@ def _readmit(
                 accepted_coordinate=recompiled.coordinate,
                 reobservations_refused=recompiled.reobservations_refused,
             )
-        return PlaybillProposalReadmitResultV1(
-            source_proposal_id=proposal_id,
-            operation_digest=link.operation_digest,
-            proposal=ProposalInspection(
-                status="would_propose" if mode.previewing else "admitted",
-                proposal=recompiled.proposal,
-                accepted_coordinate=recompiled.coordinate,
-            ),
-            reobservations_refused=recompiled.reobservations_refused,
-        )
-    if exact_bytes_cannot_rebase(source):
+        else:
+            result = PlaybillProposalReadmitResultV1(
+                source_proposal_id=proposal_id,
+                operation_digest=link.operation_digest,
+                proposal=ProposalInspection(
+                    status="would_propose" if mode.previewing else "admitted",
+                    proposal=recompiled.proposal,
+                    accepted_coordinate=recompiled.coordinate,
+                ),
+                reobservations_refused=recompiled.reobservations_refused,
+            )
+    elif exact_bytes_cannot_rebase(source):
         raise requires_resubmission(source, instance)
-    if landing and not mode.previewing:
+    elif landing and not mode.previewing:
         landed = land_exact_bytes(instance, source, mode=mode, triggered_by=actor_id)
         assert isinstance(landed, ProposalResult)
         link = landed.admission.readmits
         assert link is not None
-        return PlaybillProposalReadmitResultV1(
+        result = PlaybillProposalReadmitResultV1(
             source_proposal_id=proposal_id,
             operation_digest=link.operation_digest,
             proposal=ProposalInspection(proposal=landed, accepted_coordinate=link.coordinate),
         )
-    return _readmit_exact_bytes(instance, mode, source, proposal_id=proposal_id, actor_id=actor_id)
+    else:
+        result = _readmit_exact_bytes(
+            instance, mode, source, proposal_id=proposal_id, actor_id=actor_id
+        )
+    if not mode.previewing:
+        from cruxible_core.service.procedures.line_dispatch import reconcile_proposal_obligations
+
+        if result.status == "already_live":
+            reconcile_proposal_obligations(
+                instance,
+                proposal_id,
+                known_state="settled",
+                known_note="already_live",
+            )
+        elif (
+            result.proposal is not None
+            and isinstance(result.proposal.proposal, ProposalResult)
+            and result.proposal.proposal.admission is not None
+        ):
+            reconcile_proposal_obligations(
+                instance,
+                proposal_id,
+                replacement_proposal_id=result.proposal.proposal.admission.proposal_id,
+            )
+    return result
 
 
 def holds_claim_type_closure(source: ProposalResult) -> bool:
@@ -2184,12 +2226,35 @@ def _close_once(
             evaluation = instance.proposal_evidence().read_evaluation(record.proposal_id)
             if evaluation.candidate_digest is not None:
                 instance.prune_proposal_review(evaluation.candidate_digest)
+                closed_digest: str | None = evaluation.candidate_digest
+            else:
+                closed_digest = None
     finally:
         if record.kind == "rejected":
             # ... and once the close resolves, the rows are those of the record
             # that won: this one, a competing one, or none.
             instance.refusal_index().settle_close(instance, record.proposal_id)
+    if closed_digest is not None:
+        instance.retire_closed_candidate(
+            proposal_id=record.proposal_id,
+            candidate_digest=closed_digest,
+            outcome=(
+                "rejected"
+                if record.kind == "rejected"
+                else "superseded"
+                if record.is_superseded
+                else "withdrawn"
+            ),
+        )
     _end_closed_intent(instance, record.proposal_id)
+    from cruxible_core.service.procedures.line_dispatch import reconcile_proposal_obligations
+
+    reconcile_proposal_obligations(
+        instance,
+        record.proposal_id,
+        known_state="reviewed",
+        known_note=record.reason or record.kind,
+    )
     # Release local closed-candidate roots even without a configured mirror.
     instance.advertise_workspace()
     instance.request_ledger_mirror()

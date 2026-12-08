@@ -14,21 +14,33 @@ examples use the car parts example from
 
 Pick the surface by what the agent can run:
 
-1. **The typed Python SDK, whenever the agent can run code.** It is the
-   primary authoring surface: `.cruxible/world.pyi` types the instance's kinds,
-   fields and enum members, so a wrong name fails in the editor or pyright, not
-   at the daemon; `define()`, `AuthoredSection` and `based_on` take Python
-   values instead of JSON shapes. `cruxible python script.py` (or `-c CODE`, or
-   `- <<'PY'`) runs it with the CLI's own interpreter and connection, from any
-   repository, whatever its language or virtual environment. See [Writing from
-   the SDK](#writing-from-the-sdk).
-2. **MCP, for a general agent with no code environment.** The tools below.
-3. **The CLI, for shell inspection, people and backup.** `cruxible orient`,
-   `cruxible next`, `cruxible proposal review` and `approve`; `cruxible write
-   --example` prints a worked write file to start from.
+1. **Primary path: CLI + typed Python SDK + Workspace Floor.** Whenever the
+   agent has a shell and Python environment, use these three together:
+   - **CLI** for fast reads, reverse citations, governed sources, and review
+     (`cruxible orient`, `cruxible next`, `cruxible query`, `cruxible get`,
+     `cruxible backlinks`, `cruxible source`, `cruxible proposal review`,
+     `cruxible proposal approve`).
+   - **Typed Python SDK** as the primary authoring surface: `cruxible init`
+     and floor delivery keep `.cruxible/schema.py` current (or run
+     `cruxible stub --out .cruxible/schema.py`; bare `cruxible stub` prints to
+     stdout) so the instance's kinds, fields and enum members are checked in
+     the editor or pyright, not at the daemon; `Cruxible.connect()`, plain
+     `Subject` models, `cx.tx(...)`, and `cite(...)` accept Python values
+     instead of raw JSON shapes. `cruxible python script.py` (or
+     `-c CODE`, or `- <<'PY'`) runs with the CLI's own interpreter and
+     connection, from any repository, whatever its language or virtual
+     environment. See [Writing from the SDK](#writing-from-the-sdk).
+   - **Workspace Floor** (`.cruxible/floor/current/<kind>/INDEX`,
+     `.cruxible/floor/changes/INDEX`, and a `< 1 KB` `manifest.json` with
+     per-file hashes split into `checksums.json`) for instant local grep and
+     recent-change orientation.
+2. **Optional / secondary: MCP, for MCP-only clients.** Use `cruxible mcp` when
+   the host has no shell or code environment. MCP read and write payloads are
+   compacted to keep context overhead low.
 
-**MCP.** An MCP client launches `cruxible mcp` (`uvx cruxible mcp` from the
-registry listing). Every tool runs on a daemon; the server is only its client.
+**MCP (optional).** An MCP-only client launches `cruxible mcp` (`uvx cruxible
+mcp` from the registry listing). Every tool runs on a daemon; the server is
+only its client.
 
 ~~~json
 {
@@ -83,8 +95,9 @@ cruxible authoring submit policy.json
 
 Some operator acts have no MCP tool, so an agent asks for them or runs them
 as CLI steps: making a principal's key (`cruxible principal add NAME --key-dir
-DIR`, and `cruxible init` for the owner's and the reviewer's), registering a
-file in the file catalog (`cruxible files add PATH`), and stopping the daemon
+DIR`, and `cruxible init` for the owner's and the reviewer's), managing
+governed sources (`cruxible source add PATH [PATH ...]`, `cruxible source
+ingest PATH`, `cruxible source export|plan|apply`), and stopping the daemon
 (`cruxible server stop`).
 
 First setup on one machine, in order:
@@ -154,29 +167,41 @@ it whole. The MCP server also serves these skills, and any installed kit's
 skills, to hosts that implement the MCP Skills extension (see
 [MCP tools](mcp-tools.md#skills)).
 
+The 23 user Markdown guides plus the Python SDK reference (`python-sdk.md`)
+ship as plain Markdown files inside the installed `cruxible` package. Both
+`cruxible orient` and `cruxible skills install` print the docs directory and
+resolved Python SDK doc path (`Docs: <path>`, `SDK doc: <path>`) so agents can
+search them offline with `rg` or `grep` and read only the matching lines
+instead of dumping whole documents into context.
+
 `survey` assesses a project with no instance or kit yet, `adopt-kit` starts
 from a kit, and `create-state`, `automate-state` and `review-state` cover the
 work after that. Optional Claude Code and Codex plugin bundles (which package
 the same five skills with `uvx cruxible mcp`) also live in `plugins/README.md`.
 
-The `default` profile advertises 13 tools, the everyday loop: `orient`,
+The `default` MCP profile advertises 13 tools, the everyday loop: `orient`,
 `query`, `get`, `next`, `set`, `retire`, `write`, `proposal_list`,
 `proposal_review`, `proposal_approve`, `proposal_activate`, `whoami` and
-`server_info` (each prefixed `cruxible_`). Set `CRUXIBLE_MCP_PROFILE=full` for
-the rest: authoring, ClaimTypes, Procedures, Lines, predictions, files,
-coverage, blocks, kits and providers. Profiles change what is
-advertised; the credential's tier still gates every call.
+`server_info` (each prefixed `cruxible_`), with compact read and write payloads
+so MCP-only clients stay within tight token budgets. Set
+`CRUXIBLE_MCP_PROFILE=full` for the rest: authoring, ClaimTypes, Procedures,
+Lines, predictions, files, coverage, blocks, kits and providers. Profiles
+change what is advertised; the credential's tier still gates every call.
 
-**CLI.** The same operations, with `--json` for structured output. After
+**CLI.** Primary shell interface, with `--json` for structured output and
+`--full-ids` when full 32-hex Claim IDs are needed (default output prints
+human-readable `kind/id#field` refs and 12-hex `CLM-` short handles). After
 `cruxible init` or `cruxible context use`, commands need no flags.
 
-**Python.** `cruxible-client` is the SDK:
+**Python.** `cruxible-client` is the typed SDK (`cruxible stub --out
+.cruxible/schema.py` writes the workspace stub for editors, and `cruxible python
+--check script.py` checks against the runner's cached per-instance stub):
 
 ~~~python
 from cruxible_client import Cruxible
 
 cx = Cruxible.connect()          # remembered context, or connect(target=..., instance=...)
-print(cx.world().describe())     # the verbs and the vocabulary
+print(cx.orient())               # the coordinate and the vocabulary
 ~~~
 
 ## A propose-only agent
@@ -340,30 +365,54 @@ Cruxible even when the `next` queue is clean:
 ~~~markdown
 ## Project state (Cruxible)
 This repo tracks settled decisions, tasks, and cited facts in Cruxible.
-- Start with `cruxible orient` and `cruxible next` (or the Cruxible MCP tools)
-  before making decisions or re-deriving settled facts.
+- Start with `cruxible orient`, `cruxible next`, and `.cruxible/floor/changes/INDEX`
+  (or the optional Cruxible MCP tools) before making decisions or re-deriving settled facts.
 - Before editing a file that may back a ruling, check
-  `cruxible coverage resolve --file PATH`.
-- Record settled rulings and status changes in Cruxible instead of adding
-  parallel Markdown plans.
+  `cruxible backlinks --file PATH` (or `cruxible backlinks --section FILE#Heading/Path`).
+- Before revising a foundational Claim, inspect downstream impact with
+  `cruxible get kind/id#field --detail dependents`.
+- Record settled rulings and status changes in Cruxible (via `cruxible python`
+  and `cx.tx(...)`, or CLI `set`/`write`) instead of adding parallel Markdown plans.
 ~~~
 
 ### 3. Read what the task needs
 
 Cheapest first ([Asking questions](asking-questions.md)):
 
-- **Grep the floor** to find things by name. `.cruxible/floor/current/<kind>/<id>.yaml`
-  holds one Subject per file, and `.cruxible/floor/ontology/` describes every
-  kind and field. Without a shell, `query --contains TEXT` searches every value.
+- **Recent changes (`changes/INDEX`)**: read `.cruxible/floor/changes/INDEX`
+  first for "what changed recently?". It lists the last 25 accepted generations
+  newest-first (`gen <seq>`, timestamp, actor, human `kind/id#field` refs, and
+  single-line rationale), so you never need to scan `changes/*.json` or
+  `manifest.json` (`manifest.json` is a `< 1 KB` root header; per-file SHA-256
+  hashes live in `checksums.json`).
+- **Grep the floor** to find things by name. `.cruxible/floor/current/<kind>/INDEX`
+  gives one tab-separated row per Subject of that kind,
+  `.cruxible/floor/current/<kind>/<id>.yaml` holds one Subject per file, and
+  `.cruxible/floor/ontology/` describes every kind and field. Without a shell,
+  `query --contains TEXT` searches every value.
 - **`query`** answers across many Subjects as rows with flags: `--where`,
   `--select`, `--follow`, `--order-by`, or a saved question with `--name` and
-  `--param`. A wrong kind, field or enum member is refused with the nearest
-  valid names, never answered empty.
-- **`get`** reads one thing by any reference you have seen (`kind/id`, a Claim
-  ID, a definition such as `ClaimType:catalog.part.fits`, a proposal ID), with
-  `--detail evidence|why|history|proof` going deeper.
-- **`coverage resolve --file PATH`** says which Claims rest on a file you are
-  about to edit, and which of its lines they cite.
+  `--param`. When a page is truncated, `cruxible query` emits a 1-line filter
+  hint (`--where` / `--limit`) so you narrow rather than paging blindly. A
+  wrong kind, field or enum member is refused with the nearest valid names,
+  never answered empty.
+- **`get`** reads one thing by any reference you have seen (`kind/id#field`,
+  `kind/id`, a 12-hex `CLM-` handle, a definition such as
+  `ClaimType:catalog.part.fits`, a proposal ID), with `--detail
+  evidence|why|history|dependents|proof` going deeper. `cruxible get
+  kind/id#field --detail dependents` returns bounded downstream dependent
+  Claims (`based_on` / `derived_from`, default up to 50 nodes and 10 levels,
+  flagging truncation if cut) without manual graph crawling.
+- **Human-readable Claim refs and 12-hex handles**: `kind/id#field` refs work
+  across `get`, `next`, `query`, `backlinks`, and floor cards/INDEX. Default
+  CLI, SDK, and MCP output prints 12-hex `CLM-` short handles; pass
+  `--full-ids` on the CLI when full 32-hex IDs are needed.
+- **File and section reverse citations (`backlinks`)**:
+  - `cruxible backlinks --file PATH` (or source ID) lists every live Claim
+    citing that file across whole-file, line-span, anchor, snapshot, and
+    section citations (paginated, O(limit)).
+  - `cruxible backlinks --section FILE#Heading/Path` lists live Claims resting
+    on that section with live workspace drift.
 
 The floor follows accepted state shortly after each change; confirm with
 `get` or `query` before you act. A page or table in a document can be behind
@@ -381,7 +430,22 @@ in the SDK).
 - **Values**: `set`, `add`, `retire`, and `write` for several changes as one,
   each with a `because` and, where you have it, evidence ([Building team
   knowledge](building-team-knowledge.md), [Evidence and
-  admission](evidence-and-admission.md)).
+  admission](evidence-and-admission.md)). Check `WriteOutcome.blast_radius`
+  (and the blast-radius summary printed by CLI/MCP writes) when revising or
+  retiring a Claim that downstream Claims depend on.
+- **Governed sources (`cruxible source ...`)**: workspace files, remote URIs,
+  and external snapshots are registered directly in the accepted ledger rather
+  than managed primarily through `.cruxible/files.yaml`:
+  - `cruxible source add PATH [PATH ...]` registers one or more workspace files
+    atomically with auto-derived IDs; pass `--id ID PATH` for an explicit
+    source ID, or `--id ID --uri URL --provider NAME` for a remote source.
+  - `cruxible source ingest PATH` uploads an external local file (UTF-8 or
+    binary, up to 16 MiB) into CAS as an immutable snapshot (`--replace`
+    advances a named slot and triggers incremental `citation_drifted`); inline
+    one-step citations use `--evidence-snapshot` or `cx.snapshot(...)`.
+  - `cruxible source list|show|remove|export|plan|apply` inspects and syncs the
+    registry. `.cruxible/files.yaml` is an optional Git-tracked declarative
+    view, and `cruxible source apply` migrates legacy `files.yaml` catalogs.
 - **Notes**: write the reasoning into a document section in the same `write`
   as the Claims that cite it (`cx.section(FILE, heading=..., body=...)` as
   `evidence=`, or `set --section FILE#Heading --section-body ...`); a Subject's
@@ -397,9 +461,11 @@ in the SDK).
 
 ### 5. Check
 
-Every write reports each change's verdict. Anything other than `supported`
-is a signal, not a success: `uncovered` usually means the field's rules don't
-admit your evidence for that role. Run `next` again after a batch of work.
+Every write reports each change's verdict and, when revising or retiring a
+Claim with downstream dependents, its `blast_radius` (`WriteOutcome.blast_radius`
+in the SDK). Anything other than `supported` is a signal, not a success:
+`uncovered` usually means the field's rules don't admit your evidence for that
+role. Run `next` again after a batch of work.
 
 ## Writing from the SDK
 
@@ -412,7 +478,6 @@ CLI:
 from cruxible_client import Cruxible
 
 with Cruxible.connect() as cx:
-    w = cx.world()
     print(cx.orient())
 ~~~
 
@@ -420,28 +485,30 @@ The value verbs on each surface:
 
 | | One change | Several, atomically |
 |---|---|---|
-| MCP | `cruxible_set`, `cruxible_retire` | `cruxible_write` (`set`, `add`, `retire` changes, plus `docs`) |
+| SDK | `cx.set(...)`, `cx.retire(...)`, `cx.rebind(...)`, `cx.repin(...)` | `with cx.tx(because=...) as tx:` (`tx.schema`, `tx.put`, `tx.update`, `tx.rebind`, `tx.repin`, `tx.retire`, `tx.note`, `tx.stage`) |
 | CLI | `cruxible set`, `add`, `retire`, `rebind` | `cruxible write FILE` or `write -` |
-| SDK | `subject.set(...)`, `subject.add(...)`, `subject.retire(...)`, `cx.rebind(...)` | `w.write(draft, subject.edit()..., because=...)` (or `cx.changes(because=...)` for untyped batches) |
+| MCP (optional) | `cruxible_set`, `cruxible_retire` | `cruxible_write` (`set`, `add`, `retire` changes, plus `docs`) |
 
-A typed world write can author the note and the Claim that cites it together:
+An atomic transaction can author the note and the Claim that cites it together:
 
 ~~~python
 from cruxible_client import Cruxible
 
 with Cruxible.connect() as cx:
-    w = cx.world()
     check = cx.section(
         "docs/fitment.md",
         heading="af-208 on the 2019 Civic",
         under=("Fitment notes",),
         body="Fitted at the shop on 2026-10-21: no issues.",
     )
-    outcome = w.catalog.part["af-208"].add(
-        fits=w.catalog.vehicle["honda-civic-2019"],
-        evidence=check,
-        because="Fitment check at the shop.",
-    )
+    with cx.tx(because="Fitment check at the shop.") as tx:
+        tx.update_raw(
+            "catalog.part",
+            "af-208",
+            fits=["catalog.vehicle/honda-civic-2019"],
+            cite=check,
+        )
+    outcome = tx.receipt.outcome
     outcome.status                                    # 'accepted'
     [(c.field, c.after, c.verdict) for c in outcome.changes]
     # [('fits', 'catalog.vehicle/honda-civic-2019', 'supported')]
@@ -473,11 +540,11 @@ For MCP-only clients, the same write is one `cruxible_write` call:
 }
 ~~~
 
-A Subject the write creates is part of the same change set: `w.<kind>.define(...)`
-returns a typed draft you can pass straight into `w.write(...)` and use as an
-edge target on sibling edits (in an explicit untyped batch, `batch.create(kind,
-key=...)` or `cx.new_subject(...)` does the same; `create` changes over MCP and
-in a CLI write file). A key is the value of a kind's one key, or
+A Subject the write creates is part of the same transaction: `tx.put(...)` (or
+`tx.put_raw(...)`) returns a typed `Ref[S]` you can pass directly as an edge target
+or to `tx.note(..., about=[ref])` in the same `with cx.tx(...) as tx:` block (in a
+low-level batch, `batch.create(kind, key=...)` does the same; `create` changes over
+MCP and in a CLI write file). A key is the value of a kind's one key, or
 `{field: value}` for each key field.
 
 `cx.section(..., replace=True, expect=digest)` (or `replace_section(..., expect=digest)`
@@ -488,69 +555,71 @@ approval` and names who may approve. `dry_run` runs every check and writes
 nothing; `accept="never"` stops at a proposal; a write refuses if the field
 changed since the coordinate you read at.
 
-### The typed world
+### Typed `Subject` models and `cx.tx`
 
-`cx.world()` hands back the accepted vocabulary as objects, so names and
-allowed values come from the instance, not from memory:
+Declare plain typed `Subject` subclasses (or import generated ones from
+`.cruxible/schema.py`) so names, types, `Literal[...]` enums, and `Ref[K]`
+targets are checked statically by `pyright`:
 
 ~~~python
-w = cx.world()
-w.catalog.part["bp-1142"]          # WorldSubject
-w.catalog.part.category            # WorldClaimType for that field
-w.catalog.part.category.filters    # a value only this field admits
-w.catalog.part.category.tyres      # AttributeError: names no enum member 'tyres';
-                                   # its literal schema admits: brakes, filters, lighting, wipers
-w.catalog.part["zz-999"]           # AbsentSubject: raised, with the repair to create it
+from typing import Literal
+from cruxible_client import Cruxible, Subject
 
-part = w.catalog.part["bp-1142"]
-part.category                      # tuple of ClaimViews: every live Claim of that field
-part.explain()                     # governance and provenance context
-w.catalog.part.where(category="brakes").select("title").run().rows
+class Part(Subject):
+    kind = "catalog.part"
+    title: str | None = None
+    category: Literal["brakes", "filters", "lighting", "wipers"] | None = None
+
+part = cx.get(Part, "bp-1142")         # plain Python attributes on Part
+part.category                          # 'brakes'
+part.proof("category")                 # winning ClaimView provenance
+cx.list(Part, category="brakes")       # list[Part]
 ~~~
 
-Where a name isn't a Python identifier, use `w.kind("catalog.part")` and
-`w.claim_type("catalog.part.fits")`. A World's writes are checked from the
-coordinate it was read at, advanced past its own accepted writes, so its
-references stay valid after them; only a field someone else moved since
-refuses.
-
-A World writes in two ways. On an accepted Subject, `set`, `add` and `retire`
-write at once, and need `because=`:
+A single-field update uses `cx.set(...)` or `tx.update(...)`:
 
 ~~~python
-part.set(title="Front brake pads, semi-metallic", because="Acme's corrected box label.")
+cx.set("catalog.part/bp-1142", "title", "Front brake pads, semi-metallic", because="Acme's corrected box label.")
 # accepted (generation 16, 46713fb47b64)
-#   set catalog.part/bp-1142 title: ... -> Front brake pads, semi-metallic  [CLM-9b63920c…; verdict supported]
 ~~~
 
-To send several Subjects' changes as one change set, build them instead:
-`w.<kind>.define(...)` drafts a new Subject, and `subject.edit().set(...)`
-collects changes to an accepted one; nothing is sent until `w.write(...)`:
+To send several Subjects' changes, linked notes, or new vocabulary (`tx.schema(...)`)
+in one atomic proposal, use `with cx.tx(because=...) as tx:`:
 
 ~~~python
-rotor = w.catalog.part.define("rt-500", title="Front brake rotor", category="brakes")
-w.write(rotor, part.edit().add(replaces=rotor), because="New rotor line from Acme's 2026 list.")
+with cx.tx(because="New rotor line from Acme's 2026 list.") as tx:
+    rotor = tx.put_raw("catalog.part", "rt-500", title="Front brake rotor", category="brakes")
+    tx.update_raw("catalog.part", "bp-1142", replaces=[rotor])
+    tx.note(
+        "docs/fitment.md",
+        heading="rt-500 intake",
+        under=("Fitment notes",),
+        text="Catalogued from Acme's 2026 list.",
+        about=[rotor],
+    )
 ~~~
 
-Passing `part.set(...)` itself to `w.write` fails (it has already tried to
-write, and lacks `because`); pass `part.edit().set(...)`, or `part.edit(title=...)`,
-which sets the fields it is given and still chains `.add(...)`. A many-valued
-field takes a list in `define(...)` and `add(...)`: one added value per item.
-`.cruxible/world.pyi` holds the vocabulary as Python types, so an editor or a
-model completes real names; floor delivery keeps it current, and `cruxible
-stub` writes one. `cruxible python script.py` runs an SDK script with the CLI's
-own interpreter and connection from any repository, and `cruxible python --check
-script.py` type-checks it against the vocabulary (`from world import World`).
+`.cruxible/schema.py` holds the accepted vocabulary as plain `Subject` classes
+and `Patch` `TypedDict`s, so an editor or `pyright` checks real names; floor
+delivery keeps it current, and `cruxible stub` writes one. `cruxible python script.py`
+runs an SDK script with the CLI's own interpreter and connection from any repository,
+and `cruxible python --check script.py` type-checks it against the vocabulary
+(`from schema import ...`). Low-level APIs live in `cruxible_client.advanced`.
 
 ### Definitions
 
-`cx.changes(rationale=...)` collects definitions and Claims into one change
-set that lands whole or not at all:
+`cx.change_set(rationale=...)` (alias of `cx.changes(rationale=...)`) collects
+definitions, automation, and Claims into one change set that lands whole or not
+at all. Add fields with `.field(...)`, and chain `.subject_kind(...)`, `.contract(...)`,
+`.capability(...)`, `.capture_contract(...)`, `.procedure(...)`, `.line(...)`,
+`.procedure_mandate(...)`, and `.trigger(...)` using `cruxible_client.advanced`
+exports (`ContractInput`, `CapabilityInput`, `CaptureContractInputRecord`,
+`ProcedureSequence`, `ProcedureMandateInput`, `item_ref`, and schedule types):
 
 ~~~python
 draft = cx.changes(rationale="Record a fitment finding as a note.")
 note = draft.subject(cx.new_subject("catalog.note", key="af-208-civic-fit"))  # usable in this set
-draft.claim(subject=note, predicate=w.catalog.note.about, value=w.catalog.part["af-208"],
+draft.claim(subject=note, predicate="catalog.note.about", value="catalog.part/af-208",
             role="observation", rationale="Checked at the shop.", self_source="about: af-208\n")
 intent = draft.submit()            # intent.outcome.status: 'landed'
 ~~~
@@ -572,12 +641,23 @@ mapping moves), and `apply` submits it as one change set. The SDK spelling is
 vocabulary](evolving-your-vocabulary.md#the-vocabulary-file) has the format.
 
 Citations need no rule: a field admits your own words and passages of
-catalogued workspace files and sections unless it requires captured evidence.
+registered workspace files, sections, and ingested snapshots unless it requires
+captured evidence.
 A field backed by a particular kind of source lists its shaped
 CaptureContracts in `evidence: [CONTRACT, ...]` (vocabulary file, `claim-type
 propose`, or the SDK's `field(..., evidence=[...])`); `captured` then means a
 Capture under one of them
 ([Evidence and admission](evidence-and-admission.md#writing-a-fields-rules)).
+
+Choose evidence whose coverage matches the Claim. `FileEvidence` and
+`SectionEvidence` track the exact bytes of a call site, configuration value,
+or documented ruling. For “nowhere in `src/`” or a negative reachability
+judgment, cite a [scope-backed Capture](evidence-and-admission.md#scope-backed-scans-for-negative-claims)
+that records the scope, query or analyzer, and the matches. A complete scan
+with `matches: []` supports verified absence. An unrun or incomplete scan
+leaves the answer `unknown`. On a rerun, a match in a new file can surface in
+`cruxible next` through an attestation citing the new Capture. External
+changes outside cited passages and scanned scopes can go unnoticed.
 
 For a change that needs a judgment per Claim, the SDK states it directly.
 `ChangeSetDraft.succeed_claim_type(successor, dependents=[...])` changes a
@@ -622,7 +702,11 @@ A signer outside the MCP process uses the full-profile pair
 Review the candidate first: `proposal review` (MCP `cruxible_proposal_review`,
 SDK `str()` of the summary) prints each value change with what it cites and
 the cited text, then one block per definition; page long proposals with
-`changes_from` and `definitions_from`. `--detail` gives the `git diff` command
+`changes_from` and `definitions_from`. On the CLI, `proposal review --json`
+returns a compact summary by default (counts, `candidate_digest`, governance,
+definitions, and counts-only blast radius); add `--include-changes`,
+`--include-groups`, `--include-blast-radius`, or `--expand all` when full
+detail is needed. `--detail` gives the `git diff` command
 for the ledger. An agent with no attached workspace reads the same branches
 from the ledger mirror (`mirror_url` in `orient --json`).
 
@@ -641,12 +725,17 @@ Lines run Procedures on schedules and events; the [Lines and
 automation](lines-and-automation.md) guide walks through one. From the SDK:
 
 - A Procedure is authored in one typed form, the `ProcedureSpec` (JSON over
-  MCP/HTTP, YAML on the CLI). In Python, `Sequence`
-  (`cruxible_client.authoring.procedures`) is a thin builder over that spec:
-  `read`, `call` (fetch, then derive), `extract`, `transform` (filter and
-  dedupe), `claims` and `inbox` steps, typed references (`handle["field"]`)
-  and typed predicates (`eq`, `gt`, `present`, `all_of`, ...), with
-  `.preview()` before submitting. Every other step kind refuses
+  MCP/HTTP, YAML on the CLI). In Python, import `ProcedureSequence` (alias of
+  `cruxible_client.authoring.procedures.Sequence`), `ContractInput`,
+  `CapabilityInput`, `CaptureContractInputRecord`, `LineInput`,
+  `ProcedureMandateInput`, `TriggerInput`, and `item_ref` directly from
+  `cruxible_client`, and author them together via `cx.change_set(rationale=...)`
+  with `.contract(...)`, `.capability(...)`, `.capture_contract(...)`,
+  `.procedure(...)`, `.line(...)`, `.procedure_mandate(...)`, and `.trigger(...)`.
+  `ProcedureSequence` provides `read`, `call` (fetch, then derive), `extract`,
+  `transform` (filter and dedupe), `claims` and `inbox` steps, typed references
+  (`handle["field"]`) and typed predicates (`eq`, `gt`, `present`, `all_of`, ...),
+  with `.preview()` before submitting. Every other step kind refuses
   `procedure_step_closed`: computation lives in a provider derive. Each slot
   names a capability (`slots={"read": {"capability": "workspace.file@1"}}`),
   never a provider; `orient --section capabilities` lists them. An extract
@@ -665,12 +754,23 @@ automation](lines-and-automation.md) guide walks through one. From the SDK:
 
 1. Treat accepted coordinates as state and proposals as provisional. A
    proposal isn't accepted state, and an approval isn't activation.
-2. Read before you write: grep the floor or `query` for an existing Subject or
-   Claim before creating an adjacent one.
+2. Read before you write: check `.cruxible/floor/changes/INDEX` for recent
+   generations, grep `.cruxible/floor/current/<kind>/INDEX` or run `query` for
+   an existing Subject or Claim before creating an adjacent one, check
+   `cruxible backlinks --file PATH` before editing a cited file, and inspect
+   `cruxible get kind/id#field --detail dependents` before revising a
+   foundational Claim.
 3. Cite where a value came from. Your own words are the default evidence; a
-   file passage or a Capture is checkable. Check the verdict on every write.
-4. Record disagreement as evidence (`claim attest --contradict`, or the value
-   you observed), never as an inverse field.
+   file passage, section, ingested snapshot, or Capture is checkable. Check the
+   verdict and `WriteOutcome.blast_radius` on every write.
+4. Record disagreement as signed examination
+   (`cruxible claim attest CLAIM --contradict --capture CAP-...` or
+   `--because "..."`, or `--support` / `--unsure`), never as an inverse field.
+   `claim attest` does **not** rebind drifted citations (use `cruxible rebind`
+   to clear `citation_drifted`) and does **not** refresh `based-on` pins (for
+   `claim_dependency_stale`, inspect the upstream change with `cruxible get ...
+   --detail dependents` or `--detail why`, then revise and re-pin with
+   `--based-on` or retire the Claim).
 5. Put reasoning in a document section the Claim cites, not in a field.
    Measurements belong in a Procedure's readings, never in a title.
 6. Make one `write` per checkpoint, with one `because`.

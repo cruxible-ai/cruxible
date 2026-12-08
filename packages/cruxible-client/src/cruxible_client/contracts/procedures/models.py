@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from cruxible_client.contracts.artifacts import ArtifactNameRef
 from cruxible_client.contracts.canonical import CanonicalValue, normalize_canonical
 from cruxible_client.contracts.captures import CanonicalDuration
-from cruxible_client.contracts.procedures.claims import ClaimsNode
+from cruxible_client.contracts.procedures.claims import ClaimsNode, ClaimsTargetGroup
 from cruxible_client.contracts.procedures.measurements import (
     ProcedureMeasurementDeclaration,
 )
@@ -175,7 +175,7 @@ class ProcedureDefinition(_StrictProcedureModel):
     capability when it is accepted.
     """
 
-    graph_format: Literal[8] = 8
+    graph_format: Literal[8, 9] = 8
     name: str
     description: str | None = None
     contract_in: ArtifactNameRef
@@ -292,6 +292,10 @@ class ProcedureDefinition(_StrictProcedureModel):
             for node in self.nodes
         ):
             raise ValueError("Procedure repeat exceeds its repeat-attempt hard cap")
+        if self.graph_format < 9 and any(
+            isinstance(node, ClaimsNode) and node.is_grouped for node in self.nodes
+        ):
+            raise ValueError("grouped ClaimsNode requires graph_format 9 (compiler revision 77)")
         # Import lazily so the model grammar does not depend on static-analysis
         # modules while its own classes are still being defined.
         from cruxible_client.contracts.procedures.graph import analyze_procedure
@@ -471,6 +475,7 @@ __all__ = [
     "ProcedureTransformSpec",
     "ProjectNode",
     "ClaimsNode",
+    "ClaimsTargetGroup",
     "ReadNode",
     "RUNG_AUTHORITY",
     "RepeatBodyNode",

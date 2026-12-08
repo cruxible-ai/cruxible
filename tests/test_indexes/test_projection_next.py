@@ -191,6 +191,7 @@ def _request(
     start_byte: int = 0,
     complete: bool = True,
     marker_notes: tuple[str, ...] = (),
+    full_ids: bool = False,
 ) -> NextRequest:
     coordinate = AcceptedCoordinate.from_internal(instance.accepted_coordinate())
     stamp = ProjectionBlockStampV1(
@@ -210,6 +211,7 @@ def _request(
     return NextRequest(
         at=coordinate,
         evaluation_time=evaluation_time,
+        full_ids=full_ids,
         access_profile=CoverageAccessProfile(
             profile_id="projection-test",
             permitted_access_classes=permitted,  # type: ignore[arg-type]
@@ -712,7 +714,9 @@ def test_incomplete_citation_scan_retains_marker_derived_repairs(
     accepted_world: PlaybillInstance,
 ) -> None:
     visible = _claim_backing(accepted_world)
-    request = _request(accepted_world, backing=(visible,), dirty=True, complete=False)
+    request = _request(
+        accepted_world, backing=(visible,), dirty=True, complete=False, full_ids=True
+    )
 
     (row,) = _projection_rows(accepted_world, request)
 
@@ -844,7 +848,7 @@ def test_retired_claim_backing_requires_depublication_without_access_disclosure(
     instance, owner, claim_id = _published_world(tmp_path)
     backing = _claim_backing(instance)
     assert backing.identity.name == claim_id
-    request = _request(instance, backing=(backing,))
+    request = _request(instance, backing=(backing,), full_ids=True)
     assert _projection_rows(instance, request) == ()
 
     _retire(instance, owner, claim_id)
@@ -924,7 +928,7 @@ def test_one_retired_member_of_a_held_list_is_repinned_onto_what_survives(
     claim_backing = _claim_backing(instance)
     assert claim_backing.identity.name == claim_id
     survivor = _claim_type_backing(instance)
-    request = _request(instance, backing=(claim_backing, survivor))
+    request = _request(instance, backing=(claim_backing, survivor), full_ids=True)
     assert _projection_rows(instance, request) == ()
 
     _retire(instance, owner, claim_id)
@@ -1012,7 +1016,7 @@ def test_overturned_claim_backing_requires_depublication(
         )
 
     monkeypatch.setattr(projection_sync.ProjectionCheckContext, "read", different_prose)
-    (row,) = _projection_rows(instance, _request(instance, backing=(backing,)))
+    (row,) = _projection_rows(instance, _request(instance, backing=(backing,), full_ids=True))
     assert row.reason == "projection_backing_stale"
     assert row.related_identities == (backing.identity.qualified,)
     assert row.detail["overturned_backings"] == [backing.identity.qualified]

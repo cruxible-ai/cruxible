@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import stat
 from collections.abc import Callable, Iterator
@@ -128,6 +129,21 @@ class SettledCandidateLocator(BaseModel):
     changeset_digest: str
 
 
+ClosedCandidateOutcome = Literal["withdrawn", "rejected", "superseded"]
+
+
+class ClosedCandidateLocator(BaseModel):
+    """Compact locator left when a withdrawn, rejected, or superseded candidate is retired."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    tag: Literal["playbill-closed-candidate-v1"] = "playbill-closed-candidate-v1"
+    candidate_digest: str
+    proposal_id: str
+    outcome: ClosedCandidateOutcome
+    parent_semantic_root: str
+
+
 class ProposalEvidenceStore:
     """Immutable out-of-band proposal/candidate evidence; never accepted authority.
 
@@ -219,10 +235,24 @@ class ProposalEvidenceStore:
         return path
 
     def write_candidate(self, record: CandidateRecord) -> Path:
-        path = self.candidates / f"{record.candidate_digest.removeprefix('sha256:')}.json"
+        name = record.candidate_digest.removeprefix("sha256:")
+        path = self.candidates / f"{name}.json"
         self._write_record(
             "candidate", record.candidate_digest, path, render_candidate_record(record)
         )
+        # If an identical candidate digest was previously retired as closed
+        # (withdrawn/rejected/superseded), clear its closed locator now that an
+        # active proposal restores the full candidate bytes.
+        locator_path = self.candidates / f"{name}{SETTLED_CANDIDATE_SUFFIX}"
+        if locator_path.is_file() and not locator_path.is_symlink():
+            if self._locator_tag(locator_path) == "playbill-closed-candidate-v1":
+                with self.publication():
+                    locator_path.unlink(missing_ok=True)
+                    _fsync_directory(self.candidates)
+                    if self._pending_records is not None:
+                        self._pending_records.setdefault("candidate", {})[
+                            record.candidate_digest
+                        ] = path
         return path
 
     def write_withdrawal(self, record: ProposalWithdrawalRecord) -> Path:
@@ -554,18 +584,24 @@ class ProposalEvidenceStore:
         """Read one canonical validated candidate by its frozen C_s digest.
 
         A retired accepted candidate is rebuilt from its change-set record.
+        A retired closed (withdrawn, rejected, or superseded) candidate raises
+        its typed closing refusal via ``refuse_closed()``.
         """
 
-        raw = read_candidate_bytes(
-            self.candidates, candidate_digest_value, missing_ok=self.settled is not None
-        )
+        raw = read_candidate_bytes(self.candidates, candidate_digest_value, missing_ok=True)
         if raw is None:
             settled = None if self.settled is None else self.settled(candidate_digest_value)
-            if settled is None:
+            if settled is not None:
+                return settled.candidate
+            closed = self.read_closed_locator(candidate_digest_value)
+            if closed is not None:
+                self.refuse_closed(closed.proposal_id)
                 raise ProposalIntegrityError(
-                    "validated candidate evidence is missing or not a regular file"
+                    "retired closed candidate locator has no matching withdrawal record"
                 )
-            return settled.candidate
+            raise ProposalIntegrityError(
+                "validated candidate evidence is missing or not a regular file"
+            )
         return parse_candidate_evidence(raw, expected_digest=candidate_digest_value)
 
     def read_candidate_review_summary_if_present(
@@ -573,14 +609,34 @@ class ProposalEvidenceStore:
     ) -> CandidateReviewSummary | None:
         """Read immutable prose/parent metadata; absent interrupted writes stay absent.
 
-        A retired accepted candidate's metadata comes from its change-set record.
+        A retired accepted candidate's metadata comes from its change-set record;
+        a retired closed (withdrawn/rejected/superseded) candidate's parent root
+        comes from its compact closed locator.
         """
 
         summary = read_candidate_review_summary(self.candidates, candidate_digest_value)
-        if summary is not None or self.settled is None:
+        if summary is not None:
             return summary
+        closed = self.read_closed_locator(candidate_digest_value)
+        if closed is not None:
+            return CandidateReviewSummary(
+                parent_semantic_root=closed.parent_semantic_root,
+                summary=f"{closed.outcome} proposal",
+                member_roll="",
+            )
+        if self.settled is None:
+            return None
         settled = self.settled(candidate_digest_value)
         return None if settled is None else candidate_review_summary_of(settled.candidate)
+
+    @staticmethod
+    def _locator_tag(path: Path) -> str | None:
+        try:
+            decoded = json.loads(path.read_bytes())
+        except (OSError, ValueError):
+            return None
+        tag = decoded.get("tag") if isinstance(decoded, dict) else None
+        return tag if isinstance(tag, str) else None
 
     def read_settled_locator(self, candidate_digest_value: str) -> SettledCandidateLocator | None:
         """The locator a retirement left for an accepted candidate, if it was retired."""
@@ -591,34 +647,100 @@ class ProposalEvidenceStore:
         )
         if not path.exists() and not path.is_symlink():
             return None
+        if not path.is_symlink() and self._locator_tag(path) == "playbill-closed-candidate-v1":
+            return None
         locator = self._read_model(path, SettledCandidateLocator, label="settled candidate")
         if locator.candidate_digest != candidate_digest_value:
             raise ProposalIntegrityError("settled candidate locator names another candidate")
         return locator
 
-    def retire_settled_candidate(
-        self, locator: SettledCandidateLocator, settled: SettledCandidate
-    ) -> tuple[bool, bool]:
-        """Delete an accepted candidate's file and its approvals the record also holds.
+    def read_closed_locator(self, candidate_digest_value: str) -> ClosedCandidateLocator | None:
+        """The compact locator left for a withdrawn, rejected, or superseded candidate."""
 
+        CandidateDigest.from_tagged(candidate_digest_value)
+        name = candidate_digest_value.removeprefix("sha256:")
+        path = self.candidates / (name + SETTLED_CANDIDATE_SUFFIX)
+        if not path.exists() and not path.is_symlink():
+            return None
+        if (self.candidates / f"{name}.json").exists():
+            return None
+        if not path.is_symlink() and self._locator_tag(path) == "playbill-settled-candidate-v1":
+            return None
+        locator = self._read_model(path, ClosedCandidateLocator, label="closed candidate")
+        if locator.candidate_digest != candidate_digest_value:
+            raise ProposalIntegrityError("closed candidate locator names another candidate")
+        return locator
+
+    def retire_settled_candidate(
+        self,
+        locator: SettledCandidateLocator | ClosedCandidateLocator,
+        settled: SettledCandidate | None = None,
+    ) -> tuple[bool, bool]:
+        """Replace a terminal candidate's file with its compact ``.settled`` locator.
+
+        For accepted candidates (``SettledCandidateLocator``), deletes the
+        candidate file and its approvals that the change-set record also holds.
         The locator is written first, so every reader finds the record before
         the file goes. The candidate file goes only if its bytes are exactly
         the candidate the record rebuilds; the approvals only if they are
         exactly the approvals the record settled, so an approval submitted
-        after acceptance (or unused by a mandate) is never deleted. Returns
-        (candidate removed, approvals removed). One index publication rereads
-        the rows that name the candidate.
+        after acceptance (or unused by a mandate) is never deleted.
+
+        For closed proposals (``ClosedCandidateLocator``: withdrawn, rejected,
+        or superseded with no open or accepted proposal sharing the digest),
+        writes the compact locator first and removes only the candidate JSON
+        file (preserving any recorded withdrawals, refusal claims, and approvals).
+
+        Returns (candidate removed, approvals removed). One index publication
+        rereads the rows that name the candidate.
         """
 
         refuse_write_while_previewing("proposal evidence retention")
         digest = locator.candidate_digest
-        if settled.candidate.candidate_digest != digest:
-            raise ProposalIntegrityError("settled candidate differs from its locator")
+        CandidateDigest.from_tagged(digest)
         name = digest.removeprefix("sha256:")
         path = self.candidates / f"{name}.json"
+        locator_path = self.candidates / f"{name}{SETTLED_CANDIDATE_SUFFIX}"
+
+        if isinstance(locator, ClosedCandidateLocator):
+            ProposalDigest.from_tagged(locator.proposal_id)
+            with self.publication():
+                if locator_path.exists() or locator_path.is_symlink():
+                    if self._locator_tag(locator_path) == "playbill-settled-candidate-v1":
+                        return False, False
+                raw = read_candidate_bytes(self.candidates, digest, missing_ok=True)
+                if raw is None:
+                    return False, False
+                parsed = parse_candidate_evidence(raw, expected_digest=digest)
+                if parsed.candidate.parent_semantic_root != locator.parent_semantic_root:
+                    raise ProposalIntegrityError(
+                        "closed candidate locator differs from candidate parent semantic root"
+                    )
+                if not locator_path.exists():
+                    _exclusive_canonical_write(
+                        locator_path, canonical_bytes(locator.model_dump(mode="json")) + b"\n"
+                    )
+                path.unlink()
+                _fsync_directory(self.candidates)
+                if self._pending_records is not None:
+                    self._pending_records.setdefault("candidate", {})[digest] = path
+            return True, False
+
+        if settled is None:
+            raise ProposalIntegrityError(
+                "retiring an accepted candidate requires its settled change-set record"
+            )
+        if settled.candidate.candidate_digest != digest:
+            raise ProposalIntegrityError("settled candidate differs from its locator")
         approvals = self.approvals / name
         with self.publication():
-            locator_path = self.candidates / f"{name}{SETTLED_CANDIDATE_SUFFIX}"
+            if (
+                locator_path.is_file()
+                and not locator_path.is_symlink()
+                and self._locator_tag(locator_path) == "playbill-closed-candidate-v1"
+            ):
+                locator_path.unlink()
+                _fsync_directory(self.candidates)
             if not locator_path.exists():
                 _exclusive_canonical_write(
                     locator_path, canonical_bytes(locator.model_dump(mode="json")) + b"\n"

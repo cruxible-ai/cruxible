@@ -7,11 +7,12 @@ from __future__ import annotations
 import functools
 import hashlib
 import sqlite3
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
 from cruxible_client.contracts.canonical import file_digest, is_candidate_card_path
+from cruxible_client.contracts.claims import BASED_ON_CLAIM_PIN_ROLE
 from cruxible_client.contracts.errors import ProjectionIntegrityError
 from cruxible_core.compiler.projection_artifacts import ParsedProjectionTree
 from cruxible_core.indexes.evidence.backlinks import SCHEMA_SQL as BACKLINKS_SCHEMA_SQL
@@ -257,10 +258,12 @@ def authenticate_source_rows(projection: Any, *, repository: Any) -> None:
         from cruxible_core.indexes.pair_units import refresh_pair_index
 
         refresh_pair_index(expected)
+        refresh_stale_based_on_pins(expected)
         for table in (
             "members",
             "principals",
             "pins",
+            "stale_based_on_pins",
             "claim_type_names",
             "vocabulary_terms",
             "subject_keys",
@@ -548,6 +551,7 @@ def replace_rows(
         refresh_subject_keys(connection)
         refresh_claim_units(connection)
         refresh_pair_index(connection)
+        refresh_stale_based_on_pins(connection)
     else:
         for row in parsed.envelopes:
             if row.kind == "subject":
@@ -609,6 +613,7 @@ def replace_rows(
             ],
             changed_kinds=key_kinds,
         )
+        refresh_stale_based_on_pins(connection, changed_claims=evidence_claims | incoming_claims)
     if bodies is not None:
         published = {
             "Claim": {
@@ -661,6 +666,109 @@ def replace_rows(
         )
     if whole_checks:
         check_whole_projection(connection, request=request)
+
+
+def refresh_stale_based_on_pins(
+    connection: sqlite3.Connection,
+    *,
+    changed_claims: Collection[str] | None = None,
+) -> None:
+    """Maintain ``stale_based_on_pins`` incrementally on changed Claims (or rebuild on cold start).
+
+    Each row ``(source_identity, target_identity)`` marks a live Claim whose
+    required ``based-on`` pin currently points to a missing, non-live, or
+    superseded upstream Claim digest. Bulk repin cold seeding reads this table
+    directly in O(stale) instead of joining the entire ``pins`` table.
+    """
+
+    if changed_claims is None:
+        connection.execute("DELETE FROM stale_based_on_pins")
+        connection.execute(
+            "INSERT INTO stale_based_on_pins(source_identity, target_identity) "
+            "SELECT DISTINCT p.source_identity, p.target_identity "
+            "FROM pins p "
+            "JOIN claims src ON src.identity = p.source_identity "
+            "LEFT JOIN claims tgt ON tgt.identity = p.target_identity "
+            "WHERE p.edge_kind = 'required_pin' "
+            "  AND p.pin_role = ? "
+            "  AND p.target_identity IS NOT NULL "
+            "  AND src.lifecycle = 'live' "
+            "  AND (tgt.identity IS NULL OR tgt.lifecycle != 'live' "
+            "       OR tgt.artifact_digest != p.target_digest)",
+            (BASED_ON_CLAIM_PIN_ROLE,),
+        )
+        return
+    ordered = sorted(set(changed_claims))
+    if not ordered:
+        return
+    execute_in(
+        connection,
+        "DELETE FROM stale_based_on_pins WHERE source_identity IN ({})",
+        ordered,
+    )
+    execute_in(
+        connection,
+        "DELETE FROM stale_based_on_pins WHERE target_identity IN ({})",
+        ordered,
+    )
+    chunk_size = 500
+    candidate_pins: set[tuple[str, str, str | None]] = set()
+    for start in range(0, len(ordered), chunk_size):
+        chunk = ordered[start : start + chunk_size]
+        placeholders = ",".join("?" for _ in chunk)
+        for row in connection.execute(
+            "SELECT DISTINCT source_identity, target_identity, target_digest "
+            "FROM pins "
+            f"WHERE source_identity IN ({placeholders}) "
+            "  AND edge_kind = 'required_pin' "
+            "  AND pin_role = ? "
+            "  AND target_identity IS NOT NULL",
+            (*chunk, BASED_ON_CLAIM_PIN_ROLE),
+        ):
+            candidate_pins.add((str(row[0]), str(row[1]), None if row[2] is None else str(row[2])))
+        for row in connection.execute(
+            "SELECT DISTINCT source_identity, target_identity, target_digest "
+            "FROM pins INDEXED BY pins_by_target "
+            f"WHERE target_identity IN ({placeholders}) "
+            "  AND edge_kind = 'required_pin' "
+            "  AND pin_role = ?",
+            (*chunk, BASED_ON_CLAIM_PIN_ROLE),
+        ):
+            candidate_pins.add((str(row[0]), str(row[1]), None if row[2] is None else str(row[2])))
+    if not candidate_pins:
+        return
+    claim_ids = sorted(
+        {src for src, _t, _d in candidate_pins} | {tgt for _s, tgt, _d in candidate_pins}
+    )
+    claims_meta: dict[str, tuple[str, str]] = {}
+    for start in range(0, len(claim_ids), chunk_size):
+        chunk = claim_ids[start : start + chunk_size]
+        placeholders = ",".join("?" for _ in chunk)
+        for row in connection.execute(
+            f"SELECT identity, lifecycle, artifact_digest FROM claims WHERE identity IN ({placeholders})",
+            chunk,
+        ):
+            claims_meta[str(row[0])] = (str(row[1]), str(row[2]))
+    stale_pairs = sorted(
+        {
+            (src, tgt)
+            for src, tgt, digest in candidate_pins
+            if (src_meta := claims_meta.get(src)) is not None
+            and src_meta[0] == "live"
+            and (
+                (tgt_meta := claims_meta.get(tgt)) is None
+                or tgt_meta[0] != "live"
+                or tgt_meta[1] != digest
+            )
+        }
+    )
+    if stale_pairs:
+        insert_rows(
+            connection,
+            "stale_based_on_pins(source_identity, target_identity)",
+            stale_pairs,
+            verb="INSERT OR IGNORE",
+        )
 
 
 def check_whole_projection(connection: sqlite3.Connection, *, request: AssemblerRequest) -> None:

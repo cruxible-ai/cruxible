@@ -85,6 +85,11 @@ def service_land_authoring_submit(
     elif not may_activate:
         outcome = _stopped(proposal_id, reason="activation_not_permitted")
     else:
+        original_paths = (
+            _candidate_member_paths(coordinator.instance, submitted.status.candidate_digest)
+            if submitted.members
+            else None
+        )
         receipt, outcome = land_proposal(
             coordinator.instance, proposal_id=proposal_id, actor_id=actor.actor_id
         )
@@ -92,7 +97,12 @@ def service_land_authoring_submit(
             # Recompilation updated this intent's candidate association. Return
             # that association and the replacement member digests, not the
             # candidate originally submitted before the head moved.
-            submitted = _recompiled_submission(coordinator, actor=actor, submitted=submitted)
+            submitted = _recompiled_submission(
+                coordinator,
+                actor=actor,
+                submitted=submitted,
+                original_paths=original_paths,
+            )
             status = submitted.status
         if isinstance(receipt, contracts.ProposalRecompiled):
             status = status.model_copy(
@@ -220,11 +230,28 @@ def land_direct_proposal(
     )
 
 
+def _candidate_member_paths(
+    instance: PlaybillInstance, candidate_digest: str | None
+) -> dict[str, str] | None:
+    if candidate_digest is None:
+        return None
+    evidence = instance.proposal_evidence()
+    if evidence.read_closed_locator(candidate_digest) is not None:
+        return None
+    original = evidence.read_candidate(candidate_digest)
+    return {
+        digest: member.path
+        for member in original.members
+        if (digest := _member_digest(member)) is not None
+    }
+
+
 def _recompiled_submission(
     coordinator: AuthoringIntentCoordinator,
     *,
     actor: AuthenticatedActor,
     submitted: AuthoringSubmitResult,
+    original_paths: dict[str, str] | None = None,
 ) -> AuthoringSubmitResult:
     """Only a head race reaches here; work grows with this candidate's members."""
 
@@ -234,10 +261,14 @@ def _recompiled_submission(
     members = submitted.members
     if old_digest is not None and new_digest is not None and old_digest != new_digest:
         evidence = coordinator.instance.proposal_evidence()
-        original = evidence.read_candidate(old_digest)
+        paths_by_digest = (
+            original_paths
+            if original_paths is not None
+            else _candidate_member_paths(coordinator.instance, old_digest) or {}
+        )
         replacement = evidence.read_candidate(new_digest)
         by_path = {member.path: _member_digest(member) for member in replacement.members}
-        digests = {_member_digest(member): by_path.get(member.path) for member in original.members}
+        digests = {digest: by_path.get(path) for digest, path in paths_by_digest.items()}
         members = tuple(
             member.model_copy(
                 update={

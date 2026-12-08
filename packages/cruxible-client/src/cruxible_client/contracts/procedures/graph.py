@@ -93,19 +93,38 @@ def _reference_templates(
     if isinstance(node, CaptureEgressNode):
         yield "result", node.result
     if isinstance(node, ClaimsNode):
-        yield "for_each", node.for_each
-        yield "expect", node.expect
-        yield "subject", node.subject
-        yield "claims", node.claims
         from cruxible_client.contracts.procedures.claims import rationale_references
 
-        yield (
-            "rationale",
-            tuple(
-                ref for mapping in node.claims for ref in rationale_references(mapping.rationale)
-            ),
-        )
-        yield "where", node.where
+        if node.is_grouped:
+            for group in node.target_groups():
+                prefix = f"groups.{group.name}."
+                yield prefix + "for_each", group.for_each
+                yield prefix + "expect", group.expect
+                yield prefix + "subject", group.subject
+                yield prefix + "claims", group.claims
+                yield (
+                    prefix + "rationale",
+                    tuple(
+                        ref
+                        for mapping in group.claims
+                        for ref in rationale_references(mapping.rationale)
+                    ),
+                )
+                yield prefix + "where", group.where
+        else:
+            yield "for_each", node.for_each
+            yield "expect", node.expect
+            yield "subject", node.subject
+            yield "claims", node.claims
+            yield (
+                "rationale",
+                tuple(
+                    ref
+                    for mapping in (node.claims or ())
+                    for ref in rationale_references(mapping.rationale)
+                ),
+            )
+            yield "where", node.where
     if isinstance(node, ReadNode):
         if node.reads_claims:
             yield "subject_id", node.subject_id
@@ -213,9 +232,10 @@ def _validate_node_references(
     available: frozenset[str],
 ) -> None:
     if isinstance(node, ClaimsNode):
-        for predicate in (node.where, *(mapping.when for mapping in node.claims)):
-            if predicate is not None and set(predicate_step_aliases(predicate)) - available:
-                raise ProcedureGraphFormatError("Claims predicate reads an unavailable alias")
+        for group in node.target_groups():
+            for predicate in (group.where, *(mapping.when for mapping in group.claims)):
+                if predicate is not None and set(predicate_step_aliases(predicate)) - available:
+                    raise ProcedureGraphFormatError("Claims predicate reads an unavailable alias")
     if isinstance(node, GuardNode):
         missing = set(predicate_step_aliases(node.predicate)) - available
         if missing:

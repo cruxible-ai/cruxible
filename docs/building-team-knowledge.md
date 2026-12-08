@@ -52,7 +52,6 @@ rest on it, so neither lands without the other:
 from cruxible_client import Cruxible
 
 with Cruxible.connect() as cx:
-    w = cx.world()
     why = cx.section(
         "docs/decisions.md",
         heading="Ceramic pads for the 2019 Civic",
@@ -63,19 +62,19 @@ with Cruxible.connect() as cx:
             "as the replacement for bp-1142."
         ),
     )
-    outcome = (
-        w.catalog.decision.define("civic-brake-pads")
-        .set(
+    with cx.tx(because="Brake pad choice for the 2019 Civic.") as tx:
+        tx.put_raw(
+            "catalog.decision",
+            "civic-brake-pads",
             summary="Stock ceramic pads (bp-2210) for the 2019 Civic",
             status="accepted",
-            evidence=why,
+            governs=["catalog.vehicle/honda-civic-2019"],
+            cite=why,
         )
-        .add(governs=w.catalog.vehicle["honda-civic-2019"], evidence=why)
-        .write(because="Brake pad choice for the 2019 Civic.")
-    )
+    outcome = tx.receipt.outcome
     outcome.status                                    # 'accepted'
     outcome.subjects_added                            # ('catalog.decision/civic-brake-pads',)
-    [(c.field, c.after, c.verdict) for c in outcome.changes]
+    [(c.field, c.after, c.verdict) for c in outcome.changes if c.op != "create"]
     # [('summary', 'Stock ceramic pads (bp-2210) for the 2019 Civic', 'supported'),
     #  ('status', 'accepted', 'supported'),
     #  ('governs', 'catalog.vehicle/honda-civic-2019', 'supported')]
@@ -140,6 +139,18 @@ section (the repair, plus a `--because`); if it doesn't, retire or revise
 them. [Keeping knowledge current](keeping-knowledge-current.md)
 covers working through rows like these. More on writing documents and citing
 them is in [Documents and notes](documents-and-notes.md).
+
+## Match evidence to the scope of the Claim
+
+Cite a passage for a positive fact, a configuration value, or a documented
+ruling. `FileEvidence` and `SectionEvidence` track those exact bytes. To
+state “no uses of the retired helper in `src/`,” capture a complete search of
+`src/` with the query or tool and `matches: []`. Record verified absence as
+`none` when the field admits it. A missing or incomplete scan leaves the
+answer `unknown`. On a rerun, a match in a brand-new file can reopen the Claim
+in `next` when the new Capture is recorded as a contradiction. External
+changes outside cited passages and scanned scopes can go unnoticed. Follow
+the [starter scan recipe](evidence-and-admission.md#scope-backed-scans-for-negative-claims).
 
 ## Modeling habits
 
@@ -352,7 +363,7 @@ other:
 - **No cross-links needed?** Put them in separate instances on the same daemon.
   There is no extra daemon overhead, and each instance keeps its own `orient`
   and `next` surface, bearer credentials, approval policy, floor export, and
-  64-generation retention window.
+  8-generation retention window.
 
 Keep one workspace rule in mind: a directory holds a single `.cruxible/`
 binding, so one workspace folder attaches to at most one instance at a time. If

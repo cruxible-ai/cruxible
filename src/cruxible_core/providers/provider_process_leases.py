@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import hashlib
 import json
 import os
@@ -17,6 +18,7 @@ import time
 import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Literal, cast
 
@@ -201,12 +203,164 @@ def _current_boot_id() -> str:
     )
 
 
+_DARWIN_PROC_PIDTBSDINFO = 3
+_DARWIN_PROC_PIDTBSDINFO_SIZE = 136
+_DARWIN_CTL_KERN = 1
+_DARWIN_KERN_PROCARGS2 = 49
+
+
+@lru_cache(maxsize=1)
+def _darwin_libsystem() -> ctypes.CDLL | None:
+    """Load libSystem once on Darwin for non-setuid process inspection."""
+
+    if platform.system() != "Darwin":
+        return None
+    try:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    except OSError:
+        return None
+    lib.proc_listallpids.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.proc_listallpids.restype = ctypes.c_int
+    lib.proc_pidinfo.argtypes = [
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_uint64,
+        ctypes.c_void_p,
+        ctypes.c_int,
+    ]
+    lib.proc_pidinfo.restype = ctypes.c_int
+    lib.sysctl.argtypes = [
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.c_uint,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+    ]
+    lib.sysctl.restype = ctypes.c_int
+    return lib
+
+
+def _darwin_bsdinfo(pid: int) -> tuple[int, int, int, int, int, str] | None:
+    """Return (pid, ppid, pgid, start_sec, start_usec, name) via libproc."""
+
+    lib = _darwin_libsystem()
+    if lib is None:
+        return None
+    buf = ctypes.create_string_buffer(_DARWIN_PROC_PIDTBSDINFO_SIZE)
+    size = lib.proc_pidinfo(
+        pid,
+        _DARWIN_PROC_PIDTBSDINFO,
+        0,
+        buf,
+        _DARWIN_PROC_PIDTBSDINFO_SIZE,
+    )
+    if size != _DARWIN_PROC_PIDTBSDINFO_SIZE:
+        return None
+    raw = buf.raw
+    pbi_pid, pbi_ppid = struct.unpack_from("<II", raw, 12)
+    pbi_pgid = struct.unpack_from("<I", raw, 100)[0]
+    start_sec, start_usec = struct.unpack_from("<QQ", raw, 120)
+    pbi_name = raw[64:96].split(b"\x00", 1)[0].decode("utf-8", "replace")
+    if not pbi_name:
+        pbi_name = raw[48:64].split(b"\x00", 1)[0].decode("utf-8", "replace")
+    return pbi_pid, pbi_ppid, pbi_pgid, start_sec, start_usec, pbi_name
+
+
+def _darwin_process_command(pid: int, fallback_name: str) -> str:
+    """Read full argv via sysctl KERN_PROCARGS2 when permitted, else pbi_name."""
+
+    lib = _darwin_libsystem()
+    if lib is None:
+        return fallback_name
+    mib = (ctypes.c_int * 3)(_DARWIN_CTL_KERN, _DARWIN_KERN_PROCARGS2, pid)
+    size = ctypes.c_size_t(0)
+    if lib.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or size.value < 4:
+        return fallback_name
+    buf = ctypes.create_string_buffer(size.value)
+    if lib.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0 or size.value < 4:
+        return fallback_name
+    raw = buf.raw[: size.value]
+    argc = struct.unpack_from("<i", raw, 0)[0]
+    if argc <= 0:
+        return fallback_name
+    rest = raw[4:]
+    nul = rest.find(b"\x00")
+    if nul < 0:
+        return fallback_name
+    after_exec = rest[nul + 1 :].lstrip(b"\x00")
+    parts = after_exec.split(b"\x00", argc)[:argc]
+    command = " ".join(part.decode("utf-8", "replace") for part in parts if part)
+    return command or fallback_name
+
+
+def _darwin_libproc_start_time(pid: int) -> str:
+    info = _darwin_bsdinfo(pid)
+    if info is None:
+        raise ProviderLocalRuntimeRefused(
+            "provider_process_lease_invalid",
+            "the operating-system process start time is unavailable",
+        )
+    return f"{info[3]}.{info[4]:06d}"
+
+
+def _darwin_libproc_process_rows() -> tuple[_ProviderProcessRow, ...]:
+    lib = _darwin_libsystem()
+    if lib is None:
+        raise ProviderLocalRuntimeRefused(
+            "provider_process_lease_invalid",
+            "the operating-system process table is unavailable",
+        )
+    estimated = lib.proc_listallpids(None, 0)
+    if estimated <= 0:
+        raise ProviderLocalRuntimeRefused(
+            "provider_process_lease_invalid",
+            "the operating-system process table is unavailable",
+        )
+    buf = (ctypes.c_int * (estimated + 128))()
+    actual = lib.proc_listallpids(buf, ctypes.sizeof(buf))
+    if actual <= 0:
+        raise ProviderLocalRuntimeRefused(
+            "provider_process_lease_invalid",
+            "the operating-system process table is unavailable",
+        )
+    rows: list[_ProviderProcessRow] = []
+    for raw_pid in buf[:actual]:
+        pid = int(raw_pid)
+        if pid <= 0:
+            continue
+        info = _darwin_bsdinfo(pid)
+        if info is None:
+            continue
+        try:
+            session_id = os.getsid(pid)
+        except OSError:
+            continue
+        rows.append(
+            _ProviderProcessRow(
+                pid=info[0],
+                parent_pid=info[1],
+                process_group_id=info[2],
+                session_id=session_id,
+                command=_darwin_process_command(pid, info[5]),
+            )
+        )
+    if not rows:
+        raise ProviderLocalRuntimeRefused(
+            "provider_process_lease_invalid",
+            "the operating-system process table is unavailable",
+        )
+    return tuple(rows)
+
+
 def _process_start_time(pid: int) -> str:
     """Return the OS-reported start token for one live pid.
 
     Linux procfs carries a jiffy token. The portable ``ps lstart`` fallback is
     whole-second precise, so same-second PID reuse remains a documented local
-    fence limit until a host adapter supplies a finer token.
+    fence limit until a host adapter supplies a finer token. Inside a Darwin
+    Seatbelt sandbox where setuid ``ps`` raises PermissionError, libproc
+    ``PROC_PIDTBSDINFO`` supplies a microsecond-precise start token.
     """
 
     stat_path = Path(f"/proc/{pid}/stat")
@@ -226,6 +380,13 @@ def _process_start_time(pid: int) -> str:
             text=True,
             check=False,
         )
+    except PermissionError as exc:
+        if platform.system() == "Darwin":
+            return _darwin_libproc_start_time(pid)
+        raise ProviderLocalRuntimeRefused(
+            "provider_process_lease_invalid",
+            "the operating-system process start time is unavailable",
+        ) from exc
     except OSError as exc:
         raise ProviderLocalRuntimeRefused(
             "provider_process_lease_invalid",
@@ -248,6 +409,13 @@ def _process_rows() -> tuple[_ProviderProcessRow, ...]:
             text=True,
             check=False,
         )
+    except PermissionError as exc:
+        if platform.system() == "Darwin":
+            return _darwin_libproc_process_rows()
+        raise ProviderLocalRuntimeRefused(
+            "provider_process_lease_invalid",
+            "the operating-system process table is unavailable",
+        ) from exc
     except OSError as exc:
         raise ProviderLocalRuntimeRefused(
             "provider_process_lease_invalid",

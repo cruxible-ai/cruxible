@@ -677,29 +677,33 @@ downgrade or reinstall).
 ### Revise a kit's Document
 
 A Document a kit installs (its review guidance, say) lands as a Document
-only: no file appears in your workspace and `.cruxible/files.yaml` gets no
-entry. To revise it, write its body to a file, catalogue the file as that
-Document, record its links, then propose the edited file:
+only: no file appears in your workspace and no workspace source is registered
+yet. To revise it, write its body to a file, register the file with `cruxible
+source add`, declare its Document fields (`document_id`, `document_kind`,
+`title`, and `governance_scope`) in the optional `.cruxible/files.yaml` view
+(exported with `cruxible source export` or written via `cx.files.add(...)`),
+record its links, then propose the edited file:
 
 ~~~bash
 cruxible get Document:catalog.fitment-review                  # title, kind, links
 cruxible get Document:catalog.fitment-review --detail body --output docs/fitment-review.md
-cruxible files add fitment-review docs/fitment-review.md --document-id catalog.fitment-review \
-  --document-kind guidance --title "Fitment review" --scope catalog
+cruxible source add --id fitment-review docs/fitment-review.md
+cruxible source export                                        # add document_* fields to fitment-review
 cruxible link docs/fitment-review.md --guides ClaimType:catalog.part.fits
 # edit docs/fitment-review.md, then:
 cruxible files propose --file fitment-review --name fitment-review-local
 ~~~
 
-Give `files add` the Document's own id, kind and title, and its governance
-scope, which `get` does not print: it is `governance_scope` in the kit
-directory's `artifacts/documents/<id>.json`. Run `cruxible link FILE --guides
-IDENTITY` for every link `get` lists before the first `files propose`: the
-catalog entry carries the links, and a revision proposed from an entry without
-them drops them (run `link` again to restore one). Afterwards `kit status`
-lists the Document as `edited locally: documents/catalog.fitment-review.json`,
-and an upgrade replaces your revision unless you keep it (`--keep
-document:catalog.fitment-review` or `--keep-local-edits`).
+Give the `.cruxible/files.yaml` entry the Document's own `document_id`,
+`document_kind`, `title`, and `governance_scope`, which `get` does not print:
+it is `governance_scope` in the kit directory's `artifacts/documents/<id>.json`.
+Run `cruxible link FILE --guides IDENTITY` for every link `get` lists before
+the first `files propose`: the catalog entry carries the links, and a revision
+proposed from an entry without them drops them (run `link` again to restore
+one). Afterwards `kit status` lists the Document as `edited locally:
+documents/catalog.fitment-review.json`, and an upgrade replaces your revision
+unless you keep it (`--keep document:catalog.fitment-review` or
+`--keep-local-edits`).
 
 ### Remove
 

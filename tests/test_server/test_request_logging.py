@@ -494,3 +494,121 @@ def test_configure_request_logging_is_callable(request_log_buffer: io.StringIO) 
     daemon's JSON configuration does not leak into later test files.
     """
     configure_request_logging()
+
+
+def test_timed_access_logs_include_utc_timestamp_latency_and_strip_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L4: daemon access logs record ISO/UTC timestamps and ms latency without secrets."""
+    import logging
+    import re
+
+    from fastapi.testclient import TestClient
+
+    from cruxible_core.server.app import create_app
+    from cruxible_core.server.request_logging import (
+        ACCESS_LOGGER_NAME,
+        configure_access_logging,
+        format_access_log_line,
+    )
+
+    monkeypatch.setenv("CRUXIBLE_STATE_ROOT", str(tmp_path / "state"))
+    monkeypatch.setenv("CRUXIBLE_SERVER_AUTH", "1")
+    monkeypatch.setenv("CRUXIBLE_SERVER_TOKEN", "test-server-secret-token")
+    reset_permissions()
+    reset_registry()
+    reset_runtime_credential_store()
+    get_playbill_manager().clear()
+    buf = io.StringIO()
+    logger = logging.getLogger(ACCESS_LOGGER_NAME)
+    prior_level = logger.level
+    prior_propagate = logger.propagate
+    prior_handlers = list(logger.handlers)
+    try:
+        configure_access_logging(stream=buf)
+        with TestClient(create_app()) as client:
+            ok = client.get(
+                "/version?token=query-secret-xyz",
+                headers={"Authorization": "Bearer header-secret-abc"},
+            )
+            assert ok.status_code == 200
+            denied = client.get(
+                "/api/v1/hosts?api_key=query-secret-999",
+                headers={"Authorization": "Bearer wrong-bearer-secret-zzz"},
+            )
+            assert denied.status_code == 401
+    finally:
+        logger.handlers[:] = prior_handlers
+        logger.setLevel(prior_level)
+        logger.propagate = prior_propagate
+
+    lines = [line for line in buf.getvalue().splitlines() if line.strip()]
+    assert len(lines) == 2, lines
+    pattern = re.compile(
+        r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z INFO \S+ "
+        r'"GET (/version|/api/v1/hosts) HTTP/1\.1" (200|401) \d+\.\dms$'
+    )
+    for line in lines:
+        assert pattern.match(line), f"unexpected access log format: {line!r}"
+    combined = "\n".join(lines)
+    for secret in (
+        "query-secret-xyz",
+        "header-secret-abc",
+        "query-secret-999",
+        "wrong-bearer-secret-zzz",
+        "test-server-secret-token",
+    ):
+        assert secret not in combined
+
+    # Control characters and embedded query components are stripped cleanly.
+    sanitized = format_access_log_line(
+        timestamp="2026-12-05T19:00:00.000000Z",
+        client="127.0.0.1\r\n",
+        method="GET",
+        path="/api/v1/get\n?secret=123",
+        http_version="1.1",
+        status=200,
+        duration_ms=3.45,
+    )
+    assert "\n" not in sanitized and "\r" not in sanitized and "secret=123" not in sanitized
+    assert sanitized.endswith('"GET /api/v1/get HTTP/1.1" 200 3.5ms')
+
+
+def test_access_log_handler_drops_records_when_stream_closed(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Closing the stream bound to configure_access_logging must not emit logging tracebacks."""
+    import logging
+
+    from cruxible_core.server.request_logging import (
+        ACCESS_LOGGER_NAME,
+        configure_access_logging,
+    )
+
+    class _CloseOnWrite(io.StringIO):
+        def write(self, s: str) -> int:
+            self.close()
+            return super().write(s)
+
+    logger = logging.getLogger(ACCESS_LOGGER_NAME)
+    prior_level = logger.level
+    prior_propagate = logger.propagate
+    prior_handlers = list(logger.handlers)
+    line = '2026-12-08T00:00:00.000000Z INFO testclient:50000 "GET /version HTTP/1.1" 200 1.0ms'
+    try:
+        closed_buf = io.StringIO()
+        configure_access_logging(stream=closed_buf)
+        closed_buf.close()
+        logger.info(line)
+
+        configure_access_logging(stream=_CloseOnWrite())
+        logger.info(line)
+    finally:
+        logger.handlers[:] = prior_handlers
+        logger.setLevel(prior_level)
+        logger.propagate = prior_propagate
+
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.err
+    assert "Logging error" not in captured.err
+    assert captured.out == ""

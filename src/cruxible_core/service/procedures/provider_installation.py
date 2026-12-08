@@ -6,13 +6,18 @@ import fcntl
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import tempfile
+import threading
+import time
 import tomllib
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+import weakref
+from collections import OrderedDict
+from collections.abc import Collection, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import unquote, urlsplit
@@ -63,8 +68,12 @@ from cruxible_core.providers.package_index import (
 )
 from cruxible_core.providers.package_materialization import (
     ArtifactTransport,
+    ProviderEnvironmentGcReport,
+    directory_size_bytes,
     package_preparation_errors,
+    pin_provider_environment,
     prepare_provider_package,
+    sweep_unreferenced_provider_environments,
     toolchain,
     uv_executable,
 )
@@ -240,9 +249,10 @@ def _index_urls(operator: ProviderRuntimeOperator) -> tuple[str, ...]:
     return operator.config.provider_index_urls or DEFAULT_PROVIDER_INDEX_URLS
 
 
-def _index_transport(index_urls: tuple[str, ...]) -> ArtifactTransport:
+def _index_transport(index_urls: tuple[str, ...], *, offline: bool = False) -> ArtifactTransport:
     return ArtifactTransport(
-        *(Path(unquote(urlsplit(url).path)) for url in index_urls if url.startswith("file:"))
+        *(Path(unquote(urlsplit(url).path)) for url in index_urls if url.startswith("file:")),
+        offline=offline,
     )
 
 
@@ -285,8 +295,10 @@ def _index_source_files(
     index_urls: tuple[str, ...],
     custody: Path,
     expected: ExpectedProviderBuild | None = None,
+    *,
+    offline: bool = False,
 ) -> tuple[Path, Path, tuple[Path, ...]]:
-    transport = _index_transport(index_urls)
+    transport = _index_transport(index_urls, offline=offline)
     wheel = custody / release.filename
     _write(wheel, fetch_release(release, index_urls, transport))
     lock = custody / "uv.lock"
@@ -320,7 +332,9 @@ def _source_files(
 ) -> tuple[Path, Path, tuple[Path, ...]]:
     enforce_customer_code_execution_supported()
     if release is not None:
-        return _index_source_files(release, _index_urls(operator), custody, expected)
+        return _index_source_files(
+            release, _index_urls(operator), custody, expected, offline=request.offline
+        )
     if request.package is None:
         assert request.wheel is not None and request.lock_digest is not None
         access = BodyAccessContext(principal_id="provider-installation", can_read_body=True)
@@ -364,6 +378,7 @@ def _source_files(
             raise ConfigError("provider build did not produce exactly one wheel")
         wheels[name] = custody / built[0].name
         _write(wheels[name], built[0].read_bytes())
+        shutil.rmtree(output, ignore_errors=True)
     return (
         wheels[request.package],
         lock,
@@ -725,12 +740,17 @@ def service_install_provider(
         with package_preparation_errors():
             source = _repository_fingerprint(operator, request.package)
     elif request.package:
+        index_urls = _index_urls(operator)
+        if request.offline:
+            local_index_urls = tuple(url for url in index_urls if url.startswith("file:"))
+            if local_index_urls:
+                index_urls = local_index_urls
         with package_preparation_errors():
             release = find_release(
-                _index_urls(operator),
+                index_urls,
                 request.package,
                 request.version,
-                _index_transport(_index_urls(operator)),
+                _index_transport(index_urls, offline=request.offline),
             )
         if expected_build is not None:
             # The index's listing names the wheel's hash: refuse before fetching it.
@@ -744,9 +764,10 @@ def service_install_provider(
         "playbill-provider-installation-request-v1",
         {
             # The preparation is the package's alone: whether its registration
-            # also moves Lines changes the proposal, never what is prepared.
+            # also moves Lines or forbids network fetches never changes what is prepared.
             "request": request.model_dump(
-                mode="json", exclude={"reverify", "dry_run", "at", "move", "move_only"}
+                mode="json",
+                exclude={"reverify", "dry_run", "at", "move", "move_only", "offline"},
             ),
             "source": source,
         },
@@ -993,12 +1014,24 @@ class BatchedProviderPreparations:
     just before the kit submits, as a lone install registers before it proposes,
     so admission refusing the combined candidate leaves those deployments
     registered with no accepted build (registration grants no execution).
+
+    Shared environment use pins (``LOCK_SH`` on stable ``.use.lock`` files) are
+    held on ``_env_pins`` across batch preparation, ``register_all``, and the
+    kit's proposal admission, and are released when ``release_pins`` is called
+    or when the batch object goes out of scope.
     """
 
     def __init__(self, *, base_oid: str) -> None:
         self.base_oid = base_oid
         self.items: list[PreparedProviderRegistration] = []
         self._registered = False
+        self._env_pins = ExitStack()
+        self._finalizer = weakref.finalize(self, self._env_pins.close)
+
+    def release_pins(self) -> None:
+        """Release all shared environment use pins held for this batch."""
+
+        self._finalizer()
 
     def register_all(self) -> None:
         """Publish every prepared deployment, each under its installation's lock."""
@@ -1034,6 +1067,9 @@ class BatchedProviderPreparations:
 _BATCHED_PREPARATIONS: ContextVar[BatchedProviderPreparations | None] = ContextVar(
     "cruxible_batched_provider_preparations", default=None
 )
+_ACTIVE_ENV_PINS: ContextVar[ExitStack | None] = ContextVar(
+    "cruxible_active_provider_env_pins", default=None
+)
 
 
 @contextmanager
@@ -1047,8 +1083,51 @@ def collect_provider_preparations(*, base_oid: str) -> Iterator[BatchedProviderP
     token = _BATCHED_PREPARATIONS.set(batch)
     try:
         yield batch
+    except BaseException:
+        batch.release_pins()
+        raise
     finally:
         _BATCHED_PREPARATIONS.reset(token)
+
+
+def _environment_pin_keys(
+    configured: Any,
+    provider: Any,
+) -> tuple[tuple[str, str], ...]:
+    """Extract ``(lock_hex, env_dirname)`` keys for one prepared provider."""
+
+    keys: list[tuple[str, str]] = []
+    env_rel = getattr(configured, "environment_path", None)
+    if isinstance(env_rel, str):
+        parts = Path(env_rel).parts
+        if len(parts) >= 3 and parts[-3] == "raw-locks":
+            keys.append((parts[-2], parts[-1]))
+    runtime = getattr(provider, "runtime_artifact", None)
+    local_env = getattr(runtime, "local_env", None)
+    if local_env is not None:
+        lock_sha = getattr(local_env, "lock_sha256", None)
+        mats = getattr(local_env, "materialization_digests", None)
+        if isinstance(lock_sha, str) and lock_sha and isinstance(mats, Mapping):
+            lock_hex = lock_sha.removeprefix("sha256:")
+            for mat in mats.values():
+                if isinstance(mat, str) and mat:
+                    keys.append((lock_hex, mat.replace(":", "-")))
+    return tuple(dict.fromkeys(keys))
+
+
+def _pin_prepared_environment(
+    cache_root: Path,
+    env_pins: ExitStack | None,
+    configured: Any,
+    provider: Any,
+) -> None:
+    """Acquire shared use pins for *configured*/*provider* on *env_pins*."""
+
+    if env_pins is None:
+        return
+    for lock_hex, env_name in _environment_pin_keys(configured, provider):
+        if _is_safe_dirname(lock_hex) and _is_safe_dirname(env_name):
+            env_pins.enter_context(pin_provider_environment(cache_root, lock_hex, env_name))
 
 
 @dataclass(frozen=True)
@@ -1075,12 +1154,15 @@ def _prepare_installation(
     """The retained preparation of this installation, or a fresh one (fetch, build, verify)."""
 
     prepared_path = directory / "prepared.json"
+    cache_root = operator.state_root / "provider-environments"
+    env_pins = _ACTIVE_ENV_PINS.get()
     rewrite_prepared = False
     if prepared_path.exists():
         saved = json.loads(prepared_path.read_bytes())
         document = PackageRegistrationDocumentV1.model_validate(saved["document"])
         provider = _prepared_provider(saved["provider"])
         configured = ProviderDeploymentConfigV1.model_validate(saved["deployment"])
+        _pin_prepared_environment(cache_root, env_pins, configured, provider)
         # If publication completed before a crash updating prepared.json, reuse
         # the newer operational proof. Never downgrade it to the cached V1 proof.
         published = next(
@@ -1111,8 +1193,11 @@ def _prepare_installation(
                 expected_build.lock_sha256,
             )
         deployment = operator._deployment(configured)
+        shared_runtime_dir = operator.state_root / "provider-environments" / "runtimes"
         if request.reverify:
-            verified = verify_provider_installation(provider, deployment)
+            verified = verify_provider_installation(
+                provider, deployment, shared_runtime_dir=shared_runtime_dir
+            )
             if verified != configured.installation_verification:
                 if not verification_format_upgrade(configured.installation_verification, verified):
                     raise ConfigError("re-verification differs from retained installation")
@@ -1139,15 +1224,20 @@ def _prepare_installation(
                 wheel=wheel,
                 lock_path=lock_path,
                 dependency_wheels=dependencies,
-                cache_root=operator.state_root / "provider-environments",
+                cache_root=cache_root,
                 extras=request.extras,
                 control_domain=request.control_domain,
                 index_urls=operator.config.provider_index_urls
                 if release is None and request.package
                 else _index_urls(operator),
+                offline=request.offline,
+                env_pins=env_pins,
             )
         document, provider, deployment = prepared.document, prepared.provider, prepared.deployment
-        verification = verify_provider_installation(provider, deployment)
+        shared_runtime_dir = operator.state_root / "provider-environments" / "runtimes"
+        verification = verify_provider_installation(
+            provider, deployment, shared_runtime_dir=shared_runtime_dir
+        )
         deployment = replace(deployment, installation_verification=verification)
         configured = ProviderDeploymentConfigV1.model_validate(
             dict(
@@ -1177,6 +1267,7 @@ def _prepare_installation(
                 }
             ),
         )
+        record_installation_index(directory.parent, directory.name, provider)
     return _PreparedInstallation(document, provider, configured, deployment, rewrite_prepared)
 
 
@@ -1195,110 +1286,83 @@ def _install_locked(
     expected_build: ExpectedProviderBuild | None = None,
 ) -> ProviderInstallResult:
     prepared_path = directory / "prepared.json"
-    prepared = _prepare_installation(
-        instance, operator, request, directory, source, release, expected_build
-    )
-    document, provider, configured = prepared.document, prepared.provider, prepared.configured
-    deployment, rewrite_prepared = prepared.deployment, prepared.rewrite_prepared
-    # Before the deployment is registered: the Provider law holds against the
-    # Contracts its operations pin.
+    cache_root = operator.state_root / "provider-environments"
     batch = _BATCHED_PREPARATIONS.get()
-    if batch is not None and not request.move:
-        # A kit add: the build joins the kit's own candidate, derived at the base
-        # the kit plans on; registration waits for the kit (register_all).
-        candidate_tree, changed, build = _definition_changes(
-            instance, document, provider, batch.base_oid
-        )
-        registered = not changed
-        path = provider_path(build.identity.name)
-        rendered = candidate_tree[path] if changed else render_provider(build)
-        operations = _operation_readiness(document, provider, deployment, operator, request)
-        batch.items.append(
-            PreparedProviderRegistration(
-                provider_id=build.provider_name,
-                build=build,
-                path=path,
-                rendered=rendered,
-                operator=operator,
-                configured=configured,
-                prepared_path=prepared_path,
-                document=document,
-                provider=provider,
-                rewrite_prepared=rewrite_prepared,
-                operations=operations,
-                already_registered=registered,
+    batched = batch is not None and not request.move
+    with ExitStack() as local_pins:
+        env_pins = batch._env_pins if batched and batch is not None else local_pins
+        pin_token = _ACTIVE_ENV_PINS.set(env_pins)
+        try:
+            prepared = _prepare_installation(
+                instance,
+                operator,
+                request,
+                directory,
+                source,
+                release,
+                expected_build,
             )
-        )
-        return ProviderInstallResult(
-            installation_id=identifier,
-            provider_id=build.provider_name,
-            build=build.identity.name,
-            status="ready",
-            installed=True,
-            registered=registered,
-            operations=operations,
-            detail=(
-                "Installation and registration grant no execution permissions. "
-                "Runtime resources require verification."
+        finally:
+            _ACTIVE_ENV_PINS.reset(pin_token)
+        document, provider, configured = prepared.document, prepared.provider, prepared.configured
+        deployment, rewrite_prepared = prepared.deployment, prepared.rewrite_prepared
+        _pin_prepared_environment(cache_root, env_pins, configured, provider)
+        # Before the deployment is registered: the Provider law holds against the
+        # Contracts its operations pin.
+        if batched and batch is not None:
+            # A kit add: the build joins the kit's own candidate, derived at the base
+            # the kit plans on; registration waits for the kit (register_all).
+            candidate_tree, changed, build = _definition_changes(
+                instance, document, provider, batch.base_oid
             )
-            if any(item.missing_requirements for item in operations)
-            else None,
-        )
-    base = instance.accepted_coordinate()
-    candidate_tree, changed, build = _definition_changes(instance, document, provider, base.git_oid)
-    registered = not changed
-    move = _InstallMove()
-    if request.move:
-        candidate_tree, changed, move = _with_build_move(
-            instance, base, candidate_tree, changed, build, request.move_only
-        )
-        if move.refused is not None:
+            _pin_prepared_environment(cache_root, env_pins, configured, build)
+            registered = not changed
+            path = provider_path(build.identity.name)
+            rendered = candidate_tree[path] if changed else render_provider(build)
+            operations = _operation_readiness(document, provider, deployment, operator, request)
+            batch.items.append(
+                PreparedProviderRegistration(
+                    provider_id=build.provider_name,
+                    build=build,
+                    path=path,
+                    rendered=rendered,
+                    operator=operator,
+                    configured=configured,
+                    prepared_path=prepared_path,
+                    document=document,
+                    provider=provider,
+                    rewrite_prepared=rewrite_prepared,
+                    operations=operations,
+                    already_registered=registered,
+                )
+            )
             return ProviderInstallResult(
                 installation_id=identifier,
                 provider_id=build.provider_name,
                 build=build.identity.name,
-                status="blocked",
+                status="ready",
                 installed=True,
                 registered=registered,
-                **move.fields(),
-                detail=f"Nothing proposed; the move is blocked: {move.refused}",
-            )
-    _register_deployment(operator, configured)
-    if rewrite_prepared:
-        _write(
-            prepared_path,
-            canonical_bytes(
-                {
-                    "document": document.model_dump(mode="json"),
-                    "provider": provider.model_dump(mode="json"),
-                    "deployment": configured.model_dump(mode="json"),
-                }
-            ),
-        )
-    proposal_id = candidate_digest = None
-    # ``registered``: the build is accepted; ``landed``: nothing this install
-    # proposes (the build, and with ``move`` the Lines moved to it) is pending.
-    landed = not changed
-    activation_blocked = False
-    if changed:
-        suffix = _registration_suffix(base, candidate_tree, changed)
-        target = f"refs/proposals/{actor_id}/provider-install-{suffix}"
-        pending = open_proposal_at_target(instance, target)
-        if pending is None:
-            with refusing_moved_head(instance, mode):
-                submitted = instance.proposal_service().submit(
-                    actor=AuthenticatedActor(actor_id=actor_id),
-                    request=ProposalAdmissionRequest(
-                        target_ref=target, proposed_base_oid=base.git_oid
-                    ),
-                    candidate_tree=candidate_tree,
-                    timestamp=timestamp,
-                    confirm_head=mode.confirm_head,
+                operations=operations,
+                detail=(
+                    "Installation and registration grant no execution permissions. "
+                    "Runtime resources require verification."
                 )
-            if (
-                submitted.evaluation.verdict != "candidate"
-                or submitted.evaluation.candidate_digest is None
-            ):
+                if any(item.missing_requirements for item in operations)
+                else None,
+            )
+        base = instance.accepted_coordinate()
+        candidate_tree, changed, build = _definition_changes(
+            instance, document, provider, base.git_oid
+        )
+        _pin_prepared_environment(cache_root, env_pins, configured, build)
+        registered = not changed
+        move = _InstallMove()
+        if request.move:
+            candidate_tree, changed, move = _with_build_move(
+                instance, base, candidate_tree, changed, build, request.move_only
+            )
+            if move.refused is not None:
                 return ProviderInstallResult(
                     installation_id=identifier,
                     provider_id=build.provider_name,
@@ -1306,51 +1370,108 @@ def _install_locked(
                     status="blocked",
                     installed=True,
                     registered=registered,
-                    proposal_id=submitted.admission.proposal_id,
                     **move.fields(),
-                    detail="Registration refused: "
-                    + "; ".join(item.code for item in submitted.evaluation.diagnostics),
+                    detail=f"Nothing proposed; the move is blocked: {move.refused}",
                 )
-            proposal_id, candidate_digest = (
-                submitted.admission.proposal_id,
-                submitted.evaluation.candidate_digest,
+        _register_deployment(operator, configured)
+        if rewrite_prepared:
+            _write(
+                prepared_path,
+                canonical_bytes(
+                    {
+                        "document": document.model_dump(mode="json"),
+                        "provider": provider.model_dump(mode="json"),
+                        "deployment": configured.model_dump(mode="json"),
+                    }
+                ),
             )
-        else:
-            proposal_id, candidate_digest = pending.proposal_id, pending.candidate_digest
-        assert candidate_digest is not None
-        evidence = instance.proposal_evidence().read_candidate(candidate_digest)
-        if not evidence.approval_requirements:
-            activation = service_activate_playbill_proposal(
-                instance, proposal_id=proposal_id, activated_by=actor_id
+            record_installation_index(directory.parent, directory.name, provider)
+        proposal_id = candidate_digest = None
+        # ``registered``: the build is accepted; ``landed``: nothing this install
+        # proposes (the build, and with ``move`` the Lines moved to it) is pending.
+        landed = not changed
+        activation_blocked = False
+        if changed:
+            suffix = _registration_suffix(base, candidate_tree, changed)
+            target = f"refs/proposals/{actor_id}/provider-install-{suffix}"
+            pending = open_proposal_at_target(instance, target)
+            if pending is None:
+                with refusing_moved_head(instance, mode):
+                    submitted = instance.proposal_service().submit(
+                        actor=AuthenticatedActor(actor_id=actor_id),
+                        request=ProposalAdmissionRequest(
+                            target_ref=target, proposed_base_oid=base.git_oid
+                        ),
+                        candidate_tree=candidate_tree,
+                        timestamp=timestamp,
+                        confirm_head=mode.confirm_head,
+                    )
+                if (
+                    submitted.evaluation.verdict != "candidate"
+                    or submitted.evaluation.candidate_digest is None
+                ):
+                    return ProviderInstallResult(
+                        installation_id=identifier,
+                        provider_id=build.provider_name,
+                        build=build.identity.name,
+                        status="blocked",
+                        installed=True,
+                        registered=registered,
+                        proposal_id=submitted.admission.proposal_id,
+                        **move.fields(),
+                        detail="Registration refused: "
+                        + "; ".join(item.code for item in submitted.evaluation.diagnostics),
+                    )
+                proposal_id, candidate_digest = (
+                    submitted.admission.proposal_id,
+                    submitted.evaluation.candidate_digest,
+                )
+            else:
+                proposal_id, candidate_digest = pending.proposal_id, pending.candidate_digest
+            assert candidate_digest is not None
+            evidence = instance.proposal_evidence().read_candidate(candidate_digest)
+            if not evidence.approval_requirements:
+                activation = service_activate_playbill_proposal(
+                    instance, proposal_id=proposal_id, activated_by=actor_id
+                )
+                landed = activation.status == "accepted"
+                registered = registered or landed
+                activation_blocked = not landed
+        if changed and landed:
+            _maybe_gc_after_install(
+                instance,
+                operator,
+                current_dir=directory,
+                provider_name=build.provider_name,
+                moved_from_builds=tuple(
+                    item.from_build for item in move.moved if item.action == "successor"
+                ),
             )
-            landed = activation.status == "accepted"
-            registered = registered or landed
-            activation_blocked = not landed
-    operations = _operation_readiness(document, provider, deployment, operator, request)
-    return ProviderInstallResult(
-        installation_id=identifier,
-        provider_id=build.provider_name,
-        build=build.identity.name,
-        status="blocked"
-        if activation_blocked
-        else "awaiting_approval"
-        if not landed
-        else "blocked"
-        if any(item.missing_requirements for item in operations)
-        else "ready",
-        installed=True,
-        registered=registered,
-        operations=tuple(operations),
-        proposal_id=proposal_id,
-        candidate_digest=candidate_digest,
-        **move.fields(),
-        detail=(
-            "Installation and registration grant no execution permissions. "
-            "Runtime resources require verification."
+        operations = _operation_readiness(document, provider, deployment, operator, request)
+        return ProviderInstallResult(
+            installation_id=identifier,
+            provider_id=build.provider_name,
+            build=build.identity.name,
+            status="blocked"
+            if activation_blocked
+            else "awaiting_approval"
+            if not landed
+            else "blocked"
+            if any(item.missing_requirements for item in operations)
+            else "ready",
+            installed=True,
+            registered=registered,
+            operations=tuple(operations),
+            proposal_id=proposal_id,
+            candidate_digest=candidate_digest,
+            **move.fields(),
+            detail=(
+                "Installation and registration grant no execution permissions. "
+                "Runtime resources require verification."
+            )
+            if any(item.missing_requirements for item in operations)
+            else None,
         )
-        if any(item.missing_requirements for item in operations)
-        else None,
-    )
 
 
 def _operation_readiness(
@@ -1410,3 +1531,918 @@ def _operation_readiness(
             for name in served[implementation.entrypoint]
         )
     return tuple(operations)
+
+
+_UNPREPARED_INSTALLATION_GRACE_SECONDS = 60.0
+
+
+@dataclass(frozen=True)
+class ProviderCustodyGcReport:
+    """Summary of one mark-sweep pass over provider custody and environments."""
+
+    removed_installations: tuple[Path, ...] = ()
+    kept_installations: int = 0
+    environments: ProviderEnvironmentGcReport = field(default_factory=ProviderEnvironmentGcReport)
+    reclaimed_bytes: int = 0
+    skipped_reason: str | None = None
+
+
+@dataclass
+class _ProviderReferences:
+    """Provider builds, locks, environments, and deployments pinned by live state."""
+
+    env_keys: set[tuple[str, str]] = field(default_factory=set)
+    lock_hashes: set[str] = field(default_factory=set)
+    deployment_digests: set[str] = field(default_factory=set)
+    build_names: set[str] = field(default_factory=set)
+
+    def update(self, other: _ProviderReferences) -> None:
+        self.env_keys.update(other.env_keys)
+        self.lock_hashes.update(other.lock_hashes)
+        self.deployment_digests.update(other.deployment_digests)
+        self.build_names.update(other.build_names)
+
+
+def _record_provider_refs(provider: ProviderAny, refs: _ProviderReferences) -> None:
+    refs.build_names.add(provider.identity.name)
+    runtime = getattr(provider, "runtime_artifact", None)
+    local_env = getattr(runtime, "local_env", None)
+    if local_env is None:
+        return
+    lock_sha256 = str(local_env.lock_sha256)
+    lock_hex = lock_sha256.removeprefix("sha256:")
+    distribution = getattr(runtime, "distribution", None)
+    dist_sha256 = getattr(distribution, "sha256", None)
+    materializations = local_env.materialization_digests
+    if materializations:
+        for pin_key, materialization in materializations.items():
+            mat_str = str(materialization)
+            refs.env_keys.add((lock_hex, mat_str.replace(":", "-")))
+            if isinstance(dist_sha256, str):
+                digest = "sha256:" + canonical_digest(
+                    "playbill-provider-package-deployment-v2",
+                    {
+                        "distribution": dist_sha256,
+                        "lock_sha256": lock_sha256,
+                        "materialization": mat_str,
+                        "environment_pin_key": str(pin_key),
+                    },
+                )
+                refs.deployment_digests.add(digest)
+    else:
+        refs.lock_hashes.add(lock_hex)
+
+
+def _has_active_provider_leases(operator: ProviderRuntimeOperator) -> bool:
+    """Return True if any provider invocation is in flight or any lease record exists."""
+
+    op_lock = getattr(operator, "_lock", None)
+    if op_lock is not None:
+        with op_lock:
+            if int(getattr(operator, "_in_flight", 0)) > 0:
+                return True
+    elif int(getattr(operator, "_in_flight", 0)) > 0:
+        return True
+    leases = getattr(operator, "process_leases", None)
+    if leases is not None and bool(getattr(leases, "_pending_releases", ())):
+        return True
+    lease_root_attr = getattr(leases, "root", None) if leases is not None else None
+    lease_root = (
+        lease_root_attr
+        if isinstance(lease_root_attr, Path)
+        else operator.state_root / "daemon" / "provider-process-leases"
+    )
+    if lease_root.is_symlink():
+        return True
+    if not lease_root.is_dir():
+        return False
+    try:
+        for entry in lease_root.iterdir():
+            if entry.name.endswith(".json") or ".json.tmp-" in entry.name:
+                return True
+    except OSError:
+        return True
+    return False
+
+
+# Bounded per-process cache of immutable content-addressed CandidateRecord
+# provider member paths. Keyed by ``candidate_digest`` so repeated GC passes
+# skip re-reading or re-parsing non-provider open proposals.
+_CANDIDATE_PROVIDER_PATHS_MAX = 1024
+_CANDIDATE_PROVIDER_PATHS_LOCK = threading.Lock()
+_CANDIDATE_PROVIDER_PATHS: OrderedDict[str, tuple[str, ...]] = OrderedDict()
+
+
+def _open_proposal_provider_paths(evidence: Any, candidate_digest: str) -> tuple[str, ...]:
+    """Return non-delete ``providers/`` member paths for one immutable candidate.
+
+    Uses the content-addressed digest cache first, then the compact
+    ``CandidateReviewSummary`` (which avoids parsing full ``CandidateRecord``
+    models for the common non-provider proposals), and only reads the full
+    candidate when ``providers/`` appears in its member roll.
+    """
+
+    with _CANDIDATE_PROVIDER_PATHS_LOCK:
+        cached = _CANDIDATE_PROVIDER_PATHS.get(candidate_digest)
+        if cached is not None:
+            _CANDIDATE_PROVIDER_PATHS.move_to_end(candidate_digest)
+            return cached
+    summary = evidence.read_candidate_review_summary_if_present(candidate_digest)
+    if summary is not None and "providers/" not in summary.member_roll:
+        paths: tuple[str, ...] = ()
+    else:
+        record = evidence.read_candidate(candidate_digest)
+        paths = tuple(
+            member.path
+            for member in record.members
+            if member.path.startswith("providers/") and member.disposition != "delete"
+        )
+    with _CANDIDATE_PROVIDER_PATHS_LOCK:
+        _CANDIDATE_PROVIDER_PATHS[candidate_digest] = paths
+        _CANDIDATE_PROVIDER_PATHS.move_to_end(candidate_digest)
+        while len(_CANDIDATE_PROVIDER_PATHS) > _CANDIDATE_PROVIDER_PATHS_MAX:
+            _CANDIDATE_PROVIDER_PATHS.popitem(last=False)
+    return paths
+
+
+def _collect_instance_provider_refs(instance: PlaybillInstance) -> _ProviderReferences | None:
+    """Collect provider refs pinned by head live builds, active Lines, or open proposals.
+
+    Returns None when an admission is mid-evaluation or inspection fails so the
+    caller fails closed without deleting referenced files.
+    """
+
+    from cruxible_core.service.proposals.proposals import _bound_inventory
+
+    refs = _ProviderReferences()
+    try:
+        coord = instance.accepted_coordinate()
+        with instance.bind_accepted_projection(coord) as projection:
+            connection = projection.typed.connection
+            paths = {
+                str(row[0])
+                for row in connection.execute(
+                    "SELECT path FROM main.providers WHERE lifecycle='live'"
+                )
+            }
+            paths.update(
+                str(row[0])
+                for row in connection.execute(
+                    "SELECT DISTINCT b.path FROM main.provider_pinners p "
+                    "JOIN main.providers b ON b.identity=p.target_identity"
+                )
+            )
+            blobs = {path: projection.typed.member_bytes(path) for path in sorted(paths)}
+        for path, raw in blobs.items():
+            _record_provider_refs(parse_provider(raw, path=path), refs)
+
+        coord_public = AcceptedCoordinate.from_internal(coord)
+        with _bound_inventory(instance, coord_public) as bound:
+            if bound is None:
+                open_rows: tuple[tuple[Any, Any, Any], ...] = ()
+            else:
+                pconn, _sequence = bound
+                missing = pconn.execute(
+                    "SELECT 1 FROM proposals "
+                    "WHERE evaluation_status='missing' AND withdrawal_path IS NULL LIMIT 1"
+                ).fetchone()
+                if missing is not None:
+                    return None
+                open_rows = tuple(
+                    (row[0], row[1], row[2])
+                    for row in pconn.execute(
+                        "SELECT proposal_id, candidate_digest, evaluated_tree_oid "
+                        "FROM proposals "
+                        "WHERE evaluation_status='candidate' "
+                        "AND withdrawal_path IS NULL AND accepted_sequence IS NULL"
+                    ).fetchall()
+                )
+        evidence = instance.proposal_evidence()
+        seen_candidates: set[tuple[str, str]] = set()
+        for proposal_id, candidate_digest, evaluated_tree_oid in open_rows:
+            if candidate_digest is None or evaluated_tree_oid is None:
+                return None
+            digest_str = str(candidate_digest)
+            tree_oid_str = str(evaluated_tree_oid)
+            dedupe_key = (digest_str, tree_oid_str)
+            if dedupe_key in seen_candidates:
+                continue
+            seen_candidates.add(dedupe_key)
+            provider_paths = _open_proposal_provider_paths(evidence, digest_str)
+            if not provider_paths:
+                continue
+            proposal_blobs = instance.proposal_blobs(
+                tree_oid_str, provider_paths, proposal_id=str(proposal_id)
+            )
+            for path in provider_paths:
+                raw_blob = proposal_blobs.get(path)
+                if raw_blob is not None:
+                    _record_provider_refs(parse_provider(raw_blob, path=path), refs)
+    except Exception:
+        return None
+    return refs
+
+
+def _resolve_shared_instances(
+    primary: PlaybillInstance,
+    operator: ProviderRuntimeOperator,
+    extra_instances: Sequence[PlaybillInstance],
+) -> tuple[PlaybillInstance, ...] | None:
+    """Resolve all initialized instances sharing *operator.state_root*, or None on ambiguity."""
+
+    from cruxible_client.contracts.types import TrustRoot
+    from cruxible_core.runtime.playbill_manager import get_playbill_manager
+    from cruxible_core.server.config import get_server_state_root
+    from cruxible_core.server.registry import InstanceRegistry
+
+    known: dict[Path, PlaybillInstance] = {primary.root.resolve(): primary}
+    for extra in extra_instances:
+        known[extra.root.resolve()] = extra
+    try:
+        state_root = operator.state_root.resolve()
+    except OSError:
+        return None
+    with suppress(Exception):
+        if get_server_state_root().resolve() == state_root:
+            manager = get_playbill_manager()
+            with manager._lock:
+                for loaded in manager._instances.values():
+                    known.setdefault(loaded.root.resolve(), loaded)
+
+    def _open_sibling(instance_id: str, managed_root: Path) -> PlaybillInstance | None:
+        trust_path = state_root / "trust" / f"{instance_id}.json"
+        if not (managed_root / "instance.json").is_file() and not trust_path.exists():
+            return None
+        if trust_path.is_symlink() or not trust_path.is_file():
+            raise ConfigError(f"missing trust root for sibling instance {instance_id}")
+        raw_trust = trust_path.read_bytes()
+        trust = TrustRoot.model_validate_json(raw_trust)
+        return PlaybillInstance.open(managed_root, trust_root=trust)
+
+    registry_db = state_root / "daemon" / "registry.db"
+    if registry_db.is_symlink():
+        return None
+    if registry_db.is_file():
+        try:
+            registry = InstanceRegistry(state_root)
+            records = registry.list_governed_instances()
+            for record in records:
+                if not record.within_state_root:
+                    continue
+                managed_root = Path(record.location).resolve()
+                if managed_root in known:
+                    continue
+                sibling = _open_sibling(record.instance_id, managed_root)
+                if sibling is not None:
+                    known[managed_root] = sibling
+        except Exception:
+            return None
+
+    instances_dir = state_root / "instances"
+    if instances_dir.is_symlink():
+        return None
+    if instances_dir.is_dir():
+        try:
+            for child in sorted(instances_dir.iterdir(), key=lambda item: item.name):
+                if child.is_symlink() or not child.is_dir():
+                    continue
+                resolved = child.resolve()
+                if resolved in known or not (resolved / "instance.json").is_file():
+                    continue
+                sibling = _open_sibling(child.name, resolved)
+                if sibling is not None:
+                    known[resolved] = sibling
+        except Exception:
+            return None
+
+    return tuple(known.values())
+
+
+def _is_safe_dirname(name: str) -> bool:
+    return bool(name) and name not in {".", ".."} and "/" not in name and "\\" not in name
+
+
+def _installation_lock_hashes(saved: Mapping[str, Any]) -> tuple[str, ...]:
+    hashes: list[str] = []
+    provider = saved.get("provider")
+    if isinstance(provider, Mapping):
+        runtime = provider.get("runtime_artifact")
+        if isinstance(runtime, Mapping):
+            local_env = runtime.get("local_env")
+            if isinstance(local_env, Mapping):
+                lock_sha = local_env.get("lock_sha256")
+                if isinstance(lock_sha, str) and lock_sha:
+                    hashes.append(lock_sha.removeprefix("sha256:"))
+    deployment = saved.get("deployment")
+    if isinstance(deployment, Mapping):
+        env_rel = deployment.get("environment_path")
+        if isinstance(env_rel, str):
+            parts = Path(env_rel).parts
+            if len(parts) >= 3 and parts[-3] == "raw-locks":
+                hashes.append(parts[-2])
+    return tuple(dict.fromkeys(hashes))
+
+
+def _installation_is_referenced(saved: Mapping[str, Any], refs: _ProviderReferences) -> bool:
+    """Return True if a parsed ``prepared.json`` refers to any live or pending build."""
+
+    deployment = saved.get("deployment")
+    if not isinstance(deployment, Mapping):
+        return True
+    deployment_digest = deployment.get("deployment_digest")
+    if isinstance(deployment_digest, str) and deployment_digest in refs.deployment_digests:
+        return True
+    env_rel = deployment.get("environment_path")
+    if isinstance(env_rel, str):
+        parts = Path(env_rel).parts
+        if len(parts) >= 3 and parts[-3] == "raw-locks":
+            lock_hex, mat_dir = parts[-2], parts[-1]
+            if lock_hex in refs.lock_hashes or (lock_hex, mat_dir) in refs.env_keys:
+                return True
+
+    provider = saved.get("provider")
+    if not isinstance(provider, Mapping):
+        return True
+    identity = provider.get("identity")
+    if isinstance(identity, Mapping):
+        name = identity.get("name")
+        if isinstance(name, str) and "/" in name and name in refs.build_names:
+            return True
+    runtime = provider.get("runtime_artifact")
+    if isinstance(runtime, Mapping):
+        local_env = runtime.get("local_env")
+        if isinstance(local_env, Mapping):
+            lock_sha = local_env.get("lock_sha256")
+            if isinstance(lock_sha, str) and lock_sha:
+                lock_hex = lock_sha.removeprefix("sha256:")
+                if lock_hex in refs.lock_hashes:
+                    return True
+                mats = local_env.get("materialization_digests")
+                if isinstance(mats, Mapping):
+                    for mat in mats.values():
+                        if (
+                            isinstance(mat, str)
+                            and (lock_hex, mat.replace(":", "-")) in refs.env_keys
+                        ):
+                            return True
+    return False
+
+
+def _installation_matches_candidates(
+    saved: Mapping[str, Any],
+    *,
+    lock_hashes: Collection[str],
+    build_names: Collection[str],
+) -> bool:
+    """Return True if *saved* ``prepared.json`` belongs to the bounded candidate keys."""
+
+    if lock_hashes and any(
+        lock_hex in lock_hashes for lock_hex in _installation_lock_hashes(saved)
+    ):
+        return True
+    if build_names:
+        provider = saved.get("provider")
+        if isinstance(provider, Mapping):
+            identity = provider.get("identity")
+            if isinstance(identity, Mapping):
+                name = identity.get("name")
+                if isinstance(name, str) and name in build_names:
+                    return True
+    return False
+
+
+def _build_index_key(build_name: str) -> str:
+    return hashlib.sha256(build_name.removeprefix("Provider:").encode("utf-8")).hexdigest()
+
+
+def record_installation_index(install_root: Path, install_id: str, provider: ProviderAny) -> None:
+    """Write lightweight ``.by-lock`` and ``.by-build`` markers for bounded GC."""
+
+    if not _is_safe_dirname(install_id):
+        return
+    build_dir = install_root / ".by-build" / _build_index_key(provider.identity.name)
+    with suppress(OSError):
+        build_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        (build_dir / install_id).write_bytes(b"")
+    runtime = getattr(provider, "runtime_artifact", None)
+    local_env = getattr(runtime, "local_env", None)
+    if local_env is not None:
+        lock_hex = str(local_env.lock_sha256).removeprefix("sha256:")
+        if _is_safe_dirname(lock_hex):
+            lock_dir = install_root / ".by-lock" / lock_hex
+            with suppress(OSError):
+                lock_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                (lock_dir / install_id).write_bytes(b"")
+
+
+def _remove_installation_index(
+    install_root: Path, install_id: str, saved: Mapping[str, Any]
+) -> None:
+    provider_doc = saved.get("provider")
+    if isinstance(provider_doc, Mapping):
+        identity = provider_doc.get("identity")
+        if isinstance(identity, Mapping):
+            name = identity.get("name")
+            if isinstance(name, str) and name:
+                with suppress(OSError):
+                    (install_root / ".by-build" / _build_index_key(name) / install_id).unlink(
+                        missing_ok=True
+                    )
+    for lock_hex in _installation_lock_hashes(saved):
+        if _is_safe_dirname(lock_hex):
+            with suppress(OSError):
+                (install_root / ".by-lock" / lock_hex / install_id).unlink(missing_ok=True)
+
+
+def _indexed_candidate_install_dirs(
+    install_root: Path,
+    *,
+    lock_hashes: Collection[str],
+    build_names: Collection[str],
+) -> list[Path]:
+    ids: set[str] = set()
+    by_lock = install_root / ".by-lock"
+    if by_lock.is_dir() and not by_lock.is_symlink():
+        for lock_hex in lock_hashes:
+            if not _is_safe_dirname(lock_hex):
+                continue
+            bucket = by_lock / lock_hex
+            if bucket.is_dir() and not bucket.is_symlink():
+                with suppress(OSError):
+                    for item in bucket.iterdir():
+                        if _is_safe_dirname(item.name):
+                            ids.add(item.name)
+    by_build = install_root / ".by-build"
+    if by_build.is_dir() and not by_build.is_symlink():
+        for build_name in build_names:
+            bucket = by_build / _build_index_key(build_name)
+            if bucket.is_dir() and not bucket.is_symlink():
+                with suppress(OSError):
+                    for item in bucket.iterdir():
+                        if _is_safe_dirname(item.name):
+                            ids.add(item.name)
+    out: list[Path] = []
+    for install_id in sorted(ids):
+        candidate = install_root / install_id
+        if candidate.exists() or candidate.is_symlink():
+            out.append(candidate)
+    return out
+
+
+def _sweep_instance_installations(
+    instance: PlaybillInstance,
+    refs: _ProviderReferences,
+    *,
+    candidate_installation_ids: Collection[str] | None = None,
+    candidate_lock_hashes: Collection[str] | None = None,
+    candidate_build_names: Collection[str] | None = None,
+    exclude_dirs: Collection[Path] = (),
+    now: float | None = None,
+    unprepared_grace_seconds: float = _UNPREPARED_INSTALLATION_GRACE_SECONDS,
+) -> tuple[tuple[Path, ...], int, int, tuple[str, ...]]:
+    """Remove unreferenced ``exhaust/provider-installations/<id>`` directories."""
+
+    install_root = instance.root / "exhaust" / "provider-installations"
+    if install_root.is_symlink() or not install_root.is_dir():
+        return (), 0, 0, ()
+    install_root_real = install_root.resolve()
+    excluded = {path.resolve(strict=False) for path in exclude_dirs}
+    batch = _BATCHED_PREPARATIONS.get()
+    if batch is not None:
+        excluded.update(item.prepared_path.parent.resolve(strict=False) for item in batch.items)
+
+    bounded_by_keys = candidate_installation_ids is None and (
+        candidate_lock_hashes is not None or candidate_build_names is not None
+    )
+    allowed_locks = (
+        frozenset(item.removeprefix("sha256:") for item in candidate_lock_hashes)
+        if candidate_lock_hashes is not None
+        else frozenset()
+    )
+    allowed_builds = (
+        frozenset(item.removeprefix("Provider:") for item in candidate_build_names)
+        if candidate_build_names is not None
+        else frozenset()
+    )
+    if bounded_by_keys and not allowed_locks and not allowed_builds:
+        return (), 0, 0, ()
+
+    if candidate_installation_ids is not None:
+        entries: list[Path] = []
+        for raw_id in sorted({item.removeprefix("sha256:") for item in candidate_installation_ids}):
+            if not _is_safe_dirname(raw_id):
+                continue
+            candidate = install_root / raw_id
+            if candidate.exists() or candidate.is_symlink():
+                entries.append(candidate)
+    elif bounded_by_keys:
+        entries = _indexed_candidate_install_dirs(
+            install_root,
+            lock_hashes=allowed_locks,
+            build_names=allowed_builds,
+        )
+    else:
+        entries = sorted(
+            (item for item in install_root.iterdir() if not item.name.startswith(".")),
+            key=lambda item: item.name,
+        )
+
+    removed: list[Path] = []
+    removed_locks: list[str] = []
+    kept = 0
+    reclaimed = 0
+    current_time = time.time() if now is None else now
+
+    for entry in entries:
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        entry_real = entry.resolve(strict=False)
+        if not entry_real.is_relative_to(install_root_real) or entry_real == install_root_real:
+            kept += 1
+            continue
+        if entry_real in excluded:
+            kept += 1
+            continue
+        if bounded_by_keys:
+            prepared_preview = entry / "prepared.json"
+            if prepared_preview.is_symlink() or not prepared_preview.is_file():
+                continue
+            try:
+                preview_saved = json.loads(prepared_preview.read_bytes())
+            except (OSError, ValueError):
+                continue
+            if not isinstance(preview_saved, Mapping) or not _installation_matches_candidates(
+                preview_saved,
+                lock_hashes=allowed_locks,
+                build_names=allowed_builds,
+            ):
+                continue
+        lock_file = entry / "installation.lock"
+        fd: int | None = None
+        try:
+            fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            kept += 1
+            if fd is not None:
+                with suppress(OSError):
+                    os.close(fd)
+            continue
+        try:
+            prepared_path = entry / "prepared.json"
+            if prepared_path.is_symlink():
+                kept += 1
+                continue
+            if not prepared_path.is_file():
+                if bounded_by_keys:
+                    kept += 1
+                    continue
+                try:
+                    age = current_time - entry.stat().st_mtime
+                except OSError:
+                    kept += 1
+                    continue
+                if age < unprepared_grace_seconds:
+                    kept += 1
+                    continue
+                size = directory_size_bytes(entry)
+                shutil.rmtree(entry)
+                reclaimed += size
+                removed.append(entry)
+                continue
+            try:
+                saved = json.loads(prepared_path.read_bytes())
+            except (OSError, ValueError):
+                kept += 1
+                continue
+            if (
+                not isinstance(saved, Mapping)
+                or "provider" not in saved
+                or "deployment" not in saved
+            ):
+                kept += 1
+                continue
+            if bounded_by_keys and not _installation_matches_candidates(
+                saved,
+                lock_hashes=allowed_locks,
+                build_names=allowed_builds,
+            ):
+                kept += 1
+                continue
+            if _installation_is_referenced(saved, refs):
+                kept += 1
+                continue
+            entry_locks = _installation_lock_hashes(saved)
+            size = directory_size_bytes(entry)
+            shutil.rmtree(entry)
+            _remove_installation_index(install_root, entry.name, saved)
+            reclaimed += size
+            removed.append(entry)
+            removed_locks.extend(entry_locks)
+        except OSError:
+            kept += 1
+        finally:
+            with suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            with suppress(OSError):
+                os.close(fd)
+
+    return tuple(removed), kept, reclaimed, tuple(dict.fromkeys(removed_locks))
+
+
+def service_gc_provider_custody(
+    instance: PlaybillInstance,
+    *,
+    operator: ProviderRuntimeOperator,
+    candidate_lock_hashes: Collection[str] | None = None,
+    candidate_installation_ids: Collection[str] | None = None,
+    candidate_build_names: Collection[str] | None = None,
+    exclude_installation_dirs: Collection[Path] = (),
+    extra_instances: Sequence[PlaybillInstance] = (),
+    unprepared_grace_seconds: float = _UNPREPARED_INSTALLATION_GRACE_SECONDS,
+) -> ProviderCustodyGcReport:
+    """Safe mark-sweep GC for unreferenced provider environments and custody dirs.
+
+    Retains every environment and custody directory referenced by:
+    (a) any live accepted ProviderBuild or active Line across all registered
+        instances sharing ``operator.state_root``,
+    (b) any open proposal across those instances, and
+    (c) any active provider process lease in ``provider-process-leases``.
+
+    Fails closed (deletes nothing from shared storage) whenever any process
+    lease is active, an admission is mid-evaluation, or a sibling instance
+    sharing ``operator.state_root`` cannot be inspected.
+
+    Automatic settlement callers pass bounded ``candidate_lock_hashes`` and/or
+    ``candidate_build_names`` / ``candidate_installation_ids``; passing all
+    three as ``None`` runs a full mark-and-sweep (startup or explicit repair).
+    """
+
+    refuse_write_while_previewing("provider custody garbage collection")
+    if _has_active_provider_leases(operator):
+        return ProviderCustodyGcReport(
+            environments=ProviderEnvironmentGcReport(skipped_active_leases=True),
+            skipped_reason="active_provider_leases",
+        )
+    instance_refs = _collect_instance_provider_refs(instance)
+    if instance_refs is None:
+        return ProviderCustodyGcReport(skipped_reason="instance_inspection_failed")
+
+    removed_installs, kept_installs, install_bytes, removed_install_locks = (
+        _sweep_instance_installations(
+            instance,
+            instance_refs,
+            candidate_installation_ids=candidate_installation_ids,
+            candidate_lock_hashes=candidate_lock_hashes,
+            candidate_build_names=candidate_build_names,
+            exclude_dirs=exclude_installation_dirs,
+            unprepared_grace_seconds=unprepared_grace_seconds,
+        )
+    )
+
+    env_candidates: Collection[str] | None = candidate_lock_hashes
+    if candidate_lock_hashes is not None:
+        merged_locks = list(dict.fromkeys((*candidate_lock_hashes, *removed_install_locks)))
+        env_candidates = tuple(merged_locks)
+        if not env_candidates:
+            return ProviderCustodyGcReport(
+                removed_installations=removed_installs,
+                kept_installations=kept_installs,
+                reclaimed_bytes=install_bytes,
+            )
+
+    shared_instances = _resolve_shared_instances(instance, operator, extra_instances)
+    if shared_instances is None:
+        return ProviderCustodyGcReport(
+            removed_installations=removed_installs,
+            kept_installations=kept_installs,
+            reclaimed_bytes=install_bytes,
+            skipped_reason="sibling_instance_unavailable",
+        )
+
+    shared_refs = _ProviderReferences()
+    shared_refs.update(instance_refs)
+    primary_root = instance.root.resolve()
+    for sibling in shared_instances:
+        if sibling.root.resolve() == primary_root:
+            continue
+        sibling_refs = _collect_instance_provider_refs(sibling)
+        if sibling_refs is None:
+            return ProviderCustodyGcReport(
+                removed_installations=removed_installs,
+                kept_installations=kept_installs,
+                reclaimed_bytes=install_bytes,
+                skipped_reason="sibling_instance_inspection_failed",
+            )
+        shared_refs.update(sibling_refs)
+
+    # Re-check active leases immediately before sweeping daemon environments.
+    if _has_active_provider_leases(operator):
+        return ProviderCustodyGcReport(
+            removed_installations=removed_installs,
+            kept_installations=kept_installs,
+            environments=ProviderEnvironmentGcReport(skipped_active_leases=True),
+            reclaimed_bytes=install_bytes,
+            skipped_reason="active_provider_leases",
+        )
+
+    def _recheck_env_referenced(lock_hex: str, env_dirname: str) -> bool:
+        if _has_active_provider_leases(operator):
+            return True
+        fresh_shared = _resolve_shared_instances(instance, operator, extra_instances)
+        if fresh_shared is None:
+            return True
+        for inst in fresh_shared:
+            fresh_refs = _collect_instance_provider_refs(inst)
+            if fresh_refs is None:
+                return True
+            if lock_hex in fresh_refs.lock_hashes or (lock_hex, env_dirname) in fresh_refs.env_keys:
+                return True
+        return False
+
+    env_report = sweep_unreferenced_provider_environments(
+        operator.state_root / "provider-environments",
+        retained_env_keys=shared_refs.env_keys,
+        retained_lock_hashes=shared_refs.lock_hashes,
+        candidate_lock_hashes=env_candidates,
+        has_active_leases=False,
+        recheck_referenced=_recheck_env_referenced,
+    )
+    return ProviderCustodyGcReport(
+        removed_installations=removed_installs,
+        kept_installations=kept_installs,
+        environments=env_report,
+        reclaimed_bytes=install_bytes + env_report.reclaimed_bytes,
+    )
+
+
+def _extract_build_gc_keys(
+    instance: PlaybillInstance,
+    git_oid: str,
+    paths: Collection[str],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Extract ``(lock_hashes, build_names)`` for a bounded set of provider paths."""
+
+    if not paths:
+        return (), ()
+    blobs = instance.blobs_at(git_oid, tuple(sorted(set(paths))))
+    locks: list[str] = []
+    builds: list[str] = []
+    for path, raw in blobs.items():
+        if raw is None:
+            continue
+        parsed = parse_provider(raw, path=path)
+        if "/" in parsed.identity.name:
+            builds.append(parsed.identity.name)
+        local_env = getattr(getattr(parsed, "runtime_artifact", None), "local_env", None)
+        if local_env is not None:
+            lock_sha = str(local_env.lock_sha256)
+            if lock_sha:
+                locks.append(lock_sha)
+    return tuple(dict.fromkeys(locks)), tuple(dict.fromkeys(builds))
+
+
+def _affected_retired_provider_keys(
+    instance: PlaybillInstance,
+    *,
+    provider_name: str | None = None,
+    moved_from_builds: Collection[str] = (),
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Find retired or moved-from builds for one settled install/move via indexed lookup."""
+
+    coord = instance.accepted_coordinate()
+    paths: set[str] = {
+        provider_path(build.removeprefix("Provider:")) for build in moved_from_builds if build
+    }
+    if provider_name:
+        with instance.bind_accepted_projection(coord) as projection:
+            connection = projection.typed.connection
+            for row in connection.execute(
+                "SELECT path FROM main.providers WHERE provider_name=? AND lifecycle!='live'",
+                (provider_name,),
+            ):
+                paths.add(str(row[0]))
+    return _extract_build_gc_keys(instance, coord.git_oid, paths)
+
+
+def _settlement_candidates_from_head_delta(
+    instance: PlaybillInstance,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Derive bounded GC keys solely from the just-settled head generation's delta."""
+
+    history = instance.accepted_history()
+    if len(history) < 2:
+        return (), ()
+    head_gen = history[-1]
+    prev_gen = history[-2]
+    record = head_gen.record
+    if record is None or not record.members:
+        return (), ()
+
+    candidate_paths: set[str] = set()
+    pinner_paths: list[str] = []
+    for member in record.members:
+        if member.path.startswith("providers/"):
+            candidate_paths.add(member.path)
+        elif member.path.startswith(("lines/", "procedures/")):
+            pinner_paths.append(member.path)
+
+    if pinner_paths:
+        prev_blobs = instance.blobs_at(prev_gen.oid, tuple(sorted(set(pinner_paths))))
+        source_identities: list[str] = []
+        for raw in prev_blobs.values():
+            if raw is None:
+                continue
+            with suppress(ValueError):
+                decoded = json.loads(raw)
+                ident = decoded.get("identity") if isinstance(decoded, Mapping) else None
+                if isinstance(ident, Mapping):
+                    kind = ident.get("kind")
+                    name = ident.get("name")
+                    if isinstance(kind, str) and isinstance(name, str):
+                        source_identities.append(f"{kind}:{name}")
+        if source_identities:
+            prev_coord = instance.coordinate_for_oid(prev_gen.oid)
+            placeholders = ",".join("?" for _ in source_identities)
+            with instance.bind_accepted_projection(prev_coord) as projection:
+                connection = projection.typed.connection
+                for row in connection.execute(
+                    "SELECT DISTINCT b.path FROM main.provider_pinners p "
+                    "JOIN main.providers b ON b.identity=p.target_identity "
+                    f"WHERE p.source_identity IN ({placeholders})",
+                    tuple(source_identities),
+                ):
+                    candidate_paths.add(str(row[0]))
+
+    if not candidate_paths:
+        return (), ()
+    head_coord = instance.accepted_coordinate()
+    return _extract_build_gc_keys(instance, head_coord.git_oid, candidate_paths)
+
+
+def _maybe_gc_after_install(
+    instance: PlaybillInstance,
+    operator: ProviderRuntimeOperator,
+    *,
+    current_dir: Path,
+    provider_name: str | None = None,
+    moved_from_builds: Collection[str] = (),
+) -> None:
+    """Bounded custody sweep for only the builds superseded by this install or move."""
+
+    candidate_locks, candidate_builds = _affected_retired_provider_keys(
+        instance,
+        provider_name=provider_name,
+        moved_from_builds=moved_from_builds,
+    )
+    if not candidate_locks and not candidate_builds:
+        return
+    service_gc_provider_custody(
+        instance,
+        operator=operator,
+        candidate_lock_hashes=candidate_locks,
+        candidate_build_names=candidate_builds,
+        exclude_installation_dirs=(current_dir,),
+    )
+
+
+def gc_after_provider_settlement(
+    instance_id: str,
+    *,
+    retired_build: str | None = None,
+    candidate_lock_hashes: Collection[str] | None = None,
+    candidate_installation_ids: Collection[str] | None = None,
+) -> ProviderCustodyGcReport:
+    """Bounded custody GC triggered after a provider move or retire settles.
+
+    Never falls back to an unbounded daemon-wide scan; full mark-and-sweep is
+    reserved for startup or explicit repair via ``service_gc_provider_custody``.
+    """
+
+    from cruxible_core.runtime.playbill_manager import get_playbill_manager
+
+    manager = get_playbill_manager()
+    instance = manager.get(instance_id)
+    operator = manager.provider_runtime_operator()
+    candidate_builds: tuple[str, ...] | None = None
+    if retired_build is not None:
+        build_name = retired_build.removeprefix("Provider:")
+        coord = instance.accepted_coordinate()
+        locks, builds = _extract_build_gc_keys(
+            instance, coord.git_oid, (provider_path(build_name),)
+        )
+        candidate_lock_hashes = locks
+        candidate_builds = builds or (build_name,)
+    elif candidate_lock_hashes is None and candidate_installation_ids is None:
+        locks, builds = _settlement_candidates_from_head_delta(instance)
+        if not locks and not builds:
+            return ProviderCustodyGcReport()
+        candidate_lock_hashes = locks
+        candidate_builds = builds
+    return service_gc_provider_custody(
+        instance,
+        operator=operator,
+        candidate_lock_hashes=candidate_lock_hashes if candidate_lock_hashes is not None else (),
+        candidate_installation_ids=candidate_installation_ids,
+        candidate_build_names=candidate_builds,
+    )

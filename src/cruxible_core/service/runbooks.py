@@ -44,6 +44,11 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from cruxible_client.contracts.artifacts import ArtifactIdentity, ArtifactNameRef
 from cruxible_client.contracts.errors import CruxibleError
+from cruxible_client.contracts.gate_outcome import (
+    GateOutcome,
+    gate_outcome_for_procedure_run,
+    gate_outcome_for_runbook_run,
+)
 from cruxible_client.contracts.runbooks import (
     AcceptedRunbook,
     ProcedureTarget,
@@ -253,22 +258,30 @@ def _terminal_code(state: Any) -> str | None:
 def _line_outcome(step: int, target: LineTarget, state: Any) -> RunbookStepOutcome:
     """One Line run read as a step: succeeded, proposed (stops) or failed (stops)."""
 
+    step_gate = getattr(state, "gate_outcome", None) or gate_outcome_for_procedure_run(state)
     base: dict[str, Any] = {
         "step": step,
         "target": target,
         "run_id": state.run_id,
         "run_status": state.status,
         "counts": getattr(state, "counts", None),
+        "gate_outcome": step_gate,
     }
     if state.status != "succeeded":
         terminal = getattr(state, "terminal", None)
         return RunbookStepOutcome(
             **base,
             status="failed",
-            code=_terminal_code(state) or state.status,
-            message=getattr(terminal, "message", None),
+            code=(step_gate.code if step_gate is not None and step_gate.code else None)
+            or _terminal_code(state)
+            or state.status,
+            message=(step_gate.message if step_gate is not None and step_gate.message else None)
+            or getattr(terminal, "message", None),
+            affected_identities=step_gate.affected_identities if step_gate is not None else (),
+            repair=step_gate.repair if step_gate is not None else None,
         )
     proposals: list[str] = []
+    settled_oids: list[str] = []
     for egress in state.terminal_egress:
         if egress.verdict != "delivered":
             return RunbookStepOutcome(
@@ -276,8 +289,13 @@ def _line_outcome(step: int, target: LineTarget, state: Any) -> RunbookStepOutco
                 status="failed",
                 code=egress.refusal_code or f"egress_{egress.verdict}",
                 message=f"Terminal {egress.node_id!r} did not deliver ({egress.verdict}).",
+                accepted_git_oid=settled_oids[-1] if settled_oids else None,
+                affected_identities=step_gate.affected_identities if step_gate is not None else (),
+                repair=step_gate.repair if step_gate is not None else None,
             )
         if egress.settle_outcome == "settled":
+            if egress.accepted_git_oid:
+                settled_oids.append(egress.accepted_git_oid)
             continue  # accepted in the run: nothing waits for review
         if egress.proposal_id is not None:
             proposals.append(egress.proposal_id)
@@ -285,11 +303,23 @@ def _line_outcome(step: int, target: LineTarget, state: Any) -> RunbookStepOutco
             # No new proposal: the Line's open one is still current, so its
             # change still waits for review.
             proposals.append(egress.line_open_proposal.proposal_id)
+    accepted_git_oid = settled_oids[-1] if settled_oids else None
     if proposals:
         return RunbookStepOutcome(
-            **base, status="proposed", proposal_ids=tuple(dict.fromkeys(proposals))
+            **base,
+            status="proposed",
+            proposal_ids=tuple(dict.fromkeys(proposals)),
+            accepted_git_oid=accepted_git_oid,
+            affected_identities=step_gate.affected_identities if step_gate is not None else (),
+            repair=step_gate.repair if step_gate is not None else None,
         )
-    return RunbookStepOutcome(**base, status="succeeded")
+    return RunbookStepOutcome(
+        **base,
+        status="succeeded",
+        accepted_git_oid=accepted_git_oid,
+        affected_identities=step_gate.affected_identities if step_gate is not None else (),
+        repair=step_gate.repair if step_gate is not None else None,
+    )
 
 
 _STOPS: dict[str, RunbookStopReason] = {
@@ -334,13 +364,21 @@ def execute_runbook(
                 else run_line(target.line.target.name, step, procedure)
             )
         except (CoreError, CruxibleError) as exc:
+            err_code = _error_code(exc)
             return RunbookStepOutcome(
                 step=step,
                 target=target,
                 status="failed",
-                code=_error_code(exc),
+                code=err_code,
                 message=str(exc),
                 from_procedure=procedure,
+                gate_outcome=GateOutcome(
+                    status="operational_failure",
+                    cause="operational_failure",
+                    code=err_code,
+                    message=str(exc),
+                    retryable=True,
+                ),
             )
         if isinstance(state, LineStepNotRun):
             return RunbookStepOutcome(
@@ -507,6 +545,76 @@ class _DaemonClock:
         return datetime.now(UTC)
 
 
+def _step_has_redactable_details(step: RunbookStepOutcome) -> bool:
+    if step.message or step.affected_identities or step.repair:
+        return True
+    gate = step.gate_outcome
+    return gate is not None and bool(gate.message or gate.affected_identities or gate.repair)
+
+
+def redact_runbook_run(
+    instance: PlaybillInstance,
+    result: RunbookRunResult,
+    *,
+    access: Any | None = None,
+) -> RunbookRunResult:
+    """Apply C14 restricted-body redaction to a RunbookRunResult for one reader.
+
+    Retained Runbook runs store canonical outcomes regardless of who executed them;
+    every read surface and manual return redacts restricted Line steps for the
+    current reader and recomputes the top-level ``GateOutcome`` from redacted steps.
+    """
+
+    if access is not None and getattr(access, "can_read_restricted", False):
+        return result
+    if not any(
+        step.run_id is not None and _step_has_redactable_details(step) for step in result.steps
+    ):
+        return result
+    from cruxible_core.service.discovery.runs import procedure_run_status, run_values_withheld
+
+    withheld_cache: dict[str, bool] = {}
+    redacted_steps: list[RunbookStepOutcome] = []
+    any_redacted = False
+    for step in result.steps:
+        if step.run_id is None or not _step_has_redactable_details(step):
+            redacted_steps.append(step)
+            continue
+        rid = str(step.run_id)
+        if rid not in withheld_cache:
+            withheld_cache[rid] = run_values_withheld(instance, rid, access) is not None
+        if not withheld_cache[rid]:
+            redacted_steps.append(step)
+            continue
+        any_redacted = True
+        try:
+            redacted_run = procedure_run_status(instance, rid, viewer=None, access=access)
+            step_gate = redacted_run.gate_outcome
+        except (CruxibleError, OSError, ValueError):
+            step_gate = None
+        if step_gate is not None:
+            redacted_msg = step_gate.message
+            redacted_repair = step_gate.repair
+        else:
+            code_prefix = step.code or step.status
+            redacted_msg = f"{code_prefix}: details withheld (body_restricted)"
+            redacted_repair = None
+        redacted_steps.append(
+            step.model_copy(
+                update={
+                    "message": redacted_msg,
+                    "affected_identities": (),
+                    "repair": redacted_repair,
+                    "gate_outcome": step_gate,
+                }
+            )
+        )
+    if not any_redacted:
+        return result
+    updated = result.model_copy(update={"steps": tuple(redacted_steps), "gate_outcome": None})
+    return updated.model_copy(update={"gate_outcome": gate_outcome_for_runbook_run(updated)})
+
+
 def service_run_runbook(
     instance: PlaybillInstance,
     *,
@@ -517,6 +625,7 @@ def service_run_runbook(
     workspace_file_reader: Any | None = None,
     daemon_clock: Any | None = None,
     evaluation_instant_skew: timedelta | None = None,
+    body_access: Any | None = None,
 ) -> RunbookRunResult:
     """Run the Runbook now under the caller's authority (``runbook run``).
 
@@ -575,13 +684,14 @@ def service_run_runbook(
         expand_procedure=accepted_procedure_expander(instance),
     )
     record_runbook_run(instance, result)
-    return result
+    return redact_runbook_run(instance, result, access=body_access)
 
 
 __all__ = [
     "NO_LINES_BOUND",
     "RUNBOOK_STATE",
     "LineStepNotRun",
+    "redact_runbook_run",
     "LineStepRunner",
     "ProcedureExpander",
     "RunbookNotFoundError",

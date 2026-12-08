@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Mapping
+import secrets
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 import structlog
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -388,6 +390,7 @@ def service_submit_playbill_approval(
     may_activate: bool = False,
     may_activate_compiler_upgrade: bool = False,
     reviewed_candidate_digest: str | None = None,
+    workspace_observation: dict[str, Any] | None = None,
 ) -> ApprovalReceipt | ActivationReceipt | ProposalRecompiled:
     """Verify and persist one public attestation; activate when it completes the candidate.
 
@@ -413,7 +416,44 @@ def service_submit_playbill_approval(
     """
 
     instance.require_writable()
+    from cruxible_core.service.authoring.repin import observation_receipt_from_payload
+
+    obs_token = observation_receipt_from_payload(workspace_observation)
+    request_id = secrets.token_hex(8)
+    try:
+        return _service_submit_playbill_approval_inner(
+            instance,
+            proposal_id=proposal_id,
+            attestation=attestation,
+            authenticated_submitter=authenticated_submitter,
+            activate_when_complete=activate_when_complete,
+            may_activate=may_activate,
+            may_activate_compiler_upgrade=may_activate_compiler_upgrade,
+            reviewed_candidate_digest=reviewed_candidate_digest,
+            workspace_observation=workspace_observation,
+            obs_token=obs_token,
+            request_id=request_id,
+        )
+    finally:
+        instance.consume_coverage_observation_receipt(obs_token, request_id=request_id)
+
+
+def _service_submit_playbill_approval_inner(
+    instance: PlaybillInstance,
+    *,
+    proposal_id: str,
+    attestation: ApprovalAttestation,
+    authenticated_submitter: str,
+    activate_when_complete: bool = False,
+    may_activate: bool = False,
+    may_activate_compiler_upgrade: bool = False,
+    reviewed_candidate_digest: str | None = None,
+    workspace_observation: dict[str, Any] | None = None,
+    obs_token: str | None = None,
+    request_id: str | None = None,
+) -> ApprovalReceipt | ActivationReceipt | ProposalRecompiled:
     proposal, candidate = _candidate_for_proposal(instance, proposal_id)
+    canonical_proposal_id = str(proposal.admission.proposal_id)
     if proposal.evaluation.evaluated_base_oid != instance.accepted_coordinate().git_oid:
         from cruxible_core.service.proposals.staleness import (
             render_stale_paths,
@@ -439,6 +479,8 @@ def service_submit_playbill_approval(
             proposal,
             approver=proposal.admission.actor_id != authenticated_submitter,
             triggered_by=authenticated_submitter,
+            workspace_observation=workspace_observation,
+            request_id=request_id,
         )
         if recompiled is not None:
             if (
@@ -463,6 +505,9 @@ def service_submit_playbill_approval(
                     instance,
                     proposal_id=recompiled.proposal_id,
                     activated_by=authenticated_submitter,
+                    workspace_observation=workspace_observation,
+                    _same_request_observation_receipt=obs_token,
+                    _same_request_id=request_id,
                 )
             return recompiled
     if reviewed_candidate_digest not in (None, candidate.candidate_digest):
@@ -501,6 +546,33 @@ def service_submit_playbill_approval(
     )
     link = proposal.admission.readmits
     readmits = None if link is None else link.source_proposal_id
+    from cruxible_core.service.authoring.repin import (
+        inherited_backing_members_for_proposal,
+        validate_repin_settlement_eligibility,
+    )
+
+    inherited_members = inherited_backing_members_for_proposal(instance, proposal)
+    if inherited_members:
+        eval_tree_oid = proposal.evaluation.evaluated_tree_oid
+        if eval_tree_oid is None:
+            raise ProposalIntegrityError("candidate evaluation is missing its exact tree")
+        repin_base = instance.coordinate_for_oid(proposal.evaluation.evaluated_base_oid)
+        repin_tree = instance.proposal_tree(
+            eval_tree_oid, base_oid=repin_base.git_oid, proposal_id=canonical_proposal_id
+        )
+        # Match settle_and_activate's lock order: instance._state_lock first,
+        # then claim_attestation_evidence_store().serialization_lock(), so
+        # concurrent approval and activation on the same instance never deadlock.
+        with instance._state_lock, instance.claim_attestation_evidence_store().serialization_lock():
+            validate_repin_settlement_eligibility(
+                instance,
+                proposal=proposal,
+                base=repin_base,
+                candidate_tree=repin_tree,
+                inherited_members=inherited_members,
+                workspace_observation=workspace_observation,
+                request_id=request_id,
+            )
     evidence = instance.proposal_evidence()
     # One lock, held from the store write through the note's own read-back. The
     # note restates the WHOLE canonical list rather than appending one signer,
@@ -516,7 +588,15 @@ def service_submit_playbill_approval(
             )
             affected = grouped.oids_for_candidate(candidate.candidate_digest)
             previous_notes = grouped.validate_and_snapshot(instance._ledger, affected)
-            evidence.write_approval(candidate.candidate_digest, submission)
+            if inherited_members:
+                # Hold the leaf coverage-observation barrier across the canonical
+                # epoch bump and approval write so no coverage receipt can be
+                # minted between the bump and the signature becoming visible.
+                with instance.coverage_observation_barrier():
+                    instance.mark_repin_proposal_epoch(canonical_proposal_id)
+                    evidence.write_approval(candidate.candidate_digest, submission)
+            else:
+                evidence.write_approval(candidate.candidate_digest, submission)
             grouped.publish(instance._ledger, affected, previous=previous_notes)
     outstanding = outstanding_approvals(
         evidence.read_approvals(candidate.candidate_digest),
@@ -549,9 +629,20 @@ def service_submit_playbill_approval(
         # Activation advertises the workspace and requests the mirror itself.
         try:
             activation = service_activate_playbill_proposal(
-                instance, proposal_id=proposal_id, activated_by=authenticated_submitter
+                instance,
+                proposal_id=canonical_proposal_id,
+                activated_by=authenticated_submitter,
+                workspace_observation=workspace_observation,
+                _same_request_observation_receipt=obs_token,
+                _same_request_id=request_id,
             )
-        except ProposalStale:
+        except ProposalStale as exc:
+            if exc.reason is not None and (
+                exc.reason in {"input_unavailable", "origin_cycle"}
+                or exc.reason.startswith("cruxible.repin.")
+                or exc.reason.startswith("cruxible.authoring.repin_")
+            ):
+                raise
             reason = "stale"
         except PermissionDeniedError:
             # The up-front check above should have caught this; kept as the
@@ -708,7 +799,11 @@ def activation_not_permitted_detail(proposal_id: str) -> str:
 
 
 def land_for_signer(
-    instance: PlaybillInstance, proposal_id: str, *, triggered_by: str | None = None
+    instance: PlaybillInstance,
+    proposal_id: str,
+    *,
+    triggered_by: str | None = None,
+    workspace_observation: dict[str, Any] | None = None,
 ) -> ProposalRecompiled:
     """Land a moved proposal at the head for a signer its base predates; the landing.
 
@@ -722,43 +817,57 @@ def land_for_signer(
     """
 
     from cruxible_client.contracts.errors import ProposalReadmitAlreadyAccepted
+    from cruxible_core.service.authoring.repin import observation_receipt_from_payload
     from cruxible_core.service.proposals.staleness import render_stale_paths, stale_paths_at_head
 
-    proposal, _candidate = _candidate_for_proposal(instance, proposal_id)
-    stale_paths = stale_paths_at_head(instance, proposal)
-    if stale_paths:
-        raise ProposalStale(
-            proposal_id,
-            reason="changed_since_base",
-            detail="changed at the head since its base: " + render_stale_paths(stale_paths),
-        )
-    from cruxible_core.service.proposals.proposals import cannot_rebase
-    from cruxible_core.service.proposals.recompile import lowering_origin
-
+    obs_token = observation_receipt_from_payload(workspace_observation)
+    request_id = secrets.token_hex(8)
     try:
-        origin = lowering_origin(instance, proposal)
-    except ProposalStale:
-        origin = None
-    # Retained authoring input recompiles at the head; anything else would land
-    # by its bytes, which a late signer may not do for a kit change or a closure.
-    reason = None if origin is not None else cannot_rebase(proposal, late_signer=True)
-    if reason is not None:
-        # Refused before anything is evaluated or published at the head.
-        why, command = reason
-        from cruxible_core.service.proposals.proposals import author_repair, kit_source_note
+        proposal, _candidate = _candidate_for_proposal(instance, proposal_id)
+        stale_paths = stale_paths_at_head(instance, proposal)
+        if stale_paths:
+            raise ProposalStale(
+                proposal_id,
+                reason="changed_since_base",
+                detail="changed at the head since its base: " + render_stale_paths(stale_paths),
+            )
+        from cruxible_core.service.proposals.proposals import cannot_rebase, readmit_refused
+        from cruxible_core.service.proposals.recompile import lowering_origin
 
-        raise ProposalReadmitRequiresResubmission(
-            f"proposal {proposal_id} {why}, so it cannot be landed at the head for a signer "
-            f"registered after its base; its author {proposal.admission.actor_id!r} "
-            f"{command}, and you approve the new proposal" + kit_source_note(proposal, instance),
-            repair=author_repair(proposal, instance),
+        try:
+            origin = lowering_origin(instance, proposal)
+        except ProposalStale as exc:
+            raise readmit_refused(instance, proposal, exc, approver=True) from exc
+        # Retained authoring input recompiles at the head; anything else would land
+        # by its bytes, which a late signer may not do for a kit change or a closure.
+        reason = None if origin is not None else cannot_rebase(proposal, late_signer=True)
+        if reason is not None:
+            # Refused before anything is evaluated or published at the head.
+            why, command = reason
+            from cruxible_core.service.proposals.proposals import author_repair, kit_source_note
+
+            raise ProposalReadmitRequiresResubmission(
+                f"proposal {proposal_id} {why}, so it cannot be landed at the head for a signer "
+                f"registered after its base; its author {proposal.admission.actor_id!r} "
+                f"{command}, and you approve the new proposal"
+                + kit_source_note(proposal, instance),
+                repair=author_repair(proposal, instance),
+            )
+        recompiled = _recompile_for_review(
+            instance,
+            proposal,
+            approver=True,
+            triggered_by=triggered_by,
+            workspace_observation=workspace_observation,
+            request_id=request_id,
         )
-    recompiled = _recompile_for_review(instance, proposal, approver=True, triggered_by=triggered_by)
-    if recompiled is None:
-        raise ProposalStale(proposal_id)
-    if recompiled.proposal_id is None:
-        raise ProposalReadmitAlreadyAccepted(proposal_id)
-    return recompiled
+        if recompiled is None:
+            raise ProposalStale(proposal_id)
+        if recompiled.proposal_id is None:
+            raise ProposalReadmitAlreadyAccepted(proposal_id)
+        return recompiled
+    finally:
+        instance.consume_coverage_observation_receipt(obs_token, request_id=request_id)
 
 
 def _delegated(proposal: ProposalResult) -> bool:
@@ -900,40 +1009,69 @@ def service_activate_playbill_proposal(
     activated_by: str,
     mandate_digest: str | None = None,
     handoff: SettlementHandoff | None = None,
+    workspace_observation: dict[str, Any] | None = None,
+    _same_request_observation_receipt: str | None = None,
+    _same_request_id: str | None = None,
 ) -> ActivationReceipt | ProposalRecompiled:
     """Activate once, recompiling once if a head race invalidated the candidate."""
+    from cruxible_core.service.authoring.repin import observation_receipt_from_payload
     from cruxible_core.service.proposals.recompile import lowering_origin
 
+    owns_receipt = _same_request_id is None
+    request_id = secrets.token_hex(8) if owns_receipt else _same_request_id
+    obs_token = (
+        observation_receipt_from_payload(workspace_observation)
+        if _same_request_observation_receipt is None
+        else _same_request_observation_receipt
+    )
+    before_activate = None if handoff is None else handoff.before_activate
     try:
-        result = _activate_candidate(
+        try:
+            result = _activate_candidate(
+                instance,
+                proposal_id=proposal_id,
+                activated_by=activated_by,
+                mandate_digest=mandate_digest,
+                handoff=handoff,
+                workspace_observation=workspace_observation,
+                _same_request_observation_receipt=_same_request_observation_receipt,
+                _same_request_id=request_id,
+                _before_activate=before_activate,
+            )
+        except (ProposalStale, SettlementIntegrityError) as exc:
+            if isinstance(exc, ProposalStale) and exc.reason is not None:
+                raise
+            if (
+                instance.proposal_evidence().read_evaluation(proposal_id).evaluated_base_oid
+                == instance.accepted_coordinate().git_oid
+                or lowering_origin(instance, _candidate_for_proposal(instance, proposal_id)[0])
+                is None
+            ):
+                raise
+        else:
+            if (
+                not isinstance(result, ActivationReceipt)
+                or result.status != "lost_cas"
+                or result.proposal_id != proposal_id
+                # Exact-byte origins retain their terminal outcome, including the
+                # winner recovery already completed by a lost-CAS activation.
+                or lowering_origin(instance, _candidate_for_proposal(instance, proposal_id)[0])
+                is None
+            ):
+                return result
+        return _activate_candidate(
             instance,
             proposal_id=proposal_id,
             activated_by=activated_by,
             mandate_digest=mandate_digest,
-            handoff=handoff,
+            workspace_observation=workspace_observation,
+            _same_request_observation_receipt=obs_token,
+            _same_request_id=request_id,
+            _before_activate=before_activate,
         )
-    except (ProposalStale, SettlementIntegrityError) as exc:
-        if isinstance(exc, ProposalStale) and exc.reason is not None:
-            raise
-        if (
-            instance.proposal_evidence().read_evaluation(proposal_id).evaluated_base_oid
-            == instance.accepted_coordinate().git_oid
-            or lowering_origin(instance, _candidate_for_proposal(instance, proposal_id)[0]) is None
-        ):
-            raise
-    else:
-        if (
-            not isinstance(result, ActivationReceipt)
-            or result.status != "lost_cas"
-            or result.proposal_id != proposal_id
-            # Exact-byte origins retain their terminal outcome, including the
-            # winner recovery already completed by a lost-CAS activation.
-            or lowering_origin(instance, _candidate_for_proposal(instance, proposal_id)[0]) is None
-        ):
-            return result
-    return _activate_candidate(
-        instance, proposal_id=proposal_id, activated_by=activated_by, mandate_digest=mandate_digest
-    )
+    finally:
+        if owns_receipt:
+            instance.consume_coverage_observation_receipt(obs_token, request_id=request_id)
 
 
 def _activate_candidate(
@@ -943,7 +1081,14 @@ def _activate_candidate(
     activated_by: str,
     mandate_digest: str | None = None,
     handoff: SettlementHandoff | None = None,
+    workspace_observation: dict[str, Any] | None = None,
     _recompiled: bool = False,
+    _same_request_observation_receipt: str | None = None,
+    _same_request_id: str | None = None,
+    _before_activate: Callable[
+        [AcceptedProjectionCoordinate, CandidateRecord, Mapping[str, bytes]], None
+    ]
+    | None = None,
 ) -> ActivationReceipt | ProposalRecompiled:
     """Settle, prebuild, and atomically activate one admitted candidate.
 
@@ -978,7 +1123,13 @@ def _activate_candidate(
             # Landing it at the head would withdraw it and readmit it: activation
             # changes nothing about a proposal that may not settle yet.
             _refuse_unmet_approval(instance, proposal, candidate)
-        recompiled = _recompile_for_review(instance, proposal, triggered_by=activated_by)
+        recompiled = _recompile_for_review(
+            instance,
+            proposal,
+            triggered_by=activated_by,
+            workspace_observation=workspace_observation,
+            request_id=_same_request_id,
+        )
         if recompiled is None:
             from cruxible_core.service.proposals.staleness import (
                 render_stale_paths,
@@ -999,12 +1150,21 @@ def _activate_candidate(
             return recompiled
         # An ordinary no-approval candidate can land in this same call. The
         # new id has no carried signatures. A settle's authority is reverified.
+        from cruxible_core.service.authoring.repin import observation_receipt_from_payload
+
         return _activate_candidate(
             instance,
             proposal_id=recompiled.proposal_id,
             activated_by=activated_by,
             mandate_digest=mandate_digest,
+            workspace_observation=workspace_observation,
             _recompiled=True,
+            _same_request_observation_receipt=(
+                _same_request_observation_receipt
+                or observation_receipt_from_payload(workspace_observation)
+            ),
+            _same_request_id=_same_request_id,
+            _before_activate=_before_activate,
         )
     submitted = None if handoff is None else handoff.take(proposal_id)
     in_hand = None if submitted is None else _submitted_for_activation(instance, submitted)
@@ -1065,6 +1225,35 @@ def _activate_candidate(
         else instance.proposal_evidence().read_approvals(candidate.candidate_digest)
     )
     _reconcile_proposal_notes(instance, proposal=proposal, candidate=candidate)
+    if _before_activate is not None:
+        _before_activate(base, candidate, candidate_tree)
+    from cruxible_core.service.authoring.repin import (
+        inherited_backing_members_for_proposal,
+        validate_repin_settlement_eligibility,
+    )
+
+    inherited_members = inherited_backing_members_for_proposal(instance, proposal)
+    commit_guard: Callable[[AcceptedProjectionCoordinate], AbstractContextManager[None]] | None = (
+        None
+    )
+    if inherited_members:
+
+        @contextmanager
+        def _guard_repin_eligibility(coord: AcceptedProjectionCoordinate) -> Iterator[None]:
+            with instance.claim_attestation_evidence_store().serialization_lock():
+                validate_repin_settlement_eligibility(
+                    instance,
+                    proposal=proposal,
+                    base=coord,
+                    candidate_tree=candidate_tree,
+                    inherited_members=inherited_members,
+                    workspace_observation=workspace_observation,
+                    allow_same_request_token=_same_request_observation_receipt,
+                    request_id=_same_request_id,
+                )
+                yield
+
+        commit_guard = _guard_repin_eligibility
     activation = instance.settle_and_activate(
         base=base,
         candidate_tree=candidate_tree,
@@ -1079,6 +1268,7 @@ def _activate_candidate(
         accepting_admission=AcceptingAdmission.of(proposal.admission),
         mandate_digest=mandate_digest,
         admitted=None if submitted is None else submitted.evaluation,
+        commit_guard=commit_guard,
     )
     if activation.status not in {"accepted", "lost_cas"}:
         raise SettlementIntegrityError("activation returned an unsupported terminal status")
@@ -1098,6 +1288,25 @@ def _activate_candidate(
         if status == "accepted":
             _finalize_completed_intents(instance)
             _resume_waiting_kits(instance, candidate)
+            from cruxible_core.service.procedures.line_dispatch import (
+                reconcile_proposal_obligations,
+            )
+
+            reconcile_proposal_obligations(
+                instance,
+                proposal_id,
+                known_state="settled",
+                written_coordinate=(
+                    None if activation.accepted is None else activation.accepted.git_oid
+                ),
+            )
+            if proposal.admission.readmits is not None:
+                reconcile_proposal_obligations(
+                    instance,
+                    proposal.admission.readmits.source_proposal_id,
+                    known_state="reviewed",
+                    known_note="superseded",
+                )
         advertisement = instance.advertise_workspace()
         # Publish accepted main and remove the closed review branch.
         instance.request_ledger_mirror()
@@ -1125,6 +1334,8 @@ def _recompile_for_review(
     *,
     approver: bool = False,
     triggered_by: str | None = None,
+    workspace_observation: dict[str, Any] | None = None,
+    request_id: str | None = None,
 ) -> ProposalRecompiled | None:
     """Recompile a stale proposal an approval met; ``approver``: not its author.
 
@@ -1154,26 +1365,88 @@ def _recompile_for_review(
         )
     try:
         origin = lowering_origin(instance, source)
-    except ProposalStale:
-        origin = None
+    except ProposalStale as exc:
+        if not approver:
+            raise
+        raise readmit_refused(instance, source, exc, approver=True) from exc
+    from cruxible_core.service.authoring.repin import (
+        active_repin_workspace_observation,
+        inherited_backing_members_for_proposal,
+        required_workspace_sources_for_inherited_members,
+    )
     from cruxible_core.service.proposals.proposals import holds_claim_type_closure
 
+    try:
+        inherited_members = inherited_backing_members_for_proposal(instance, source)
+    except ProposalStale as exc:
+        if not approver:
+            raise
+        raise readmit_refused(instance, source, exc, approver=True) from exc
+    has_inherited_backing = bool(inherited_members)
+
     if (origin is None or origin.admission.procedure_operation is None) and not (
-        origin is not None and holds_claim_type_closure(source)
+        origin is not None and (holds_claim_type_closure(source) or has_inherited_backing)
     ):
         # Nothing it touches changed since its base: the same change set lands
         # at the head by its own bytes. A Line's or Procedure's proposal
         # re-decides at the head instead, as its recompilation always has, and
         # so does an authored change set holding a ClaimType among other
-        # members (its closure is rebuilt from its retained input), exactly as
-        # its author's readmit does.
+        # members (its closure is rebuilt from its retained input) or
+        # inherited-backing repin members (whose operational evidence and
+        # freshness must be re-verified at the head), exactly as its author's
+        # readmit does.
         landed = _land_exact_bytes_for_review(instance, source, triggered_by=triggered_by)
         if landed is not None:
             return landed
+    if has_inherited_backing and workspace_observation is not None:
+        from pydantic import ValidationError
+
+        from cruxible_core.service.discovery.next import NextWorkspaceObservation
+
+        try:
+            NextWorkspaceObservation.model_validate(workspace_observation)
+        except ValidationError as exc:
+            raise ProposalStale(
+                source.admission.proposal_id,
+                reason="cruxible.repin.workspace_observation_invalid",
+                detail=(
+                    "The supplied workspace_observation payload is not a valid "
+                    "playbill-next-workspace-observation-v1 object."
+                ),
+            ) from exc
+    if has_inherited_backing and workspace_observation is None:
+        required_sources = required_workspace_sources_for_inherited_members(
+            instance,
+            base=instance.accepted_coordinate(),
+            inherited_members=inherited_members,
+        )
+        if required_sources:
+            raise ProposalStale(
+                source.admission.proposal_id,
+                reason="cruxible.repin.workspace_observation_required",
+                detail=(
+                    "Fresh workspace observation is required to verify affected workspace "
+                    "citations before recompiling or settling this repin proposal."
+                ),
+                required_workspace_sources=required_sources,
+            )
     try:
-        recompiled = recompile_proposal(instance, source, triggered_by=triggered_by)
+        with active_repin_workspace_observation(
+            workspace_observation,
+            proposal_id=str(source.admission.proposal_id),
+            request_id=request_id,
+        ):
+            recompiled = recompile_proposal(instance, source, triggered_by=triggered_by)
     except ProposalStale as exc:
-        if not approver:
+        if not approver or (
+            exc.reason is not None
+            and exc.reason
+            in {
+                "cruxible.repin.workspace_observation_required",
+                "cruxible.repin.workspace_observation_stale",
+                "cruxible.repin.workspace_observation_invalid",
+            }
+        ):
             raise
         raise readmit_refused(instance, source, exc, approver=True) from exc
     if recompiled is None:
@@ -1190,6 +1463,8 @@ def _recompile_for_review(
         )
     result = recompiled.proposal
     assert isinstance(result, ProposalResult) and result.candidate is not None
+    if has_inherited_backing:
+        instance.mark_repin_proposal_epoch(str(result.admission.proposal_id))
     return ProposalRecompiled(
         status="pending_review" if result.candidate.approval_requirements else "ready_to_activate",
         source_proposal_id=recompiled.source_proposal_id,

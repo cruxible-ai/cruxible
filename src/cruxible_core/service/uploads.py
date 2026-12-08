@@ -363,6 +363,18 @@ class CaptureUploadStore:
         directory, record = self._owned(principal_id, upload, now)
         return self._view(directory, record)
 
+    def has_session(self, upload: str) -> bool:
+        """O(1) check for whether this store owns a directory for ``upload``."""
+
+        try:
+            directory = self._session_dir(upload)
+        except CaptureUploadRefused:
+            return False
+        try:
+            return stat.S_ISREG(os.lstat(directory / _SESSION_FILE).st_mode)
+        except OSError:
+            return False
+
     def put_part(
         self, *, principal_id: str, upload: str, part: int, content: bytes, now: datetime
     ) -> CaptureUploadSession:
@@ -443,6 +455,56 @@ class CaptureUploadStore:
             # expiry can take the staged file from under the run.
             _remove_tree(directory)
             os.close(lease)
+
+    @contextmanager
+    def staged_bytes(
+        self, *, principal_id: str, upload: str, now: datetime
+    ) -> Iterator[tuple[bytes, CaptureUploadSession]]:
+        """Claim, verify, and assemble one CAS upload into bytes; remove the session on exit."""
+
+        with self._locked():
+            directory, record = self._owned(principal_id, upload, now, held=True)
+            view = self._view(directory, record)
+            if view.missing_parts:
+                shown = ", ".join(str(part) for part in view.missing_parts[:16])
+                raise CaptureUploadRefused(
+                    "incomplete",
+                    f"Upload {upload} still lacks part(s) {shown}"
+                    + (" and more" if len(view.missing_parts) > 16 else "")
+                    + "; send them, then complete it.",
+                    http_status=409,
+                )
+            lease = self._claim(directory, upload)
+        try:
+            content = self._assemble_bytes(directory, record)
+            yield content, view
+        finally:
+            _remove_tree(directory)
+            os.close(lease)
+
+    def _assemble_bytes(self, directory: Path, record: CaptureUploadSessionRecord) -> bytes:
+        digest = hashlib.sha256()
+        chunks: list[bytes] = []
+        total = 0
+        for part in range(record.part_count):
+            try:
+                content = _read(directory / _PARTS / str(part))
+            except OSError as exc:
+                if exc.errno in {errno.ELOOP, errno.ENOENT}:
+                    raise CaptureUploadRefused(
+                        "incomplete", f"Part {part} is no longer staged.", http_status=409
+                    ) from None
+                raise
+            digest.update(content)
+            total += len(content)
+            chunks.append(content)
+        if total != record.byte_length or f"sha256:{digest.hexdigest()}" != record.sha256:
+            raise CaptureUploadRefused(
+                "digest_mismatch",
+                f"The {total} bytes received do not match the declared length and sha256; "
+                "open a new upload and send the file again.",
+            )
+        return b"".join(chunks)
 
     def _claim(self, directory: Path, upload: str) -> int:
         """Take the completion lease (instance lock held); a crashed one is recovered."""

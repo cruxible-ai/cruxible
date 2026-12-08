@@ -176,16 +176,25 @@ def test_a_serving_piece_is_verified_once_and_a_tampered_piece_is_refused(
     coordinate = instance.accepted_coordinate()
     playbill_projection.reset_projection_verification_memo()
 
+    from cruxible_core.indexes import mvcc
+
     calls = 0
     # Full verification recomputes the logical digest; a memo hit does not.
     original = logical_digest.verify_logical_digest
+    original_mvcc = mvcc.compute_mvcc_table_sums
 
     def counting(*args: Any) -> Any:
         nonlocal calls
         calls += 1
         return original(*args)
 
+    def counting_mvcc(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return original_mvcc(*args, **kwargs)
+
     monkeypatch.setattr(logical_digest, "verify_logical_digest", counting)
+    monkeypatch.setattr(mvcc, "compute_mvcc_table_sums", counting_mvcc)
     piece: Path | None = None
     for _ in range(3):
         with instance.bind_accepted_projection(coordinate) as handle:
@@ -194,7 +203,9 @@ def test_a_serving_piece_is_verified_once_and_a_tampered_piece_is_refused(
     assert piece is not None
 
     content = bytearray(piece.read_bytes())
-    # Flip one byte deep inside the page data, past the SQLite header.
+    # Corrupt page-1 B-tree content past the 100-byte SQLite header so both
+    # physical-digest pieces and MVCC integrity/logical-digest checks refuse it.
+    content[100] ^= 0xFF
     content[-1] ^= 0xFF
     mode = piece.stat().st_mode
     piece.chmod(0o600)

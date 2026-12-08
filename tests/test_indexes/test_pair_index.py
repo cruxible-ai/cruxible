@@ -501,7 +501,7 @@ def test_a_v31_projection_recovers_to_v32_rows_equal_to_a_fresh_build(tmp_path: 
     from cruxible_core.runtime.instance import PlaybillInstance
     from tests.core_support._pair_real import pair_instance
 
-    assert PROJECTION_STORAGE_SCHEMA_VERSION == 40
+    assert PROJECTION_STORAGE_SCHEMA_VERSION == 44
     instance, facts = pair_instance(tmp_path, pairs=2)
     head = instance.accepted_coordinate()
     with instance.bind_accepted_projection(head) as published:
@@ -522,7 +522,8 @@ def test_a_v31_projection_recovers_to_v32_rows_equal_to_a_fresh_build(tmp_path: 
     old_piece.chmod(0o600)
     with sqlite3.connect(old_piece) as connection:
         for table in ("pair_units", "pair_slot_live", "pair_ends"):
-            connection.execute(f"DROP TABLE {table}")
+            connection.execute(f"DROP TABLE IF EXISTS {table}")
+            connection.execute(f"DROP TABLE IF EXISTS _mvcc_{table}")
         connection.execute("PRAGMA user_version=31")
     data["storage_schema_version"] = 31
     data["pieces"][0]["name"] = old_piece.name
@@ -530,12 +531,16 @@ def test_a_v31_projection_recovers_to_v32_rows_equal_to_a_fresh_build(tmp_path: 
     old_manifest.write_text(json.dumps(data))
     with pytest.raises(ProjectionIntegrityError):
         bind_projection(old_manifest, expected=head)
-    # A v32 build finds no v32 projection of the head (the old build wrote none).
-    manifest.unlink()
+    # A v44 build finds no v44 projection of the head (the old build wrote none).
+    for current in directory.glob("projection-*.json"):
+        if current != old_manifest:
+            current.unlink()
     piece.unlink()
+    for suffix in ("-wal", "-shm"):
+        Path(f"{piece}{suffix}").unlink(missing_ok=True)
     reopened = PlaybillInstance.open(instance.root, trust_root=instance.trust_root)
     assert reopened.accepted_coordinate() == head
     with reopened.bind_accepted_projection(head) as rebuilt:
-        assert rebuilt.manifest.storage_schema_version == 40
+        assert rebuilt.manifest.storage_schema_version == 44
         assert _pair_tables(rebuilt.typed.connection) == maintained
     assert set(facts) == {row[0] for row in maintained["pair_slot_live"]}

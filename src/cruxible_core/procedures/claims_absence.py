@@ -18,7 +18,7 @@ from cruxible_client.contracts.errors import ExecutionError
 from cruxible_client.contracts.procedures.claims import ClaimsExpectByEnd
 from cruxible_client.contracts.procedures.layout_extract import LayoutExtractNode
 from cruxible_client.contracts.semantic import SemanticAddress
-from cruxible_client.contracts.shapes import SubjectType
+from cruxible_client.contracts.shapes import ListType, SubjectType
 from cruxible_core.procedures.claims_changes import (
     CoreClaimChange,
     CoreReobservationChange,
@@ -89,6 +89,8 @@ def append_absence(
     create_target: Callable[[ValueTarget, Any], None] | None = None,
     pend_object: Callable[[int, ValueTarget, Any, dict[str, Any]], None] | None = None,
     creates: Callable[[tuple[str, str]], bool] = lambda _slot: False,
+    template_offset: int = 0,
+    absence_slots: dict[str, tuple[str, str, str | None]] | None = None,
 ) -> None:
     """One pass over the enumeration and ``expect``; every Claim read is an indexed slot read.
 
@@ -489,7 +491,19 @@ def append_absence(
                         field_absent = True
                     else:
                         trusted = isinstance(raw, dict) and raw.get("tag") == "present"
-                        present_values.append((raw.get("value") if trusted else raw, trusted))
+                        raw_val = raw.get("value") if trusted else raw
+                        if (
+                            ct.cardinality == "many"
+                            and isinstance(raw_val, list)
+                            and not isinstance(ct.value, ListType)
+                        ):
+                            if not raw_val:
+                                field_absent = True
+                            else:
+                                for elem in raw_val:
+                                    present_values.append((elem, trusted))
+                        else:
+                            present_values.append((raw_val, trusted))
                 if not suppressed:
                     # Presence comes from the enumeration, independent of for_each,
                     # within, write admission, metadata and per-value completeness.
@@ -601,19 +615,26 @@ def append_absence(
                         finding(claim, ct, reason)
                         continue
                     assert witness is not None
-                    if index not in receipts:
-                        receipts[index] = ClaimEvidenceReceipt(
+                    flat_index = template_offset + index
+                    if flat_index not in receipts:
+                        receipts[flat_index] = ClaimEvidenceReceipt(
                             node_id=node.node_id,
-                            template=index,
+                            template=flat_index,
                             procedure_digest=admission.procedure_artifact_digest,
                             value=CaptureBasis(capture_digest=capture),
                             absence=witness,
                         )
-                        seal(receipts[index])
-                    receipt = receipts[index]
+                        seal(receipts[flat_index])
+                    receipt = receipts[flat_index]
                     if mapping.when_absent == "mirror":
                         # One meaning per word: mirror only retires, whatever the type declares.
                         if claim is not None:
+                            if absence_slots is not None:
+                                absence_slots[claim.identity.name] = (
+                                    subject.artifact_path,
+                                    ct.predicate,
+                                    claim.statement.qualifier,
+                                )
                             append(
                                 CoreRetirementChange(
                                     rationale="Complete source no longer contains this Claim.",
@@ -623,7 +644,7 @@ def append_absence(
                                     witness=witness,
                                 ),
                                 receipt,
-                                {"retire": claim.identity.name, "template": index},
+                                {"retire": claim.identity.name, "template": flat_index},
                                 held_identity(subject, ct, claim),
                             )
                         continue
@@ -717,6 +738,12 @@ def append_absence(
                         if claim is not None and not isinstance(
                             claim.statement.object, NoneClaimObject
                         ):
+                            if absence_slots is not None:
+                                absence_slots[claim.identity.name] = (
+                                    subject.artifact_path,
+                                    ct.predicate,
+                                    claim.statement.qualifier,
+                                )
                             append(
                                 CoreRetirementChange(
                                     rationale="Complete source no longer "
@@ -727,13 +754,19 @@ def append_absence(
                                     witness=witness,
                                 ),
                                 receipt,
-                                {"retire": claim.identity.name, "template": index},
+                                {"retire": claim.identity.name, "template": flat_index},
                                 held_identity(subject, ct, claim),
                             )
                         continue
                     seen_changes.add(unit)
                     if claim is not None and isinstance(claim.statement.object, NoneClaimObject):
                         diagnostics.same += 1
+                        if absence_slots is not None:
+                            absence_slots[claim.identity.name] = (
+                                subject.artifact_path,
+                                ct.predicate,
+                                claim.statement.qualifier,
+                            )
                         # Every complete run reconfirms a held absence: one small
                         # per-Claim record, at this run's call (the 0.5.0
                         # fallback, maintainer ruling 2026-11-16).
@@ -745,7 +778,7 @@ def append_absence(
                                 value=inverse,
                             ),
                             receipt,
-                            {"absence": path, "template": index, "unit": inverse},
+                            {"absence": path, "template": flat_index, "unit": inverse},
                             held_identity(subject, ct, claim),
                         )
                         continue
@@ -770,7 +803,7 @@ def append_absence(
                             }
                         ),
                         receipt,
-                        {"absence": path, "template": index, "unit": inverse},
+                        {"absence": path, "template": flat_index, "unit": inverse},
                         claims_item_identity_digest(
                             node_id=node.node_id,
                             subject=subject,

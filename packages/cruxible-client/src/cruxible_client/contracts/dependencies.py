@@ -99,7 +99,9 @@ def dependency_pins(
         "cruxible-query-definition-v4",
         "cruxible-trigger-v2",
         "cruxible-line-v8",
+        "cruxible-line-v9",
         "cruxible-provider-v6",
+        "cruxible-provider-v7",
         "cruxible-provider-identity-v3",
         "cruxible-capture-contract-v4",
     }:

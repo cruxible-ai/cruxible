@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import faulthandler
+import inspect
 import os
 import signal
 import socket
@@ -58,7 +59,11 @@ from cruxible_core.server.errors import (
 )
 from cruxible_core.server.registry import get_registry
 from cruxible_core.server.request_context import HTTPRequestContextMiddleware
-from cruxible_core.server.request_logging import configure_request_logging
+from cruxible_core.server.request_logging import (
+    TimedAccessLogMiddleware,
+    configure_access_logging,
+    configure_request_logging,
+)
 from cruxible_core.server.restart import PROCESS_BOOT_ID
 from cruxible_core.server.routes.hosted_instances import router as hosted_instances_router
 from cruxible_core.server.routes.instances import router as instances_router
@@ -104,7 +109,9 @@ class _HTTPRequestContextApp(FastAPI):
     """Mark requests outside framework error handlers as well as user middleware."""
 
     def build_middleware_stack(self) -> ASGIApp:
-        return HTTPRequestContextMiddleware(super().build_middleware_stack())
+        return TimedAccessLogMiddleware(
+            HTTPRequestContextMiddleware(super().build_middleware_stack())
+        )
 
 
 def create_app() -> FastAPI:
@@ -155,9 +162,18 @@ def create_app() -> FastAPI:
             manager.consumer_runner.close()
             manager.flush_replay_checkpoints()
 
-    app = _HTTPRequestContextApp(
-        title="cruxible", responses=STANDARD_ERROR_RESPONSES, lifespan=lifespan
-    )
+    app_kwargs: dict[str, Any] = {
+        "title": "cruxible",
+        "responses": STANDARD_ERROR_RESPONSES,
+        "lifespan": lifespan,
+    }
+    if "telemetry" in inspect.signature(FastAPI.__init__).parameters:
+        # FastAPI 0.165+ enables native OpenTelemetry middleware by default and
+        # calls opentelemetry._logs.get_logger with positional arguments that
+        # fail under opentelemetry-api 1.46+. Cruxible emits its own structlog
+        # audit trail and does not use FastAPI's native OTel wrapper.
+        app_kwargs["telemetry"] = {"tracing": False, "metrics": False, "logs": False}
+    app = _HTTPRequestContextApp(**app_kwargs)
     # Added first, so it sits inside the auth middleware: a part body is bounded
     # after the caller is authenticated and before FastAPI buffers it.
     app.add_middleware(UploadPartBodyLimit)
@@ -790,6 +806,7 @@ def _serve(resolved_socket: str | None, *, bootstrap_secret_file: Path | None = 
     import uvicorn
 
     configure_request_logging()
+    configure_access_logging()
     # Slow start steps log a start and a done line, which `server restart` and
     # `server info` read back, and print them here for a foreground start.
     startup_progress.configure(boot_id=PROCESS_BOOT_ID, echo=True)
@@ -808,7 +825,7 @@ def _serve(resolved_socket: str | None, *, bootstrap_secret_file: Path | None = 
         sock = bind_private_unix_socket(socket_file)
         try:
             with _sigterm_unwinds():
-                uvicorn.run(app, fd=sock.fileno())
+                uvicorn.run(app, fd=sock.fileno(), access_log=False)
         finally:
             sock.close()
             socket_file.unlink(missing_ok=True)
@@ -816,4 +833,4 @@ def _serve(resolved_socket: str | None, *, bootstrap_secret_file: Path | None = 
 
     resolved_host = os.environ.get("CRUXIBLE_HOST", "127.0.0.1")
     resolved_port = int(os.environ.get("CRUXIBLE_PORT", "8100"))
-    uvicorn.run(app, host=resolved_host, port=resolved_port)
+    uvicorn.run(app, host=resolved_host, port=resolved_port, access_log=False)
