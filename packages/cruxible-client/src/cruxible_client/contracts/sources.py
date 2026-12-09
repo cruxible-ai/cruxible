@@ -56,7 +56,9 @@ SNAPSHOT_SOURCE_MAX_BYTES: Final = 16 * 1024 * 1024
 #: Hard structural ceiling matching MAX_UPLOAD_MAX_BYTES (1 GiB).
 SNAPSHOT_SOURCE_HARD_MAX_BYTES: Final = 1024 * 1024 * 1024
 
-_SOURCE_ID_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,255}$")
+SOURCE_ID_PATTERN: Final = r"^[a-z][a-z0-9_.-]{0,255}$"
+SOURCE_ID_RE: Final = re.compile(SOURCE_ID_PATTERN)
+_SOURCE_ID_RE = SOURCE_ID_RE
 _ROOT_NAME_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,127}$")
 _MEDIA_TYPE_RE = re.compile(r"^[a-z][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}$")
 _RELATIVE_COMPONENT_RE = re.compile(r"^[^/\\\x00]+$")
@@ -642,6 +644,8 @@ __all__ = [
     "SNAPSHOT_SOURCE_MAX_BYTES",
     "SOURCE_ARTIFACT_FORMAT",
     "SOURCE_DIGEST_DOMAIN",
+    "SOURCE_ID_PATTERN",
+    "SOURCE_ID_RE",
     "SOURCE_PATH_RE",
     "WORKSPACE_ROOT_DEFAULT",
     "AcceptedSource",

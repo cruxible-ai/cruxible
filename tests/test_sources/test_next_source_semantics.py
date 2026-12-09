@@ -1393,3 +1393,99 @@ def test_eligible_workspace_sources_tracks_source_class_transitions_incrementall
     next_facts.catch_up(instance, now=_EVAL_TIME)
     res3 = _assert_warm_matches_oracle(instance, workspace_observation=scoped_obs)
     assert res3.status.unobserved_sources_omitted is True
+
+
+def test_long_registered_source_ids_up_to_256_chars_work_end_to_end_in_next(
+    tmp_path: Path,
+) -> None:
+    """Source IDs up to 256 chars observe cleanly in next and missing bindings."""
+    import pytest
+    from pydantic import ValidationError
+
+    from cruxible_core.service.discovery.next import NextMissingBinding
+
+    instance, keys = _seed_family_admitting_world(tmp_path)
+    long_129 = "a" + "b" * 128
+    long_232 = "m" + "c" * 231
+    long_256 = "z" + "d" * 255
+    too_long_257 = "a" + "e" * 256
+    assert len(long_129) == 129
+    assert len(long_232) == 232
+    assert len(long_256) == 256
+
+    body_129 = b"content for 129-char source id\n"
+    body_232 = b"content for 232-char source id\n"
+    outcome = service_playbill_write(
+        instance,
+        request=WriteRequest(
+            changes=(
+                SetChange(
+                    subject=f"{KIND}/long129",
+                    field="title",
+                    value="Long 129",
+                    evidence=_whole_file_obs(long_129, body_129),
+                ),
+                SetChange(
+                    subject=f"{KIND}/long232",
+                    field="title",
+                    value="Long 232",
+                    evidence=_whole_file_obs(long_232, body_232),
+                ),
+            ),
+            sources=(
+                WriteSourceRegistration(
+                    source_id=long_129,
+                    spec=WorkspaceSourceSpec(root="default", path="docs/long129.md"),
+                ),
+                WriteSourceRegistration(
+                    source_id=long_232,
+                    spec=WorkspaceSourceSpec(root="default", path="docs/long232.md"),
+                ),
+                WriteSourceRegistration(
+                    source_id=long_256,
+                    spec=WorkspaceSourceSpec(root="default", path="docs/long256.md"),
+                ),
+            ),
+            because="seed 129-char, 232-char, and 256-char workspace sources",
+        ),
+        caller=_caller(keys),
+    )
+    assert outcome.status == "accepted", outcome
+
+    # Scoped observation with 129-char source ID + 256-char missing binding.
+    bare_scope = NextWorkspaceObservation(observed_source_ids=(long_129, long_256))
+    assert bare_scope.observed_source_ids == (long_129, long_256)
+
+    full_obs = NextWorkspaceObservation(
+        source_observations=(_source_observation(long_129, body_129),),
+        observed_roots=("default",),
+        observed_source_ids=(long_129,),
+        missing_bindings=(NextMissingBinding(source_id=long_256, locator="docs/long256.md"),),
+    )
+    res = _assert_warm_matches_oracle(instance, workspace_observation=full_obs)
+    assert res.status.observed_source_ids == (long_129,)
+    assert res.status.unobserved_sources_omitted is True
+    assert not any(
+        item.reason in {"citation_source_unobserved", "citation_drifted"} for item in res.items
+    )
+
+    # Full observation covering both cited long sources plus 256-char observation model acceptance.
+    both_obs = NextWorkspaceObservation(
+        source_observations=(
+            _source_observation(long_129, body_129),
+            _source_observation(long_232, body_232),
+            _source_observation(long_256, b"registered 256-char source\n"),
+        ),
+        observed_roots=("default",),
+        observed_source_ids=(long_129, long_232, long_256),
+    )
+    res_both = _assert_warm_matches_oracle(instance, workspace_observation=both_obs)
+    assert res_both.status.unobserved_sources_omitted is False
+
+    # 257-char source ID still fails validation across all three models.
+    with pytest.raises(ValidationError):
+        NextWorkspaceObservation(observed_source_ids=(too_long_257,))
+    with pytest.raises(ValidationError):
+        _source_observation(too_long_257, body_129)
+    with pytest.raises(ValidationError):
+        NextMissingBinding(source_id=too_long_257, locator="docs/too-long.md")

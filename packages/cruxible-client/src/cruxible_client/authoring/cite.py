@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TypeAlias
 
 from cruxible_client.authoring.sdk_types import CaptureRef
+from cruxible_client.contracts.sources import SOURCE_ID_RE
 from cruxible_client.contracts.write import (
     CAPTURE_REF_PATTERN,
     CaptureEvidence,
@@ -27,7 +28,7 @@ from cruxible_client.contracts.write import (
 
 _CAPTURE_RE = re.compile(CAPTURE_REF_PATTERN)
 _LINE_SHORTHAND_RE = re.compile(r"^(?P<path>.+?):(?P<start>[1-9][0-9]*)(?:-(?P<end>[1-9][0-9]*))?$")
-_SOURCE_ID_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,127}$")
+_SOURCE_ID_RE = SOURCE_ID_RE
 
 LinesArg: TypeAlias = int | tuple[int, int] | list[int] | str
 SectionArg: TypeAlias = str | Sequence[str]

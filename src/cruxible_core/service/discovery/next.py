@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import json
-import re
 import shlex
 from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
@@ -117,6 +116,8 @@ from cruxible_client.contracts.semantic import SemanticAddress
 from cruxible_client.contracts.snapshot_selectors import evaluate_snapshot_selector_drift
 from cruxible_client.contracts.source_references import ExternalSourceReference
 from cruxible_client.contracts.sources import (
+    SOURCE_ID_PATTERN,
+    SOURCE_ID_RE,
     RemoteSourceSpec,
     SnapshotSourceSpec,
     SourceRegistration,
@@ -190,7 +191,7 @@ from cruxible_core.service.proposals.publications import (
 from cruxible_core.storage.cas import BodyAccessContext
 from cruxible_core.storage.read_positions import read_body
 
-_SOURCE_ID_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,127}$")
+_SOURCE_ID_RE = SOURCE_ID_RE
 NEXT_ITEM_ID_DOMAIN = "playbill-next-item-v1"
 NEXT_RESULT_V2_DIGEST_DOMAIN = "playbill-next-result-v2"
 DEFAULT_EXPIRING_WITHIN_MICROSECONDS = 604_800_000_000
@@ -296,7 +297,7 @@ class NextDriftObservation(_StrictNextModel):
 
 class NextSourceObservation(_StrictNextModel):
     tag: Literal["playbill-next-source-observation-v4"] = "playbill-next-source-observation-v4"
-    source_id: str = Field(pattern=r"^[a-z][a-z0-9_.-]{0,127}$")
+    source_id: str = Field(pattern=SOURCE_ID_PATTERN)
     document_id: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_.-]{0,255}$")
     observed_source_digest: str
     byte_length: int = Field(ge=0)
@@ -386,7 +387,7 @@ class NextMissingBinding(_StrictNextModel):
     """A catalog entry binding a workspace file that does not exist."""
 
     tag: Literal["playbill-next-missing-binding-v1"] = "playbill-next-missing-binding-v1"
-    source_id: str = Field(pattern=r"^[a-z][a-z0-9_.-]{0,127}$")
+    source_id: str = Field(pattern=SOURCE_ID_PATTERN)
     document_id: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_.-]{0,255}$")
     locator: str = Field(min_length=1, max_length=4096)
 
