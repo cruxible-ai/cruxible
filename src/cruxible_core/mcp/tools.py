@@ -15,6 +15,7 @@ from typing_extensions import TypeAliasType
 from cruxible_client import contracts
 from cruxible_client.authoring.inputs import AuthoringInput, ClaimInput
 from cruxible_client.authoring.links import GuidanceLinkOutcome
+from cruxible_client.contracts._read_limits import PROPOSAL_REASON_CODE_HELP
 from cruxible_client.contracts.attestations import ApprovalAttestation
 from cruxible_client.contracts.authoring.models import (
     BlockDetachResult,
@@ -75,6 +76,7 @@ from cruxible_client.contracts.provider_installation import (
 )
 from cruxible_client.contracts.query.definitions import QueryDefinitionSpec
 from cruxible_client.contracts.query.grammar import QueryBudgets
+from cruxible_client.contracts.refusal_receipts import ProposalReasonCode
 from cruxible_client.contracts.runbooks import RunbookPreview, RunbookRunResult
 from cruxible_client.contracts.types import PrincipalRecord
 from cruxible_client.contracts.vocabulary_file import (
@@ -940,12 +942,20 @@ def register_tools(
         *,
         proposal_id: str,
         reason: str,
+        reason_code: Annotated[
+            ProposalReasonCode | None, Field(description=PROPOSAL_REASON_CODE_HELP)
+        ] = None,
         dry_run: DryRun = None,
         at: PreviewAt = None,
     ) -> contracts.ProposalWithdrawResult:
         """Retire one open proposal that will never be activated."""
         return handlers.handle_playbill_withdraw_proposal(
-            require_instance_id(instance_id), proposal_id, reason, dry_run=dry_run, at=at
+            require_instance_id(instance_id),
+            proposal_id,
+            reason,
+            reason_code=reason_code,
+            dry_run=dry_run,
+            at=at,
         )
 
     @_tool
@@ -954,12 +964,20 @@ def register_tools(
         *,
         proposal_id: str,
         reason: str,
+        reason_code: Annotated[
+            ProposalReasonCode | None, Field(description=PROPOSAL_REASON_CODE_HELP)
+        ] = None,
         dry_run: DryRun = None,
         at: PreviewAt = None,
     ) -> contracts.ProposalRejectResult:
         """Reject one open proposal as its reviewer, recording why."""
         return handlers.handle_playbill_reject_proposal(
-            require_instance_id(instance_id), proposal_id, reason, dry_run=dry_run, at=at
+            require_instance_id(instance_id),
+            proposal_id,
+            reason,
+            reason_code=reason_code,
+            dry_run=dry_run,
+            at=at,
         )
 
     @_tool

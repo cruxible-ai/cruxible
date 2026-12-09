@@ -478,7 +478,12 @@ def test_reject_client_and_cli_send_and_report_the_reason(
     client = CruxibleClient(base_url="https://playbill.invalid")
     client._client = StubTransport()  # type: ignore[assignment]
     assert (
-        client.reject_proposal("inst_test", SOURCE_ID, reason="the query reads the wrong field")
+        client.reject_proposal(
+            "inst_test",
+            SOURCE_ID,
+            reason="the query reads the wrong field",
+            reason_code="out-of-scope",
+        )
         == _reject_result()
     )
     assert calls == [
@@ -487,6 +492,7 @@ def test_reject_client_and_cli_send_and_report_the_reason(
             {
                 "tag": "playbill-proposal-reject-request-v1",
                 "reason": "the query reads the wrong field",
+                "reason_code": "out-of-scope",
             },
         )
     ]
@@ -497,6 +503,7 @@ def test_reject_client_and_cli_send_and_report_the_reason(
 
         def reject_proposal(self, instance_id, proposal_id, *, reason, **_control):
             assert (instance_id, proposal_id) == ("inst_test", SOURCE_ID)
+            assert _control["reason_code"] == "out-of-scope"
             assert reason == "the query reads the wrong field"
             return _reject_result()
 
@@ -514,6 +521,8 @@ def test_reject_client_and_cli_send_and_report_the_reason(
             "sha256:11111111",
             "--reason",
             "the query reads the wrong field",
+            "--reason-code",
+            "out-of-scope",
         ],
     )
 

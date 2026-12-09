@@ -629,6 +629,7 @@ def withdraw_proposal(
         resolve_server_instance_id(instance_id),
         proposal_id,
         req.reason,
+        reason_code=req.reason_code,
         dry_run=req.dry_run,
         at=req.at,
     )
@@ -647,6 +648,7 @@ def reject_proposal(
         resolve_server_instance_id(instance_id),
         proposal_id,
         req.reason,
+        reason_code=req.reason_code,
         dry_run=req.dry_run,
         at=req.at,
     )

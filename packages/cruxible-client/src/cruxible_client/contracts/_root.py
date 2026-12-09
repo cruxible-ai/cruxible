@@ -395,6 +395,7 @@ from cruxible_client.contracts.refusal_receipts import (
     PriorRefusalCoverage as PriorRefusalCoverage,
 )
 from cruxible_client.contracts.refusal_receipts import PriorRefusalReceipt as PriorRefusalReceipt
+from cruxible_client.contracts.refusal_receipts import ProposalReasonCode
 from cruxible_client.contracts.resolution_contracts import (
     ClaimVersionReference as ClaimVersionReference,
 )
@@ -1000,6 +1001,9 @@ class ProposalWithdrawResult(BaseModel):
     proposal_id: str
     actor_id: str
     reason: str
+    reason_code: ProposalReasonCode | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     withdrawn_at: str
     already_withdrawn: bool = False
     #: The accepted coordinate the withdrawal was checked at; ``at`` pins a commit.
@@ -1015,6 +1019,9 @@ class ProposalRejectResult(BaseModel):
     proposal_id: str
     actor_id: str
     reason: str
+    reason_code: ProposalReasonCode | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     rejected_at: str
     already_rejected: bool = False
     #: The accepted coordinate the rejection was checked at; ``at`` pins a commit.
@@ -1179,6 +1186,9 @@ class ProposalReview(BaseModel):
     redactions: list[str]
     projection_advisory: ProjectionAdvisory | None = None
     projection_evidence: ProjectionEvidence | None = None
+    rejection_reason_counts: dict[str, int] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
     prior_refusal_coverage: PriorRefusalCoverage | None = None
     #: A compiler upgrade's one-way notice: what activating it means.
     compiler_upgrade: CompilerUpgradeNotice | None = Field(

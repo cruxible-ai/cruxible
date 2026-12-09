@@ -31,6 +31,7 @@ from cruxible_client.contracts._read_limits import (
     PRINCIPAL_KEY_ENV,
     PROPOSAL_LIST_DEFAULT_LIMIT,
     PROPOSAL_LIST_MAX_LIMIT,
+    PROPOSAL_REASON_CODE_HELP,
 )
 from cruxible_core.cli.commands._common import (
     _activate_server_instance,
@@ -4576,12 +4577,18 @@ def readmit_proposal(
     required=True,
     help="Why this proposal will never be settled. Recorded verbatim.",
 )
+@click.option("--reason-code", help=PROPOSAL_REASON_CODE_HELP)
 @change_control_options
 @full_ids_option
 @json_option
 @handle_errors
 def withdraw_proposal(
-    proposal_id: str, reason: str, dry_run: bool | None, at: str | None, output_json: bool
+    proposal_id: str,
+    reason: str,
+    reason_code: str | None,
+    dry_run: bool | None,
+    at: str | None,
+    output_json: bool,
 ) -> None:
     """Retire an open proposal that will never be activated."""
 
@@ -4590,6 +4597,7 @@ def withdraw_proposal(
             instance_id,
             client.resolve_proposal_selector(instance_id, proposal_id).proposal_id,
             reason=reason,
+            reason_code=reason_code,
             dry_run=dry_run,
             at=at,
         ),
@@ -4604,6 +4612,8 @@ def withdraw_proposal(
         digests=(result.proposal_id,),
     )
     click.echo(f"Reason: {result.reason}")
+    if result.reason_code is not None:
+        click.echo(f"Reason code: {result.reason_code}")
     echo_preview_next(result.status, result.coordinate)
 
 
@@ -4614,12 +4624,18 @@ def withdraw_proposal(
     required=True,
     help="Why this proposal should not be accepted. Recorded verbatim.",
 )
+@click.option("--reason-code", help=PROPOSAL_REASON_CODE_HELP)
 @change_control_options
 @full_ids_option
 @json_option
 @handle_errors
 def reject_proposal(
-    proposal_id: str, reason: str, dry_run: bool | None, at: str | None, output_json: bool
+    proposal_id: str,
+    reason: str,
+    reason_code: str | None,
+    dry_run: bool | None,
+    at: str | None,
+    output_json: bool,
 ) -> None:
     """Reject another actor's open proposal as its reviewer."""
 
@@ -4628,6 +4644,7 @@ def reject_proposal(
             instance_id,
             client.resolve_proposal_selector(instance_id, proposal_id).proposal_id,
             reason=reason,
+            reason_code=reason_code,
             dry_run=dry_run,
             at=at,
         ),
@@ -4642,6 +4659,8 @@ def reject_proposal(
         digests=(result.proposal_id,),
     )
     click.echo(f"Reason: {result.reason}")
+    if result.reason_code is not None:
+        click.echo(f"Reason code: {result.reason_code}")
     echo_preview_next(result.status, result.coordinate)
 
 

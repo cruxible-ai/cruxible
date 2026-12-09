@@ -993,6 +993,14 @@ def _why_lines(rationale: object) -> list[str]:
     ]
 
 
+def rejection_reason_lines(counts: Mapping[str, int], *, truncated: bool = False) -> list[str]:
+    if not counts:
+        return []
+    reasons = ", ".join(f"{code} ({count})" for code, count in counts.items())
+    more = " (more in --detail)" if truncated else ""
+    return [f"Instance rejections and withdrawals by reason: {reasons}{more}"]
+
+
 def render_review_summary(
     review: ProposalReviewSummary,
     *,
@@ -1027,6 +1035,11 @@ def render_review_summary(
             "Withheld: a proposed Claim cites a Capture this reader may not read; "
             "proposed values, definition fields and cited text are left out"
         )
+    lines.extend(
+        rejection_reason_lines(
+            review.rejection_reason_counts, truncated=review.rejection_reason_counts_truncated
+        )
+    )
     if review.prior_refusal_member_count:
         lines.append(
             f"Earlier refusals: {review.prior_refusal_member_count} member(s); --detail for all"

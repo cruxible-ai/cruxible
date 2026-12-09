@@ -56,3 +56,9 @@ INBOX_LIST_MAX_LIMIT = 200
 PRINCIPAL_KEY_ENV = "CRUXIBLE_PRINCIPAL_KEY"
 
 WHERE_SYNTAX = "'f=v', 'f!=v', 'f<v', 'f<=v', 'f>v', 'f>=v', 'f in a,b', 'f exists', 'f~text'"
+
+
+PROPOSAL_REASON_CODE_HELP = (
+    "Optional lowercase kebab-case code, e.g. out-of-scope, stale-evidence, duplicate, "
+    "insufficient-evidence, policy-violation, or superseded."
+)

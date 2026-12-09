@@ -18,8 +18,9 @@ the same evidence; different bytes are a new question and match nothing.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -57,6 +58,10 @@ def claim_producer(claim: ClaimArtifact) -> ArtifactPin | None:
     """The Procedure a Claim names as its producer (a derivation's reducer), if any."""
 
     return next((pin for pin in claim.pins if pin.target.kind == "Procedure"), None)
+
+
+_REASON_CODE_PATTERN = r"^[a-z][a-z0-9-]{0,63}$"
+ProposalReasonCode = Annotated[str, Field(pattern=_REASON_CODE_PATTERN)]
 
 
 class _StrictRefusalModel(BaseModel):
@@ -117,7 +122,7 @@ class PriorRefusalReceipt(_StrictRefusalModel):
     retiring change's ``rationale``; ``proposal_id`` is that change's proposal
     when known. ``proposal_rejected``: a reviewer, ``decided_by``, rejected
     ``proposal_id`` (which proposed ``claim_id``) at ``decided_at``, giving
-    ``rationale``; a rejection records no reason code. ``producer`` is the
+    ``rationale`` and an optional ``reason_code``. ``producer`` is the
     Procedure the prior Claim named, when it named one. Nothing here is a
     verdict on the new Claim.
     """
@@ -143,10 +148,13 @@ class PriorRefusalReceipt(_StrictRefusalModel):
 
     @model_validator(mode="after")
     def _shape(self) -> "PriorRefusalReceipt":
-        if self.kind == "proposal_rejected" and (
-            self.proposal_id is None or self.reason_code is not None
-        ):
-            raise ValueError("a rejection names its proposal and records no reason code")
+        if self.kind == "proposal_rejected":
+            if self.proposal_id is None:
+                raise ValueError("a rejection names its proposal")
+            if self.reason_code is not None and not re.fullmatch(
+                _REASON_CODE_PATTERN, self.reason_code
+            ):
+                raise ValueError("a rejection reason code must use lowercase kebab-case")
         return self
 
 

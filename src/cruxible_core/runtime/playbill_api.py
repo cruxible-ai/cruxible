@@ -1426,6 +1426,7 @@ def playbill_withdraw_proposal(
     proposal_id: str,
     reason: str,
     *,
+    reason_code: str | None = None,
     dry_run: bool | None = None,
     at: str | None = None,
 ) -> contracts.ProposalWithdrawResult:
@@ -1436,6 +1437,7 @@ def playbill_withdraw_proposal(
             proposal_id=proposal_id,
             actor_id=_governed_actor_id(instance_id),
             reason=reason,
+            reason_code=reason_code,
             withdrawn_at=canonical_candidate_timestamp(utc_now()),
             dry_run=dry_run,
             at=at,
@@ -1448,6 +1450,7 @@ def playbill_reject_proposal(
     proposal_id: str,
     reason: str,
     *,
+    reason_code: str | None = None,
     dry_run: bool | None = None,
     at: str | None = None,
 ) -> contracts.ProposalRejectResult:
@@ -1458,6 +1461,7 @@ def playbill_reject_proposal(
             proposal_id=proposal_id,
             actor_id=_governed_actor_id(instance_id),
             reason=reason,
+            reason_code=reason_code,
             rejected_at=canonical_candidate_timestamp(utc_now()),
             dry_run=dry_run,
             at=at,

@@ -105,6 +105,13 @@ CREATE TABLE IF NOT EXISTS refusals (
  reason_code TEXT, rationale TEXT, producer TEXT,
  PRIMARY KEY(match_key,kind,source_id,claim_id)
 ) STRICT;
+CREATE INDEX IF NOT EXISTS refusals_by_source ON refusals(kind,source_id);
+CREATE TABLE IF NOT EXISTS rejection_reason_counts (
+ reason_code TEXT PRIMARY KEY, total INTEGER NOT NULL CHECK(total>0)
+) STRICT;
+CREATE INDEX IF NOT EXISTS rejection_reasons_by_total
+ ON rejection_reason_counts(total DESC,reason_code);
+CREATE TABLE IF NOT EXISTS pending_reason_counts (proposal_id TEXT PRIMARY KEY) STRICT;
 CREATE TABLE IF NOT EXISTS proposal_claim_keys (
  proposal_id TEXT NOT NULL, path TEXT NOT NULL, claim_id TEXT NOT NULL,
  match_key TEXT NOT NULL, producer TEXT,
@@ -472,7 +479,9 @@ class RefusalIndex:
             yield
 
     @contextmanager
-    def current(self, instance: PlaybillInstance) -> Iterator[sqlite3.Connection]:
+    def current(
+        self, instance: PlaybillInstance, *, recover_counts: bool = False
+    ) -> Iterator[sqlite3.Connection]:
         """A connection whose retirement rows reach the accepted head.
 
         A preview writes nothing: it catches a private in-memory copy up instead.
@@ -506,6 +515,8 @@ class RefusalIndex:
                             )
                     memory.executescript(_SCHEMA)
                     self._coverage = self._catch_up(memory, instance)
+                    if recover_counts:
+                        self._recover_pending_counts(memory, instance)
                     yield memory
                 finally:
                     memory.close()
@@ -514,6 +525,8 @@ class RefusalIndex:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 self._coverage = self._catch_up(connection, instance)
+                if recover_counts:
+                    self._recover_pending_counts(connection, instance)
                 connection.execute("COMMIT")
             except BaseException:
                 with suppress(sqlite3.Error):
@@ -605,6 +618,7 @@ class RefusalIndex:
         history: HistoryReader,
     ) -> None:
         self.rebuilds += 1
+        connection.execute("DELETE FROM rejection_reason_counts")
         connection.execute("DELETE FROM refusals")
         connection.execute("DELETE FROM proposal_claim_keys")
         connection.execute("DELETE FROM proposals_keyed")
@@ -719,6 +733,11 @@ class RefusalIndex:
                 ProposalWithdrawalRecord,
                 label="refusal index rejection",
             )
+            if record.reason_code is not None:
+                self._count_reason(connection, record)
+                connection.execute(
+                    "DELETE FROM pending_reason_counts WHERE proposal_id=?", (record.proposal_id,)
+                )
             if record.kind == "rejected":
                 self._put_rejection(connection, instance, record)
 
@@ -746,7 +765,7 @@ class RefusalIndex:
                     record.actor_id,
                     record.withdrawn_at,
                     _micros(record.withdrawn_at),
-                    None,
+                    record.reason_code,
                     record.reason,
                     _producer_text(item.producer),
                 )
@@ -769,6 +788,70 @@ class RefusalIndex:
                     connection.execute("ROLLBACK")
                 raise
             self._maybe_checkpoint_wal(connection)
+
+    @staticmethod
+    def _count_reason(connection: sqlite3.Connection, record: ProposalWithdrawalRecord) -> None:
+        connection.execute(
+            "INSERT INTO rejection_reason_counts VALUES (?,1) "
+            "ON CONFLICT(reason_code) DO UPDATE SET total=total+1",
+            (record.reason_code,),
+        )
+
+    def stage_reason_count(self, instance: PlaybillInstance, proposal_id: str) -> None:
+        """Remember the one immutable close to check, before publishing its record."""
+
+        def stage(connection: sqlite3.Connection) -> None:
+            connection.execute(
+                "INSERT OR IGNORE INTO pending_reason_counts VALUES (?)", (proposal_id,)
+            )
+
+        self._write(instance, stage)
+
+    def _finish_reason_count(
+        self,
+        connection: sqlite3.Connection,
+        proposal_id: str,
+        record: ProposalWithdrawalRecord | None,
+    ) -> None:
+        if connection.execute(
+            "DELETE FROM pending_reason_counts WHERE proposal_id=?", (proposal_id,)
+        ).rowcount:
+            if record is not None and record.reason_code is not None:
+                self._count_reason(connection, record)
+
+    def _recover_pending_counts(
+        self, connection: sqlite3.Connection, instance: PlaybillInstance
+    ) -> None:
+        """Only closes interrupted between recording intent and counting can remain."""
+        evidence = instance.proposal_evidence()
+        for (proposal_id,) in connection.execute(
+            "SELECT proposal_id FROM pending_reason_counts"
+        ).fetchall():
+            record = evidence.read_withdrawal(proposal_id)
+            lock = self._closing.get(proposal_id)
+            if record is not None or lock is None or not lock.locked():
+                self._finish_reason_count(connection, proposal_id, record)
+
+    def rejection_reason_counts(
+        self, instance: PlaybillInstance, *, limit: int = -1
+    ) -> dict[str, int]:
+        """Instance-wide, one count per coded rejection or author withdrawal.
+
+        Summary reads walk only their page of the totals index. Detail returns one
+        row per distinct code. Neither reads the population of closed proposals.
+        """
+
+        def read() -> dict[str, int]:
+            with self.current(instance, recover_counts=True) as connection:
+                return dict(
+                    connection.execute(
+                        "SELECT reason_code,total FROM rejection_reason_counts "
+                        "ORDER BY total DESC,reason_code LIMIT ?",
+                        (limit,),
+                    )
+                )
+
+        return self._recovering("rejection_reason_counts", read, {})
 
     def record_rejection(
         self, instance: PlaybillInstance, record: ProposalWithdrawalRecord
@@ -795,6 +878,7 @@ class RefusalIndex:
 
         def change(connection: sqlite3.Connection) -> None:
             record = instance.proposal_evidence().read_withdrawal(proposal_id)
+            self._finish_reason_count(connection, proposal_id, record)
             if record is not None and record.kind == "rejected":
                 self._put_rejection(connection, instance, record)
             else:
@@ -1333,6 +1417,7 @@ def _receipt(
             proposal_id=record.proposal_id,
             decided_by=record.actor_id,
             decided_at=record.withdrawn_at,
+            reason_code=record.reason_code,
             rationale=record.reason,
             producer=_producer(producer if isinstance(producer, str) else None),
         )

@@ -3686,7 +3686,12 @@ class Proposal:
         )
 
     def reject(
-        self, reason: str, *, dry_run: bool | None = None, at: str | None = None
+        self,
+        reason: str,
+        *,
+        reason_code: str | None = None,
+        dry_run: bool | None = None,
+        at: str | None = None,
     ) -> api.ProposalRejectResult:
         """Reject another actor's open or stale proposal, with the reason its author reads.
 
@@ -3699,11 +3704,21 @@ class Proposal:
         """
         cx = self._playbill
         return cx._client.reject_proposal(
-            cx._instance_id, self.proposal_id, reason=reason, dry_run=dry_run, at=at
+            cx._instance_id,
+            self.proposal_id,
+            reason=reason,
+            reason_code=reason_code,
+            dry_run=dry_run,
+            at=at,
         )
 
     def withdraw(
-        self, reason: str, *, dry_run: bool | None = None, at: str | None = None
+        self,
+        reason: str,
+        *,
+        reason_code: str | None = None,
+        dry_run: bool | None = None,
+        at: str | None = None,
     ) -> api.ProposalWithdrawResult:
         """Withdraw your own open or stale proposal: it will never be activated.
 
@@ -3715,7 +3730,12 @@ class Proposal:
         """
         cx = self._playbill
         return cx._client.withdraw_proposal(
-            cx._instance_id, self.proposal_id, reason=reason, dry_run=dry_run, at=at
+            cx._instance_id,
+            self.proposal_id,
+            reason=reason,
+            reason_code=reason_code,
+            dry_run=dry_run,
+            at=at,
         )
 
     def __repr__(self) -> str:

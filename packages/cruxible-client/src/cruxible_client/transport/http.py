@@ -1125,6 +1125,7 @@ class CruxibleClient:
         proposal_id: str,
         *,
         reason: str,
+        reason_code: str | None = None,
         dry_run: bool | None = None,
         at: str | None = None,
     ) -> contracts.ProposalWithdrawResult:
@@ -1133,6 +1134,7 @@ class CruxibleClient:
             json={
                 "tag": "playbill-proposal-withdraw-request-v1",
                 "reason": reason,
+                **({"reason_code": reason_code} if reason_code is not None else {}),
                 **_change_control(dry_run, at),
             },
         )
@@ -1144,6 +1146,7 @@ class CruxibleClient:
         proposal_id: str,
         *,
         reason: str,
+        reason_code: str | None = None,
         dry_run: bool | None = None,
         at: str | None = None,
     ) -> contracts.ProposalRejectResult:
@@ -1152,6 +1155,7 @@ class CruxibleClient:
             json={
                 "tag": "playbill-proposal-reject-request-v1",
                 "reason": reason,
+                **({"reason_code": reason_code} if reason_code is not None else {}),
                 **_change_control(dry_run, at),
             },
         )

@@ -421,6 +421,12 @@ class ProposalReviewSummary(_SummaryModel):
     item_reasons: tuple[ReviewSummaryValue, ...] = ()
     item_reason_count: int = Field(default=0, ge=0)
     prior_refusal_member_count: int = Field(default=0, ge=0)
+    rejection_reason_counts: dict[str, int] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
+    rejection_reason_counts_truncated: bool = Field(
+        default=False, exclude_if=lambda value: not value
+    )
     prior_refusal_coverage: PriorRefusalCoverage | None = None
     projection_advisory: Literal["Workspace projection coverage requires --detail."] = (
         "Workspace projection coverage requires --detail."

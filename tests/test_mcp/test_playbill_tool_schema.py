@@ -317,3 +317,21 @@ def test_bare_key_reference_schema_agrees_across_sdk_cli_http_and_mcp() -> None:
             "integer",
             "boolean",
         }
+
+
+def test_proposal_closing_tools_describe_optional_reason_codes() -> None:
+    tools = _schemas()
+    for verb in ("reject", "withdraw"):
+        schema = tools[f"cruxible_proposal_{verb}"].inputSchema
+        field = schema["properties"]["reason_code"]
+        assert "reason_code" not in schema["required"]
+        assert {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$"} in field["anyOf"]
+        for example in (
+            "out-of-scope",
+            "stale-evidence",
+            "duplicate",
+            "insufficient-evidence",
+            "policy-violation",
+            "superseded",
+        ):
+            assert example in field["description"]

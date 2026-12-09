@@ -34,6 +34,7 @@ from cruxible_client.contracts.procedures.node_summary import (
     SummaryCount,
 )
 from cruxible_client.contracts.proposal_models import ProposalReadmissionLink
+from cruxible_client.contracts.refusal_receipts import ProposalReasonCode
 from cruxible_client.contracts.repairs import RepairOperation
 from cruxible_core.authoring.id_prefixes import (
     MINIMUM_PREFIX_HEX,
@@ -215,6 +216,9 @@ class PlaybillProposalWithdrawResultV1(_StrictOperationalReadModel):
     proposal_id: str
     actor_id: str
     reason: str
+    reason_code: ProposalReasonCode | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     withdrawn_at: str
     already_withdrawn: bool = False
     #: The accepted coordinate the withdrawal was checked at; ``at`` pins a commit.
@@ -228,6 +232,9 @@ class PlaybillProposalRejectResultV1(_StrictOperationalReadModel):
     proposal_id: str
     actor_id: str
     reason: str
+    reason_code: ProposalReasonCode | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     rejected_at: str
     already_rejected: bool = False
     #: The accepted coordinate the rejection was checked at; ``at`` pins a commit.
@@ -1993,6 +2000,7 @@ def service_withdraw_playbill_proposal(
     proposal_id: str,
     actor_id: str,
     reason: str,
+    reason_code: str | None = None,
     withdrawn_at: str,
     dry_run: bool | None = None,
     at: str | None = None,
@@ -2036,6 +2044,7 @@ def service_withdraw_playbill_proposal(
             proposal_id=proposal_id,
             actor_id=actor_id,
             reason=reason,
+            reason_code=reason_code,
             withdrawn_at=withdrawn_at,
         )
 
@@ -2047,6 +2056,7 @@ def _withdraw(
     proposal_id: str,
     actor_id: str,
     reason: str,
+    reason_code: str | None = None,
     withdrawn_at: str,
 ) -> PlaybillProposalWithdrawResultV1:
     admission = instance.proposal_evidence().read_admission(proposal_id)
@@ -2059,6 +2069,7 @@ def _withdraw(
             proposal_id=admission.proposal_id,
             actor_id=actor_id,
             reason=reason,
+            reason_code=reason_code,
             withdrawn_at=withdrawn_at,
         ),
     )
@@ -2067,6 +2078,7 @@ def _withdraw(
         proposal_id=record.proposal_id,
         actor_id=record.actor_id,
         reason=record.reason,
+        reason_code=record.reason_code,
         withdrawn_at=record.withdrawn_at,
         already_withdrawn=already,
         coordinate=coordinate,
@@ -2079,6 +2091,7 @@ def service_reject_playbill_proposal(
     proposal_id: str,
     actor_id: str,
     reason: str,
+    reason_code: str | None = None,
     rejected_at: str,
     dry_run: bool | None = None,
     at: str | None = None,
@@ -2117,6 +2130,7 @@ def service_reject_playbill_proposal(
                 proposal_id=admission.proposal_id,
                 actor_id=actor_id,
                 reason=reason,
+                reason_code=reason_code,
                 withdrawn_at=rejected_at,
                 kind="rejected",
             ),
@@ -2126,6 +2140,7 @@ def service_reject_playbill_proposal(
             proposal_id=record.proposal_id,
             actor_id=record.actor_id,
             reason=record.reason,
+            reason_code=record.reason_code,
             rejected_at=record.withdrawn_at,
             already_rejected=already,
             coordinate=coordinate,
@@ -2214,6 +2229,8 @@ def _close_once(
                 ],
             }
         )
+    if record.reason_code is not None:
+        instance.refusal_index().stage_reason_count(instance, record.proposal_id)
     try:
         if record.kind == "rejected":
             # The index row precedes the record (a crash between them leaves a
@@ -2230,7 +2247,7 @@ def _close_once(
             else:
                 closed_digest = None
     finally:
-        if record.kind == "rejected":
+        if record.kind == "rejected" or record.reason_code is not None:
             # ... and once the close resolves, the rows are those of the record
             # that won: this one, a competing one, or none.
             instance.refusal_index().settle_close(instance, record.proposal_id)

@@ -1074,12 +1074,13 @@ def handle_playbill_withdraw_proposal(
     proposal_id: str,
     reason: str,
     *,
+    reason_code: str | None = None,
     dry_run: bool | None = None,
     at: str | None = None,
 ) -> contracts.ProposalWithdrawResult:
     return _daemon_call(
         lambda client: client.withdraw_proposal(
-            instance_id, proposal_id, reason=reason, dry_run=dry_run, at=at
+            instance_id, proposal_id, reason=reason, reason_code=reason_code, dry_run=dry_run, at=at
         ),
         operation_name="cruxible_proposal_withdraw",
     )
@@ -1090,12 +1091,13 @@ def handle_playbill_reject_proposal(
     proposal_id: str,
     reason: str,
     *,
+    reason_code: str | None = None,
     dry_run: bool | None = None,
     at: str | None = None,
 ) -> contracts.ProposalRejectResult:
     return _daemon_call(
         lambda client: client.reject_proposal(
-            instance_id, proposal_id, reason=reason, dry_run=dry_run, at=at
+            instance_id, proposal_id, reason=reason, reason_code=reason_code, dry_run=dry_run, at=at
         ),
         operation_name="cruxible_proposal_reject",
     )
