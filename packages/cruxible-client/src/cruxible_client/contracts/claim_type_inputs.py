@@ -493,14 +493,18 @@ def refuse_added_family_rules(
     held = {
         rule.rule_id
         for rule in (() if predecessor is None else predecessor.rules)
-        if rule.capture_contract_families
+        if WORKSPACE_FILE_FAMILY in rule.capture_contract_families
     }
     for rule in policy.rules:
         own_words = any(
             item.target.name == COORDINATOR_SELF_SOURCE_CONTRACT_ID
             for item in rule.capture_contracts
         )
-        if rule.capture_contract_families and not own_words and rule.rule_id not in held:
+        if (
+            WORKSPACE_FILE_FAMILY in rule.capture_contract_families
+            and not own_words
+            and rule.rule_id not in held
+        ):
             raise ClaimTypeFamilyRuleNotAuthored(
                 f"{ClaimTypeFamilyRuleNotAuthored.error_code}: ClaimType:{predicate} evidence "
                 f"rule {rule.rule_id!r} names capture_contract_families; a workspace file or "
@@ -543,6 +547,7 @@ def default_evidence_policy(
     """
 
     claim_roles = _admitted_roles(roles)
+    shaped = sorted(set(evidence), key=lambda item: item.encode("utf-8"))
     rules: list[dict[str, object]] = []
     if requirement != "captured" and claim_roles:
         rules.append(
@@ -550,18 +555,23 @@ def default_evidence_policy(
                 "rule_id": "self",
                 "claim_roles": claim_roles,
                 "capture_contracts": [public_name(COORDINATOR_SELF_SOURCE_CONTRACT_ID)],
-                "capture_contract_families": [WORKSPACE_FILE_FAMILY],
+                # A procedure contract named in evidence must match exactly one direct rule.
+                "capture_contract_families": (
+                    [WORKSPACE_FILE_FAMILY]
+                    if shaped
+                    else ["procedure_output", WORKSPACE_FILE_FAMILY]
+                ),
                 "admission": "direct",
                 "subject_binding": "exact_claim_subject",
             }
         )
-    shaped = sorted(set(evidence), key=lambda item: item.encode("utf-8"))
     if shaped and claim_roles:
         rules.append(
             {
                 "rule_id": "evidence",
                 "claim_roles": claim_roles,
                 "capture_contracts": shaped,
+                "capture_contract_families": ["procedure_output"],
                 "admission": "direct",
                 "subject_binding": "exact_claim_subject",
             }
@@ -572,6 +582,7 @@ def default_evidence_policy(
                 "rule_id": "derivation",
                 "claim_roles": ["derivation"],
                 "capture_contracts": shaped,
+                "capture_contract_families": ["procedure_output"],
                 "admission": "derivational",
                 "subject_binding": "exact_claim_subject",
             }

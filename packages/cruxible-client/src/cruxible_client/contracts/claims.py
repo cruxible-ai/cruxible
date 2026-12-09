@@ -1303,6 +1303,19 @@ def _verified_catalog_bound_shape(
     if isinstance(contract, CaptureContractV1) or envelope is None:
         return None
     shape = contract.shape
+    if shape == "procedure_output":
+        # Procedure outputs have governed contract identities independent of
+        # workspace source names. Resolve the exact version the Capture cites.
+        accepted = (
+            historical_capture_contract(capture_contract.artifact_digest)
+            if historical_capture_contract is not None
+            else None
+        )
+        return (
+            shape
+            if accepted and accepted.artifact_digest == capture_contract.artifact_digest
+            else None
+        )
     logical_source = (
         envelope.source.source_identity
         if isinstance(envelope.source, ExternalSourceReference)
@@ -1629,6 +1642,7 @@ def evaluate_capture_evidence_admissions(
             capture_contract.artifact_digest,
             capture_contract.contract.identity.qualified,
             kind,
+            contract_shape,
             logical_source,
             claim.backing.reducer_digest,
             claim.backing.input_claim_digests,

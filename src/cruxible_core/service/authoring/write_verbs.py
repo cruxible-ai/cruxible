@@ -110,6 +110,7 @@ from cruxible_client.contracts.claim_handles import (
     parse_claim_slot_ref,
     short_claim_id,
 )
+from cruxible_client.contracts.claim_type_inputs import WORKSPACE_FILE_FAMILY
 from cruxible_client.contracts.claim_type_structure import ClaimRole
 from cruxible_client.contracts.claim_types import (
     ClaimInverseObjectKey,
@@ -3144,7 +3145,7 @@ class _Planner:
         if not requires_captured_evidence(info.claim_type):
             return
         rules = info.claim_type.evidence_admission_policy.rules
-        if any(rule.capture_contract_families for rule in rules) or any(
+        if any(WORKSPACE_FILE_FAMILY in rule.capture_contract_families for rule in rules) or any(
             item.target.name.startswith(
                 (FOREIGN_SOURCE_CONTRACT_PREFIX, SNAPSHOT_SOURCE_CONTRACT_PREFIX)
             )

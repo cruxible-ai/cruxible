@@ -708,6 +708,7 @@ def test_a_file_quote_does_not_satisfy_a_shaped_only_captured_field() -> None:
                         rule_id="evidence",
                         claim_roles=("observation",),
                         capture_contracts=("acme.quotes",),
+                        capture_contract_families=("procedure_output",),
                         admission="direct",
                         subject_binding="exact_claim_subject",
                     ),

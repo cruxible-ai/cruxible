@@ -107,7 +107,7 @@ def test_the_default_admits_own_words_and_workspace_citations_in_one_rule() -> N
             ("normative",),
             "direct",
             ("playbill.coordinator-self-source-v1",),
-            ("workspace_file",),
+            ("procedure_output", "workspace_file"),
         )
     ]
 
@@ -124,8 +124,8 @@ def test_evidence_lists_shaped_contracts_for_the_fields_roles() -> None:
         tree={},
     )
     assert _rules(lowered) == [
-        ("derivation", ("derivation",), "derivational", ("acme.quote",), ()),
-        ("evidence", ("observation",), "direct", ("acme.quote",), ()),
+        ("derivation", ("derivation",), "derivational", ("acme.quote",), ("procedure_output",)),
+        ("evidence", ("observation",), "direct", ("acme.quote",), ("procedure_output",)),
         (
             "self",
             ("observation",),
@@ -134,12 +134,31 @@ def test_evidence_lists_shaped_contracts_for_the_fields_roles() -> None:
             ("workspace_file",),
         ),
     ]
+    # A named procedure contract and a successor output both have one direct rule.
+    for name in ("acme.quote", "acme.reduce.v2"):
+        assert [
+            rule.rule_id
+            for rule in lowered.evidence_admission_policy.rules
+            if "observation" in rule.claim_roles
+            and rule.admits_source(
+                identity=f"CaptureContract:{name}", logical_source=None, shape="procedure_output"
+            )
+        ] == ["evidence"]
     # captured: a shaped payload only, no own words and no workspace citations.
     captured = lower_claim_type_input(
         ClaimTypeInputRecord.model_validate({**_RECORD, "evidence": ["acme.quote"]}), tree={}
     )
     assert captured.evidence_requirement == "captured"
-    assert _rules(captured) == [("evidence", ("observation",), "direct", ("acme.quote",), ())]
+    assert _rules(captured) == [
+        ("evidence", ("observation",), "direct", ("acme.quote",), ("procedure_output",))
+    ]
+    (rule,) = captured.evidence_admission_policy.rules
+    assert rule.admits_source(
+        identity="CaptureContract:acme.reduce.v2", logical_source=None, shape="procedure_output"
+    )
+    assert not rule.admits_source(
+        identity="CaptureContract:acme.reduce.v2", logical_source=None, shape="http_response"
+    )
     with pytest.raises(ClaimTypeEvidenceRulesRequired, match=r"evidence: \[<contract name>"):
         lower_claim_type_input(ClaimTypeInputRecord.model_validate(_RECORD), tree={})
 

@@ -924,7 +924,7 @@ def test_claim_type_builder_writes_native_values_with_identity_rules(tmp_path: P
     assert [item.target.name for item in rule.capture_contracts] == [
         "playbill.coordinator-self-source-v1"
     ]
-    assert rule.capture_contract_families == ("workspace_file",)
+    assert rule.capture_contract_families == ("procedure_output", "workspace_file")
 
 
 def test_claim_requires_exactly_one_explicit_source_role(tmp_path: Path) -> None:
