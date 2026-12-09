@@ -4660,7 +4660,7 @@ top-level headings; an uncatalogued file `cruxible.doc.file_not_catalogued`.
 ## get
 
 ~~~text
-cruxible get REF [--detail summary|evidence|why|history|incoming|dependents|pairs|runs|backlinks|notes|proof|proof-full|body]
+cruxible get REF [--detail summary|evidence|why|history|incoming|dependents|pairs|runs|backlinks|notes|proof|proof-full|proof_full|full|body]
   [--range START:END] [--output FILE] [--limit N] [--cursor C] [--field FIELD]
   [--at GIT_OID] [--evaluation-time TS] [--json]
 ~~~
@@ -4740,7 +4740,7 @@ exact path is an accepted artifact. A
 summary's coordinate is the git oid's 12-hex prefix and the generation; the
 full accepted coordinate is under `--detail proof`. On a Claim, `--detail proof`
 is a summary (its verdict and each cited Capture on one line: `CAP-` handle,
-admission status, contract and role); `--detail proof-full` (MCP `proof_full`)
+admission status, contract and role); `--detail proof-full` (aliases: `proof_full`, `full`)
 is the whole envelope and facts. `--at` takes a git oid, a
 unique 12+ hex prefix of one, or a generation number, so either half of a
 printed coordinate reads back; each history row prints both (`seq N at

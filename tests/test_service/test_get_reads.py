@@ -228,6 +228,7 @@ def test_evidence_names_each_capture_by_contract_identity_and_version(
     assert capture.status == "admitted"
     # The CAP- handle a card prints; get and read_capture both accept it.
     assert capture.capture.startswith("CAP-") and len(capture.capture) == len("CAP-") + 12
+    assert capture.citation_id is not None and capture.citation_id.startswith("sha256:")
     digest = capture_contract_digest(_CONTRACT).tagged
     assert digest not in json.dumps(evidence.model_dump(mode="json"))
     # The passage the Claim cites, as proposal review shows it, in JSON and text.
@@ -236,6 +237,8 @@ def test_evidence_names_each_capture_by_contract_identity_and_version(
 
     text = render_get(_get(instance, claim, detail="evidence"))
     assert text is not None and "\n  | status: ready" in text
+    expected_prefix = capture.citation_id.removeprefix("sha256:")[:12]
+    assert f"capture {capture.capture}  citation={expected_prefix}" in text
 
 
 def test_why_history_and_proof_reuse_todays_services(world: dict[str, Any]) -> None:

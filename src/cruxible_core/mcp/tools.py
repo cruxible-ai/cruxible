@@ -1516,6 +1516,7 @@ def register_tools(
             "notes",
             "proof",
             "proof_full",
+            "proof-full",
             "body",
         ] = "summary",
         range: Annotated[

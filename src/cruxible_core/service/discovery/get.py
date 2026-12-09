@@ -3062,6 +3062,7 @@ def _claim_evidence(
         captures.append(
             GetCaptureEvidence(
                 capture=capture_handle(account.capture_digest),
+                citation_id=account.citation_id,
                 contract=account.capture_contract_identity,
                 version=names.version_number(
                     account.capture_contract_identity, account.capture_contract_digest

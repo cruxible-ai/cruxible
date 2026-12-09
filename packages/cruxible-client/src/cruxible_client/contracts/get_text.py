@@ -772,8 +772,13 @@ def render_get(
             lines.append(f"value: {printable(json.dumps(whole, ensure_ascii=False))}")
         for capture in result.evidence.captures:
             erased = capture.erased
+            citation_part = (
+                f"  citation={capture.citation_id.removeprefix('sha256:')[:12]}"
+                if capture.citation_id
+                else ""
+            )
             lines.append(
-                f"capture {capture.capture}  {public_name(capture.contract)} "
+                f"capture {capture.capture}{citation_part}  {public_name(capture.contract)} "
                 f"v{capture.version}  "
                 f"source={file_shown(capture.source, file_paths, public=True)}  "
                 f"observed={capture.observed_at.isoformat()}  "
@@ -982,7 +987,7 @@ def claim_proof_summary(
     """A Claim's proof as a summary: its verdict, each cited Capture, and its based_on pins.
 
     ``get CLM --detail proof`` answers this by default (S1); ``--detail
-    proof-full`` (MCP ``proof_full``) answers the whole envelope and facts.
+    proof-full`` / ``proof_full`` answers the whole envelope and facts.
     Each Capture line is ``CAP-<12 hex>  <status>  <contract>  <role>``.
     ``based_on`` lists each pinned Claim, with its Subject and field when
     ``based_on_context`` (Claim id to (Subject, field)) knows them.

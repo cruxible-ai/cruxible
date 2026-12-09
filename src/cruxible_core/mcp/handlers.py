@@ -1857,7 +1857,7 @@ def handle_playbill_get(
     cursor: str | None = None,
     field: str | None = None,
 ) -> GetResult:
-    proof_full = detail == "proof_full"
+    proof_full = detail in {"proof_full", "proof-full", "full"}
     try:
         request = GetRequest.model_validate(
             {

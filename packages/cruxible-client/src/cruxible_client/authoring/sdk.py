@@ -6774,7 +6774,7 @@ class Cruxible:
             ref: str | TypedRef,
             subject_id: None = None,
             *,
-            detail: GetDetail = "summary",
+            detail: GetDetail | Literal["proof-full", "proof_full", "full"] = "summary",
             range: tuple[int, int] | str | None = None,
             field: str | ClaimTypeRef | None = None,
             at: AcceptedCoordinate | GetCoordinate | str | None = None,
@@ -6785,7 +6785,7 @@ class Cruxible:
         ref: str | TypedRef | type[Any],
         subject_id: str | Any | None = None,
         *,
-        detail: GetDetail = "summary",
+        detail: GetDetail | Literal["proof-full", "proof_full", "full"] = "summary",
         range: tuple[int, int] | str | None = None,
         field: str | ClaimTypeRef | None = None,
         at: AcceptedCoordinate | GetCoordinate | str | None = None,
@@ -6880,20 +6880,25 @@ class Cruxible:
             window = ByteRange.parse(range)
         elif range is not None:
             window = ByteRange(start=range[0], end=range[1])
-        claim_summary = detail == "summary" and (
+        wire_detail: GetDetail
+        if detail == "proof-full" or detail == "proof_full" or detail == "full":
+            wire_detail = "proof"
+        else:
+            wire_detail = detail
+        claim_summary = wire_detail == "summary" and (
             (not isinstance(ref, str) and ref.kind is RefKind.CLAIM)
             or (isinstance(ref, str) and ref.removeprefix("Claim:").startswith("CLM-"))
         )
         named = field.address if isinstance(field, ClaimTypeRef) else field
         result = self._get(
             text,
-            "proof" if claim_summary else detail,
+            "proof" if claim_summary else wire_detail,
             window,
             coordinate,
             field=named,
             at_text=at_text,
         )
-        if detail == "summary" and result.kind == "claim" and not claim_summary:
+        if wire_detail == "summary" and result.kind == "claim" and not claim_summary:
             # The reference resolved to a Claim only on the daemon; read its
             # envelope at the same coordinate for the typed view.
             result = self._get(result.ref, "proof", None, _get_coordinate(result))

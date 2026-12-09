@@ -445,6 +445,7 @@ def _cursor_page_line(command: list[str], cursor: Mapping[str, Any]) -> str:
             "notes",
             "proof",
             "proof-full",
+            "proof_full",
             "full",
             "body",
         ]
@@ -453,7 +454,7 @@ def _cursor_page_line(command: list[str], cursor: Mapping[str, Any]) -> str:
     show_default=True,
     help=(
         "How deep to read the one thing REF names. On a Claim, proof is its verdict and "
-        "cited Captures; proof-full (alias: full) is the whole envelope and facts."
+        "cited Captures; proof-full (aliases: proof_full, full) is the whole envelope and facts."
     ),
 )
 @click.option(
@@ -526,7 +527,7 @@ def get_by_ref(
     from cruxible_client.contracts.get_reads import ByteRange, GetRequest
     from cruxible_client.contracts.get_text import claim_proof_summary, claim_proof_summary_lines
 
-    proof_full = detail in {"proof-full", "full"}
+    proof_full = detail in {"proof-full", "proof_full", "full"}
     try:
         request = GetRequest.model_validate(
             {

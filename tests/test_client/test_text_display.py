@@ -771,8 +771,26 @@ def test_a_get_card_names_evidence_and_backlinked_files_by_path() -> None:
     shown = capture_line(file_paths=_PATHS)
     assert "source=introduction/forms.py" in shown
     assert shown.endswith("location in introduction/forms.py: admitted")
+    assert "citation=" not in shown
     assert "source=intro/forms.py" in capture_line(file_paths=_MOVED)
     assert "source=doc-introduction-forms.py" in capture_line()
+    with_citation = GetResult.model_validate(
+        {
+            "ref": "CLM-1",
+            "kind": "claim",
+            "detail": "evidence",
+            "coordinate": coordinate,
+            "evaluation_time": when,
+            "evidence": GetEvidence(
+                value="x",
+                captures=(capture.model_copy(update={"citation_id": "sha256:" + "ab" * 32}),),
+                attestations=(),
+            ).model_dump(mode="json"),
+        }
+    )
+    rendered_cit = render_get(with_citation, file_paths=_PATHS)
+    assert rendered_cit is not None
+    assert "capture CAP-0123456789ab  citation=abababababab  " in rendered_cit
     linked = render_get(backlinks, file_paths=_PATHS)
     assert linked == "cites Claim CLM-1 introduction/forms.py#Forms"
     assert render_get(backlinks) == "cites Claim CLM-1 doc-introduction-forms.py#Forms"
