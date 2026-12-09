@@ -559,20 +559,33 @@ def test_resolve_coverage_v3_fixed_wanted_scales_linearly_in_files(
     c_large, s_large, m_large, r_large = _build_synthetic_coverage(F_LARGE, wanted_count)
 
     def _run(c: Any, s: Any, m: Any, r: Any) -> int:
-        kwargs: dict[str, Any] = {}
+        from cruxible_core.coverage.resolver import _resolve_coverage_v3_with_digests
+
         if precompute_digests:
-            kwargs["index_digest"] = evidence_citation_index_digest(c)
-            kwargs["overlay_digest"] = working_occurrence_overlay_digest(s)
+            idx_digest = evidence_citation_index_digest(c)
+            ovl_digest = working_occurrence_overlay_digest(s)
+
+            def _call() -> Any:
+                return _resolve_coverage_v3_with_digests(
+                    r,
+                    index=c,
+                    overlay=s,
+                    access=cov_profile(),
+                    manifest=m,
+                    index_digest=idx_digest,
+                    overlay_digest=ovl_digest,
+                )
+        else:
+
+            def _call() -> Any:
+                return resolve_coverage_v3(r, index=c, overlay=s, access=cov_profile(), manifest=m)
+
         # Warm lazy PrivateAttr caches once, then measure twice for determinism.
-        resolve_coverage_v3(r, index=c, overlay=s, access=cov_profile(), manifest=m, **kwargs)
+        _call()
         with measure_python_calls() as first:
-            res1 = resolve_coverage_v3(
-                r, index=c, overlay=s, access=cov_profile(), manifest=m, **kwargs
-            )
+            res1 = _call()
         with measure_python_calls() as second:
-            res2 = resolve_coverage_v3(
-                r, index=c, overlay=s, access=cov_profile(), manifest=m, **kwargs
-            )
+            res2 = _call()
         assert res1.summary.returned_spans == len(r.spans)
         assert res1.overlay_digest == res2.overlay_digest
         assert first.calls == second.calls, (first, second)
