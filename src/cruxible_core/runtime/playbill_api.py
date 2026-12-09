@@ -1190,7 +1190,7 @@ def playbill_list_sources(
         limit=max(1, min(limit, 500)),
         after=after,
     )
-    unregistered_cited_ids: tuple[str, ...] = ()
+    unregistered_cited_ids: tuple[str, ...] | None = None
     if (
         cited_only
         and after is None

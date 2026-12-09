@@ -196,10 +196,7 @@ def read_attention(
 ) -> SessionAttention:
     """Counts per summary line from one ``next`` page, plus clean orientation when empty."""
 
-    from cruxible_client.authoring.workspace import (
-        observe_next_workspace,
-        observe_next_workspace_with_coverage,
-    )
+    from cruxible_client.authoring.workspace import observe_next_workspace_with_coverage
     from cruxible_client.compatibility import check_daemon_compatibility
     from cruxible_client.transport.http import CruxibleClient
     from cruxible_core.coverage.contracts import CoverageAccessProfile
@@ -221,7 +218,6 @@ def read_attention(
             client,
             target.instance_id,
             target.workspace,
-            observation=observe_next_workspace(target.workspace),
             access_profile=profile,
         )
         result = client.next(

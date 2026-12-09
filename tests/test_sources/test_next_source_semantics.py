@@ -2099,7 +2099,8 @@ def test_cli_sdk_skip_retired_v1_file_mixed_page_oid_and_reclassified_remote_sco
     assert scoped_remote_obs.get("source_observations") in (None, [])
 
     # 3. Mixed-generation multi-page listing (page 1 at A, page 2 at B after retiring ws-b):
-    #    read_governed_sources detects OID skew, omits observed_roots, and emits 0 false gone rows!
+    #    read_governed_sources detects OID skew, omits observed_roots, and emits 0 false gone rows,
+    #    even when a stale local v1 catalog points ws-b to an obsolete 1-byte file!
     ret_b = service_playbill_write(
         instance,
         request=WriteRequest(
@@ -2124,6 +2125,7 @@ def test_cli_sdk_skip_retired_v1_file_mixed_page_oid_and_reclassified_remote_sco
                     git_oid=coord_a.git_oid,
                     items=(),
                     next_cursor="Source:page-2",
+                    unregistered_cited_ids=(),
                 )
             return SourceListResponse(
                 git_oid=coord_b.git_oid,
@@ -2131,26 +2133,183 @@ def test_cli_sdk_skip_retired_v1_file_mixed_page_oid_and_reclassified_remote_sco
                 next_cursor=None,
             )
 
-    # Pure governed workspace without files.yaml so any false observed_roots would trigger gone.
+    # Pure governed workspace AND stale v1 catalog pointing ws-b to an obsolete 1-byte file.
     no_cat_ws = tmp_path / "ws_no_cat"
     no_cat_ws.mkdir()
-    torn_obs, _ = observe_next_workspace_with_coverage(
-        TornPageClient(),  # type: ignore[arg-type]
-        "inst_test",
-        no_cat_ws,
-        coordinate=coord_a,
+    stale_v1_ws = tmp_path / "ws_stale_v1"
+    (stale_v1_ws / ".cruxible").mkdir(parents=True)
+    (stale_v1_ws / "obsolete.md").write_bytes(b"x")
+    (stale_v1_ws / ".cruxible" / "files.yaml").write_text(
+        "format: cruxible-sources-v1\n"
+        "sources:\n"
+        "  ws-b:\n"
+        "    class: workspace\n"
+        "    path: obsolete.md\n"
     )
-    assert "observed_roots" not in torn_obs
-    torn_res = service_playbill_next(
+    for ws_case in (no_cat_ws, stale_v1_ws):
+        coverage_uploads.clear()
+        torn_obs, torn_coord = observe_next_workspace_with_coverage(
+            TornPageClient(),  # type: ignore[arg-type]
+            "inst_test",
+            ws_case,
+            coordinate=coord_a,
+        )
+        assert torn_coord is None
+        assert coverage_uploads == [], (ws_case, coverage_uploads)
+        assert "observed_roots" not in torn_obs
+        assert "source_observations" not in torn_obs
+        torn_res = service_playbill_next(
+            instance,
+            request=NextRequest(
+                evaluation_time=eval_time,
+                at=coord_a,
+                access_profile={"profile_id": "test", "permitted_access_classes": ["instance"]},
+                workspace_observation=NextWorkspaceObservation.model_validate(torn_obs),
+            ),
+        )
+        assert not any(
+            item.reason == "citation_drifted" and item.detail.get("drift_state") == "gone"
+            for item in torn_res.items
+        ), (ws_case, torn_res.items)
+
+    # 4. Supplied observation=observe_next_workspace(...) + only_source_ids=("legacy-a",) after
+    #    legacy-a was reclassified remote must STILL drop legacy-a and upload 0 local bytes!
+    from cruxible_client.authoring.workspace import observe_next_workspace
+
+    coverage_uploads.clear()
+    supplied_obs = observe_next_workspace(ws_dir, skip_uncited_v1_sources=False)
+    filtered_remote_obs, _ = observe_next_workspace_with_coverage(
+        live_client,  # type: ignore[arg-type]
+        "inst_test",
+        ws_dir,
+        observation=supplied_obs,
+        only_source_ids=("legacy-a",),
+    )
+    assert coverage_uploads == [], coverage_uploads
+    assert filtered_remote_obs.get("source_observations") == []
+
+    # 5. 501-ID scope where batch 1 resolves ws-b and batch 2 throws: partial governed_resolved_ids
+    #    must be cleared so local fallback still uploads ws-b cleanly!
+    class PartialBatchFailureClient(LiveClient):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def list_sources(
+            self,
+            _instance_id: str,
+            *,
+            source_ids: Any = None,
+            **kwargs: Any,
+        ) -> SourceListResponse:
+            self.calls += 1
+            if self.calls == 1:
+                coord = resolve_read_coordinate(instance, at=coord_a.git_oid)
+                found = source_by_id(instance, coord, source_id="ws-b")
+                assert found is not None
+                return SourceListResponse(
+                    git_oid=coord.git_oid,
+                    items=(SourceListItem(source=found[0], artifact_digest=found[1]),),
+                )
+            raise RuntimeError("second batch failed")
+
+    many_ids = ("ws-b", *(f"z-filler-{i:04d}" for i in range(500)))
+    coverage_uploads.clear()
+    partial_obs, _ = observe_next_workspace_with_coverage(
+        PartialBatchFailureClient(),  # type: ignore[arg-type]
+        "inst_test",
+        ws_dir,
+        coordinate=coord_a,
+        only_source_ids=many_ids,
+    )
+    assert coverage_uploads == ["ws-b"], coverage_uploads
+    partial_res = service_playbill_next(
         instance,
         request=NextRequest(
             evaluation_time=eval_time,
             at=coord_a,
             access_profile={"profile_id": "test", "permitted_access_classes": ["instance"]},
-            workspace_observation=NextWorkspaceObservation.model_validate(torn_obs),
+            workspace_observation=NextWorkspaceObservation.model_validate(partial_obs),
         ),
     )
     assert not any(
-        item.reason == "citation_drifted" and item.detail.get("drift_state") == "gone"
-        for item in torn_res.items
-    ), torn_res.items
+        item.reason in {"citation_source_unobserved", "citation_drifted"}
+        for item in partial_res.items
+    ), partial_res.items
+
+    # 6. Older daemon response omitting `unregistered_cited_ids` (`None`): SDK cx.next() falls back
+    #    to local v1 catalog so live legacy citations are NOT silently dropped as unobserved!
+    live_leg_out = service_playbill_write(
+        instance,
+        request=WriteRequest(
+            changes=(
+                SetChange(
+                    subject=f"{KIND}/live-leg",
+                    field="title",
+                    value="Live Legacy",
+                    evidence=_whole_file_obs("live-legacy", legacy_bytes),
+                ),
+            ),
+            because="seed live unregistered legacy citation",
+        ),
+        caller=_caller(keys),
+    )
+    assert live_leg_out.status == "accepted", live_leg_out
+    (ws_dir / ".cruxible" / "files.yaml").write_text(
+        "format: cruxible-sources-v1\n"
+        "sources:\n"
+        "  live-legacy:\n"
+        "    class: workspace\n"
+        "    path: docs/legacy.md\n"
+    )
+
+    class Pre072Client(LiveClient):
+        def list_sources(
+            self,
+            _instance_id: str,
+            *,
+            source_class: Any = None,
+            include_retired: bool = False,
+            cited_only: bool = False,
+            after: str | None = None,
+            limit: int = 200,
+            at: str | None = None,
+        ) -> SourceListResponse:
+            coord = resolve_read_coordinate(instance, at=at)
+            rows, next_cursor = list_registered_sources(
+                instance,
+                coord,
+                source_class=source_class,
+                include_retired=include_retired,
+                cited_only=cited_only,
+                after=after,
+                limit=limit,
+            )
+            # Older daemon omits unregistered_cited_ids (parses as None).
+            return SourceListResponse(
+                git_oid=coord.git_oid,
+                items=tuple(
+                    SourceListItem(source=src, artifact_digest=digest) for src, digest in rows
+                ),
+                next_cursor=next_cursor,
+            )
+
+    from cruxible_core.service.discovery.coverage import coverage_access_profile
+
+    cov_profile = coverage_access_profile()
+    coverage_uploads.clear()
+    cx_old = Cruxible(
+        client=Pre072Client(),  # type: ignore[arg-type]
+        instance_id="inst_test",
+        workspace=ws_dir,
+        access_profile=AccessProfile(
+            profile_id=cov_profile.profile_id,
+            permitted_access_classes=cov_profile.permitted_access_classes,
+            disclose_restricted_existence=cov_profile.disclose_restricted_existence,
+        ),
+        clock=lambda: eval_time,
+    )
+    old_page = cx_old.next()
+    assert coverage_uploads == ["live-legacy"], coverage_uploads
+    assert not any(
+        item.reason in {"citation_source_unobserved", "citation_drifted"} for item in old_page.items
+    ), old_page.items

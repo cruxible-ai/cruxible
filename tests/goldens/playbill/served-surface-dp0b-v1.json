@@ -3,7 +3,7 @@
   "succession": {
     "ratified_by": "maintainer",
     "register_entry": "dd-072-next-scoped-observation-option-a",
-    "surface_digest": "sha256:ea26516f02087e1e0c6909ca28ce1f4b1f8c6d6aa43c4ccb49ccd4af07c96f10"
+    "surface_digest": "sha256:eac350a0b1bc2215ce07b0b077decf73378866060b0fd6baccf474b6fa6fe71d"
   },
   "surface": {
     "cli_leaves": [
@@ -2142,7 +2142,7 @@
         "request_model": null,
         "request_schema_digest": null,
         "response_model": "cruxible_client.contracts.sources.SourceListResponse",
-        "response_schema_digest": "sha256:7d31190e865db7b00d27fc97cec4dfa17222f23421d7f944ddb076e16523897e"
+        "response_schema_digest": "sha256:78fced2b46059435b825cda0cc0dd3d6742ec6dceed794adcdb846dedde1d671"
       },
       {
         "delegate": "cruxible_core.server.routes.playbill.admit_source_capture",

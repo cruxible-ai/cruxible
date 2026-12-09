@@ -128,7 +128,7 @@ class _ServiceClient:
             after=after,
             limit=limit,
         )
-        unregistered_cited_ids: tuple[str, ...] = ()
+        unregistered_cited_ids: tuple[str, ...] | None = None
         if (
             cited_only
             and after is None

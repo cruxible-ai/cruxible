@@ -2304,6 +2304,7 @@ def observe_next_workspace_with_coverage(
     """
 
     from cruxible_client.authoring.source_file import (
+        SourceFileError,
         load_local_root_aliases,
         local_observed_roots,
         read_governed_sources,
@@ -2354,7 +2355,10 @@ def observe_next_workspace_with_coverage(
     coordinate_skew = False
     governed_workspace_paths: dict[str, tuple[Path, str | None]] = {}
     governed_resolved_ids: set[str] = set()
+    non_workspace_live_ids: set[str] = set()
     unregistered_cited_ids: set[str] = set()
+    unregistered_cited_supported = False
+    unreadable_existing_workspace_file = False
     has_governed_workspace = False
     client_supports_sources = False
     source_listing_failed = False
@@ -2414,6 +2418,8 @@ def observe_next_workspace_with_coverage(
                                 governed_resolved_ids.add(reg.source_id)
                                 if isinstance(reg.spec, WorkspaceSourceSpec):
                                     governed[reg.source_id] = reg
+                                else:
+                                    non_workspace_live_ids.add(reg.source_id)
                 else:
                     for sid in ordered_ids:
                         call_kwargs = {
@@ -2441,7 +2447,10 @@ def observe_next_workspace_with_coverage(
                             governed_resolved_ids.add(sid)
                             if isinstance(reg.spec, WorkspaceSourceSpec):
                                 governed[sid] = reg
+                            else:
+                                non_workspace_live_ids.add(sid)
             else:
+                unregistered_supported_flag: list[bool] = []
                 _coord, governed = read_governed_sources(
                     cast(Any, client),
                     instance_id,
@@ -2451,17 +2460,44 @@ def observe_next_workspace_with_coverage(
                     at=pinned_at,
                     need_coordinate=False,
                     unregistered_out=unregistered_cited_ids,
+                    unregistered_supported_out=unregistered_supported_flag,
+                )
+                unregistered_cited_supported = bool(
+                    unregistered_supported_flag and unregistered_supported_flag[0]
                 )
                 if _coord.git_oid and _coord.git_oid != "0" * 40:
                     listed_git_oid = _coord.git_oid
             if pinned_at is not None and listed_git_oid is not None and listed_git_oid != pinned_at:
                 coordinate_skew = True
-        except Exception:  # noqa: BLE001 - fake/offline coverage clients fall back gracefully
+        except SourceFileError as exc:
             governed = {}
+            governed_resolved_ids.clear()
+            non_workspace_live_ids.clear()
             unregistered_cited_ids.clear()
+            unregistered_cited_supported = False
             listed_git_oid = None
             client_supports_sources = False
             source_listing_failed = True
+            if exc.error_code == "cruxible.source_file.coordinate_skew":
+                coordinate_skew = True
+        except Exception:  # noqa: BLE001 - fake/offline coverage clients fall back gracefully
+            governed = {}
+            governed_resolved_ids.clear()
+            non_workspace_live_ids.clear()
+            unregistered_cited_ids.clear()
+            unregistered_cited_supported = False
+            listed_git_oid = None
+            client_supports_sources = False
+            source_listing_failed = True
+        if coordinate_skew:
+            base.pop("source_observations", None)
+            base.pop("missing_bindings", None)
+            base.pop("observed_roots", None)
+            if only_set is not None:
+                base["observed_source_ids"] = sorted(
+                    only_set, key=lambda item: item.encode("utf-8")
+                )
+            return base, None
         if governed:
             has_governed_workspace = True
             governed_resolved_ids.update(governed)
@@ -2560,6 +2596,7 @@ def observe_next_workspace_with_coverage(
                 try:
                     content = read_projection_source(resolved_local)
                 except (OSError, ValueError, CruxibleError):
+                    unreadable_existing_workspace_file = True
                     continue
                 prefetched_content[entry_obj.name] = content
                 fallback_entries.append(
@@ -2594,13 +2631,13 @@ def observe_next_workspace_with_coverage(
                 base["source_observations"] = merged_local
                 added_local_entries = True
 
-    # If governed source enumeration failed or is unavailable and this is an unscoped
-    # observation over a `cruxible-sources-v1` catalog, recover local catalog entries
-    # that the first pass may have skipped with `skip_uncited_v1_sources=True`.
+    # If governed source enumeration failed, is unavailable, or came from an older
+    # daemon that did not report `unregistered_cited_ids` on an unscoped v1 catalog,
+    # recover local catalog entries that the first pass may have skipped.
     if (
         only_set is None
         and valid_workspace
-        and not client_supports_sources
+        and (not client_supports_sources or not unregistered_cited_supported)
         and _has_v1_sources_catalog(root)
     ):
         fallback_v1 = observe_next_workspace(workspace, skip_uncited_v1_sources=False)
@@ -2653,13 +2690,14 @@ def observe_next_workspace_with_coverage(
 
     raw_missing = base.get("missing_bindings")
     if isinstance(raw_missing, (list, tuple)):
-        if only_set is not None:
+        if only_set is not None or non_workspace_live_ids:
             filtered_missing = [
                 dict(item)
                 for item in raw_missing
                 if isinstance(item, Mapping)
                 and isinstance(item.get("source_id"), str)
-                and item["source_id"] in only_set
+                and (only_set is None or item["source_id"] in only_set)
+                and item["source_id"] not in non_workspace_live_ids
             ]
             if filtered_missing:
                 filtered_missing.sort(
@@ -2684,6 +2722,10 @@ def observe_next_workspace_with_coverage(
                 only_set is None
                 or (isinstance(item.get("source_id"), str) and item["source_id"] in only_set)
             )
+            and (
+                not isinstance(item.get("source_id"), str)
+                or item["source_id"] not in non_workspace_live_ids
+            )
         ]
         if isinstance(entries_raw, (list, tuple))
         else []
@@ -2700,6 +2742,7 @@ def observe_next_workspace_with_coverage(
             try:
                 content = read_projection_source(resolved_path)
             except (OSError, ValueError, CruxibleError):
+                unreadable_existing_workspace_file = True
                 continue
             prefetched_content[source_id] = content
             entries_list.append(
@@ -2714,12 +2757,13 @@ def observe_next_workspace_with_coverage(
         has_governed_workspace
         or added_local_entries
         or (only_set is not None and has_entries_raw)
+        or (bool(non_workspace_live_ids) and has_entries_raw)
         or isinstance(entries_raw, tuple)
     ):
         entries_list.sort(key=lambda item: str(item.get("source_id", "")).encode("utf-8"))
         base["source_observations"] = entries_list
 
-    if source_listing_failed or coordinate_skew:
+    if source_listing_failed or coordinate_skew or unreadable_existing_workspace_file:
         base.pop("observed_roots", None)
     elif valid_workspace and (has_governed_workspace or client_supports_sources):
         base["observed_roots"] = list(observed_roots)
