@@ -732,6 +732,45 @@ def test_python_calls_isolates_other_threads_and_cleans_up_on_error() -> None:
     assert sys.getprofile() == before_profile
 
 
+def test_python_calls_supports_nesting_and_preserves_preinstalled_profiler() -> None:
+    from tests.test_scale._counters import measure_python_calls
+
+    def _work(n: int) -> int:
+        return sum(len(str(i)) for i in range(n))
+
+    seen_events = 0
+
+    def _existing_hook(_frame: Any, event: str, _arg: Any) -> None:
+        nonlocal seen_events
+        if event in ("call", "c_call"):
+            seen_events += 1
+
+    previous = sys.getprofile()
+    sys.setprofile(_existing_hook)
+    try:
+        with measure_python_calls() as outer:
+            _work(5)
+            with measure_python_calls() as inner:
+                _work(5)
+            # Outer must still count calls executed after inner exits.
+            _work(20)
+        assert sys.getprofile() is _existing_hook
+        assert inner.calls > 0
+        assert outer.calls > inner.calls * 3, (outer, inner)
+
+        # Exception inside nested measurement still restores both outer and preinstalled hook.
+        with pytest.raises(RuntimeError, match="nested-boom"):
+            with measure_python_calls():
+                with measure_python_calls():
+                    raise RuntimeError("nested-boom")
+        assert sys.getprofile() is _existing_hook
+        before_after_calls = seen_events
+        _work(5)
+        assert seen_events > before_after_calls
+    finally:
+        sys.setprofile(previous)
+
+
 def test_counting_window_python_calls_excludes_sqlite_progress_callbacks(root: Path) -> None:
     small, large = _sizes(root)
 
@@ -759,8 +798,14 @@ def test_payload_bytes_catches_growing_serialized_and_http_payloads(root: Path) 
         source: str
         digest: str
 
-    # Raw bytes, UTF-8 text, and key-order-independent dicts/models.
+    # Raw bytes, memoryview (nbytes for multi-byte/multidimensional views), UTF-8 text,
+    # and key-order-independent dicts/models.
+    import array
+
     assert serialized_payload_bytes(b"abc") == 3
+    assert serialized_payload_bytes(bytearray(b"abcd")) == 4
+    assert serialized_payload_bytes(memoryview(array.array("i", [1, 2, 3]))) == 12
+    assert serialized_payload_bytes(memoryview(b"abcd").cast("B", (2, 2))) == 4
     assert serialized_payload_bytes("café") == len("café".encode("utf-8"))
     assert serialized_payload_bytes({"b": 1, "a": 2}) == serialized_payload_bytes({"a": 2, "b": 1})
 

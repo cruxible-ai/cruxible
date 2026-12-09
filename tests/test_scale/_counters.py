@@ -54,8 +54,8 @@ profiling overhead unless they opt in):
   ``measure_python_calls()``). Uses CPython 3.12+ ``sys.monitoring``
   (``PY_START | CALL``, filtered strictly to the measuring thread and excluding
   ``_counters.py`` frames so SQLite progress callbacks and wrapper overhead
-  never leak into the count), with a per-thread ``cProfile.Profile`` fallback
-  on Python 3.11.
+  never leak into the count), with a per-thread ``sys.setprofile`` fallback
+  on Python 3.11 that chains and restores any preinstalled profiler hook.
 - ``payload_bytes``: exact UTF-8 serialized JSON/raw byte size of request and
   response payloads recorded via ``record_payload_bytes`` (or measured on ASGI
   wire traffic via ``HttpPayloadCounter``).
@@ -128,7 +128,6 @@ first) and how often each ran them. Nothing in that attribution decides a count.
 
 from __future__ import annotations
 
-import cProfile
 import functools
 import importlib
 import json
@@ -966,8 +965,9 @@ def measure_python_calls() -> Iterator[PythonCallSample]:
     Uses ``sys.monitoring`` (``PY_START | CALL``) on CPython 3.12+ so other
     threads' calls are strictly excluded (unlike CPython 3.12+'s ``cProfile``,
     which installs a process-wide monitoring hook). Falls back to per-thread
-    ``cProfile.Profile`` on Python 3.11. Frames inside ``_counters.py`` itself
-    are excluded so SQLite progress callbacks and wrapper bookkeeping do not
+    ``sys.setprofile`` on Python 3.11, chaining and restoring any preinstalled
+    or enclosing profiler hook. Frames inside ``_counters.py`` itself are
+    excluded so SQLite progress callbacks and wrapper bookkeeping do not
     perturb the count.
     """
 
@@ -1012,18 +1012,24 @@ def measure_python_calls() -> Iterator[PythonCallSample]:
             sample.calls = calls
         return
 
-    sample.backend = "cProfile"
-    profiler = cProfile.Profile(subcalls=False, builtins=True)
-    profiler.enable()
+    sample.backend = "sys.setprofile"
+    counters_file = _COUNTERS_FILE
+    previous = sys.getprofile()
+    calls = 0
+
+    def _profile(frame: types.FrameType, event: str, arg: object) -> None:
+        nonlocal calls
+        if event in ("call", "c_call") and frame.f_code.co_filename != counters_file:
+            calls += 1
+        if previous is not None:
+            previous(frame, event, arg)
+
+    sys.setprofile(_profile)
     try:
         yield sample
     finally:
-        profiler.disable()
-        sample.calls = sum(
-            entry.callcount
-            for entry in profiler.getstats()
-            if getattr(entry.code, "co_filename", None) != _COUNTERS_FILE
-        )
+        sys.setprofile(previous)
+        sample.calls = calls
 
 
 def _json_default(value: Any) -> Any:
@@ -1035,13 +1041,16 @@ def _json_default(value: Any) -> Any:
 def serialized_payload_bytes(value: Any) -> int:
     """Return the deterministic UTF-8 serialized byte length of a payload.
 
-    Raw byte buffers report ``len(value)``; strings report UTF-8 encoded length;
-    Pydantic models and JSON-compatible structures (including containers holding
-    Pydantic models) are dumped as compact, key-sorted UTF-8 JSON so counts are
-    reproducible regardless of dict insertion order.
+    Raw byte buffers report ``len(value)`` (``value.nbytes`` for ``memoryview``);
+    strings report UTF-8 encoded length; Pydantic models and JSON-compatible
+    structures (including containers holding Pydantic models) are dumped as
+    compact, key-sorted UTF-8 JSON so counts are reproducible regardless of
+    dict insertion order.
     """
 
-    if isinstance(value, (bytes, bytearray, memoryview)):
+    if isinstance(value, memoryview):
+        return value.nbytes
+    if isinstance(value, (bytes, bytearray)):
         return len(value)
     if isinstance(value, str):
         return len(value.encode("utf-8"))
