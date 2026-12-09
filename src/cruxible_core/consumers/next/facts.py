@@ -121,7 +121,9 @@ if TYPE_CHECKING:
 #: ``eligible_workspace_sources`` tables so scoped omission probes stay
 #: O(len(scope)+1) regardless of unrelated remote or snapshot citations.
 #: 27: citations inherit repair arguments from their single claim_facts row.
-FORMAT = 27
+#: 28: ``citation_drifted`` rows carry ``source_kind`` (``"workspace"`` or
+#: ``"snapshot"``) in ``detail``.
+FORMAT = 28
 #: (<TEXT>, <CLAIM_ID>), and a due dispatch names its Line. A state built at 15 stores
 #: rows with the old commands and ids, so it must rebuild once. (15: subject-end entries
 #: per (end, pair) key; live key-object index.)

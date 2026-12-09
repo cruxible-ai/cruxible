@@ -1354,6 +1354,32 @@ def next_stale_input_lines(item: NextItem) -> list[str]:
     return lines
 
 
+def next_citation_drift_lines(item: NextItem) -> list[str]:
+    """A drifted citation's source kind, source identity and drift state, when known."""
+
+    detail = item.detail if isinstance(item.detail, dict) else {}
+    if item.reason != "citation_drifted":
+        return []
+    source_kind = detail.get("source_kind")
+    if not isinstance(source_kind, str) or not source_kind:
+        return []
+    logical = detail.get("logical_source")
+    source_id: str | None = None
+    if isinstance(logical, Mapping) and isinstance(logical.get("identity"), str):
+        source_id = logical["identity"]
+    elif isinstance(logical, str) and logical:
+        source_id = logical
+    elif isinstance(detail.get("source_id"), str) and detail["source_id"]:
+        source_id = str(detail["source_id"])
+    drift_state = detail.get("drift_state")
+    line = f"source: {source_kind}"
+    if source_id:
+        line += f" {source_id}"
+    if isinstance(drift_state, str) and drift_state:
+        line += f" ({drift_state})"
+    return [line]
+
+
 def next_run_failure_lines(item: NextItem) -> list[str]:
     """A failed Line run's row: the run, its failure code and its cause, if recorded."""
 
@@ -1543,6 +1569,7 @@ def next_lines(
             *next_run_failure_lines(item),
             *next_input_lines(item),
             *next_stale_input_lines(item),
+            *next_citation_drift_lines(item),
         ):
             lines.append(f"  {line}")
         lines.append(f"  repair: {next_repair_hint(item.repair)}")

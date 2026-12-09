@@ -1192,6 +1192,25 @@ def _query_rows(
 # -- next ---------------------------------------------------------------------
 
 
+def _parse_next_delta(ctx: click.Context, param: click.Parameter, value: str | None) -> str | None:
+    if value is None:
+        return None
+    from cruxible_client.contracts.canonical import Sha256Value
+
+    cleaned = value.strip()
+    try:
+        Sha256Value.from_tagged(cleaned)
+    except ValueError as exc:
+        raise click.BadParameter(
+            f"expected a prior result_digest in 'sha256:<64 lowercase hex>' form "
+            f"(not {value!r}); obtain it from `cruxible next --json` -> `result_digest` "
+            "(for history since a generation or git OID, use `cruxible since <GEN_OR_OID>`).",
+            ctx=ctx,
+            param=param,
+        ) from exc
+    return cleaned
+
+
 @click.command("next")
 @click.option(
     "--evaluation-time",
@@ -1222,8 +1241,12 @@ def _query_rows(
 @click.option(
     "--delta",
     "since_result_digest",
+    callback=_parse_next_delta,
     default=None,
-    help="A prior result_digest; return only the rows new since that queue.",
+    help=(
+        "A prior result_digest (sha256:<64 hex> from `cruxible next --json`); "
+        "return only the rows new since that queue."
+    ),
 )
 @click.option(
     "--limit",

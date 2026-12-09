@@ -742,6 +742,58 @@ class KnowledgeCard:
             raise ReferenceKindError(f"{self.kind.value} cards do not mint references")
         return cast(TypedRef, constructor(address=self.identity, coordinate=self.coordinate))
 
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable dict for this card.
+
+        Contains ``kind``, ``identity``, ``detail``, ``coordinate``, and ``value``.
+
+        Pydantic payloads and ``ClaimView`` instances are expanded into plain
+        dicts/lists so the return value can be inspected directly or passed to
+        ``json.dumps(...)``.
+        Next: pass ``card.ref`` to ``cx.get(..., detail=...)`` for another detail.
+        """
+
+        from pydantic import BaseModel
+
+        val: Any = self.value
+        if isinstance(val, BaseModel):
+            serialized_value: Any = val.model_dump(mode="json")
+        elif isinstance(val, ClaimView):
+            serialized_value = {
+                "claim_id": val.claim_id,
+                "claim": val.claim,
+                "revision": val.revision,
+                "subject": val.subject,
+                "predicate": val.predicate,
+                "qualifier": val.qualifier,
+                "role": val.role,
+                "object_kind": val.object_kind,
+                "value": val.value,
+                "lifecycle_state": val.lifecycle_state,
+                "verdict": val.verdict,
+                "captures": [
+                    {
+                        "handle": cap.handle,
+                        "capture_digest": cap.capture_digest,
+                        "contract_address": cap.contract_address,
+                        "citation_role": cap.citation_role,
+                    }
+                    for cap in val.captures
+                ],
+            }
+        elif isinstance(val, Mapping):
+            serialized_value = dict(val)
+        else:
+            serialized_value = val
+        detail = "summary" if self._result is None else self._result.detail
+        return {
+            "kind": self.kind.value,
+            "identity": self.identity,
+            "detail": detail,
+            "coordinate": self.coordinate.model_dump(mode="json"),
+            "value": serialized_value,
+        }
+
     def claims(self, predicate: str | None = None) -> tuple[ClaimView, ...]:
         """Return live ``ClaimView`` records for this Subject card at its coordinate.
 

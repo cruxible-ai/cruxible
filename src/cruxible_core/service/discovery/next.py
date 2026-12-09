@@ -4215,6 +4215,10 @@ def _citation_drift_item(
     }
     if observed_window_digest is not None:
         detail["observed_window_digest"] = observed_window_digest
+    if commitment.source_kind is not None:
+        detail["source_kind"] = (
+            "workspace" if commitment.source_kind == "foreign" else commitment.source_kind
+        )
     if commitment.lineage_note is not None:
         detail["lineage_note"] = commitment.lineage_note
     if commitment.predicate is not None:

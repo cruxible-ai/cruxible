@@ -403,11 +403,25 @@ def read_subject(
     claims_map, coord = _fetch_live_claims_for_subjects(cx, (path,), at=read_at)
     views = claims_map.get(path, [])
     if not views:
-        # Confirm the Subject exists (raises crisp ref_not_found refusal when missing).
+        # Confirm the Subject exists (raises crisp ref_not_found refusal when missing)
+        # and re-fetch live claims if a short/alias ID resolved to a canonical ID.
         card = cx.get(f"{kind}/{sid}", at=at)
         canonical_ref = getattr(card, "ref", None)
+        resolved_sid: str | None = None
         if canonical_ref is not None and hasattr(canonical_ref, "id"):
-            sid = str(canonical_ref.id)
+            resolved_sid = _bare_subject_id(kind, str(canonical_ref.id))
+        elif canonical_ref is not None and hasattr(canonical_ref, "address"):
+            resolved_sid = _bare_subject_id(kind, str(canonical_ref.address))
+        elif isinstance(getattr(card, "identity", None), str) and card.identity:
+            resolved_sid = _bare_subject_id(kind, card.identity)
+        if resolved_sid is not None and resolved_sid != sid:
+            sid = resolved_sid
+            canonical_path = f"subjects/{kind}/{sid}.json"
+            refetch_at = getattr(card, "coordinate", None) or read_at
+            claims_map, coord = _fetch_live_claims_for_subjects(
+                cx, (canonical_path,), at=refetch_at
+            )
+            views = claims_map.get(canonical_path, [])
     return _build_subject_instance(model, subject_id=sid, claim_views=views, coordinate=coord)
 
 
