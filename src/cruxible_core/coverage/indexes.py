@@ -68,7 +68,7 @@ import threading
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
@@ -259,13 +259,36 @@ class EvidenceCitationIndexV1(_StrictCoverageIndexModel):
             self._by_logical_source_cache = cache
         return cache.get(source.sort_key, ())
 
+    def _clear_caches(self) -> None:
+        self._by_commitment_cache = None
+        self._by_logical_source_cache = None
+
+    def model_copy(self, *, update: Mapping[str, Any] | None = None, deep: bool = False) -> Self:
+        copied = super().model_copy(update=update, deep=deep)
+        copied._clear_caches()
+        return copied
+
+    def __copy__(self) -> Self:
+        copied = super().__copy__()
+        copied._clear_caches()
+        return copied
+
+    def __deepcopy__(self, memo: dict[int, Any] | None = None) -> Self:
+        copied = super().__deepcopy__(memo)
+        copied._clear_caches()
+        return copied
+
+    def __setstate__(self, state: dict[Any, Any]) -> None:
+        super().__setstate__(state)
+        self._clear_caches()
+
     def __eq__(self, other: object) -> bool:
         if type(other) is not type(self):
             return NotImplemented
         return self.__dict__ == other.__dict__
 
     def __hash__(self) -> int:
-        return hash((type(self), *self.__dict__.values()))
+        return hash((type(self), *(self.__dict__[name] for name in type(self).model_fields)))
 
     def wanted_selections(self) -> tuple[tuple[str, int], ...]:
         """Return the `(digest, byte_length)` pairs a working scan must look for."""
@@ -569,13 +592,38 @@ class WorkingOccurrenceOverlayV2(_StrictCoverageIndexModel):
     def scope(self) -> tuple[LogicalSourceIdentity, ...]:
         return logical_sources_sorted(tuple(item.source for item in self.sources))
 
+    def _clear_caches(self) -> None:
+        self._commitments_by_source_cache = None
+        self._occurrences_by_source_cache = None
+        self._proofs_by_source_cache = None
+        self._scanned_by_source_cache = None
+
+    def model_copy(self, *, update: Mapping[str, Any] | None = None, deep: bool = False) -> Self:
+        copied = super().model_copy(update=update, deep=deep)
+        copied._clear_caches()
+        return copied
+
+    def __copy__(self) -> Self:
+        copied = super().__copy__()
+        copied._clear_caches()
+        return copied
+
+    def __deepcopy__(self, memo: dict[int, Any] | None = None) -> Self:
+        copied = super().__deepcopy__(memo)
+        copied._clear_caches()
+        return copied
+
+    def __setstate__(self, state: dict[Any, Any]) -> None:
+        super().__setstate__(state)
+        self._clear_caches()
+
     def __eq__(self, other: object) -> bool:
         if type(other) is not type(self):
             return NotImplemented
         return self.__dict__ == other.__dict__
 
     def __hash__(self) -> int:
-        return hash((type(self), *self.__dict__.values()))
+        return hash((type(self), *(self.__dict__[name] for name in type(self).model_fields)))
 
 
 def _line_starts(content: bytes) -> Sequence[int]:

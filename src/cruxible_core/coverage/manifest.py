@@ -49,8 +49,9 @@ from __future__ import annotations
 import os
 import re
 import secrets
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Final, Literal
+from typing import Any, Final, Literal, Self
 
 from pydantic import (
     BaseModel,
@@ -151,13 +152,35 @@ class CoverageWorkingSetScopeV1(_StrictManifestModel):
             self._source_keys_cache = cache
         return source.sort_key in cache
 
+    def _clear_caches(self) -> None:
+        self._source_keys_cache = None
+
+    def model_copy(self, *, update: Mapping[str, Any] | None = None, deep: bool = False) -> Self:
+        copied = super().model_copy(update=update, deep=deep)
+        copied._clear_caches()
+        return copied
+
+    def __copy__(self) -> Self:
+        copied = super().__copy__()
+        copied._clear_caches()
+        return copied
+
+    def __deepcopy__(self, memo: dict[int, Any] | None = None) -> Self:
+        copied = super().__deepcopy__(memo)
+        copied._clear_caches()
+        return copied
+
+    def __setstate__(self, state: dict[Any, Any]) -> None:
+        super().__setstate__(state)
+        self._clear_caches()
+
     def __eq__(self, other: object) -> bool:
         if type(other) is not type(self):
             return NotImplemented
         return self.__dict__ == other.__dict__
 
     def __hash__(self) -> int:
-        return hash((type(self), *self.__dict__.values()))
+        return hash((type(self), *(self.__dict__[name] for name in type(self).model_fields)))
 
 
 class CoverageManifestBodyV1(_StrictManifestModel):
@@ -235,13 +258,35 @@ class CoverageManifestBodyV1(_StrictManifestModel):
             self._commitments_by_source_cache = cache
         return cache.get(source.sort_key)
 
+    def _clear_caches(self) -> None:
+        self._commitments_by_source_cache = None
+
+    def model_copy(self, *, update: Mapping[str, Any] | None = None, deep: bool = False) -> Self:
+        copied = super().model_copy(update=update, deep=deep)
+        copied._clear_caches()
+        return copied
+
+    def __copy__(self) -> Self:
+        copied = super().__copy__()
+        copied._clear_caches()
+        return copied
+
+    def __deepcopy__(self, memo: dict[int, Any] | None = None) -> Self:
+        copied = super().__deepcopy__(memo)
+        copied._clear_caches()
+        return copied
+
+    def __setstate__(self, state: dict[Any, Any]) -> None:
+        super().__setstate__(state)
+        self._clear_caches()
+
     def __eq__(self, other: object) -> bool:
         if type(other) is not type(self):
             return NotImplemented
         return self.__dict__ == other.__dict__
 
     def __hash__(self) -> int:
-        return hash((type(self), *self.__dict__.values()))
+        return hash((type(self), *(self.__dict__[name] for name in type(self).model_fields)))
 
 
 class CoverageManifestFileV1(_StrictManifestModel):
@@ -294,27 +339,19 @@ def render_coverage_manifest(body: CoverageManifestBodyV1, *, written_at: str) -
     return canonical_bytes(record.model_dump(mode="json")) + b"\n"
 
 
-def coverage_manifest_body(
+def _coverage_manifest_body_with_digests(
     *,
     instance_id: str,
     index: EvidenceCitationIndexV1,
     overlay: WorkingOccurrenceOverlayV1 | WorkingOccurrenceOverlayV2,
     access_profile: CoverageAccessProfile,
+    index_digest: str,
+    overlay_digest: str,
     epoch: int = 0,
     watcher_health: CoverageWatcherHealthV1 = "absent",
     scope: CoverageWorkingSetScopeV1 | None = None,
-    index_digest: str | None = None,
-    overlay_digest: str | None = None,
 ) -> CoverageManifestBodyV1:
-    """Summarize one already-built index and overlay as a publishable manifest.
-
-    The scope defaults to exactly the sources the overlay observed, and its
-    completeness inherits every truncation the index or the overlay recorded, so
-    a manifest can never declare a boundary broader than the work that was
-    actually done inside it. Optional ``index_digest`` and ``overlay_digest``
-    let a caller pass precomputed digests of ``index`` and ``overlay`` so they
-    are not serialized and hashed twice in the same resolve call.
-    """
+    """Internal helper reusing caller-computed digests inside trusted service paths."""
 
     reasons = set(overlay.truncation_reason_codes)
     if index.truncated:
@@ -329,12 +366,8 @@ def coverage_manifest_body(
     return CoverageManifestBodyV1(
         instance_id=instance_id,
         at=index.at,
-        index_digest=(
-            evidence_citation_index_digest(index) if index_digest is None else index_digest
-        ),
-        overlay_digest=(
-            working_occurrence_overlay_digest(overlay) if overlay_digest is None else overlay_digest
-        ),
+        index_digest=index_digest,
+        overlay_digest=overlay_digest,
         scope=declared,
         sources=overlay.sources,
         access_profile=access_profile,
@@ -342,6 +375,37 @@ def coverage_manifest_body(
         watcher_health=watcher_health,
         completeness="partial" if reasons else "complete",
         truncation_reason_codes=byte_sorted(tuple(reasons)),
+    )
+
+
+def coverage_manifest_body(
+    *,
+    instance_id: str,
+    index: EvidenceCitationIndexV1,
+    overlay: WorkingOccurrenceOverlayV1 | WorkingOccurrenceOverlayV2,
+    access_profile: CoverageAccessProfile,
+    epoch: int = 0,
+    watcher_health: CoverageWatcherHealthV1 = "absent",
+    scope: CoverageWorkingSetScopeV1 | None = None,
+) -> CoverageManifestBodyV1:
+    """Summarize one already-built index and overlay as a publishable manifest.
+
+    The scope defaults to exactly the sources the overlay observed, and its
+    completeness inherits every truncation the index or the overlay recorded, so
+    a manifest can never declare a boundary broader than the work that was
+    actually done inside it.
+    """
+
+    return _coverage_manifest_body_with_digests(
+        instance_id=instance_id,
+        index=index,
+        overlay=overlay,
+        access_profile=access_profile,
+        index_digest=evidence_citation_index_digest(index),
+        overlay_digest=working_occurrence_overlay_digest(overlay),
+        epoch=epoch,
+        watcher_health=watcher_health,
+        scope=scope,
     )
 
 
@@ -362,18 +426,20 @@ def render_coverage_manifest_v2(body: CoverageManifestBodyV2, *, written_at: str
     return canonical_bytes(record.model_dump(mode="json")) + b"\n"
 
 
-def coverage_manifest_body_v2(
+def _coverage_manifest_body_v2_with_digests(
     *,
     instance_id: str,
     index: EvidenceCitationIndexV2,
     overlay: WorkingOccurrenceOverlayV1 | WorkingOccurrenceOverlayV2,
     access_profile: CoverageAccessProfile,
+    index_digest: str,
+    overlay_digest: str,
     epoch: int = 0,
     watcher_health: CoverageWatcherHealthV1 = "absent",
     scope: CoverageWorkingSetScopeV1 | None = None,
-    index_digest: str | None = None,
-    overlay_digest: str | None = None,
 ) -> CoverageManifestBodyV2:
+    """Internal helper reusing service-computed digests inside trusted service paths."""
+
     reasons = set(overlay.truncation_reason_codes)
     if index.truncated:
         reasons.add("evidence_index_truncated")
@@ -387,12 +453,8 @@ def coverage_manifest_body_v2(
     return CoverageManifestBodyV2(
         instance_id=instance_id,
         at=index.at,
-        index_digest=(
-            evidence_citation_index_digest(index) if index_digest is None else index_digest
-        ),
-        overlay_digest=(
-            working_occurrence_overlay_digest(overlay) if overlay_digest is None else overlay_digest
-        ),
+        index_digest=index_digest,
+        overlay_digest=overlay_digest,
         scope=declared,
         sources=overlay.sources,
         access_profile=access_profile,
@@ -400,6 +462,29 @@ def coverage_manifest_body_v2(
         watcher_health=watcher_health,
         completeness="partial" if reasons else "complete",
         truncation_reason_codes=byte_sorted(tuple(reasons)),
+    )
+
+
+def coverage_manifest_body_v2(
+    *,
+    instance_id: str,
+    index: EvidenceCitationIndexV2,
+    overlay: WorkingOccurrenceOverlayV1 | WorkingOccurrenceOverlayV2,
+    access_profile: CoverageAccessProfile,
+    epoch: int = 0,
+    watcher_health: CoverageWatcherHealthV1 = "absent",
+    scope: CoverageWorkingSetScopeV1 | None = None,
+) -> CoverageManifestBodyV2:
+    return _coverage_manifest_body_v2_with_digests(
+        instance_id=instance_id,
+        index=index,
+        overlay=overlay,
+        access_profile=access_profile,
+        index_digest=evidence_citation_index_digest(index),
+        overlay_digest=working_occurrence_overlay_digest(overlay),
+        epoch=epoch,
+        watcher_health=watcher_health,
+        scope=scope,
     )
 
 

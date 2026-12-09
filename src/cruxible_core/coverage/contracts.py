@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
-from typing import Literal, TypeAlias
+from typing import Any, Literal, Self, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
@@ -188,6 +188,28 @@ class LogicalSourceIdentity(_StrictCoverageModel):
             cached = f"{self.plane}\x00{self.identity}".encode()
             self._sort_key_cache = cached
         return cached
+
+    def _clear_caches(self) -> None:
+        self._sort_key_cache = None
+
+    def model_copy(self, *, update: Mapping[str, Any] | None = None, deep: bool = False) -> Self:
+        copied = super().model_copy(update=update, deep=deep)
+        copied._clear_caches()
+        return copied
+
+    def __copy__(self) -> Self:
+        copied = super().__copy__()
+        copied._clear_caches()
+        return copied
+
+    def __deepcopy__(self, memo: dict[int, Any] | None = None) -> Self:
+        copied = super().__deepcopy__(memo)
+        copied._clear_caches()
+        return copied
+
+    def __setstate__(self, state: dict[Any, Any]) -> None:
+        super().__setstate__(state)
+        self._clear_caches()
 
     def __eq__(self, other: object) -> bool:
         if type(other) is not type(self) or not isinstance(other, LogicalSourceIdentity):

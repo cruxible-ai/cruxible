@@ -459,35 +459,24 @@ def _manifest_floor_v3(
     return "complete", ()
 
 
-def resolve_coverage_v3(
+def _resolve_coverage_v3_with_digests(
     request: CoverageRequestV1,
     *,
     index: EvidenceCitationIndexV2,
     overlay: WorkingOccurrenceOverlayV2,
     access: CoverageAccessProfile,
+    index_digest: str,
+    overlay_digest: str,
     manifest: CoverageManifestBodyV2 | None = None,
     window_observations: tuple[CitationWindowObservation, ...] = (),
     additional_window_citation_ids: frozenset[str] = frozenset(),
-    index_digest: str | None = None,
-    overlay_digest: str | None = None,
 ) -> CoverageResultV3:
-    """Resolve association-native coverage with source-local proof health.
+    """Internal resolver reusing digests already derived inside trusted service paths."""
 
-    Optional ``index_digest`` and ``overlay_digest`` let callers reuse digests
-    already computed from ``index`` and ``overlay`` (for example, while
-    building ``manifest``) without hashing either structure twice.
-    """
-
-    resolved_index_digest = (
-        evidence_citation_index_digest(index) if index_digest is None else index_digest
-    )
-    resolved_overlay_digest = (
-        working_occurrence_overlay_digest(overlay) if overlay_digest is None else overlay_digest
-    )
     if index.at != request.at:
         raise ValueError("coverage resolves against one accepted coordinate at a time")
     manifest_floor, manifest_reasons = _manifest_floor_v3(
-        manifest, request=request, index_digest=resolved_index_digest
+        manifest, request=request, index_digest=index_digest
     )
     visible_wanted = frozenset(
         (citation.commitment_digest, citation.byte_length or 0)
@@ -529,7 +518,7 @@ def resolve_coverage_v3(
             global_reasons.add("manifest_instance_mismatch")
         if manifest.at != request.at:
             global_reasons.add("manifest_coordinate_mismatch")
-        if manifest.index_digest != resolved_index_digest:
+        if manifest.index_digest != index_digest:
             global_reasons.add("manifest_index_mismatch")
     global_scan_complete = not global_reasons
 
@@ -559,8 +548,8 @@ def resolve_coverage_v3(
     return CoverageResultV3(
         at=request.at,
         instance_id=request.instance_id,
-        index_digest=resolved_index_digest,
-        overlay_digest=resolved_overlay_digest,
+        index_digest=index_digest,
+        overlay_digest=overlay_digest,
         manifest_digest=manifest_digest,
         epoch=None if manifest is None else manifest.epoch,
         watcher_health="absent" if manifest is None else manifest.watcher_health,
@@ -578,6 +567,31 @@ def resolve_coverage_v3(
             truncated_facets=(COVERAGE_FACET,) if truncated else (),
             reason_codes=byte_sorted(tuple(reason_codes)),
         ),
+    )
+
+
+def resolve_coverage_v3(
+    request: CoverageRequestV1,
+    *,
+    index: EvidenceCitationIndexV2,
+    overlay: WorkingOccurrenceOverlayV2,
+    access: CoverageAccessProfile,
+    manifest: CoverageManifestBodyV2 | None = None,
+    window_observations: tuple[CitationWindowObservation, ...] = (),
+    additional_window_citation_ids: frozenset[str] = frozenset(),
+) -> CoverageResultV3:
+    """Resolve association-native coverage with source-local proof health."""
+
+    return _resolve_coverage_v3_with_digests(
+        request,
+        index=index,
+        overlay=overlay,
+        access=access,
+        index_digest=evidence_citation_index_digest(index),
+        overlay_digest=working_occurrence_overlay_digest(overlay),
+        manifest=manifest,
+        window_observations=window_observations,
+        additional_window_citation_ids=additional_window_citation_ids,
     )
 
 

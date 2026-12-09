@@ -476,7 +476,7 @@ def test_precomputed_digests_avoid_double_hashing_and_preserve_canonical_result(
 
     idx_digest = counted_index(citations)
     ovl_digest = counted_overlay(snapshot)
-    reused_manifest = manifest_module.coverage_manifest_body_v2(
+    reused_manifest = manifest_module._coverage_manifest_body_v2_with_digests(
         instance_id=req.instance_id,
         index=citations,
         overlay=snapshot,
@@ -485,7 +485,7 @@ def test_precomputed_digests_avoid_double_hashing_and_preserve_canonical_result(
         index_digest=idx_digest,
         overlay_digest=ovl_digest,
     )
-    reused = resolve_coverage_v3(
+    reused = resolver_module._resolve_coverage_v3_with_digests(
         req,
         index=citations,
         overlay=snapshot,
@@ -503,3 +503,148 @@ def test_precomputed_digests_avoid_double_hashing_and_preserve_canonical_result(
     )
     assert reused.spans[0].citation_window_observations == windows
     assert reused.spans[1].citation_window_observations == ()
+
+
+def test_exported_coverage_apis_always_derive_digests_and_verify_manifest() -> None:
+    """Public resolver and manifest builders must never accept caller-forged digests."""
+
+    import inspect
+
+    from cruxible_core.coverage import manifest as manifest_module
+    from cruxible_core.coverage import resolver as resolver_module
+
+    for fn in (
+        resolver_module.resolve_coverage_v3,
+        manifest_module.coverage_manifest_body,
+        manifest_module.coverage_manifest_body_v2,
+    ):
+        params = inspect.signature(fn).parameters
+        assert "index_digest" not in params, (fn.__name__, params)
+        assert "overlay_digest" not in params, (fn.__name__, params)
+
+    other = LogicalSourceIdentity(plane="external", identity="other-doc")
+    original_index = index_v2(capture(HANDBOOK, CITED, name="handbook-cited"))
+    changed_index = index_v2(
+        capture(HANDBOOK, CITED, name="handbook-cited"),
+        capture(other, PREAMBLE, name="other-preamble"),
+    )
+    snapshot = overlay(working(HANDBOOK, HANDBOOK_BODY), citations=original_index)
+    prior_manifest = manifest_v2(original_index, snapshot)
+
+    resolved = resolve_coverage_v3(
+        request(HANDBOOK),
+        index=changed_index,
+        overlay=snapshot,
+        access=profile(),
+        manifest=prior_manifest,
+    )
+    assert resolved.spans[0].health == "stale"
+    assert resolved.spans[0].match_state == "candidate"
+    assert "manifest_index_mismatch" in resolved.coverage.reason_codes
+
+
+def test_warmed_coverage_model_copies_invalidate_derived_caches() -> None:
+    """Copying a warmed coverage model with updated fields never leaks stale PrivateAttr caches."""
+
+    import copy
+    import pickle
+
+    from cruxible_core.coverage.indexes import WorkingOccurrenceOverlayV2
+
+    other = LogicalSourceIdentity(plane="external", identity="other-doc")
+    citations = index_v2(
+        capture(HANDBOOK, CITED, name="handbook-cited"),
+        capture(other, PREAMBLE, name="other-preamble"),
+    )
+    snapshot = overlay(
+        working(HANDBOOK, HANDBOOK_BODY),
+        working(other, PREAMBLE + EPILOGUE),
+        citations=citations,
+    )
+    manifest = manifest_v2(citations, snapshot)
+
+    # 1. Warm all derived PrivateAttr caches on all five models.
+    assert HANDBOOK.sort_key == b"ledger\x00documents/handbook.md"
+    first_digest = citations.citations[0].commitment_digest
+    assert len(citations.by_commitment(first_digest)) == 1
+    assert len(citations.by_logical_source(HANDBOOK)) == 1
+    assert snapshot.commitment_for(HANDBOOK) is not None
+    assert len(snapshot.occurrences_for(HANDBOOK)) >= 1
+    proof = snapshot.proofs_for(HANDBOOK)[0]
+    assert snapshot.scanned(HANDBOOK, proof.commitment_digest, proof.byte_length) is True
+    assert manifest.scope.covers(HANDBOOK) is True
+    assert manifest.commitment_for(HANDBOOK) is not None
+
+    # 2. LogicalSourceIdentity shallow/deep model_copy, copy, deepcopy, pickle.
+    for deep in (False, True):
+        copied_id = HANDBOOK.model_copy(update={"identity": "documents/other.md"}, deep=deep)
+        assert copied_id.sort_key == b"ledger\x00documents/other.md"
+        assert copied_id != HANDBOOK
+    assert copy.copy(HANDBOOK).sort_key == HANDBOOK.sort_key
+    assert copy.deepcopy(HANDBOOK).sort_key == HANDBOOK.sort_key
+    assert pickle.loads(pickle.dumps(HANDBOOK)).sort_key == HANDBOOK.sort_key
+    assert HANDBOOK.sort_key == b"ledger\x00documents/handbook.md"
+
+    # 3. EvidenceCitationIndexV2 copy invalidates both lookup dicts.
+    for deep in (False, True):
+        empty_index = citations.model_copy(update={"citations": ()}, deep=deep)
+        assert empty_index.by_commitment(first_digest) == ()
+        assert empty_index.by_logical_source(HANDBOOK) == ()
+        assert hash(empty_index) == hash(
+            type(citations).model_validate_json(empty_index.model_dump_json())
+        )
+    assert len(citations.by_logical_source(HANDBOOK)) == 1
+
+    # 4. WorkingOccurrenceOverlayV2 warmed copy matches fresh JSON reconstruction in resolver.
+    for deep in (False, True):
+        stripped_overlay = snapshot.model_copy(update={"source_scan_proofs": ()}, deep=deep)
+        reconstructed = WorkingOccurrenceOverlayV2.model_validate_json(
+            stripped_overlay.model_dump_json()
+        )
+        assert stripped_overlay == reconstructed
+        assert hash(stripped_overlay) == hash(reconstructed)
+        assert stripped_overlay.proofs_for(HANDBOOK) == ()
+        assert stripped_overlay.scanned_for(HANDBOOK) == frozenset()
+        assert (
+            stripped_overlay.scanned(HANDBOOK, proof.commitment_digest, proof.byte_length) is False
+        )
+
+        stripped_manifest = manifest_v2(citations, stripped_overlay)
+        from_copy = resolve_coverage_v3(
+            request(HANDBOOK),
+            index=citations,
+            overlay=stripped_overlay,
+            access=profile(),
+            manifest=stripped_manifest,
+        )
+        from_fresh = resolve_coverage_v3(
+            request(HANDBOOK),
+            index=citations,
+            overlay=reconstructed,
+            access=profile(),
+            manifest=stripped_manifest,
+        )
+        assert from_copy.spans[0].health == "partial"
+        assert from_copy.spans[0].match_state == "candidate"
+        assert from_copy.spans[0].commitment_scan_proofs == ()
+        assert canonical_bytes(from_copy.model_dump(mode="json")) == canonical_bytes(
+            from_fresh.model_dump(mode="json")
+        )
+
+        emptied_overlay = snapshot.model_copy(
+            update={"sources": (), "occurrences": (), "source_scan_proofs": ()},
+            deep=deep,
+        )
+        assert emptied_overlay.commitment_for(HANDBOOK) is None
+        assert emptied_overlay.occurrences_for(HANDBOOK) == ()
+
+    # 5. CoverageWorkingSetScopeV1 and CoverageManifestBodyV2 copies invalidate caches.
+    for deep in (False, True):
+        empty_scope = manifest.scope.model_copy(update={"sources": ()}, deep=deep)
+        assert empty_scope.covers(HANDBOOK) is False
+        empty_manifest = manifest.model_copy(
+            update={"scope": empty_scope, "sources": ()}, deep=deep
+        )
+        assert empty_manifest.commitment_for(HANDBOOK) is None
+    assert manifest.scope.covers(HANDBOOK) is True
+    assert manifest.commitment_for(HANDBOOK) is not None
