@@ -1015,20 +1015,37 @@ def measure_python_calls() -> Iterator[PythonCallSample]:
     sample.backend = "sys.setprofile"
     counters_file = _COUNTERS_FILE
     previous = sys.getprofile()
+    previous_callable = previous if callable(previous) else None
+    native_profiler = (
+        previous
+        if previous is not None
+        and previous_callable is None
+        and hasattr(previous, "disable")
+        and hasattr(previous, "enable")
+        else None
+    )
     calls = 0
 
     def _profile(frame: types.FrameType, event: str, arg: object) -> None:
         nonlocal calls
         if event in ("call", "c_call") and frame.f_code.co_filename != counters_file:
             calls += 1
-        if previous is not None:
-            previous(frame, event, arg)
+        if previous_callable is not None:
+            previous_callable(frame, event, arg)
 
-    sys.setprofile(_profile)
     try:
+        if native_profiler is not None:
+            native_profiler.disable()
+        sys.setprofile(_profile)
         yield sample
     finally:
-        sys.setprofile(previous)
+        if native_profiler is not None:
+            sys.setprofile(None)
+            native_profiler.enable()
+        elif previous_callable is not None or previous is None:
+            sys.setprofile(previous_callable)
+        else:
+            sys.setprofile(None)
         sample.calls = calls
 
 

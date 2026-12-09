@@ -771,6 +771,41 @@ def test_python_calls_supports_nesting_and_preserves_preinstalled_profiler() -> 
         sys.setprofile(previous)
 
 
+def test_python_calls_preserves_active_cprofile_profiler() -> None:
+    import cProfile
+
+    from tests.test_scale._counters import measure_python_calls
+
+    def _work(n: int) -> int:
+        return sum(len(str(i)) for i in range(n))
+
+    profiler = cProfile.Profile()
+    profiler.enable()
+    try:
+        before_profile = sys.getprofile()
+        if sys.version_info < (3, 12):
+            assert before_profile is not None
+        with measure_python_calls() as outer:
+            _work(5)
+            with measure_python_calls() as inner:
+                _work(5)
+            _work(20)
+        assert sys.getprofile() is before_profile
+        assert inner.calls > 0
+        assert outer.calls > inner.calls * 3, (outer, inner)
+
+        with pytest.raises(RuntimeError, match="cprofile-boom"):
+            with measure_python_calls():
+                raise RuntimeError("cprofile-boom")
+        assert sys.getprofile() is before_profile
+
+        # Confirm the restored cProfile instance keeps profiling subsequent calls.
+        _work(10)
+    finally:
+        profiler.disable()
+    assert profiler.getstats()
+
+
 def test_counting_window_python_calls_excludes_sqlite_progress_callbacks(root: Path) -> None:
     small, large = _sizes(root)
 
