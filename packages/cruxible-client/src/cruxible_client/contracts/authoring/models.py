@@ -875,6 +875,28 @@ def _replaced_citations(value: tuple[str, ...]) -> tuple[str, ...]:
     return value
 
 
+class AdditionalRebind(_StrictAuthoringModel):
+    """A second replacement in one revision, bound to its own predecessor citations."""
+
+    source: Annotated[
+        WorkingSelectionObservation
+        | SnapshotSelectionObservation
+        | ExistingCaptureCitationSource
+        | SelfSourceBody,
+        Field(discriminator="tag"),
+    ]
+    located_at: WorkingSelectionObservation | None = None
+    replaces_citations: tuple[str, ...] = Field(min_length=1)
+
+    _replaces = field_validator("replaces_citations")(_replaced_citations)
+
+    @model_validator(mode="after")
+    def _location(self) -> "AdditionalRebind":
+        if isinstance(self.source, SelfSourceBody) != (self.located_at is not None):
+            raise ValueError("only located own words bind a location in an additional rebind")
+        return self
+
+
 class ClaimDerivationBinding(_StrictAuthoringModel):
     """Backend-bound reducer and exact admitted inputs, never author-supplied hashes."""
 
@@ -924,6 +946,9 @@ class ClaimAuthoringPayload(_StrictAuthoringModel):
     #: revision drops, each replaced by the new source's citation; the statement
     #: is unchanged. Omitted unless set.
     replaces_citations: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
+    additional_rebinds: tuple[AdditionalRebind, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
     procedure_evidence: ClaimEvidenceReceipt | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -1020,6 +1045,14 @@ class ClaimAuthoringPayload(_StrictAuthoringModel):
             )
         if self.additional_sources and self.replaces_citations:
             raise ValueError("replaces_citations cannot be combined with additional_sources")
+        if self.additional_rebinds:
+            remaining = set(self.replaces_citations)
+            for binding in self.additional_rebinds:
+                if not remaining.issuperset(binding.replaces_citations):
+                    raise ValueError("each rebind must replace disjoint named citations")
+                remaining.difference_update(binding.replaces_citations)
+            if not remaining:
+                raise ValueError("the primary rebind must name its own citations")
         return self
 
     _rationale_line = field_validator("rationale")(claim_rationale)
@@ -3084,6 +3117,7 @@ __all__ = [
     "AUTHORING_SDK_CONTRACT_SNAPSHOT_DIGEST",
     "AUTHORING_SDK_VERSION",
     "AcceptanceCondition",
+    "AdditionalRebind",
     "AuthoringArtifactReference",
     "AuthoringCandidateReference",
     "AuthoringChangeSetMember",

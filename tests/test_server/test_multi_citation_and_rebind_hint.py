@@ -1012,14 +1012,15 @@ def test_bulk_rebind_observed_evidence(env: tuple[Cruxible, str, Path], selectio
     assert first_id is not None
     (citation,) = _claim_artifact(cx, instance_id, first_id).backing.citations
     path.write_text("# Policy\n\nRevised.\n", encoding="utf-8")
-    replacement = {
+    selections: dict[str, FileEvidence | SectionEvidence | SnapshotEvidence] = {
         "lines": FileEvidence.from_lines("policy.md", 3, 3),
         "whole": FileEvidence(file="policy.md", whole=True),
         "section": SectionEvidence(file="policy.md", section=("Policy",)),
         "snapshot": SnapshotEvidence(
             snapshot="policy.md", source_id="policy-slot", whole=True, replace=True
         ),
-    }[selection]
+    }
+    replacement = selections[selection]
     with cx.tx(because="Rebind the policy citation.") as tx:
         tx.rebind(from_capture=citation.capture_digest, cite=replacement)
     assert tx.receipt is not None and tx.receipt.claims_rebound == 1
@@ -1109,3 +1110,78 @@ def test_bulk_workspace_rebind_checks_source_and_explains_ambiguous_citation(
     assert ambiguous.value.error_code == "cruxible.write.citation_ambiguous"
     repair = ambiguous.value.repair_line or ""
     assert "same evidence" in repair and "citation=" in repair and "capture=" not in repair
+
+
+def test_tx_coalesces_only_disjoint_rebinds(
+    env: tuple[Cruxible, str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cruxible_client.contracts.get_reads import GetHistory
+    from cruxible_core.authoring import lowering
+
+    cx, instance_id, workspace = env
+    evidence = [FileEvidence.from_lines(name, 1, 1) for name in ("a.md", "b.md")]
+    for item in evidence:
+        (workspace / item.file).write_text(f"Old {item.file}\n", encoding="utf-8")
+    initial = cx.set(f"{KIND}/wi-1", "status", "ready", evidence=evidence, because="Two sources.")
+    handle = initial.changes[0].claim
+    assert handle is not None
+    original = _claim_artifact(cx, instance_id, handle)
+    old = {cit.citation_id for cit in original.backing.citations}
+    for item in evidence:
+        (workspace / item.file).write_text(f"Updated {item.file}\n", encoding="utf-8")
+    with pytest.raises(WriteRefusalError) as duplicate:
+        with cx.tx(because="Conflicting replacement.") as tx:
+            tx.rebind(handle, cite=evidence[0])
+            tx.rebind(handle, cite=evidence[0])
+    assert duplicate.value.error_code == "cruxible.write.claim_changed_twice"
+    with pytest.raises(WriteRefusalError) as mixed:
+        with cx.tx(because="Conflicting edit.") as tx:
+            tx.rebind(handle, cite=evidence[0])
+            tx.update_raw(KIND, "wi-1", status="blocked")
+    assert mixed.value.error_code == "cruxible.write.claim_changed_twice"
+    assert _claim_artifact(cx, instance_id, handle) == original
+
+    replaced = []
+    rebound_backing = lowering._rebound_backing  # noqa: SLF001
+
+    def observe(*args: Any, **kwargs: Any) -> Any:
+        replaced.append(set(kwargs["payload"].replaces_citations))
+        return rebound_backing(*args, **kwargs)
+
+    monkeypatch.setattr(lowering, "_rebound_backing", observe)
+    with cx.tx(because="Refresh both citations together.") as tx:
+        for item in evidence:
+            tx.rebind(handle, cite=item)
+    assert tx.receipt and tx.receipt.status == "accepted"
+    assert tx.receipt.claims_rebound == 1
+    assert replaced and all(ids == old for ids in replaced)
+    current = _claim_artifact(cx, instance_id, handle)
+    assert len(current.backing.citations) == 2
+    assert old.isdisjoint(cit.citation_id for cit in current.backing.citations)
+    history = cx.get(handle, detail="history").value
+    assert isinstance(history, GetHistory)
+    assert [rev.change for rev in history.revisions] == ["rebound", "stated"]
+
+
+def test_rebind_two_named_citations_of_one_file(env: tuple[Cruxible, str, Path]) -> None:
+    cx, instance_id, workspace = env
+    path = workspace / "spec.md"
+    path.write_text("First finding.\nSecond finding.\n", encoding="utf-8")
+    lines = [FileEvidence.from_lines(path.name, n, n) for n in (1, 2)]
+    result = cx.set(f"{KIND}/wi-1", "status", "ready", evidence=lines, because="Two findings.")
+    claim = result.changes[0].claim
+    assert claim is not None
+    original = _claim_artifact(cx, instance_id, claim)
+    path.write_text("Revised first.\nRevised second.\n", encoding="utf-8")
+    with pytest.raises(WriteRefusalError) as ambiguous:
+        with cx.tx(because="Ambiguous findings.") as tx:
+            for item in lines:
+                tx.rebind(claim, cite=item)
+    assert ambiguous.value.error_code == "cruxible.write.citation_ambiguous"
+    with cx.tx(because="Replace each named citation.") as tx:
+        for citation, item in zip(original.backing.citations, lines, strict=True):
+            tx.rebind(claim, citation=citation.citation_id, cite=item)
+    assert tx.receipt and tx.receipt.claims_rebound == 1
+    after = _claim_artifact(cx, instance_id, claim)
+    assert len(after.backing.citations) == 2
+    assert set(after.backing.capture_digests).isdisjoint(original.backing.capture_digests)

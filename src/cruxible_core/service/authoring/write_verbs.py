@@ -52,6 +52,7 @@ from cruxible_client.contracts.artifacts import (
     parse_artifact_identity,
 )
 from cruxible_client.contracts.authoring.models import (
+    AdditionalRebind,
     AuthoringChangeSetMember,
     AuthoringClaimStatement,
     AuthoringExistingClaimDisposition,
@@ -64,6 +65,7 @@ from cruxible_client.contracts.authoring.models import (
     ClaimDependencyDrafts,
     ClaimRetirementMember,
     ExistingCaptureCitationSource,
+    InheritedBackingSource,
     NoteAuthoringPayload,
     PreflightResult,
     SelfSourceBody,
@@ -5251,6 +5253,34 @@ class _Planner:
                 and isinstance(planned.member, ClaimAuthoringPayload)
                 and bool(planned.member.replaces_citations)
             )
+            if is_pure_rebind and (previous := rebind_planned.get(planned.revises or "")):
+                first = previous.member
+                current = planned.member
+                assert isinstance(first, ClaimAuthoringPayload)
+                assert isinstance(current, ClaimAuthoringPayload)
+                if set(first.replaces_citations).isdisjoint(current.replaces_citations):
+                    assert not isinstance(current.source, InheritedBackingSource)
+                    binding = AdditionalRebind(
+                        source=current.source,
+                        located_at=current.located_at,
+                        replaces_citations=current.replaces_citations,
+                    )
+                    previous.member = first.model_copy(
+                        update={
+                            "replaces_citations": tuple(
+                                sorted((*first.replaces_citations, *current.replaces_citations))
+                            ),
+                            "additional_rebinds": (*first.additional_rebinds, binding),
+                        }
+                    )
+                    # Keep a result per requested change. The first member owns the
+                    # slot pin and its verdict, so no fallback slot read is needed.
+                    planned.member = None
+                    planned.slot = None
+                    planned.pin = None
+                    planned.outcome["claim"] = planned.revises
+                    self._add_planned(planned)
+                    continue
             for claim in (planned.retires, planned.revises, *planned.retires_also):
                 if claim is None:
                     continue

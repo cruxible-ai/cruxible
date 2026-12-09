@@ -7,7 +7,7 @@ import heapq
 import json
 import sqlite3
 from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Literal, NoReturn, TypeAlias, TypeVar, cast
 
@@ -2756,48 +2756,25 @@ def _lower_claim(
             located_install=located_install,
         )
 
-    primary = _lower_one_source(
-        payload.source,
-        source_role=payload.citation_role,
-        offending_prefix="source",
-        located_at=payload.located_at,
-    )
-    extra_lowered = [
-        _lower_one_source(
-            extra_source,
-            source_role="evidence",
-            offending_prefix=f"additional_sources[{extra_index}]",
-            located_at=None,
-        )
-        for extra_index, extra_source in enumerate(payload.additional_sources)
+    # Keep each replacement bound to the citations the writer selected, even
+    # when several selections share a CaptureContract.
+    primary_replaces = set(payload.replaces_citations)
+    for binding in payload.additional_rebinds:
+        primary_replaces.difference_update(binding.replaces_citations)
+    sources = [
+        (payload.source, payload.citation_role, "source", payload.located_at, primary_replaces)
     ]
-
-    # Located own words are judged where they stand: the observation's page
-    # (handed over when it declares a block) and the one Capture's location.
-    _refuse_citation_into_projection_window(
-        instance,
-        payload=(
-            payload
-            if payload.located_at is None
-            else payload.model_copy(update={"source": payload.located_at})
-        ),
-        envelope=primary.envelope,
-        memo=(
-            captures.recall_verified(payload.source.capture_digest)
-            if isinstance(payload.source, ExistingCaptureCitationSource)
-            else None
-        ),
-    )
-    for extra_item in extra_lowered:
-        _refuse_citation_into_projection_window(
-            instance,
-            payload=payload.model_copy(update={"source": extra_item.source, "located_at": None}),
-            envelope=extra_item.envelope,
-            memo=(
-                captures.recall_verified(extra_item.source.capture_digest)
-                if isinstance(extra_item.source, ExistingCaptureCitationSource)
-                else None
-            ),
+    for index, extra in enumerate(payload.additional_sources):
+        sources.append((extra, "evidence", f"additional_sources[{index}]", None, set()))
+    for index, binding in enumerate(payload.additional_rebinds):
+        sources.append(
+            (
+                binding.source,
+                None if isinstance(binding.source, SelfSourceBody) else "evidence",
+                f"additional_rebinds[{index}].source",
+                binding.located_at,
+                set(binding.replaces_citations),
+            )
         )
 
     identity = (
@@ -2805,16 +2782,6 @@ def _lower_claim(
         if predecessor is not None
         else ArtifactIdentity(kind="Claim", name=claim_id)
     )
-    citation = build_claim_citation(
-        identity,
-        capture_digest=primary.capture_digest,
-        role=primary.citation_role,
-        origin=primary.citation_origin,
-    )
-    capture_digest_value = primary.capture_digest
-    capture_envelope = primary.envelope
-    install_contract = primary.install_contract
-    located_install = primary.located_install
     # Under `replace` a revision that changes what it states carries exactly
     # the evidence it cites now; one that states the same thing again, and every
     # revision under `accumulate`, keeps everything its predecessors cited.
@@ -2839,112 +2806,117 @@ def _lower_claim(
         predecessor=predecessor if inherited is not None else None,
         citations=predecessor_citations,
     )
-    matched_kept: ClaimCitation | None = None
     if rebound is not None:
         predecessor_citations = rebound.kept
-        matched_kept = _matching_kept_citation(
-            instance,
-            payload=payload,
-            citation=citation,
-            capture_envelope_value=capture_envelope,
-            kept=rebound.kept,
-        )
-        if matched_kept is not None:
-            if not admits_revision_76(base.compiler):
-                _refuse(
-                    "cruxible.authoring.rebind_requires_compiler_upgrade",
-                    "replaces_citations",
-                    "Re-binding onto an already-held citation requires compiler revision 76; "
-                    "this instance is on an earlier revision.",
-                    repair_kind="upgrade_compiler",
-                    repair_description=(
-                        "Back up the instance, then run `cruxible compiler upgrade`."
-                    ),
-                )
+    dropped_by_id = {} if rebound is None else {item.citation_id: item for item in rebound.dropped}
 
-            def _resolve_rebind_contract(digest: str) -> AcceptedCaptureContract | None:
-                try:
-                    return _capture_contract_at_base(
-                        instance,
-                        base=base,
-                        base_tree=candidate_base_tree,
-                        contract_digest=digest,
-                        staged_paths=dependency_paths,
-                    )
-                except AuthoringLoweringError:
-                    return None
-
-            assert predecessor is not None
-            if not _rebind_replaces(
-                rebound.dropped,
-                (matched_kept,),
-                predecessor.backing.citations,
-                store=instance.body_store(),
-                capture_contracts={},
-                historical_capture_contract=_resolve_rebind_contract,
-                claim_id=identity.name,
-                allow_held=True,
-            ):
-                _refuse(
-                    "cruxible.claim.rebind_unmatched",
-                    "replaces_citations",
-                    _describe_rebind_mismatch(
-                        rebound.dropped,
-                        (matched_kept,),
-                        predecessor.backing.citations,
-                        store=instance.body_store(),
-                        capture_contracts={},
-                        historical_capture_contract=_resolve_rebind_contract,
-                        claim_id=identity.name,
-                        allow_held=True,
-                    ),
-                    repair_kind="replace_evidence",
-                    repair_description=(
-                        "Re-bind onto evidence with the same role, origin, and CaptureContract "
-                        "(the same file, snapshot source, or Capture contract). To switch between "
-                        "a workspace file and a snapshot (or another source), use "
-                        "tx.update(..., cite=...) or set/add on the new evidence, or retire the "
-                        "Claim."
-                    ),
-                )
-            citation = matched_kept
-            capture_digest_value = matched_kept.capture_digest
-            capture_envelope = _read_existing_capture(
-                instance.body_store(), matched_kept.capture_digest
+    def _resolve_rebind_contract(digest: str) -> AcceptedCaptureContract | None:
+        try:
+            return _capture_contract_at_base(
+                instance,
+                base=base,
+                base_tree=candidate_base_tree,
+                contract_digest=digest,
+                staged_paths=dependency_paths,
             )
-            install_contract = False
-            located_install = False
+        except AuthoringLoweringError:
+            return None
 
-    primary_final = _LoweredClaimSource(
-        source=primary.source,
-        capture_digest=capture_digest_value,
-        envelope=capture_envelope,
-        contract=primary.contract,
-        install_contract=install_contract,
-        accepted_contract=primary.accepted_contract,
-        accepted_producer_digests=primary.accepted_producer_digests,
-        citation_role=primary.citation_role,
-        citation_origin=primary.citation_origin,
-        offending_prefix=primary.offending_prefix,
-        located_path=primary.located_path,
-        located_contract=primary.located_contract,
-        located_install=located_install,
-    )
-    all_entries: list[tuple[_LoweredClaimSource, ClaimCitation]] = [(primary_final, citation)]
-    for extra_item in extra_lowered:
-        extra_citation = build_claim_citation(
-            identity,
-            capture_digest=extra_item.capture_digest,
-            role=extra_item.citation_role,
-            origin=extra_item.citation_origin,
+    all_entries: list[tuple[_LoweredClaimSource, ClaimCitation]] = []
+    reused: set[str] = set()
+    for source, role, prefix, location, replaces in sources:
+        entry = _lower_one_source(
+            source, source_role=role, offending_prefix=prefix, located_at=location
         )
-        all_entries.append((extra_item, extra_citation))
-
+        source_payload = payload.model_copy(update={"source": source, "located_at": location})
+        _refuse_citation_into_projection_window(
+            instance,
+            payload=source_payload
+            if location is None
+            else source_payload.model_copy(update={"source": location}),
+            envelope=entry.envelope,
+            memo=captures.recall_verified(source.capture_digest)
+            if isinstance(source, ExistingCaptureCitationSource)
+            else None,
+        )
+        cit = build_claim_citation(
+            identity,
+            capture_digest=entry.capture_digest,
+            role=entry.citation_role,
+            origin=entry.citation_origin,
+        )
+        if rebound is not None:
+            matched = _matching_kept_citation(
+                instance,
+                payload=source_payload,
+                citation=cit,
+                capture_envelope_value=entry.envelope,
+                kept=rebound.kept,
+            )
+            if matched is not None:
+                if not admits_revision_76(base.compiler):
+                    _refuse(
+                        "cruxible.authoring.rebind_requires_compiler_upgrade",
+                        "replaces_citations",
+                        "Re-binding onto an already-held citation requires compiler revision 76; "
+                        "this instance is on an earlier revision.",
+                        repair_kind="upgrade_compiler",
+                        repair_description="Back up, then run `cruxible compiler upgrade`.",
+                    )
+                cit = matched
+                reused.add(cit.citation_id)
+                entry = replace(
+                    entry,
+                    capture_digest=matched.capture_digest,
+                    envelope=_read_existing_capture(instance.body_store(), matched.capture_digest),
+                    install_contract=False,
+                    located_install=False,
+                )
+            if matched is not None or payload.additional_rebinds:
+                assert predecessor is not None
+                dropped = tuple(
+                    dropped_by_id[key] for key in sorted(replaces) if key != cit.citation_id
+                )
+                if dropped and not _rebind_replaces(
+                    dropped,
+                    (cit,),
+                    original_predecessor_citations,
+                    store=instance.body_store(),
+                    capture_contracts={},
+                    historical_capture_contract=_resolve_rebind_contract,
+                    claim_id=identity.name,
+                    allow_held=admits_revision_76(base.compiler),
+                ):
+                    _refuse(
+                        "cruxible.claim.rebind_unmatched",
+                        "replaces_citations",
+                        _describe_rebind_mismatch(
+                            dropped,
+                            (cit,),
+                            original_predecessor_citations,
+                            store=instance.body_store(),
+                            capture_contracts={},
+                            historical_capture_contract=_resolve_rebind_contract,
+                            claim_id=identity.name,
+                            allow_held=admits_revision_76(base.compiler),
+                        ),
+                        repair_kind="replace_evidence",
+                        repair_description=(
+                            "Re-bind onto evidence with the same role, origin, and CaptureContract "
+                            "(the same file, snapshot source, or Capture contract). To switch "
+                            "between sources, use tx.update(..., cite=...) or set/add on the "
+                            "new evidence, or retire the Claim."
+                        ),
+                    )
+        all_entries.append((entry, cit))
+    primary, citation = all_entries[0]
+    capture_digest_value = primary.capture_digest
+    capture_envelope = primary.envelope
     # Deduplicate identical associations within one multi-citation write, and on a
     # same-statement restatement omit entries already held on the predecessor when
     # at least one new citation is being added.
     effective_entries = all_entries
-    if len(all_entries) > 1:
+    if len(all_entries) > 1 and rebound is None:
         seen_assocs: set[tuple[str, str, str, str]] = set()
         deduped: list[tuple[_LoweredClaimSource, ClaimCitation]] = []
         for entry, cit in all_entries:
@@ -2958,7 +2930,7 @@ def _lower_claim(
                 seen_assocs.add(assoc)
                 deduped.append((entry, cit))
         effective_entries = deduped
-        if inherited is not None and rebound is None:
+        if inherited is not None:
             held_assocs = _cited_associations(instance, original_predecessor_citations)
             fresh_entries = [
                 (entry, cit)
@@ -3152,12 +3124,12 @@ def _lower_claim(
     # When re-binding onto a citation the Claim already holds (``matched_kept``),
     # no new Capture is being admitted onto the Claim; the Claim acceptance law
     # still evaluates the surviving backing against the ClaimType.
-    for entry, _cit in all_entries:
+    for entry, entry_citation in all_entries:
         if (
             isinstance(entry.source, ExistingCaptureCitationSource)
             and entry.citation_role == "evidence"
             and not subject_creation_key
-            and matched_kept is None
+            and entry_citation.citation_id not in reused
         ):
             assert entry.accepted_contract is not None
             admissions = evaluate_capture_evidence_admissions(
@@ -3248,7 +3220,7 @@ def _lower_claim(
     # A disposition that takes no stance (not_tested: the other slot Claims a
     # many-valued restatement keeps) changes nothing about the Claim restated.
     rebind_drops_citation = rebound is not None and any(
-        item.citation_id != citation.citation_id for item in rebound.dropped
+        item not in final.backing.citations for item in rebound.dropped
     )
     same_statement = (
         predecessor is not None
@@ -4342,7 +4314,7 @@ def _render_line_member(
             "Line secret bindings need compiler revision 75 (provider-credentials); "
             "this instance is on an earlier revision.",
             repair_kind="upgrade_compiler",
-            repair_description="Back up the instance, then run `cruxible compiler upgrade`.",
+            repair_description="Back up, then run `cruxible compiler upgrade`.",
         )
     caps = procedure.definition.hard_caps
     budgets = (
@@ -7483,7 +7455,7 @@ def _stage_change_set_member(
                 "Governed source registrations require compiler revision 76; this instance is "
                 "on an earlier revision.",
                 repair_kind="upgrade_compiler",
-                repair_description="Back up the instance, then run `cruxible compiler upgrade`.",
+                repair_description="Back up, then run `cruxible compiler upgrade`.",
             )
         source_member_path, content, digest = render_source_member(
             member, tree=staged_tree, bodies=instance.body_store()

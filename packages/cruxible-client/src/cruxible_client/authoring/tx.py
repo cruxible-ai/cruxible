@@ -1849,8 +1849,8 @@ class Tx:
             1 for ch in outcome.changes if ch.op in ("set", "add") and not ch.already_live
         )
         claims_retired = sum(1 for ch in outcome.changes if ch.op == "retire")
-        claims_rebound = sum(
-            1 for ch in outcome.changes if ch.op == "rebind" and not ch.already_live
+        claims_rebound = len(
+            {ch.revises for ch in outcome.changes if ch.op == "rebind" and not ch.already_live}
         )
         claims_repinned = sum(
             1 for ch in outcome.changes if ch.op == "repin" and not ch.already_live
