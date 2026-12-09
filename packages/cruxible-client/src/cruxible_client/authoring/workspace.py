@@ -1718,6 +1718,23 @@ def next_unobserved_reasons(domains: Sequence[str], workspace_root: Path) -> lis
     return reasons
 
 
+def _has_v1_sources_catalog(root: Path) -> bool:
+    candidates = (
+        workspace_path(root, "files.yaml"),
+        root / "files.yaml",
+    )
+    existing = tuple(path for path in candidates if path.is_file())
+    if len(existing) != 1 or not existing[0].resolve().is_relative_to(root):
+        return False
+    import yaml
+
+    try:
+        raw_cat = yaml.safe_load(read_regular_file(existing[0]))
+    except (OSError, ValueError, yaml.YAMLError):
+        return False
+    return isinstance(raw_cat, dict) and raw_cat.get("format") == "cruxible-sources-v1"
+
+
 def observe_next_workspace(
     workspace: str | Path,
     *,
@@ -1782,17 +1799,7 @@ def observe_next_workspace(
     except (OSError, ValueError, CruxibleError):
         _observe_presentation_policy(observation, root, known_source_ids=())
         return observation
-    is_v1_sources_file = False
-    if skip_uncited_v1_sources and len(existing) == 1:
-        import yaml
-
-        try:
-            raw_cat = yaml.safe_load(read_regular_file(existing[0]))
-            is_v1_sources_file = (
-                isinstance(raw_cat, dict) and raw_cat.get("format") == "cruxible-sources-v1"
-            )
-        except (OSError, ValueError, yaml.YAMLError):
-            is_v1_sources_file = False
+    is_v1_sources_file = skip_uncited_v1_sources and _has_v1_sources_catalog(root)
     _observe_presentation_policy(
         observation,
         root,
@@ -1803,11 +1810,6 @@ def observe_next_workspace(
     missing: list[dict[str, str | None]] = []
     for entry in sources.file_entries:
         if only_set is not None and entry.name not in only_set:
-            continue
-        if is_v1_sources_file and entry.document_id is None and only_set is None:
-            # Governed `cruxible-sources-v1` views list all workspace sources; when a
-            # live daemon is queried via `cited_only=True`, skip uncited evidence-only
-            # entries so idle `next` reads zero uncited workspace files.
             continue
         try:
             path = sources.path_for_file(entry.name)
@@ -1824,6 +1826,11 @@ def observe_next_workspace(
                     "locator": entry.locator,
                 }
             )
+            continue
+        if is_v1_sources_file and entry.document_id is None and only_set is None:
+            # Governed `cruxible-sources-v1` views list all workspace sources; when a
+            # live daemon is queried via `cited_only=True`, skip reading/hashing
+            # uncited evidence-only entries so idle `next` reads zero uncited files.
             continue
         try:
             content = read_projection_source(path)
@@ -2341,6 +2348,7 @@ def observe_next_workspace_with_coverage(
     governed_resolved_ids: set[str] = set()
     has_governed_workspace = False
     client_supports_sources = False
+    source_listing_failed = False
     if valid_workspace and hasattr(client, "list_sources"):
         client_supports_sources = True
         governed: dict[str, SourceRegistration] = {}
@@ -2408,6 +2416,7 @@ def observe_next_workspace_with_coverage(
         except Exception:  # noqa: BLE001 - fake/offline coverage clients fall back gracefully
             governed = {}
             client_supports_sources = False
+            source_listing_failed = True
         if governed:
             has_governed_workspace = True
             governed_resolved_ids.update(governed)
@@ -2482,6 +2491,77 @@ def observe_next_workspace_with_coverage(
                 if fallback_entries:
                     base["source_observations"] = fallback_entries
 
+    # If governed source enumeration failed or is unavailable and this is an unscoped
+    # observation over a `cruxible-sources-v1` catalog, recover local catalog entries
+    # that the first pass may have skipped with `skip_uncited_v1_sources=True`.
+    if (
+        only_set is None
+        and valid_workspace
+        and not client_supports_sources
+        and _has_v1_sources_catalog(root)
+    ):
+        fallback_v1 = observe_next_workspace(workspace, skip_uncited_v1_sources=False)
+        fallback_sources = fallback_v1.get("source_observations")
+        if isinstance(fallback_sources, list) and fallback_sources:
+            existing_raw = base.get("source_observations")
+            merged_sources: list[dict[str, object]] = (
+                [dict(item) for item in existing_raw if isinstance(item, Mapping)]
+                if isinstance(existing_raw, list)
+                else []
+            )
+            merged_ids = {
+                str(item["source_id"])
+                for item in merged_sources
+                if isinstance(item.get("source_id"), str)
+            }
+            for item in fallback_sources:
+                if (
+                    isinstance(item, Mapping)
+                    and isinstance(item.get("source_id"), str)
+                    and item["source_id"] not in merged_ids
+                ):
+                    merged_sources.append(dict(item))
+                    merged_ids.add(item["source_id"])
+            merged_sources.sort(key=lambda item: str(item.get("source_id", "")).encode("utf-8"))
+            base["source_observations"] = merged_sources
+        fallback_missing = fallback_v1.get("missing_bindings")
+        if isinstance(fallback_missing, list) and fallback_missing:
+            existing_missing = base.get("missing_bindings")
+            merged_missing: list[dict[str, Any]] = (
+                [dict(item) for item in existing_missing if isinstance(item, Mapping)]
+                if isinstance(existing_missing, list)
+                else []
+            )
+            missing_ids = {
+                str(item["source_id"])
+                for item in merged_missing
+                if isinstance(item.get("source_id"), str)
+            }
+            for item in fallback_missing:
+                if (
+                    isinstance(item, Mapping)
+                    and isinstance(item.get("source_id"), str)
+                    and item["source_id"] not in missing_ids
+                ):
+                    merged_missing.append(dict(item))
+                    missing_ids.add(item["source_id"])
+            merged_missing.sort(key=lambda item: str(item.get("source_id", "")).encode("utf-8"))
+            base["missing_bindings"] = merged_missing
+
+    if only_set is not None and isinstance(base.get("missing_bindings"), list):
+        filtered_missing = [
+            dict(item)
+            for item in cast(list[object], base["missing_bindings"])
+            if isinstance(item, Mapping)
+            and isinstance(item.get("source_id"), str)
+            and item["source_id"] in only_set
+        ]
+        if filtered_missing:
+            filtered_missing.sort(key=lambda item: str(item.get("source_id", "")).encode("utf-8"))
+            base["missing_bindings"] = filtered_missing
+        else:
+            base.pop("missing_bindings", None)
+
     entries_raw = base.get("source_observations")
     entries_list: list[dict[str, object]] = (
         [
@@ -2518,10 +2598,13 @@ def observe_next_workspace_with_coverage(
                 }
             )
             seen_ids.add(source_id)
+    if has_governed_workspace or (only_set is not None and isinstance(entries_raw, list)):
         entries_list.sort(key=lambda item: str(item.get("source_id", "")).encode("utf-8"))
         base["source_observations"] = entries_list
 
-    if valid_workspace and (
+    if source_listing_failed:
+        base.pop("observed_roots", None)
+    elif valid_workspace and (
         has_governed_workspace or client_supports_sources or isinstance(entries_raw, list)
     ):
         base["observed_roots"] = list(observed_roots)

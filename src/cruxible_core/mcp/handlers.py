@@ -2431,7 +2431,6 @@ def handle_playbill_next(
     # The workspace observation is optional: a root that is no workspace is observed
     # as no workspace rather than refusing the queue.
     workspace = mcp_workspace_root(guard=False)
-    observation = observe_next_workspace(workspace, skip_uncited_v1_sources=True)
     # Rows render as MCP tool calls, and a row whose repair is a tool this
     # session does not advertise keeps its place with the repair withheld and
     # `repair_requires` naming the tool and profile it needs.
@@ -2440,6 +2439,10 @@ def handle_playbill_next(
     tools = tuple(sorted(session_tool_names()))
 
     def remote(client: CruxibleClient) -> contracts.NextResult:
+        observation = observe_next_workspace(
+            workspace,
+            skip_uncited_v1_sources=hasattr(client, "list_sources"),
+        )
         observed, coordinate = observe_next_workspace_with_coverage(
             client,
             instance_id,

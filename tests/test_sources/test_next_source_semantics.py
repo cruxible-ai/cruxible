@@ -1119,3 +1119,167 @@ def test_repin_and_workspace_helper_honor_observed_source_ids(tmp_path: Path) ->
         },
     )
     assert "observed_source_ids" not in unscoped_dict
+
+    # Finding 5a: scoped single-citation Claim with no observed_roots or source_observations
+    # must report unobserved (matching `next`), never invent `workspace_citation_gone`.
+    no_roots_obs = NextWorkspaceObservation(observed_source_ids=("ws-b",)).model_dump(mode="json")
+    planner_no_roots = _RepinPlanner(
+        instance,
+        head=head,
+        read_at=head,
+        evaluation_time=_EVAL_TIME,
+        request=RepinRequest(
+            all_stale=True,
+            because="check missing observed_roots does not invent gone",
+            workspace_observation=no_roots_obs,
+        ),
+    )
+    assert planner_no_roots._citation_drift_reason(claim_b) == "workspace_citation_unobserved"  # noqa: SLF001
+
+    # Finding 5b: two-citation Claim citing in-scope ws-a (absent under observed root) and
+    # out-of-scope ws-b must report `workspace_citation_gone`, not hide it as `unobserved`.
+    dual_outcome = service_playbill_write(
+        instance,
+        request=WriteRequest(
+            changes=(
+                SetChange(
+                    subject=f"{KIND}/rdual",
+                    field="title",
+                    value="Dual",
+                    evidence=(_whole_file_obs("ws-a", ws_a), _whole_file_obs("ws-b", ws_b)),
+                ),
+            ),
+            because="seed two-citation claim for repin scope precedence",
+        ),
+        caller=_caller(keys),
+    )
+    assert dual_outcome.status == "accepted", dual_outcome
+    dual_head = instance.accepted_coordinate()
+    dual_tree = instance.tree_at(dual_head.git_oid)
+    claim_dual = next(
+        parse_claim(raw, path=path)
+        for path, raw in sorted(dual_tree.items())
+        if path.startswith("claims/")
+        and parse_claim(raw, path=path).statement.subject.artifact_path.endswith("/rdual.json")
+        and parse_claim(raw, path=path).statement.predicate == f"{KIND}.title"
+    )
+    dual_gone_obs = NextWorkspaceObservation(
+        source_observations=(),
+        observed_roots=("default",),
+        observed_source_ids=("ws-a",),
+    ).model_dump(mode="json")
+    planner_dual_gone = _RepinPlanner(
+        instance,
+        head=dual_head,
+        read_at=dual_head,
+        evaluation_time=_EVAL_TIME,
+        request=RepinRequest(
+            all_stale=True,
+            because="in-scope gone overrides out-of-scope missing",
+            workspace_observation=dual_gone_obs,
+        ),
+    )
+    assert planner_dual_gone._citation_drift_reason(claim_dual) == "workspace_citation_gone"  # noqa: SLF001
+
+    # When in-scope ws-a is present and clean, out-of-scope ws-b is still collected as unobserved.
+    dual_clean_a_obs = NextWorkspaceObservation(
+        source_observations=(_source_observation("ws-a", ws_a),),
+        observed_roots=("default",),
+        observed_source_ids=("ws-a",),
+    ).model_dump(mode="json")
+    planner_dual_missing = _RepinPlanner(
+        instance,
+        head=dual_head,
+        read_at=dual_head,
+        evaluation_time=_EVAL_TIME,
+        request=RepinRequest(
+            all_stale=True,
+            because="collect out-of-scope source after in-scope passes",
+            workspace_observation=dual_clean_a_obs,
+        ),
+    )
+    assert (
+        planner_dual_missing._citation_drift_reason(claim_dual) == "workspace_citation_unobserved"
+    )  # noqa: SLF001
+    assert "ws-b" in planner_dual_missing._required_workspace_sources  # noqa: SLF001
+
+    # Finding 3: SDK observe_next_workspace_with_coverage must never read or send bytes outside
+    # only_source_ids even on fallback when governed listing fails or is unavailable.
+    import yaml
+
+    ws_filter = tmp_path / "ws_filter"
+    (ws_filter / "docs").mkdir(parents=True)
+    (ws_filter / ".cruxible").mkdir(parents=True)
+    (ws_filter / "docs" / "a.md").write_bytes(ws_a)
+    (ws_filter / "docs" / "b.md").write_bytes(ws_b)
+    (ws_filter / ".cruxible" / "files.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "format": "cruxible-sources-v1",
+                "sources": {
+                    "ws-a": {"class": "workspace", "path": "docs/a.md"},
+                    "ws-b": {"class": "workspace", "path": "docs/b.md"},
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    sent_sources: list[str] = []
+
+    class RecordingFallbackClient:
+        def list_sources(self, *args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("governed listing unavailable")
+
+        def resolve_coverage(self, _instance_id: str, **kwargs: Any) -> Any:
+            from cruxible_core.coverage.adapter import WorkingSourceObservation
+            from cruxible_core.service.discovery.coverage import service_resolve_playbill_coverage
+
+            sent_sources.extend(str(item["source"]["identity"]) for item in kwargs["observations"])
+            obs = [WorkingSourceObservation.model_validate(item) for item in kwargs["observations"]]
+            res = service_resolve_playbill_coverage(
+                instance,
+                instance_id="inst_dummy",
+                observations=obs,
+                only_observed_sources=bool(kwargs.get("only_observed_sources", False)),
+            )
+            return SimpleNamespace(
+                coordinate=res.at,
+                result=res.model_dump(mode="json"),
+                observation_receipt=None,
+            )
+
+    pre_obs: dict[str, object] = {
+        "tag": "playbill-next-workspace-observation-v1",
+        "floor_status": "not_configured",
+        "installed_coordinate": None,
+        "drift_observations": None,
+        "source_observations": [
+            {"source_id": "ws-a", "observed_source_digest": _sha256(ws_a)},
+            {"source_id": "ws-b", "observed_source_digest": _sha256(ws_b)},
+        ],
+        "missing_bindings": [
+            {
+                "tag": "playbill-next-missing-binding-v1",
+                "source_id": "ws-b",
+                "document_id": None,
+                "locator": "docs/b.md",
+            }
+        ],
+    }
+    filtered_obs, _ = observe_next_workspace_with_coverage(
+        RecordingFallbackClient(),  # type: ignore[arg-type]
+        "inst_dummy",
+        ws_filter,
+        observation=pre_obs,
+        only_source_ids=("ws-a",),
+    )
+    assert sent_sources == ["ws-a"], sent_sources
+    assert filtered_obs["observed_source_ids"] == ["ws-a"]
+    assert "observed_roots" not in filtered_obs
+    assert "missing_bindings" not in filtered_obs
+    validated_filtered = NextWorkspaceObservation.model_validate(filtered_obs)
+    assert validated_filtered.observed_source_ids == ("ws-a",)
+    assert validated_filtered.source_observations is None or all(
+        src.source_id == "ws-a" for src in validated_filtered.source_observations
+    )
