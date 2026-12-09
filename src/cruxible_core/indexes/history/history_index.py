@@ -47,7 +47,7 @@ from cruxible_core.indexes.acquisition import (
     WorkingDatabaseChangedError,
     open_working_snapshot,
 )
-from cruxible_core.indexes.sql_batch import insert_rows
+from cruxible_core.indexes.sql_batch import execute_values, insert_rows
 from cruxible_core.ledger.recovery import RecoveredInstanceState
 from cruxible_core.proposals.settlement import (
     ChangeSetRecord,
@@ -123,7 +123,6 @@ def _index_revision_counts(
     connection: sqlite3.Connection, sequence: int, members: Sequence[CandidateMemberLawEvidence]
 ) -> Callable[[str, str], int]:
     """Extend the cumulative count for each changed path, including deletes and re-evaluations."""
-    counts: dict[str, int] = {}
     digests: dict[str, set[str | None]] = {}
 
     def prior_count(path: str) -> int:
@@ -134,9 +133,17 @@ def _index_revision_counts(
         ).fetchone()
         return int(prior[0]) if prior else 0
 
+    counts = dict(
+        execute_values(
+            connection,
+            "WITH changed(path,seq) AS (VALUES {}) SELECT changed.path,"
+            "COALESCE((SELECT member_count FROM member_revision_counts "
+            "WHERE path=changed.path AND sequence<changed.seq ORDER BY sequence DESC LIMIT 1),0) "
+            "FROM changed",
+            [(path, sequence) for path in dict.fromkeys(member.path for member in members)],
+        )
+    )
     for member in members:
-        if member.path not in counts:
-            counts[member.path] = prior_count(member.path)
         counts[member.path] += 1
         digests.setdefault(member.path, set()).add(member.candidate_artifact_digest)
     expected = sorted(counts.items())
@@ -148,9 +155,10 @@ def _index_revision_counts(
         ).fetchall()
     ):
         connection.execute("DELETE FROM member_revision_counts WHERE sequence=?", (sequence,))
-        connection.executemany(
-            "INSERT INTO member_revision_counts VALUES (?,?,?)",
-            ((sequence, path, count) for path, count in expected),
+        insert_rows(
+            connection,
+            "member_revision_counts",
+            [(sequence, path, count) for path, count in expected],
         )
 
     def revision(path: str, digest: str) -> int:
