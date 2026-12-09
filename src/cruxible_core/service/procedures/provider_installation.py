@@ -59,6 +59,7 @@ from cruxible_core.derived.derived_state import fork_tree
 from cruxible_core.errors import ConfigError, ProviderLaneRefusedError, RequestRefusedError
 from cruxible_core.indexes.projection import AcceptedProjectionCoordinate
 from cruxible_core.proposals.proposals import AuthenticatedActor, ProposalAdmissionRequest
+from cruxible_core.providers.file_reuse import forget_provider_files, share_provider_files
 from cruxible_core.providers.package_index import (
     DEFAULT_PROVIDER_INDEX_URLS,
     IndexRelease,
@@ -1220,6 +1221,7 @@ def _prepare_installation(
                 and _repository_fingerprint(operator, request.package) != source
             ):
                 raise ConfigError("provider checkout changed during build; retry installation")
+
             prepared = prepare_provider_package(
                 wheel=wheel,
                 lock_path=lock_path,
@@ -1232,6 +1234,18 @@ def _prepare_installation(
                 else _index_urls(operator),
                 offline=request.offline,
                 env_pins=env_pins,
+            )
+
+            def custody_files() -> Iterator[tuple[Path, str]]:
+                for path in (wheel, lock_path, *dependencies):
+                    with path.open("rb") as handle:
+                        yield (
+                            path.relative_to(custody),
+                            hashlib.file_digest(handle, "sha256").hexdigest(),
+                        )
+
+            share_provider_files(
+                cache_root, staging=custody, published=custody, files=custody_files()
             )
         document, provider, deployment = prepared.document, prepared.provider, prepared.deployment
         shared_runtime_dir = operator.state_root / "provider-environments" / "runtimes"
@@ -2199,6 +2213,9 @@ def service_gc_provider_custody(
             unprepared_grace_seconds=unprepared_grace_seconds,
         )
     )
+
+    for removed in removed_installs:
+        forget_provider_files(operator.state_root / "provider-environments", removed / "wheels")
 
     env_candidates: Collection[str] | None = candidate_lock_hashes
     if candidate_lock_hashes is not None:

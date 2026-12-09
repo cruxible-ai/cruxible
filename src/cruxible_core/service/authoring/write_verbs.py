@@ -93,10 +93,14 @@ from cruxible_client.contracts.captures import (
     FOREIGN_SOURCE_COORDINATE_TYPE,
     SNAPSHOT_SOURCE_CONTRACT_PREFIX,
     SNAPSHOT_SOURCE_COORDINATE_TYPE,
+    SNAPSHOT_SOURCE_SELECTOR_TYPE,
+    capture_contract_digest,
+    capture_contract_path,
     classify_capture_reuse,
     coordinator_location_valid,
     foreign_source_capture_contract,
     observed_content,
+    parse_capture_contract,
     snapshot_source_capture_contract,
 )
 from cruxible_client.contracts.claim_handles import (
@@ -157,6 +161,7 @@ from cruxible_client.contracts.shapes import (
 )
 from cruxible_client.contracts.snapshot_selectors import (
     SnapshotSelectionError,
+    retained_snapshot_selector,
     select_snapshot_observation,
 )
 from cruxible_client.contracts.source_references import ExternalSourceReference
@@ -3011,6 +3016,93 @@ class _Planner:
                 field_path=field_path,
             ) from exc
 
+    def _recite_named_snapshots(
+        self,
+        revises: str,
+        evidence_items: tuple[SnapshotEvidence, ...],
+        sources: tuple[Any, ...],
+    ) -> tuple[Any, ...]:
+        """A citation by registered name can point at a matching live Claim's original Capture.
+
+        An explicit observation still records its own receipt. Resolve every named selector
+        against the current registered body before trying reuse, and keep the normal existing-
+        Capture verification and Claim admission path for a hit.
+        """
+        path = claim_path(revises)
+        raw = self.instance.blob_at(self.head.git_oid, path)
+        if raw is None:
+            return sources
+        claim = parse_claim(raw, path=path)
+        if claim.lifecycle.state != "live":
+            return sources
+        store = self.instance.body_store()
+        held: dict[tuple[str, str, str, str, str], str] = {}
+        for citation in claim.backing.citations:
+            if citation.role != "evidence" or citation.origin != "independent":
+                continue
+            try:
+                envelope = capture_envelope(
+                    store, citation.capture_digest, access=_VALUE_READ_ACCESS
+                )
+            except (CruxibleError, ValueError):
+                continue
+            ref = envelope.source
+            if (
+                isinstance(ref, ExternalSourceReference)
+                and ref.coordinate_type == SNAPSHOT_SOURCE_COORDINATE_TYPE
+                and ref.selector_type == SNAPSHOT_SOURCE_SELECTOR_TYPE
+                and isinstance(ref.selector, Mapping)
+                and ref.selector.get("claim_id") == revises
+            ):
+                key = (
+                    ref.source_identity,
+                    canonical_json(ref.coordinate),
+                    canonical_json(ref.selector),
+                    envelope.commitment.digest,
+                    envelope.capture_contract_digest,
+                )
+                held.setdefault(key, citation.capture_digest)
+
+        snapshots = iter(evidence_items)
+        result = list(sources)
+        for position, source in enumerate(sources):
+            if not isinstance(source, SnapshotSelectionObservation):
+                continue
+            if next(snapshots).observation is not None:
+                continue
+            builtin = snapshot_source_capture_contract(source.source_id)
+            contract_path = capture_contract_path(builtin.identity.name)
+            raw = self.instance.blob_at(self.head.git_oid, contract_path)
+            if raw is None:
+                continue
+            head = parse_capture_contract(raw, path=contract_path)
+            if head.lifecycle.state != "live" or head.artifact_format != builtin.artifact_format:
+                continue
+            key = (
+                source.source_id,
+                canonical_json(
+                    {
+                        "source_byte_length": source.source_byte_length,
+                        "source_content_digest": source.source_content_digest,
+                    }
+                ),
+                canonical_json(
+                    {
+                        "claim_id": revises,
+                        "snapshot_selection": retained_snapshot_selector(
+                            source.selector.model_dump(mode="json"),
+                            selected_bytes_digest=source.selected_bytes_digest,
+                        ),
+                    }
+                ),
+                source.selected_bytes_digest,
+                capture_contract_digest(head).tagged,
+            )
+            digest = held.get(key)
+            if digest is not None and store.verify(source.selected_bytes_digest):
+                result[position] = ExistingCaptureCitationSource(capture_digest=digest)
+        return tuple(result)
+
     def _observed(
         self, evidence: FileEvidence | SectionEvidence, *, index: int
     ) -> WorkingSelectionObservation:
@@ -3853,6 +3945,16 @@ class _Planner:
                     "already_live": True,
                 }
                 unchanged_digest = present.digest
+        snapshots = tuple(
+            item
+            for item in _iter_evidence_items(change.evidence)
+            if isinstance(item, SnapshotEvidence)
+        )
+        if revises is not None and any(item.observation is None for item in snapshots):
+            source, *extra = self._recite_named_snapshots(
+                revises, snapshots, (source, *additional_sources)
+            )
+            additional_sources = tuple(extra)
         statement = AuthoringClaimStatement(
             subject=SemanticAddress.whole_artifact(path) if pending is None else pending.address,
             predicate=info.predicate,

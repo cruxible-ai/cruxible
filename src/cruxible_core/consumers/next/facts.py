@@ -120,7 +120,8 @@ if TYPE_CHECKING:
 #: 26: indexed ``non_workspace_sources``, ``cited_source_counts``, and
 #: ``eligible_workspace_sources`` tables so scoped omission probes stay
 #: O(len(scope)+1) regardless of unrelated remote or snapshot citations.
-FORMAT = 26
+#: 27: citations inherit repair arguments from their single claim_facts row.
+FORMAT = 27
 #: (<TEXT>, <CLAIM_ID>), and a due dispatch names its Line. A state built at 15 stores
 #: rows with the old commands and ids, so it must rebuild once. (15: subject-end entries
 #: per (end, pair) key; live key-object index.)
@@ -205,7 +206,8 @@ CREATE INDEX door_events_by_claim ON door_events(claim_identity,chain_pos);
 CREATE TABLE citation_commitments (
  claim_id TEXT NOT NULL, citation_id TEXT NOT NULL, commitment_digest TEXT NOT NULL,
  byte_length INTEGER NOT NULL, source_id TEXT, source_digest TEXT, original_start INTEGER,
- original_end INTEGER, lineage_note TEXT, set_arguments TEXT, section TEXT,
+ original_end INTEGER, lineage_note TEXT, restatable INTEGER CHECK(restatable IN (0,1)),
+ section TEXT,
  source_kind TEXT, selector_json TEXT, whole INTEGER NOT NULL DEFAULT 0,
  PRIMARY KEY(claim_id,citation_id)
 ) STRICT;
@@ -556,9 +558,7 @@ def _citation_row(claim_id: str, commitment: Any) -> tuple[Any, ...]:
         commitment.original_start,
         commitment.original_end,
         commitment.lineage_note,
-        None
-        if commitment.set_arguments is None
-        else _json([list(item) for item in commitment.set_arguments]),
+        int(commitment.set_arguments is not None),
         None if commitment.section is None else _json(list(commitment.section)),
         commitment.source_kind,
         commitment.selector_json,
@@ -3086,7 +3086,8 @@ def _served_citations(
     columns = (
         "c.claim_id,c.citation_id,c.commitment_digest,c.byte_length,c.source_id,"
         "c.source_digest,c.original_start,c.original_end,c.lineage_note,"
-        "c.set_arguments,c.section,c.source_kind,c.selector_json,c.whole,"
+        "CASE WHEN c.restatable THEN f.set_args_json END,"
+        "c.section,c.source_kind,c.selector_json,c.whole,"
         "f.subject_path,f.predicate"
     )
     if citations == "sources":
@@ -3144,9 +3145,7 @@ def _served_citations(
             original_end=end,
             lineage_note=note,
             set_arguments=(
-                None
-                if arguments is None
-                else tuple((str(key), value) for key, value in json.loads(arguments))
+                None if arguments is None else tuple(sorted(json.loads(arguments).items()))
             ),
             section=None if section is None else tuple(str(item) for item in json.loads(section)),
             subject_path=None if subject_path is None else str(subject_path),
