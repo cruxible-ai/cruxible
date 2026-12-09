@@ -40,6 +40,7 @@ from cruxible_client.contracts.get_reads import GetCoordinate
 from cruxible_client.contracts.orient import OrientSubjectKind
 from cruxible_client.contracts.projection import AcceptedCoordinate
 from cruxible_client.contracts.write import (
+    REBIND_TARGET_REPAIR,
     AboutChange,
     AddChange,
     CaptureEvidence,
@@ -1268,7 +1269,7 @@ class Tx:
         self._ensure_open()
         self._ensure_claim_because()
         if (target is None) == (from_capture is None):
-            raise ValueError("tx.rebind() takes target or from_capture, not both")
+            raise ValueError(REBIND_TARGET_REPAIR)
 
         resolved_target: str | SlotRef | None
         if target is None:

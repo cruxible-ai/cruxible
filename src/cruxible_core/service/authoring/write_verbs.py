@@ -434,7 +434,12 @@ _ANCHOR = placeholder("ANCHOR")
 def _render_rebind_citation(surface: ReadSurface, claim_id: str, capture: str | None) -> str:
     """One Claim's re-bind naming its citation onto ``capture``; the caller fills the rest."""
 
-    fresh = _CAP if capture is None else capture
+    if capture is None:
+        return (
+            f"Use {claim_id} as the target with the same evidence and "
+            f"{_option(surface, 'citation', _ID)}. Omit from_capture."
+        )
+    fresh = capture
     if surface == "cli":
         return (
             f"cruxible rebind {claim_id} --capture {shlex.quote(fresh)} "

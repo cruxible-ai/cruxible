@@ -993,3 +993,119 @@ def test_dry_run_multi_citation_snapshot_whole_and_span_and_rebind_key(
     (amb_warn,) = [w for w in ambiguous_preview.warnings if isinstance(w, CitationsRetainedWarning)]
     assert snap_cit_short not in amb_warn.repair
     assert "capture=" not in amb_warn.repair or "<" in amb_warn.repair
+
+
+@pytest.mark.parametrize("selection", ["lines", "whole", "section", "snapshot"])
+def test_bulk_rebind_observed_evidence(env: tuple[Cruxible, str, Path], selection: str) -> None:
+    from cruxible_client.contracts.write import SectionEvidence
+
+    cx, instance_id, workspace = env
+    path = workspace / "policy.md"
+    path.write_text("# Policy\n\nOriginal.\n", encoding="utf-8")
+    original = (
+        SnapshotEvidence(snapshot="policy.md", source_id="policy-slot", whole=True)
+        if selection == "snapshot"
+        else FileEvidence.from_lines("policy.md", 3, 3)
+    )
+    first = cx.set(f"{KIND}/wi-1", "status", "ready", evidence=original, because="Initial policy.")
+    first_id = first.changes[0].claim
+    assert first_id is not None
+    (citation,) = _claim_artifact(cx, instance_id, first_id).backing.citations
+    path.write_text("# Policy\n\nRevised.\n", encoding="utf-8")
+    replacement = {
+        "lines": FileEvidence.from_lines("policy.md", 3, 3),
+        "whole": FileEvidence(file="policy.md", whole=True),
+        "section": SectionEvidence(file="policy.md", section=("Policy",)),
+        "snapshot": SnapshotEvidence(
+            snapshot="policy.md", source_id="policy-slot", whole=True, replace=True
+        ),
+    }[selection]
+    with cx.tx(because="Rebind the policy citation.") as tx:
+        tx.rebind(from_capture=citation.capture_digest, cite=replacement)
+    assert tx.receipt is not None and tx.receipt.claims_rebound == 1
+    (updated,) = _claim_artifact(cx, instance_id, first_id).backing.citations
+    assert updated.capture_digest != citation.capture_digest
+
+
+def test_bulk_workspace_rebind_moves_every_claim_on_the_capture(
+    playbill_http: tuple[TestClient, str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cx, instance, workspace, _, _, _ = _freshness_env(playbill_http, tmp_path, monkeypatch)
+    evidence = FileEvidence.from_lines("spec.md", 3, 3)
+    first = cx.set(f"{KIND}/wi-1", "status", "ready", evidence=evidence, because="First report.")
+    first_id = first.changes[0].claim
+    assert first_id is not None
+    (old,) = _claim_artifact(cx, instance.descriptor.instance_id, first_id).backing.citations
+    second = cx.set(
+        f"{KIND}/wi-2",
+        "status",
+        "ready",
+        evidence=CaptureEvidence(capture=old.capture_digest),
+        because="Shared report.",
+    )
+    second_id = second.changes[0].claim
+    assert second_id is not None
+    (workspace / "spec.md").write_text("# Spec\n\nNew requirement.\n", encoding="utf-8")
+    with cx.tx(because="Refresh both reports.") as tx:
+        tx.rebind(from_capture=old.capture_digest, cite=evidence)
+    assert tx.receipt and tx.receipt.claims_rebound == 2
+    for claim in (first_id, second_id):
+        (new,) = _claim_artifact(cx, instance.descriptor.instance_id, claim).backing.citations
+        assert new.capture_digest != old.capture_digest
+
+
+def test_bulk_rebind_single_claim_repair(env: tuple[Cruxible, str, Path]) -> None:
+    from cruxible_client.contracts.write import RebindChange
+
+    cx, _, _ = env
+    tx = cx.tx(because="Check selectors.")
+    target = "CLM-0123456789ab"
+    stale = "CAP-0123456789ab"
+    evidence = FileEvidence.from_lines("policy.md", 1, 2)
+    for build in (
+        lambda: tx.rebind(target, cite=evidence, from_capture=stale),
+        lambda: RebindChange(target=target, evidence=evidence, from_capture=stale),
+    ):
+        with pytest.raises(ValueError) as error:
+            build()
+        assert 'citation=<12+ hex> from get(claim, detail="evidence")' in str(error.value)
+        assert "omit target" in str(error.value)
+
+
+def test_bulk_workspace_rebind_checks_source_and_explains_ambiguous_citation(
+    env: tuple[Cruxible, str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cruxible_client.contracts.claims import ClaimArtifact, build_claim_citation
+    from cruxible_core.service.authoring.write_verbs import _Planner
+
+    cx, instance_id, workspace = env
+    for name in ("first.md", "other.md"):
+        (workspace / name).write_text("Policy.\n", encoding="utf-8")
+    created = cx.set(
+        f"{KIND}/wi-1",
+        "status",
+        "ready",
+        evidence=FileEvidence.from_lines("first.md", 1, 1),
+        because="Initial policy.",
+    )
+    handle = created.changes[0].claim
+    assert handle is not None
+    claim: ClaimArtifact = _claim_artifact(cx, instance_id, handle)
+    (held,) = claim.backing.citations
+    with pytest.raises(WriteRefusalError) as mismatch:
+        cx.rebind(from_capture=held.capture_digest, file="other.md:1", because="Wrong source.")
+    assert mismatch.value.error_code == "cruxible.claim.rebind_unmatched"
+
+    # A Capture may be cited in two roles. Supply that backing at the planner read.
+    copy = build_claim_citation(
+        claim.identity, capture_digest=held.capture_digest, role="copy", origin="independent"
+    )
+    backing = claim.backing.model_copy(update={"citations": (held, copy)})
+    monkeypatch.setattr(
+        _Planner, "_live_claim", lambda *a, **kw: claim.model_copy(update={"backing": backing})
+    )
+    with pytest.raises(WriteRefusalError) as ambiguous:
+        cx.rebind(from_capture=held.capture_digest, file="first.md:1", because="Resolve citation.")
+    assert ambiguous.value.error_code == "cruxible.write.citation_ambiguous"
+    repair = ambiguous.value.repair_line or ""
+    assert "same evidence" in repair and "citation=" in repair and "capture=" not in repair

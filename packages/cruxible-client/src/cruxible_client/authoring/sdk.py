@@ -5618,7 +5618,7 @@ class Cruxible:
         ``rebound`` revision. A refusal raises ``WriteRefusalError``.
 
         ``from_capture=`` instead of ``claim`` re-binds every live Claim citing
-        that Capture onto ``capture=`` in one write (at most 500): one outcome
+        that Capture onto the supplied evidence in one write (at most 500): one outcome
         per Claim.
 
         Next: ``outcome.next``; ``cx.get(claim, detail="history")`` shows the re-bind.

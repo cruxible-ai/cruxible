@@ -1013,7 +1013,6 @@ def test_rebind_from_capture_moves_every_citing_claim_in_one_change(
     for args, says in (
         (("rebind", "CLM-" + "1" * 32, "--from-capture", old), "not both"),
         (("rebind", "--capture", new), "not both"),
-        (("rebind", "--from-capture", old, "--file", "a.md#x"), "pass --capture NEW"),
         (("rebind", "--from-capture", old, "--capture", new, "--citation", "c" * 12), "--citation"),
     ):
         refused = _run(*args, "--because", "x")

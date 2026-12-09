@@ -9467,7 +9467,7 @@ def retire(
     "from_capture",
     default=None,
     help="CAP-... or digest, instead of CLAIM: re-bind every live Claim citing this Capture "
-    "onto --capture (at most 500).",
+    "onto the supplied evidence (at most 500).",
 )
 @click.option("--because", required=True, help="Why the new text backs it.")
 @click.option(
@@ -9552,17 +9552,17 @@ def rebind(
     observation. A value that changed is restated with set; a Claim that no
     longer holds is retired.
 
-    --from-capture CAP --capture NEW, instead of CLAIM, re-binds every live
-    Claim citing CAP onto NEW in one write, each replacing its citation of
+    --from-capture CAP, instead of CLAIM, re-binds every live Claim citing
+    CAP onto the supplied evidence in one write, each replacing its citation of
     CAP; it takes no --citation.
     """
     _ensure("WriteRequest", "rebind_evidence")
 
     if (claim is None) == (from_capture is None):
         raise click.UsageError("pass CLAIM or --from-capture CAP, not both")
-    if from_capture is not None and (capture_ref is None or citation is not None):
+    if from_capture is not None and citation is not None:
         raise click.UsageError(
-            "--from-capture moves Claims onto a fresh Capture: pass --capture NEW and no --citation"
+            "--from-capture selects each Claim’s citation of that Capture. Omit --citation."
         )
     if snapshot_ref is None and (
         snapshot_id is not None or snapshot_section is not None or snapshot_replace
