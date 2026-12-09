@@ -1283,3 +1283,113 @@ def test_repin_and_workspace_helper_honor_observed_source_ids(tmp_path: Path) ->
     assert validated_filtered.source_observations is None or all(
         src.source_id == "ws-a" for src in validated_filtered.source_observations
     )
+
+
+def test_eligible_workspace_sources_tracks_source_class_transitions_incrementally(
+    tmp_path: Path,
+) -> None:
+    """Incremental facts catch-up updates eligible_workspace_sources across Source transitions."""
+    from cruxible_client.contracts.authoring.inputs import SourceInput
+    from cruxible_client.contracts.authoring_landing import AuthoringLanded
+    from cruxible_client.contracts.sources import RemoteSourceSpec, WorkspaceSourceSpec
+    from cruxible_client.contracts.write import (
+        SetChange,
+        WriteRequest,
+        WriteSourceRegistration,
+    )
+    from cruxible_core.authoring.coordinator import AuthoringIntentCoordinator
+    from cruxible_core.consumers.next import facts as next_facts
+    from cruxible_core.service.authoring.landing import service_land_authoring_submit
+
+    instance, keys = _seed_family_admitting_world(tmp_path)
+    ws_a = b"alpha workspace body\n"
+    rem_bytes = b"# Remote\n\nRemote body.\n"
+    legacy_bytes = b"# Legacy\n\nLegacy body.\n"
+
+    # 1. Seed ws-a (workspace) + rem-1 (live remote) + legacy-1 (unregistered).
+    outcome = service_playbill_write(
+        instance,
+        request=WriteRequest(
+            changes=(
+                SetChange(
+                    subject=f"{KIND}/s-ws",
+                    field="title",
+                    value="WS",
+                    evidence=_whole_file_obs("ws-a", ws_a),
+                ),
+                SetChange(
+                    subject=f"{KIND}/s-rem",
+                    field="title",
+                    value="Remote",
+                    evidence=_file_obs("rem-1", rem_bytes, "Remote body."),
+                ),
+                SetChange(
+                    subject=f"{KIND}/s-leg",
+                    field="title",
+                    value="Legacy",
+                    evidence=_file_obs("legacy-1", legacy_bytes, "Legacy body."),
+                ),
+            ),
+            sources=(
+                WriteSourceRegistration(
+                    source_id="ws-a",
+                    spec=WorkspaceSourceSpec(root="default", path="docs/a.md"),
+                ),
+                WriteSourceRegistration(
+                    source_id="rem-1",
+                    spec=RemoteSourceSpec(uri="https://example.com/rem-1", provider="web.fetch"),
+                ),
+            ),
+            because="seed workspace, remote, and legacy sources",
+        ),
+        caller=_caller(keys),
+    )
+    assert outcome.status == "accepted", outcome
+    next_facts.catch_up(instance, now=_EVAL_TIME)
+
+    scoped_obs = NextWorkspaceObservation(
+        source_observations=(_source_observation("ws-a", ws_a),),
+        observed_roots=("default",),
+        observed_source_ids=("ws-a",),
+    )
+    # legacy-1 is unregistered -> eligible -> unobserved_sources_omitted is True.
+    res1 = _assert_warm_matches_oracle(instance, workspace_observation=scoped_obs)
+    assert res1.status.unobserved_sources_omitted is True
+
+    coordinator = AuthoringIntentCoordinator.for_instance(instance)
+    actor = AuthenticatedActor(actor_id="owner")
+
+    def _land(authoring_input: SourceInput) -> Any:
+        intent = coordinator.create_input(
+            actor=actor,
+            input=authoring_input,
+            canonical_timestamp="2026-12-02T12:00:00.000000Z",
+        ).intent
+        submitted = coordinator.submit(actor=actor, intent_id=intent.intent_id)
+        return service_land_authoring_submit(
+            coordinator,
+            actor=actor,
+            submitted=submitted,
+            accept="if_allowed",
+            may_activate=True,
+        )
+
+    # 2. Register legacy-1 as live remote -> both non-ws-a sources are now live remote -> False!
+    reg_res = _land(
+        SourceInput(
+            kind="source",
+            source_id="legacy-1",
+            spec=RemoteSourceSpec(uri="https://example.com/legacy-1", provider="web.fetch"),
+        )
+    )
+    assert isinstance(reg_res.outcome, AuthoringLanded), reg_res
+    next_facts.catch_up(instance, now=_EVAL_TIME)
+    res2 = _assert_warm_matches_oracle(instance, workspace_observation=scoped_obs)
+    assert res2.status.unobserved_sources_omitted is False
+
+    # 3. Retire rem-1 -> retired registration falls back to legacy -> eligible -> True again!
+    ret_res = _land(SourceInput(kind="source", source_id="rem-1", retire=True))
+    assert isinstance(ret_res.outcome, AuthoringLanded), ret_res
+    next_facts.catch_up(instance, now=_EVAL_TIME)
+    res3 = _assert_warm_matches_oracle(instance, workspace_observation=scoped_obs)
+    assert res3.status.unobserved_sources_omitted is True

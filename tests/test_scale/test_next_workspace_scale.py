@@ -976,6 +976,170 @@ def test_tier1_scoped_single_file_next_python_calls_is_flat(
     )
 
 
+@pytest.mark.parametrize("adverse_kind", ["remote", "snapshot"])
+def test_tier1_scoped_single_file_next_is_flat_with_adverse_non_workspace_sources(
+    tmp_path: Path, adverse_kind: str
+) -> None:
+    """One-source omission probe stays flat with 10x unrelated remote or snapshot citations."""
+    from cruxible_client.contracts.snapshot_selectors import select_snapshot_observation
+    from cruxible_client.contracts.sources import (
+        RemoteSourceSpec,
+        SnapshotSourceSpec,
+        WorkspaceSourceSpec,
+    )
+    from cruxible_client.contracts.write import (
+        SetChange,
+        SnapshotEvidence,
+        WriteSourceRegistration,
+    )
+    from cruxible_core.consumers.next import facts as next_facts
+    from cruxible_core.service.authoring.write_verbs import service_playbill_write
+    from cruxible_core.service.discovery.next import NextSourceObservation, service_playbill_next
+    from tests.test_sources.test_next_source_semantics import (
+        KIND as SRC_KIND,
+    )
+    from tests.test_sources.test_next_source_semantics import (
+        _caller,
+        _file_obs,
+        _seed_family_admitting_world,
+        _whole_file_obs,
+    )
+
+    measured: dict[str, dict[str, int]] = {}
+    with trace_sqlite(tmp_path):
+        for label, count in (("small", 12), ("large", 120)):
+            inst_dir = tmp_path / f"{adverse_kind}_{label}"
+            inst_dir.mkdir()
+            instance, keys = _seed_family_admitting_world(inst_dir)
+            ws_bytes = b"sole workspace source\n"
+            changes: list[SetChange] = [
+                SetChange(
+                    subject=f"{SRC_KIND}/ws-sole",
+                    field="title",
+                    value="Workspace Sole",
+                    evidence=_whole_file_obs("m-ws-sole", ws_bytes),
+                )
+            ]
+            sources: list[WriteSourceRegistration] = [
+                WriteSourceRegistration(
+                    source_id="m-ws-sole",
+                    spec=WorkspaceSourceSpec(root="default", path="docs/sole.md"),
+                )
+            ]
+            for idx in range(count):
+                # Place half lexicographically before and half after "m-ws-sole".
+                prefix = "a" if idx < count // 2 else "z"
+                sid = f"{prefix}-{adverse_kind}-{idx:04d}"
+                body = f"# {sid}\n\nClause for {sid}.\n".encode()
+                if adverse_kind == "remote":
+                    sources.append(
+                        WriteSourceRegistration(
+                            source_id=sid,
+                            spec=RemoteSourceSpec(
+                                uri=f"https://docs.example.com/{sid}",
+                                provider="web.fetch",
+                            ),
+                        )
+                    )
+                    changes.append(
+                        SetChange(
+                            subject=f"{SRC_KIND}/sub-{idx:04d}",
+                            field="title",
+                            value=f"Remote {idx}",
+                            evidence=_file_obs(sid, body, f"Clause for {sid}."),
+                        )
+                    )
+                else:
+                    stored = instance.body_store().store(body)
+                    sources.append(
+                        WriteSourceRegistration(
+                            source_id=sid,
+                            spec=SnapshotSourceSpec(
+                                body_digest=stored.digest,
+                                byte_length=len(body),
+                                label=f"{sid}.md",
+                            ),
+                        )
+                    )
+                    snap_obs = select_snapshot_observation(
+                        body, source_id=sid, anchor=f"Clause for {sid}."
+                    )
+                    changes.append(
+                        SetChange(
+                            subject=f"{SRC_KIND}/sub-{idx:04d}",
+                            field="title",
+                            value=f"Snapshot {idx}",
+                            evidence=SnapshotEvidence(source_id=sid, observation=snap_obs),
+                        )
+                    )
+
+            outcome = service_playbill_write(
+                instance,
+                request=WriteRequest(
+                    changes=tuple(changes),
+                    sources=tuple(sources),
+                    because=f"seed {count} adverse {adverse_kind} sources",
+                ),
+                caller=_caller(keys),
+            )
+            assert outcome.status == "accepted", outcome
+            eval_time = datetime.now(UTC)
+            next_facts.catch_up(instance, now=eval_time)
+
+            obs = NextWorkspaceObservation(
+                source_observations=(
+                    NextSourceObservation(
+                        source_id="m-ws-sole",
+                        observed_source_digest="sha256:" + hashlib.sha256(ws_bytes).hexdigest(),
+                        byte_length=len(ws_bytes),
+                        marker_summaries=(),
+                        occurrences=(),
+                        commitment_scan_proofs=(),
+                        citation_window_observations=(),
+                        scan_notes=(),
+                        marker_notes=(),
+                    ),
+                ),
+                observed_roots=("default",),
+                observed_source_ids=("m-ws-sole",),
+            )
+            req = NextRequest(
+                evaluation_time=eval_time,
+                access_profile=_ACCESS,
+                limit=5,
+                workspace_observation=obs,
+            )
+            # Warm caches once, then count deterministic SQL statements, VM steps, and Python calls.
+            warm = service_playbill_next(instance, request=req)
+            assert warm.items == (), warm.items
+            assert warm.status.observed_source_ids == ("m-ws-sole",)
+            assert warm.status.unobserved_sources_omitted is False
+            settle_advertisement(instance)
+            with counting(inst_dir, count_python_calls=True) as window:
+                res = service_playbill_next(instance, request=req)
+            assert not window.unexplained, window.unexplained[:5]
+            assert res.items == (), res.items
+            assert res.status.observed_source_ids == ("m-ws-sole",)
+            assert res.status.unobserved_sources_omitted is False
+            measured[label] = {
+                "sql_statements": window.counts["sql_statements"],
+                "sql_vm_steps": window.counts["sql_vm_steps"],
+                "python_calls": window.counts["python_calls"],
+            }
+
+    for counter, slack in (
+        ("sql_statements", 4),
+        ("sql_vm_steps", 256),
+        ("python_calls", PYTHON_CALLS_SLACK),
+    ):
+        small_v, large_v = measured["small"][counter], measured["large"][counter]
+        allowed = small_v * RATIO + slack
+        assert large_v <= allowed, (
+            f"adverse {adverse_kind} scoped next {counter}: "
+            f"small={small_v}, large={large_v}, allowed={allowed:g}"
+        )
+
+
 # -- 5. Tier 3 daemon health: concurrent cheap-read isolation --------------------------
 
 
