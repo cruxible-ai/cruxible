@@ -1439,50 +1439,14 @@ def _build_inferred_target(
 ) -> PipelineTarget:
     if resolved.row_fields is None:
         return build_subject_pipeline_target(cx, resolved.model_or_kind, records=records)
-    full = build_subject_pipeline_target(cx, resolved.model_or_kind, records=records)
-    field_preds = resolved.field_predicates or {}
-    key_fields = {kp.source_field for kp in full.key_parts}
-    key_preds = {kp.predicate for kp in full.key_parts}
-    row_preds = {
-        f: field_preds.get(f, f if "." in f else f"{full.subject_kind}.{f}")
-        for f in resolved.row_fields
-    }
-    row_pred_set = set(row_preds.values())
-    missing_keys = sorted(
-        kp.source_field
-        for kp in full.key_parts
-        if kp.source_field not in resolved.row_fields and kp.predicate not in row_pred_set
-    )
-    if missing_keys:
-        raise PipelineError(
-            f"{label}: Row TypedDict is missing required key field(s): {', '.join(missing_keys)}"
-        )
-    emit_fields = tuple(
-        f for f in resolved.row_fields if f not in key_fields and row_preds[f] not in key_preds
-    )
-    if not emit_fields:
-        raise PipelineError(
-            f"{label}: Row TypedDict must declare at least one non-key emitted field"
-        )
-    if field_preds:
-        field_map = {f: field_preds.get(f, f) for f in emit_fields}
-        full_map = {f.row_field: f.predicate for f in full.fields}
-        expected_map = {f: row_preds[f] for f in emit_fields}
-        if expected_map == full_map:
-            return full
-        return build_subject_pipeline_target(
-            cx,
-            resolved.model_or_kind,
-            fields=field_map,
-            records=records,
-        )
-    if set(emit_fields) == {f.row_field for f in full.fields}:
-        return full
     return build_subject_pipeline_target(
         cx,
         resolved.model_or_kind,
-        fields=emit_fields,
         records=records,
+        inferred_fields={
+            f: (resolved.field_predicates or {}).get(f, f) for f in resolved.row_fields
+        },
+        label=label,
     )
 
 
@@ -3487,6 +3451,8 @@ def build_subject_pipeline_target(
     replaces: Sequence[ClaimRole | ClaimRoleName] | None = None,
     key: Mapping[str, str] | None = None,
     records: str | None = None,
+    inferred_fields: Mapping[str, str] | None = None,
+    label: str = "pipeline",
     pending_definitions: Sequence[WriteDefinitionInput] = (),
 ) -> PipelineTarget:
     """Build a canonical ``PipelineTarget`` from a ``Subject`` class or accepted kind name."""
@@ -3551,6 +3517,30 @@ def build_subject_pipeline_target(
         )
 
     key_pred_set = set(key_preds)
+    if inferred_fields is not None:
+        row_preds = {
+            name: field if "." in field else f"{kind}.{field}"
+            for name, field in inferred_fields.items()
+        }
+        missing = sorted(
+            kp.source_field
+            for kp in key_specs
+            if kp.source_field not in inferred_fields and kp.predicate not in row_preds.values()
+        )
+        if missing:
+            raise PipelineError(
+                f"{label}: Row TypedDict is missing required key field(s): {', '.join(missing)}"
+            )
+        key_fields = {kp.source_field for kp in key_specs}
+        fields = {
+            k: v
+            for k, v in inferred_fields.items()
+            if k not in key_fields and row_preds[k] not in key_pred_set
+        }
+        if not fields:
+            raise PipelineError(
+                f"{label}: Row TypedDict must declare at least one non-key emitted field"
+            )
     if fields is None:
         if is_model:
             field_pairs = [
@@ -3583,6 +3573,11 @@ def build_subject_pipeline_target(
                 else f"{kind}.{target_field}"
             )
         )
+        if pred in key_pred_set and create != "never":
+            raise PipelineError(
+                f"{kind!r}: do not include key ClaimType {pred!r} in emit(fields=...); "
+                "Subject creation writes key ClaimTypes automatically from the record key"
+            )
         ct = claim_types.get(pred)
         if ct is None and "." in target_field:
             try:
@@ -3605,24 +3600,6 @@ def build_subject_pipeline_target(
 
         if ct is not None:
             permitted = tuple(_role_str(r) for r in ct.permitted_roles)
-            if role is not None:
-                chosen_role = _role_str(role)
-                if chosen_role not in permitted:
-                    raise PipelineError(
-                        f"ClaimType {ct.predicate!r} does not permit role {chosen_role!r}; "
-                        f"permitted roles: {', '.join(permitted)}"
-                    )
-            elif ct.default_role is not None:
-                chosen_role = _role_str(ct.default_role)
-            elif "observation" in permitted:
-                chosen_role = "observation"
-            elif len(permitted) == 1:
-                chosen_role = permitted[0]
-            else:
-                raise PipelineError(
-                    f"ClaimType {ct.predicate!r} permits multiple roles ({', '.join(permitted)}); "
-                    "pass role= explicitly"
-                )
             ev_req: EvidenceRequirement = ct.evidence_requirement
             vtype_str = render_type(ct.value)
             cardinality: Literal["one", "many"] = ct.cardinality
@@ -3636,13 +3613,30 @@ def build_subject_pipeline_target(
                 for i in schema_fields.values()
                 if i.predicate == pred or i.name in (target_field, row_field)
             )
-            chosen_role = _role_str(role or info.spec.role or "normative")
-            ev_req = info.spec.evidence or ("captured" if chosen_role == "observation" else "self")
+            permitted = tuple(
+                _role_str(r)
+                for r in (info.spec.permitted_roles or (info.spec.role or "normative",))
+            )
+            ev_req = info.spec.evidence or ("captured" if permitted == ("observation",) else "self")
             vtype_str = render_type(info.field_type)
             cardinality = info.cardinality
         else:
             raise PipelineError(f"ClaimType {pred!r} is not declared on SubjectKind {kind!r}")
 
+        chosen_role = _role_str(role or "observation")
+        if chosen_role not in permitted:
+            repair = (
+                ' Declare Field(role="observation", ...) or '
+                'permitted_roles=("normative", "observation") '
+                'for automated facts under human overrides, or pass role="normative" explicitly '
+                "on the target for delegated normative automation."
+                if role is None and "normative" in permitted
+                else ""
+            )
+            raise PipelineError(
+                f"ClaimType {pred!r} does not permit role {chosen_role!r}; "
+                f"permitted roles: {', '.join(permitted)}.{repair}"
+            )
         field_specs.append(
             PipelineFieldSpec(
                 row_field=row_field,

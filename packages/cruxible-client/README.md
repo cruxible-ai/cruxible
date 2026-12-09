@@ -77,16 +77,22 @@ Fields with 2+ contending live Claims raise `ContendedClaimError` on attribute a
 ## Deterministic pipelines (`cx.pipeline`) and `tx.stage`
 
 ```python
-from schema import DecisionRow  # or guard under `if TYPE_CHECKING:` with future annotations
+from schema import Decision
 from cruxible_provider_runtime import decline  # plain reducer; do NOT decorate with @derive
 
-def check_mfa(scan) -> list[DecisionRow]:  # multi-target: TypedDict of list[*Row]
+def check_mfa(scan):
     data = scan.json() if hasattr(scan, "json") else scan
     if data.get("ambiguous"):
         raise decline("ambiguous_scan", "Manual review required")
-    return [{"id": data["id"], "status": "active", "summary": "MFA verified", "scan_ok": True, "depends_on": [], "review_by": "2027-01-01"}]
+    return [{"id": data["id"], "scan_ok": True}]
 
-pipe = cx.pipeline("sec.check_mfa", inputs={"scan": cx.source_input("scan", capture_contract="sec.raw_scan")}, fn=check_mfa, refusals={"ambiguous_scan": "Manual review required"})
+pipe = cx.pipeline(
+    "sec.check_mfa",
+    inputs=cx.source_input("scan", capture_contract="sec.scan"),
+    fn=check_mfa,
+    outputs=Decision.emit(cx, fields=["scan_ok"]),
+    refusals={"ambiguous_scan": "Manual review required"},
+)
 rows, verdict = pipe.test(scan={"id": "d1", "ambiguous": False})  # checks row contract -> GateOutcome
 with cx.tx(because="Register pipeline", accept="never") as tx:
     tx.stage(pipe)  # add provider="pkg/1.0.0", mandate="settle", expires="P30D" to bind Line+Mandate

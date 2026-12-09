@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import ClassVar, Literal
+from typing import Annotated, ClassVar, Literal
 
 import pytest
 from fastapi.testclient import TestClient
 
-from cruxible_client import Cruxible, Subject
+from cruxible_client import Cruxible, Field, Subject
 from cruxible_client.advanced import CaptureContractInput, CaptureContractInputRecord
 from cruxible_client.authoring.pipeline import compile_pipeline_definitions
 from cruxible_client.contracts.authoring.inputs import LineInput, ProcedureMandateInput
@@ -27,13 +27,15 @@ class Waiver(Subject):
 
 class Advisory(Subject):
     kind: ClassVar[str] = "sec.advisory"
-    status: Literal["affected", "not_affected"]
-    note: str | None = None
+    status: Annotated[
+        Literal["affected", "not_affected"], Field(permitted_roles=("normative", "observation"))
+    ]
+    note: Annotated[str | None, Field(permitted_roles=("normative", "observation"))] = None
 
 
 class Tick(Subject):
     kind: ClassVar[str] = "sec.tick"
-    checked: bool
+    checked: Annotated[bool, Field(permitted_roles=("normative", "observation"))]
 
 
 def _make_sdk(client: TestClient, instance_id: str, workspace: Path) -> Cruxible:
@@ -330,7 +332,7 @@ def test_single_tx_pipeline_succession_renews_settle_mandate_without_demotion(
             inputs=[feed_input],
             outputs={
                 "advisory": SeededAdvisory.emit(cx),
-                "extra_finding": ExtraFinding.emit(cx),
+                "extra_finding": ExtraFinding.emit(cx, role="normative"),
             },
             description="Pipeline v4 adding an extra output.",
         )

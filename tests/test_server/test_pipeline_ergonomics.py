@@ -33,16 +33,20 @@ class Waiver(Subject):
 
 class Advisory(Subject):
     kind: ClassVar[str] = "erg.advisory"
-    status: Literal["open", "waived", "resolved"]
-    summary: str
-    tags: list[str] = []
-    due_on: date | None = None
-    owner: Ref[Owner] | None = None
+    status: Annotated[
+        Literal["open", "waived", "resolved"], Field(permitted_roles=("normative", "observation"))
+    ]
+    summary: Annotated[str, Field(permitted_roles=("normative", "observation"))]
+    tags: Annotated[list[str], Field(permitted_roles=("normative", "observation"))] = []
+    due_on: Annotated[date | None, Field(permitted_roles=("normative", "observation"))] = None
+    owner: Annotated[Ref[Owner] | None, Field(permitted_roles=("normative", "observation"))] = None
 
 
 class Tick(Subject):
     kind: ClassVar[str] = "erg.tick"
-    verdict: Literal["clean", "action_needed"]
+    verdict: Annotated[
+        Literal["clean", "action_needed"], Field(permitted_roles=("normative", "observation"))
+    ]
 
 
 class CompositeItem(Subject):
@@ -188,10 +192,15 @@ def test_pipeline_fn_inference_type_checking_typeddict_and_param_validation(
 
     with cx.tx(because="Add colliding ticket kinds") as tx:
         tx.schema(OpsTicket, SecTicket)
+    with pytest.raises(PipelineError) as exc:
+        OpsTicket.emit(cx)
+    assert 'Field(role="observation", ...)' in str(exc.value)
+    assert 'permitted_roles=("normative", "observation")' in str(exc.value)
+    assert 'pass role="normative"' in str(exc.value)
     seq_pipe = cx.pipeline(
         "erg.dual_tickets",
         inputs=[feed],
-        outputs=[OpsTicket.emit(cx), SecTicket.emit(cx)],
+        outputs=[OpsTicket.emit(cx, role="normative"), SecTicket.emit(cx, role="normative")],
     )
     rs_names = [name for name, _target in seq_pipe.outputs]
     assert len(set(rs_names)) == 2
@@ -443,12 +452,24 @@ def test_pipeline_inference_module_isolation_and_stub_name_collisions(
     alpha_ticket = type(
         "Ticket",
         (Subject,),
-        {"kind": "alpha.ticket", "__annotations__": {"title": str}, "__module__": "alpha_iso_mod"},
+        {
+            "kind": "alpha.ticket",
+            "__annotations__": {
+                "title": Annotated[str, Field(permitted_roles=("normative", "observation"))]
+            },
+            "__module__": "alpha_iso_mod",
+        },
     )
     beta_ticket = type(
         "Ticket",
         (Subject,),
-        {"kind": "beta.ticket", "__annotations__": {"title": str}, "__module__": "beta_iso_mod"},
+        {
+            "kind": "beta.ticket",
+            "__annotations__": {
+                "title": Annotated[str, Field(permitted_roles=("normative", "observation"))]
+            },
+            "__module__": "beta_iso_mod",
+        },
     )
     alpha_mod.Ticket = alpha_ticket  # type: ignore[attr-defined]
     beta_mod.Ticket = beta_ticket  # type: ignore[attr-defined]
@@ -550,16 +571,21 @@ def test_pipeline_inference_shadowing_lazy_mod_forwardref_predicates_and_json_ro
 
     class AlphaTicket(Subject):
         kind = "r2alpha.ticket"
-        title: str
+        title: Annotated[str, Field(permitted_roles=("normative", "observation"))]
 
     class BetaTicket(Subject):
         kind = "r2beta.ticket"
-        title: str
+        title: Annotated[str, Field(permitted_roles=("normative", "observation"))]
 
     class WorkItem(Subject):
         kind = "r2.work"
-        details_summary: Annotated[str, Field(predicate="r2.work.details.summary")]
-        due_date: date | None = None
+        details_summary: Annotated[
+            str,
+            Field(
+                predicate="r2.work.details.summary", permitted_roles=("normative", "observation")
+            ),
+        ]
+        due_date: Annotated[date | None, Field(permitted_roles=("normative", "observation"))] = None
 
     with cx.tx(because="Seed r2 pipeline ergonomics schemas") as seed:
         seed.add_definitions(

@@ -1504,7 +1504,7 @@ def test_pipeline_state_only_plain_reducer_runs_end_to_end(
     pipe = cx.pipeline(
         "sec.state_triage",
         inputs=cx.state_input("baseline", query="sec.raw_advisories"),
-        outputs=cx.target("sec.advisory", fields=("status",), create="never"),
+        outputs=cx.target("sec.advisory", role="normative", fields=("status",), create="never"),
         description="Derive advisory status from accepted raw_status state rows.",
         rationale="Author state-only sec.state_triage pipeline.",
     )
@@ -1612,7 +1612,7 @@ def test_pipeline_claim_only_plain_reducer_uses_canonical_evaluation_time(
             subject="adv-1",
             subject_kind="sec.advisory",
         ),
-        outputs=cx.target("sec.advisory", fields=("status",), create="never"),
+        outputs=cx.target("sec.advisory", role="normative", fields=("status",), create="never"),
         description="Derive advisory status from one accepted Claim read.",
         rationale="Author Claim-only sec.claim_triage pipeline.",
     )
@@ -1770,8 +1770,12 @@ def test_pipeline_multi_output_plain_reducer_settles_two_targets_atomically(
             path="feeds/batch.json",
         ),
         outputs={
-            "advisories": cx.target("sec.advisory", fields=("status",), create="if_absent"),
-            "ticks": cx.target("sec.tick", fields=("verdict",), create="if_absent"),
+            "advisories": cx.target(
+                "sec.advisory", role="normative", fields=("status",), create="if_absent"
+            ),
+            "ticks": cx.target(
+                "sec.tick", role="normative", fields=("verdict",), create="if_absent"
+            ),
         },
         description="Atomically emit advisory statuses and tick verdict in one grouped terminal.",
         rationale="Author multi-output sec.multi_triage pipeline.",

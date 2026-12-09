@@ -1713,7 +1713,7 @@ def test_scalar_clear_strict_coordinate_and_next_facts_format_bump(
                 path_param="path",
             )
         },
-        outputs=[NoteItem.emit(cx, fields=("status",))],
+        outputs=[NoteItem.emit(cx, role="normative", fields=("status",))],
     )
     mixed.stage(pipe_b)
     with pytest.raises(TxRefusalError) as race_exc:

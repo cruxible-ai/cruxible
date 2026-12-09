@@ -252,6 +252,7 @@ class ClaimPrecedence(_StrictClaimTypeModel):
 
     roles: tuple[ClaimRole, ...] = ("normative", "environment_binding", "observation", "derivation")
     revisable_by_procedures: tuple[ClaimRole, ...] = (
+        "normative",
         "environment_binding",
         "observation",
         "derivation",

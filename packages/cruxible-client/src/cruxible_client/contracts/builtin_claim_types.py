@@ -24,7 +24,12 @@ from typing import Final, Literal
 
 from cruxible_client.contracts.artifacts import ArtifactIdentity
 from cruxible_client.contracts.captures import COORDINATOR_SELF_SOURCE_CAPTURE_CONTRACT
-from cruxible_client.contracts.claim_types import ClaimType, claim_type_path, render_claim_type
+from cruxible_client.contracts.claim_types import (
+    ClaimPrecedence,
+    ClaimType,
+    claim_type_path,
+    render_claim_type,
+)
 from cruxible_client.contracts.policies import (
     CAPTURE_CONTRACT_REF_ROLE,
     CaptureContractAdmission,
@@ -63,6 +68,11 @@ def _self_evidence() -> ClaimEvidenceAdmissionPolicy:
     )
 
 
+# Genesis descriptors are frozen, including their historical replacement policy.
+_DESCRIPTOR_PRECEDENCE = ClaimPrecedence(
+    revisable_by_procedures=("environment_binding", "observation", "derivation")
+)
+
 SEMANTIC_ALIAS_CLAIM_TYPE: Final = ClaimType(
     identity=ArtifactIdentity(kind="ClaimType", name=SEMANTIC_ALIAS_PREDICATE),
     predicate=SEMANTIC_ALIAS_PREDICATE,
@@ -70,6 +80,7 @@ SEMANTIC_ALIAS_CLAIM_TYPE: Final = ClaimType(
     value=StringType(min_len=1, max_len=256),
     cardinality="many",
     permitted_roles=("normative", "observation"),
+    precedence=_DESCRIPTOR_PRECEDENCE,
     evidence_admission_policy=_self_evidence(),
     admission_policy=ClaimAdmissionPolicy(),
     resolution_policy=ClaimResolutionPolicy(
@@ -93,6 +104,7 @@ SEMANTIC_DISTINCT_FROM_CLAIM_TYPE: Final = ClaimType(
     value=SubjectType(subject_kinds=(SEMANTIC_SUBJECT_KIND,)),
     cardinality="many",
     permitted_roles=("normative", "observation"),
+    precedence=_DESCRIPTOR_PRECEDENCE,
     evidence_admission_policy=_self_evidence(),
     admission_policy=ClaimAdmissionPolicy(),
     resolution_policy=ClaimResolutionPolicy(

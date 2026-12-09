@@ -221,6 +221,7 @@ class ClaimsDiagnostic(_Receipt):
         default=(), max_length=10, exclude_if=lambda value: not value
     )
     record_count: int = Field(default=0, ge=0, exclude_if=lambda value: value == 0)
+    incoming_role: str | None = Field(default=None, exclude_if=lambda value: value is None)
     held_value: JsonValue = Field(default=None, exclude_if=lambda value: value is None)
     incoming_value: JsonValue = Field(default=None, exclude_if=lambda value: value is None)
 

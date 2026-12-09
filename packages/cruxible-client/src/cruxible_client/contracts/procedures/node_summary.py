@@ -279,6 +279,9 @@ class RunRefusalCount(_NodeSummary):
 
     code: str
     count: SummaryCount
+    target: str | None = Field(default=None, exclude_if=_omit_none)
+    held_role: str | None = Field(default=None, exclude_if=_omit_none)
+    incoming_role: str | None = Field(default=None, exclude_if=_omit_none)
 
 
 class RunCounts(_NodeSummary):
@@ -399,7 +402,9 @@ def run_counts(
                 count for kind, count in summary.skipped.items() if kind != "incomplete_source"
             )
     codes = Counter(
-        item.kind if not item.problem else f"{item.kind}.{item.problem}"
+        (item.kind, item.target, item.role or "", item.incoming_role or "")
+        if item.kind == "held_disagrees"
+        else (item.kind if not item.problem else f"{item.kind}.{item.problem}", "", "", "")
         for item in findings
         if item.kind != "incomplete_source"
     )
@@ -420,10 +425,16 @@ def run_counts(
         retired=retired,
         refused=refused,
         top_refusals=tuple(
-            RunRefusalCount(code=code, count=count)
-            for code, count in sorted(codes.items(), key=lambda item: (-item[1], item[0]))[
-                :RUN_COUNTS_TOP_REFUSALS_MAX
-            ]
+            RunRefusalCount(
+                code=code,
+                count=count,
+                target=target or None,
+                held_role=held or None,
+                incoming_role=incoming or None,
+            )
+            for (code, target, held, incoming), count in sorted(
+                codes.items(), key=lambda item: (-item[1], item[0])
+            )[:RUN_COUNTS_TOP_REFUSALS_MAX]
         ),
         inbox=inbox,
         inbox_new=inbox_new,

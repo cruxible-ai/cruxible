@@ -1855,7 +1855,15 @@ def run_counts_text(counts: Any) -> str:
         parts.append(f"retired {counts.retired}")
     refused = f"refused {counts.refused}"
     if counts.top_refusals:
-        refused += " (" + ", ".join(f"{i.code} {i.count}" for i in counts.top_refusals) + ")"
+        details = []
+        for item in counts.top_refusals:
+            detail = f"{item.code} {item.count}"
+            if item.code == "held_disagrees" and item.target:
+                held = item.held_role or "unknown"
+                incoming = item.incoming_role or "unknown"
+                detail += f" at {item.target} (held {held}, incoming {incoming})"
+            details.append(detail)
+        refused += " (" + ", ".join(details) + ")"
     parts.append(refused)
     parts.append(inbox_counts_text(counts))
     if not counts.complete:
