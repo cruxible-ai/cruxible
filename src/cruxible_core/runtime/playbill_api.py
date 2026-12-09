@@ -1117,6 +1117,7 @@ def playbill_list_sources(
     source_class: SourceClass | None = None,
     include_retired: bool = False,
     cited_only: bool = False,
+    include_unregistered_cited: bool = False,
     source_id: str | None = None,
     source_ids: Sequence[str] | None = None,
     root: str | None = None,
@@ -1192,7 +1193,8 @@ def playbill_list_sources(
     )
     unregistered_cited_ids: tuple[str, ...] | None = None
     if (
-        cited_only
+        include_unregistered_cited
+        and cited_only
         and after is None
         and root is None
         and (source_class is None or source_class == "workspace")

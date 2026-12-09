@@ -446,6 +446,21 @@ def read_governed_sources(
     sources: dict[str, SourceRegistration] = {}
     after: str | None = None
     first_page = True
+    wants_unregistered = cited_only and (
+        unregistered_out is not None or unregistered_supported_out is not None
+    )
+    supports_unregistered_kw = False
+    if wants_unregistered:
+        import inspect
+
+        sig_params: Mapping[str, inspect.Parameter] = {}
+        try:
+            sig_params = inspect.signature(client.list_sources).parameters
+        except (TypeError, ValueError):
+            sig_params = {}
+        supports_unregistered_kw = "include_unregistered_cited" in sig_params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+        )
     while True:
         list_kwargs: dict[str, Any] = {
             "source_class": source_class,
@@ -456,6 +471,8 @@ def read_governed_sources(
         }
         if cited_only:
             list_kwargs["cited_only"] = True
+        if wants_unregistered and supports_unregistered_kw:
+            list_kwargs["include_unregistered_cited"] = True
         page = client.list_sources(instance_id, **list_kwargs)
         page_oid = getattr(page, "git_oid", None)
         if pinned_at is None:

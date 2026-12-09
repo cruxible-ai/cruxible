@@ -2313,3 +2313,43 @@ def test_cli_sdk_skip_retired_v1_file_mixed_page_oid_and_reclassified_remote_sco
     assert not any(
         item.reason in {"citation_source_unobserved", "citation_drifted"} for item in old_page.items
     ), old_page.items
+
+    # 7. Patch-series wire compat: default `include_unregistered_cited=False` (v0.7.1 client)
+    #    omits `unregistered_cited_ids` from JSON; opt-in `True` emits it even when empty.
+    v071_payload = SourceListResponse(git_oid=coord_a.git_oid, items=()).model_dump(mode="json")
+    assert "unregistered_cited_ids" not in v071_payload
+    v072_payload = SourceListResponse(
+        git_oid=coord_a.git_oid, items=(), unregistered_cited_ids=()
+    ).model_dump(mode="json")
+    assert v072_payload["unregistered_cited_ids"] == []
+
+    # 8. Batch 1 OID mismatch (B when pinned to A) aborts immediately before batch 2 runs.
+    batch_calls = 0
+
+    class SkewedBatchClient(LiveClient):
+        def list_sources(
+            self,
+            _instance_id: str,
+            *,
+            source_ids: Any = None,
+            **kwargs: Any,
+        ) -> SourceListResponse:
+            nonlocal batch_calls
+            batch_calls += 1
+            if batch_calls == 1:
+                return SourceListResponse(git_oid=coord_b.git_oid, items=())
+            raise RuntimeError("batch 2 must not be requested after batch 1 OID skew")
+
+    coverage_uploads.clear()
+    skew_obs, skew_coord = observe_next_workspace_with_coverage(
+        SkewedBatchClient(),  # type: ignore[arg-type]
+        "inst_test",
+        ws_dir,
+        coordinate=coord_a,
+        only_source_ids=many_ids,
+    )
+    assert batch_calls == 1
+    assert skew_coord is None
+    assert coverage_uploads == []
+    assert "observed_roots" not in skew_obs
+    assert "source_observations" not in skew_obs

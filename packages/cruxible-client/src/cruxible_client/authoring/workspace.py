@@ -2406,10 +2406,17 @@ def observe_next_workspace_with_coverage(
                         if isinstance(page_oid, str) and page_oid:
                             if pinned_at is None:
                                 pinned_at = page_oid
+                            elif page_oid != pinned_at:
+                                coordinate_skew = True
+                                break
                             if listed_git_oid is None:
                                 listed_git_oid = page_oid
                             elif listed_git_oid != page_oid:
                                 coordinate_skew = True
+                                break
+                        elif pinned_at is not None and page_oid is not None:
+                            coordinate_skew = True
+                            break
                         for entry in page.items:
                             reg = SourceRegistration.model_validate(
                                 entry.source.model_dump(mode="json")
@@ -2434,10 +2441,17 @@ def observe_next_workspace_with_coverage(
                         if isinstance(page_oid, str) and page_oid:
                             if pinned_at is None:
                                 pinned_at = page_oid
+                            elif page_oid != pinned_at:
+                                coordinate_skew = True
+                                break
                             if listed_git_oid is None:
                                 listed_git_oid = page_oid
                             elif listed_git_oid != page_oid:
                                 coordinate_skew = True
+                                break
+                        elif pinned_at is not None and page_oid is not None:
+                            coordinate_skew = True
+                            break
                         if not page.items:
                             continue
                         reg = SourceRegistration.model_validate(
@@ -2481,9 +2495,10 @@ def observe_next_workspace_with_coverage(
             if exc.error_code == "cruxible.source_file.coordinate_skew":
                 coordinate_skew = True
         except Exception:  # noqa: BLE001 - fake/offline coverage clients fall back gracefully
-            governed = {}
-            governed_resolved_ids.clear()
-            non_workspace_live_ids.clear()
+            if only_set is None:
+                governed = {}
+                governed_resolved_ids.clear()
+                non_workspace_live_ids.clear()
             unregistered_cited_ids.clear()
             unregistered_cited_supported = False
             listed_git_oid = None
@@ -2839,6 +2854,7 @@ def observe_next_workspace_with_coverage(
             else:
                 continue
         except (OSError, ValueError, CruxibleError):
+            base.pop("observed_roots", None)
             continue
         material[source_id] = content
         document_id = entry.get("document_id")

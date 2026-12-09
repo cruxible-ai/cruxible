@@ -692,6 +692,7 @@ class CruxibleClient:
         source_class: Literal["workspace", "remote", "snapshot"] | None = None,
         include_retired: bool = False,
         cited_only: bool = False,
+        include_unregistered_cited: bool = False,
         source_id: str | None = None,
         source_ids: tuple[str, ...] | list[str] | None = None,
         root: str | None = None,
@@ -711,6 +712,8 @@ class CruxibleClient:
             params["include_retired"] = "true"
         if cited_only:
             params["cited_only"] = "true"
+        if include_unregistered_cited:
+            params["include_unregistered_cited"] = "true"
         if source_id is not None:
             params["source_id"] = source_id
         if source_ids is not None:
