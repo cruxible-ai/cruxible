@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 import yaml
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -135,6 +135,209 @@ def compile_client_file_context(
             context.accepted_coordinate.model_dump(mode="json")
         ),
         accepted_documents=accepted,
+    )
+
+
+#: Why ``files propose`` refused to resolve a requested target to one Document.
+FileProposeRefusalReason = Literal[
+    "not_found",
+    "evidence_only",
+    "ambiguous",
+    "bundle_target_missing",
+]
+
+
+class FileProposeResolutionError(WorkspaceFileError):
+    """A ``files propose`` target could not be resolved to one compiled Document."""
+
+    error_code = "cruxible.files.propose_target_refused"
+
+    def __init__(
+        self,
+        reason: FileProposeRefusalReason,
+        detail: str,
+        *,
+        candidates: tuple[str, ...] = (),
+        repair_commands: tuple[str, ...] = (),
+    ) -> None:
+        self.reason: FileProposeRefusalReason = reason
+        self.detail = detail
+        self.candidates = candidates
+        self.repair_commands = repair_commands
+        super().__init__(f"{self.error_code}: ({reason}) {detail}")
+
+
+def resolve_propose_file(
+    file: str,
+    *,
+    bundle: FileCompilationBundle,
+    catalog: FileCatalog | None = None,
+    repository_root: Path | None = None,
+    aliases: Mapping[str, Path] | None = None,
+    client: Any = None,
+    instance_id: str | None = None,
+) -> str:
+    """Resolve a ``files propose`` target (source name or workspace path) to ``source.name``.
+
+    Resolution order:
+    1. Exact match against registered ``source.name`` in ``bundle.documents``.
+    2. When ``catalog`` is absent (standalone frozen ``--bundle``), refuse with a
+       repair hint listing the bundle's registered ``source.name`` candidates.
+    3. Exact match against an evidence-only entry's ``name`` in ``catalog`` ->
+       refuse as evidence-only.
+    4. Normalize ``file`` against ``repository_root`` and match catalog ``locator``
+       paths and live governed workspace source paths (O(1) keyed lookup per root
+       alias). Refuse cleanly if ambiguous across multiple compiled Documents,
+       matched only to evidence-only entry/entries, or unmatched.
+
+    ``ResolvedFileInput`` remains path-free; callers send the returned canonical
+    ``source.name`` to ``propose_file_bundle``.
+    """
+
+    document_names = tuple(item.source.name for item in bundle.documents)
+    document_name_set = set(document_names)
+    if file in document_name_set:
+        return file
+
+    sorted_doc_names = tuple(sorted(document_name_set))
+    if catalog is None:
+        if sorted_doc_names:
+            candidates_text = ", ".join(sorted_doc_names)
+            raise FileProposeResolutionError(
+                "bundle_target_missing",
+                f"file {file!r} compiles to no Document in this frozen bundle "
+                "(frozen bundles match registered source.name only, not workspace paths); "
+                f"registered source.name candidates: {candidates_text}",
+                candidates=sorted_doc_names,
+                repair_commands=(
+                    f"Pass --file <NAME> using one of: {candidates_text} "
+                    "(or omit --bundle to resolve workspace paths from the catalog).",
+                ),
+            )
+        raise FileProposeResolutionError(
+            "bundle_target_missing",
+            f"file {file!r} compiles to no Document: this frozen bundle contains no "
+            "compiled Documents",
+            candidates=(),
+            repair_commands=(
+                "Declare Document fields (document_id, document_kind, title, media_type "
+                "and governance_scope) in .cruxible/files.yaml and recompile.",
+            ),
+        )
+
+    file_entries = tuple(entry for entry in catalog.entries if isinstance(entry, FileCatalogEntry))
+    entries_by_name = {entry.name: entry for entry in file_entries}
+    if file in entries_by_name:
+        raise FileProposeResolutionError(
+            "evidence_only",
+            f"file {file!r} compiles to no Document: its catalog entry is evidence-only "
+            "(give it document_id, document_kind, title, media_type and governance_scope "
+            "to propose it)",
+            candidates=(file,),
+        )
+
+    from cruxible_client.authoring.source_file import load_local_root_aliases
+
+    root = (repository_root or Path.cwd()).expanduser().resolve()
+    merged_aliases: dict[str, Path] = load_local_root_aliases(root)
+    merged_aliases["default"] = root
+    for alias_name, alias_path in (aliases or {}).items():
+        merged_aliases[alias_name] = alias_path.expanduser().resolve()
+
+    raw_path = Path(file).expanduser()
+    target_path = raw_path.resolve() if raw_path.is_absolute() else (root / raw_path).resolve()
+
+    catalog_matches: list[FileCatalogEntry] = []
+    for entry in file_entries:
+        locator_path = Path(entry.locator)
+        if locator_path.is_absolute():
+            entry_path = locator_path.expanduser().resolve()
+        elif entry.root_alias is None:
+            entry_path = (root / locator_path).resolve()
+        else:
+            alias_root = merged_aliases.get(entry.root_alias)
+            if alias_root is None:
+                continue
+            entry_path = (alias_root / locator_path).resolve()
+        if entry_path == target_path:
+            catalog_matches.append(entry)
+
+    governed_source_ids: list[str] = []
+    if client is not None and instance_id is not None and hasattr(client, "list_sources"):
+        alias_order = [
+            ("default", merged_aliases["default"]),
+            *(
+                (k, merged_aliases[k])
+                for k in sorted(merged_aliases, key=lambda item: item.encode("utf-8"))
+                if k != "default"
+            ),
+        ]
+        for alias_name, alias_dir in alias_order:
+            if not target_path.is_relative_to(alias_dir) or target_path == alias_dir:
+                continue
+            rel_posix = target_path.relative_to(alias_dir).as_posix()
+            try:
+                page = client.list_sources(
+                    instance_id,
+                    source_class="workspace",
+                    root=alias_name,
+                    path=rel_posix,
+                    include_retired=False,
+                    limit=10,
+                )
+            except Exception:  # noqa: BLE001 - fall back to catalog locators when unavailable
+                continue
+            for item in page.items:
+                sid = str(item.source.source_id)
+                if sid not in governed_source_ids:
+                    governed_source_ids.append(sid)
+
+    matched_doc_names: set[str] = set()
+    matched_evidence_only_names: set[str] = set()
+    for entry in catalog_matches:
+        if entry.name in document_name_set:
+            matched_doc_names.add(entry.name)
+        else:
+            matched_evidence_only_names.add(entry.name)
+    for sid in governed_source_ids:
+        if sid in document_name_set:
+            matched_doc_names.add(sid)
+        else:
+            matched_evidence_only_names.add(sid)
+
+    if len(matched_doc_names) == 1:
+        return next(iter(matched_doc_names))
+    if len(matched_doc_names) > 1:
+        ambiguous = tuple(sorted(matched_doc_names))
+        candidates_text = ", ".join(ambiguous)
+        raise FileProposeResolutionError(
+            "ambiguous",
+            f"file path {file!r} ambiguously matches multiple compiled Documents "
+            f"({candidates_text}); specify one registered source.name instead",
+            candidates=ambiguous,
+            repair_commands=(f"Pass --file <NAME> using one of: {candidates_text}",),
+        )
+    if matched_evidence_only_names:
+        evidence_names = tuple(sorted(matched_evidence_only_names))
+        names_text = ", ".join(evidence_names)
+        raise FileProposeResolutionError(
+            "evidence_only",
+            f"file {file!r} (matched source {names_text}) compiles to no Document: "
+            "its catalog entry is evidence-only (give it document_id, document_kind, "
+            "title, media_type and governance_scope to propose it)",
+            candidates=evidence_names,
+        )
+    hint = (
+        f"; registered source.name candidates: {', '.join(sorted_doc_names)}"
+        if sorted_doc_names
+        else ""
+    )
+    raise FileProposeResolutionError(
+        "not_found",
+        f"file {file!r} compiles to no Document: it is not catalogued, or its entry "
+        "is evidence-only (give it document_id, document_kind, title, media_type "
+        f"and governance_scope to propose it){hint}",
+        candidates=sorted_doc_names,
     )
 
 
@@ -676,6 +879,8 @@ __all__ = [
     "FileCatalogEdit",
     "FileCatalogEditError",
     "FileCatalogEditRefusal",
+    "FileProposeRefusalReason",
+    "FileProposeResolutionError",
     "WorkspaceCatalog",
     "WorkspaceFileError",
     "add_catalog_entry",
@@ -684,6 +889,7 @@ __all__ = [
     "ensure_catalog_entries",
     "media_type_for",
     "remove_catalog_entry",
+    "resolve_propose_file",
     "compile_client_file_context",
     "load_file_catalog",
     "mapped_root_aliases",

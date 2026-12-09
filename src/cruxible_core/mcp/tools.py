@@ -1034,7 +1034,9 @@ def register_tools(
     def cruxible_files_propose(
         instance_id: InstanceId = None,
         *,
-        file: Annotated[str, Field(description="The catalog file to propose.")],
+        file: Annotated[
+            str, Field(description="The catalog file name or workspace path to propose.")
+        ],
         proposal_name: str,
         catalog_path: Annotated[
             str | None,

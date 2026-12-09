@@ -6034,7 +6034,12 @@ def check_files(
     type=click.Path(exists=True, dir_okay=False),
     help="A bundle files compile wrote (default: compile the workspace catalog now).",
 )
-@click.option("--file", "file", required=True, help="The catalog file to propose.")
+@click.option(
+    "--file",
+    "file",
+    required=True,
+    help="The catalog file name or workspace path to propose.",
+)
 @click.option("--name", "proposal_name", required=True, help="The proposal's name.")
 @click.option("--no-accept", is_flag=True, help="Propose only; do not land the change.")
 @_file_options
@@ -6063,6 +6068,7 @@ def propose_files(
     them. The compilation it came from is recorded with it.
     """
     _ensure("FileCompilationBundle")
+    from cruxible_client.authoring.files import resolve_propose_file
 
     if bundle_path is not None and (
         portable_catalog or local_catalog or root_alias or repository_root
@@ -6074,29 +6080,38 @@ def propose_files(
         if frozen is not None
         else _file_catalog_and_root(portable_catalog, local_catalog, repository_root)
     )
+    resolved_target: list[str] = []
 
     def call(client: CruxibleClient, instance_id: str) -> contracts.ProposalInspection:
         bundle = frozen
+        catalog: FileCatalog | None = None
+        root: Path | None = None
+        aliases: dict[str, Path] = {}
         if bundle is None:
             assert catalog_and_root is not None
             catalog, root = catalog_and_root
+            aliases = _root_aliases(root_alias)
             bundle = _compile_remote_context(
                 client,
                 instance_id,
                 catalog=catalog,
                 repository_root=root,
-                aliases=_root_aliases(root_alias),
+                aliases=aliases,
             )
-        if file not in {item.source.name for item in bundle.documents}:
-            raise click.ClickException(
-                f"file {file!r} compiles to no Document: it is not catalogued, or its "
-                "entry is evidence-only (give it document_id, document_kind, title, "
-                "media_type and governance_scope to propose it)"
-            )
+        target = resolve_propose_file(
+            file,
+            bundle=bundle,
+            catalog=catalog,
+            repository_root=root,
+            aliases=aliases,
+            client=client,
+            instance_id=instance_id,
+        )
+        resolved_target.append(target)
         return client.propose_file_bundle(
             instance_id,
             bundle=bundle.model_dump(mode="json"),
-            file=file,
+            file=target,
             proposal_name=proposal_name,
             dry_run=dry_run,
             at=at,
@@ -6109,7 +6124,8 @@ def propose_files(
         return
     admission = result.proposal.get("admission")
     proposal_id = admission.get("proposal_id") if isinstance(admission, dict) else None
-    click.echo(f"{file}: {result.status}")
+    shown_file = resolved_target[0] if resolved_target else file
+    click.echo(f"{shown_file}: {result.status}")
     if proposal_id:
         click.echo(f"Proposal: {proposal_id}")
     _echo_landing(result.outcome)

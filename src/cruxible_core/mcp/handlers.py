@@ -91,7 +91,7 @@ from cruxible_client.contracts.duplicates import (
     DuplicatesAuditResult,
 )
 from cruxible_client.contracts.errors import ReviewedCandidateChanged, WriteRefusalError
-from cruxible_client.contracts.file_catalog import FileCompilationBundle
+from cruxible_client.contracts.file_catalog import FileCatalog, FileCompilationBundle
 from cruxible_client.contracts.get_reads import (
     ByteRange,
     GetRequest,
@@ -1175,31 +1175,45 @@ def handle_playbill_files_propose(
     The adapter reads the files, so no file bytes travel through the caller.
     """
 
-    frozen = handle_playbill_files_compile(
-        instance_id,
+    from cruxible_client.authoring.files import FileProposeResolutionError, resolve_propose_file
+
+    catalog, repository, aliases = _load_mcp_file_catalog_inputs(
         catalog_path=catalog_path,
         repository_root=repository_root,
         local_catalog_path=local_catalog_path,
-        root_aliases=root_aliases or {},
+        root_aliases=root_aliases,
     )
-    if file not in {item.source.name for item in frozen.documents}:
-        raise DataValidationError(
-            f"file {file!r} compiles to no Document: it is not catalogued, or its "
-            "catalog entry is evidence-only (give it document_id, document_kind, title, "
-            "media_type and governance_scope to propose it)"
-        )
-    return _daemon_call(
-        lambda client: client.propose_file_bundle(
+    frozen = _compile_mcp_file_catalog(
+        instance_id,
+        catalog=catalog,
+        repository=repository,
+        aliases=aliases,
+    )
+
+    def _propose(client: CruxibleClient) -> contracts.ProposalInspection:
+        try:
+            target = resolve_propose_file(
+                file,
+                bundle=frozen,
+                catalog=catalog,
+                repository_root=repository,
+                aliases=aliases,
+                client=client,
+                instance_id=instance_id,
+            )
+        except FileProposeResolutionError as exc:
+            raise DataValidationError(str(exc)) from exc
+        return client.propose_file_bundle(
             instance_id,
             bundle=frozen.model_dump(mode="json"),
-            file=file,
+            file=target,
             proposal_name=proposal_name,
             dry_run=dry_run,
             at=at,
             accept=accept,
-        ),
-        operation_name="cruxible_files_propose",
-    )
+        )
+
+    return _daemon_call(_propose, operation_name="cruxible_files_propose")
 
 
 def handle_playbill_compiler_upgrade(
@@ -2567,21 +2581,13 @@ def handle_playbill_coverage(
     )
 
 
-def handle_playbill_files_compile(
-    instance_id: str,
+def _load_mcp_file_catalog_inputs(
     *,
     catalog_path: str | None = None,
     repository_root: str = ".",
     local_catalog_path: str | None = None,
     root_aliases: Mapping[str, str] | None = None,
-) -> FileCompilationBundle:
-    """Compile the workspace's catalogued files without exposing path or digest plumbing.
-
-    With no ``catalog_path`` the catalog is discovered as every other command
-    finds it (``.cruxible/files.yaml`` or ``files.yaml``, plus
-    ``.cruxible/files.local.yaml``).
-    """
-
+) -> tuple[FileCatalog, Path, dict[str, Path]]:
     workspace = mcp_workspace_root()
     if catalog_path is None:
         if local_catalog_path is not None:
@@ -2605,6 +2611,16 @@ def handle_playbill_files_compile(
             for name, path in (root_aliases or {}).items()
         }
     )
+    return catalog, repository, aliases
+
+
+def _compile_mcp_file_catalog(
+    instance_id: str,
+    *,
+    catalog: FileCatalog,
+    repository: Path,
+    aliases: Mapping[str, Path],
+) -> FileCompilationBundle:
     return _daemon_call(
         lambda client: compile_client_file_context(
             client,
@@ -2614,6 +2630,35 @@ def handle_playbill_files_compile(
             aliases=aliases,
         ),
         operation_name="cruxible_files_compile",
+    )
+
+
+def handle_playbill_files_compile(
+    instance_id: str,
+    *,
+    catalog_path: str | None = None,
+    repository_root: str = ".",
+    local_catalog_path: str | None = None,
+    root_aliases: Mapping[str, str] | None = None,
+) -> FileCompilationBundle:
+    """Compile the workspace's catalogued files without exposing path or digest plumbing.
+
+    With no ``catalog_path`` the catalog is discovered as every other command
+    finds it (``.cruxible/files.yaml`` or ``files.yaml``, plus
+    ``.cruxible/files.local.yaml``).
+    """
+
+    catalog, repository, aliases = _load_mcp_file_catalog_inputs(
+        catalog_path=catalog_path,
+        repository_root=repository_root,
+        local_catalog_path=local_catalog_path,
+        root_aliases=root_aliases,
+    )
+    return _compile_mcp_file_catalog(
+        instance_id,
+        catalog=catalog,
+        repository=repository,
+        aliases=aliases,
     )
 
 
