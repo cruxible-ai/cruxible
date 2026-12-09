@@ -2344,6 +2344,14 @@ def observe_next_workspace_with_coverage(
     # Read ONLY cited / Document-linked / Note-linked governed workspace sources so
     # idle `next` reads never scale with uncited workspace registrations, or ONLY the
     # requested `only_source_ids` via keyed lookups for scoped repin/settlement checks.
+    # Bind source listing, coverage resolution, and the caller's subsequent `next` read
+    # to one verified coordinate so concurrent head advances never fabricate `gone`.
+    pinned_coordinate: contracts.AcceptedCoordinate | None = (
+        contracts.AcceptedCoordinate.model_validate(coordinate) if coordinate is not None else None
+    )
+    pinned_at: str | None = pinned_coordinate.git_oid if pinned_coordinate is not None else None
+    listed_git_oid: str | None = None
+    coordinate_skew = False
     governed_workspace_paths: dict[str, tuple[Path, str | None]] = {}
     governed_resolved_ids: set[str] = set()
     unregistered_cited_ids: set[str] = set()
@@ -2354,30 +2362,50 @@ def observe_next_workspace_with_coverage(
         client_supports_sources = True
         governed: dict[str, SourceRegistration] = {}
         try:
+            if pinned_coordinate is None and hasattr(client, "head"):
+                head_res = cast(Any, client).head(instance_id)
+                head_coord = getattr(head_res, "coordinate", None)
+                if head_coord is not None:
+                    pinned_coordinate = contracts.AcceptedCoordinate.model_validate(
+                        head_coord.model_dump(mode="json")
+                        if hasattr(head_coord, "model_dump")
+                        else head_coord
+                    )
+                    pinned_at = pinned_coordinate.git_oid
             if only_set is not None:
                 ordered_ids = sorted(only_set, key=lambda item: item.encode("utf-8"))
                 list_fn = cast(Any, client).list_sources
-                supports_batch = False
-                if len(ordered_ids) > 1:
-                    import inspect
+                import inspect
 
-                    sig_params: Mapping[str, inspect.Parameter] = {}
-                    try:
-                        sig_params = inspect.signature(list_fn).parameters
-                    except (TypeError, ValueError):
-                        sig_params = {}
-                    supports_batch = "source_ids" in sig_params or any(
-                        p.kind is inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
-                    )
+                sig_params: Mapping[str, inspect.Parameter] = {}
+                try:
+                    sig_params = inspect.signature(list_fn).parameters
+                except (TypeError, ValueError):
+                    sig_params = {}
+                has_var_kw = any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+                )
+                supports_batch = len(ordered_ids) > 1 and ("source_ids" in sig_params or has_var_kw)
+                supports_at = "at" in sig_params or has_var_kw
                 if supports_batch:
                     for start in range(0, len(ordered_ids), 500):
                         chunk = ordered_ids[start : start + 500]
-                        page = list_fn(
-                            instance_id,
-                            source_ids=chunk,
-                            include_retired=False,
-                            limit=len(chunk),
-                        )
+                        call_kwargs: dict[str, Any] = {
+                            "source_ids": chunk,
+                            "include_retired": False,
+                            "limit": len(chunk),
+                        }
+                        if supports_at and pinned_at is not None:
+                            call_kwargs["at"] = pinned_at
+                        page = list_fn(instance_id, **call_kwargs)
+                        page_oid = getattr(page, "git_oid", None)
+                        if isinstance(page_oid, str) and page_oid:
+                            if pinned_at is None:
+                                pinned_at = page_oid
+                            if listed_git_oid is None:
+                                listed_git_oid = page_oid
+                            elif listed_git_oid != page_oid:
+                                coordinate_skew = True
                         for entry in page.items:
                             reg = SourceRegistration.model_validate(
                                 entry.source.model_dump(mode="json")
@@ -2390,12 +2418,22 @@ def observe_next_workspace_with_coverage(
                                 governed[reg.source_id] = reg
                 else:
                     for sid in ordered_ids:
-                        page = list_fn(
-                            instance_id,
-                            source_id=sid,
-                            include_retired=False,
-                            limit=1,
-                        )
+                        call_kwargs = {
+                            "source_id": sid,
+                            "include_retired": False,
+                            "limit": 1,
+                        }
+                        if supports_at and pinned_at is not None:
+                            call_kwargs["at"] = pinned_at
+                        page = list_fn(instance_id, **call_kwargs)
+                        page_oid = getattr(page, "git_oid", None)
+                        if isinstance(page_oid, str) and page_oid:
+                            if pinned_at is None:
+                                pinned_at = page_oid
+                            if listed_git_oid is None:
+                                listed_git_oid = page_oid
+                            elif listed_git_oid != page_oid:
+                                coordinate_skew = True
                         if not page.items:
                             continue
                         reg = SourceRegistration.model_validate(
@@ -2412,12 +2450,18 @@ def observe_next_workspace_with_coverage(
                     source_class="workspace",
                     include_retired=False,
                     cited_only=True,
+                    at=pinned_at,
                     need_coordinate=False,
                     unregistered_out=unregistered_cited_ids,
                 )
+                if _coord.git_oid and _coord.git_oid != "0" * 40:
+                    listed_git_oid = _coord.git_oid
+            if pinned_at is not None and listed_git_oid is not None and listed_git_oid != pinned_at:
+                coordinate_skew = True
         except Exception:  # noqa: BLE001 - fake/offline coverage clients fall back gracefully
             governed = {}
             unregistered_cited_ids.clear()
+            listed_git_oid = None
             client_supports_sources = False
             source_listing_failed = True
         if governed:
@@ -2677,7 +2721,7 @@ def observe_next_workspace_with_coverage(
         entries_list.sort(key=lambda item: str(item.get("source_id", "")).encode("utf-8"))
         base["source_observations"] = entries_list
 
-    if source_listing_failed:
+    if source_listing_failed or coordinate_skew:
         base.pop("observed_roots", None)
     elif valid_workspace and (has_governed_workspace or client_supports_sources):
         base["observed_roots"] = list(observed_roots)
@@ -2688,25 +2732,27 @@ def observe_next_workspace_with_coverage(
 
     entries = base.get("source_observations")
     if not isinstance(entries, (list, tuple)) or not entries:
+        resolved_coordinate: contracts.AcceptedCoordinate | None = (
+            pinned_coordinate if (client_supports_sources and not coordinate_skew) else None
+        )
         if only_set is not None:
-            return base, None
-        resolved_coordinate: contracts.AcceptedCoordinate | None = None
+            return base, resolved_coordinate
         try:
             local_sources = WorkspaceFiles(root)
         except (OSError, ValueError, CruxibleError):
             local_sources = None
         if local_sources is not None and local_sources.procedure_projection_entries:
-            if coordinate is not None:
-                resolved_coordinate = contracts.AcceptedCoordinate.model_validate(coordinate)
-            else:
-                resolved_coordinate = (
-                    resolve_coordinate()
-                    if resolve_coordinate is not None
-                    else contracts.AcceptedCoordinate.model_validate(
-                        client.head(instance_id).coordinate.model_dump(mode="json")
+            if resolved_coordinate is None:
+                if pinned_coordinate is not None:
+                    resolved_coordinate = pinned_coordinate
+                else:
+                    resolved_coordinate = (
+                        resolve_coordinate()
+                        if resolve_coordinate is not None
+                        else contracts.AcceptedCoordinate.model_validate(
+                            client.head(instance_id).coordinate.model_dump(mode="json")
+                        )
                     )
-                )
-        if resolved_coordinate is not None:
             projection = observe_projection_coverage(
                 workspace,
                 coordinate=resolved_coordinate,
@@ -2773,11 +2819,12 @@ def observe_next_workspace_with_coverage(
 
     if not payloads:
         base["source_observations"] = []
-        return base, None
+        return base, (None if coordinate_skew else pinned_coordinate)
 
+    resolve_at = pinned_coordinate if pinned_coordinate is not None else coordinate
     resolve_kwargs: dict[str, Any] = {
         "observations": payloads,
-        "at": coordinate,
+        "at": resolve_at,
         "budget": {
             "tag": "playbill-coverage-card-budget-v1",
             "max_cards_per_span": MAX_PROJECTION_CARDS_PER_SOURCE,
@@ -2806,15 +2853,16 @@ def observe_next_workspace_with_coverage(
     )
     returned_at = coverage.coordinate.model_dump(mode="json")
     expected_at = (
-        coordinate.model_dump(mode="json")
-        if isinstance(coordinate, contracts.AcceptedCoordinate)
-        else dict(coordinate)
-        if coordinate is not None
-        else None
+        pinned_coordinate.model_dump(mode="json") if pinned_coordinate is not None else None
     )
-    coordinate_matches = coverage.result.get("at") == returned_at and (
-        expected_at is None or expected_at == returned_at
+    coordinate_matches = (
+        not coordinate_skew
+        and coverage.result.get("at") == returned_at
+        and (expected_at is None or expected_at == returned_at)
+        and (listed_git_oid is None or returned_at.get("git_oid") == listed_git_oid)
     )
+    if not coordinate_matches:
+        base.pop("observed_roots", None)
     returned_profile = coverage.result.get("access_profile")
     profile_matches = isinstance(returned_profile, Mapping) and (
         access_profile is None

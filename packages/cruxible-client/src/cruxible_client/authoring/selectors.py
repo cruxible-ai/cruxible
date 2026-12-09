@@ -436,10 +436,17 @@ class WorkspaceFiles:
         missing or uncatalogued). The one rule every citation follows.
         """
 
+        requested_text = str(requested)
         path = Path(requested).expanduser()
-        resolved = (path if path.is_absolute() else self.workspace / path).resolve()
-        if not resolved.exists() and str(requested) in self._by_name:
-            return self._resolved_path(self._by_name[str(requested)])
+        candidate = path if path.is_absolute() else self.workspace / path
+        try:
+            resolved = candidate.resolve()
+            exists = resolved.exists()
+        except OSError:
+            resolved = candidate
+            exists = False
+        if not exists and requested_text in self._by_name:
+            return self._resolved_path(self._by_name[requested_text])
         return resolved
 
     def select(self, requested: str | Path) -> FileSelector:
@@ -493,7 +500,16 @@ class WorkspaceFiles:
         if text in self._by_name:
             return text
         path = Path(text)
-        resolved = (path if path.is_absolute() else self.workspace / path).expanduser().resolve()
+        try:
+            resolved = (
+                (path if path.is_absolute() else self.workspace / path).expanduser().resolve()
+            )
+        except OSError:
+            known = ", ".join(entry.name for entry in self.file_entries) or "none"
+            raise SourceSelectionError(
+                f"{text!r} is neither a catalogued file name nor the path of one catalogued "
+                f"file (0 catalogued files locate it; catalogued files: {known})"
+            ) from None
         matches = self.entries_for_path(resolved)
         if len(matches) == 1:
             return matches[0].name
@@ -568,7 +584,11 @@ def catalogued_path(workspace: Path, file: str) -> str:
 
     path = Path(file).expanduser()
     root = workspace.expanduser().resolve()
-    if path.is_absolute() or (root / path).exists():
+    try:
+        exists_in_workspace = (root / path).exists()
+    except OSError:
+        exists_in_workspace = False
+    if path.is_absolute() or exists_in_workspace:
         return file
     try:
         from cruxible_client.authoring.source_file import load_local_workspace_sources

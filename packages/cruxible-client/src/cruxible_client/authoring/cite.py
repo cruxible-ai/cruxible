@@ -7,6 +7,7 @@ sections), external local snapshots stored in CAS, and existing ``CAP-`` /
 
 from __future__ import annotations
 
+import errno
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -113,16 +114,24 @@ class CitationSpec:
             or self.source_id is not None
         )
 
+        name_too_long = False
+
         def _safe_resolve(path: Path) -> Path | None:
+            nonlocal name_too_long
             try:
                 return path.resolve()
-            except OSError:
+            except OSError as exc:
+                if exc.errno == errno.ENAMETOOLONG:
+                    name_too_long = True
                 return None
 
         def _safe_is_file(path: Path) -> bool:
+            nonlocal name_too_long
             try:
                 return path.is_file()
-            except OSError:
+            except OSError as exc:
+                if exc.errno == errno.ENAMETOOLONG:
+                    name_too_long = True
                 return False
 
         # Locate local file relative to workspace (first) or absolute/cwd.
@@ -167,7 +176,7 @@ class CitationSpec:
                 and _SOURCE_ID_RE.fullmatch(self.target)
             ):
                 # Existing registered snapshot source id (no local file of that name).
-                if "/" not in self.target and not Path(self.target).suffix:
+                if "/" not in self.target and (name_too_long or not Path(self.target).suffix):
                     return SnapshotEvidence(
                         source_id=self.target,
                         anchor=self.anchor,

@@ -455,11 +455,12 @@ def read_governed_sources(
         if cited_only:
             list_kwargs["cited_only"] = True
         page = client.list_sources(instance_id, **list_kwargs)
-        if pinned_at is None:
-            pinned_at = page.git_oid
+        page_oid = getattr(page, "git_oid", None)
+        if pinned_at is None and isinstance(page_oid, str) and page_oid:
+            pinned_at = page_oid
         if coordinate is None:
             coordinate = AcceptedCoordinate(
-                git_oid=page.git_oid,
+                git_oid=page_oid if isinstance(page_oid, str) and page_oid else "0" * 40,
                 semantic_root="sha256:" + "0" * 64,
                 generation_root="sha256:" + "0" * 64,
                 compiler_digest="sha256:" + "0" * 64,

@@ -1701,3 +1701,137 @@ def test_long_source_ids_catalog_adapter_and_cite_snapshot_boundary(tmp_path: Pa
         resolved = cite(sid, snapshot=True).resolve(workspace=tmp_path)
         assert isinstance(resolved, SnapshotEvidence)
         assert resolved.source_id == sid
+
+    # Dotted 256-char source ID (`"a" * 254 + ".z"`) must work across WorkspaceFiles.select,
+    # catalogued_path / file-evidence preparation, cite(..., snapshot=True), and snapshot prep.
+    from cruxible_client.authoring.doc_writes import _observe_snapshot_evidence
+    from cruxible_client.authoring.selectors import catalogued_path
+
+    dotted_256 = "a" * 254 + ".z"
+    assert len(dotted_256) == 256
+    ws_dot = tmp_path / "ws_dotted_256"
+    (ws_dot / ".cruxible").mkdir(parents=True)
+    (ws_dot / "body.md").write_text("alpha line\nbeta line\n")
+    (ws_dot / ".cruxible" / "files.yaml").write_text(
+        "format: cruxible-sources-v1\n"
+        "sources:\n"
+        f"  {dotted_256}:\n"
+        "    class: workspace\n"
+        "    path: body.md\n"
+    )
+    selector = WorkspaceFiles(ws_dot).select(dotted_256)
+    assert selector.source_id == dotted_256
+    assert selector.path == (ws_dot / "body.md").resolve()
+    assert catalogued_path(ws_dot, dotted_256) == "body.md"
+    resolved_dot = cite(dotted_256, snapshot=True).resolve(workspace=ws_dot)
+    assert isinstance(resolved_dot, SnapshotEvidence)
+    assert resolved_dot.source_id == dotted_256 or resolved_dot.snapshot == dotted_256
+    prepared_snap, reg = _observe_snapshot_evidence(
+        SnapshotEvidence(snapshot=dotted_256, whole=True),
+        workspace=ws_dot,
+        client=None,
+        instance_id=None,
+    )
+    assert prepared_snap.source_id == dotted_256
+    assert prepared_snap.snapshot is None
+    assert reg is None
+
+
+def test_unregistered_cited_ids_excludes_retired_claims_and_stays_flat_with_unrelated_captures(
+    tmp_path: Path,
+) -> None:
+    """Legacy source discovery reads live_file_citations only (excludes retired & null captures)."""
+    from cruxible_client.contracts.write import RetireChange, SelfEvidence
+    from cruxible_core.service.discovery.source_reads import (
+        list_registered_sources,
+        list_unregistered_cited_source_ids,
+    )
+
+    instance, keys = _seed_family_admitting_world(tmp_path)
+    legacy_body = b"legacy cited content\n"
+    out = service_playbill_write(
+        instance,
+        request=WriteRequest(
+            changes=(
+                SetChange(
+                    subject=f"{KIND}/legacy-only",
+                    field="title",
+                    value="Legacy",
+                    evidence=_whole_file_obs("legacy-a", legacy_body),
+                ),
+            ),
+            because="seed legacy unregistered citation",
+        ),
+        caller=_caller(keys),
+    )
+    assert out.status == "accepted", out
+    assert list_unregistered_cited_source_ids(instance, instance.accepted_coordinate()) == (
+        "legacy-a",
+    )
+
+    # Retire the only Claim citing legacy-a -> must disappear immediately from unregistered IDs.
+    ret = service_playbill_write(
+        instance,
+        request=WriteRequest(
+            changes=(RetireChange(target=f"{KIND}/legacy-only#title"),),
+            because="retire legacy claim",
+        ),
+        caller=_caller(keys),
+    )
+    assert ret.status == "accepted", ret
+    assert list_unregistered_cited_source_ids(instance, instance.accepted_coordinate()) == ()
+
+    def _add_self_captures(start: int, count: int) -> None:
+        changes = tuple(
+            SetChange(
+                subject=f"{KIND}/self-{i:04d}",
+                field="title",
+                value=f"Self {i}",
+                evidence=SelfEvidence(self=f"note-{i}"),
+            )
+            for i in range(start, start + count)
+        )
+        res = service_playbill_write(
+            instance,
+            request=WriteRequest(changes=changes, because=f"seed {count} self-evidenced claims"),
+            caller=_caller(keys),
+        )
+        assert res.status == "accepted", res
+
+    def _measure_steps() -> tuple[int, int]:
+        coord = instance.accepted_coordinate()
+        unreg_steps = 0
+        reg_steps = 0
+
+        def _count_unreg() -> int:
+            nonlocal unreg_steps
+            unreg_steps += 1
+            return 0
+
+        def _count_reg() -> int:
+            nonlocal reg_steps
+            reg_steps += 1
+            return 0
+
+        with instance.bind_accepted_projection(coord) as proj:
+            proj.typed.connection.set_progress_handler(_count_unreg, 1)
+            try:
+                assert list_unregistered_cited_source_ids(instance, coord) == ()
+            finally:
+                proj.typed.connection.set_progress_handler(None, 0)
+            proj.typed.connection.set_progress_handler(_count_reg, 1)
+            try:
+                rows, _ = list_registered_sources(
+                    instance, coord, source_class="workspace", cited_only=True
+                )
+                assert rows == ()
+            finally:
+                proj.typed.connection.set_progress_handler(None, 0)
+        return unreg_steps, reg_steps
+
+    _add_self_captures(0, 12)
+    unreg_12, reg_12 = _measure_steps()
+    _add_self_captures(12, 120)
+    unreg_132, reg_132 = _measure_steps()
+    assert unreg_132 == unreg_12, (unreg_12, unreg_132)
+    assert reg_132 == reg_12, (reg_12, reg_132)
