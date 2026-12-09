@@ -471,6 +471,7 @@ class AutomationSuccessionDraft:
         line_overrides: Mapping[str, Mapping[str, Any]] | None = None,
         renew_mandate: bool = False,
         mandate_expires: str | timedelta | datetime | None = None,
+        mandate_expires_at: datetime | None = None,
         rationale: str | None = None,
     ) -> None:
         self._cx = cx
@@ -481,10 +482,19 @@ class AutomationSuccessionDraft:
                 f"automation succession handle {self.name!r} does not match replacement "
                 f"Procedure {replacement_name!r}; pass a replacement for {self.name!r}"
             )
+        if mandate_expires is not None and mandate_expires_at is not None:
+            raise PipelineError("Pass either mandate_expires= or mandate_expires_at=, not both.")
+        if mandate_expires_at is not None and not isinstance(mandate_expires_at, datetime):
+            raise PipelineError(
+                "mandate_expires_at= must be a datetime (pass a duration string or timedelta "
+                "via mandate_expires= instead)."
+            )
         self._procedure = procedure
         self.carry_lines = carry_lines
         self.renew_mandate = renew_mandate
-        self._mandate_expires = mandate_expires
+        self._mandate_expires = (
+            mandate_expires if mandate_expires is not None else mandate_expires_at
+        )
         self._bindings = None if bindings is None else dict(bindings)
         self._line_overrides = (
             {} if line_overrides is None else {str(k): dict(v) for k, v in line_overrides.items()}
@@ -750,9 +760,13 @@ class AutomationSuccessionDraft:
     ) -> ProcedureMandateInput:
         """Build a scope-preserving settle Mandate successor pinned to the carried Line."""
         expires_str, expires_dt = _format_expires(self._mandate_expires)
-        if expires_str is None and expires_dt is None:
-            prev_seconds = max(1, int((mandate.expires_at - mandate.valid_from).total_seconds()))
-            expires_str = f"PT{prev_seconds}S"
+        if (expires_str is None or not expires_str.strip()) and expires_dt is None:
+            raise PipelineError(
+                f"Renewing settle Mandate {mandate_name!r} requires an explicit expires= "
+                "(or expires_at= / mandate_expires=) validity window; no default duration or "
+                "previous-span copy is applied. Pass expires= / expires_at= (or "
+                "mandate_expires=), or set renew_mandate=False to demote it to propose."
+            )
         scope_items = list(_mandate_scope_to_authoring(mandate.scope))
         subject_creation = list(mandate.subject_creation)
         now = self._cx._clock()  # noqa: SLF001
@@ -863,6 +877,7 @@ class Automation:
         line_overrides: Mapping[str, Mapping[str, Any]] | None = None,
         renew_mandate: bool = False,
         mandate_expires: str | timedelta | datetime | None = None,
+        mandate_expires_at: datetime | None = None,
         rationale: str | None = None,
     ) -> AutomationSuccessionDraft:
         """Build an atomic succession draft carrying affected Lines and Mandates cleanly."""
@@ -876,6 +891,7 @@ class Automation:
             line_overrides=line_overrides,
             renew_mandate=renew_mandate,
             mandate_expires=mandate_expires,
+            mandate_expires_at=mandate_expires_at,
             rationale=rationale,
         )
 
@@ -893,7 +909,8 @@ class MandateRenewalDraft:
         line_name: str,
         mandate_name: str,
         preserve_scope: bool = True,
-        expires: str | timedelta | datetime | None = "P30D",
+        expires: str | timedelta | datetime | None = None,
+        expires_at: datetime | None = None,
         valid_from: datetime | None = None,
         grants: Literal["propose", "settle"] | None = None,
         subject_creation: Sequence[str] | None = None,
@@ -901,11 +918,27 @@ class MandateRenewalDraft:
         suspended: bool | None = None,
         rationale: str | None = None,
     ) -> None:
+        if expires is not None and expires_at is not None:
+            raise PipelineError("Mandate renewal takes either expires= or expires_at=, not both.")
+        if expires_at is not None and not isinstance(expires_at, datetime):
+            raise PipelineError(
+                "Mandate renewal expires_at= must be a datetime (pass a duration string or "
+                "timedelta via expires= instead)."
+            )
+        raw_expires = expires if expires is not None else expires_at
+        if raw_expires is None or (isinstance(raw_expires, str) and not raw_expires.strip()):
+            raise PipelineError(
+                "Mandate renewal requires an explicit expires= (duration such as 'P30D' or "
+                "timedelta) or expires_at= (UTC datetime); no default validity window or "
+                "previous-span copy is applied."
+            )
+        # Validate expires shape eagerly so invalid types/non-positive timedeltas fail immediately.
+        _format_expires(raw_expires)
         self._cx = cx
         self.line_name = line_name.removeprefix("Line:")
         self.mandate_name = mandate_name.removeprefix("ProcedureMandate:")
         self.preserve_scope = preserve_scope
-        self._expires_raw = expires
+        self._expires_raw = raw_expires
         self._valid_from = valid_from
         self._grants_override = grants
         self._subject_creation_override = (
@@ -1047,10 +1080,12 @@ class MandateRenewalDraft:
             else (scope_source.grants if self.preserve_scope else current.grants)
         )
         expires_str, expires_dt = _format_expires(self._expires_raw)
-        if expires_str is None and expires_dt is None:
-            # Preserve the previous duration span when caller passed expires=None.
-            prev_seconds = max(1, int((current.expires_at - current.valid_from).total_seconds()))
-            expires_str = f"PT{prev_seconds}S"
+        if (expires_str is None or not expires_str.strip()) and expires_dt is None:
+            raise PipelineError(
+                "Mandate renewal requires an explicit expires= (duration such as 'P30D' or "
+                "timedelta) or expires_at= (UTC datetime); no default validity window or "
+                "previous-span copy is applied."
+            )
 
         prev_duration = (current.expires_at - current.valid_from).total_seconds()
         if expires_dt is not None and self._valid_from is not None:

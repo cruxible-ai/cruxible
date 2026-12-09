@@ -8041,7 +8041,8 @@ class Line:
         mandate_name: str,
         *,
         preserve_scope: bool = True,
-        expires: str | timedelta | datetime | None = "P30D",
+        expires: str | timedelta | datetime | None = None,
+        expires_at: datetime | None = None,
         valid_from: datetime | None = None,
         grants: Literal["propose", "settle"] | None = None,
         subject_creation: Sequence[str] | None = None,
@@ -8049,10 +8050,12 @@ class Line:
         suspended: bool | None = None,
         rationale: str | None = None,
     ) -> MandateRenewalDraft:
-        """Build a scope-preserving Mandate renewal candidate for this Line.
+        """Build a scope-preserving same-name in-place Mandate renewal candidate for this Line.
 
-        Previews changed duration, exact Line digest, settle -> propose demotions
-        (restoring settled scope from the immediately demoted predecessor when
+        Requires an explicit ``expires=`` (ISO/short duration or ``timedelta``) or
+        ``expires_at=`` (UTC ``datetime``); no default duration or previous-span copy
+        is applied. Previews changed duration, exact Line digest, settle -> propose
+        demotions (restoring settled scope from the immediately demoted predecessor when
         ``preserve_scope=True``), and affected Triggers without manual microsecond
         ``valid_from`` JSON patching. Independent approval remains enforced by
         governance policy.
@@ -8066,6 +8069,7 @@ class Line:
             mandate_name=mandate_name,
             preserve_scope=preserve_scope,
             expires=expires,
+            expires_at=expires_at,
             valid_from=valid_from,
             grants=grants,
             subject_creation=subject_creation,

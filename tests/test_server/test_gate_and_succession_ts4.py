@@ -361,14 +361,25 @@ def test_single_tx_pipeline_succession_renews_settle_mandate_without_demotion(
         assert m_none[0].retire is True
 
         # P2#6: succession preserves schedule= and trigger_name= instead of silently dropping them.
+        # Renewing the active settle Mandate requires explicit expires= / expires_at=.
+        from cruxible_client.advanced import PipelineError
         from cruxible_client.contracts.authoring.inputs import TriggerInput
         from cruxible_client.contracts.triggers import CadenceSchedule
 
         sched = CadenceSchedule(interval_seconds=3600)
+        with pytest.raises(PipelineError, match=r"expires=.*expires_at="):
+            compile_pipeline_definitions(
+                cx,
+                pipe_v3,
+                bindings={"reduce": "triage_prov/2.0.0#reduce"},
+                schedule=sched,
+                trigger_name="sec.ingest.hourly",
+            )
         _n_sched, members_sched = compile_pipeline_definitions(
             cx,
             pipe_v3,
             bindings={"reduce": "triage_prov/2.0.0#reduce"},
+            expires="P30D",
             schedule=sched,
             trigger_name="sec.ingest.hourly",
         )
@@ -377,9 +388,31 @@ def test_single_tx_pipeline_succession_renews_settle_mandate_without_demotion(
         assert trigs[0].name == "sec.ingest.hourly"
         assert trigs[0].line_name == "sec.ingest.line"
 
-        # P2#6: unknown line_name= rejected; carry_lines=False with line options rejected.
-        from cruxible_client.advanced import PipelineError
+        # Explicit expires_at= works for settle renewal on pipeline succession too.
+        fixed_expiry = datetime(2028, 6, 1, tzinfo=UTC)
+        _n_exp_at, members_exp_at = compile_pipeline_definitions(
+            cx,
+            pipe_v3,
+            bindings={"reduce": "triage_prov/2.0.0#reduce"},
+            expires_at=fixed_expiry,
+        )
+        m_exp_at = [m for m in members_exp_at if isinstance(m, ProcedureMandateInput)]
+        assert len(m_exp_at) == 1
+        assert m_exp_at[0].expires_at == fixed_expiry
+        assert m_exp_at[0].expires is None
 
+        # Passing renew_mandate=False demotes to propose without requiring expires=.
+        _n_demote, members_demote = compile_pipeline_definitions(
+            cx,
+            pipe_v3,
+            bindings={"reduce": "triage_prov/2.0.0#reduce"},
+            renew_mandate=False,
+        )
+        m_demote = [m for m in members_demote if isinstance(m, ProcedureMandateInput)]
+        assert len(m_demote) == 1
+        assert m_demote[0].grants == "propose"
+
+        # P2#6: unknown line_name= rejected; carry_lines=False with line options rejected.
         with pytest.raises(PipelineError, match="not bound to pipeline"):
             compile_pipeline_definitions(cx, pipe_v3, line_name="missing.line")
         with pytest.raises(PipelineError, match="carry_lines=False"):

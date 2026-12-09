@@ -3127,6 +3127,7 @@ class PipelineDraft:
         line_overrides: Mapping[str, Mapping[str, Any]] | None = None,
         renew_mandate: bool = False,
         mandate_expires: str | timedelta | datetime | None = None,
+        mandate_expires_at: datetime | None = None,
         rationale: str | None = None,
     ) -> AutomationSuccessionDraft:
         """Build an atomic succession draft carrying affected Lines and Mandates cleanly."""
@@ -3142,6 +3143,7 @@ class PipelineDraft:
             line_overrides=line_overrides,
             renew_mandate=renew_mandate,
             mandate_expires=mandate_expires,
+            mandate_expires_at=mandate_expires_at,
             rationale=rationale or self.rationale,
         )
 
@@ -3981,6 +3983,7 @@ def compile_pipeline_definitions(
     parameters: Mapping[str, Any] | None = None,
     mandate: PipelineMandateMode | None = None,
     expires: str | timedelta | datetime | None = None,
+    expires_at: datetime | None = None,
     schedule: AuthoringTriggerSchedule | None = None,
     carry_lines: bool = True,
     renew_mandate: bool = True,
@@ -4001,11 +4004,26 @@ def compile_pipeline_definitions(
         raise PipelineError("operation= requires provider= when staging a pipeline.")
     if trigger_name is not None and schedule is None:
         raise PipelineError("trigger_name= requires schedule= when staging a pipeline.")
-    if mandate == "none" and (expires is not None or mandate_name is not None):
-        raise PipelineError("mandate='none' cannot be combined with expires= or mandate_name=.")
+    if expires is not None and expires_at is not None:
+        raise PipelineError(
+            "Pass either expires= or expires_at=, not both when staging a pipeline."
+        )
+    if expires_at is not None and not isinstance(expires_at, datetime):
+        raise PipelineError(
+            "expires_at= must be a datetime "
+            "(pass a duration string or timedelta via expires= instead)."
+        )
+    if mandate == "none" and (
+        expires is not None or expires_at is not None or mandate_name is not None
+    ):
+        raise PipelineError(
+            "mandate='none' cannot be combined with expires=, expires_at=, or mandate_name=."
+        )
 
     eff_mandate: PipelineMandateMode = "settle" if mandate is None else mandate
-    eff_expires = "P30D" if expires is None else expires
+    explicit_expires: str | timedelta | datetime | None = (
+        expires if expires is not None else expires_at
+    )
     eff_line_name = line_name or pipe.name
     eff_mandate_name = mandate_name or f"{eff_line_name}.mandate"
     eff_trigger_name = trigger_name or f"{eff_line_name}.trigger"
@@ -4020,7 +4038,7 @@ def compile_pipeline_definitions(
         or line_name is not None
         or parameters is not None
         or mandate is not None
-        or expires is not None
+        or explicit_expires is not None
         or mandate_name is not None
         or trigger_name is not None
         or findings is not None
@@ -4035,6 +4053,8 @@ def compile_pipeline_definitions(
             _line_bindings_for_carry,
             _line_budgets_for_carry,
             _line_secrets_for_carry,
+            _mandate_condition_to_authoring,
+            _mandate_scope_to_authoring,
             _propose_namespace_for_demoted,
         )
 
@@ -4050,7 +4070,7 @@ def compile_pipeline_definitions(
             carry_lines=carry_lines,
             bindings=eff_bindings or None,
             renew_mandate=renew_mandate and eff_mandate == "settle",
-            mandate_expires=eff_expires,
+            mandate_expires=explicit_expires,
         )
         closure = succ._compute_closure()
         if closure.affected_lines:
@@ -4068,14 +4088,14 @@ def compile_pipeline_definitions(
                     or schedule is not None
                     or mandate_name is not None
                     or mandate is not None
-                    or expires is not None
+                    or explicit_expires is not None
                     or bool(eff_bindings)
                     or findings is not None
                 ):
                     raise PipelineError(
                         f"Pipeline {pipe.name!r} has multiple carried lines "
                         f"({', '.join(affected_names)}); pass line_name= to target one Line "
-                        "for bindings=, provider=, parameters=, mandate=, expires=, "
+                        "for bindings=, provider=, parameters=, mandate=, expires=, expires_at=, "
                         "schedule=, mandate_name=, or findings=."
                     )
                 override_lines = set(affected_names)
@@ -4156,21 +4176,32 @@ def compile_pipeline_definitions(
                     and m_spec.scope
                     and (eff_mandate == "settle" if is_target_mandate else True)
                 ):
-                    renewed = succ._renewed_settle_mandate_input(
-                        m_summary.name, m_summary.line, m_spec
-                    )
-                    if not is_target_mandate and expires is not None:
-                        renewed = renewed.model_copy(
-                            update={
-                                "expires": None,
-                                "valid_from": m_spec.valid_from,
-                                "expires_at": m_spec.expires_at,
-                            }
+                    if is_target_mandate:
+                        renewed = succ._renewed_settle_mandate_input(
+                            m_summary.name, m_summary.line, m_spec
+                        )
+                    else:
+                        # Untargeted sibling Line: carry its existing non-extended window verbatim
+                        # without silently inventing P30D or copying a fresh duration span.
+                        renewed = ProcedureMandateInput(
+                            kind="procedure_mandate",
+                            name=m_summary.name,
+                            line_name=m_summary.line,
+                            grants="settle",
+                            namespace=m_spec.namespace or ("claims",),
+                            valid_from=m_spec.valid_from,
+                            expires_at=m_spec.expires_at,
+                            scope=tuple(_mandate_scope_to_authoring(m_spec.scope)),
+                            subject_scope=m_spec.subject_scope,
+                            subjects=m_spec.subjects,
+                            condition=_mandate_condition_to_authoring(m_spec.condition),
+                            subject_creation=tuple(sorted(set(m_spec.subject_creation))),
+                            suspended=m_spec.suspended,
                         )
                     members.append(renewed)
                 else:
-                    if is_target_mandate and expires is not None:
-                        expires_str, expires_dt = _format_expires(expires)
+                    if is_target_mandate and explicit_expires is not None:
+                        expires_str, expires_dt = _format_expires(explicit_expires)
                         members.append(
                             ProcedureMandateInput(
                                 kind="procedure_mandate",
@@ -4231,7 +4262,8 @@ def compile_pipeline_definitions(
             )
         )
         if eff_mandate != "none":
-            expires_str, expires_dt = _format_expires(eff_expires)
+            create_expires = "P30D" if explicit_expires is None else explicit_expires
+            expires_str, expires_dt = _format_expires(create_expires)
             create_kinds = tuple(
                 sorted(
                     {
