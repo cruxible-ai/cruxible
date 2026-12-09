@@ -338,9 +338,17 @@ class WorkspaceFileReader:
         """
 
         root = self._resolve_root(request.workspace)
-        parts = _normalize_glob_parts(request.glob)
-        has_doublestar = "**" in parts
-        closures = _epsilon_table(parts)
+        parts = (
+            tuple(request.glob.split("/"))
+            if request.literal
+            else _normalize_glob_parts(request.glob)
+        )
+        has_doublestar = not request.literal and "**" in parts
+        closures = (
+            tuple(frozenset({i}) for i in range(len(parts)))
+            if request.literal
+            else _epsilon_table(parts)
+        )
         last = len(parts) - 1
         flags_directory = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
         try:
@@ -383,19 +391,25 @@ class WorkspaceFileReader:
                 prefix_parts, states = queue.popleft()
                 next_depth = len(prefix_parts) + 1
 
-                doublestar_leaf = last in states and parts[last] == "**"
+                doublestar_leaf = not request.literal and last in states and parts[last] == "**"
                 leaf_pattern = None if (last not in states or doublestar_leaf) else parts[last]
-                leaf_is_wildcard = leaf_pattern is not None and _is_wildcard_component(leaf_pattern)
-                doublestar_dirs = tuple(index for index in states if parts[index] == "**")
+                leaf_is_wildcard = (
+                    not request.literal
+                    and leaf_pattern is not None
+                    and _is_wildcard_component(leaf_pattern)
+                )
+                doublestar_dirs = tuple(
+                    index for index in states if not request.literal and parts[index] == "**"
+                )
                 dir_literals: dict[str, set[int]] = {}
                 dir_wildcards: dict[str, set[int]] = {}
                 for index in states:
                     if index >= last:
                         continue
                     part = parts[index]
-                    if part == "**":
+                    if not request.literal and part == "**":
                         continue
-                    if _is_wildcard_component(part):
+                    if not request.literal and _is_wildcard_component(part):
                         dir_wildcards.setdefault(part, set()).add(index + 1)
                     else:
                         dir_literals.setdefault(part, set()).add(index + 1)

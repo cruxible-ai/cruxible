@@ -142,7 +142,6 @@ def test_glob_work_is_bounded_by_the_scan_budget_not_the_directory(
 @pytest.mark.parametrize(
     "glob",
     [
-        "data/x.json",
         "../*.json",
         "/abs/*.json",
         "pkg/**/*.py/",

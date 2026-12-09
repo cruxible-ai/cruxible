@@ -107,7 +107,10 @@ from cruxible_client.contracts.sources import (
 )
 from cruxible_client.contracts.subjects import subject_path
 from cruxible_client.contracts.workspace_file import (
+    MAX_WORKSPACE_GLOB_FILES,
     WORKSPACE_FILE_OPERATION,
+    WORKSPACE_FILES_OPERATION,
+    WorkspaceFilesRequest,
     WorkspaceReadShapeRefused,
     workspace_read_shape,
 )
@@ -214,8 +217,23 @@ class FilePipelineInput:
     workspace: str | None = None
     description: str | None = None
 
+    optional: bool = False
+    glob: str | None = None
+    max_files: int = 100
+
     def __post_init__(self) -> None:
         _check_field_identifier(self.name, label="file_input name")
+        if self.glob is not None:
+            if self.optional or self.path is not None:
+                raise PipelineError(
+                    "a files_input glob cannot also name an optional or single path"
+                )
+            WorkspaceFilesRequest(
+                glob=self.glob,
+                max_files=self.max_files,
+                logical_source=self.logical_source,
+                workspace=self.workspace,
+            )
         if self.path is None:
             _check_field_identifier(self.path_param, label="file_input path_param")
         if not self.capture_contract or not self.capture_contract.strip():
@@ -2063,6 +2081,8 @@ class PipelineDraft:
         proc_param_fields: dict[str, str] = {}
         reduce_in_fields: dict[str, str] = {}
         slots: dict[str, dict[str, str]] = {}
+        list_reads: dict[str, int] = {}
+        optional_files: list[str] = []
         needs_workspace_file = False
         file_step_specs: list[tuple[str, str, str | None, str | None, str, str, str | None]] = []
         # (step_name, input_field_name, path_param, literal_path, logical_source, cc, workspace)
@@ -2082,7 +2102,12 @@ class PipelineDraft:
         direct_source_rules_meta: dict[str, dict[str, object]] = {}
         for inp in self.inputs:
             if isinstance(inp, FilePipelineInput):
-                needs_workspace_file = True
+                if inp.optional or inp.glob is not None:
+                    list_reads[inp.name] = 1 if inp.optional else inp.max_files
+                    if inp.optional:
+                        optional_files.append(inp.name)
+                else:
+                    needs_workspace_file = True
                 cc_clean = inp.capture_contract.removeprefix("CaptureContract:")
                 if cc_clean not in seen_file_ccs:
                     seen_file_ccs.add(cc_clean)
@@ -2097,7 +2122,13 @@ class PipelineDraft:
                     else:
                         reused.append(f"CaptureContract:{cc_clean}")
                 reduce_in_fields[inp.name] = f"capture<{cc_clean}>"
-                if inp.path is None:
+                if inp.name in list_reads:
+                    # The builtin result Contract bounds the list independently of the read cap.
+                    reduce_in_fields[inp.name] = (
+                        f"list<capture<{cc_clean}>>{{max_items: {MAX_WORKSPACE_GLOB_FILES}}}"
+                    )
+                path_or_glob = inp.glob if inp.glob is not None else inp.path
+                if path_or_glob is None:
                     param_name = inp.path_param
                     if param_name in used_path_params or param_name in proc_param_fields:
                         param_name = f"{inp.name}_path"
@@ -2120,7 +2151,7 @@ class PipelineDraft:
                             f"fetch_{inp.name}",
                             inp.name,
                             None,
-                            inp.path,
+                            path_or_glob,
                             inp.logical_source,
                             cc_clean,
                             inp.workspace,
@@ -2388,7 +2419,7 @@ class PipelineDraft:
 
         state_only = not file_step_specs and not direct_capture_inputs
         observed_at_field: str | None = None
-        if state_only:
+        if state_only or list_reads:
             candidate_obs = "cruxible_observed_at"
             obs_suffix = 2
             while candidate_obs in reduce_in_fields:
@@ -2400,6 +2431,8 @@ class PipelineDraft:
             else:
                 reduce_in_fields[observed_at_field] = "string{min_len: 1, max_len: 64}?"
 
+        if list_reads:
+            slots["read_files"] = {"capability": f"{WORKSPACE_FILES_OPERATION}@1"}
         if needs_workspace_file:
             slots["read_file"] = {"capability": f"{WORKSPACE_FILE_OPERATION}@1"}
 
@@ -2557,6 +2590,8 @@ class PipelineDraft:
             "state_only": state_only,
             "observed_at_field": observed_at_field,
         }
+        if optional_files:
+            pipeline_binding_meta["optional_files"] = optional_files
         if source_bindings_meta:
             pipeline_binding_meta["source_bindings"] = source_bindings_meta
         if direct_source_rules_meta:
@@ -2587,13 +2622,20 @@ class PipelineDraft:
             }
             if workspace_selector is not None:
                 ws_input["workspace"] = workspace_selector
+            capture_field = "capture"
+            read_slot = "read_file"
+            if inp_name in list_reads:
+                capture_field = "captures"
+                read_slot = "read_files"
+                ws_input["glob"] = ws_input.pop("relative_path")
+                ws_input["max_files"] = list_reads[inp_name]
             fetched = seq.call(
                 step_name,
-                slot="read_file",
+                slot=read_slot,
                 input=ws_input,
-                captures={"capture": cc_clean},
+                captures={capture_field: cc_clean},
             )
-            reduce_call_inputs[inp_name] = fetched["capture"]
+            reduce_call_inputs[inp_name] = fetched[capture_field]
 
         for inp_name, param_name in direct_capture_inputs:
             reduce_call_inputs[inp_name] = seq.input[param_name]
@@ -2763,6 +2805,16 @@ class PipelineDraft:
                 f"declared inputs: {known}"
             )
         has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        for inp in self.inputs:
+            if isinstance(inp, FilePipelineInput):
+                if inp.optional:
+                    inputs.setdefault(inp.name, None)
+                elif inp.glob is not None and inp.name in inputs:
+                    sample = inputs[inp.name]
+                    if not isinstance(sample, list) or len(sample) > inp.max_files:
+                        raise PipelineError(
+                            f"files_input {inp.name!r} expects at most {inp.max_files} files"
+                        )
         missing_required = [
             p_name
             for p_name, p in sig.parameters.items()

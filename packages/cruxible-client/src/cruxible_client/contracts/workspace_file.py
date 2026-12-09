@@ -327,14 +327,6 @@ def _workspace_name(value: str) -> str:
 
 #: The most files one glob read may match (D-R41): past its cap a glob refuses.
 MAX_WORKSPACE_GLOB_FILES = 1000
-_GLOB_CHARACTERS = frozenset("*?[")
-
-
-def _glob_value(value: str) -> str:
-    _relative_path_value(value)
-    if not any(character in _GLOB_CHARACTERS for character in value):
-        raise ValueError("a workspace glob names a pattern; read one file by relative_path")
-    return value
 
 
 class WorkspaceFileRequest(_StrictWorkspaceFileModel):
@@ -400,7 +392,7 @@ class WorkspaceFilesRequest(_StrictWorkspaceFileModel):
     @field_validator("glob")
     @classmethod
     def _glob(cls, value: str) -> str:
-        return _glob_value(value)
+        return _relative_path_value(value)
 
     @field_validator("workspace")
     @classmethod
@@ -746,6 +738,7 @@ class WorkspaceFileGlobRequestV1(_StrictWorkspaceFileModel):
 
     logical_source: str
     workspace: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    literal: bool = Field(default=False, exclude_if=lambda value: not value)
     glob: str
     max_files: int = Field(default=100, ge=1, le=MAX_WORKSPACE_GLOB_FILES)
     coordinate_type: str
@@ -764,7 +757,7 @@ class WorkspaceFileGlobRequestV1(_StrictWorkspaceFileModel):
     @field_validator("glob")
     @classmethod
     def _glob(cls, value: str) -> str:
-        return _glob_value(value)
+        return _relative_path_value(value)
 
     @field_validator("workspace")
     @classmethod
@@ -795,7 +788,9 @@ class WorkspaceFileGlobRequestV1(_StrictWorkspaceFileModel):
             workspace=self.workspace,
             relative_path=relative_path,
             coordinate_type=self.coordinate_type,
-            coordinate=self.coordinate,
+            coordinate={**self.coordinate, "relative_path": relative_path}
+            if isinstance(self.coordinate, dict)
+            else self.coordinate,
             selector_type=self.selector_type,
             selector=self.selector,
             replayability=self.replayability,

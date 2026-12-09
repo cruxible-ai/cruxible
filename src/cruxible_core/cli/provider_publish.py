@@ -521,6 +521,7 @@ class _PipelineBinding:
     record_sets: tuple[str, ...]
     refusals: dict[str, dict[str, Any]]
     observed_at_field: str | None = None
+    optional_files: tuple[str, ...] = ()
 
 
 def _resolve_pipeline_binding(
@@ -628,12 +629,14 @@ def _resolve_pipeline_binding(
     # historical `<pipeline>.refusal@N` versions or hardcoding `absorbable`.
     refusals: dict[str, dict[str, Any]] = {}
     observed_at_field: str | None = None
+    optional_files: tuple[str, ...] = ()
     pipeline_meta = (
         defn.annotations.get("cruxible_pipeline_v1")
         if isinstance(defn.annotations, Mapping)
         else None
     )
     if isinstance(pipeline_meta, Mapping):
+        optional_files = tuple(pipeline_meta.get("optional_files", ()))
         raw_obs = pipeline_meta.get("observed_at_field")
         if isinstance(raw_obs, str) and raw_obs:
             observed_at_field = raw_obs
@@ -693,6 +696,7 @@ def _resolve_pipeline_binding(
         record_sets=record_sets,
         refusals=refusals,
         observed_at_field=observed_at_field,
+        optional_files=optional_files,
     )
 
 
@@ -812,6 +816,12 @@ def _stage_pipeline_source(
         "        if _obs_field is not None\n"
         "        else kwargs\n"
         "    )\n"
+        "    _user_kwargs = dict(_user_kwargs)\n"
+        f"    for _name in {binding.optional_files!r}:\n"
+        "        _files = _user_kwargs[_name]\n"
+        "        if len(_files) > 1:\n"
+        "            raise ValueError(f'optional file {_name!r} has multiple matches')\n"
+        "        _user_kwargs[_name] = _files[0] if _files else None\n"
         "    _sig = _cruxible_inspect.signature(_fn)\n"
         "    _has_var_kw = any(\n"
         "        _p.kind is _cruxible_inspect.Parameter.VAR_KEYWORD\n"

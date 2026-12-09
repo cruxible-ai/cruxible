@@ -510,3 +510,37 @@ def test_state_input_rejects_non_canonical_subject_at_construction_and_preview(
             inputs=bypassed,
             outputs=cx.target("sec.advisory", fields=("status",), create="if_absent"),
         ).preview()
+
+
+def test_glob_and_optional_inputs_compile_and_run_locally(
+    playbill_http: tuple[TestClient, str, Path], tmp_path: Path
+) -> None:
+    client, instance_id, _ = playbill_http
+    cx = _connect(client, instance_id, tmp_path)
+    _seed_advisory_world(cx)
+
+    def reduce(feeds: list[str], config: str | None) -> list[dict[str, str]]:
+        return [{"slug": name, "status": config or "affected"} for name in feeds]
+
+    pipe = cx.pipeline(
+        "sec.files",
+        inputs=[
+            cx.files_input("feeds", glob="feeds/**/*.json", max_files=2),
+            cx.file_input(
+                "config",
+                capture_contract="sec.raw_source",
+                logical_source="sec.config",
+                optional=True,
+            ),
+        ],
+        outputs=cx.target("sec.advisory", fields=("status",)),
+        fn=reduce,
+    )
+    rows, result = pipe.test(feeds=["one", "two"])
+    assert result.status == "settled"
+    assert rows and rows["advisory"][1] == {"slug": "two", "status": "affected"}
+    assert pipe.test(feeds=[], config=None)[0] == {"advisory": []}
+    with pytest.raises(PipelineError, match="at most 2"):
+        pipe.test(feeds=[1, 2, 3])
+    preview = pipe.preview()
+    assert preview.ready, (preview.local_diagnostics, preview.diagnostics)

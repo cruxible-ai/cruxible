@@ -1860,3 +1860,88 @@ def test_pipeline_multi_output_plain_reducer_settles_two_targets_atomically(
     assert [c.value for c in tick01_verdict] == ["escalate"]
     assert adv10_status[0].verdict == "supported"
     assert tick01_verdict[0].verdict == "supported"
+
+
+@pytest.mark.parametrize("installer_http", [True], indirect=True)
+def test_pipeline_workspace_glob_and_optional_file_on_a_line(
+    publisher: tuple[Any, CruxibleClient, str, Any, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cruxible_client import Cruxible
+    from cruxible_core.runtime import host_api
+    from tests.test_server.test_playbill_sdk_demo_world import _approve_and_activate
+
+    http, client, instance_id, reviewer, runtime = publisher
+    workspace = tmp_path / "inputs"
+    workspace.mkdir()
+    host_api.attach_workspace(instance_id, str(workspace))
+    operator = get_playbill_manager().provider_runtime_operator()
+    monkeypatch.setattr(
+        operator,
+        "config",
+        operator.config.model_copy(update={"workspace_allowed_roots": (str(workspace.resolve()),)}),
+    )
+    cx = Cruxible._from_client(client, instance_id=instance_id, workspace=workspace)
+    for pending in client.list_proposals(instance_id, status="open").entries:
+        _approve_and_activate(http, instance_id, reviewer, pending.proposal_id)
+    vocab = cx.change_set(rationale="Track a file list")
+    vocab.field("scan.report", "slug", "string", key=True)
+    from cruxible_client.advanced import CaptureContractInputRecord
+
+    vocab.capture_contract(
+        CaptureContractInputRecord(name="scan.config", shape="http_response", grade="observed")
+    )
+    vocab.field(
+        "scan.report", "files", "string", default_role="observation", evidence=("scan.config",)
+    )
+    vocab.subject_kind(name="scan.report")
+    proposal = vocab.submit(accept="never").proposal_id
+    assert proposal
+    _approve_and_activate(http, instance_id, reviewer, proposal)
+    pipe = cx.pipeline(
+        "scan.collect",
+        inputs=[
+            cx.files_input("files", glob="*.txt"),
+            cx.file_input(
+                "config",
+                capture_contract="scan.config",
+                logical_source="scan.config",
+                path="config[1].json",
+                optional=True,
+            ),
+        ],
+        outputs=cx.target("scan.report", fields=["files"]),
+    )
+    proposal = pipe.submit(accept="never").proposal_id
+    assert proposal
+    _approve_and_activate(http, instance_id, reviewer, proposal)
+    reducer = tmp_path / "collect.py"
+    reducer.write_text(
+        "def collect(files, config):\n"
+        "    paths = [view.coordinate['relative_path'] for view in files]\n"
+        "    return [{'slug': 'summary', 'files': ','.join(paths) + "
+        "(':' + config.text if config is not None else ':none')}]\n"
+    )
+    installation = pipe.publish_provider(reducer, runtime_wheel=runtime).install
+    assert installation.proposal_id
+    _approve_and_activate(http, instance_id, reviewer, installation.proposal_id)
+    proposal = (
+        pipe.bind_line(max_authority="settle", mandate="settle", allow_create=True)
+        .submit(accept="never")
+        .proposal_id
+    )
+    assert proposal
+    _approve_and_activate(http, instance_id, reviewer, proposal)
+
+    def check(expected: str) -> None:
+        run = cx.line("scan.collect").run()
+        assert run.succeeded, str(run.outcome.terminal)
+        assert run.gate_outcome and run.gate_outcome.status == "settled", run.outcome
+        assert cx.get("scan.report/summary").claims("scan.report.files")[0].value == expected
+
+    (workspace / "config1.json").write_text("unrelated")
+    check(":none")
+    for name in ("b.txt", "a.txt", "config[1].json"):
+        (workspace / name).write_text("present")
+    check("a.txt,b.txt:present")

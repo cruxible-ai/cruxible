@@ -4922,6 +4922,7 @@ class Cruxible:
         path: str | None = None,
         workspace: str | None = None,
         description: str | None = None,
+        optional: bool = False,
     ) -> FilePipelineInput:
         """Declare one workspace file input acquired via ``workspace.file@1`` for a pipeline.
 
@@ -4934,8 +4935,32 @@ class Cruxible:
             logical_source=logical_source,
             path_param=path_param,
             path=path,
+            optional=optional,
             workspace=workspace,
             description=description,
+        )
+
+    @staticmethod
+    def files_input(
+        name: str,
+        *,
+        glob: str,
+        capture_contract: str | None = None,
+        logical_source: str | None = None,
+        max_files: int = 100,
+        workspace: str | None = None,
+    ) -> FilePipelineInput:
+        """Read a bounded workspace glob into a path-ordered list of CaptureViews.
+
+        A reducer reads a member's path with view.coordinate["relative_path"].
+        """
+        return FilePipelineInput(
+            name=name,
+            glob=glob,
+            max_files=max_files,
+            workspace=workspace,
+            capture_contract=capture_contract or name,
+            logical_source=logical_source or name,
         )
 
     @staticmethod
